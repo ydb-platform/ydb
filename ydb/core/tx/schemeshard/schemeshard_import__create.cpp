@@ -1,4 +1,3 @@
-#include "index/index_utils.h"
 #include "schemeshard_audit_log.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_import.h"
@@ -60,14 +59,7 @@ concept HasIndexPopulationMode = requires(const T& t) {
     { t.index_population_mode() } -> std::same_as<Ydb::Import::ImportFromS3Settings::IndexPopulationMode>;
 };
 
-bool IndexMatchesBackup(const TTableIndexInfo& existing, const Ydb::Table::TableIndex& index) {
-    const auto type = NTableIndex::TryConvertIndexType(index.type_case(), NTableIndex::IsCompactFulltextIndex(existing.Type));
-    return type == existing.Type
-        && std::ranges::equal(existing.IndexKeys, index.index_columns())
-        && std::ranges::equal(existing.IndexDataColumns, index.data_columns());
-}
-
-TConclusion<bool> PrepareNextBuildableIndex(TSchemeShard* ss, TItem& item) {
+bool PrepareNextBuildableIndex(TSchemeShard* ss, TItem& item) {
     if (!item.Table || !item.DstPathId) {
         return false;
     }
@@ -86,11 +78,6 @@ TConclusion<bool> PrepareNextBuildableIndex(TSchemeShard* ss, TItem& item) {
 
         const auto indexPath = tablePath.Child(index.name());
         if (indexPath.IsResolved() && !indexPath.IsDeleted()) {
-            const auto* existing = ss->Indexes.FindPtr(indexPath.Base()->PathId);
-            if (!existing || !IndexMatchesBackup(**existing, index)) {
-                return TConclusionStatus::Fail(TStringBuilder() << "Existing object '" << indexPath.PathString()
-                    << "' does not match the index definition in the backup");
-            }
             // Already materialized or built.
             ++item.NextIndexIdx;
             continue;
@@ -2560,21 +2547,7 @@ private:
         if (item.State == EState::Done || item.State == EState::CreateSchemeObject) {
             UpdateItemDstPathId(db, *importInfo, itemIdx);
             for (auto childIdx : item.ChildItems) {
-                auto& child = importInfo->Items.at(childIdx);
-                const auto path = TPath::Resolve(child.DstPathName, Self);
-                if (!path.Parent().IsResolved()) {
-                    // The accepted create left this index for a rebuild. Its backup files
-                    // have no destination, including on replay after losing the reply.
-                    child.State = EState::Done;
-                    Self->PersistImportItemState(db, *importInfo, childIdx);
-                    continue;
-                }
-                if (!path.IsResolved() || path.IsDeleted()) {
-                    return CancelAndPersist(db, importInfo, itemIdx,
-                        TStringBuilder() << "Missing implementation table '" << child.DstPathName << "'", "invalid materialized index");
-                }
-                child.DstPathId = path.Base()->PathId;
-                Self->PersistImportItemDstPathId(db, *importInfo, childIdx);
+                UpdateItemDstPathId(db, *importInfo, childIdx);
             }
         }
 
@@ -2794,9 +2767,6 @@ private:
                     Y_ABORT_UNLESS(childIdx < importInfo->Items.size());
                     auto& childItem = importInfo->Items.at(childIdx);
 
-                    if (childItem.State == EState::Done) {
-                        continue;
-                    }
                     childItem.State = EState::Transferring;
                     Self->PersistImportItemState(db, *importInfo, childIdx);
                     AllocateTxId(*importInfo, childIdx);
@@ -2809,43 +2779,46 @@ private:
             break;
 
         case EState::Transferring:
-        case EState::BuildIndexes: {
-            if (item.State == EState::Transferring) {
-                if (const auto issue = GetIssues(item, txId)) {
-                    item.Issue = *issue;
-                    Cancel(db, *importInfo, itemIdx, "issues during restore " + *issue);
-                    Self->EraseEncryptionKey(db, *importInfo);
-                    break;
-                }
+            if (const auto issue = GetIssues(item, txId)) {
+                item.Issue = *issue;
+                Cancel(db, *importInfo, itemIdx, "issues during restore " + *issue);
+                Self->EraseEncryptionKey(db, *importInfo);
             } else {
-                if (const auto issue = GetIssues(TIndexBuildId(ui64(txId)))) {
-                    if (item.ReplicationConfig) {
-                        return CancelAndPersist(db, importInfo, itemIdx, *issue, "replica index build failed");
-                    }
-                    // One unsuccessful index build must not fail the whole import: skip that index
-                    // and continue with the remaining ones. Nothing has to be cleaned up here - a
-                    // rejected build rolls back everything it created on its own.
-                    YDB_LOG_WARN("TImport::TTxProgress: skipping an index that failed to build",
-                        {"info", importInfo->ToString()},
-                        {"item", item.ToString(itemIdx)},
-                        {"issue", *issue},
-                    );
-                    if (item.Issue) {
-                        item.Issue += "\n";
-                    }
-                    item.Issue += *issue;
-                }
-                if (item.Table) {
-                    ++item.NextIndexIdx;
+                if (PrepareNextBuildableIndex(Self, item)) {
+                    item.State = EState::BuildIndexes;
+                    AllocateTxId(*importInfo, itemIdx);
+                } else if (item.NextChangefeedIdx < item.Changefeeds.changefeeds_size() &&
+                           AppData()->FeatureFlags.GetEnableChangefeedsImport()) {
+                    item.State = EState::CreateChangefeed;
+                    AllocateTxId(*importInfo, itemIdx);
+                } else {
+                    FinishImportItem(*importInfo, itemIdx);
                 }
             }
+            break;
 
-            const auto next = PrepareNextBuildableIndex(Self, item);
-            if (next.IsFail()) {
-                return CancelAndPersist(db, importInfo, itemIdx, next.GetErrorMessage(), "index definition mismatch");
+        case EState::BuildIndexes:
+            if (const auto issue = GetIssues(TIndexBuildId(ui64(txId)))) {
+                if (item.ReplicationConfig) {
+                    return CancelAndPersist(db, importInfo, itemIdx, *issue, "replica index build failed");
+                }
+                // One unsuccessful index build must not fail the whole import: skip that index
+                // and continue with the remaining ones. Nothing has to be cleaned up here - a
+                // rejected build rolls back everything it created on its own.
+                YDB_LOG_WARN("TImport::TTxProgress: skipping an index that failed to build",
+                    {"info", importInfo->ToString()},
+                    {"item", item.ToString(itemIdx)},
+                    {"issue", *issue},
+                );
+                if (item.Issue) {
+                    item.Issue += "\n";
+                }
+                item.Issue += *issue;
             }
-            if (next.GetResult()) {
-                item.State = EState::BuildIndexes;
+            if (item.Table) {
+                ++item.NextIndexIdx;
+            }
+            if (PrepareNextBuildableIndex(Self, item)) {
                 AllocateTxId(*importInfo, itemIdx);
             } else if (item.NextChangefeedIdx < item.Changefeeds.changefeeds_size() &&
                        AppData()->FeatureFlags.GetEnableChangefeedsImport()) {
@@ -2855,7 +2828,6 @@ private:
                 FinishImportItem(*importInfo, itemIdx);
             }
             break;
-        }
 
         case EState::CreateChangefeed:
             if (item.ChangefeedState == TImportInfo::TItem::EChangefeedState::CreateChangefeed) {

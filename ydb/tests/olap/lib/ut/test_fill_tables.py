@@ -1100,7 +1100,62 @@ def test_download_worker_tmpfs(monkeypatch, size, free, ram, use_shm, multifile)
             commands = []
             monkeypatch.setattr(fill_tables, 'execute_command', lambda host, cmd, **kw: commands.append(cmd[2]))
             filler._download_resource(target, 'run', {'id': 42})
-            assert (f'YA_CACHE_DIR={directory}/ya ' in commands[0]) == use_shm
-            assert ('YA_CACHE_DIR_TOOLS=' in commands[0]) == use_shm
+            assert (f'TMPDIR={directory}/resources-run/42 ya --no-tmp-dir download' in commands[0]) == use_shm
+            assert 'YA_CACHE_DIR' not in commands[0]
             assert not removed
         assert removed == ([directory] if use_shm else [])
+
+
+def test_cleanup_retries_transient_ssh_errors(monkeypatch):
+    from ydb.tests.olap.lib import fill_tables
+
+    calls = []
+
+    def execute(host, command, timeout):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(command, timeout)
+        if len(calls) == 2:
+            raise subprocess.CalledProcessError(255, command)
+        return ExecutionResult('', '', False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    monkeypatch.setattr(fill_tables, 'is_localhost', lambda host: False)
+    monkeypatch.setattr(fill_tables, 'sleep', lambda delay: None)
+    TableFiller._cleanup('worker', '/dev/shm/inputs')
+    assert calls == [['rm', '-rf', '--', '/dev/shm/inputs']] * 3
+
+
+@pytest.mark.parametrize('code, stderr, use_shm, retry', [
+    (1, 'No space left on device', True, True),
+    (1, 'ENOSPC', True, True),
+    (1, '[Errno 28]', True, True),
+    (1, 'Permission denied', True, False),
+    (255, 'ENOSPC', True, False),
+    (1, 'ENOSPC', False, False),
+])
+def test_download_fallback(monkeypatch, code, stderr, use_shm, retry):
+    from ydb.tests.olap.lib import fill_tables
+
+    worker = fill_tables.Worker('worker', '', '/tmp/worker', 'ydb', (), True)
+    target = fill_tables.replace(worker, directory='/dev/shm/inputs') if use_shm else worker
+    calls = []
+
+    def execute(host, command, timeout):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(code, command, stderr=stderr)
+        return ExecutionResult('', '', False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    filler = TableFiller('ydb')
+    if retry:
+        path = filler._download_with_fallback(worker, target, 'run', {'id': 42})
+        assert path == '/tmp/worker/resources-run/42/data/42'
+        assert calls[1] == ['rm', '-rf', '--', '/dev/shm/inputs/resources-run/42']
+        assert 'TMPDIR' not in calls[2][2]
+        assert len(calls) == 3
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            filler._download_with_fallback(worker, target, 'run', {'id': 42})
+        assert len(calls) == 1

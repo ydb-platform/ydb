@@ -293,10 +293,8 @@ class TableFiller:
     @staticmethod
     def _cleanup(host, directory):
         try:
-            result = execute_command(host, ['rm', '-rf', '--', directory], raise_on_error=False, timeout=120)
-            if result.exit_code != 0:
-                LOGGER.warning('Failed to remove %s on %s', directory, host or 'localhost')
-        except (OSError, subprocess.TimeoutExpired):
+            _run_idempotent(host, ['rm', '-rf', '--', directory])
+        except (OSError, subprocess.SubprocessError):
             LOGGER.warning('Failed to remove %s on %s', directory, host or 'localhost', exc_info=True)
 
     @staticmethod
@@ -450,6 +448,8 @@ class TableFiller:
     def _download_resource(worker, run_id, resource):
         host = worker.host if worker.remote else 'localhost'
         resource_id = resource['id']
+        if not re.fullmatch(r'[0-9]+', str(resource_id)):
+            raise ValueError(f'Invalid Sandbox resource id: {resource_id!r}')
         directory = f'{worker.directory}/resources-{run_id}/{resource_id}'
         name = Path(resource.get('file_name') or '').name
         data_path = f'{directory}/data'
@@ -460,16 +460,27 @@ class TableFiller:
             else:
                 data_path += f'/{name or resource_id}'
         mkdir = shlex.join(['mkdir', '-p', str(PurePosixPath(data_path).parent)])
-        download = shlex.join(['ya', 'download', *options, '--output', data_path, f'sbr:{resource_id}'])
+        ya = ['ya']
         if worker.remote and worker.directory.startswith('/dev/shm/'):
-            # ya stages downloads under YA_CACHE_DIR/tmp before moving them to --output.
-            # Keep its executable tools on the original filesystem (tmpfs may be noexec).
-            download = (
-                'env YA_CACHE_DIR_TOOLS="${YA_CACHE_DIR_TOOLS:-${YA_CACHE_DIR:-$HOME/.ya}/tools}" '
-                f'YA_CACHE_DIR={shlex.quote(worker.directory)}/ya {download}'
-            )
+            # Stage beside the output without changing Ya's config or executable cache.
+            ya = ['env', f'TMPDIR={directory}', 'ya', '--no-tmp-dir']
+        download = shlex.join([*ya, 'download', *options, '--output', data_path, f'sbr:{resource_id}'])
         execute_command(host, ['sh', '-c', f'{mkdir} && exec {download}'], timeout=7200)
         return data_path
+
+    def _download_with_fallback(self, worker, target, run_id, resource):
+        try:
+            return self._download_resource(target, run_id, resource)
+        except subprocess.CalledProcessError as exc:
+            if target == worker or exc.returncode == 255:
+                raise
+            if not re.search(r'ENOSPC|No space left on device|\[Errno 28\]', exc.stderr or '', re.IGNORECASE):
+                raise
+        # Other downloads may still be using the same tmpfs worker directory.
+        resource_id = resource['id']
+        LOGGER.warning('No space in tmpfs on %s for resource %s, retrying on disk', worker.host, resource_id)
+        self._cleanup(worker.host, f'{target.directory}/resources-{run_id}/{resource_id}')
+        return self._download_resource(worker, run_id, resource)
 
     def _prepare_part(self, dataset, worker, index, part, count, data_path):
         host = worker.host if worker.remote else 'localhost'
@@ -728,7 +739,9 @@ class TableFiller:
                         key = (worker.directory, worker.host, resource['id'])
                         if key not in downloads:
                             target = download_workers[part % len(self.workers)]
-                            downloads[key] = executor.submit(self._download_resource, target, run_id, resource)
+                            downloads[key] = executor.submit(
+                                self._download_with_fallback, worker, target, run_id, resource,
+                            )
                         download = downloads[key]
                     parts[index].append((worker, download))
 

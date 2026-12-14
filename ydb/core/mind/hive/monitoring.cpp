@@ -1,19 +1,22 @@
-#include <library/cpp/monlib/service/pages/templates.h>
-#include <library/cpp/json/json_writer.h>
-#include <library/cpp/protobuf/json/proto2json.h>
-#include <library/cpp/digest/md5/md5.h>
-#include <library/cpp/html/pcdata/pcdata.h>
-#include <util/string/vector.h>
-
-#include <cmath>
-#include <ydb/core/tablet_flat/flat_executor_counters.h>
-#include <ydb/core/protos/counters_keyvalue.pb.h>
 #include "hive_impl.h"
-#include "hive_schema.h"
 #include "hive_log.h"
+#include "hive_schema.h"
 #include "monitoring.h"
 #include "tx__set_down.h"
 #include "tx__reassign_tablets.h"
+
+#include <ydb/core/protos/counters_keyvalue.pb.h>
+#include <ydb/core/tablet_flat/flat_executor_counters.h>
+
+#include <library/cpp/digest/md5/md5.h>
+#include <library/cpp/html/pcdata/pcdata.h>
+#include <library/cpp/json/json_writer.h>
+#include <library/cpp/monlib/service/pages/templates.h>
+#include <library/cpp/protobuf/json/proto2json.h>
+
+#include <util/string/vector.h>
+
+#include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
 
@@ -880,8 +883,9 @@ public:
                 if (!decimal || !TryFromString(value, parsed)) {
                     return InvalidConfig(param, "expected an unsigned 64-bit decimal integer");
                 }
-                if ((param == "TabletEventHistorySize" || param == "NodeEventHistorySize") &&
-                    parsed > THive::MAX_EVENT_HISTORY_SIZE) {
+                if ((param == "TabletEventHistorySize" || param == "NodeEventHistorySize")
+                    && parsed > THive::MAX_EVENT_HISTORY_SIZE)
+                {
                     return InvalidConfig(param, TStringBuilder() << "maximum is " << THive::MAX_EVENT_HISTORY_SIZE);
                 }
                 break;
@@ -1036,8 +1040,9 @@ public:
             return true;
         }
         for (const auto& [param, value] : params) {
-            if (Self->DatabaseConfig.GetDescriptor()->FindFieldByName(param) ||
-                param == "allowedMetrics" || param == "resetAllowedMetrics") {
+            if (Self->DatabaseConfig.GetDescriptor()->FindFieldByName(param)
+                || param == "allowedMetrics" || param == "resetAllowedMetrics")
+            {
                 ChangeRequest = true;
             }
         }
@@ -1353,8 +1358,11 @@ public:
             }
             const auto& ids = Self->GetTabletTypeAllowedMetricIds(type);
             TString bits;
-            for (int id : {NKikimrTabletBase::TMetrics::kCPUFieldNumber, NKikimrTabletBase::TMetrics::kMemoryFieldNumber,
-                NKikimrTabletBase::TMetrics::kNetworkFieldNumber}) {
+            for (int id : {
+                    NKikimrTabletBase::TMetrics::kCPUFieldNumber,
+                    NKikimrTabletBase::TMetrics::kMemoryFieldNumber,
+                    NKikimrTabletBase::TMetrics::kNetworkFieldNumber,
+            }) {
                 bits += Find(ids, id) != ids.end() ? '1' : '0';
             }
             metrics[GetTabletTypeShortName(type)] = bits;
@@ -1687,7 +1695,8 @@ public:
             for (const auto& [name, id] : std::initializer_list<std::pair<TStringBuf, int>>{
                 {"CPU", NKikimrTabletBase::TMetrics::kCPUFieldNumber},
                 {"Memory", NKikimrTabletBase::TMetrics::kMemoryFieldNumber},
-                {"Network", NKikimrTabletBase::TMetrics::kNetworkFieldNumber}}) {
+                {"Network", NKikimrTabletBase::TMetrics::kNetworkFieldNumber},
+            }) {
                 out << "<td><input class='form-control' type='checkbox' aria-label='" << typeName << " " << name << "'";
                 if (Find(allowedMetrics, id) != allowedMetrics.end()) {
                     out << " checked";

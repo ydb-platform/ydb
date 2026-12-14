@@ -12644,12 +12644,21 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Update({{"MaxBootBatchSize", "77"}, {"BalancerIgnoreTabletTypes", "DataShard"}, {"allowedMetrics", "DS:000"}});
         const TString original = NJson::WriteJson(test.Read(), false);
         for (const auto& [key, value] : TVector<std::pair<TString, TString>>{
-            {"BalancerIgnoreTabletTypes", "DataShard;CoordTypo"}, {"BalancerIgnoreTabletTypes", "CoordTypo"},
-            {"BalancerIgnoreTabletTypes", "Hive;"}, {"DefaultTabletLimit", "DS:0;NoType:0"},
-            {"DefaultTabletLimit", "23:0;KV:-1"}, {"DefaultTabletLimit", "99999:0"},
-            {"allowedMetrics", "DS:111;H:01x"}, {"allowedMetrics", "DS:111;99999:000"},
-            {"MinScatterToBalance", "1e 0"}, {"MinScatterToBalance", "nan"}, {"MinScatterToBalance", "inf"},
-            {"SpreadNeighbours", "typo"}, {"StorageBalanceStrategy", "999"}, {"NodeEventHistorySize", "5001"}}) {
+            {"BalancerIgnoreTabletTypes", "DataShard;CoordTypo"},
+            {"BalancerIgnoreTabletTypes", "CoordTypo"},
+            {"BalancerIgnoreTabletTypes", "Hive;"},
+            {"DefaultTabletLimit", "DS:0;NoType:0"},
+            {"DefaultTabletLimit", "23:0;KV:-1"},
+            {"DefaultTabletLimit", "99999:0"},
+            {"allowedMetrics", "DS:111;H:01x"},
+            {"allowedMetrics", "DS:111;99999:000"},
+            {"MinScatterToBalance", "1e 0"},
+            {"MinScatterToBalance", "nan"},
+            {"MinScatterToBalance", "inf"},
+            {"SpreadNeighbours", "typo"},
+            {"StorageBalanceStrategy", "999"},
+            {"NodeEventHistorySize", "5001"},
+        }) {
             auto result = test.Update({{"MaxBootBatchSize", "23"}, {"resetAllowedMetrics", "1"}, {key, value}}, true);
             UNIT_ASSERT_STRING_CONTAINS(result["error"].GetString(), key);
             UNIT_ASSERT_VALUES_EQUAL_C(NJson::WriteJson(test.Read(), false), original, key << "=" << value);

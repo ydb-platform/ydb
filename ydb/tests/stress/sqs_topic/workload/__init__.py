@@ -88,10 +88,10 @@ class Workload:
         with ydb.QuerySessionPool(self.driver) as session_pool:
             try:
                 session_pool.execute_with_retries(f"""
-                        DROP TOPIC `{self.topic_name}`;
+                        DROP TOPIC IF EXISTS `{self.topic_name}`;
                     """)
                 session_pool.execute_with_retries(f"""
-                        DROP TOPIC `{self.dlq_topic_name}`;
+                        DROP TOPIC IF EXISTS `{self.dlq_topic_name}`;
                     """)
             except Exception as e:
                 logging.error(f"Error dropping topics: {e}")
@@ -148,11 +148,11 @@ class Workload:
 
     def write_to_topic(self):
         logging.info(f"Writing to topic for {self.duration} seconds. SQS endpoint: {self.sqs_endpoint}")
-        return self.cmd_run(self._write_command(), check=False)
+        return self.cmd_run(self._write_command())
 
     def read_from_topic(self):
         logging.info(f"Reading from topic for {self.duration} seconds. SQS endpoint: {self.sqs_endpoint}")
-        return self.cmd_run(self._read_command(), check=False)
+        return self.cmd_run(self._read_command())
 
     def loop(self):
         self.create_topics()

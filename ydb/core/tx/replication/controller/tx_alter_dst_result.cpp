@@ -94,7 +94,24 @@ public:
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
 
-            Self->SetReplicationError(*Replication, *target);
+            const auto desired = Replication->GetDesiredState();
+            auto* object = desired != TReplication::EState::Done && Replication->GetState() != TReplication::EState::Removing
+                ? Self->FindSchemaObject(*Replication, *target) : nullptr;
+            if (object) {
+                // Only this object fails: schema-sync rounds go on.
+                object->Issue = target->GetIssue();
+                NIceDb::TNiceDb db(txc.DB);
+                PersistSchemaObject(db, rid, *object);
+                // This target may have been the last one a PAUSE or resume waited for.
+                if (Replication->GetState() != desired
+                    && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
+                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                {
+                    Replication->SetState(desired);
+                }
+            } else {
+                Self->SetReplicationError(*Replication, *target);
+            }
 
             YDB_LOG_ERROR_CTX(ctx, "Alter dst error",
                 {"rid", rid},

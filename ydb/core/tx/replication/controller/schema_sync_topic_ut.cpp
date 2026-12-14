@@ -430,6 +430,36 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.CheckOneTopicTarget();
     }
 
+    // A partition alter that fails for good fails only its topic: rounds go on and a new table still joins.
+    Y_UNIT_TEST(FailedPartitionAlterFailsOnlyTheTopic) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.DropTopic(env.Destination, DstTopic);
+        env.SetPartitions(SrcTopic, 2);
+        const auto topicIssue = [&]() -> TString {
+            const auto desc = env.Describe();
+            for (const auto& target : desc.GetTargets()) {
+                if (target.GetSrcPath() == SrcTopic && target.IssuesSize()) {
+                    return target.GetIssues(0).message();
+                }
+            }
+            return {};
+        };
+        env.WaitFor([&] { return topicIssue().Contains("Alter dst error"); }, "topic target error");
+        UNIT_ASSERT_C(env.ReplicationIssue().empty(), env.ReplicationIssue());
+
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t") == R"([[[1u];["a"]]])"; }, "new table");
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(topicIssue(), "destination topic does not exist");
+    }
+
     Y_UNIT_TEST(SplitFailsReplicationAndKeepsDestination) {
         TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
         env.WriteTopic(env.Source, SrcTopic, {"a"});

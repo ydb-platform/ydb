@@ -27,6 +27,7 @@ class TChangeSender: public TActor<TChangeSender> {
     struct TSender {
         TTableId UserTableId;
         ESenderType Type;
+        TSerializedTableRange ShardKeyRange;
         TActorId ActorId;
     };
 
@@ -43,28 +44,29 @@ class TChangeSender: public TActor<TChangeSender> {
             {"isActive", IsActive()});
     }
 
-    TSender& AddChangeSender(const TPathId& pathId, const TTableId& userTableId, ESenderType type) {
+    TSender& AddChangeSender(const TPathId& pathId, const TTableId& userTableId, ESenderType type, const TSerializedTableRange& shardKeyRange) {
         Y_DEBUG_ABORT_UNLESS(!Senders.contains(pathId));
 
         auto& sender = Senders[pathId];
         sender.UserTableId = userTableId;
         sender.Type = type;
+        sender.ShardKeyRange = shardKeyRange;
 
         return sender;
     }
 
-    TActorId RegisterChangeSender(const TPathId& pathId, const TTableId& userTableId, ESenderType type) const {
+    TActorId RegisterChangeSender(const TPathId& pathId, const TTableId& userTableId, ESenderType type, const TSerializedTableRange& shardKeyRange) const {
         switch (type) {
         case ESenderType::AsyncIndex:
             return Register(CreateAsyncIndexChangeSender(DataShard, userTableId, pathId));
         case ESenderType::CdcStream:
-            return Register(CreateCdcStreamChangeSender(DataShard, pathId));
+            return Register(CreateCdcStreamChangeSender(DataShard, pathId, shardKeyRange));
         }
     }
 
     void RegisterChangeSender(const TPathId& pathId, TSender& sender) const {
         Y_DEBUG_ABORT_UNLESS(!sender.ActorId);
-        sender.ActorId = RegisterChangeSender(pathId, sender.UserTableId, sender.Type);
+        sender.ActorId = RegisterChangeSender(pathId, sender.UserTableId, sender.Type, sender.ShardKeyRange);
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
@@ -122,7 +124,7 @@ class TChangeSender: public TActor<TChangeSender> {
             {"senderType", msg.Type},
             {"pathId", msg.PathId});
 
-        auto& sender = AddChangeSender(msg.PathId, msg.UserTableId, msg.Type);
+        auto& sender = AddChangeSender(msg.PathId, msg.UserTableId, msg.Type, msg.ShardKeyRange);
         if (IsActive()) {
             RegisterChangeSender(msg.PathId, sender);
         }
@@ -280,11 +282,11 @@ public:
             const auto fullTableId = TTableId(self->GetPathOwnerId(), tableId);
 
             tableInfo->ForEachAsyncIndex([&](const auto& indexPathId, const auto&) {
-                AddChangeSender(indexPathId, fullTableId, ESenderType::AsyncIndex);
+                AddChangeSender(indexPathId, fullTableId, ESenderType::AsyncIndex, {});
             });
 
             for (const auto& [streamPathId, _] : tableInfo->CdcStreams) {
-                AddChangeSender(streamPathId, fullTableId, ESenderType::CdcStream);
+                AddChangeSender(streamPathId, fullTableId, ESenderType::CdcStream, tableInfo->Range);
             }
         }
     }

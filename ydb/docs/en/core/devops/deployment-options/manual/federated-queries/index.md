@@ -29,7 +29,7 @@ The following requirements must be met:
 
  {% endnote %}
 
-![{{ ydb-short-name }} FQ Installation](_images/ydb_fq_onprem.png "{{ ydb-short-name }} FQ Installation" =1024x)
+![{{ ydb-short-name }} FQ Installation](_images/ydb_fq_onprem.png "{{ ydb-short-name }} FQ Installation"){width=1024}
 
 {% note info %}
 

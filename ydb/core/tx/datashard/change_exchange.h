@@ -8,6 +8,10 @@
 
 #include <util/generic/vector.h>
 
+namespace NKikimrTxDataShard {
+    class TSplitMergeDescription;
+}
+
 namespace NKikimr::NDataShard {
 
 class TDataShard;
@@ -55,8 +59,10 @@ struct TEvChangeExchange {
         TTableId UserTableId;
         ESenderType Type;
         TPathId PathId;
+        TSerializedTableRange ShardKeyRange;
 
         explicit TEvAddSender(const TTableId& userTableId, ESenderType type, const TPathId& pathId);
+        explicit TEvAddSender(const TTableId& userTableId, const TPathId& streamPathId, const TSerializedTableRange& shardKeyRange);
         TString ToString() const override;
     };
 
@@ -73,6 +79,7 @@ struct TEvChangeExchange {
 }; // TEvChangeExchange
 
 IActor* CreateChangeSender(const TDataShard* self);
-IActor* CreateChangeExchangeSplit(const TDataShard* self, const TVector<ui64>& dstDataShards);
+IActor* CreateChangeExchangeSplit(const TDataShard* self, const TVector<ui64>& dstDataShards,
+    const NKikimrTxDataShard::TSplitMergeDescription& splitDescription);
 
 }

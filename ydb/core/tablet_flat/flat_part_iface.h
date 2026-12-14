@@ -74,6 +74,10 @@ namespace NTable {
         virtual TResult Locate(const TMemTable*, ui64 ref, ui32 tag) = 0;
         virtual TResult Locate(const TPart*, ui64 ref, ELargeObj lob) = 0;
         virtual const TSharedData* TryGetPage(const TPart* part, const TPageLocation& location, TGroupId groupId) = 0;
+        virtual const TSharedData*
+        TryGetPageById(const TPart* part, TPageId pageId, TGroupId groupId);
+        virtual const TSharedData*
+        TryGetIndexPageById(const TPart* part, TPageId pageId, TGroupId groupId);
 
         /**
          * Hook for cleaning up env on DB.RollbackChanges()

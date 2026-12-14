@@ -20,9 +20,7 @@ namespace NKikimr {
 namespace NTable {
 namespace NFwd {
 
-    inline bool IsIndexPage(EPage type) noexcept {
-        return type == EPage::FlatIndex || type == EPage::BTreeIndex || type == EPage::BTreeIndexV2;
-    }
+    using NPage::IsIndexPage;
 
     using TPageOffset = NPage::TPageOffset;
     using IPageCollection = NPageCollection::IPageCollection;

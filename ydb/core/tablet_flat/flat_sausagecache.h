@@ -12,18 +12,15 @@ using namespace NSharedCache;
 
 class TPrivatePageCache {
 public:
-    // TODO: provide a way to get TSharedData from used TSharedPageRef directly
     struct TPinnedPage {
         TSharedPageRef SharedBody;
         TSharedData PinnedBody;
 
         explicit TPinnedPage(TSharedPageRef sharedBody)
             : SharedBody(std::move(sharedBody))
-            , PinnedBody(TPinnedPageRef(SharedBody).GetData())
+            , PinnedBody(TPinnedPageRef::SnapshotData(SharedBody))
         {}
     };
-
-    struct TPageCollection;
 
     struct TStats {
         ui64 PageCollections = 0;
@@ -36,26 +33,18 @@ public:
         const TPageOffset Offset;
         const size_t Size;
         const TSharedPageRef SharedBody;
-        const TPageCollection* const PageCollection;
 
-        TPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody, TPageCollection* pageCollection);
-
-        bool IsSticky() const noexcept {
-            // Note: because this method doesn't use TPage flags
-            // it may be called from multiple threads later
-            // also it doesn't affect offloading, only touched memory counting
-            return PageCollection->IsStickyPage(Offset);
-        }
+        TPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody);
     };
 
     struct TPageCollection : public TThrRefBase {
-        TPage* FindPage(TPageId pageId) const noexcept {
+        const TPage* FindPage(TPageId pageId) const noexcept {
             return FindPage(PageCollection->GetLocation(pageId).Offset);
         }
 
-        TPage* FindPage(NTable::NPage::TPageOffset offset) const noexcept {
+        const TPage* FindPage(NTable::NPage::TPageOffset offset) const noexcept {
             auto it = PageMap.find(offset);
-            return it != PageMap.end() ? it->Get() : nullptr;
+            return it != PageMap.end() ? &*it : nullptr;
         }
 
         EPage GetPageType(TPageId pageId) const noexcept {
@@ -86,8 +75,13 @@ public:
         // Otherwise stat counters would be out of sync
 
         bool AddPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody) {
-            return PageMap.emplace(MakeHolder<TPage>(
-                offset, size, std::move(sharedBody), this)).second;
+            TPageMap::insert_ctx ctx;
+            if (PageMap.find(offset, ctx) != PageMap.end()) {
+                Y_ENSURE(sharedBody);
+                return false;
+            }
+            PageMap.emplace_direct(ctx, offset, size, std::move(sharedBody));
+            return true;
         }
 
         bool AddStickyPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody) {
@@ -99,7 +93,9 @@ public:
         bool DropPage(NTable::NPage::TPageOffset offset, ui64 *size = nullptr) {
             auto it = PageMap.find(offset);
             if (it == PageMap.end()) return false;
-            if (size) *size = it->Get()->Size;
+            if (size) {
+                *size = it->Size;
+            }
             PageMap.erase(it);
             return true;
         }
@@ -125,18 +121,29 @@ public:
 
     private:
         struct TPageByOffsetHash {
-            size_t operator()(const THolder<TPage>& page) const { return THash<TPageOffset>()(page->Offset); }
-            size_t operator()(TPageOffset offset) const { return THash<TPageOffset>()(offset); }
+            size_t operator()(const TPage& page) const noexcept {
+                return (*this)(page.Offset);
+            }
+
+            size_t operator()(TPageOffset offset) const noexcept {
+                return THash<TPageOffset>()(offset);
+            }
         };
 
         struct TPageByOffsetEq {
-            bool operator()(const THolder<TPage>& a, const THolder<TPage>& b) const { return a->Offset == b->Offset; }
-            bool operator()(const THolder<TPage>& a, TPageOffset b) const { return a->Offset == b; }
-            bool operator()(TPageOffset a, const THolder<TPage>& b) const { return a == b->Offset; }
+            bool operator()(const TPage& a, const TPage& b) const noexcept {
+                return (*this)(a, b.Offset);
+            }
+
+            bool operator()(const TPage& page, TPageOffset offset) const noexcept {
+                return page.Offset == offset;
+            }
         };
 
+        using TPageMap = THashSet<TPage, TPageByOffsetHash, TPageByOffsetEq>;
+
         // all pages in PageMap have valid unused shared body
-        THashSet<THolder<TPage>, TPageByOffsetHash, TPageByOffsetEq> PageMap;
+        TPageMap PageMap;
 
         // storing sticky pages used refs guarantees that they won't be offload from Shared Cache
         THashMap<TPageOffset, TSharedPageRef> StickyPages;

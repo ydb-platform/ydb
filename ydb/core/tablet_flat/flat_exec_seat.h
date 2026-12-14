@@ -24,6 +24,8 @@ namespace NTabletFlatExecutor {
     };
 
     struct TSeat : public TIntrusiveListItem<TSeat> {
+        using TPinnedPageMap = THashMap<TPageOffset, TPrivatePageCache::TPinnedPage>;
+
         TSeat(const TSeat&) = delete;
 
         TSeat(ui64 uniqId, TAutoPtr<ITransaction> self)
@@ -66,12 +68,27 @@ namespace NTabletFlatExecutor {
             return Self->TxSpan.GetTraceId();
         }
 
+        TPinnedPageMap& GetPinnedCollection(const TLogoBlobID& id) {
+            if (!LastPinnedCollection || LastPinnedCollection->first != id) {
+                LastPinnedCollection = &*Pinned.try_emplace(id).first;
+            }
+            return LastPinnedCollection->second;
+        }
+
+        void ResetPinnedCollectionHint() noexcept {
+            LastPinnedCollection = nullptr;
+        }
+
+        void ClearPins() {
+            ResetPinnedCollectionHint();
+            Pinned.clear();
+        }
+
         const ui64 UniqID;
         const TAutoPtr<ITransaction> Self;
         const TTxType TxType;
         NWilson::TSpan WaitingSpan;
         ui64 Retries = 0;
-        THashMap<TLogoBlobID, THashMap<TPageOffset, TPrivatePageCache::TPinnedPage>> Pinned;
 
         THPTimer LatencyTimer;
         THPTimer CommitTimer;
@@ -98,6 +115,13 @@ namespace NTabletFlatExecutor {
         ETerminationReason TerminationReason = ETerminationReason::None;
 
         TSeat *NextCommitTx = nullptr;
+
+    private:
+        using TPinnedCollections = THashMap<TLogoBlobID, TPinnedPageMap>;
+
+        TPinnedCollections Pinned;
+        // THashMap keeps node addresses stable across rehashes
+        TPinnedCollections::value_type* LastPinnedCollection = nullptr;
     };
 
 

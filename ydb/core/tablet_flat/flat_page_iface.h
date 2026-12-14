@@ -161,6 +161,10 @@ namespace NPage {
         return type == EPage::DataPage || type == EPage::BTreeIndexV2;
     }
 
+    constexpr bool IsIndexPage(EPage type) noexcept {
+        return type == EPage::FlatIndex || type == EPage::BTreeIndex || type == EPage::BTreeIndexV2;
+    }
+
     struct TPageLocation {
         TPageOffset Offset;
         ui64 Size = 0;
@@ -215,30 +219,6 @@ namespace NPage {
         loc.Describe(out);
         return out;
     }
-
-}
-
-}
-
-}
-
-/** Hash specialization for TPageOffset — uses the same bit mixing */
-template<>
-struct THash<NKikimr::NTable::NPage::TPageOffset> {
-    size_t operator()(NKikimr::NTable::NPage::TPageOffset offset) const noexcept {
-        ui64 raw = static_cast<ui64>(offset);
-        raw ^= raw >> 33;
-        raw *= 0xff51afd7ed558ccdULL;
-        raw ^= raw >> 33;
-        raw *= 0xc4ceb9fe1a85ec53ULL;
-        raw ^= raw >> 33;
-        return static_cast<size_t>(raw);
-    }
-};
-
-namespace NKikimr {
-namespace NTable {
-namespace NPage {
 
     enum class ECodec : ui8 {
         Plain   = 0,    /* Keep data in page as-is  */

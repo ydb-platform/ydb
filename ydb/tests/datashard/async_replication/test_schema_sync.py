@@ -2,7 +2,6 @@ import json
 import logging
 import time
 import urllib.request
-from datetime import datetime, timezone
 
 import pytest
 import yatest.common
@@ -18,18 +17,6 @@ logger = logging.getLogger(__name__)
 POLL_INTERVAL_SECONDS = 1
 TIMEOUT = 120
 NO_RETRY = ydb.RetrySettings(max_retries=0)
-
-
-def parse_timestamp(value):
-    if not value:
-        return None
-    value = value.rstrip("Z")
-    if "." in value:
-        head, frac = value.split(".")
-        value = f"{head}.{frac[:6].ljust(6, '0')}"
-    else:
-        value += ".000000"
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
 
 
 class SchemaSyncTestBase(MulticlusterTestBase):
@@ -168,6 +155,46 @@ class SchemaSyncTestBase(MulticlusterTestBase):
         except ydb.SchemeError:
             return False
 
+    def wait_unchanged(self, field, seconds):
+        last = None
+        since = None
+
+        def check():
+            nonlocal last, since
+            value = self.schema_sync().get(field)
+            now = time.time()
+            if since is None or value != last:
+                last, since = value, now
+                return False
+            return now - since >= seconds
+        assert wait_for(check, timeout_seconds=TIMEOUT, step_seconds=0.5, multiply=1), self.describe()
+
+    def set_state(self, state, expected):
+        self.dst.query(f"ALTER ASYNC REPLICATION `{self.replication}` SET (STATE = '{state}')")
+        assert wait_for(lambda: expected in self.describe(), timeout_seconds=TIMEOUT), self.describe()
+
+    def pause(self):
+        self.set_state("PAUSED", "paused")
+        # A round polled before the pause may still apply.
+        self.wait_unchanged("last_round_time", 3 * POLL_INTERVAL_SECONDS)
+
+    def resume(self):
+        self.set_state("STANDBY", "running")
+
+    def wait_replaced(self, rel):
+        lines = []
+
+        def check():
+            nonlocal lines
+            with open(self.clusters[1].nodes[1].ydbd_log_file_path, errors="replace") as f:
+                lines = [line for line in f if "Schema object drop path" in line and f"srcPath={self.src_dir}/{rel}" in line]
+            return lines
+        assert wait_for(check, timeout_seconds=TIMEOUT), f"No drop decision for {rel}"
+        assert all("was re-created" in line for line in lines), lines
+
+    def item_ids(self, desc=None):
+        return {i["id"] for i in (desc or self.describe()).get("items", [])}
+
     def mon_url(self, cluster):
         node = cluster.nodes[1]
         return f"http://{node.host}:{node.mon_port}"
@@ -269,10 +296,13 @@ class TestSchemaSync(SchemaSyncTestBase):
         self.upsert("t", range(1, 11), "old")
         self.wait_dst_rows("t", self.expected(range(1, 11), "old"))
 
-        # Same DDL, faster than a poll interval: only the creation transaction differs.
+        old_ids = self.item_ids()
+        # No round may see the path absent: the next one must find the replacement by identity.
+        self.pause()
         self.src.query(f"DROP TABLE `{self.src_dir}/t`")
         self.create_table("t")
         self.upsert("t", range(100, 106), "new")
+        self.resume()
 
         self.wait_dst_rows("t", self.expected(range(100, 106), "new"))
         self.upsert("t", [106], "new")
@@ -283,7 +313,9 @@ class TestSchemaSync(SchemaSyncTestBase):
             return "running" in desc and int(desc["schema_sync"].get("object_count", 0)) == 1 \
                 and not desc["schema_sync"].get("objects") and len(desc.get("items", [])) == 1
         assert wait_for(settled, timeout_seconds=TIMEOUT), self.describe()
-        self.assert_healthy()
+        desc = self.assert_healthy()
+        assert not self.item_ids(desc) & old_ids, (old_ids, desc)
+        self.wait_replaced("t")
 
     def controller_id(self):
         desc = json.loads(self.http_get(
@@ -293,39 +325,71 @@ class TestSchemaSync(SchemaSyncTestBase):
     def restart_tablet(self, tablet_id):
         self.http_get(f"{self.mon_url(self.clusters[1])}/tablets?RestartTabletID={tablet_id}")
 
+    def tablet_generation(self, tablet_id):
+        info = json.loads(self.http_get(
+            f"{self.mon_url(self.clusters[1])}/viewer/json/tabletinfo?enums=true&filter=(TabletId={tablet_id})"))
+        active = [int(t["Generation"]) for t in info.get("TabletStateInfo", []) if t.get("State") == "Active"]
+        return max(active) if active else None
+
+    def fill(self, rel, rows, tag, batch=50000):
+        for lo in range(1, rows + 1, batch):
+            hi = min(lo + batch, rows + 1)
+            self.src.query(f"""
+                $rows = ListMap(ListFromRange({lo}ul, {hi}ul), ($k) -> (AsStruct(
+                    $k AS key, '{tag}'u || Unwrap(CAST($k AS Utf8)) AS value)));
+                UPSERT INTO `{self.src_dir}/{rel}` SELECT * FROM AS_TABLE($rows);
+            """)
+
+    def dst_summary(self, rel, tag):
+        try:
+            rows = self.dst.query(f"""
+                SELECT COUNT(*) AS c, COUNT_IF(value = '{tag}'u || Unwrap(CAST(key AS Utf8))) AS ok
+                FROM `{self.dst_dir}/{rel}`
+            """, retry_settings=NO_RETRY)
+        except ydb.Error as e:
+            logger.info("summary %s: %s", rel, e)
+            return None
+        return (rows[0].c, rows[0].ok)
+
     def test_restart_during_join(self):
+        rows = 100000
         self.create_replication()
         self.wait_initial_round()
         controller = self.controller_id()
 
-        tables = [f"t{i}" for i in range(5)]
+        tables = [f"t{i}" for i in range(3)]
         for t in tables:
             self.src.query(f"""
                 CREATE TABLE `{self.src_dir}/{t}` (key Uint64, value Utf8, PRIMARY KEY (key))
                 WITH (UNIFORM_PARTITIONS = 8)
             """)
-            self.upsert(t, range(1, 21), t)
+            self.fill(t, rows, t)
 
-        # Restart the controller as each destination table appears, while its create may be in flight.
-        restarts = 0
-        restarted = set()
-        deadline = time.time() + TIMEOUT
-        while len(restarted) < len(tables) and time.time() < deadline:
-            for t in tables:
-                if t not in restarted and self.dst_exists(t):
-                    self.restart_tablet(controller)
-                    restarts += 1
-                    restarted.add(t)
-            time.sleep(0.05)
-        logger.info("controller restarts: %d", restarts)
-        assert restarts > 0
+        # Hold the joins: once a round has created the targets, PAUSE stops them before their initial scans finish.
+        assert wait_for(lambda: len(self.describe().get("items", [])) == len(tables), timeout_seconds=TIMEOUT), \
+            self.describe()
+        self.set_state("PAUSED", "paused")
+        held = {t: self.dst_summary(t, t) for t in tables}
+        logger.info("held joins: %s", held)
+        assert all(h is None or h[0] < rows for h in held.values()), held
 
+        generation = self.tablet_generation(controller)
+        assert generation is not None
+        self.restart_tablet(controller)
+        assert wait_for(lambda: (self.tablet_generation(controller) or 0) > generation, timeout_seconds=TIMEOUT), \
+            f"Controller {controller} was not restarted from generation {generation}"
+        assert wait_for(lambda: "paused" in self.describe(), timeout_seconds=TIMEOUT), self.describe()
+        assert {t: self.dst_summary(t, t) for t in tables} == held
+
+        self.resume()
         for t in tables:
-            self.wait_dst_rows(t, self.expected(range(1, 21), t))
+            assert wait_for(lambda: self.dst_summary(t, t) == (rows, rows), timeout_seconds=TIMEOUT), \
+                (t, self.dst_summary(t, t))
         for t in tables:
-            self.upsert(t, [100], t)
+            self.upsert(t, [rows + 1], t)
         for t in tables:
-            self.wait_dst_rows(t, self.expected(list(range(1, 21)) + [100], t))
+            assert wait_for(lambda: self.dst_summary(t, t) == (rows + 1, rows + 1), timeout_seconds=TIMEOUT), \
+                (t, self.dst_summary(t, t))
 
         desc = self.assert_healthy()
         assert int(desc["schema_sync"]["object_count"]) == len(tables), desc
@@ -375,6 +439,13 @@ class TestSchemaSyncIdleRound(SchemaSyncTestBase):
                 result[labels["request"]] = sensor.get("value", 0)
         return result
 
+    def last_round_time(self):
+        desc = json.loads(self.http_get(
+            f"{self.mon_url(self.clusters[1])}/viewer/describe_replication?database={self.database}&path={self.replication}"))
+        state = desc.get("schema_sync") or desc.get("schemaSync")
+        assert state, desc
+        return state.get("last_round_time") or state.get("lastRoundTime")
+
     def test_idle_round_makes_one_call(self):
         self.create_replication()
         self.wait_initial_round()
@@ -383,43 +454,44 @@ class TestSchemaSyncIdleRound(SchemaSyncTestBase):
         self.wait_dst_rows("t", self.expected(range(1, 6), "x"))
 
         # The controller's own changefeed and initial scan move the version for a while.
-        last_walk = None
-        stable_since = None
+        self.wait_unchanged("last_walk_time", 5 * POLL_INTERVAL_SECONDS)
 
-        def idle():
-            nonlocal last_walk, stable_since
-            walk = self.schema_sync().get("last_walk_time")
-            now = time.time()
-            if walk != last_walk:
-                last_walk, stable_since = walk, now
-                return False
-            return now - stable_since >= 5 * POLL_INTERVAL_SECONDS
-        assert wait_for(idle, timeout_seconds=TIMEOUT, step_seconds=0.5, multiply=1), self.describe()
-
+        # Sample faster than rounds can follow each other, so every completed round is seen.
         before_state = self.schema_sync()
+        rounds = [self.last_round_time()]
         before = self.grpc_counters()
-        rounds = set()
-        deadline = time.time() + self.IDLE_SECONDS
+        max_span = 0
+        prev_start = time.time()
+        deadline = prev_start + self.IDLE_SECONDS
         while time.time() < deadline:
-            rounds.add(self.schema_sync().get("last_round_time"))
-            time.sleep(0.3)
-        after_state = self.schema_sync()
+            start = time.time()
+            value = self.last_round_time()
+            max_span = max(max_span, time.time() - prev_start)
+            prev_start = start
+            if value != rounds[-1]:
+                rounds.append(value)
+            time.sleep(0.05)
         after = self.grpc_counters()
+        value = self.last_round_time()
+        if value != rounds[-1]:
+            rounds.append(value)
+        after_state = self.schema_sync()
+        completed = len(rounds) - 1
 
         delta = {k: after.get(k, 0) - before.get(k, 0) for k in set(before) | set(after)}
         delta = {k: v for k, v in delta.items() if v}
-        logger.info("idle window %ds: rounds seen %d, last_round %s -> %s, last_walk %s -> %s, grpc delta %s",
-                    self.IDLE_SECONDS, len(rounds), before_state.get("last_round_time"), after_state.get("last_round_time"),
+        logger.info("idle window %ds: rounds completed %d, max sample span %.3fs, rounds %s, last_walk %s -> %s, grpc delta %s",
+                    self.IDLE_SECONDS, completed, max_span, rounds,
                     before_state.get("last_walk_time"), after_state.get("last_walk_time"), delta)
 
+        assert max_span < POLL_INTERVAL_SECONDS, f"Sampling too slow to see every round: {max_span:.3f}s"
         assert after_state.get("last_walk_time") == before_state.get("last_walk_time"), (before_state, after_state)
-        assert parse_timestamp(after_state["last_round_time"]) > parse_timestamp(before_state["last_round_time"])
-        assert len(rounds) >= self.IDLE_SECONDS // (2 * POLL_INTERVAL_SECONDS), rounds
+        assert completed >= self.IDLE_SECONDS // (2 * POLL_INTERVAL_SECONDS), rounds
         assert before, "No grpc request counters on the source"
         assert delta.get("ListDirectory", 0) == 0, delta
         assert delta.get("DescribeTable", 0) == 0, delta
-        assert delta.get("DescribePath", 0) >= len(rounds) - 1, (delta, len(rounds))
-        assert delta.get("DescribePath", 0) <= 2 * (self.IDLE_SECONDS // POLL_INTERVAL_SECONDS + 2), delta
+        # One call per completed round; at most one round straddles each sampling boundary.
+        assert completed - 1 <= delta.get("DescribePath", 0) <= completed + 1, (delta, completed)
         self.assert_healthy()
 
 
@@ -525,16 +597,22 @@ class TestSchemaSyncTopics(SchemaSyncTestBase):
         self.write("q", self.messages("old", 5))
         self.wait_dst_offsets("q", [5])
 
+        old_ids = self.item_ids()
+        # No round may see the path absent: the next one must find the replacement by identity.
+        self.pause()
         self.src.driver.topic_client.drop_topic(f"{self.src_dir}/q")
         self.create_topic("q")
         new = self.messages("new", 3)
         self.write("q", new)
+        self.resume()
 
         self.wait_mirrored("q", {0: new})
         more = self.messages("more", 2)
         self.write("q", more)
         self.wait_mirrored("q", {0: new + more})
-        self.wait_settled(1)
+        desc = self.wait_settled(1)
+        assert not self.item_ids(desc) & old_ids, (old_ids, desc)
+        self.wait_replaced("q")
 
     def test_partition_increase(self):
         self.create_replication()

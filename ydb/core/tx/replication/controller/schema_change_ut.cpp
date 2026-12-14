@@ -625,7 +625,8 @@ TReplicationTestInfo StartReplication(
         bool globalConsistency = false, bool withIndex = false,
         NKikimrSchemeOp::EIndexType indexType = NKikimrSchemeOp::EIndexTypeGlobal, bool mockService = true,
         TMaybe<bool> initialScan = Nothing(),
-        std::shared_ptr<std::atomic<ui32>> workerStarts = {})
+        std::shared_ptr<std::atomic<ui32>> workerStarts = {},
+        bool twinDestinations = false)
 {
     NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
         .DiscoveryEndpoint(env.GetEndpoint())
@@ -663,6 +664,9 @@ TReplicationTestInfo StartReplication(
     TVector<TString> targets(::Reserve(targetCount));
     for (int i = 1; i <= targetCount; ++i) {
         targets.push_back(Sprintf("`/Root/table%i` AS `/Root/replica%i`", i, i));
+        if (twinDestinations) {
+            targets.push_back(Sprintf("`/Root/table%i` AS `/Root/twin%i`", i, i));
+        }
     }
 
     TVector<TString> params = {Sprintf(R"(CONNECTION_STRING = "grpc://%s/?database=/Root")", env.GetEndpoint().c_str())};
@@ -4832,6 +4836,72 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
         UNIT_ASSERT(stopped.contains(other));
         UNIT_ASSERT(stopped.contains(failedSibling));
+    }
+
+    Y_UNIT_TEST(ShouldStopOnlyFailedDestinationWhenIndexedSourceHasTwoDestinationsWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true, NKikimrSchemeOp::EIndexTypeGlobal,
+            true, Nothing(), {}, true);
+        THashMap<ui64, TWorkerId> runs;
+        for (ui32 i = 0; i < 4; ++i) {
+            const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+            const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            runs.emplace(worker.TargetId(), worker);
+        }
+        THashMap<TString, TWorkerId> workers;
+        for (const auto& target : DescribeReplication(env, info)->Get()->Record.GetTargets()) {
+            workers.emplace(target.GetDstPath(), runs.at(target.GetId()));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(workers.size(), 4);
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(
+            workers.at("/Root/replica1/by_value/indexImplTable"),
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(
+            env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(stop);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), workers.at("/Root/replica1"));
+        UNIT_ASSERT(!env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(5)));
+    }
+
+    Y_UNIT_TEST(ShouldNotStopIndexedTableWorkersAgainWhenFailedTargetFailsAgainWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        std::optional<TWorkerId> index;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+            if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+                index = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            }
+        }
+        UNIT_ASSERT(index);
+        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, *index);
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(*index,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT(env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)));
+        }
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(sibling,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        UNIT_ASSERT(!env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(5)));
     }
 
     Y_UNIT_TEST(IndexRetryPolicySurvivesControllerRestartAndFlagChange) {

@@ -1,8 +1,51 @@
 #include "controller_impl.h"
 
+#include <ydb/core/base/path.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+std::optional<std::pair<TString, TString>> ResolveTablePaths(const TReplication::ITarget& target) {
+    switch (target.GetKind()) {
+    case TReplication::ETargetKind::Table:
+        return std::make_pair(CanonizePath(target.GetSrcPath()), CanonizePath(target.GetDstPath()));
+    case TReplication::ETargetKind::IndexTable:
+        return std::make_pair(
+            CanonizePath(TString(ExtractParent(target.GetSrcIndexPath()))),
+            CanonizePath(TString(ExtractParent(TString(ExtractParent(target.GetDstPath()))))));
+    default:
+        return std::nullopt;
+    }
+}
+
+TVector<TWorkerId> CollectIndexedTableWorkers(const TReplication& replication, const TReplication::ITarget& failed) {
+    TVector<TWorkerId> workers;
+    const auto table = ResolveTablePaths(failed);
+    if (!table) {
+        return workers;
+    }
+
+    bool indexed = false;
+    for (const auto* target : replication.GetTargets()) {
+        if (ResolveTablePaths(*target) != table) {
+            continue;
+        }
+        indexed |= target->GetKind() == TReplication::ETargetKind::IndexTable;
+        for (const auto wid : target->GetWorkers()) {
+            workers.emplace_back(replication.GetId(), target->GetId(), wid);
+        }
+    }
+
+    if (!indexed) {
+        workers.clear();
+    }
+    return workers;
+}
+
+}
 
 class TController::TTxWorkerError: public TTxBase {
     const TWorkerId WorkerId;
@@ -15,7 +58,7 @@ class TController::TTxWorkerError: public TTxBase {
     bool HoldWorker = false;
     static constexpr TDuration HeldRecheckDelay = TDuration::Seconds(5);
     bool StopReplicationWorkers = false;
-    THashSet<ui64> IndexedTableTargets;
+    TVector<TWorkerId> IndexedTableWorkers;
 
 public:
     explicit TTxWorkerError(TController* self, const TWorkerId& id, const TString& error, bool sourceOffsetMismatch, TMaybe<ui64> sourceCommittedOffset)
@@ -119,20 +162,10 @@ public:
             {"error", Error});
 
         StopReplicationWorkers = replication->GetConfig().HasTransferSpecific();
-        const auto* table = target->GetKind() == TReplication::ETargetKind::IndexTable
-            ? replication->FindBaseTableTarget(*target)
-            : target;
-        if (table && table->GetKind() == TReplication::ETargetKind::Table
+        if (target->GetDstState() != TReplication::EDstState::Error
             && !replication->GetConfig().GetConsistencySettings().HasGlobal())
         {
-            for (const auto* sibling : replication->GetTargets()) {
-                if (replication->FindBaseTableTarget(*sibling) == table) {
-                    IndexedTableTargets.insert(sibling->GetId());
-                }
-            }
-            if (IndexedTableTargets) {
-                IndexedTableTargets.insert(table->GetId());
-            }
+            IndexedTableWorkers = CollectIndexedTableWorkers(*replication, *target);
         }
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
@@ -208,14 +241,13 @@ public:
             Self->ScheduleProcessQueues();
         }
 
-        if (IndexedTableTargets) {
-            for (const auto& [id, worker] : Self->Workers) {
-                if (id == WorkerId || id.ReplicationId() != WorkerId.ReplicationId()
-                    || !IndexedTableTargets.contains(id.TargetId()) || !worker.HasSession())
-                {
+        if (IndexedTableWorkers) {
+            for (const auto& id : IndexedTableWorkers) {
+                const auto* worker = Self->Workers.FindPtr(id);
+                if (id == WorkerId || !worker || !worker->HasSession()) {
                     continue;
                 }
-                Self->StopQueue.emplace(id, worker.GetSession());
+                Self->StopQueue.emplace(id, worker->GetSession());
             }
             Self->ScheduleProcessQueues();
         }

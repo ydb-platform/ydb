@@ -4029,10 +4029,19 @@ void KqpRm::SchedulerConcurrentChannels() {
             }, 0, 10, NPar::TLocalExecutor::WAIT_COMPLETE | NPar::TLocalExecutor::MED_PRIORITY);
 
             UNIT_ASSERT_GT(failedAllocations.load(), 0);
-            // every grant of the channel quota manager is taken from the scheduler by the query quota manager
+            // every grant of the channel quota manager is taken from the scheduler by the query quota manager,
+            // and multi-step FreeQuota drains all excess steps back down to the 10-step cache threshold (160)
             UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), scheduler->GetTotalMemoryUsage());
-            UNIT_ASSERT_LE(scheduler->GetTotalMemoryUsage(), QUERY_MEMORY_LIMIT);
+            UNIT_ASSERT_LE(scheduler->GetTotalMemoryUsage(), 160u);
+            UNIT_ASSERT_LE(scheduler->GetTotalMemoryDemand(), 160u);
             UNIT_ASSERT_GT(query->GetMaxMemorySize(), 0);
+
+            if (qm->AllocateQuota(320, /* isOptional = */ true)) {
+                UNIT_ASSERT_GT(scheduler->GetTotalMemoryUsage(), 160u);
+                qm->FreeQuota(320);
+                UNIT_ASSERT_LE(scheduler->GetTotalMemoryUsage(), 160u);
+                UNIT_ASSERT_LE(scheduler->GetTotalMemoryDemand(), 160u);
+            }
 
             // the channel quota manager exposes the availability of the scheduler memory plus its prepaid quota,
             // DQ channels 2.0 propagate a negative value to the senders as back pressure

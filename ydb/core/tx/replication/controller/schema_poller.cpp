@@ -263,7 +263,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             case NYdb::NScheme::ESchemeEntryType::Topic:
             case NYdb::NScheme::ESchemeEntryType::PqGroup: {
-                if (!Request.FollowTopics) {
+                if (!Request.FollowTopics
+                    || (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))))
+                {
                     Result->NotReplicated.push_back(src);
                     break;
                 }

@@ -204,6 +204,11 @@ private:
         {
             return;
         }
+        if (target->GetDstState() == TReplication::EDstState::Creating) {
+            // Stopping the create could leave a proposed mirror topic that no target refers to.
+            WalkAgain = true;
+            return;
+        }
         const auto rid = Replication->GetId();
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(TStringBuilder() << "Source topic cannot be followed: " << reason);

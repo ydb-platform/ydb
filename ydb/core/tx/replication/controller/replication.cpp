@@ -221,6 +221,7 @@ class TReplication::TImpl: public TLagProvider {
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
+        request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
             == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {

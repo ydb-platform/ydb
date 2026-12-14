@@ -4119,9 +4119,12 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
               Even if UpdateFairShare() runs before q2 allocates, q2 receives its fair share (not 0).
             - Handoff (m2.IncreaseDemand + initialMemory.reset()) transfers demand without double-counting or a zero dip,
               and subsequent IncreaseDemand() calls (e.g. channel steps) never clobber another wave's startup guard.
-            - Same-pool saturation: executer registers q3 with 0 -> tick zeros share -> node_service registers with
-              initialMemoryDemand=200, refreshing the zero snapshot; cancelling that wave destroys its guard and leaves
-              zero leaked demand while the executer registration remains alive.
+            - Same-pool and cross-pool cold start after an idle UpdateFairShare() (local executer -> planner flow):
+              a query registered with 0 demand keeps its weighted MemoryStartShare on NDynamic::TQuery::MemoryFairShare
+              across UpdateFairShare() ticks so local task allocation succeeds without re-registration, while keeping
+              its attached snapshot and zero snapshot MemoryFairShare until it actually demands or uses memory.
+            - Re-registering with initialMemoryDemand (node_service flow) reserves demand for subsequent ticks;
+              cancelling that wave destroys its guard and leaves zero leaked demand while executer remains alive.
             - Overlapping and sequential multi-wave guards accumulate and release demand additively via RAII.
         */
         auto scheduler = MakeScheduler(1'000);
@@ -4158,25 +4161,47 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         m2.DecreaseDemand(250);
         UNIT_ASSERT(scheduler->RemoveQuery(2));
 
-        // Same-pool saturation + executer(0) -> tick -> node_service(200) re-registration race.
+        // Cross-pool local planner flow: qLocal registers in idle p1 with 0 demand while p0 saturates all 1000,
+        // survives UpdateFairShare() (snapshot MemoryFairShare == 0), and still allocates via MemoryStartShare (500).
+        auto qLocal = scheduler->AddOrUpdateQuery("db1", "p1", 30);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(qLocal->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(qLocal->MemoryFairShare.load(), 500);
+        {
+            TSchedulableMemory mLocal(qLocal);
+            UNIT_ASSERT(mLocal.TryIncreaseUsage(100));
+            mLocal.DecreaseUsage(100);
+        }
+        UNIT_ASSERT(scheduler->RemoveQuery(30));
+
+        // Same-pool saturation + executer(0) -> tick -> local or node_service allocation.
         scheduler->AddOrUpdatePool("db1", "p0", {.MemoryLimit = 600});
         m1.DecreaseDemand(400);
         scheduler->UpdateFairShare();
 
         auto q3 = scheduler->AddOrUpdateQuery("db1", "p0", 3);
         scheduler->UpdateFairShare();
+        UNIT_ASSERT(!q3->GetSnapshot()->IsDetached());
         UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryStartShare, 300);
+        UNIT_ASSERT_VALUES_EQUAL(q3->MemoryFairShare.load(), 300);
 
-        // Second registration (node_service) brings initialMemoryDemand=200 and refreshes the zero snapshot.
+        // Local planner flow: q3 can allocate mandatory startup memory directly without re-registering.
+        TSchedulableMemory m3(q3);
+        UNIT_ASSERT(m3.TryIncreaseUsage(50));
+        m3.DecreaseUsage(50);
+
+        // Second registration (node_service) brings initialMemoryDemand=200 while keeping the attached snapshot.
         auto [q3Wave, init3] = scheduler->AddOrUpdateQuery("db1", "p0", 3, /* initialMemoryDemand = */ 200);
         UNIT_ASSERT_EQUAL(q3Wave, q3);
+        UNIT_ASSERT(!q3->GetSnapshot()->IsDetached());
         UNIT_ASSERT_VALUES_EQUAL(q3->MemoryDemand.load(), 200);
-        UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryFairShare, 600);
+        UNIT_ASSERT_VALUES_EQUAL(q3->MemoryFairShare.load(), 300);
 
         // Even if another tick fires before AllocateTasks(), q3 keeps its fair share (200) inside p0.
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(q3->GetSnapshot()->MemoryFairShare, 200);
-        TSchedulableMemory m3(q3);
+        UNIT_ASSERT_VALUES_EQUAL(q3->MemoryFairShare.load(), 200);
         UNIT_ASSERT(m3.TryIncreaseUsage(50));
         m3.DecreaseUsage(50);
 

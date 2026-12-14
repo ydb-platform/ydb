@@ -239,10 +239,7 @@ std::pair<TQueryPtr, TSchedulableMemoryPtr> TComputeScheduler::AddOrUpdateQuery(
     if (const auto snapshot = Root->GetSnapshot()) {
         if (const auto databaseSnapshot = snapshot->GetDatabase(databaseId)) {
             if (const auto poolSnapshot = databaseSnapshot->GetPool(poolId)) {
-                const auto querySnapshot = query->GetSnapshot();
-                if (MemoryEnabled && (!querySnapshot
-                    || (initialMemoryDemand > 0 && querySnapshot->MemoryFairShare == 0 && query->MemoryUsage == 0)))
-                {
+                if (MemoryEnabled && !query->GetSnapshot()) {
                     query->CreateSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
                 }
                 return {query, std::move(initialMemory)};

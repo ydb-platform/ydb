@@ -387,6 +387,7 @@ struct TBackup {
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->PersistBackupSettings(db, pathId, table->BackupSettings);
 
+        // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
         if (tx.GetBackup().GetComputeTableChecksum()) {
             const auto backupTxId = context.SS->PathsById.at(pathId)->LastTxId;
             const auto [exportId, itemIdx] = context.SS->TxIdToExport.at(backupTxId);

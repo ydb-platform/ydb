@@ -212,7 +212,9 @@ class TController::TTxInit: public TTxBase {
             TVector<TString> notReplicatedIndexes;
             StringSplitter(rowset.GetValueOrDefault<Schema::Targets::NotReplicatedIndexes>(TString()))
                 .Split('/').SkipEmpty().Collect(&notReplicatedIndexes);
-            target->SetNotReplicatedIndexes(notReplicatedIndexes);
+            const auto* object = kind == TReplication::ETargetKind::Table
+                ? Self->FindSchemaObject(*replication, *target) : nullptr;
+            target->SetNotReplicatedIndexes(object ? object->NotReplicatedIndexes : notReplicatedIndexes);
             const auto indexBuild = rowset.GetValueOrDefault<Schema::Targets::IndexBuild>(TString());
             if (indexBuild) {
                 target->SetIndexBuild(true);

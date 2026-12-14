@@ -8,6 +8,7 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/generic/array_ref.h>
+#include <util/generic/maybe.h>
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
 
@@ -32,26 +33,74 @@ struct TTopicYmqActionCounters {
     ::NMonitoring::THistogramPtr Duration;
 };
 
+// The YMQ queue leader writes the same queue sensors while the queue migrates to the topic, so each writer changes the sensor only by its own contribution.
+class TShadowCounter {
+public:
+    TShadowCounter() = default;
+    explicit TShadowCounter(::NMonitoring::TDynamicCounters::TCounterPtr counter);
+
+    void Set(i64 value);
+    explicit operator bool() const {
+        return Counter_ != nullptr;
+    }
+
+private:
+    ::NMonitoring::TDynamicCounters::TCounterPtr Counter_;
+    i64 Written_ = 0;
+};
+
+// The YMQ queue leader collects into the same histograms while it serves messages from tables, so each update collects only the growth of the topic values.
+class TShadowHistogram {
+public:
+    TShadowHistogram() = default;
+    explicit TShadowHistogram(::NMonitoring::THistogramPtr histogram);
+
+    void Set(TConstArrayRef<ui64> values, const ::NMonitoring::TBucketBounds& bounds);
+    explicit operator bool() const {
+        return Histogram_ != nullptr;
+    }
+
+private:
+    ::NMonitoring::THistogramPtr Histogram_;
+    TVector<ui64> Written_; // empty until the first update, which only sets the baseline
+};
+
+// The YMQ queue leader adds to the same derivative sensors while it serves messages from tables, so each update adds only the growth of the topic value.
+class TShadowDerivative {
+public:
+    TShadowDerivative() = default;
+    explicit TShadowDerivative(::NMonitoring::TDynamicCounters::TCounterPtr counter);
+
+    void Set(ui64 value);
+    explicit operator bool() const {
+        return Counter_ != nullptr;
+    }
+
+private:
+    ::NMonitoring::TDynamicCounters::TCounterPtr Counter_;
+    TMaybe<ui64> Written_; // empty until the first update, which only sets the baseline
+};
+
 struct TTopicQueueLeaderCounters {
-    ::NMonitoring::TDynamicCounters::TCounterPtr MessagesPurged;
-    ::NMonitoring::THistogramPtr MessageReceiveAttempts;
-    ::NMonitoring::THistogramPtr ClientMessageProcessing_Duration;
-    ::NMonitoring::THistogramPtr MessageReside_Duration;
+    TShadowDerivative MessagesPurged;
+    TShadowHistogram MessageReceiveAttempts;
+    TShadowHistogram ClientMessageProcessing_Duration;
+    TShadowHistogram MessageReside_Duration;
 
     ::NMonitoring::TDynamicCounters::TCounterPtr DeleteMessage_Count;
     ::NMonitoring::TDynamicCounters::TCounterPtr ReceiveMessage_EmptyCount;
     ::NMonitoring::TDynamicCounters::TCounterPtr ReceiveMessage_Count;
     ::NMonitoring::TDynamicCounters::TCounterPtr ReceiveMessage_BytesRead;
 
-    ::NMonitoring::TDynamicCounters::TCounterPtr MessagesMovedToDLQ;
+    TShadowDerivative MessagesMovedToDLQ;
 
     ::NMonitoring::TDynamicCounters::TCounterPtr SendMessage_DeduplicationCount;
     ::NMonitoring::TDynamicCounters::TCounterPtr SendMessage_Count;
     ::NMonitoring::TDynamicCounters::TCounterPtr SendMessage_BytesWritten;
 
-    ::NMonitoring::TDynamicCounters::TCounterPtr MessagesCount;
-    ::NMonitoring::TDynamicCounters::TCounterPtr InflyMessagesCount;
-    ::NMonitoring::TDynamicCounters::TCounterPtr OldestMessageAgeSeconds;
+    TShadowCounter MessagesCount;
+    TShadowCounter InflyMessagesCount;
+    TShadowCounter OldestMessageAgeSeconds;
 
     ::NMonitoring::THistogramPtr ReceiveMessageImmediate_Duration;
 
@@ -64,6 +113,7 @@ public:
     static bool IsApplicable(const NKikimrPQ::TPQTabletConfig& tabletConfig);
 
     TTopicSqsMetricsHandler(const NKikimrPQ::TPQTabletConfig& tabletConfig, const NActors::TActorContext& ctx);
+    ~TTopicSqsMetricsHandler();
     void Update(
         const TTabletLabeledCountersBase& clientLabeledCounters,
         const TTabletLabeledCountersBase& mlpConsumerLabeledCounters,
@@ -89,7 +139,6 @@ private:
     ui64 PendingReceiveMessageCount_ = 0;
     ui64 PendingReceiveMessageBytesRead_ = 0;
     ui64 PendingReceiveMessageEmptyCount_ = 0;
-    ui64 PreviousPurgedMessageCount_ = 0;
 };
 
 }

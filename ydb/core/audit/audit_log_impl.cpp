@@ -112,6 +112,26 @@ static bool NeedsTxtQuotes(TStringBuf value) {
     return value.Contains(", ") || (value.StartsWith('"') && value.EndsWith('"')) || AnyOf(value, NEscJ::IsControl);
 }
 
+static void WriteQuotedTxtValue(IOutputStream& out, TStringBuf value) {
+    // Stream unchanged runs directly. Only a comma followed by a space separates fields.
+    out << '"';
+    size_t start = 0;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const char next = i + 1 < value.size() ? value[i + 1] : 0;
+        const bool delimiter = value[i] == ',' && next == ' ';
+        if (!delimiter && value[i] != '\\' && value[i] != '"' && !NEscJ::IsControl(value[i])) {
+            continue;
+        }
+        out.Write(value.SubStr(start, i - start));
+        char buffer[NEscJ::TEscapeUtil::ESCAPE_C_BUFFER_SIZE];
+        const auto size = NEscJ::TEscapeUtil::EscapeJ<true, true>(value[i], next, buffer, {}, ",");
+        out.Write(buffer, size);
+        start = i + 1;
+    }
+    out.Write(value.SubStr(start));
+    out << '"';
+}
+
 TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
     const bool isLoginOrLogout = IsLoginOrLogout(parts);
     TStringStream ss;
@@ -122,8 +142,7 @@ TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
         ss << it->first << "=";
         if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")
             && NeedsTxtQuotes(it->second)) {
-            // Encode commas inside the string so splitting on ", " still finds only field boundaries.
-            NEscJ::EscapeJ<true, true>(it->second, ss, {}, ",");
+            WriteQuotedTxtValue(ss, it->second);
         } else {
             ss << it->second;
         }
@@ -167,14 +186,14 @@ static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBui
         return true;
     }
 
-    // Both the issued token and login_user can repeat the SID. Shorten those first.
-    // Four bytes fit any UTF-8 character. Only omit fields if previews cannot fit.
-    for (const size_t preview : {64, 4, 0}) {
+    const auto tryPreviews = [&](size_t fieldBytes, size_t subjectBytes = Max<size_t>()) {
         TAuditLogParts shortened = parts;
         TString truncated;
         for (const TStringBuf key : {"sanitized_token", "login_user", "database", "reason", "remote_address", "subject"}) {
+            const auto preview = key == "subject" ? subjectBytes : fieldBytes;
             const auto part = FindIf(shortened, [key](const auto& field) { return field.first == key; });
-            if (part == shortened.end() || part->second.size() <= preview || (preview && part->second == "{none}")) {
+            if (part == shortened.end() || part->second.size() <= preview
+                || (preview && (part->second == "{none}" || key == "remote_address"))) {
                 continue;
             }
 
@@ -193,8 +212,14 @@ static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBui
             }
             shortened.pop_back();
         }
-    }
-    return false;
+        return false;
+    };
+
+    // Both login_user and the token can repeat the SID. Try both preview sizes
+    // before touching the SID itself. Four bytes fit any UTF-8 character.
+    return tryPreviews(64) || tryPreviews(4)
+        || tryPreviews(64, 64) || tryPreviews(4, 4)
+        || tryPreviews(0, 0);
 }
 
 static void WriteLog(TInstant time, const TAuditLogParts& parts, TAuditLogItemBuilder build,

@@ -4,6 +4,9 @@
 #include <ydb/core/audit/audit_log_service.h>
 #include <ydb/core/base/counters.h>
 
+#include <library/cpp/unified_agent_client/proto/unified_agent.pb.h>
+#include <google/protobuf/io/coded_stream.h>
+
 #include <util/system/mutex.h>
 
 #include <optional>
@@ -197,18 +200,36 @@ static const NKikimrConfig::TUAClientConfig& GetAuditUAClientConfig(const NKikim
     return uaBackend.HasUAClientConfig() ? uaBackend.GetUAClientConfig() : appConfig.GetLogConfig().GetUAClientConfig();
 }
 
-THolder<TLogBackend> TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
-        THolder<TLogBackend> backend, const NKikimrConfig::TAppConfig& appConfig) {
-    const auto& config = GetAuditUAClientConfig(appConfig);
+static size_t AuditPayloadLimit(const NKikimrConfig::TUAClientConfig& config) {
     const size_t grpcLimit = config.HasGrpcMaxMessageSize()
         ? config.GetGrpcMaxMessageSize() : NUnifiedAgent::TClientParameters::DefaultGrpcMaxMessageSize;
-    const size_t limit = Min<size_t>(grpcLimit, config.GetMaxInflightBytes());
-    // Reserve the timestamp and priority metadata using the same converter as the UA client.
-    const auto overhead = NUnifiedAgent::SizeOf(NUnifiedAgent::MakeDefaultRecordConverter()->Convert(
-        TLogRecord(ELogPriority::TLOG_INFO, "", 0)));
-    const size_t maxBytes = limit > overhead ? limit - overhead : 0;
+    const auto empty = NUnifiedAgent::MakeDefaultRecordConverter()->Convert(TLogRecord(ELogPriority::TLOG_INFO, "", 0));
+
+    // The session handshakes asynchronously. A single serialized record must fit
+    // the configured sender limit even before the receiver advertises its larger limit.
+    NUnifiedAgentProto::Request request;
+    auto* batch = request.MutableDataBatch();
+    batch->AddSeqNo(Max<ui64>());
+    batch->AddTimestamp(Max<ui64>());
+    batch->AddPayload("");
+    for (const auto& [key, value] : *empty.Meta) {
+        auto* item = batch->AddMeta();
+        item->SetKey(key);
+        item->AddValue(value);
+    }
+    // Both payload and data_batch have one-byte lengths in the empty request.
+    const auto lengthBytes = google::protobuf::io::CodedOutputStream::VarintSize64(grpcLimit);
+    const size_t wireOverhead = request.ByteSizeLong() + 2 * (lengthBytes - 1);
+    const size_t rawOverhead = NUnifiedAgent::SizeOf(empty);
+    const size_t inflightLimit = config.GetMaxInflightBytes();
+    return Min(grpcLimit > wireOverhead ? grpcLimit - wireOverhead : 0,
+        inflightLimit > rawOverhead ? inflightLimit - rawOverhead : 0);
+}
+
+THolder<TLogBackend> TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
+        THolder<TLogBackend> backend, const NKikimrConfig::TAppConfig& appConfig) {
     return MakeHolder<TAuditLogBackend>(appConfig.GetAuditConfig().GetUnifiedAgentBackend().GetLogJsonEnvelope(),
-        std::move(backend), maxBytes);
+        std::move(backend), AuditPayloadLimit(GetAuditUAClientConfig(appConfig)));
 }
 
 TAutoPtr<TLogBackend> CreateAuditLogUnifiedAgentBackend(

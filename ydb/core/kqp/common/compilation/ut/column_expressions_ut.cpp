@@ -438,12 +438,12 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
         test.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
 
-        test.Runtime.Send(new IEventHandle(test.Validator, {}, new TEvents::TEvUndelivered(
-            TRequest::EventType, TEvents::TEvUndelivered::ReasonActorUnknown), 0, requests.back()->Cookie));
-        test.Runtime.WaitFor("recovered local compiler", [&] { return requests.size() == 3; }, TDuration::Seconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(requests.back()->GetRecipientRewrite().NodeId(), test.LocalCompiler.NodeId());
-        UNIT_ASSERT_VALUES_EQUAL(requests.back()->Get()->Record.GetDeadlineMicros(), overallDeadline);
-        test.ReplyToValidation(*requests.back(), Ydb::StatusIds::SUCCESS);
+        requests.Stop();
+        test.ReplyToValidation(*requests.back(), Ydb::StatusIds::UNAVAILABLE);
+        const auto localRetry = test.Runtime.GrabEdgeEvent<TRequest>(test.LocalCompiler, TDuration::Seconds(1));
+        UNIT_ASSERT(localRetry);
+        UNIT_ASSERT_VALUES_EQUAL(localRetry->Get()->Record.GetDeadlineMicros(), overallDeadline);
+        test.ReplyToValidation(*localRetry, Ydb::StatusIds::SUCCESS);
         test.CheckSuccess();
     }
 

@@ -705,10 +705,11 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
                 if (Accounting->TryFreeChannelMemory(AllocationStep, DataMemoryLimit)) {
                     Query->DecreaseDemand(AllocationStep);
                     Query->FreeQuota(AllocationStep);
+                    available -= static_cast<i64>(AllocationStep);
                 } else {
                     AvailableQuota.fetch_add(AllocationStep);
+                    break;
                 }
-                break;
             }
         }
     }

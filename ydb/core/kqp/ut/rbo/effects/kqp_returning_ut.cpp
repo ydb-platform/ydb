@@ -1,5 +1,6 @@
 #include "kqp_effects_helpers.h"
 
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/core/kqp/runtime/kqp_read_actor.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
@@ -167,6 +168,39 @@ Y_UNIT_TEST_QUAD(SequencedWritePreparation, PhysicalStagePeephole, CompileTimeDe
     )", TTxControl::BeginTx().CommitTx()).GetValueSync();
     UNIT_ASSERT_C(stored.IsSuccess(), stored.GetIssues().ToString());
     CompareYson("[[1;[7];[17]];[2;[7];[17]];[3;[7];[17]]]", FormatResultSetYson(stored.GetResultSet(0)));
+}
+
+Y_UNIT_TEST(SequencedWriteLimitZero) {
+    TKikimrRunner kikimr(TKikimrSettings(ReturningAppConfig()).SetWithSampleTables(true));
+    auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+    auto created = session.ExecuteQuery(R"(
+        CREATE TABLE SeqRows (id Serial, payload Uint64, PRIMARY KEY (id));
+    )", NQuery::TTxControl::NoTx()).GetValueSync();
+    UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+    EnableNewRbo(kikimr);
+
+    const auto execute = [&](const TString& sql) {
+        auto result = session.ExecuteQuery("PRAGMA YqlSelect = 'force'; " + sql,
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), sql << " " << result.GetIssues().ToString());
+        return result;
+    };
+
+    const auto before = NYqlTests::GetNewRBOCompileCounters(kikimr);
+    auto empty = execute("INSERT INTO SeqRows (payload) SELECT 42ul AS payload LIMIT 0 RETURNING id, payload;");
+    UNIT_ASSERT_VALUES_EQUAL(empty.GetResultSet(0).RowsCount(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(empty.GetResultSet(0).GetColumnsMeta().size(), 2);
+    execute("UPSERT INTO SeqRows (payload) SELECT Key AS payload FROM KeyValue LIMIT 0;");
+    execute("REPLACE INTO SeqRows (payload) SELECT Key AS payload FROM KeyValue LIMIT 0 OFFSET 1;");
+    const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
+    UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 3);
+    UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+
+    // The empty writes must leave the first sequence value available.
+    auto inserted = execute("INSERT INTO SeqRows (payload) SELECT 42ul AS payload LIMIT 1 RETURNING id, payload;");
+    CompareYson("[[1;[42u]]]", FormatResultSetYson(inserted.GetResultSet(0)));
+    auto stored = execute("SELECT id, payload FROM SeqRows;");
+    CompareYson("[[1;[42u]]]", FormatResultSetYson(stored.GetResultSet(0)));
 }
 
 Y_UNIT_TEST(ReplaceSerial) {

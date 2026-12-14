@@ -224,6 +224,7 @@ Y_UNIT_TEST_SUITE(KqpPreCboPlanIntegration) {
         const TVector<TString> queries = {
             "SELECT k, v FROM `/Root/t` WHERE k = 1;",
             "SELECT k, v FROM `/Root/t` ORDER BY k LIMIT 10;",
+            "SELECT v AS payload, k AS id FROM `/Root/t` ORDER BY id LIMIT 0 OFFSET 2;",
             "SELECT k + 1 AS next FROM `/Root/t` WHERE k > 0 ORDER BY v + 2 DESC LIMIT 5 OFFSET 1;",
             "SELECT k + 1 AS next FROM `/Root/t` ORDER BY v + 2, v + 3;",
             "SELECT CASE WHEN v > 2 THEN 1 WHEN v > 1 THEN 2 WHEN v > 0 THEN 3 ELSE 4 END FROM `/Root/t`;",

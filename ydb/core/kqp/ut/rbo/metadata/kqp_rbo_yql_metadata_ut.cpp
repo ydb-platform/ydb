@@ -25,6 +25,8 @@
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/aclib/aclib.h>
 #include <yql/essentials/core/pg_settings/guc_settings.h>
+#include <yql/essentials/core/type_ann/type_ann_core.h>
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
@@ -69,6 +71,12 @@ using namespace NKikimr::NKqp::NYqlTests;
 
 void AssertLogicalCardinality(ELogicalCardinality actual, ELogicalCardinality expected) {
     UNIT_ASSERT_VALUES_EQUAL(ui32(actual), ui32(expected));
+}
+
+void EliminateZeroLimits(TOpRoot& root, TRBOContext& ctx) {
+    TVector<std::unique_ptr<IRule>> rules;
+    rules.emplace_back(std::make_unique<TEliminateZeroLimitRule>());
+    TRuleBasedStage("Eliminate zero limits", std::move(rules)).RunStage(root, ctx);
 }
 
 size_t CountOperatorInTraversal(TOpRoot& root, const IOperator* expected) {
@@ -554,6 +562,78 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(map->Props.Metadata);
         UNIT_ASSERT(map->Props.Metadata->KeyColumns == TOrderedIUs<>{id});
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+    }
+
+    Y_UNIT_TEST(LimitZeroInputTypeAnnotation) {
+        NTests::TIdTestContext f;
+        auto annotator = NYql::CreateTypeAnnotationTransformer(
+            NYql::CreateExtCallableTypeAnnotationTransformer(f.TypeCtx, true), f.TypeCtx);
+        TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *annotator, *f.FuncRegistry);
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, ctx);
+
+        const auto& rows = CastOperator<TOpEmptySource>(*root->GetInput()).Input;
+        UNIT_ASSERT(rows && !rows->GetTypeAnn());
+        UNIT_ASSERT_C(root->ComputeTypes(ctx) == IGraphTransformer::TStatus::Ok, f.ExprCtx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT(rows->GetTypeAnn());
+        UNIT_ASSERT(rows->Head().GetTypeAnn());
+    }
+
+    Y_UNIT_TEST(LimitZeroCardinality) {
+        NTests::TIdTestContext f;
+        const auto zero = MakeConstant("Uint32", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, f.RboCtx);
+
+        const auto check = [&](const TIntrusivePtr<IOperator>& source, ELogicalCardinality card, double rows) {
+            UNIT_ASSERT(source->Kind == EOperator::EmptySource);
+            source->ComputeMetadata(f.RboCtx, root->PlanProps);
+            source->ComputeStatistics(f.RboCtx, root->PlanProps);
+            AssertLogicalCardinality(source->Props.Metadata->LogicalCard, card);
+            UNIT_ASSERT_VALUES_EQUAL(source->Props.Statistics->ERows, rows);
+            UNIT_ASSERT_VALUES_EQUAL(source->Props.Statistics->EBytes, rows);
+        };
+        check(root->GetInput(), ELogicalCardinality::Zero, 0);
+        check(MakeIntrusive<TOpEmptySource>(f.Pos), ELogicalCardinality::One, 1);
+        auto parameter = f.ExprCtx.NewCallable(f.Pos, "Parameter", {f.ExprCtx.NewAtom(f.Pos, "$rows")});
+        check(MakeIntrusive<TOpEmptySource>(f.Pos, parameter), ELogicalCardinality::ZeroOrMore, 1);
+    }
+
+    Y_UNIT_TEST(LimitZeroOnPrimaryReplicatePort) {
+        NTests::TIdTestContext f;
+        const auto value = f.Id("value"), output = f.Id();
+        const auto* field = f.ExprCtx.MakeType<TItemExprType>("value", f.ExprCtx.MakeType<TDataExprType>(EDataSlot::Int32));
+        const auto* row = f.ExprCtx.MakeType<TStructExprType>(TVector<const TItemExprType*>{field});
+        auto parameter = f.ExprCtx.NewCallable(f.Pos, "Parameter", {f.ExprCtx.NewAtom(f.Pos, "$rows")});
+        parameter->SetTypeAnn(f.ExprCtx.MakeType<TListExprType>(row));
+        auto input = MakeIntrusive<TOpEmptySource>(f.Pos, parameter, TUnorderedIUs{value});
+        auto hub = TReplicate::Create(input, f.Pos, f.Props.InfoUnitRegistry);
+        auto first = hub->AddOutput(), second = hub->AddOutput();
+        const auto other = second->GetRebindings().At(value);
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(first, f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(f.Union(limit, second, {{output, value, other}}), {{output, "result"}});
+
+        EliminateZeroLimits(*root, f.RboCtx);
+        TGlobalInliningStage("Inline copies").RunStage(*root, f.RboCtx);
+        NTests::AssertIdInvariants(*root, root->PlanProps);
+        const auto& merge = CastOperator<TOpUnionAll>(*root->GetInput());
+        UNIT_ASSERT(merge.GetInput(1) == input);
+        UNIT_ASSERT_VALUES_EQUAL(merge.GetColumns().At(output).Inputs[1], value);
+    }
+
+    Y_UNIT_TEST(LimitZeroPreservesEffectfulOffset) {
+        NTests::TIdTestContext f;
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        const auto offset = f.Constant();
+        offset.GetExpressionBody()->SetSideEffects(NYql::ESideEffects::General);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, offset, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, f.RboCtx);
+        UNIT_ASSERT(root->GetInput() == limit);
     }
 
     Y_UNIT_TEST(LogicalCardinalityLimits) {

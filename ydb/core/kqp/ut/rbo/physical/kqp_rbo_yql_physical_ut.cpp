@@ -1378,6 +1378,113 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(LimitZero, PhysicalStagePeephole) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(true));
+        auto client = kikimr.GetQueryClient();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+
+        const auto result = client.ExecuteQuery(R"(
+            PRAGMA YqlSelect = "force";
+            SELECT 42 AS value LIMIT 0;
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto& rows = result.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[0].Name, "value");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[0].Type.ToString(), "Int32");
+
+        const auto joined = client.ExecuteQuery(R"(
+            PRAGMA YqlSelect = "force";
+            SELECT l.Value AS lhs, r.Value AS rhs, l.Key AS id
+            FROM `/Root/KeyValue` AS l LEFT JOIN `/Root/KeyValue2` AS r ON l.Value = r.Value
+            LIMIT 0;
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(joined.IsSuccess(), joined.GetIssues().ToString());
+        const auto& empty = joined.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(empty.RowsCount(), 0);
+        const auto& columns = empty.GetColumnsMeta();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].Name, "lhs");
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].Type.ToString(), "String?");
+        UNIT_ASSERT_VALUES_EQUAL(columns[1].Name, "rhs");
+        UNIT_ASSERT_VALUES_EQUAL(columns[1].Type.ToString(), "String?");
+        UNIT_ASSERT_VALUES_EQUAL(columns[2].Name, "id");
+        UNIT_ASSERT_VALUES_EQUAL(columns[2].Type.ToString(), "Uint64?");
+
+        const auto count = client.ExecuteQuery(R"(
+            PRAGMA YqlSelect = "force";
+            SELECT COUNT(*) FROM (SELECT * FROM `/Root/KeyValue` LIMIT 0);
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(count.IsSuccess(), count.GetIssues().ToString());
+        CompareYson("[[0u]]", FormatResultSetYson(count.GetResultSet(0)));
+
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 3);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
+    Y_UNIT_TEST_TWIN(LimitZeroSubqueries, Spilling) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto& config = *appConfig.MutableTableServiceConfig();
+        config.SetEnableNewRBO(true);
+        config.SetEnableFallbackOnRowTables(false);
+        config.SetEnableFallbackToYqlOptimizer(false);
+        config.SetDefaultLangVer(NYql::GetMaxLangVersion());
+        config.SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        config.SetEnableQueryServiceSpilling(Spilling);
+        NKikimrKqp::TKqpSetting spilling;
+        spilling.SetName("_KqpEnableSpilling");
+        spilling.SetValue(Spilling ? "true" : "false");
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetKqpSettings({spilling}).SetWithSampleTables(true));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+
+        const auto check = [&](const TString& sql, const TString& expected) {
+            const TString query = "PRAGMA YqlSelect = 'force'; " + sql;
+            const auto plan = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(plan.IsSuccess(), plan.GetIssues().ToString() << query);
+            const TString ast(*plan.GetStats()->GetAst());
+            UNIT_ASSERT_C(!ast.Contains("/Root/KeyValue2") && !ast.Contains("WideTopSort") &&
+                !ast.Contains("Window") && !ast.Contains("RowNumber"), query << " AST: " << ast);
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << query);
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+        };
+
+        // A correlated limit must disappear before decorrelation creates a per-key window.
+        check(R"(
+            SELECT COUNT(*) FROM `/Root/KeyValue` AS l
+            WHERE EXISTS (SELECT r.Key FROM `/Root/KeyValue2` AS r
+                          WHERE r.Value = l.Value ORDER BY r.Key LIMIT 0);
+        )", "[[0u]]");
+        check(R"(
+            SELECT COUNT(*) FROM `/Root/KeyValue` AS l
+            WHERE NOT EXISTS (SELECT r.Key FROM `/Root/KeyValue2` AS r
+                              WHERE r.Value = l.Value LIMIT 0 OFFSET 2);
+        )", "[[2u]]");
+        check(R"(
+            SELECT (SELECT r.Key FROM `/Root/KeyValue2` AS r WHERE r.Value = l.Value LIMIT 0) AS v
+            FROM `/Root/KeyValue` AS l;
+        )", "[[#];[#]]");
+        // Removing the first consumer must leave the shared producer available to the second.
+        check(R"(
+            $shared = (SELECT Key FROM `/Root/KeyValue`);
+            $empty = (SELECT Key FROM $shared LIMIT 0);
+            SELECT SUM(Key) FROM (SELECT * FROM $empty UNION ALL SELECT * FROM $shared);
+        )", "[[[3u]]]");
+
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first >= before.first + 4);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
     Y_UNIT_TEST(LimitWithOffset) {
         // Column-shard schema caches are process-wide and keyed by path ID, which every new runner reuses,
         // and earlier tests have these columns in a different primary key.
@@ -1471,7 +1578,6 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select a from `/Root/olap` where b > 2 order by a limit 2 offset 1", "[[1];[2]]", "3"},
             {"select a from `/Root/olap` order by a limit 3 offset 0", "[[0];[1];[2]]", "3"},
             {"select a from `/Root/olap` order by a limit 3 offset 100", "[]", "103"},
-            {"select a from `/Root/olap` order by a limit 0 offset 2", "[]", "2"},
             // Other columns cannot use the read, but must stay a top-N.
             {"select a from `/Root/olap` order by b limit 2 offset 1", "[[8];[7]]", ""},
             {"select a, a + 1 as c from `/Root/olap` order by a + 1 limit 2 offset 1", "[[1;2];[2;3]]", ""},
@@ -1537,6 +1643,23 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const TString declare = pragma + "declare $limit as Uint64; declare $offset as Uint64; ";
         for (const TString table : {"/Root/olap", "/Root/row"}) {
             const bool isColumnTable = table == "/Root/olap";
+            // Even with an offset a literal zero never needs a read or a sort.
+            for (const TString order : {"", " ORDER BY a", " ORDER BY b"}) {
+                for (const TString offset : {"", " OFFSET 2"}) {
+                    const TString query = TStringBuilder() << pragma << "SELECT b AS payload, a AS id FROM `"
+                        << table << "`" << order << " LIMIT 0" << offset << ";";
+                    const auto ast = explain(query);
+                    UNIT_ASSERT_C(!ast.Contains(table) && !ast.Contains("ItemsLimit") && !ast.Contains("Sort") &&
+                        !ast.Contains("Skip") && !ast.Contains("DqSource"), query << " AST: " << ast);
+                    const auto rows = execute(query, noParams);
+                    UNIT_ASSERT_VALUES_EQUAL_C(rows.RowsCount(), 0, query);
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().size(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[0].Name, "payload");
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[1].Name, "id");
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[0].Type.ToString(), "Int64");
+                    UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta()[1].Type.ToString(), "Int64");
+                }
+            }
             const auto sortedQuery = [&](const TString& order, const TString& limit, const TString& offset) {
                 return TString(TStringBuilder() << "select a from `" << table << "` order by " << order << " limit " << limit
                     << (offset.empty() ? "" : " offset " + offset) << ";");

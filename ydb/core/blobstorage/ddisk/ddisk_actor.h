@@ -1431,8 +1431,7 @@ namespace NKikimr::NDDisk {
         };
 
         struct TPersistentBufferEraseInflight {
-            ui64 EraseCookie;
-            std::vector<ui64> OperationsCookie;
+            std::vector<ui64> Waiters;
             TPersistentBufferSectorInfo Sector;
             bool ReclaimSector = false;
         };
@@ -1443,7 +1442,9 @@ namespace NKikimr::NDDisk {
 
         // map record to operation cookie + record in inflight position
         absl::flat_hash_map<TPersistentBufferRecordId, std::vector<std::tuple<ui64, ui32>>> PersistentBufferWriteInflightsByRecord;
-        absl::flat_hash_map<TPersistentBufferRecordId, TPersistentBufferEraseInflight> PersistentBufferEraseInflightsByRecord;
+        // The first data sector stays reserved until its invalidation I/O retires.
+        absl::flat_hash_map<ui64, TPersistentBufferEraseInflight> PersistentBufferEraseInflights;
+        absl::flat_hash_map<TPersistentBufferLocation, ui64> PersistentBufferEraseCookiesBySector;
 
         ui32 PersistentBufferRestoreChunksInflight = 0;
         std::vector<ui32> PersistentBufferChunks;

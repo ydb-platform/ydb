@@ -15186,8 +15186,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     //
     // Setup: write lsn=5, then send two separate TEvBatchErasePersistentBuffer
     // requests for lsn=5 before the PDisk write completes.  The second erase
-    // shares the first's disk write (same partCookie via
-    // PersistentBufferEraseInflightsByRecord).
+    // shares the first's disk write for the same data sector.
     // Inject a failure for the single shared disk write completion.
     //
     // NOTE: We use TEvBatchErasePersistentBuffer (single-record batch) instead
@@ -15225,7 +15224,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         // Send two TEvBatchErasePersistentBuffer requests for the same lsn=5
         // before the PDisk write completes.  The second erase will share the
-        // first's disk write via PersistentBufferEraseInflightsByRecord.
+        // first's disk write for the same data sector.
         //
         // A single-record batch bypasses the fast-erase path
         // (PersistentBufferBarriersManager::Erase returns nullopt when
@@ -15287,26 +15286,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Test 5: EraseCookie mismatch crash (VERIFY failed at line 504).
-    //
-    // Scenario:
-    //   1. Write record lsn=10.
-    //   2. Send TEvErasePersistentBuffer(lsn=10) → BarrierErasePersistentBuffer.
-    //      This creates inflight_barrier with Erases[C_barrier] = [(lsn=10, gen=1)].
-    //      It does NOT register in PersistentBufferEraseInflightsByRecord.
-    //      Hold the PDisk write so the I/O is still in flight.
-    //   3. Send TEvBatchErasePersistentBuffer(lsn=10) → ErasePersistentBuffer.
-    //      This registers PersistentBufferEraseInflightsByRecord[{tabletId,gen,lsn=10}]
-    //      = {EraseCookie=C_batch, OperationsCookie=[op_batch]}.
-    //      It issues its own PDisk write.
-    //   4. Complete the barrier PDisk write (step 2).
-    //      Handle(TEvWritePersistentBufferPart) fires for inflight_barrier with
-    //      partCookie=C_barrier. It iterates Erases[C_barrier] = [(lsn=10, gen=1)],
-    //      finds PersistentBufferEraseInflightsByRecord[{tabletId,gen,lsn=10}] with
-    //      EraseCookie=C_batch ≠ C_barrier → Y_ABORT_UNLESS fires → CRASH.
-    //
-    // After the fix the assertion is replaced with a safe check (skip if cookie
-    // doesn't match), so the test must complete without crashing.
+    // Barrier completion must leave the per-record invalidation pending
+    // and keep its data sector reserved until the corresponding I/O retires.
     // ─────────────────────────────────────────────────────────────────────────
     Y_UNIT_TEST(PersistentBufferEraseCookieMismatchNoCrash) {
         TTestContext ctx;
@@ -15336,8 +15317,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto barrierWriteRaw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
 
         // Step 3: send TEvBatchErasePersistentBuffer(lsn=10) → ErasePersistentBuffer.
-        // This registers a new EraseCookie in PersistentBufferEraseInflightsByRecord
-        // for the same record, and issues its own PDisk write.
+        // The per-record invalidation issues a separate PDisk write.
         {
             auto batchErase = std::make_unique<NDDisk::TEvBatchErasePersistentBuffer>(creds);
             batchErase->AddErase(lsn, creds.Generation);
@@ -15359,9 +15339,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         };
 
         // Step 4: complete the barrier PDisk write.
-        // Before the fix this triggers Y_ABORT_UNLESS(it->second.EraseCookie == partCookie)
-        // at ddisk_actor_persistent_buffer.cpp:504 because the EraseCookie in
-        // PersistentBufferEraseInflightsByRecord was overwritten by the batch erase in step 3.
         ctx.SendPDiskResponse(disk, *barrierWriteRaw,
             new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         auto barrierEraseResult = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);

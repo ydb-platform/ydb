@@ -108,7 +108,6 @@ private:
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateCheckedCount;
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedByVacuumCount;
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedByPortionsCount;
-    NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedBySharedCount;
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataPortionsRejectedCount;
 
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataBytes;
@@ -205,11 +204,6 @@ public:
 
     void OnMoveDataGateBlockedByPortions() const {
         MoveDataGateBlockedByPortionsCount->Add(1);
-    }
-
-    // Shared and borrowed links are not ours to collect, so they are not a GC wait.
-    void OnMoveDataGateBlockedByShared() const {
-        MoveDataGateBlockedBySharedCount->Add(1);
     }
 
     void OnMoveDataFinished() const {

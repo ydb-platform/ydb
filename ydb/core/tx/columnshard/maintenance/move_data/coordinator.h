@@ -28,25 +28,23 @@ private:
     };
 
     enum class EPhase {
-        Inited,
         Started,
         ProcessingPortions,
-        WaitingForSharedBlobs,
         WaitingForGC,
-        WaitingForVacuum,
+        WaitingForLocalDbVacuum,
         Finished,
     };
 
     struct TRequestState {
         TRequest Request;
-        EPhase Phase = EPhase::Inited;
+        EPhase Phase = EPhase::Started;
         THashSet<NOlap::TUnifiedBlobId> PendingBlobDeletes;
         TPortionQueue Portions;
         THashSet<TString> InFlightRewrites;
         TActorId ScanActor;
         // A portion stays in the count while the scan retries its missing accessor.
         size_t UnfinishedScanPortionsCount = 0;
-        bool VacuumCompleted = false;
+        bool LocalDbVacuumCompleted = false;
     };
 
     TColumnShard* Self;
@@ -57,15 +55,14 @@ private:
     void TryStartNextRequest(const TActorContext& ctx);
     void StartScan(const TActorContext& ctx);
 
-    bool HasSharedBlobs() const;
-    bool ShouldCollectPendingBlobDeletes() const;
+    void CheckPendingBlobDeletes(const TActorContext& ctx);
     void CollectPendingBlobDeletes();
     void ReportProgress();
     void ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx);
     void UnsubscribeFromChanges();
     void OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx);
     void TryTransitFromProcessingPortions(const TActorContext& ctx);
-    void TryFinishAfterVacuum(const TActorContext& ctx);
+    void TryFinishAfterLocalDbVacuum(const TActorContext& ctx);
     void TryStartPortionRewrites();
     bool FinishIfYellowStop(const TActorContext& ctx);
 
@@ -86,9 +83,8 @@ public:
     void Stop(const TActorContext& ctx);
     void OnGCTaskFinished(const TActorContext& ctx);
     void OnShardWakeup();
-    void OnVacuumCompleted(const TActorContext& ctx);
-    void OnCheckVacuumCompletion(const TActorContext& ctx);
-    void TryTransitFromWaitingForSharedBlobs(const TActorContext& ctx);
+    void OnLocalDbVacuumCompleted(const TActorContext& ctx);
+    void OnCheckLocalDbVacuumCompletion(const TActorContext& ctx);
     void OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& ctx);
 };
 

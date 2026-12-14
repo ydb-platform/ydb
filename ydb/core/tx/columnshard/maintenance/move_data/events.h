@@ -31,9 +31,8 @@ struct TEvMoveData {
         std::vector<TMoveDataScanPortion> Retry;
     };
 
-    struct TEvCheckVacuumCompletion: NActors::TEventLocal<TEvCheckVacuumCompletion, TEvColumnShard::EvMoveDataCheckVacuumCompletion> {};
-
-    struct TEvRecheckSharedBlobs: NActors::TEventLocal<TEvRecheckSharedBlobs, TEvColumnShard::EvMoveDataRecheckSharedBlobs> {};
+    struct TEvCheckLocalDbVacuumCompletion
+        : NActors::TEventLocal<TEvCheckLocalDbVacuumCompletion, TEvColumnShard::EvMoveDataCheckLocalDbVacuumCompletion> {};
 };
 
 }   // namespace NKikimr::NColumnShard

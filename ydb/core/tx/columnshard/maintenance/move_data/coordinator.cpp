@@ -62,19 +62,11 @@ void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext&
         return;
     }
     UnsubscribeFromChanges();
-    State->Phase = EPhase::WaitingForSharedBlobs;
-    TryTransitFromWaitingForSharedBlobs(ctx);
+    CheckPendingBlobDeletes(ctx);
 }
 
-void TMoveDataCoordinator::TryTransitFromWaitingForSharedBlobs(const TActorContext& ctx) {
-    YDB_LOG_VERIFY(State->Phase == EPhase::WaitingForSharedBlobs);
-    if (HasSharedBlobs()) {
-        static constexpr auto SharedBlobsRetryDelay = TDuration::Seconds(5);
-        ctx.Schedule(SharedBlobsRetryDelay, new TEvMoveData::TEvRecheckSharedBlobs());
-        ReportProgress();
-        return;
-    }
-    if (ShouldCollectPendingBlobDeletes()) {
+void TMoveDataCoordinator::CheckPendingBlobDeletes(const TActorContext& ctx) {
+    if (!State->Request.Groups.empty()) {
         CollectPendingBlobDeletes();
         // A running task has already extracted its deletes from the manager.
         if (!State->PendingBlobDeletes.empty() || Self->GetStoragesManager()->GetDefaultOperator()->IsGCInProgress()) {
@@ -83,12 +75,8 @@ void TMoveDataCoordinator::TryTransitFromWaitingForSharedBlobs(const TActorConte
             return;
         }
     }
-    State->Phase = EPhase::WaitingForVacuum;
-    TryFinishAfterVacuum(ctx);
-}
-
-bool TMoveDataCoordinator::ShouldCollectPendingBlobDeletes() const {
-    return !State->Request.Groups.empty();
+    State->Phase = EPhase::WaitingForLocalDbVacuum;
+    TryFinishAfterLocalDbVacuum(ctx);
 }
 
 void TMoveDataCoordinator::CollectPendingBlobDeletes() {
@@ -111,8 +99,8 @@ void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
         });
     }
     if (State->PendingBlobDeletes.empty()) {
-        State->Phase = EPhase::WaitingForVacuum;
-        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckVacuumCompletion());
+        State->Phase = EPhase::WaitingForLocalDbVacuum;
+        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
     }
 }
 
@@ -124,19 +112,17 @@ void TMoveDataCoordinator::AcceptRequest(const TActorId& sender, THashSet<ui32> 
 }
 
 void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
-    YDB_LOG_VERIFY(!State);
+    YDB_LOG_ENSURE(!State);
     if (Requests.empty()) {
         return;
     }
     State.emplace();
     State->Request = std::move(Requests.front());
     Requests.pop_front();
-    State->Phase = EPhase::Started;
     Self->Counters.GetCSCounters().OnMoveDataStarted();
     Self->Executor()->StartMoveDataVacuumFromOwner();
     if (State->Request.Groups.empty() || !Self->HasIndex()) {
-        State->Phase = EPhase::WaitingForSharedBlobs;
-        TryTransitFromWaitingForSharedBlobs(ctx);
+        CheckPendingBlobDeletes(ctx);
         return;
     }
     State->Phase = EPhase::ProcessingPortions;
@@ -248,40 +234,30 @@ void TMoveDataCoordinator::OnShardWakeup() {
     }
 }
 
-void TMoveDataCoordinator::OnVacuumCompleted(const TActorContext& ctx) {
-    State->VacuumCompleted = true;
-    if (State->Phase == EPhase::WaitingForVacuum || State->Phase == EPhase::Finished) {
+void TMoveDataCoordinator::OnLocalDbVacuumCompleted(const TActorContext& ctx) {
+    State->LocalDbVacuumCompleted = true;
+    if (State->Phase == EPhase::WaitingForLocalDbVacuum || State->Phase == EPhase::Finished) {
         // The executor clears its vacuum flag after this callback returns.
-        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckVacuumCompletion());
+        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
     }
 }
 
-void TMoveDataCoordinator::OnCheckVacuumCompletion(const TActorContext& ctx) {
-    if (State && State->Phase == EPhase::Finished && State->VacuumCompleted) {
+void TMoveDataCoordinator::OnCheckLocalDbVacuumCompletion(const TActorContext& ctx) {
+    if (State && State->Phase == EPhase::Finished && State->LocalDbVacuumCompleted) {
         State.reset();
         TryStartNextRequest(ctx);
-    } else if (State && State->Phase == EPhase::WaitingForVacuum) {
-        TryFinishAfterVacuum(ctx);
+    } else if (State && State->Phase == EPhase::WaitingForLocalDbVacuum) {
+        TryFinishAfterLocalDbVacuum(ctx);
     }
 }
 
-bool TMoveDataCoordinator::HasSharedBlobs() const {
-    const auto& sharedBlobs = Self->GetStoragesManager()->GetDefaultOperator()->GetSharedBlobs();
-    YDB_LOG_VERIFY(sharedBlobs);
-    return sharedBlobs->HasBlobsForGroups(State->Request.Groups);
-}
-
-void TMoveDataCoordinator::TryFinishAfterVacuum(const TActorContext& ctx) {
-    YDB_LOG_VERIFY(State->Phase == EPhase::WaitingForVacuum);
-    if (!State->VacuumCompleted) {
+void TMoveDataCoordinator::TryFinishAfterLocalDbVacuum(const TActorContext& ctx) {
+    YDB_LOG_VERIFY(State->Phase == EPhase::WaitingForLocalDbVacuum);
+    if (!State->LocalDbVacuumCompleted) {
         ReportProgress();
         return;
     }
-    if (HasSharedBlobs()) {
-        State->Phase = EPhase::WaitingForSharedBlobs;
-        TryTransitFromWaitingForSharedBlobs(ctx);
-        return;
-    }
+    Self->Counters.GetCSCounters().OnMoveDataGateChecked();
     YDB_LOG_INFO("MoveData gate passed", {"tabletId", Self->TabletID()});
     ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::Success, ctx);
 }
@@ -289,16 +265,14 @@ void TMoveDataCoordinator::TryFinishAfterVacuum(const TActorContext& ctx) {
 void TMoveDataCoordinator::ReportProgress() {
     Self->Counters.GetCSCounters().OnMoveDataGateChecked();
     switch (State->Phase) {
-        case EPhase::Inited:
         case EPhase::Started:
-            YDB_LOG_VERIFY(false);
-            break;
         case EPhase::Finished:
+            YDB_LOG_VERIFY(false);
             break;
         case EPhase::WaitingForGC:
             YDB_LOG_DEBUG("MoveData gate waits for GC", {"tabletId", Self->TabletID()});
             break;
-        case EPhase::WaitingForVacuum:
+        case EPhase::WaitingForLocalDbVacuum:
             Self->Counters.GetCSCounters().OnMoveDataGateBlockedByVacuum();
             break;
         case EPhase::ProcessingPortions:
@@ -306,10 +280,6 @@ void TMoveDataCoordinator::ReportProgress() {
             if (const auto count = State->Portions.GetWaitingForCommitCount()) {
                 YDB_LOG_INFO("MoveData gate waits for write resolution", {"tabletId", Self->TabletID()}, {"writesAwaitingResolution", count});
             }
-            break;
-        case EPhase::WaitingForSharedBlobs:
-            Self->Counters.GetCSCounters().OnMoveDataGateBlockedByShared();
-            YDB_LOG_INFO("MoveData gate waits for shared blobs", {"tabletId", Self->TabletID()});
             break;
     }
 }
@@ -325,12 +295,10 @@ bool TMoveDataCoordinator::FinishIfYellowStop(const TActorContext& ctx) {
 
 void TMoveDataCoordinator::ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx) {
     State->Phase = EPhase::Finished;
-    if (status == NKikimrTabletBase::TEvMoveDataResponse::Success) {
-        ReportProgress();
-    }
     ctx.Send(State->Request.Sender, new TEvTablet::TEvMoveDataResponse(Self->TabletID(), status));
     Self->Counters.GetCSCounters().OnMoveDataFinished();
-    if (State->VacuumCompleted) {
+    // An early error can precede the executor callback for this request.
+    if (State->LocalDbVacuumCompleted) {
         State.reset();
         TryStartNextRequest(ctx);
     }

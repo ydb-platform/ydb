@@ -1,6 +1,5 @@
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
-#include <ydb/core/tx/columnshard/data_sharing/manager/shared_blobs.h>
 #include <ydb/core/tx/columnshard/engines/changes/actualization/construction/context.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
@@ -21,8 +20,6 @@
 namespace NKikimr {
 
 static constexpr ui32 BlobSize = 1_KB;
-static constexpr ui32 OldGroup = 100;
-static constexpr ui32 NewGroup = 200;
 
 static NOlap::TUnifiedBlobId MakeDsBlobId(ui32 dsGroup, ui64 tabletId, ui32 gen, ui32 step, ui32 channel) {
     TLogoBlobID logo(tabletId, gen, step, channel, BlobSize, 0);
@@ -84,21 +81,6 @@ struct TRewriteFixture {
 };
 
 Y_UNIT_TEST_SUITE(TMoveDataTest) {
-    // Borrowed leg: the group comes from the persisted DS:<group>:<id> form, not our history.
-    Y_UNIT_TEST(TestMoveDataBorrowedBlobs) {
-        static constexpr ui64 TabletId = 46;
-        static constexpr ui64 ForeignTabletId = 99;
-
-        NOlap::NDataSharing::TStorageSharedBlobsManager shared(NOlap::IStoragesManager::DefaultStorageId, NOlap::TTabletId(TabletId));
-        UNIT_ASSERT(!shared.HasBlobsForGroups({ OldGroup }));
-
-        const auto borrowed = MakeDsBlobId(OldGroup, ForeignTabletId, /*gen=*/1, /*step=*/1, /*channel=*/2);
-        UNIT_ASSERT(shared.UpsertBorrowedBlobOnLoad(borrowed, NOlap::TTabletId(ForeignTabletId)));
-
-        UNIT_ASSERT_C(shared.HasBlobsForGroups({ OldGroup }), "borrowed blob in old group must match via GetDsGroup");
-        UNIT_ASSERT_C(!shared.HasBlobsForGroups({ NewGroup }), "unrelated group must not match");
-    }
-
     // Exercised directly: a TPortionDataAccessor needs arrow-backed metadata to build.
     Y_UNIT_TEST(HasBlobInGroupsSelectsOnlyTargetGroups) {
         static constexpr ui64 TabletId = 46;

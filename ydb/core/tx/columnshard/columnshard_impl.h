@@ -652,8 +652,7 @@ private:
         const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
 
     void Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvMoveData::TEvCheckVacuumCompletion::TPtr&, const TActorContext& ctx);
-    void Handle(TEvMoveData::TEvRecheckSharedBlobs::TPtr&, const TActorContext& ctx);
+    void Handle(TEvMoveData::TEvCheckLocalDbVacuumCompletion::TPtr&, const TActorContext& ctx);
     void Handle(TEvFindEmptyHistoryIntervals::TEvScanFinished::TPtr& ev, const TActorContext& ctx);
     void SubmitMetadataRequest(const NOlap::TCSMetadataRequest& request);
     void SetupMetadata();

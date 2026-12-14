@@ -52,7 +52,7 @@ void TColumnShard::Handle(TEvTablet::TEvMoveData::TPtr& ev, const TActorContext&
 
 void TColumnShard::MoveDataCompleted(const TActorContext& ctx) {
     if (MoveDataCoordinator->IsActive()) {
-        MoveDataCoordinator->OnVacuumCompleted(ctx);
+        MoveDataCoordinator->OnLocalDbVacuumCompleted(ctx);
     }
 }
 
@@ -60,12 +60,8 @@ void TColumnShard::Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& 
     MoveDataCoordinator->OnBatch(ev, ctx);
 }
 
-void TColumnShard::Handle(TEvMoveData::TEvCheckVacuumCompletion::TPtr&, const TActorContext& ctx) {
-    MoveDataCoordinator->OnCheckVacuumCompletion(ctx);
-}
-
-void TColumnShard::Handle(TEvMoveData::TEvRecheckSharedBlobs::TPtr&, const TActorContext& ctx) {
-    MoveDataCoordinator->TryTransitFromWaitingForSharedBlobs(ctx);
+void TColumnShard::Handle(TEvMoveData::TEvCheckLocalDbVacuumCompletion::TPtr&, const TActorContext& ctx) {
+    MoveDataCoordinator->OnCheckLocalDbVacuumCompletion(ctx);
 }
 
 }   // namespace NKikimr::NColumnShard

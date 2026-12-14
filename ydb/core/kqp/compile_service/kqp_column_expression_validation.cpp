@@ -181,7 +181,6 @@ private:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvColumnExpressionValidationContinue, Handle);
-            sFunc(TEvCancelColumnExpressionValidationWorker, Cancel);
         }
     }
 
@@ -215,10 +214,6 @@ private:
         Reply(Ydb::StatusIds::SUCCESS);
     }
 
-    void Cancel() {
-        Finish(nullptr);
-    }
-
     void Reply(Ydb::StatusIds::StatusCode status, const TIssues& issues = {}) {
         auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         auto& record = response->Record;
@@ -229,10 +224,6 @@ private:
             IssuesToMessage(issues, record.MutableIssues());
         }
 
-        Finish(std::move(response));
-    }
-
-    void Finish(THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> response) {
         Send(Parent, new TEvColumnExpressionValidationDone(Owner, std::move(response)));
         PassAway();
     }

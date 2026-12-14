@@ -193,17 +193,6 @@ public:
         return QueuedValidations.contains(owner);
     }
 
-    void CancelQueuedValidation(const TActorId& owner, const TActorId& sender, ui64 cookie) {
-        if (auto it = QueuedValidations.find(owner); it != QueuedValidations.end()) {
-            const auto& event = std::get<TColumnExpressionValidationRequest>(*it->second).Event;
-            if (event->Sender == sender && event->Cookie == cookie) {
-                QueuedValidationBytes -= std::get<TColumnExpressionValidationRequest>(*it->second).FootprintBytes;
-                Queue.erase(it->second);
-                QueuedValidations.erase(it);
-            }
-        }
-    }
-
     template <class TReply>
     bool ExpireQueuedValidations(TInstant now, TReply&& reply) {
         if (QueuedValidations.empty() || now < NextValidationDeadline) {
@@ -412,7 +401,6 @@ private:
             HFunc(TEvKqp::TEvSplitResponse, Handle);
 
             HFunc(NPrivateEvents::TEvValidateColumnExpressionsRequest, Handle);
-            HFunc(NPrivateEvents::TEvCancelColumnExpressionValidation, Handle);
             HFunc(TEvColumnExpressionValidationDone, Handle);
             hFunc(TEvTenantPool::TEvTenantPoolStatus, Handle);
 
@@ -434,11 +422,6 @@ private:
     }
 
 private:
-    static TActorId GetValidationOwner(const NActorsProto::TActorId& explicitOwner, const TActorId& sender) {
-        const auto owner = NActors::ActorIdFromProto(explicitOwner);
-        return owner ? owner : sender;
-    }
-
     void ReplyValidationError(const TActorId& sender, ui64 cookie, Ydb::StatusIds::StatusCode status, TString error) {
         auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         response->Record.SetStatus(status);
@@ -475,7 +458,8 @@ private:
                 "Column expression validation request exceeds the serialized byte safety limit");
         }
 
-        const auto owner = GetValidationOwner(record.GetOwner(), ev->Sender);
+        const auto requestOwner = NActors::ActorIdFromProto(record.GetOwner());
+        const auto owner = requestOwner ? requestOwner : ev->Sender;
         if (ActiveColumnExpressionValidations.contains(owner) || RequestsQueue.HasQueuedValidation(owner)) {
             return ReplyValidationError(*ev, Ydb::StatusIds::OVERLOADED, "KQP column expression validation is busy");
         }
@@ -512,34 +496,16 @@ private:
         }
     }
 
-    void Handle(NPrivateEvents::TEvCancelColumnExpressionValidation::TPtr& ev, const TActorContext& ctx) {
-        const auto owner = GetValidationOwner(ev->Get()->Record.GetOwner(), ev->Sender);
-        auto* active = ActiveColumnExpressionValidations.FindPtr(owner);
-        if (!active) {
-            RequestsQueue.CancelQueuedValidation(owner, ev->Sender, ev->Cookie);
-            ProcessQueue(ctx);
-            return;
-        }
-        if (active->Sender != ev->Sender || active->Cookie != ev->Cookie || active->Cancelled) {
-            return;
-        }
-
-        active->Cancelled = true;
-        Send(active->Worker, new TEvCancelColumnExpressionValidationWorker());
-    }
-
     void Handle(TEvColumnExpressionValidationDone::TPtr& ev, const TActorContext& ctx) {
         auto& done = *ev->Get();
         const auto active = ActiveColumnExpressionValidations.find(done.Owner);
         Y_ABORT_UNLESS(active != ActiveColumnExpressionValidations.end() && active->second.Worker == ev->Sender);
 
-        if (done.Response && !active->second.Cancelled) {
-            if (active->second.AssignmentGeneration != ServingComputeDatabaseGeneration) {
-                ReplyValidationError(active->second.Sender, active->second.Cookie, Ydb::StatusIds::UNAVAILABLE,
-                    "KQP compute database assignment changed during column expression validation");
-            } else {
-                Send(active->second.Sender, done.Response.Release(), 0, active->second.Cookie);
-            }
+        if (active->second.AssignmentGeneration != ServingComputeDatabaseGeneration) {
+            ReplyValidationError(active->second.Sender, active->second.Cookie, Ydb::StatusIds::UNAVAILABLE,
+                "KQP compute database assignment changed during column expression validation");
+        } else {
+            Send(active->second.Sender, done.Response.Release(), 0, active->second.Cookie);
         }
 
         ActiveColumnExpressionValidations.erase(active);
@@ -1355,7 +1321,6 @@ private:
         TActorId Sender;
         ui64 Cookie;
         TActorId Worker = {};
-        bool Cancelled = false;
         ui64 AssignmentGeneration = 0;
     };
     THashMap<TActorId, TActiveColumnExpressionValidation> ActiveColumnExpressionValidations;

@@ -37,7 +37,3 @@ message TEvValidateColumnExpressionsResponse {
     // Expression text, expression mode and all other column/table fields are absent.
     optional NKikimrSchemeOp.TTableDescription Result = 3;
 }
-
-message TEvCancelColumnExpressionValidation {
-    optional NActorsProto.TActorId Owner = 1;
-}

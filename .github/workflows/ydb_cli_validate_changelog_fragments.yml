@@ -1,4 +1,4 @@
-name: YDB CLI changelog fragments
+name: Validate YDB CLI changelog fragments
 
 on:
   pull_request:
@@ -7,13 +7,14 @@ on:
       - 'ydb/apps/ydb/changelog.d/**'
       - 'ydb/apps/ydb/towncrier.toml'
       - '.github/actions/prepare_release/**'
-      - '.github/workflows/ydb_cli_changelog_fragments.yml'
+      - '.github/workflows/ydb_cli_validate_changelog_fragments.yml'
 
 permissions:
   contents: read
 
 jobs:
   preview:
+    name: Preview fragments and test changelog generation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

@@ -1,4 +1,4 @@
-name: YDB CLI changelog
+name: YDB CLI — do not edit CHANGELOG.md directly
 
 on:
   pull_request_target:
@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   check-changelog:
+    name: Report direct edits to CHANGELOG.md
     if: >-
       !(github.event.pull_request.user.login == 'ydbot' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
@@ -25,7 +26,7 @@ jobs:
             await github.rest.repos.createCommitStatus({
               ...context.repo,
               sha: context.payload.pull_request.head.sha,
-              context: 'YDB CLI changelog',
+              context: 'YDB CLI — do not edit CHANGELOG.md directly',
               state: 'failure',
               description: message,
               target_url: `${context.serverUrl}/${process.env.GITHUB_REPOSITORY}/blob/main/ydb/apps/ydb/changelog.d/README.md`,

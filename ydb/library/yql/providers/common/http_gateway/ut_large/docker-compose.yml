@@ -5,7 +5,6 @@ services:
     hostname: minio
     # Bitnami 2025.7.23-debian-12-r5 includes both minio and mc.
     image: &minio-image 'bitnamilegacy/minio@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20'
-    container_name: my-minio
     ports:
       - '9000'
       - '9001'
@@ -19,7 +18,6 @@ services:
   # This job creates test bucket on Minio
   mc-job:
     image: *minio-image
-    container_name: my-mc-job
     volumes:
       - ./test.json:/test.json
     environment:

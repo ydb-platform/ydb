@@ -69,10 +69,9 @@ services:
     hostname: minio
     # Bitnami 2025.7.23-debian-12-r5 includes both minio and mc.
     image: &minio-image 'bitnamilegacy/minio@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20'
-    container_name: minio
     ports:
-      - '9000:9000'
-      - '9001:9001'
+      - '9000'
+      - '9001'
     environment:
       HOME: /tmp
       MINIO_ROOT_USER: minio
@@ -83,7 +82,6 @@ services:
   # This job creates the "datalake" bucket on Minio
   mc-job:
     image: *minio-image
-    container_name: mc-job
     environment:
       HOME: /tmp
       MC_HOST_myminio: http://minio:minio123@minio:9000

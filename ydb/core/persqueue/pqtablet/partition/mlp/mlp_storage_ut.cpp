@@ -4794,6 +4794,104 @@ Y_UNIT_TEST(DeadLetterPolicyDeleteInSlowZoneOnDeadline) {
     UNIT_ASSERT_VALUES_EQUAL(loaded.Next(), 4);
 }
 
+// Builds the state of an older version that delivered messages of a FIFO group out of order: offset 0 was delivered
+// and returned to the queue, offset 1 was committed and offset 2 is locked behind the head. A storage without
+// the message order makes the same changes.
+static void MakeLegacyLockBehindHead(TStorage& storage, TInstant now) {
+    for (ui64 offset : {0, 1, 2, 3}) {
+        UNIT_ASSERT(storage.AddMessage(offset, true, 7, now));
+    }
+    Y_UNUSED(storage.ExtractBatch());
+    for (ui64 expected : {0, 1, 2}) {
+        TStorage::TPosition position;
+        auto result = storage.Next(now + TDuration::Seconds(30), position);
+        UNIT_ASSERT(result.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(result->Offset, expected);
+    }
+    UNIT_ASSERT(storage.Unlock(0) == EOperationResult::Success);
+    UNIT_ASSERT(storage.Commit(1) == EOperationResult::Success);
+}
+
+// The lock of a message behind the head comes from an old WAL. It is dropped on replay: the message is delivered
+// again after the head, a commit by the old receipt is rejected, and the dead letter policy does not fail on it.
+Y_UNIT_TEST(StorageSerialization_WAL_LockBehindHeadFromOldVersion) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage ordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    ordered.SerializeTo(snapshot);
+    for (ui64 offset : {0, 1, 2, 3}) {
+        UNIT_ASSERT(ordered.AddMessage(offset, true, 7, now));
+    }
+    NKikimrPQ::TMLPStorageWAL addWAL;
+    ordered.ExtractBatch().SerializeTo(addWAL);
+
+    TStorage unordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    MakeLegacyLockBehindHead(unordered, now);
+    NKikimrPQ::TMLPStorageWAL legacyWAL;
+    unordered.ExtractBatch().SerializeTo(legacyWAL);
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    loaded.SetMaxMessageProcessingCount(1);
+    loaded.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_DELETE);
+    loaded.Initialize(snapshot);
+    loaded.ApplyWAL(addWAL);
+    loaded.ApplyWAL(legacyWAL);
+    loaded.InitMetrics();
+
+    auto status = [&](ui64 offset) {
+        for (auto it = loaded.begin(); it != loaded.end(); ++it) {
+            if ((*it).Offset == offset) {
+                return (*it).Status;
+            }
+        }
+        UNIT_FAIL("offset not found: " << offset);
+        return TStorage::EMessageStatus::Committed;
+    };
+    timeProvider->Tick(TDuration::Seconds(31));
+    loaded.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(status(2), TStorage::EMessageStatus::Unprocessed);
+    UNIT_ASSERT(loaded.Commit(2) == EOperationResult::NotInFlight);
+
+    auto next = [&]() {
+        TStorage::TPosition position;
+        auto result = loaded.Next(timeProvider->Now() + TDuration::Seconds(30), position);
+        UNIT_ASSERT(result.has_value());
+        return result->Offset;
+    };
+    UNIT_ASSERT_VALUES_EQUAL(next(), 0);
+    UNIT_ASSERT(loaded.Commit(0) == EOperationResult::Success);
+    UNIT_ASSERT_VALUES_EQUAL(next(), 2);
+}
+
+// The lock of a message behind the head comes from an old snapshot: it is dropped on load.
+Y_UNIT_TEST(StorageSerialization_Snapshot_LockBehindHeadFromOldVersion) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage unordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    MakeLegacyLockBehindHead(unordered, now);
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    unordered.SerializeTo(snapshot);
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    loaded.Initialize(snapshot);
+    loaded.InitMetrics();
+
+    UNIT_ASSERT(loaded.Commit(2) == EOperationResult::NotInFlight);
+    auto next = [&]() {
+        TStorage::TPosition position;
+        auto result = loaded.Next(now + TDuration::Seconds(30), position);
+        UNIT_ASSERT(result.has_value());
+        return result->Offset;
+    };
+    UNIT_ASSERT_VALUES_EQUAL(next(), 0);
+    UNIT_ASSERT(loaded.Commit(0) == EOperationResult::Success);
+    UNIT_ASSERT_VALUES_EQUAL(next(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(loaded.GetMetrics().LockedMessageCount, 1);
+}
+
 // Without KeepMessageOrder a delayed message does not block the other messages of its group.
 Y_UNIT_TEST(DelayedMessageDoesNotBlockGroupWithoutKeepMessageOrder) {
     TUtils utils(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});

@@ -154,7 +154,7 @@ struct TQueueRequestTarget {
 TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
     const TString decoded = UrlUnescapeRet(url.Before('?'));
     auto parsed = NSqsTopic::ParseQueueUrlPath(decoded);
-    if (!parsed.has_value()) {
+    if (!parsed.has_value() || !parsed->Database.StartsWith('/')) {
         return {};
     }
     return TQueueRequestTarget{decoded, std::move(parsed->Database)};
@@ -169,12 +169,18 @@ TString QueueUrlPathFromRequestTarget(TStringBuf url) {
     return {};
 }
 
-TString ParseDatabasePathFromRequestUrl(TStringBuf url) {
+TString ParseDatabasePathFromRequestUrl(TStringBuf url, bool interpretQueueTarget) {
     const TStringBuf rawPath = url.Before('?');
-    if (auto target = TryParseQueueRequestTarget(url)) {
-        return target->Database;
+    if (interpretQueueTarget) {
+        if (auto target = TryParseQueueRequestTarget(url)) {
+            return target->Database;
+        }
     }
     return CanonizePath(TString{rawPath});
+}
+
+TString ParseDatabasePathFromRequestUrl(TStringBuf url) {
+    return ParseDatabasePathFromRequestUrl(url, true);
 }
 
 } // namespace NKikimr::NHttpProxy

@@ -1,10 +1,12 @@
 #include <ydb/core/http_proxy/http_req.h>
 #include <ydb/core/http_proxy/utils.h>
+#include <ydb/core/base/path.h>
 
 #include <ydb/library/actors/http/http.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/ptr.h>
+#include <util/string/builder.h>
 
 using namespace NKikimr::NHttpProxy;
 
@@ -158,19 +160,77 @@ Y_UNIT_TEST_SUITE(DatabasePathFromRequestUrl) {
         UNIT_ASSERT(QueueUrlPathFromRequestTarget(doubleEncoded).empty());
     }
 
-    Y_UNIT_TEST(EncodedRequestKeepsRawTarget) {
+    Y_UNIT_TEST(RelativeDatabaseIsNotAQueueTarget) {
+        // On a cluster with domain v1 this is a database path. The length-prefixed
+        // reader would otherwise return the relative name "prod".
+        constexpr TStringBuf dataStreamsPath = "/v1/4/prod/5/queue/4/live";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(dataStreamsPath, true), dataStreamsPath);
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(dataStreamsPath, false), dataStreamsPath);
+        UNIT_ASSERT(QueueUrlPathFromRequestTarget(dataStreamsPath).empty());
+    }
+
+    Y_UNIT_TEST(DataStreamsKeepsQueueShapedPath) {
+        constexpr TStringBuf queueShaped = "/v1/5//Root/16/ExampleQueueName/16/ydb-sqs-consumer";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(queueShaped, true), "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(
+            ParseDatabasePathFromRequestUrl(queueShaped, false),
+            NKikimr::CanonizePath(TString{queueShaped}));
+        UNIT_ASSERT_VALUES_UNEQUAL(ParseDatabasePathFromRequestUrl(queueShaped, false), "/Root");
+    }
+
+    Y_UNIT_TEST(RequestContextSelectsQueueParsingByApi) {
         auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
         const NKikimrConfig::TServerlessProxyConfig config;
-        const TString raw =
+
+        const TString encodedSqs =
             "POST /v1/5/%2FRoot/16/ExampleQueueName/16/ydb-sqs-consumer HTTP/1.1\r\n"
             "Host: example.amazonaws.com\r\n"
             "X-Amz-Target: AmazonSQS.SendMessage\r\n"
             "Content-Type: application/x-amz-json-1.1\r\n"
             "\r\n";
-        auto request = MakeIntrusive<NHttp::THttpIncomingRequest>(
-            raw, endpoint, NHttp::THttpConfig::SocketAddressType{});
-        THttpRequestContext context(config, request, {}, nullptr, nullptr);
-        UNIT_ASSERT_VALUES_EQUAL(context.DatabasePath, "/Root");
-        UNIT_ASSERT(context.Request->URL.Contains("%2F"));
+        auto sqsRequest = MakeIntrusive<NHttp::THttpIncomingRequest>(
+            encodedSqs, endpoint, NHttp::THttpConfig::SocketAddressType{});
+        THttpRequestContext sqsContext(config, sqsRequest, {}, nullptr, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(sqsContext.DatabasePath, "/Root");
+        UNIT_ASSERT(sqsContext.Request->URL.Contains("%2F"));
+
+        const TString dataStreams =
+            "POST /v1/4/prod/5/queue/4/live HTTP/1.1\r\n"
+            "Host: example.amazonaws.com\r\n"
+            "X-Amz-Target: Kinesis_20131202.DescribeStream\r\n"
+            "Content-Type: application/x-amz-json-1.1\r\n"
+            "\r\n";
+        auto streamsRequest = MakeIntrusive<NHttp::THttpIncomingRequest>(
+            dataStreams, endpoint, NHttp::THttpConfig::SocketAddressType{});
+        THttpRequestContext streamsContext(config, streamsRequest, {}, nullptr, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(streamsContext.DatabasePath, "/v1/4/prod/5/queue/4/live");
+
+        const TString streamsQueueShaped =
+            "POST /v1/5//Root/16/ExampleQueueName/16/ydb-sqs-consumer HTTP/1.1\r\n"
+            "Host: example.amazonaws.com\r\n"
+            "X-Amz-Target: Kinesis_20131202.DescribeStream\r\n"
+            "Content-Type: application/x-amz-json-1.1\r\n"
+            "\r\n";
+        auto shapedRequest = MakeIntrusive<NHttp::THttpIncomingRequest>(
+            streamsQueueShaped, endpoint, NHttp::THttpConfig::SocketAddressType{});
+        THttpRequestContext shapedContext(config, shapedRequest, {}, nullptr, nullptr);
+        UNIT_ASSERT_VALUES_UNEQUAL(shapedContext.DatabasePath, "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(
+            shapedContext.DatabasePath,
+            NKikimr::CanonizePath(TString{"/v1/5//Root/16/ExampleQueueName/16/ydb-sqs-consumer"}));
+
+        const TString queryBody = "Action=SendMessage&Version=2012-11-05&MessageBody=sample";
+        const TString query = TStringBuilder()
+            << "POST /v1/4/prod/5/queue/4/live HTTP/1.1\r\n"
+            << "Host: example.amazonaws.com\r\n"
+            << "Content-Type: application/x-www-form-urlencoded\r\n"
+            << "Content-Length: " << queryBody.size() << "\r\n"
+            << "\r\n"
+            << queryBody;
+        auto queryRequest = MakeIntrusive<NHttp::THttpIncomingRequest>(
+            query, endpoint, NHttp::THttpConfig::SocketAddressType{});
+        THttpRequestContext queryContext(config, queryRequest, {}, nullptr, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(queryContext.ApiVersion, "AmazonSQS");
+        UNIT_ASSERT_VALUES_EQUAL(queryContext.DatabasePath, "/v1/4/prod/5/queue/4/live");
     }
 }

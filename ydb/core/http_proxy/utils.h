@@ -24,13 +24,15 @@ TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext);
 
 // Decoded path of a v1 QueueUrl request target, or empty when the target is not one.
 // Percent-decoding is applied once to a copy. The raw target stays intact for
-// signature verification.
+// signature verification, and the embedded database must be an absolute path.
 TString QueueUrlPathFromRequestTarget(TStringBuf url);
 
-// HTTP request path used as the SQS/Kinesis database endpoint.
+// HTTP request path used as the database endpoint.
 // Query string is ignored; a trailing slash is treated as equivalent to no slash.
 // "/" and empty path mean "no database".
-// A v1 QueueUrl path is percent-decoded once and yields the database encoded in it.
+// interpretQueueTarget is for SQS operations that are posted to a QueueUrl.
+// Data Streams keeps ordinary path canonicalization.
+TString ParseDatabasePathFromRequestUrl(TStringBuf url, bool interpretQueueTarget);
 TString ParseDatabasePathFromRequestUrl(TStringBuf url);
 
 } // namespace NKikimr::NHttpProxy

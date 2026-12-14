@@ -127,9 +127,20 @@ namespace NKikimr {
         , HullCompStorageRatioMaxCalcDuration(hullCompStorageRatioMaxCalcDuration)
         , HullCompLevel0MaxSstsAtOnce(hullCompLevel0MaxSstsAtOnce)
         , HullCompSortedPartsNum(hullCompSortedPartsNum)
+<<<<<<< HEAD
         , CompactionStrategyGroup(VCtx->VDiskCounters, "subsystem", "compstrategy")
         , LsmHullGroup(VCtx->VDiskCounters, "subsystem", "lsmhull")
         , LsmHullSpaceGroup(VCtx->VDiskCounters, "subsystem", "outofspace")
+=======
+        , CompactionStrategyGroup(VCtx->VDiskCounters.Regular, "subsystem", "compstrategy")
+        , LsmHullGroup(VCtx->VDiskCounters.Regular, "subsystem", "lsmhull")
+        , LsmCompactionRankGroups{{
+            {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::LogoBlobs)},
+            {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::Blocks)},
+            {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::Barriers)},
+        }}
+        , LsmHullSpaceGroup(VCtx->VDiskCounters.Regular, "subsystem", "outofspace")
+>>>>>>> b7cc08453c4 (Move extended VDisk counters to a dedicated monitoring service (#62306))
     {}
 
 } // NKikimr

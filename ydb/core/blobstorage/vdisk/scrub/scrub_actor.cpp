@@ -14,7 +14,7 @@ namespace NKikimr {
         , VCtx(ScrubCtx->VCtx)
         , Info(ScrubCtx->Info)
         , LogPrefix(VCtx->VDiskLogPrefix)
-        , Counters(VCtx->VDiskCounters->GetSubgroup("subsystem", "scrub"))
+        , Counters(VCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "scrub"))
         , MonGroup(Counters)
         , DeepScrubbingSubgroups(VCtx->VDiskCounters, Info->Type.GetErasure())
         , Arena(&TScrubCoroImpl::AllocateRopeArenaChunk)

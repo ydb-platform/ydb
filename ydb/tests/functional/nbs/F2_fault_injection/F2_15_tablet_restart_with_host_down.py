@@ -14,9 +14,9 @@ class TestF2_15TabletRestartWithHostDown(NbsCase):
         self.write_and_verify(disk, 100, 1)
         hosts = [
             h for h in self.dbg_hosts(disk.tablet_id)
-            if h.node_id and h.node_id != 1
+            if h.pbuffer_node_id and h.pbuffer_node_id != 1
         ]
-        assert hosts, 'no DBG host off node 1'
+        assert hosts, 'no DBG host with a PBuffer off node 1'
         return disk, min(hosts, key=lambda h: h.index)
 
     @pytest.mark.timeout(150)
@@ -25,12 +25,12 @@ class TestF2_15TabletRestartWithHostDown(NbsCase):
         generation = self.tablet_generation(disk.tablet_id)
         assert generation is not None
 
-        self.faults.stop_node(host.node_id)
+        self.faults.stop_node(host.pbuffer_node_id)
         # Acked while the host is down.
         payloads = self.write_pattern(disk, 0, 1)
         self.faults.tablet_kill(disk.tablet_id)
         self.wait_tablet_restarted(disk.tablet_id, generation)
 
-        self.faults.start_node(host.node_id)
+        self.faults.start_node(host.pbuffer_node_id)
         self.wait_io_ok(disk, timeout_seconds=60)
         self.assert_pattern(disk, payloads)

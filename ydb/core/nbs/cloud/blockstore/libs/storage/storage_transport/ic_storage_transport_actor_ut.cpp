@@ -171,6 +171,7 @@ Y_UNIT_TEST_SUITE(TICStorageTransportRegistrationTest)
             1);
         fixture.Runtime.Sim([&] { return !fixture.Future.HasValue(); });
         UNIT_ASSERT(fixture.Future.GetValue().GetStatus() == TStatus::ERROR);
+        UNIT_ASSERT(!fixture.DisconnectFuture.HasValue());
     }
 
     Y_UNIT_TEST(PropagatesRegistrationFailure)

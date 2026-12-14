@@ -411,11 +411,15 @@ private:
     }
 
 private:
-    void ReplyValidationError(const IEventHandle& request, Ydb::StatusIds::StatusCode status, TString error) {
+    void ReplyValidationError(const TActorId& sender, ui64 cookie, Ydb::StatusIds::StatusCode status, TString error) {
         auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         response->Record.SetStatus(status);
         NYql::IssueToMessage(NYql::TIssue(std::move(error)), response->Record.AddIssues());
-        Send(request.Sender, response.Release(), 0, request.Cookie);
+        Send(sender, response.Release(), 0, cookie);
+    }
+
+    void ReplyValidationError(const IEventHandle& request, Ydb::StatusIds::StatusCode status, TString error) {
+        ReplyValidationError(request.Sender, request.Cookie, status, std::move(error));
     }
 
     void Handle(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr& ev, const TActorContext& ctx) {
@@ -451,7 +455,11 @@ private:
         const auto assigned = std::find_if(slots.begin(), slots.end(), [](const auto& slot) {
             return slot.HasAssignedTenant() && !slot.GetAssignedTenant().empty();
         });
-        ServingComputeDatabase = assigned != slots.end() ? CanonizePath(assigned->GetAssignedTenant()) : TString{};
+        auto database = assigned != slots.end() ? CanonizePath(assigned->GetAssignedTenant()) : TString{};
+        if (ServingComputeDatabase != database) {
+            ServingComputeDatabase = std::move(database);
+            ++ServingComputeDatabaseGeneration;
+        }
     }
 
     void Handle(NPrivateEvents::TEvCancelColumnExpressionValidation::TPtr& ev, const TActorContext& ctx) {
@@ -477,7 +485,12 @@ private:
         Y_ABORT_UNLESS(active != ActiveColumnExpressionValidations.end() && active->second.Worker == ev->Sender);
 
         if (done.Response && !active->second.Cancelled) {
-            Send(active->second.Sender, done.Response.Release(), 0, active->second.Cookie);
+            if (active->second.AssignmentGeneration != ServingComputeDatabaseGeneration) {
+                ReplyValidationError(active->second.Sender, active->second.Cookie, Ydb::StatusIds::UNAVAILABLE,
+                    "KQP compute database assignment changed during column expression validation");
+            } else {
+                Send(active->second.Sender, done.Response.Release(), 0, active->second.Cookie);
+            }
         }
 
         ActiveColumnExpressionValidations.erase(active);
@@ -1169,6 +1182,7 @@ private:
         }
         auto [it, inserted] = ActiveColumnExpressionValidations.try_emplace(request.Owner, ev->Sender, ev->Cookie);
         Y_ENSURE(inserted);
+        it->second.AssignmentGeneration = ServingComputeDatabaseGeneration;
         it->second.Worker = Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig,
             KqpSettings, ModuleResolverState, request.Owner));
     }
@@ -1289,9 +1303,11 @@ private:
         ui64 Cookie;
         TActorId Worker = {};
         bool Cancelled = false;
+        ui64 AssignmentGeneration = 0;
     };
     THashMap<TActorId, TActiveColumnExpressionValidation> ActiveColumnExpressionValidations;
     TString ServingComputeDatabase;
+    ui64 ServingComputeDatabaseGeneration = 0;
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 
     ui64 ConfigGeneration = 0;

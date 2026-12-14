@@ -623,7 +623,7 @@ public:
     }
 
     void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}, ui32 columnCount = 1,
-        TInstant deadline = TInstant::Max())
+        TInstant deadline = TInstant::Max(), const TString& expectedComputeDatabase = {})
     {
         NKikimrSchemeOp::TTableDescription schema;
         for (ui32 i = 0; i < columnCount; ++i) {
@@ -640,6 +640,9 @@ public:
         auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema, deadline);
         if (owner) {
             NActors::ActorIdToProto(owner, request->Record.MutableOwner());
+        }
+        if (expectedComputeDatabase) {
+            request->Record.SetExpectedComputeDatabase(expectedComputeDatabase);
         }
         Runtime.Send(new IEventHandle(CompileService, sender ? sender : Edge, request.Release(), 0, cookie));
     }
@@ -1343,6 +1346,56 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto assigned = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(assigned->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
             assigned->Get()->Record.DebugString());
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationFencesTenantReassignment, ReturnToOriginal) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(11, sender, {}, 1, TInstant::Max(), "/Root");
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        const auto assign = [&](const TString& database) {
+            auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
+            pool->Record.AddSlots()->SetAssignedTenant(database);
+            test.Runtime.Send(new IEventHandle(test.CompileServiceActor, test.Edge, pool.Release()));
+        };
+        assign("/Root/Other");
+        if constexpr (ReturnToOriginal) {
+            assign("/Root");
+        }
+        const TString database = ReturnToOriginal ? "/Root" : "/Root/Other";
+        test.SendValidation(12, {}, {}, 1, TInstant::Max(), database);
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(13, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+
+        bootstraps.Unblock();
+        const auto stale = test.ReceiveValidation(sender);
+        UNIT_ASSERT_VALUES_EQUAL(stale->Cookie, 11u);
+        UNIT_ASSERT_VALUES_EQUAL(stale->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT(!stale->Get()->Record.HasResult());
+        const auto next = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 12u);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+
+        // Repeated assignment notifications must not invalidate an active request.
+        auto nextBootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { nextBootstraps.Stop().Unblock(); };
+        test.SendValidation(14, sender, {}, 1, TInstant::Max(), database);
+        test.Runtime.WaitFor("admitted validation after reassignment", [&] { return !nextBootstraps.empty(); }, TDuration::Seconds(30));
+        nextBootstraps.Stop();
+        assign(database);
+        test.SendValidation(15);
+        test.SendValidation(16, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        nextBootstraps.Unblock();
+        const auto unchanged = test.ReceiveValidation(sender);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged->Cookie, 14u);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {

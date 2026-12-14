@@ -84,6 +84,88 @@
       }
     ]
   },
+  "BigSerialInsertSelectKeepsSemiJoinAtCbo4": {
+    "schema": "schemas/BigSerialSemiJoin.sql",
+    "native_only": true,
+    "queries": [
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialInsertSelectKeepsSemiJoinAtCbo4_001.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialInsertSelectKeepsSemiJoinAtCbo4"
+        ]
+      }
+    ]
+  },
+  "BigSerialValuesAndReturning": {
+    "schema": "schemas/BigSerialValuesAndReturning.sql",
+    "queries": [
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_001.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning-Indexed"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_002.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning-Indexed"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_003.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning-Indexed"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_004.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning-Indexed"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_005.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning-Indexed"
+        ]
+      }
+    ]
+  },
+  "BigSerialValuesAndReturningIndexed": {
+    "schema": "schemas/BigSerialValuesAndReturningIndexed.sql",
+    "queries": [
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_001.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning+Indexed"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_002.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning+Indexed"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_003.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning+Indexed"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_004.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning+Indexed"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpYqlCoverage_BigSerialValuesAndReturning_005.sql",
+        "sources": [
+          "fallback/KqpYqlCoverage::BigSerialValuesAndReturning+Indexed"
+        ]
+      }
+    ]
+  },
   "Checked_45a702ed89": {
     "schema": "schemas/Checked_45a702ed89.sql",
     "queries": [

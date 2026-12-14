@@ -2995,6 +2995,20 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_compute_range-in_literal_nulls_/sql.yql"
         }
     ],
+    "test_sql2yql.test[compute_range-invalid_utf8_comparisons]": [
+        {
+            "checksum": "ebbb759685e48569a55bd9f257bb4800",
+            "size": 5776,
+            "uri": "https://{canondata_backend}/995452/b8ee889b49aa0e783af7618d21e0d59e75fe7f73/resource.tar.gz#test_sql2yql.test_compute_range-invalid_utf8_comparisons_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[compute_range-invalid_utf8_comparisons_optional]": [
+        {
+            "checksum": "a13a897acc69b75d5f5c27ef8beef978",
+            "size": 5791,
+            "uri": "https://{canondata_backend}/1937150/8d36357d0711ef5a21e620daed8fc55bd1010d34/resource.tar.gz#test_sql2yql.test_compute_range-invalid_utf8_comparisons_optional_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[compute_range-merge_adjacent]": [
         {
             "checksum": "b197ccf7f356aa691660853340f620c5",
@@ -16186,6 +16200,16 @@
     "test_sql_format.test[compute_range-in_literal_nulls]": [
         {
             "uri": "file://test_sql_format.test_compute_range-in_literal_nulls_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[compute_range-invalid_utf8_comparisons]": [
+        {
+            "uri": "file://test_sql_format.test_compute_range-invalid_utf8_comparisons_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[compute_range-invalid_utf8_comparisons_optional]": [
+        {
+            "uri": "file://test_sql_format.test_compute_range-invalid_utf8_comparisons_optional_/formatted.sql"
         }
     ],
     "test_sql_format.test[compute_range-merge_adjacent]": [

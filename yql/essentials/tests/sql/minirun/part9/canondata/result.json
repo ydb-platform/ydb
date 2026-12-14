@@ -313,6 +313,20 @@
             "uri": "https://{canondata_backend}/1773845/ae471a093458a945d95d0e4ade159a5e63f4725b/resource.tar.gz#test.test_compute_range-huge_in-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[compute_range-invalid_utf8_comparisons_optional-default.txt-Debug]": [
+        {
+            "checksum": "bd3915d24e0665d4eb3eff23cd8ce400",
+            "size": 2492,
+            "uri": "https://{canondata_backend}/1031349/add96466a43a5560258e61c839366edc8f69c372/resource.tar.gz#test.test_compute_range-invalid_utf8_comparisons_optional-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[compute_range-invalid_utf8_comparisons_optional-default.txt-Results]": [
+        {
+            "checksum": "f91557d5c97e76e425e481a47563fa80",
+            "size": 62559,
+            "uri": "https://{canondata_backend}/1031349/add96466a43a5560258e61c839366edc8f69c372/resource.tar.gz#test.test_compute_range-invalid_utf8_comparisons_optional-default.txt-Results_/results.txt"
+        }
+    ],
     "test.test[csee-general_side_effects--Debug]": [
         {
             "checksum": "511df1c9535497b27a109a7cf510d346",

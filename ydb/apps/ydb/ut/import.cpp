@@ -461,6 +461,39 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         );
     }
 
+    Y_UNIT_TEST_F(ImportDirectoryMetadataByPhysicalPrefix, TImportFixture) {
+        const TString prefix = "/" + TEST_BUCKET + "/archive/";
+        const TString directory = R"({"object_type":"directory"})";
+        PutS3Object(prefix + "metadata.json", directory);
+        PutS3Object(prefix + "empty/metadata.json", directory);
+        PutS3Object(prefix + "sub/metadata.json", directory);
+        PutS3TableExport("archive/sub/orders");
+        PutS3Object(prefix + "sub/orders/metadata.json", "{}");
+        PutS3Object(prefix + "sub/old_scheme.pb", "unrelated file");
+        PutS3TableExport("archive/sub/orders/index/indexImplTable");
+        PutS3Object(prefix + "SchemaMapping/metadata.json", R"({"kind":"SchemaMappingV0"})");
+        const auto endpoint = GetS3Endpoint();
+        for (bool onlyEmpty : {true, false}) {
+            auto& service = Service<TImportImpl>();
+            service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
+                .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectDisableVirtualAddressing(true);
+            if (onlyEmpty) {
+                service.ExpectItem("archive/empty", "/test_database/restored");
+            } else {
+                service.ExpectItem("archive", "/test_database/restored")
+                    .ExpectItem("archive/empty", "/test_database/restored/empty")
+                    .ExpectItem("archive/sub", "/test_database/restored/sub")
+                    .ExpectItem("archive/sub/orders", "/test_database/restored/sub/orders");
+            }
+            RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+                "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
+                "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+                "--item", onlyEmpty ? "src=archive/empty,dst=/test_database/restored" : "src=archive,dst=/test_database/restored"});
+        }
+    }
+
     Y_UNIT_TEST_F(ApplyExcludeClientFilter, TImportFixture) {
         PutS3TableExport("source/prefix/keep");
         PutS3TableExport("source/prefix/keep/by_customer/indexImplTable");

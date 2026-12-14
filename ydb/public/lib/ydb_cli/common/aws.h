@@ -71,6 +71,7 @@ struct TListS3Result {
 class IS3ClientWrapper {
 public:
     virtual TListS3Result ListObjectKeys(const TString& prefix, const std::optional<TString>& token) = 0;
+    virtual bool IsDirectoryBackup(const TString& metadataKey) = 0;
     virtual ~IS3ClientWrapper() = default;
 };
 

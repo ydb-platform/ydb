@@ -1,5 +1,7 @@
 ## 2.36.0 ##
 
+* `ydb import s3 --item` now discovers empty directories and directory attributes in unencrypted S3 exports.
+* `ydb export s3` and `ydb export nfs` include empty directories on servers with directory export enabled.
 * Added support for relative database paths in CLI commands. Workload and backup commands still require an absolute database path.
 * Fixed `ydb import s3` stripping trailing dots from destination table names.
 * Fixed `ydb export s3` and `ydb export nfs` incorrectly excluding absolute `--include` paths when using a relative database name. Empty `--exclude` patterns are now rejected.

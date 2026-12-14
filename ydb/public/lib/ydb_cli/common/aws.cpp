@@ -6,7 +6,11 @@
 #include <aws/core/Aws.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/s3/S3Client.h>
+#include <aws/s3/model/GetObjectRequest.h>
 #include <aws/s3/model/ListObjectsV2Request.h>
+#include <library/cpp/json/json_reader.h>
+
+#include <sstream>
 #endif
 
 namespace NYdb::NConsoleClient {
@@ -98,6 +102,20 @@ public:
             result.NextToken = TString(response.GetResult().GetNextContinuationToken());
         }
         return result;
+    }
+
+    bool IsDirectoryBackup(const TString& metadataKey) override {
+        const auto result = Client->GetObject(Aws::S3::Model::GetObjectRequest().WithBucket(Bucket).WithKey(metadataKey));
+        if (!result.IsSuccess()) {
+            throw TMisuseException() << "Cannot read " << metadataKey << ": " << result.GetError().GetMessage();
+        }
+        std::ostringstream body;
+        body << result.GetResult().GetBody().rdbuf();
+        NJson::TJsonValue metadata;
+        if (!NJson::ReadJsonTree(TString(body.str()), &metadata)) {
+            throw TMisuseException() << "Invalid backup metadata in " << metadataKey;
+        }
+        return metadata.Has("object_type") && metadata["object_type"].GetStringSafe() == "directory";
     }
 
 private:

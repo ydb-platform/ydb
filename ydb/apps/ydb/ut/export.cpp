@@ -14,16 +14,36 @@ const ui32 DEFAULT_RETRIES = 10;
 
 class TExportImpl : public TMockGrpcServiceBase<Ydb::Export::V1::ExportService::Service> {
 public:
-    grpc::Status ExportToS3(grpc::ServerContext* context, const Ydb::Export::ExportToS3Request* request, Ydb::Export::ExportToS3Response* response) override {
-        Y_UNUSED(context);
+    grpc::Status ExportToS3(grpc::ServerContext*, const Ydb::Export::ExportToS3Request* request, Ydb::Export::ExportToS3Response* response) override {
+        CHECK_EXP(!ExpectExplicitItems, "Unexpected recursive export");
+        return CheckExport(request, response);
+    }
+
+    grpc::Status ExportItemsToS3(grpc::ServerContext*, const Ydb::Export::ExportToS3Request* request, Ydb::Export::ExportToS3Response* response) override {
+        CHECK_EXP(ExpectExplicitItems, "Unexpected explicit export");
+        return CheckExport(request, response);
+    }
+
+    grpc::Status CheckExport(const Ydb::Export::ExportToS3Request* request, Ydb::Export::ExportToS3Response* response) {
         ++ExportCalls;
         CheckS3Params(request);
+        CheckExcludeRegexps(request->settings());
         CheckItems(request);
         auto status = FillResponse<Ydb::Export::ExportToS3Result>(response, "s3");
         return status;
     }
 
     grpc::Status ExportToFs(grpc::ServerContext*, const Ydb::Export::ExportToFsRequest* request, Ydb::Export::ExportToFsResponse* response) override {
+        CHECK_EXP(!ExpectExplicitItems, "Unexpected recursive export");
+        return CheckExport(request, response);
+    }
+
+    grpc::Status ExportItemsToFs(grpc::ServerContext*, const Ydb::Export::ExportToFsRequest* request, Ydb::Export::ExportToFsResponse* response) override {
+        CHECK_EXP(ExpectExplicitItems, "Unexpected explicit export");
+        return CheckExport(request, response);
+    }
+
+    grpc::Status CheckExport(const Ydb::Export::ExportToFsRequest* request, Ydb::Export::ExportToFsResponse* response) {
         ++ExportCalls;
         CHECK_EXP(request->settings().base_path() == CommonDstPrefix, "Incorrect FS base path");
         CHECK_EXP(request->settings().source_path() == CommonSourcePrefix, "Incorrect FS source path");
@@ -56,7 +76,6 @@ public:
             CHECK_EXP(settings.has_ydb_dump(), "Expected YDB dump format");
         }
         CheckEncryptionSettings(settings);
-        CheckExcludeRegexps(settings);
     }
 
     template <typename TRequest>
@@ -74,6 +93,12 @@ public:
                     return settings.items(i).destination_path();
                 }
             }();
+            if (ExpectExplicitItems) {
+                CHECK_EXP(settings.items(i).expected_type() != Ydb::Scheme::Entry::TYPE_UNSPECIFIED, "Missing expected type");
+                if (static_cast<size_t>(i) < ExpectedInherited.size()) {
+                    CHECK_EXP(settings.items(i).destination_inherited() == ExpectedInherited[i], "Wrong destination origin");
+                }
+            }
             CHECK_EXP(destination == Items[i].second,
                 "Incorrect item destination at " << i << ": \"" << destination << "\" instead of \"" << Items[i].second << "\"");
         }
@@ -170,6 +195,8 @@ public:
         SymmetricKey.clear();
         IncludeIndexData = false;
         ExcludeRegexps.clear();
+        ExpectExplicitItems = false;
+        ExpectedInherited.clear();
         LegacySelectedItem.Clear();
         ExpectedExportCalls = 1;
         ExportCalls = 0;
@@ -301,6 +328,8 @@ public:
     TString SymmetricKey;
     bool IncludeIndexData = false;
     std::vector<TString> ExcludeRegexps;
+    bool ExpectExplicitItems = false;
+    std::vector<bool> ExpectedInherited;
     TMaybe<TString> LegacySelectedItem;
     int ExpectedExportCalls = 1;
     int ExportCalls = 0;
@@ -358,6 +387,55 @@ public:
 };
 
 Y_UNIT_TEST_SUITE(ExportTest) {
+    Y_UNIT_TEST_F(EmptyDirectoriesUseExplicitItems, TExportFixture) {
+        const TString root = GetDatabase() + "/archive";
+        for (bool nfs : {false, true}) {
+            for (bool explicitItem : {false, true}) {
+                auto& scheme = Service<TSchemeImpl>();
+                scheme.SupportExplicitItems = true;
+                scheme.ExpectListDirectory(root).ExpectChild(root, "skip", Ydb::Scheme::Entry::TABLE);
+                auto& service = Service<TExportImpl>();
+                service.ExpectExplicitItems = true;
+                service.ExpectedInherited = {false};
+                service.ExpectItem(root, "");
+                auto args = ExportArgs({}, {}, nfs);
+                if (nfs) {
+                    service.ExpectCommonDstPrefix("/dst").ExpectCommonSourcePrefix(explicitItem ? TString{} : root);
+                } else {
+                    service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                        .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                        .ExpectCommonDstPrefix("dst").ExpectCommonSourcePrefix(explicitItem ? TString{} : root);
+                }
+                if (explicitItem) {
+                    args.insert(args.end(), {"--include", "archive"});
+                } else {
+                    args.insert(args.end(), {"--root-path", root});
+                }
+                args.insert(args.end(), {"--exclude", "skip"});
+                RunCli(std::move(args));
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeRootInAbsoluteDatabase, TExportFixture) {
+        const TString root = GetDatabase() + "/app";
+        for (const bool nfs : {false, true}) {
+            auto& scheme = Service<TSchemeImpl>();
+            scheme.SupportExplicitItems = true;
+            scheme.ExpectListDirectory(root).ExpectChild(root, "orders", Ydb::Scheme::Entry::TABLE);
+            // Attribute filtering belongs to the explicit RPC. The CLI must
+            // forward the selected table without describing it first.
+            Service<TTableImpl>().SetTableAttribute(root + "/orders", "__omit_backup", "true");
+            auto& service = Service<TExportImpl>();
+            service.ExpectExplicitItems = true;
+            service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                .ExpectItem(root, "").ExpectItem(root + "/orders", "");
+            RunCli(ExportArgs({"--root-path", "app", "--exclude", "never"}, {}, nfs));
+        }
+    }
+
     Y_UNIT_TEST_F(ExpandExternalDataSources, TExportFixture) {
         for (const bool nfs : {false, true}) {
             Service<TSchemeImpl>()
@@ -382,6 +460,29 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             }
             args.insert(args.end(), {"--exclude", "skip"});
             RunCli(std::move(args));
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseNegotiatesDirectoryExport, TExportFixture) {
+        for (const bool nfs : {false, true}) {
+            for (const bool explicitItem : {false, true}) {
+                auto& scheme = Service<TSchemeImpl>();
+                scheme.ExpectedDatabase = "tenant";
+                scheme.SupportExplicitItems = true;
+                scheme.ExpectListDirectory(explicitItem ? "app/./archive" : "app");
+                auto& service = Service<TExportImpl>();
+                service.ExpectExplicitItems = true;
+                service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                    .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                    .ExpectCommonSourcePrefix("app").ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                    .ExpectItem(explicitItem ? "archive" : ".", "")
+                    .ExpectExcludeRegexp("^never$");
+                auto args = ExportArgs({"--root-path", "app", "--exclude", "^never$"}, "tenant", nfs);
+                if (explicitItem) {
+                    args.insert(args.end(), {"--include", "./archive"});
+                }
+                RunCli(args);
+            }
         }
     }
 
@@ -441,6 +542,41 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST_F(ExplicitDirectoriesKeepOnlyListedChildren, TExportFixture) {
+        const TString root = GetDatabase() + "/app";
+        auto& scheme = Service<TSchemeImpl>();
+        scheme.SupportExplicitItems = true;
+        scheme.ExpectListDirectory(root)
+            .ExpectChild(root, "archive", Ydb::Scheme::Entry::DIRECTORY)
+            .ExpectChild(root, "orders", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(root, "skip", Ydb::Scheme::Entry::TABLE)
+            .ExpectListDirectory(root + "/archive");
+        auto& service = Service<TExportImpl>();
+        service.ExpectExplicitItems = true;
+        service.ExpectedInherited = {false, true, true};
+        service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key").ExpectCommonDstPrefix("dst")
+            .ExpectItem(root, "target").ExpectItem(root + "/archive", "target/archive").ExpectItem(root + "/orders", "target/orders");
+        RunCli(ExportArgs({"--item", "src=app,dst=target", "--exclude", "/skip$"}));
+    }
+
+    Y_UNIT_TEST_F(EmptyDirectoriesWithoutServerCapabilityUseClientSelection, TExportFixture) {
+        Service<TSchemeImpl>().ExpectListDirectory(GetDatabase()).ExpectChild(GetDatabase(), "keep", Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key").ExpectCommonDstPrefix("dst")
+            .ExpectItem(GetDatabase() + "/keep", "dst/keep");
+        RunCli(ExportArgs({"--exclude", "skip"}));
+    }
+
+    Y_UNIT_TEST_F(DirectoryListingPropagatesAccessErrors, TExportFixture) {
+        Service<TSchemeImpl>().ListDirectoryStatus = Ydb::StatusIds::UNAUTHORIZED;
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        TString stderrOutput;
+        RunCli(ExportArgs({"--exclude", "skip"}), {}, {}, &stderrOutput);
+        UNIT_ASSERT_STRING_CONTAINS(stderrOutput, "UNAUTHORIZED");
     }
 
     Y_UNIT_TEST_F(RelativeDatabaseEmptyExpansionDoesNotStartExport, TExportFixture) {

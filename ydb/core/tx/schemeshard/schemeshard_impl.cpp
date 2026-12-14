@@ -1068,13 +1068,10 @@ void TSchemeShard::ClearDescribePathCaches(const TPathElement::TPtr node, bool f
     } else if (node->PathType == NKikimrSchemeOp::EPathType::EPathTypeTable) {
         Y_ABORT_UNLESS(Tables.contains(node->PathId));
         TTableInfo::TPtr tabletInfo = Tables.at(node->PathId);
-        tabletInfo->PreserializedTablePartitionsElems.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeysElems.clear();
-        tabletInfo->PreserializedTableSplitBoundariesElems.clear();
+        tabletInfo->PreserializedTablePartitionsChunks.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysChunks.clear();
+        tabletInfo->PreserializedTableSplitBoundariesChunks.clear();
         tabletInfo->PreserializedTablePartitionStatsElems.clear();
-        tabletInfo->PreserializedTablePartitionsCompact.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeysCompact.clear();
-        tabletInfo->PreserializedTableSplitBoundariesCompact.clear();
     }
 }
 

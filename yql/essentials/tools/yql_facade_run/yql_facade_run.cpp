@@ -487,9 +487,6 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     }
 
     auto res = NLastGetopt::TOptsParseResult(&opts, argc, argv);
-    if (!res.Has("langver") && ProjectSettings.LangVer) {
-        LangVer = *ProjectSettings.LangVer;
-    }
 
     if (qstorageCrashAware && QPlayerMode != EQPlayerMode::Capture) {
         throw yexception() << "qstorage-crash-aware requires capture or capture-full";

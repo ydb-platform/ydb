@@ -110,7 +110,7 @@ bool DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::set<s
 
     if (error || doNotNeedToRestore) {
         // skip checking
-    } else if (info->GetQuorumChecker().GetBlobState(layout, {&info->GetTopology()}) != TBlobStorageGroupInfo::EBS_FULL) {
+    } else if (TBlobStorageGroupInfo::GetGeometryBlobState(layout, {&info->GetTopology()}) != TBlobStorageGroupInfo::EBS_FULL) {
         error = "Blob is not in EBS_FULL state";
     } else {
         switch (info->Type.GetErasure()) {
@@ -1053,7 +1053,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
             initialLayout.AddItem(disk, disk % 3, info->Type);
         }
-        UNIT_ASSERT(info->GetQuorumChecker().CheckQuorumForSubgroup(
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(
             initialLayout.GetInvolvedDisks(&info->GetTopology())));
         env.Sim(TDuration::Seconds(30));
 

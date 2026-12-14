@@ -8,6 +8,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -766,7 +767,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             return destinationClient.DescribeTopic("/Root/topic").GetValueSync();
         });
         UNIT_ASSERT_C(destination.IsSuccess(), destination.GetIssues().ToString());
-        checkRoots(destination.GetTopicDescription(), 3, 8);
+        checkRoots(destination.GetTopicDescription(), 3, NPQ::MAX_TOPIC_PARTITIONS);
     }
 
     Y_UNIT_TEST(CreatesMissingDestinationParent) {
@@ -1000,7 +1001,101 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.ReadDestinationAsConsumer({"after-failover"}, end);
     }
 
-    Y_UNIT_TEST(CleanSwitchoverSkipsOwnershipLookup) {
+    Y_UNIT_TEST_TWIN(StopRestoresSourceTopicSettings, SourceWasMirror) {
+        for (const auto finalState : {TReplication::EState::Done, TReplication::EState::Removing}) {
+            TEnv env;
+            auto& runtime = env.GetRuntime();
+            auto topic = MakeTopicDescription({.Name = "topic"});
+            topic->SetTotalGroupCount(2);
+            auto& config = *topic->MutablePQTabletConfig();
+            config.SetReplicationSourceConsumer("replicator");
+            config.SetReplicatedConfigVersion(7);
+            auto* strategy = config.MutablePartitionStrategy();
+            strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+            strategy->SetMinPartitionCount(2);
+            strategy->SetMaxPartitionCount(NPQ::MAX_TOPIC_PARTITIONS);
+            auto* mirror = config.MutablePartitionConfig()->MutableMirrorFrom();
+            mirror->SetEndpoint("localhost");
+            mirror->SetEndpointPort(2135);
+            mirror->SetTopic("/Root/source");
+            mirror->SetConsumer("replicator");
+            auto* after = config.MutableAfterReplicationConfig();
+            after->SetMinPartitionCount(1);
+            after->SetMaxPartitionCount(8);
+            if constexpr (SourceWasMirror) {
+                after->MutableMirrorFrom()->CopyFrom(*mirror);
+                after->MutableMirrorFrom()->SetTopic("/Root/upstream");
+                after->MutableMirrorFrom()->SetConsumer("upstream-reader");
+            }
+            const auto saved = *after;
+            UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+
+            const auto alter = [&](TReplication::EState state) {
+                TTopicMirrorSettings settings;
+                settings.Config->SetConsumer("replicator");
+                runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root"),
+                    1, 1, env.GetPathId("/Root/topic"), state, std::move(settings)));
+                const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
+                UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+                return env.GetDescription("/Root/topic").GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+            };
+
+            // PAUSED detaches the current mirror but retains temporary limits and restoration settings.
+            const auto paused = alter(TReplication::EState::Paused);
+            UNIT_ASSERT(!paused.GetPartitionConfig().HasMirrorFrom());
+            UNIT_ASSERT_VALUES_EQUAL(paused.GetPartitionStrategy().GetMinPartitionCount(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(paused.GetPartitionStrategy().GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
+            UNIT_ASSERT_VALUES_EQUAL(paused.GetAfterReplicationConfig().SerializeAsString(), saved.SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(paused.GetReplicationSourceConsumer(), "replicator");
+
+            const auto restored = alter(finalState);
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetPartitionStrategy().GetMinPartitionCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetPartitionStrategy().GetMaxPartitionCount(), 8);
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetPartitionConfig().HasMirrorFrom(), SourceWasMirror);
+            if constexpr (SourceWasMirror) {
+                UNIT_ASSERT_VALUES_EQUAL(restored.GetPartitionConfig().GetMirrorFrom().SerializeAsString(),
+                    saved.GetMirrorFrom().SerializeAsString());
+            }
+            UNIT_ASSERT(!restored.HasAfterReplicationConfig());
+            UNIT_ASSERT(!restored.HasReplicatedConfigVersion());
+            UNIT_ASSERT(!restored.HasReplicationSourceConsumer());
+
+            // Retrying completion or dropping a DONE replication must not clear the restored mirror.
+            const auto repeated = alter(TReplication::EState::Removing);
+            UNIT_ASSERT_VALUES_EQUAL(repeated.SerializeAsString(), restored.SerializeAsString());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(StopWithoutSavedPartitionLimits, HasSavedConfig) {
+        TEnv env;
+        auto topic = MakeTopicDescription({.Name = "topic"});
+        auto& config = *topic->MutablePQTabletConfig();
+        config.SetReplicationSourceConsumer("replicator");
+        auto* strategy = config.MutablePartitionStrategy();
+        strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+        strategy->SetMinPartitionCount(1);
+        strategy->SetMaxPartitionCount(NPQ::MAX_TOPIC_PARTITIONS);
+        if constexpr (HasSavedConfig) {
+            config.MutableAfterReplicationConfig();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+        TTopicMirrorSettings settings;
+        settings.Config->SetConsumer("replicator");
+        auto& runtime = env.GetRuntime();
+        runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root"),
+            1, 1, env.GetPathId("/Root/topic"), TReplication::EState::Removing, std::move(settings)));
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        const auto restored = env.GetDescription("/Root/topic").GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_C(restored.IsInitialized(), restored.InitializationErrorString());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetPartitionStrategy().HasMinPartitionCount(), !HasSavedConfig);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetPartitionStrategy().HasMaxPartitionCount(), !HasSavedConfig);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetPartitionStrategy().GetMaxPartitionCount(), HasSavedConfig ? 1 : NPQ::MAX_TOPIC_PARTITIONS);
+        UNIT_ASSERT(!restored.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT(!restored.HasAfterReplicationConfig());
+    }
+
+    Y_UNIT_TEST_TWIN(CleanSwitchoverSkipsOwnershipLookup, HasStrategy) {
         TTestActorRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto parent = runtime.AllocateEdgeActor();
@@ -1029,11 +1124,26 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         response->Record.SetPath("/Root/topic");
         auto& description = *response->Record.MutablePathDescription();
         description.MutableSelf()->SetName("topic");
-        description.MutablePersQueueGroup()->MutablePQTabletConfig();
+        auto* topic = description.MutablePersQueueGroup();
+        topic->AddPartitions()->SetPartitionId(0);
+        auto* config = topic->MutablePQTabletConfig();
+        if constexpr (HasStrategy) {
+            auto* strategy = config->MutablePartitionStrategy();
+            strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+            strategy->SetMinPartitionCount(1);
+            strategy->SetMaxPartitionCount(1);
+        }
         runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
 
         const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
         UNIT_ASSERT_VALUES_EQUAL(next->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
+        const auto& proposal = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction&>(*next->Get()->Ev);
+        const auto& prepared = proposal.Record.GetTransaction(0).GetAlterPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_C(prepared.IsInitialized(), prepared.InitializationErrorString());
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMinPartitionCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
+        UNIT_ASSERT(prepared.GetPartitionStrategy().GetPartitionStrategyType() == (HasStrategy
+            ? NKikimrPQ::TPQTabletConfig::CAN_SPLIT : NKikimrPQ::TPQTabletConfig::DISABLED));
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {

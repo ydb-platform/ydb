@@ -1,8 +1,21 @@
 #include "ut_helpers.h"
 
+#include <ydb/core/base/tablet.h>
 #include <ydb/core/driver_lib/version/version.h>
+#include <ydb/core/protos/tx_proxy.pb.h>
 
 namespace NKikimr {
+
+NKikimrMiniKQL::TResult RunTabletLocalQuery(TEnvironmentSetup& env, ui64 tabletId, const TString& program) {
+    auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
+    request->Record.MutableProgram()->MutableProgram()->SetText(program);
+    const auto sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+    env.Runtime->SendToPipe(tabletId, sender, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+    const auto response = env.WaitForEdgeActorEvent<TEvTablet::TEvLocalMKQLResponse>(sender);
+    const auto& record = response->Get()->Record;
+    UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NKikimrProto::OK, record.DebugString());
+    return record.GetExecutionEngineEvaluatedResponse();
+}
 
 TString MakeData(ui32 dataSize, ui32 step) {
     TString data(dataSize, '\0');

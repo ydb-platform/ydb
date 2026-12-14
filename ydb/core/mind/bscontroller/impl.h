@@ -982,7 +982,7 @@ public:
                     failed |= {Topology.get(), {(ui8)slot->RingIdx, (ui8)slot->FailDomainIdx, (ui8)slot->VDiskIdx}};
                 }
             }
-            if (Topology->QuorumChecker->CheckFailModelForGroupDomains(failed)) {
+            if (TBlobStorageGroupInfo::CheckGeometryFailModelForGroupDomains(failed)) {
                 SeenOperational = true;
             }
         }
@@ -1041,6 +1041,14 @@ public:
         bool IsBridgeConversionCandidate() const {
             return !VDisksInGroup.empty() && !VirtualGroupState && !BlobDepotId && !DDisk && !BridgeGroupInfo &&
                 !BridgeProxyGroupId && !BridgePileId;
+        }
+
+        bool NeedsMirror3dcRecoveryBeforeBridgeConversion() const {
+            using NKikimrBlobStorage::TDataCenterState;
+            using NKikimrBlobStorage::TGroupState;
+            const auto config = GetMirror3dcConfiguration();
+            return ErasureSpecies == TErasureType::ErasureMirror3dc && (config.State != TGroupState::NORMAL ||
+                std::ranges::any_of(config.Realms, [](auto state) { return state != TDataCenterState::INCLUDED; }));
         }
 
         // the bridged group being made ordinary one (its pool is not bridged anymore) keeps its authority part only,
@@ -1723,6 +1731,44 @@ public:
         void OnClone(const THolder<TDriveSerialInfo>&) {}
     };
 
+    struct TBackupPileS3Settings {
+        using Table = Schema::BackupPileS3Settings;
+        ui64 DefinitionGeneration = 0;
+        ui64 Revision = 0;
+        TString Settings;
+
+        bool MatchesDefinition(const TBridgeInfo::TPile& pile) const {
+            return DefinitionGeneration && DefinitionGeneration == pile.BackupDefinitionGeneration;
+        }
+
+        NKikimrBlobStorage::TBlobDepotS3Update GetUpdate() const {
+            NKikimrBlobStorage::TBlobDepotS3Update update;
+            Y_ABORT_UNLESS(update.ParseFromString(Settings));
+            return update;
+        }
+
+        template<typename T>
+        static void Apply(TBlobStorageController*, T&& callback) {
+            static TTableAdapter<Table, TBackupPileS3Settings, Table::DefinitionGeneration, Table::Revision, Table::Settings> adapter(
+                &TBackupPileS3Settings::DefinitionGeneration, &TBackupPileS3Settings::Revision, &TBackupPileS3Settings::Settings);
+            callback(&adapter);
+        }
+    };
+
+    using TBackupPileSettingsMap = TMap<TString, TBackupPileS3Settings>;
+    TBackupPileSettingsMap BackupPileS3Settings;
+
+    static const TBackupPileS3Settings* FindBackupPileS3Settings(const TBridgeInfo::TPile& pile, const TBackupPileSettingsMap& settings) {
+        const auto* row = settings.FindPtr(pile.Name);
+        return row && row->MatchesDefinition(pile) ? row : nullptr;
+    }
+
+    // Both the bridge profile and the BSC overrides have monotonically increasing revisions.
+    static ui64 GetBackupConfigRevision(const TBridgeInfo::TPile& pile, const TBackupPileSettingsMap& settings) {
+        const auto* row = FindBackupPileS3Settings(pile, settings);
+        return pile.BackupConfigRevision + (row ? row->Revision : 0);
+    }
+
     struct TBlobDepotDeleteQueueInfo {
         using Table = Schema::BlobDepotDeleteQueue;
 
@@ -2186,6 +2232,7 @@ public:
     TActorId GroupStateActorId;
     using TGroupPolicyStepResult = std::expected<std::optional<TMirror3dcGroupConfiguration>, TString>;
     TGroupPolicyStepResult GetGroupPolicyStep(const TGroupInfo& group, const TMirror3dcGroupConfiguration& current) const;
+    bool AllowsMirror3dcStateManagement(const TGroupInfo& group, const TStoragePoolInfo& pool) const;
     void UpdateGroupStateActor(TGroupId groupId);
 
     TActorId ClusterBalanceActorId;
@@ -2652,6 +2699,7 @@ private:
         bool bridged) const;
     NKikimrBridge::ESynchronizationStatus GetBridgeSyncStatus(TGroupId groupId);
     void Handle(TEvBlobStorage::TEvControllerQueryBridgeStorage::TPtr& ev);
+    void Handle(TEvBlobStorage::TEvControllerSetBackupCredentials::TPtr ev);
     Ydb::StatusIds::StatusCode SelectBridgeStoragePools(const NKikimrBridge::TStorageQuery& query,
         std::set<TBoxStoragePoolId>& selected, NBridgeStorage::TReportBudget& budget, TString& error) const;
 
@@ -2876,6 +2924,7 @@ public:
             hFunc(TEvBlobStorage::TEvControllerRegisterNode, Handle);
             hFunc(TEvBlobStorage::TEvControllerGetGroup, Handle);
             hFunc(TEvBlobStorage::TEvControllerQueryBridgeStorage, Handle);
+            hFunc(TEvBlobStorage::TEvControllerSetBackupCredentials, Handle);
             hFunc(TEvBlobStorage::TEvControllerSelectGroups, Handle);
             hFunc(TEvBlobStorage::TEvControllerUpdateDiskStatus, Handle);
             hFunc(TEvBlobStorage::TEvControllerUpdateGroupStat, Handle);
@@ -3182,6 +3231,7 @@ public:
     };
 
     std::map<TGroupId, TStaticGroupInfo> StaticGroups;
+    NKikimrBridge::EStorageMode StaticStorageMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
 
     struct TStaticVSlotInfo {
         const TVDiskID VDiskId;
@@ -3356,8 +3406,7 @@ public:
 
     void SerializeSettings(NKikimrBlobStorage::TUpdateSettings *settings);
 
-    static NKikimrBlobStorage::TGroupStatus::E DeriveStatus(const TBlobStorageGroupInfo::TTopology *topology,
-        const TBlobStorageGroupInfo::TGroupVDisks& failed);
+    static NKikimrBlobStorage::TGroupStatus::E DeriveStatus(const TBlobStorageGroupInfo::TGroupVDisks& failed);
 
     static bool CompareMetrics(const NKikimrBlobStorage::TPDiskMetrics& prev, const NKikimrBlobStorage::TPDiskMetrics& cur,
         bool committedAtLeastOnce);

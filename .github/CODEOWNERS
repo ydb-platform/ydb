@@ -160,6 +160,7 @@
 /ydb/library/db_pool/ @ydb-platform/fq
 /ydb/library/query_actor/ @ydb-platform/fq
 /ydb/library/sql_identifier/ @ydb-platform/fq
+/ydb/library/table_creator/ @ydb-platform/fq
 /ydb/library/testlib/common/ @ydb-platform/fq
 /ydb/library/testlib/pq_helpers/ @ydb-platform/fq
 /ydb/library/testlib/s3_recipe_helper/ @ydb-platform/fq

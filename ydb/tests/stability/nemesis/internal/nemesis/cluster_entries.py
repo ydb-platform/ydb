@@ -318,8 +318,8 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
     for wire, cls, sched, scope, tkind, extra in (
         ("SafelyBreakDiskNemesis", ClusterSafelyBreakDiskNemesis, 400, ImpactScope.DISK, TargetKind.DISK,
          {"recovery": "extract", "auto_recovery_sec": 120}),
-        # Obliterate: confirm waits out full re-replication.
-        ("SafelyCleanupDisksNemesis", ClusterSafelyCleanupDisksNemesis, 400, ImpactScope.DISK, TargetKind.DISK,
+        # Cleanup stops the node and affects every drive on it.
+        ("SafelyCleanupDisksNemesis", ClusterSafelyCleanupDisksNemesis, 400, ImpactScope.NODE, TargetKind.NODE,
          {"recovery": "extract", "auto_recovery_sec": 90, "confirm_timeout_sec": 7200}),
         # ("RollingUpdateClusterNemesis", ClusterRollingUpdateNemesis, 120, ImpactScope.NODE, TargetKind.NODE, {}),
         ("StopStartNodeNemesis", ClusterStopStartNodeNemesis, 400, ImpactScope.NODE, TargetKind.NODE,
@@ -396,13 +396,12 @@ def _topology_conditional_entries() -> dict[str, dict[str, Any]]:
                 "runner": cls(),
                 "schedule": sched,
                 "ui_group": _BRIDGE_UI_GROUP,
-                # Per-type /api/schedule still uses this planner. The boundary scheduler does not:
+                # Compatibility planner metadata; explicit target dispatch uses pile_inject_fanout:
                 # target_kind PILE fans out over the pile it already chose (see pile_inject_fanout).
                 "planner_factory": _bridge_pile_fanout_planner_factory,
                 "target_kind": TargetKind.PILE,
                 "impact_scope": ImpactScope.PILE,
-                # A pile is not an erasure domain. BYPASS keeps it off the fail-domain budget.
-                "guard_mode": GuardMode.BYPASS,
+                "guard_mode": GuardMode.FULL,
                 "supports_manual": False,
             }
 

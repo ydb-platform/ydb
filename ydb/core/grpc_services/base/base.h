@@ -61,7 +61,8 @@ namespace NGRpcService {
 
 using TYdbIssueMessageType = Ydb::Issue::IssueMessage;
 
-void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues);
+void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status,
+    const NYql::TIssues& issues, const NProtoBuf::Descriptor& requestType);
 
 template <typename TResponse>
 NYql::TIssues GetResponseAuditIssues(const TResponse& response) {
@@ -1191,7 +1192,7 @@ public:
         if (AuditLogHook) {
             const auto& issues = !responseIssues.Empty() ? responseIssues
                 : !AuditResponseIssues.Empty() ? AuditResponseIssues : IssueManager_.GetIssues();
-            AddAuditLogReason(AuditLogParts, status, issues);
+            AddAuditLogReason(AuditLogParts, status, issues, *TRequest::descriptor());
             AuditLogHook(status, GetAuditLogParts());
             // Drop hook to avoid double logging in case when operation implemention
             // invokes both FinishRequest() (indirectly) and FinishStream()
@@ -1713,7 +1714,8 @@ private:
 
     void AuditLogRequestEnd(Ydb::StatusIds::StatusCode status) {
         if (AuditLogHook) {
-            AddAuditLogReason(AuditLogParts, status, AuditResponseIssues.Empty() ? IssueManager.GetIssues() : AuditResponseIssues);
+            const auto& issues = AuditResponseIssues.Empty() ? IssueManager.GetIssues() : AuditResponseIssues;
+            AddAuditLogReason(AuditLogParts, status, issues, *TRequest::descriptor());
             AuditLogHook(status, GetAuditLogParts());
             // Drop hook to avoid double logging in case when operation implemention
             // invokes both FinishRequest() (indirectly) and FinishStream()

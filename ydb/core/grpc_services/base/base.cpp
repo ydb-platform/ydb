@@ -1,13 +1,38 @@
 #include "base.h"
 
-#include <library/cpp/string_utils/relaxed_escaper/relaxed_escaper.h>
+#include <ydb/public/api/protos/annotations/sensitive.pb.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <util/charset/utf8.h>
 #include <util/string/cast.h>
 
 namespace NKikimr::NGRpcService {
+namespace {
 
-void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues) {
+TString QueryErrorReason(const NYql::TIssues& issues) {
+    NYql::TIssueCode code = NYql::DEFAULT_ERROR;
+    ui16 depth = 0;
+    for (const auto& issue : issues) {
+        NYql::WalkThroughIssues(issue, /*leafOnly=*/false, [&](const NYql::TIssue& current, ui16 level) {
+            if (current.GetSeverity() <= NYql::TSeverityIds::S_ERROR && current.GetCode() != NYql::DEFAULT_ERROR
+                && (code == NYql::DEFAULT_ERROR || level > depth)) {
+                code = current.GetCode();
+                depth = level;
+            }
+        });
+    }
+    if (code == NYql::DEFAULT_ERROR) {
+        return {};
+    }
+    const auto& name = NYql::TIssuesIds::EIssueCode_Name(code);
+    return name.empty() ? "Issue " + ToString(code) : TString(name);
+}
+
+} // namespace
+
+void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status,
+    const NYql::TIssues& issues, const NProtoBuf::Descriptor& requestType)
+{
     if (status == Ydb::StatusIds::SUCCESS) {
         return;
     }
@@ -15,7 +40,10 @@ void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status,
     if (!reason.empty()) {
         return;
     }
-    reason = NEscJ::EscapeJ<false, true>(issues.ToOneLineString());
+    // Query diagnostics (e.g. Ensure) can contain parameter or row values, even for a prepared query.
+    const auto* parameters = requestType.FindFieldByName("parameters");
+    reason = parameters && parameters->options().GetExtension(Ydb::sensitive)
+        ? QueryErrorReason(issues) : issues.ToOneLineString();
     if (reason.empty()) {
         reason = Ydb::StatusIds::StatusCode_IsValid(status)
             ? TString(Ydb::StatusIds::StatusCode_Name(status))

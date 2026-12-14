@@ -4,6 +4,7 @@
 #include <library/cpp/json/writer/json.h>
 #include <library/cpp/logger/record.h>
 #include <library/cpp/logger/backend.h>
+#include <library/cpp/string_utils/relaxed_escaper/relaxed_escaper.h>
 
 #include <ydb/core/base/events.h>
 #include <ydb/library/actors/core/log.h>
@@ -110,7 +111,13 @@ TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
     for (auto it = parts.begin(); it != parts.end(); it++) {
         if (it != parts.begin())
             ss << ", ";
-        ss << it->first << "=" << it->second;
+        ss << it->first << "=";
+        if (it->first == "reason") {
+            // Keep diagnostics on one line. Quotes and backslashes are literal in TXT.
+            NEscJ::EscapeJ<false, true>(it->second, ss, "\"\\");
+        } else {
+            ss << it->second;
+        }
     }
     ss << Endl;
     return ss.Str();

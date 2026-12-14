@@ -3,9 +3,11 @@ import logging
 import json
 from contextlib import closing
 
+import pytest
+
 from ydb import Driver, DriverConfig, SessionPool, TableClient, TableDescription, Column, OptionalType, PrimitiveType
 from ydb.topic import TopicClient, TopicAlterConsumer
-from ydb.issues import Unauthorized, SchemeError
+from ydb.issues import PreconditionFailed, Unauthorized, SchemeError
 from ydb.draft import DynamicConfigClient
 from ydb.query import QuerySessionPool
 from ydb.public.api.protos.draft.ydb_bridge_pb2 import SetBackupCredentialsRequest
@@ -240,6 +242,22 @@ def test_dml(ydb_cluster):
                     pass
 
     return capture_audit.canonize()
+
+
+def test_query_error_does_not_log_parameters(ydb_cluster):
+    query = 'DECLARE $message AS Utf8; SELECT Ensure(1, false, $message);'
+    marker = 'private-query-parameter'
+    capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['grpc-proxy'])
+    with Driver(DriverConfig(cluster_endpoint(ydb_cluster), DATABASE, auth_token=TOKEN)) as driver:
+        with QuerySessionPool(driver) as pool, capture:
+            with pytest.raises(PreconditionFailed, match=marker):
+                pool.execute_with_retries(query, parameters={'$message': (marker, PrimitiveType.Utf8.proto)})
+
+    records = [json.loads(line) for line in capture.captured.splitlines()]
+    errors = [r for r in records if r['operation'] == 'ExecuteQueryRequest' and r['status'] == 'ERROR']
+    assert len(errors) == 1, records
+    assert errors[0]['reason'] == 'PRECONDITION_FAILED'
+    assert marker not in capture.captured
 
 
 def test_kill_tablet_using_developer_ui(ydb_cluster):

@@ -2,6 +2,7 @@
 #include <ydb/public/api/protos/ydb_scheme.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/library/testlib/helpers.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -134,6 +135,34 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Database is unavailable");
     }
 
+    Y_UNIT_TEST(QueryReasonUsesNestedErrorCode) {
+        using TQuery = TGrpcRequestOperationCall<Ydb::Table::ExecuteDataQueryRequest, Ydb::Table::ExecuteDataQueryResponse>;
+        auto ctx = MakeIntrusive<TTestContext<TQuery>>();
+        TQuery request(ctx.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
+        TAuditCapture audit;
+        audit.Attach(request);
+        Ydb::Operations::Operation operation;
+        operation.set_ready(true);
+        operation.set_status(Ydb::StatusIds::GENERIC_ERROR);
+        auto* issue = operation.add_issues();
+        issue->set_issue_code(NYql::TIssuesIds::CORE_EXEC);
+        auto* cause = issue->add_issues();
+        cause->set_issue_code(NYql::TIssuesIds::CORE_RUNTIME_ERROR);
+        cause->set_message("Ensure failed: private parameter");
+        request.SendOperation(operation);
+        UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "CORE_RUNTIME_ERROR");
+    }
+
+    Y_UNIT_TEST_TWIN(QueryReasonFallsBackToNumericCodeOrStatus, HasCode) {
+        NYql::TIssue issue("private row value");
+        if (HasCode) {
+            issue.SetCode(987654, NYql::TSeverityIds::S_ERROR);
+        }
+        TAuditLogParts parts;
+        AddAuditLogReason(parts, Ydb::StatusIds::GENERIC_ERROR, {issue}, *Ydb::Table::ExecuteDataQueryRequest::descriptor());
+        UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), HasCode ? "Issue 987654" : "GENERIC_ERROR");
+    }
+
     Y_UNIT_TEST(ErrorWithoutIssuesUsesStatus) {
         auto ctx = MakeIntrusive<TTestContext<TOperationRequest>>();
         TOperationRequest request(ctx.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
@@ -227,11 +256,11 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
     }
 
-    Y_UNIT_TEST(EscapesControlCharactersInDiagnostics) {
+    Y_UNIT_TEST(PreservesDiagnosticsBeforeFormatting) {
         TAuditLogParts parts;
         AddAuditLogReason(parts, Ydb::StatusIds::BAD_REQUEST,
-            {NYql::TIssue("Invalid value\rfor column\tname")});
-        UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), "{ <main>: Error: Invalid value\\rfor column\\tname }");
+            {NYql::TIssue("Invalid \"value\" in path\\name\rfor column\tname")}, *TOperationRequest::TRequest::descriptor());
+        UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), "{ <main>: Error: Invalid \"value\" in path\\name\rfor column\tname }");
     }
 
     Y_UNIT_TEST(TruncatesLongDiagnosticsWithoutBreakingUtf8) {
@@ -240,7 +269,7 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
             message += "Ошибка";
         }
         TAuditLogParts parts;
-        AddAuditLogReason(parts, Ydb::StatusIds::BAD_REQUEST, {NYql::TIssue(message)});
+        AddAuditLogReason(parts, Ydb::StatusIds::BAD_REQUEST, {NYql::TIssue(message)}, *TOperationRequest::TRequest::descriptor());
         const auto& reason = parts.at("reason");
         UNIT_ASSERT(reason.size() <= 1024);
         UNIT_ASSERT(reason.EndsWith("... [truncated]"));

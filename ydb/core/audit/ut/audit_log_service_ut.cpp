@@ -8,6 +8,7 @@
 #include <ydb/library/actors/interconnect/address/interconnect_address.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/logger/stream.h>
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -140,6 +141,21 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
+    Y_UNIT_TEST(ReasonEscapingDependsOnFormat) {
+        const TString reason = "Invalid \"value\" in path\\name\r\ncolumn\tname";
+        for (auto format : {NKikimrConfig::TAuditConfig::JSON, NKikimrConfig::TAuditConfig::JSON_LOG_COMPATIBLE}) {
+            TTestAuditLogService test(format);
+            const TString line = test.SendAuditLog({{"reason", reason}});
+            NJson::TJsonValue record;
+            UNIT_ASSERT(NJson::ReadJsonTree(line.substr(line.find('{')), &record));
+            UNIT_ASSERT_VALUES_EQUAL(record["reason"].GetString(), reason);
+        }
+
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
+        const TString line = test.SendAuditLog({{"reason", reason}});
+        UNIT_ASSERT_STRING_CONTAINS(line, R"(reason=Invalid "value" in path\name\r\ncolumn\tname)");
+    }
+
     Y_UNIT_TEST(LoggingTxt) {
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
 

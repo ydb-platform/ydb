@@ -543,12 +543,14 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+    session.SupportsRowIndexHeartbeats = ev->Get()->Record.GetSupportsRowIndexHeartbeats();
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
         if (!IsValidWorker(id)
-            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
+            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets)
+            || (NeedsRowIndexHeartbeats(id) && !session.SupportsRowIndexHeartbeats))
         {
             StopQueue.emplace(id, nodeId);
             continue;
@@ -960,6 +962,10 @@ void TController::ProcessBootQueue(const TActorContext&) {
         }
 
         if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
+            ++iter;
+            continue;
+        }
+        if (NeedsRowIndexHeartbeats(id) && !Sessions[nodeId].SupportsRowIndexHeartbeats) {
             ++iter;
             continue;
         }

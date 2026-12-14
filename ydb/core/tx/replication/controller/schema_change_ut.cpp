@@ -379,6 +379,36 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
+// Holds index-build progress, so an index stays write-only until released.
+class TIndexBuildProgressGate: public TDecorator {
+public:
+    static constexpr ui64 Release = 35;
+
+    explicit TIndexBuildProgressGate(THolder<IActor> actor)
+        : TDecorator(std::move(actor))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        if (Blocking && ev->GetTypeRewrite() == TEvService::TEvIndexBuildProgress::EventType) {
+            Pending.push_back(std::move(ev));
+            return false;
+        }
+        if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Release) {
+            Blocking = false;
+            for (auto& pending : Pending) {
+                ctx.Send(pending.Release());
+            }
+            Pending.clear();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    bool Blocking = true;
+    TVector<TAutoPtr<IEventHandle>> Pending;
+};
+
 using TCompleteWorkerSetGate = TTargetEventGate<TEvPrivate::TEvCompleteWorkerSet>;
 using TDropDstResultGate = TTargetEventGate<TEvPrivate::TEvDropDstResult>;
 
@@ -6630,6 +6660,33 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT(!ReadIndexBuild(env, info.ControllerId, worker).HasJoinVersion());
     }
 
+    // A pre-upgrade service would take a ROW index heartbeat for a row and abort.
+    Y_UNIT_TEST(RowIndexWorkerWaitsForHeartbeatSupport) {
+        TIndexBuildTestEnv env(MakeIndexReplicationFlags(), false);
+        const auto& info = env.Info;
+        AttachWorkers(env, info.ControllerId, {env.Base}, false);
+        env.AddSourceIndex();
+        env.ReportSchemaChange();
+        UNIT_ASSERT(WaitFor([&] { return DescribeReplication(env, info)->Get()->Record.TargetsSize() == 2; }, 600));
+        // Several boot passes run while only the older service is known; a marker shows nothing was booted before it.
+        Sleep(TDuration::Seconds(2));
+        env.GetRuntime().Send(new IEventHandle(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()));
+        TAutoPtr<IEventHandle> handle;
+        const auto [early, marker] = env.GetRuntime().GrabEdgeEvents<TEvService::TEvRunWorker, TEvents::TEvWakeup>(handle);
+        UNIT_ASSERT_C(marker && !early, "index-build worker was assigned to a service without ROW index heartbeats");
+
+        AttachWorkers(env, info.ControllerId, {env.Base});
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        UNIT_ASSERT_VALUES_UNEQUAL(worker.TargetId(), env.Base.TargetId());
+        UNIT_ASSERT(run->Get()->Record.GetCommand().GetLocalTableWriter().GetIndexBuild());
+
+        // An older service that reports it running gets it stopped.
+        AttachWorkers(env, info.ControllerId, {env.Base, worker}, false);
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
+    }
+
     Y_UNIT_TEST(ShouldReplyRequestedIntervalWhenScopedIndexWriteReusesLaterTxId) {
         // given
         TIndexBuildTestEnv env;
@@ -7168,6 +7225,10 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
             return std::move(*result);
         };
+        // Until the checks during the fill are done, the index cannot leave write-only.
+        const auto progressGate = InstallControllerGate(env, info.ControllerId, [](THolder<IActor> actor, TActorId) {
+            return new TIndexBuildProgressGate(std::move(actor));
+        });
         execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'old'), (2, 'deleted');");
         AddSyncIndex(session, "/Root/table1", "by_value");
         execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'new'), (3, 'inserted');");
@@ -7199,6 +7260,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
                     NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
                 UNIT_ASSERT_C(!unfilled.IsSuccess(), "Index is readable before it is filled");
                 execute("UPSERT INTO `/Root/table1` (key, value) VALUES (5, 'during-fill');");
+                env.SendAsync(progressGate, new TEvents::TEvWakeup(TIndexBuildProgressGate::Release));
                 env.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());
                 InvalidateTabletResolverCache(env.GetRuntime(), info.ControllerId);
                 restartedDuringBuild = true;
@@ -7223,22 +7285,33 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         const auto replication = DescribeReplication(env, info);
         UNIT_ASSERT_C(!replication->Get()->Record.GetState().HasError(), replication->Get()->Record.DebugString());
 
-        // Backfill, update, insertion, delete and a write during the fill are visible through the index; ROW may lag.
-        std::optional<NYdb::NTable::TDataQueryResult> rows;
+        const auto readIndex = [&] {
+            const auto result = execute("SELECT key, value FROM `/Root/replica1` VIEW by_value ORDER BY key;");
+            TVector<std::pair<ui32, TString>> rows;
+            NYdb::TResultSetParser parser(result.GetResultSet(0));
+            while (parser.TryNextRow()) {
+                rows.emplace_back(parser.ColumnParser("key").GetOptionalUint32().value(),
+                    TString(parser.ColumnParser("value").GetOptionalUtf8().value()));
+            }
+            return rows;
+        };
+        using TRows = TVector<std::pair<ui32, TString>>;
+        const TRows original = {{1, "new"}, {3, "inserted"}};
+        if (globalConsistency) {
+            // GLOBAL joins at a commit point: the first read after Ready has every row written before the fill.
+            auto first = readIndex();
+            if (first.size() == 3 && first.back() == std::make_pair(5u, TString("during-fill"))) {
+                first.pop_back();
+            }
+            UNIT_ASSERT_C(first == original, "first read after Ready has " << first.size() << " original rows");
+        }
+        // The write during the fill, and ROW, may lag behind Ready.
+        TRows rows;
+        const TRows expected = {{1, "new"}, {3, "inserted"}, {5, "during-fill"}};
         UNIT_ASSERT_C(WaitFor([&] {
-            rows.emplace(execute("SELECT key, value FROM `/Root/replica1` VIEW by_value ORDER BY key;"));
-            return rows->GetResultSet(0).RowsCount() == 3;
-        }, 600), rows->GetResultSet(0).RowsCount());
-        NYdb::TResultSetParser parser(rows->GetResultSet(0));
-        UNIT_ASSERT(parser.TryNextRow());
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("key").GetOptionalUint32().value(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("value").GetOptionalUtf8().value(), "new");
-        UNIT_ASSERT(parser.TryNextRow());
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("key").GetOptionalUint32().value(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("value").GetOptionalUtf8().value(), "inserted");
-        UNIT_ASSERT(parser.TryNextRow());
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("key").GetOptionalUint32().value(), 5);
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("value").GetOptionalUtf8().value(), "during-fill");
+            rows = readIndex();
+            return rows == expected;
+        }, 600), rows.size());
 
         // A controller restart must retain global membership after Ready.
         env.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());

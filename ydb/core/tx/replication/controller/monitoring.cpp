@@ -305,18 +305,27 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
         return "waiting for tenant nodes";
     }
     const bool needsSourceOffsets = TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id);
+    const bool needsHeartbeats = NeedsRowIndexHeartbeats(id);
     bool hasReadySession = false;
+    bool hasSourceOffsets = false;
     for (auto node : NodesManager.GetNodes(tenant)) {
         const auto session = Sessions.find(node);
         if (session == Sessions.end() || !session->second.IsReady()) {
             continue;
         }
         hasReadySession = true;
-        if (!needsSourceOffsets || session->second.SupportsSourceOffsets) {
+        if (needsSourceOffsets && !session->second.SupportsSourceOffsets) {
+            continue;
+        }
+        hasSourceOffsets = true;
+        if (!needsHeartbeats || session->second.SupportsRowIndexHeartbeats) {
             return "eligible nodes available";
         }
     }
-    return hasReadySession ? "waiting for source-offset support" : "waiting for ready session";
+    if (!hasReadySession) {
+        return "waiting for ready session";
+    }
+    return hasSourceOffsets ? "waiting for ROW index heartbeat support" : "waiting for source-offset support";
 }
 
 bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 page) const {

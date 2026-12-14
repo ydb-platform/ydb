@@ -8,7 +8,6 @@
 #include <ydb/core/tx/columnshard/transactions/locks/write.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
-#include <ydb/library/formats/arrow/size_calcer.h>
 
 namespace NKikimr::NColumnShard {
 
@@ -23,60 +22,25 @@ TTxBlobsWritingFinished::TTxBlobsWritingFinished(
 bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorContext& ctx) {
     const auto operationId = static_cast<TOperationWriteId>(PortionsToInsert.GetWriteResults().front().GetWriteMeta().GetWriteId());
     if (Self->GetOperationsManager().GetOperationVerified(operationId)->GetBehaviour() == EOperationBehaviour::NoTxWrite) {
-        ImmediateWrite = PrepareNoTxWrite(txc, ctx);
+        Write = std::make_unique<TNoTxWrite>(Self, std::move(PortionsToInsert), StartTime);
     } else {
-        ImmediateWrite = std::make_unique<TWriteWithLock>(Self, std::move(PortionsToInsert), StartTime);
+        Write = std::make_unique<TWriteWithLock>(Self, std::move(PortionsToInsert), StartTime);
     }
 
-    if (ImmediateWrite) {
-        ImmediateWrite->Execute(txc, ctx);
-    }
+    Write->Execute(txc, ctx);
     if (BlobWriteCompletion) {
         NOlap::TBlobManagerDb db(txc.DB);
-        BlobWriteCompletion->OnExecuteTxAfterWrite(*Self, db, ShouldKeepBlobs());
+        BlobWriteCompletion->OnExecuteTxAfterWrite(*Self, db, !Write->HasFailed());
     }
     return true;
 }
 
 void TTxBlobsWritingFinished::DoComplete(const TActorContext& ctx) {
     if (BlobWriteCompletion) {
-        BlobWriteCompletion->OnCompleteTxAfterWrite(*Self, ShouldKeepBlobs());
+        BlobWriteCompletion->OnCompleteTxAfterWrite(*Self, !Write->HasFailed());
         BlobWriteCompletion.reset();
     }
-    if (ImmediateWrite) {
-        ImmediateWrite->Complete(ctx);
-    } else {
-        YDB_LOG_VERIFY(QueuedWrite);
-        QueuedWrite->OnEnqueueComplete();
-    }
-}
-
-std::unique_ptr<TNoTxWrite> TTxBlobsWritingFinished::PrepareNoTxWrite(TTransactionContext& txc, const TActorContext& ctx) {
-    const auto pathId = PortionsToInsert.GetPathId();
-    const bool noPortions = PortionsToInsert.GetPortions().empty();
-    auto noTxWrite = std::make_unique<TNoTxWrite>(Self, std::move(PortionsToInsert), StartTime);
-    if (noPortions) {
-        return noTxWrite;   // An empty write needs no commit snapshot.
-    }
-
-    const auto plan = noTxWrite->AssignCommitSnapshot();
-    if (!plan.MustQueue) {
-        return noTxWrite;   // The write can publish at its assigned snapshot now.
-    }
-    if (!Self->TablesManager.IsTableAvailableAt(pathId, plan.Snapshot)) {
-        return noTxWrite;   // Immediate execution reports the table error before we keep any blobs.
-    }
-
-    YDB_LOG_VERIFY(BlobWriteCompletion);
-    QueuedWrite = std::move(noTxWrite);
-    QueuedWrite->PrepareForQueue(txc, *BlobWriteCompletion);
-    Self->GetProgressTxController().QueueNoTxWrite(plan.Snapshot, QueuedWrite);
-    Self->EnqueueProgressTx(ctx);
-    return nullptr;
-}
-
-bool TTxBlobsWritingFinished::ShouldKeepBlobs() const {
-    return !ImmediateWrite || !ImmediateWrite->HasFailed();
+    Write->Complete(ctx);
 }
 
 TWriteBase::TWriteBase(TColumnShard* self, TInsertedPortions&& portionsToInsert, TInstant startTime)
@@ -217,75 +181,22 @@ void TWriteWithLock::FinishOperation(const TWriteOperation& op) {
     Self->MaybeAbortTransaction(op.GetLockId());
 }
 
-TSnapshotOrdering::TNoTxWritePlan TNoTxWrite::AssignCommitSnapshot() {
-    const auto plan = Self->SnapshotOrdering.GetPlanForNoTxWrite(Self->GetProgressTxController());
-    CommitSnapshot = plan.Snapshot;
-    return plan;
-}
-
-void TNoTxWrite::PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobsWritingAction& blobWriteCompletion) {
-    // We only need the keys to check read locks at commit. A shared Arrow buffer would keep the other columns in memory too.
-    for (auto& result : PortionsToInsert.MutableWriteResults()) {
-        result.DetachPrimaryKeysFromPayload();
-    }
-
-    NOlap::TBlobManagerDb db(txc.DB);
-    for (const auto& [id, _] : blobWriteCompletion.GetBlobsForWrite()) {
-        db.AddPendingNoTxBlob(id);
-        PendingBlobs.push_back(id);
-    }
-    QueuedMemoryUsage = CalculateQueuedMemoryUsage();
-}
-
-void TNoTxWrite::OnEnqueueComplete() {
-    // The serialized blobs have already been released, so only the queued write needs a memory reservation.
-    Self->Counters.GetWritesMonitor()->AdjustWriteSize(BytesReservedInOverloadManager, QueuedMemoryUsage);
-    BytesReservedInOverloadManager = QueuedMemoryUsage;
-}
-
-ui64 TNoTxWrite::CalculateQueuedMemoryUsage() const {
-    ui64 bytes = sizeof(*this) + PendingBlobs.capacity() * sizeof(NOlap::TUnifiedBlobId);
-    const auto& results = PortionsToInsert.GetWriteResults();
-    bytes += results.capacity() * sizeof(TWriteResult);
-    for (const auto& result : results) {
-        bytes += sizeof(NEvWrite::TWriteMeta);
-        if (result.GetNoDataToWrite()) {
-            continue;
-        }
-        // Avoid GetBatchMemorySize(). It calls columns(), which can allocate one Arrow array per key column and retain it until the write completes.
-        for (const auto& column : result.GetPKBatchVerified()->column_data()) {
-            bytes += NArrow::GetArrayMemorySize(column);
-        }
-    }
-
-    const auto& portions = PortionsToInsert.GetPortions();
-    bytes += portions.capacity() * sizeof(TInsertedPortion);
-    for (const auto& portion : portions) {
-        bytes += portion.GetPortionInfoConstructor()->GetMemoryUsage();
-    }
-    return bytes;
-}
-
 void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
-    NOlap::TBlobManagerDb db(txc.DB);
-    for (const auto& id : PendingBlobs) {
-        db.ErasePendingNoTxBlob(id);
-    }
-    if (PortionsToInsert.GetPortions().empty()) {
-        YDB_LOG_VERIFY(!CommitSnapshot);
-    } else {
-        YDB_LOG_VERIFY(CommitSnapshot);
-        if (!Self->TablesManager.IsTableAvailableAt(PortionsToInsert.GetPathId(), *CommitSnapshot)) {
-            FailOnUnavailableTable(txc, ctx);
-            return;
+    if (!PortionsToInsert.GetPortions().empty()) {
+        const auto plan = Self->SnapshotOrdering.GetPlanForNoTxWrite(Self->GetProgressTxController());
+        if (!Self->TablesManager.IsTableAvailableAt(PortionsToInsert.GetPathId(), plan.Snapshot)) {
+            return Fail(txc, ctx, EWriteFailReason::NoTable, "Table is unavailable at the write commit snapshot");
+        }
+        if (plan.MustQueue) {
+            return Fail(txc, ctx, EWriteFailReason::Disabled, "NoTx write queue is disabled");
         }
 
         auto& granule = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PortionsToInsert.GetPathId());
         for (auto& portion : PortionsToInsert.MutablePortions()) {
             portion.Finalize(Self, txc);
-            granule.CommitImmediateOnExecute(txc, *CommitSnapshot, portion.GetPortionInfo());
+            granule.CommitImmediateOnExecute(txc, plan.Snapshot, portion.GetPortionInfo());
         }
-        Self->SnapshotOrdering.OnNoTxWriteCommitted(*CommitSnapshot);
+        Self->SnapshotOrdering.OnNoTxWriteCommitted(plan.Snapshot);
     }
 
     std::set<TOperationWriteId> finished;
@@ -307,19 +218,11 @@ void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const 
     }
 }
 
-void TNoTxWrite::FailOnUnavailableTable(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
+void TNoTxWrite::Fail(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx, EWriteFailReason reason, const TString& message) {
     for (auto& write : PortionsToInsert.MutableWriteResults()) {
-        write.SetErrorMessage("Table is unavailable at the write commit snapshot", false);
+        write.SetErrorMessage(message, /*isInternal=*/reason == EWriteFailReason::Disabled);
     }
-    std::shared_ptr<NOlap::IBlobsDeclareRemovingAction> removeAction;
-    if (!PendingBlobs.empty()) {
-        removeAction =
-            Self->GetStoragesManager()->GetInsertOperator()->StartDeclareRemovingAction(NOlap::NBlobOperations::EConsumer::WRITING_OPERATOR);
-        for (const auto& id : PendingBlobs) {
-            removeAction->DeclareSelfRemove(id);
-        }
-    }
-    FailedWrite = std::make_unique<TTxBlobsWritingFailed>(Self, std::move(PortionsToInsert), EWriteFailReason::NoTable, std::move(removeAction));
+    FailedWrite = std::make_unique<TTxBlobsWritingFailed>(Self, std::move(PortionsToInsert), reason);
     FailedWrite->DoExecute(txc, ctx);
 }
 
@@ -335,11 +238,7 @@ void TNoTxWrite::FinishOperation(const TWriteOperation& op) {
     Self->Counters.GetTabletCounters()->IncCounter(COUNTER_IMMEDIATE_TX_COMPLETED);
 }
 
-bool TTxBlobsWritingFailed::DoExecute(TTransactionContext& txc, const TActorContext& /* ctx */) {
-    if (RemoveAction) {
-        NOlap::TBlobManagerDb db(txc.DB);
-        RemoveAction->OnExecuteTxAfterRemoving(db, true);
-    }
+bool TTxBlobsWritingFailed::DoExecute(TTransactionContext& /*txc*/, const TActorContext& /* ctx */) {
     for (auto&& wResult : PortionsToInsert.GetWriteResults()) {
         const auto& writeMeta = wResult.GetWriteMeta();
         writeMeta.OnStage(NEvWrite::EWriteStage::Replied);
@@ -357,9 +256,6 @@ bool TTxBlobsWritingFailed::DoExecute(TTransactionContext& txc, const TActorCont
 }
 
 void TTxBlobsWritingFailed::DoComplete(const TActorContext& ctx) {
-    if (RemoveAction) {
-        RemoveAction->OnCompleteTxAfterRemoving(true);
-    }
     for (auto& reply : PendingReplies) {
         reply.Send(ctx);
         Self->Counters.GetCSCounters().OnFailedWriteResponse(Reason);

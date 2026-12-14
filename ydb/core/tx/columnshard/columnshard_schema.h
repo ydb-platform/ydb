@@ -121,8 +121,7 @@ struct Schema: NIceDb::Schema {
         TxStates = 17,
         TxEvents = 18,
         TableInfoV1 = 19,
-        CutHistoryRequests = 20,
-        PendingNoTxBlobs = 21
+        CutHistoryRequests = 20
     };
 
     struct CutHistoryRequests: Table<(ui32)ECommonTables::CutHistoryRequests> {
@@ -293,13 +292,6 @@ struct Schema: NIceDb::Schema {
     };
 
     struct BlobsToDelete: Table<(ui32)ECommonTables::BlobsToDelete> {
-        struct BlobId: Column<1, NScheme::NTypeIds::String> {};
-
-        using TKey = TableKey<BlobId>;
-        using TColumns = TableColumns<BlobId>;
-    };
-
-    struct PendingNoTxBlobs: Table<(ui32)ECommonTables::PendingNoTxBlobs> {
         struct BlobId: Column<1, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<BlobId>;
@@ -811,7 +803,7 @@ struct Schema: NIceDb::Schema {
         IndexCounters, SmallBlobs, OneToOneEvictedBlobs, Operations, TierBlobsDraft, TierBlobsToDelete, TierBlobsToDeleteWT, IndexIndexes,
         SharedBlobIds, BorrowedBlobIds, SourceSessions, DestinationSessions, OperationTxIds, IndexPortions, BackgroundSessions, ShardingInfo,
         Normalizers, NormalizerEvents, InFlightSnapshots, TxDependencies, TxStates, TxEvents, IndexColumnsV1, IndexColumnsV2, TableInfoV1,
-        CutHistoryRequests, EssentialStats, PendingNoTxBlobs>;
+        CutHistoryRequests, EssentialStats>;
 
     //
 

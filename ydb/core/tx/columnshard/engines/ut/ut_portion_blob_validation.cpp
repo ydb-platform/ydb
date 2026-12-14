@@ -1,8 +1,6 @@
-#include <ydb/core/formats/arrow/accessor/common/additional_data.h>
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/tx/columnshard/counters/indexation.h>
 #include <ydb/core/tx/columnshard/engines/portions/common.h>
-#include <ydb/core/tx/columnshard/engines/portions/constructor_accessor.h>
 #include <ydb/core/tx/columnshard/engines/portions/write_with_blobs.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/snapshot_scheme.h>
@@ -66,19 +64,6 @@ std::shared_ptr<arrow::RecordBatch> MakeBatch() {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TPortionBlobValidation) {
-    Y_UNIT_TEST(PortionMemoryIncludesAccessorMetadata) {
-        using namespace NArrow::NAccessor;
-        TPortionAccessorConstructor portion(std::make_unique<TWrittenPortionInfoConstructor>(TInternalPathId::FromRawValue(1)));
-        portion.AppendOneChunkColumn(TColumnRecord::TTestInstanceBuilder::Build(PkColumnId, 0, 0, 8, 1, 8));
-        portion.AppendOneChunkColumn(TColumnRecord::TTestInstanceBuilder::Build(ValueColumnId, 0, 8, 128, 1, 128));
-        const auto baseline = portion.GetMemoryUsage();
-
-        auto& records = portion.TestMutableRecords();
-        records[0].MutableMeta().SetAdditionalAccessorData(std::make_shared<TEmptyAdditionalData>());
-        records[1].MutableMeta().SetAdditionalAccessorData(std::make_shared<TDictionaryAccessorData>(96, 32));
-        UNIT_ASSERT_VALUES_EQUAL(portion.GetMemoryUsage(), baseline + sizeof(TEmptyAdditionalData) + sizeof(TDictionaryAccessorData));
-    }
-
     Y_UNIT_TEST(ChunkAddressHashNoCollisionForKnownPair) {
         // Regression: `<<` binds weaker than `+`, so the old hash was `entity << (16 + chunk)`
         // and collided for addresses like (1,1) and (2,0).

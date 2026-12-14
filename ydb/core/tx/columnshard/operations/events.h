@@ -68,8 +68,6 @@ public:
         return ErrorMessage;
     }
 
-    void DetachPrimaryKeysFromPayload();
-
     const std::shared_ptr<arrow::RecordBatch>& GetPKBatchVerified() const {
         YDB_LOG_VERIFY(PKBatch);
         return PKBatch;

@@ -41,9 +41,8 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         TStartupTimeline timeline(1, initialization);
         timeline.OnExecutorActivated();
         timeline.OnTxInitSchemaFinished();
-        timeline.OnNormalizationFinished();
+        timeline.OnTxInitCreated();
         timeline.OnMediatorTimeRegistrationStarted();
-        timeline.OnPendingNoTxBlobCleanupFinished();
         timeline.OnTxInitFinished();
         timeline.OnSwitchedToWork(0, false);
         timeline.OnAllPortionsLoaded(3, 3);

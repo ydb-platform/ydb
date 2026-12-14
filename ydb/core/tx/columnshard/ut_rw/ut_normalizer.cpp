@@ -1,10 +1,8 @@
 #include <ydb/core/protos/tx_columnshard.pb.h>
-#include <ydb/core/tx/columnshard/blobs_action/blob_manager_db.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
-#include <ydb/core/tx/columnshard/normalizer/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/operations/write_data.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
@@ -506,54 +504,33 @@ Y_UNIT_TEST_SUITE(Normalizers) {
         ui64 RowCount = 0;
         ui32 PortionCount = 1;
         size_t BatchSize = 1;
-        bool HasPendingNoTxBlob = false;
     };
 
     void LeakedBlobsNormalizerTestImpl(TLeakedBlobsNormalizerTestScenario scenario) {
+        class TExpectation {
+            THashSet<TString> BlobIdLegacyKeys;
+
+        public:
+            void Clear() {
+                BlobIdLegacyKeys.clear();
+            }
+
+            void AddKey(const TString& key) {
+                BlobIdLegacyKeys.insert(key);
+            }
+
+            const THashSet<TString>& Keys() const {
+                return BlobIdLegacyKeys;
+            }
+        };
+
         class TInit;
         class TVerify;
 
         class TController: public TInitVerifyDBController<TInit, TVerify> {
         public:
-            THashSet<TString> ExpectedDeletions;
-            bool HasPendingNoTxBlob = false;
-            TString PendingBlobToCheck;
+            TExpectation Expectation;
             ui32 ExpectedPortionsCount = 0;
-        };
-
-        class TCheckLeaksBeforeCleanup: public NOlap::TNormalizationController::INormalizerComponent {
-        public:
-            using INormalizerComponent::INormalizerComponent;
-
-            static TString Name() {
-                return "CheckLeaksBeforeCleanup";
-            }
-
-            TString GetClassName() const override {
-                return Name();
-            }
-
-            std::optional<NOlap::ENormalizerSequentialId> DoGetEnumSequentialId() const override {
-                return std::nullopt;
-            }
-
-            TConclusion<std::vector<NOlap::INormalizerTask::TPtr>> DoInit(
-                const NOlap::TNormalizationController&, NTabletFlatExecutor::TTransactionContext& txc) override {
-                auto* ctrl = NYDBTest::TControllers::GetControllerAs<TController>();
-                if (ctrl->PendingBlobToCheck) {
-                    NIceDb::TNiceDb db(txc.DB);
-                    for (const auto& blob : ctrl->ExpectedDeletions) {
-                        auto row = db.Table<Schema::BlobsToDeleteWT>().Key(blob, TabletId).Select();
-                        if (!row.IsReady()) {
-                            return TConclusionStatus::Fail("BlobsToDeleteWT is not ready");
-                        }
-                        const bool shouldBeMarked = blob != ctrl->PendingBlobToCheck;
-                        UNIT_ASSERT_VALUES_EQUAL_C(row.IsValid(), shouldBeMarked, blob);
-                    }
-                    ctrl->PendingBlobToCheck.clear();
-                }
-                return std::vector<NOlap::INormalizerTask::TPtr>{};
-            }
         };
 
         // TestNormalizerImpl creates a table (scheme-shard local path SchemeShardPathId), writes rows in
@@ -566,7 +543,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
 
                 TController* ctrl = NYDBTest::TControllers::GetControllerAs<TController>();
                 UNIT_ASSERT_C(ctrl != nullptr, "LeakedBlobsNormalizer: expected TController registered via RegisterCSControllerGuard");
-                ctrl->ExpectedDeletions.clear();
+                ctrl->Expectation.Clear();
 
                 NIceDb::TNiceDb db(txc.DB);
                 ui64 internalPathId = 0;
@@ -636,7 +613,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
                         for (const TString& bin : blobsInfo.GetBlobIds()) {
                             UNIT_ASSERT_VALUES_EQUAL(bin.size(), NKikimr::TLogoBlobID::BinarySize);
                             const NKikimr::TLogoBlobID logoId = NKikimr::TLogoBlobID::FromBinary(bin);
-                            ctrl->ExpectedDeletions.insert(logoId.ToString());
+                            ctrl->Expectation.AddKey(logoId.ToString());
                         }
                         UNIT_ASSERT(rowset.Next());
                     }
@@ -654,7 +631,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
                                 const TString blobStr = rowset.GetValue<Schema::IndexIndexes::Blob>();
                                 if (blobStr.size() == NKikimr::TLogoBlobID::BinarySize) {
                                     const NKikimr::TLogoBlobID logoId = NKikimr::TLogoBlobID::FromBinary(blobStr);
-                                    ctrl->ExpectedDeletions.insert(logoId.ToString());
+                                    ctrl->Expectation.AddKey(logoId.ToString());
                                 }
                             }
                             indexKeysToErase.emplace_back(pathId, portionId, rowset.GetValue<Schema::IndexIndexes::IndexId>(),
@@ -671,16 +648,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
                     db.Table<Schema::IndexPortions>().Key(pathPortion.first, pathPortion.second).Delete();
                 }
                 UNIT_ASSERT_C(
-                    !ctrl->ExpectedDeletions.empty(), "LeakedBlobsNormalizer: no blob ids captured from the test table index before tear-down");
-                if (ctrl->HasPendingNoTxBlob) {
-                    auto pending = ctrl->ExpectedDeletions.begin();
-                    TBlobGroupSelector groups(CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard));
-                    TString error;
-                    auto blobId = NOlap::TUnifiedBlobId::ParseFromString(*pending, &groups, error);
-                    UNIT_ASSERT_C(blobId.IsValid(), error);
-                    NOlap::TBlobManagerDb(txc.DB).AddPendingNoTxBlob(blobId);
-                    ctrl->PendingBlobToCheck = *pending;
-                }
+                    !ctrl->Expectation.Keys().empty(), "LeakedBlobsNormalizer: no blob ids captured from the test table index before tear-down");
             }
         };
 
@@ -704,13 +672,7 @@ Y_UNIT_TEST_SUITE(Normalizers) {
                     actualKeys.insert(blobIdStr);
                     UNIT_ASSERT(rowset.Next());
                 }
-                if (ctrl->HasPendingNoTxBlob) {
-                    UNIT_ASSERT_C(ctrl->PendingBlobToCheck.empty(), "Leak check did not run before startup cleanup");
-                    auto pending = db.Table<Schema::PendingNoTxBlobs>().Select();
-                    UNIT_ASSERT(pending.IsReady());
-                    UNIT_ASSERT(pending.EndOfSet());
-                }
-                const auto& expected = ctrl->ExpectedDeletions;
+                const auto& expected = ctrl->Expectation.Keys();
                 UNIT_ASSERT_VALUES_EQUAL_C(actualKeys.size(), expected.size(),
                     TStringBuilder() << "BlobsToDeleteWT size mismatch: expected " << expected.size() << " distinct keys, got "
                                      << actualKeys.size());
@@ -744,7 +706,6 @@ Y_UNIT_TEST_SUITE(Normalizers) {
             void OnControllerRegistered(NYDBTest::NColumnShard::TController& controller) const override {
                 auto& localController = static_cast<TController&>(controller);
                 localController.ExpectedPortionsCount = Scenario.PortionCount;
-                localController.HasPendingNoTxBlob = Scenario.HasPendingNoTxBlob;
 
                 // Otherwise blob GC (SetupGC) loads BlobsToDeleteWT, runs CollectGarbage, and EraseBlobToDelete —
                 // rows vanish before TVerify reads the table (see IBlobsGCAction::OnExecuteTxAfterCleaning, blob_manager_db.cpp).
@@ -762,13 +723,6 @@ Y_UNIT_TEST_SUITE(Normalizers) {
                 repair->SetClassName("LeakedBlobsNormalizer");
                 repair->SetDescription(
                     TStringBuilder() << "Detecting leaked blobs after index tear-down" << ";batch_size=" << Scenario.BatchSize);
-                if (Scenario.HasPendingNoTxBlob) {
-                    static TCheckLeaksBeforeCleanup::TFactory::TRegistrator<TCheckLeaksBeforeCleanup> registration(
-                        TCheckLeaksBeforeCleanup::Name());
-                    auto* check = columnShardConfig.MutableRepairs()->Add();
-                    check->SetClassName(TCheckLeaksBeforeCleanup::Name());
-                    check->SetDescription("Check the deletion list immediately after leak detection");
-                }
             }
         };
 
@@ -801,10 +755,6 @@ Y_UNIT_TEST_SUITE(Normalizers) {
             .BatchSize = 50,
         };
         LeakedBlobsNormalizerTestImpl(scenario);
-    }
-
-    Y_UNIT_TEST(LeakDetectionLeavesPendingNoTxBlobForStartupCleanup) {
-        LeakedBlobsNormalizerTestImpl({ .RowCount = 4, .PortionCount = 4, .HasPendingNoTxBlob = true });
     }
 
     Y_UNIT_TEST(LeakedBlobsNormalizer_NoPortions) {

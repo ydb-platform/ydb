@@ -173,8 +173,6 @@ public:
     {
     }
 
-    ui64 GetMemoryUsage() const;
-
     ui64 GetTotalBlobsSize() const {
         return GetColumnBlobBytes() + GetIndexBlobBytes();
     }

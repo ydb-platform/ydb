@@ -1,14 +1,10 @@
 #include "columnshard_impl.h"
 #include "columnshard_schema.h"
 
-#include "blobs_action/transaction/tx_blobs_written.h"
-
 #include <ydb/core/tx/columnshard/operations/write.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
-
-#include <variant>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_TX
 
@@ -22,13 +18,8 @@ private:
         TMonotonic StartedAt;
     };
 
-    struct TNoTxWriteCompletion {
-        std::shared_ptr<TNoTxWrite> Write;
-        NOlap::TSnapshot Snapshot;
-    };
-
     const ui32 TabletTxNo;
-    std::variant<std::monostate, TPlannedTxCompletion, TNoTxWriteCompletion> Completion;
+    std::optional<TPlannedTxCompletion> Completion;
     const TMonotonic ConstructionInstant = TMonotonic::Now();
 
 public:
@@ -61,9 +52,8 @@ public:
 
         Self->ProgressTxScheduled = false;
         if (const auto next = Self->ProgressTxController->GetNextTxToExecute()) {
-            const bool executed = next->Kind == IPlannedTxs::EQueueEntryKind::NoTxWrite ? TryExecuteNoTxWrite(next->Snapshot, txc, ctx)
-                                                                                        : TryExecutePlannedTx(next->Snapshot, txc, ctx);
-            if (!executed) {
+            YDB_LOG_VERIFY(next->Kind == IPlannedTxs::EQueueEntryKind::PlannedTx);
+            if (!TryExecutePlannedTx(next->Snapshot, txc, ctx)) {
                 return true;
             }
         }
@@ -75,21 +65,14 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (const auto* noTx = std::get_if<TNoTxWriteCompletion>(&Completion)) {
-            noTx->Write->Complete(ctx);
-            Self->ProgressTxController->CompleteNoTxWrite(noTx->Snapshot, *noTx->Write);
-            Self->RescheduleWaitingReads();
-            return;
-        }
-        const auto* planned = std::get_if<TPlannedTxCompletion>(&Completion);
-        if (!planned) {
+        if (!Completion) {
             return;
         }
         YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
             {"tabletId", Self->TabletID()},
             {"txState", "TTxProgressTx::Complete"});
 
-        const auto& [txOperator, snapshot, startedAt] = *planned;
+        const auto& [txOperator, snapshot, startedAt] = *Completion;
         txOperator->ProgressOnComplete(*Self, ctx);
 
         auto& controller = Self->GetProgressTxController();
@@ -105,16 +88,6 @@ public:
     }
 
 private:
-    bool TryExecuteNoTxWrite(const NOlap::TSnapshot& snapshot, TTransactionContext& txc, const TActorContext& ctx) {
-        if (Self->WaitForNoTxPlanStep(snapshot.GetPlanStep(), ctx)) {
-            return false;
-        }
-        auto noTxWrite = Self->ProgressTxController->StartNoTxWrite(snapshot);
-        noTxWrite->Execute(txc, ctx);
-        Completion = TNoTxWriteCompletion{ std::move(noTxWrite), snapshot };
-        return true;
-    }
-
     bool TryExecutePlannedTx(const NOlap::TSnapshot& snapshot, TTransactionContext& txc, const TActorContext& ctx) {
         const ui64 txId = snapshot.GetTxId();
         YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,

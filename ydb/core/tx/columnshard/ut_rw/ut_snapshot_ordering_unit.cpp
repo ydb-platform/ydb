@@ -215,7 +215,7 @@ Y_UNIT_TEST_SUITE(TInternalCommitSnapshot) {
 }
 
 Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
-    Y_UNIT_TEST(OnlyEmptyQueueReadsMediatorStep) {
+    Y_UNIT_TEST(EmptyQueueReadsMediatorStepOnce) {
         struct TAdvancingMediatorTime: IMediatorTime {
             mutable ui64 NextStep = 10;
 
@@ -236,10 +236,26 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         UNIT_ASSERT(first.MustQueue);
         UNIT_ASSERT_VALUES_EQUAL(first.Snapshot, TSnapshot(11, 1));
         UNIT_ASSERT_VALUES_EQUAL(mediator.NextStep, 11);
-        plans.QueuedNoTxWrites.push_back(first.Snapshot);
-        const auto second = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT_VALUES_EQUAL(second.Snapshot, TSnapshot(11, 2));
-        UNIT_ASSERT_VALUES_EQUAL(mediator.NextStep, 11);
+    }
+
+    Y_UNIT_TEST(ScanCanStartBeforeNoTxQueueDrains) {
+        TTestMediatorTime mediator(11);
+        TSnapshotOrdering ordering(mediator);
+        TTestPlannedTxs plans;
+        plans.QueuedNoTxWrites.emplace_back(11, 1);
+
+        const auto scan = TSnapshot::MaxForPlanStep(19);
+        mediator.Step = 20;
+        UNIT_ASSERT(ordering.GetMaxAllowedScanSnapshot(plans) < scan);
+        const auto next = ordering.GetPlanForNoTxWrite(plans);
+        UNIT_ASSERT(next.MustQueue);
+        UNIT_ASSERT_VALUES_EQUAL(next.Snapshot, TSnapshot(20, 1));
+        plans.QueuedNoTxWrites.push_back(next.Snapshot);
+
+        ordering.OnNoTxWriteCommitted(plans.QueuedNoTxWrites.front());
+        plans.QueuedNoTxWrites.erase(plans.QueuedNoTxWrites.begin());
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetMaxAllowedScanSnapshot(plans), scan);
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(20, 2));
     }
 
     Y_UNIT_TEST(FirstPackAtNewStepCommitsDirectly) {

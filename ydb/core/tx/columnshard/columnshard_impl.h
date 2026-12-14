@@ -203,7 +203,6 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     friend class TEvWriteCommitSecondaryTransactionOperator;
     friend class TEvWriteCommitPrimaryTransactionOperator;
     friend class TTxInit;
-    friend class TTxDiscardPendingNoTxBlobs;
     friend class TTxLoadPortionsBatch;
     friend class TTxRecalculateEssentialStats;
     friend class TTxCleanupSchemasWithnoData;
@@ -385,7 +384,6 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     void HandleInit(TEvPrivate::TEvTieringModified::TPtr& ev, const TActorContext&);
 
     ITransaction* CreateTxInitSchema();
-    void OnNormalizationFinished(const TActorContext& ctx);
 
     void OnActivateExecutor(const TActorContext& ctx) override;
     void OnDetach(const TActorContext& ctx) override;

@@ -27,8 +27,6 @@ public:
 
     NOverload::EResourcesStatus OnStartWrite(const ui64 dataSize);
 
-    void AdjustWriteSize(ui64 previousBytes, ui64 currentBytes);
-
     void OnFinishWrite(const ui64 dataSize, const ui32 writesCount = 1, const bool onDestroy = false);
 
     TString DebugString() const;

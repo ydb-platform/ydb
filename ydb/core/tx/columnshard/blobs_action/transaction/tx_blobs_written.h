@@ -16,17 +16,12 @@ LWTRACE_USING(YDB_CS);
 class TColumnShard;
 
 class TWriteBase;
-class TNoTxWrite;
 
 class TTxBlobsWritingFinished: public TExtendedTransactionBase {
     TInsertedPortions PortionsToInsert;
     std::shared_ptr<NOlap::IBlobsWritingAction> BlobWriteCompletion;
     const TInstant StartTime = TInstant::Now();
-    std::unique_ptr<TWriteBase> ImmediateWrite;
-    std::shared_ptr<TNoTxWrite> QueuedWrite;
-
-    std::unique_ptr<TNoTxWrite> PrepareNoTxWrite(TTransactionContext& txc, const TActorContext& ctx);
-    bool ShouldKeepBlobs() const;
+    std::unique_ptr<TWriteBase> Write;
 
 public:
     TTxBlobsWritingFinished(
@@ -54,9 +49,9 @@ class TWriteBase {
 protected:
     TColumnShard* const Self;
     TInsertedPortions PortionsToInsert;
-    ui64 BytesReservedInOverloadManager = 0;
 
 private:
+    ui64 BytesReservedInOverloadManager = 0;
     const ui32 WritesCount;
     TInstant StartTime;
     TDuration TransactionTime;
@@ -93,21 +88,13 @@ public:
 };
 
 class TNoTxWrite final: public TWriteBase {
-    std::optional<NOlap::TSnapshot> CommitSnapshot;
-    std::vector<NOlap::TUnifiedBlobId> PendingBlobs;
-    YDB_READONLY(ui64, QueuedMemoryUsage, 0);
-
-    ui64 CalculateQueuedMemoryUsage() const;
     void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
+    void Fail(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx, EWriteFailReason reason, const TString& message);
     void InstallPortions() override;
     void FinishOperation(const TWriteOperation& op) override;
-    void FailOnUnavailableTable(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx);
 
 public:
     using TWriteBase::TWriteBase;
-    TSnapshotOrdering::TNoTxWritePlan AssignCommitSnapshot();
-    void PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobsWritingAction& blobWriteCompletion);
-    void OnEnqueueComplete();
 };
 
 class TTxBlobsWritingFailed: public TExtendedTransactionBase {
@@ -115,17 +102,14 @@ private:
     using TBase = TExtendedTransactionBase;
     TInsertedPortions PortionsToInsert;
     const EWriteFailReason Reason;
-    const std::shared_ptr<NOlap::IBlobsDeclareRemovingAction> RemoveAction;
 
     std::vector<TPendingWriteReply> PendingReplies;
 
 public:
-    TTxBlobsWritingFailed(TColumnShard* self, TInsertedPortions&& portionsToInsert, EWriteFailReason reason = EWriteFailReason::PutBlob,
-        std::shared_ptr<NOlap::IBlobsDeclareRemovingAction> removeAction = {})
+    TTxBlobsWritingFailed(TColumnShard* self, TInsertedPortions&& portionsToInsert, EWriteFailReason reason = EWriteFailReason::PutBlob)
         : TBase(self, "blobs_writing_failed")
         , PortionsToInsert(std::move(portionsToInsert))
         , Reason(reason)
-        , RemoveAction(std::move(removeAction))
     {
     }
 

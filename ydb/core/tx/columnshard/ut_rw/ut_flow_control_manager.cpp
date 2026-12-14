@@ -2205,9 +2205,9 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const ui64 limit = TManager::GetShardWritesSizeInFlyLimit();
         const ui64 softLimit = limit * 9 / 10;
         UNIT_ASSERT(TManager::RequestResources(1, limit) == NOverload::EResourcesStatus::Ok);
-        TManager::AdjustWriteSize(limit, softLimit + 1);
+        TManager::ReleaseResources(0, limit - softLimit - 1);
         UNIT_ASSERT(TManager::IsWriteSideOverloaded());
-        TManager::AdjustWriteSize(softLimit + 1, softLimit);
+        TManager::ReleaseResources(0, 1);
         UNIT_ASSERT(!TManager::IsWriteSideOverloaded());
         TManager::ReleaseResources(1, softLimit);
     }

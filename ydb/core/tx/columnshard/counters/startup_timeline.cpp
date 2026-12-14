@@ -73,21 +73,16 @@ void TStartupTimeline::OnTxInitSchemaFinished() {
     TraceStageFinished("tx_init_schema", txInitSchema);
 }
 
-void TStartupTimeline::OnNormalizationFinished() {
-    NormalizationFinishInstant = TMonotonic::Now();
-    const TDuration normalization = NormalizationFinishInstant - TxInitSchemaFinishInstant;
+void TStartupTimeline::OnTxInitCreated() {
+    TxInitCreateInstant = TMonotonic::Now();
+    const TDuration normalization = TxInitCreateInstant - TxInitSchemaFinishInstant;
     Counters.OnNormalizationFinished(normalization);
     TraceStageFinished("normalization", normalization);
 }
 
-void TStartupTimeline::OnPendingNoTxBlobCleanupFinished() {
-    PendingNoTxBlobCleanupFinishInstant = TMonotonic::Now();
-    TraceStageFinished("discard_pending_notx_blobs", PendingNoTxBlobCleanupFinishInstant - NormalizationFinishInstant);
-}
-
 void TStartupTimeline::OnTxInitFinished() {
     TxInitFinishInstant = TMonotonic::Now();
-    const TDuration txInit = TxInitFinishInstant - PendingNoTxBlobCleanupFinishInstant;
+    const TDuration txInit = TxInitFinishInstant - TxInitCreateInstant;
     Counters.OnTxInitFinished(txInit);
     TraceStageFinished("tx_init", txInit);
 }
@@ -109,9 +104,8 @@ void TStartupTimeline::OnSwitchedToWork(const ui64 portionsCount, const bool por
         {"duration_us", (now - CreateInstant).MicroSeconds()},
         {"executor_boot_us", (*ExecutorActivatedInstant - CreateInstant).MicroSeconds()},
         {"tx_init_schema_us", (TxInitSchemaFinishInstant - *ExecutorActivatedInstant).MicroSeconds()},
-        {"normalization_us", (NormalizationFinishInstant - TxInitSchemaFinishInstant).MicroSeconds()},
-        {"discard_pending_notx_blobs_us", (PendingNoTxBlobCleanupFinishInstant - NormalizationFinishInstant).MicroSeconds()},
-        {"tx_init_us", (TxInitFinishInstant - PendingNoTxBlobCleanupFinishInstant).MicroSeconds()},
+        {"normalization_us", (TxInitCreateInstant - TxInitSchemaFinishInstant).MicroSeconds()},
+        {"tx_init_us", (TxInitFinishInstant - TxInitCreateInstant).MicroSeconds()},
         {"switch_to_work_us", switchToWork.MicroSeconds()},
         {"portions", portionsCount});
 }

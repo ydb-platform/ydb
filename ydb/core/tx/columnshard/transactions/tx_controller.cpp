@@ -2,7 +2,6 @@
 
 #include "transactions/tx_finish_async.h"
 
-#include <ydb/core/tx/columnshard/blobs_action/transaction/tx_blobs_written.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -30,8 +29,8 @@ bool TTxController::HaveOutdatedTxs() const {
 
 ui64 TTxController::GetMemoryUsage() const {
     return (Operators.size() + CompletingOperators.size()) * (sizeof(TTxController::ITransactionOperator) + 24) +
-           (PlanQueue.size() + RunningPlannedTxs.size() + RunningNoTxWrites.size()) * sizeof(NOlap::TSnapshot) +
-           NoTxQueue.size() * sizeof(decltype(NoTxQueue)::value_type) + PendingNoTxWriteBytes + DeadlineQueue.size() * sizeof(TPlanQueueItem);
+           (PlanQueue.size() + NoTxQueue.size() + RunningPlannedTxs.size() + RunningNoTxWrites.size()) * sizeof(NOlap::TSnapshot) +
+           DeadlineQueue.size() * sizeof(TPlanQueueItem);
 }
 
 std::optional<NOlap::TSnapshot> TTxController::GetFirstPendingSnapshot() const {
@@ -61,14 +60,14 @@ std::optional<NOlap::TSnapshot> TTxController::GetFirstPendingNoTxSnapshot() con
         return *RunningNoTxWrites.begin();
     }
     if (!NoTxQueue.empty()) {
-        return NoTxQueue.begin()->first;
+        return *NoTxQueue.begin();
     }
     return std::nullopt;
 }
 
 std::optional<NOlap::TSnapshot> TTxController::GetLastPendingNoTxSnapshot() const {
     if (!NoTxQueue.empty()) {
-        return NoTxQueue.rbegin()->first;
+        return *NoTxQueue.rbegin();
     }
     if (!RunningNoTxWrites.empty()) {
         return *RunningNoTxWrites.rbegin();
@@ -244,11 +243,9 @@ void TTxController::QueuePlannedTx(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(PlanQueue.insert(snapshot).second, {"snapshot", snapshot});
 }
 
-void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TNoTxWrite> noTxWrite) {
-    YDB_LOG_VERIFY(noTxWrite);
+void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(!PlanQueue.contains(snapshot), {"snapshot", snapshot});
-    PendingNoTxWriteBytes += noTxWrite->GetQueuedMemoryUsage();
-    YDB_LOG_VERIFY(NoTxQueue.emplace(snapshot, std::move(noTxWrite)).second, {"snapshot", snapshot});
+    YDB_LOG_VERIFY(NoTxQueue.insert(snapshot).second, {"snapshot", snapshot});
 }
 
 void TTxController::StartPlannedTx(const NOlap::TSnapshot& snapshot) {
@@ -256,10 +253,9 @@ void TTxController::StartPlannedTx(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(RunningPlannedTxs.insert(PlanQueue.extract(PlanQueue.begin())).inserted);
 }
 
-std::shared_ptr<TNoTxWrite> TTxController::StartNoTxWrite(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_VERIFY(!NoTxQueue.empty() && NoTxQueue.begin()->first == snapshot);
-    YDB_LOG_VERIFY(RunningNoTxWrites.insert(snapshot).second);
-    return std::move(NoTxQueue.extract(NoTxQueue.begin()).mapped());
+void TTxController::StartNoTxWrite(const NOlap::TSnapshot& snapshot) {
+    YDB_LOG_VERIFY(!NoTxQueue.empty() && *NoTxQueue.begin() == snapshot);
+    YDB_LOG_VERIFY(RunningNoTxWrites.insert(NoTxQueue.extract(NoTxQueue.begin())).inserted);
 }
 
 void TTxController::ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc) {
@@ -277,10 +273,8 @@ void TTxController::CompletePlannedTx(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(RunningPlannedTxs.erase(snapshot), {"snapshot", snapshot});
 }
 
-void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot, const TNoTxWrite& write) {
+void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(RunningNoTxWrites.erase(snapshot), {"snapshot", snapshot});
-    YDB_LOG_VERIFY(PendingNoTxWriteBytes >= write.GetQueuedMemoryUsage());
-    PendingNoTxWriteBytes -= write.GetQueuedMemoryUsage();
 }
 
 TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompleting(const ui64 txId) {
@@ -323,13 +317,13 @@ std::optional<IPlannedTxs::TNextTx> TTxController::GetNextTxToExecute() const {
         return std::nullopt;
     }
     if (planned == PlanQueue.end()) {
-        return TNextTx{ noTx->first, EQueueEntryKind::NoTxWrite };
+        return TNextTx{ *noTx, EQueueEntryKind::NoTxWrite };
     }
     if (noTx == NoTxQueue.end()) {
         return TNextTx{ *planned, EQueueEntryKind::PlannedTx };
     }
-    if (noTx->first < *planned) {
-        return TNextTx{ noTx->first, EQueueEntryKind::NoTxWrite };
+    if (*noTx < *planned) {
+        return TNextTx{ *noTx, EQueueEntryKind::NoTxWrite };
     }
     return TNextTx{ *planned, EQueueEntryKind::PlannedTx };
 }

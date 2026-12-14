@@ -18,12 +18,6 @@ NOverload::EResourcesStatus TWritesMonitor::OnStartWrite(const ui64 dataSize) {
     return status;
 }
 
-void TWritesMonitor::AdjustWriteSize(ui64 previousBytes, ui64 currentBytes) {
-    YDB_LOG_VERIFY(previousBytes <= WritesSizeInFlightLocal);
-    WritesSizeInFlightLocal = WritesSizeInFlightLocal - previousBytes + currentBytes;
-    NOverload::TOverloadManagerServiceOperator::AdjustWriteSize(previousBytes, currentBytes);
-}
-
 void TWritesMonitor::OnFinishWrite(const ui64 dataSize, const ui32 writesCount /*= 1*/, const bool onDestroy /*= false*/) {
     YDB_LOG_VERIFY(writesCount <= WritesInFlightLocal);
     YDB_LOG_VERIFY(dataSize <= WritesSizeInFlightLocal);

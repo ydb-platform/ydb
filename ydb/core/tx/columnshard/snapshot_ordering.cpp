@@ -103,9 +103,17 @@ TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithPendingTxs
     auto candidate = NextValidSnapshot(
         std::max({ planToFollow, lastPendingNoTx, MaxAdmittedScanSnapshot, LastCommittedNoTxSnapshot, LastInternalCommitSnapshot }));
 
-    // Later plans may already own the candidate and consecutive snapshots. The write can use the first gap.
-    for (auto it = plans.lower_bound(candidate); it != plans.end() && *it == candidate; ++it) {
-        candidate = NextValidSnapshot(candidate);
+    if (plans.empty()) {
+        // Staying on the same step until the NoTx queue drains can starve scans at later steps.
+        const ui64 observedStep = GetMaxObservedStep();
+        if (candidate.GetPlanStep() < observedStep) {
+            candidate = NOlap::TSnapshot(observedStep, 1);
+        }
+    } else {
+        // Later plans may already own the candidate and consecutive snapshots. The write can use the first gap.
+        for (auto it = plans.lower_bound(candidate); it != plans.end() && *it == candidate; ++it) {
+            candidate = NextValidSnapshot(candidate);
+        }
     }
     return { candidate, /*MustQueue=*/true };
 }

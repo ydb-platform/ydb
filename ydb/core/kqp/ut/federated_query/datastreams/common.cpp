@@ -1427,19 +1427,26 @@ void TTestTopicLoader::WriteMessages() {
     Schedule(TDuration::Zero(), new TEvents::TEvWakeup());
 }
 
-TTabletKiller::TTabletKiller(ui64 tabletId, TDuration killerInterval)
+TTabletKiller::TTabletKiller(ui64 tabletId, TDuration killerInterval, ui32 restartCount)
     : TabletId(tabletId)
     , KillerInterval(killerInterval)
-{}
+    , RemainingRestarts(restartCount)
+{
+    Y_ABORT_UNLESS(RemainingRestarts);
+}
 
 void TTabletKiller::Bootstrap() {
     Become(&TThis::StateFunc);
     Schedule(KillerInterval, new TEvents::TEvWakeup());
 }
 
-void TTabletKiller::KillTablet() const {
+void TTabletKiller::KillTablet() {
     RestartTablet(*ActorContext().ActorSystem(), TabletId);
-    Schedule(KillerInterval, new TEvents::TEvWakeup());
+    if (--RemainingRestarts) {
+        Schedule(KillerInterval, new TEvents::TEvWakeup());
+    } else {
+        PassAway();
+    }
 }
 
 void TStreamingTestFixture::WaitForClassifierPropagation() {

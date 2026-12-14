@@ -204,9 +204,10 @@ void TKafkaSaslAuthActor::FinishLoginAudit(Ydb::StatusIds::StatusCode status, co
         return;
     }
 
+    // Even an anonymous connection retains the issued ticket for periodic validation.
     AuditLogLogin(Address, AuthDatabasePath, ClientAuthData.UserName, status, reason, details,
-        UserToken ? PendingLoginAudit->SanitizedToken : TString{}, UserToken && PendingLoginAudit->IsAdmin,
-        UserToken ? UserToken->GetUserSID() : TString{});
+        status == Ydb::StatusIds::SUCCESS ? PendingLoginAudit->SanitizedToken : TString{},
+        UserToken && PendingLoginAudit->IsAdmin, UserToken ? UserToken->GetUserSID() : TString{});
     PendingLoginAudit.reset();
 }
 

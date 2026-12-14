@@ -51,6 +51,12 @@ public:
         , LogMessage(std::move(logMessage))
     {}
 
+    TFailingTicketParser(NActors::TActorId parser, NActors::TActorId recheck)
+        : Retryable(true)
+        , Parser(parser)
+        , Recheck(recheck)
+    {}
+
     void Bootstrap() {
         Become(&TFailingTicketParser::StateWork);
     }
@@ -59,16 +65,28 @@ private:
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             HFunc(NKikimr::TEvTicketParser::TEvAuthorizeTicket, Handle);
+            case NKikimr::TEvTicketParser::TEvUpdateLoginSecurityState::EventType:
+                // The original parser needs the issuer's public keys to verify the recheck.
+                if (Parser) {
+                    Forward(ev, Parser);
+                }
+                break;
         }
     }
 
     void Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicket::TPtr& ev, const NActors::TActorContext& ctx) {
+        if (Recheck && ev->Cookie) {
+            Forward(ev, Recheck);
+            return;
+        }
         ctx.Send(ev->Sender, new NKikimr::TEvTicketParser::TEvAuthorizeTicketResult(
             ev->Get()->Ticket, NKikimr::TEvTicketParser::TError{.LogMessage = LogMessage, .Retryable = Retryable}), 0, ev->Cookie);
     }
 
     const bool Retryable;
     const TString LogMessage;
+    const NActors::TActorId Parser;
+    const NActors::TActorId Recheck;
 };
 
 } // namespace
@@ -118,8 +136,47 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(line, "status=SUCCESS,");
         UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser");
-        UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token={none},");
+        UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token=");
+        UNIT_ASSERT(!line.Contains("sanitized_token={none}"));
         UNIT_ASSERT(!line.Contains("login_user_level="));
+    }
+
+    Y_UNIT_TEST(AnonymousLoginKeepsTicketForRecheck) {
+        using namespace NKikimr;
+        auto auditLine = NThreading::NewPromise<TString>();
+        TInsecureTestServer testServer(TTestServerSettings{
+            .KafkaApiMode = "2",
+            .CheckACL = true,
+            .TokenRecheckIntervalMs = 100,
+            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
+        });
+        auto* runtime = testServer.KikimrServer->GetRuntime();
+        runtime->GetAppData().EnforceUserTokenRequirement = false;
+        runtime->GetAppData().EnforceUserTokenCheckRequirement = false;
+        const auto parser = runtime->GetLocalServiceId(MakeTicketParserID());
+        const auto edge = runtime->AllocateEdgeActor();
+        runtime->RegisterService(MakeTicketParserID(), runtime->Register(new TFailingTicketParser(parser, edge)));
+
+        TKafkaTestClient client(testServer.Port);
+        client.PlainAuthenticateToKafka();
+
+        // Let the real parser accept the ticket retained by the anonymous connection.
+        auto recheck = runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicket>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT(recheck);
+        runtime->RegisterService(MakeTicketParserID(), parser);
+        runtime->Send(new IEventHandle(parser, edge, recheck->Release().Release()));
+        auto result = runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_C(!result->Get()->HasError() && result->Get()->Token, result->Get()->Error.ToString());
+        const auto token = result->Get()->Token;
+        runtime->Send(new IEventHandle(recheck->Sender, edge, result->Release().Release(), 0, recheck->Cookie));
+
+        UNIT_ASSERT_VALUES_EQUAL(token->GetUserSID(), "ouruser");
+        UNIT_ASSERT(!token->GetSanitizedToken().empty());
+        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
+        const auto& line = auditLine.GetFuture().GetValue();
+        UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
+        UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token=" + token->GetSanitizedToken() + ",");
     }
 
     Y_UNIT_TEST_TWIN(TicketParserRejectionHasNoAuthenticatedSubject, WithDetails) {
@@ -133,7 +190,7 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         auto* runtime = testServer.KikimrServer->GetRuntime();
         runtime->GetAppData().EnforceUserTokenCheckRequirement = true;
         runtime->RegisterService(NKikimr::MakeTicketParserID(),
-            runtime->Register(new TFailingTicketParser(false, WithDetails ? "Wrong audience" : "")));
+            runtime->Register(new TFailingTicketParser(false, WithDetails ? "LDAP search failed for uid=Doe, Jane" : "")));
 
         TKafkaTestClient client(testServer.Port);
         client.SaslHandshake("PLAIN");
@@ -146,7 +203,9 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR,");
         UNIT_ASSERT_STRING_CONTAINS(line, "detailed_status=UNAUTHORIZED,");
-        UNIT_ASSERT_STRING_CONTAINS(line, WithDetails ? "reason=Login ticket rejected: Wrong audience," : "reason=Login ticket rejected,");
+        UNIT_ASSERT_STRING_CONTAINS(line, WithDetails
+            ? R"(reason=Login ticket rejected: LDAP search failed for uid=Doe\u002C Jane,)"
+            : "reason=Login ticket rejected,");
         UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser");
         UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token={none},");
         UNIT_ASSERT(!line.Contains("login_user_level="));

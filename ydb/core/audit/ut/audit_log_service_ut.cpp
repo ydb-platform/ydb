@@ -176,6 +176,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             {"component", "grpc-login"},
             {"operation", "LOGIN"},
             {"subject", "Doe, Jane@ldap"},
+            {"reason", "LDAP search failed for uid=Doe, Jane"},
             {"name", "value"},
             {"fe", "\xfe\xfe"},
         };
@@ -183,6 +184,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         const TString result = test.SendAuditLog(std::move(parts));
         UNIT_ASSERT_STRING_CONTAINS(result, R"("name":"value")");
         UNIT_ASSERT_STRING_CONTAINS(result, R"("subject":"Doe, Jane@ldap")");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"("reason":"LDAP search failed for uid=Doe, Jane")");
         UNIT_ASSERT_STRING_CONTAINS(result, R"("fe":"FEFE")"); // non utf-8 is in hex
     }
 

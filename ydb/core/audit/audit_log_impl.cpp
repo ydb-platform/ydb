@@ -131,9 +131,9 @@ TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
         if (it != parts.begin())
             ss << ", ";
         ss << it->first << "=";
-        if (isLogin && (it->first == "subject" || it->first == "login_user")) {
-            // An LDAP name can contain the TXT field separator, including after SASLprep.
-            NEscJ::EscapeJ<false, true>(it->second, ss, "\"", ",");
+        if (isLogin && (it->first == "subject" || it->first == "login_user" || it->first == "reason")) {
+            // LDAP names and diagnostics can contain the TXT separator. Keep ordinary DN commas intact.
+            NEscJ::EscapeJ<false, true>(it->second, ss, "\"", it->second.Contains(", ") ? "," : "");
         } else {
             ss << it->second;
         }

@@ -664,7 +664,11 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         UNIT_ASSERT_VALUES_EQUAL(2u, service->GetInflightWriteCount());
         UNIT_ASSERT_VALUES_EQUAL(2u, service->GetMonInfo().InflightWriteCount);
 
-        service->OnWritesFinished(1);
+        const ui64 third = service->OnWriteStarted();
+        UNIT_ASSERT_VALUES_EQUAL(3u, third);
+        UNIT_ASSERT_VALUES_EQUAL(3u, service->GetInflightWriteCount());
+
+        service->OnWritesFinished(2);
         UNIT_ASSERT_VALUES_EQUAL(1u, service->GetInflightWriteCount());
         UNIT_ASSERT_VALUES_EQUAL(1u, service->GetMonInfo().InflightWriteCount);
 

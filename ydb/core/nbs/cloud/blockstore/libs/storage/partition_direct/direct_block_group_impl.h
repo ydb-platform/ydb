@@ -290,6 +290,7 @@ private:
     void Thinking();
     void ScheduleOracleThinking();
 
+    [[nodiscard]] bool IsStoppedOrBlocked() const;
     void HandleBlockedGeneration(THostIndex hostIndex, TStringBuf context);
 
     [[nodiscard]] TDBGDumpResponse DoDebugPrintDirtyMap() const;

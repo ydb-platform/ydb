@@ -75,8 +75,10 @@ void MakeDirtyMapNeedFlush(TBlocksDirtyMap& dirtyMap)
         MakeAnsweredHosts(requested, requested));
 }
 
-// Starts a touched vchunk with a single-segment flush batch.
-std::shared_ptr<TVChunk> StartTouchedVChunk(TBaseFixture& fixture)
+// Starts a touched vchunk and waits for its initial restore.
+std::shared_ptr<TVChunk> StartTouchedVChunk(
+    TBaseFixture& fixture,
+    ui32 syncRequestsBatchSize = 1)
 {
     auto vchunk = std::make_shared<TVChunk>(
         fixture.Runtime->GetActorSystem(0),
@@ -87,12 +89,27 @@ std::shared_ptr<TVChunk> StartTouchedVChunk(TBaseFixture& fixture)
         true,
         fixture.DirtyMapStateProto,
         fixture.DirectBlockGroup,
-        1,
+        syncRequestsBatchSize,
         DefaultBlockSize,
         DefaultVChunkSize);
     vchunk->Start();
     DrainExecutor(fixture.DirectBlockGroup->GetExecutor());
     return vchunk;
+}
+
+// Sends the fixture's data to its expected range.
+TFuture<TWriteBlocksLocalResponse>
+StartWrite(TBaseFixture& fixture, TVChunk& vchunk, ui64 requestId)
+{
+    auto request = std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
+        .VolumeConfig = fixture.PartitionDirectService->GetVolumeConfig(),
+        .RequestId = requestId,
+        .Range = ConvertRangeSafe<TBlockRange64>(fixture.ExpectedRange)});
+    request->Sglist = fixture.MakeSgList();
+    return vchunk.WriteBlocksLocal(
+        MakeIntrusive<TCallContext>(requestId),
+        std::move(request),
+        NWilson::TTraceId());
 }
 
 std::shared_ptr<TVChunk> StartWithRestoredRecord(
@@ -136,26 +153,20 @@ void SetPersistedHostState(
 
 Y_UNIT_TEST_SUITE(TVChunkTest)
 {
-    Y_UNIT_TEST_F(ShouldFinishOutstandingWriteAfterServiceRelease, TBaseFixture)
+    Y_UNIT_TEST_F(
+        ShouldFinishOutstandingWritesAfterServiceRelease,
+        TBaseFixture)
     {
         Init();
         auto vchunk = StartTouchedVChunk(*this);
         const auto timeout = TDuration::Seconds(10);
         ExpectedRange = TBlockRange16::WithLength(10, 1);
         RangeData = GenerateRandomString(BlockSize);
-        auto request =
-            std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
-                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                .RequestId = 1,
-                .Range = ConvertRangeSafe<TBlockRange64>(ExpectedRange)});
-        request->Sglist = MakeSgList();
-        auto write = vchunk->WriteBlocksLocal(
-            MakeIntrusive<TCallContext>(ui64{1}),
-            request,
-            NWilson::TTraceId());
-        UNIT_ASSERT(WaitWriteRequests(3, timeout));
+        auto first = StartWrite(*this, *vchunk, 1);
+        auto second = StartWrite(*this, *vchunk, 2);
+        UNIT_ASSERT(WaitWriteRequests(6, timeout));
         UNIT_ASSERT_VALUES_EQUAL(
-            1u,
+            2u,
             PartitionDirectService->InflightWriteCount);
 
         vchunk->Stop().GetValue(timeout);
@@ -166,7 +177,10 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         TraceService.reset();
 
         SetWriteResult(TDBGWriteBlocksResponse{}, true);
-        UNIT_ASSERT_VALUES_EQUAL(S_OK, write.GetValue(timeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, first.GetValue(timeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            S_OK,
+            second.GetValue(timeout).Error.GetCode());
         DrainExecutor(DirectBlockGroup->GetExecutor());
         UNIT_ASSERT(FlushPromises.empty());
     }
@@ -349,6 +363,64 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             .GetValue(timeout);
         stopped.GetValue(timeout);
         UNIT_ASSERT_VALUES_EQUAL(1u, writes);
+    }
+
+    Y_UNIT_TEST_F(ShouldRetryFlushAfterCancelledCopyDrains, TBaseFixture)
+    {
+        Init();
+        auto vchunk = StartTouchedVChunk(*this, 10);
+        const auto executor = vchunk->GetExecutor();
+        const auto timeout = TDuration::Seconds(10);
+        auto copy = NewPromise<TDBGWriteBlocksResponse>();
+        DirectBlockGroup->ReadBlocksFromDDiskHandler = [](const auto&...)
+        {
+            return MakeFuture(TDBGReadBlocksResponse{});
+        };
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [copy](const auto&...)
+        {
+            return copy.GetFuture();
+        };
+        executor->Execute([&] { vchunk->BalanceDDisks(0, 3); })
+            .GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, ReplyUpdateRequests());
+        DrainExecutor(executor);
+
+        RangeData = GenerateRandomString(BlockSize);
+        auto writeBlock = [&](ui16 block, size_t replicas)
+        {
+            ExpectedRange = TBlockRange16::WithLength(block, 1);
+            auto write = StartWrite(*this, *vchunk, block);
+            UNIT_ASSERT(WaitWriteRequests(replicas, timeout));
+            SetWriteResult(TDBGWriteBlocksResponse{}, true);
+            UNIT_ASSERT_VALUES_EQUAL(
+                S_OK,
+                write.GetValue(timeout).Error.GetCode());
+            DrainExecutor(executor);
+        };
+
+        // The copy covers both writes. The first cleanup runs during I/O.
+        writeBlock(10, 4);
+        RunScheduledTasks().GetValue(timeout);
+        UNIT_ASSERT(FlushPromises.empty());
+
+        SetPersistedHostState(*this, *vchunk, 3, EHostState::TemporaryOffline);
+        // Persist the demotion while the old copy is still draining.
+        UNIT_ASSERT_VALUES_EQUAL(1u, ReplyUpdateRequests());
+        DrainExecutor(executor);
+        writeBlock(11, 3);
+        RunScheduledTasks().GetValue(timeout);
+        UNIT_ASSERT(FlushPromises.empty());
+
+        // No more writes arrive to trigger cleanup.
+        executor->Execute([&] { copy.SetValue(TDBGWriteBlocksResponse{}); })
+            .GetValue(timeout);
+        RunScheduledTasks().GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(3u, FlushPromises.size());
+        SetFlushResult(
+            TDBGFlushResponse{.Errors{MakeError(S_OK), MakeError(S_OK)}},
+            true);
+        DrainExecutor(executor);
+        vchunk->Stop().GetValue(timeout);
     }
 
     Y_UNIT_TEST_F(ShouldDrainObsoleteReadBeforeRestartingCopier, TBaseFixture)
@@ -621,40 +693,10 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         ExpectedRange = range;
         RangeData = GenerateRandomString(BlockSize * range.Size());
 
-        auto vchunk = std::make_shared<TVChunk>(
-            Runtime->GetActorSystem(0),
-            TraceService.get(),
-            PartitionDirectService.get(),
-            DiskDescription,
-            VChunkConfig,
-            true,
-            DirtyMapStateProto,
-            DirectBlockGroup,
-            // Keep the batch above the three overlapping writes so completing
-            // them does not start flush executors. Those would abort when the
-            // fixture is destroyed with pending TDBGFlushResponse promises.
-            100,   // syncRequestsBatchSize
-            DefaultBlockSize,
-            DefaultVChunkSize);
-        vchunk->Start();
+        // Keep the writes below the flush threshold.
+        auto vchunk = StartTouchedVChunk(*this, 100);
 
-        auto startWrite = [&]
-        {
-            auto callContext =
-                MakeIntrusive<TCallContext>(static_cast<ui64>(0));
-            auto request =
-                std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
-                    .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                    .RequestId = 1,
-                    .Range = ConvertRangeSafe<TBlockRange64>(range)});
-            request->Sglist = MakeSgList();
-            return vchunk->WriteBlocksLocal(
-                callContext,
-                request,
-                NWilson::TTraceId());
-        };
-
-        const auto first = startWrite();
+        const auto first = StartWrite(*this, *vchunk, 1);
         UNIT_ASSERT_VALUES_EQUAL(
             true,
             WaitWriteRequests(3, TDuration::Seconds(10)));
@@ -662,7 +704,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             1u,
             PartitionDirectService->InflightWriteCount);
 
-        const auto second = startWrite();
+        const auto second = StartWrite(*this, *vchunk, 2);
         UNIT_ASSERT_VALUES_EQUAL(
             true,
             WaitWriteRequests(6, TDuration::Seconds(10)));
@@ -670,7 +712,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             2u,
             PartitionDirectService->InflightWriteCount);
 
-        const auto third = startWrite();
+        const auto third = StartWrite(*this, *vchunk, 3);
         UNIT_ASSERT_VALUES_EQUAL(
             true,
             WaitWriteRequests(9, TDuration::Seconds(10)));

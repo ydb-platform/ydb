@@ -554,6 +554,11 @@ void TVChunk::EndRangeSync(ui64 syncId, bool success)
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     BlocksDirtyMap->EndRangeSync(syncId, success);
+    // A cleanup tick may have skipped writes overlapping this range while
+    // the copier was waiting for I/O, even if the copy was later cancelled.
+    if (BlocksDirtyMap->NeedFlush()) {
+        ScheduleCleaningUp();
+    }
 }
 
 void TVChunk::OnCopyProgress(ui64 totalBytes)

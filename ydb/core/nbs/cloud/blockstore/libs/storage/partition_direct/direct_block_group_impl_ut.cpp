@@ -1383,6 +1383,74 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         }
     }
 
+    Y_UNIT_TEST_F(ShouldHoldPBufferBarrierAfterRegionRelease, TDBGFixture)
+    {
+        StorageServiceConfig.SetPBufferCleanupLsnStep(2);
+        const auto regionBlocks =
+            GetRegionBlockCount(DefaultBlockSize, DefaultVChunkSize);
+        VolumeConfig = std::make_shared<TVolumeConfig>(
+            DiskDescription.DiskId,
+            DefaultBlockSize,
+            2 * regionBlocks,
+            VolumeConfig->BlocksPerStripe,
+            DefaultVChunkSize);
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+        Service->LsnGenerator = 100;
+
+        auto start = [&](ui32 index)
+        {
+            auto vchunk = StartVChunk(
+                Runtime->GetActorSystem(0),
+                TraceService.get(),
+                DiskDescription,
+                dbg,
+                *Service,
+                index);
+            WaitDirtyMapReady(executor, vchunk);
+            return vchunk;
+        };
+        auto first = start(0);
+        auto second = start(VChunkPerRegionCount);
+        WriteBlock(executor, first, 0);
+        WriteBlock(executor, second, regionBlocks);
+        WaitBarrierErases(executor, transport, DirectBlockGroupHostCount);
+        for (const auto& [node, lsn]: transport->BarrierErases) {
+            UNIT_ASSERT_VALUES_EQUAL_C(100u, lsn, "node " << node);
+        }
+
+        // Region 0 releases its last reference before the group stops.
+        std::weak_ptr<TVChunk> released = first;
+        WaitReady(executor, first->Stop());
+        first.reset();
+        DrainExecutor(executor);
+        UNIT_ASSERT(released.expired());
+
+        // Replay the handoff send for LSN 102. It must not erase LSN 101,
+        // which still only exists in the first region's PBuffers.
+        TString buffer(DefaultBlockSize, 'w');
+        auto handoff = RunOnExecutor(
+            executor,
+            [&]
+            {
+                const auto& config = second->GetConfig();
+                return dbg->WriteBlocksToPBuffer(
+                    config.GetVChunkIndex(),
+                    *config.GetSecondaryPBuffers().First(),
+                    TPBufferKey{.Generation = 1, .Lsn = 102},
+                    TBlockRange16::WithLength(0, 1),
+                    MakeSgList(buffer),
+                    TBlockChecksums(),
+                    CreateTraceId());
+            });
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, GetResponse(handoff).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            DirectBlockGroupHostCount,
+            transport->BarrierErases.size());
+    }
+
     Y_UNIT_TEST_F(ShouldNotResendNonAdvancingPBufferBarrier, TDBGFixture)
     {
         StorageServiceConfig.SetPBufferCleanupLsnStep(1);

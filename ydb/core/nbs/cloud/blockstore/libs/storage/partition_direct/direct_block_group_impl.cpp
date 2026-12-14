@@ -1290,7 +1290,9 @@ std::optional<TPBufferKey> TDirectBlockGroup::ComputeSafeBarrierForErase() const
     for (const auto& weakVChunk: VChunks) {
         auto vChunk = weakVChunk.lock();
         if (!vChunk) {
-            continue;
+            // A region can release its vchunks before the DBG stops. Their
+            // unflushed records still constrain the group-wide erase bound.
+            return TPBufferKey{};
         }
         const auto candidate = vChunk->GetSafeBarrierForErase();
         if (candidate && (!safeBarrier || *candidate < *safeBarrier)) {
@@ -2146,7 +2148,7 @@ void TDirectBlockGroup::DoListPBuffers(THostMask hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (Stopped || BlockedGenerationDetected) {
+    if (IsStoppedOrBlocked()) {
         return;
     }
 
@@ -2197,7 +2199,7 @@ void TDirectBlockGroup::OnPBuffersListed(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (Stopped || BlockedGenerationDetected) {
+    if (IsStoppedOrBlocked()) {
         return;
     }
 
@@ -2395,13 +2397,18 @@ void TDirectBlockGroup::ScheduleOracleThinking()
         });
 }
 
+bool TDirectBlockGroup::IsStoppedOrBlocked() const
+{
+    return Stopped || BlockedGenerationDetected;
+}
+
 void TDirectBlockGroup::HandleBlockedGeneration(
     THostIndex hostIndex,
     TStringBuf context)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (Stopped || BlockedGenerationDetected) {
+    if (IsStoppedOrBlocked()) {
         return;
     }
     BlockedGenerationDetected = true;

@@ -85,9 +85,9 @@ public:
 
     ~TFastPathService() override;
 
-    // Starts all DBGs and regions. The startup future succeeds once every DBG
-    // reaches its first locked-session quorum. It fails with an exception if
-    // a DBG stops before reaching quorum.
+    // Starts all DBGs and regions. Each DBG must reach both the locked DDisk
+    // session quorum and the PBuffer connection quorum. The future fails with
+    // an exception if a DBG stops before reaching both.
     NThreading::TFuture<void> Run();
 
     // Keeps the service alive until all regions and DBGs have stopped.

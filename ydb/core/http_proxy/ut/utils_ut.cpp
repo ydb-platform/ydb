@@ -568,13 +568,14 @@ Y_UNIT_TEST_SUITE(DatabasePathFromRequestUrl) {
         UNIT_ASSERT_VALUES_EQUAL(
             ParseDatabasePathFromRequestUrl("/v1/5/%2FRoot/16/ExampleQueueName/16/ydb-sqs-consumer"),
             "/Root");
+        // The SDK rewrites only "//", so the slash inside "/Root/federation" stays.
         UNIT_ASSERT_VALUES_EQUAL(
-            ParseDatabasePathFromRequestUrl("/v1/16/%2FRoot%2Ffederation/5/topic/8/consumer?Action=SendMessage"),
+            ParseDatabasePathFromRequestUrl("/v1/16/%2FRoot/federation/5/topic/8/consumer?Action=SendMessage"),
             "/Root/federation");
         UNIT_ASSERT_VALUES_EQUAL(
             QueueUrlPathFromRequestTarget("/v1/5/%2FRoot/16/ExampleQueueName/16/ydb-sqs-consumer?Action=SendMessage"),
             "/v1/5//Root/16/ExampleQueueName/16/ydb-sqs-consumer");
-        // One decode only: %252F stays a literal percent sequence and is not a separator.
+        // "%252F" is not the SDK rewrite of "//", so it is not a queue target.
         const TStringBuf doubleEncoded = "/v1/5/%252FRoot/16/ExampleQueueName/16/ydb-sqs-consumer";
         UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(doubleEncoded), doubleEncoded);
         UNIT_ASSERT(QueueUrlPathFromRequestTarget(doubleEncoded).empty());

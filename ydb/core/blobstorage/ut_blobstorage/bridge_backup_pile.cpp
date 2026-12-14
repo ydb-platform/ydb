@@ -112,6 +112,29 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(BridgeBackupPile) {
+    Y_UNIT_TEST(BackupMemberStoresLocalLeaseFence) {
+        TEnvironmentSetup env(BackupSettings());
+        CreateChannelPools(env);
+        InstallBackupCredentials(env);
+        const auto group = GetGroupInfo(env, CreatePoolAndGetGroup(env));
+        const auto& backup = group.GetBridgeGroupState().GetPile(1);
+        UNIT_ASSERT_VALUES_EQUAL(backup.GetGroupId(), ReadBackupMember(env).virtual_group_id());
+
+        const ui32 node = env.Settings.ControllerNodeId;
+        const auto edge = env.Runtime->AllocateEdgeActor(node, __FILE__, __LINE__);
+        env.Runtime->WrapInActorContext(edge, [&] {
+            auto fence = NBridge::MakeGroupFence(group.GetGroupGeneration(), backup.GetGroupGeneration());
+            SendToBSProxy(edge, backup.GetGroupId(), fence.release());
+        });
+        const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ErrorReason);
+
+        const auto block = QueryPileGroup<TEvBlobStorage::TEvGetBlockResult>(env, backup.GetGroupId(), node,
+            new TEvBlobStorage::TEvGetBlock(BridgeGroupFenceTabletId, TInstant::Max()));
+        UNIT_ASSERT_VALUES_EQUAL_C(block->Status, NKikimrProto::OK, block->ErrorReason);
+        UNIT_ASSERT_VALUES_EQUAL(block->BlockedGeneration, group.GetGroupGeneration());
+    }
+
     Y_UNIT_TEST(ProvisioningSurvivesControllerRestartBeforeAcknowledgment) {
         TEnvironmentSetup env(BackupSettings());
         CreateChannelPools(env);

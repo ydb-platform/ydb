@@ -53,6 +53,7 @@ ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableViaApiMultipleTime
 ydb/core/kqp/ut/service KqpService.PatternCache
 ydb/core/mind/hive/ut THiveTest.TestCutHistoryRetainedAcrossHiveReconnect
 ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
+ydb/core/mind/hive/ut THiveTestWithTenants.TestDrainViaMaintenanceApi
 ydb/core/mind/hive/ut THiveTestWithTenants.TestSetDown
 ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct_tablet/partition_ut TPartitionDirectTest.ShouldReplayAddHostAfterCompaction
 ydb/core/persqueue/pqtablet/partition/mlp/ut TMLPConsumerTests.FetchThrottledAtMinMessages
@@ -76,6 +77,7 @@ ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.WriteSessionSwitchDa
 ydb/public/sdk/cpp/src/client/topic/ut Describe.DescribePartitionPermissions
 ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.ReadRuleGeneration
+ydb/public/sdk/cpp/tests/integration/topic TxUsageTable.WriteToTopic_Invalid_Session
 ydb/public/sdk/cpp/tests/integration/topic/with_direct_read TxUsageTable.DirectRead_WriteToTopic_Invalid_Session
 ydb/services/persqueue_v1/ut TPersQueueTest.DirectReadNotCached
 ydb/services/persqueue_v1/ut/direct_read_restore_ut TDirectReadRestoreRaceTest.StopDirectReadOnGenerationBumpWhileRestoreStuck
@@ -133,8 +135,6 @@ ydb/tests/fq/yds test_recovery.py.TestRecovery.test_recovery[ydb_cluster0]
 ydb/tests/fq/yds test_recovery_mz.py.TestRecovery.test_recovery[ydb_cluster0]
 ydb/tests/fq/yds test_select_timings.py.TestSelectTimings.test_select_timings[with_restart-aborted]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
-ydb/tests/functional/config test_distconf_reassign_state_storage.py.TestKiKiMRChangeRingGroupWithConfigDistconfBadCases.test
-ydb/tests/functional/config test_distconf_reassign_state_storage.py.TestKiKiMRDistConfReassignStateStorageBadCases.test_cluster_change_state_storage
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
 ydb/tests/functional/hive py3test.[*/*] chunk
 ydb/tests/functional/hive test_drain.py.TestHive.test_drain_on_stop

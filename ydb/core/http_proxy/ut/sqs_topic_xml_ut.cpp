@@ -385,12 +385,17 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
             });
             UNIT_ASSERT(!GetByPath<TString>(ok, "MessageId").empty());
 
+            // Java SDK 1.12.500 puts the queue URL in the request target, percent-encodes
+            // the database slash, and omits QueueUrl from the form.
+            const TString encodedPath = EncodeJavaSdkQueueTarget(queuePath);
+            UNIT_ASSERT_C(encodedPath.Contains("%2F"), encodedPath);
             const TString body = EncodeSqsXmlRequest("SendMessage", {
-                {"QueueUrl", queueUrl},
+                {"Version", "2012-11-05"},
                 {"MessageBody", "via-queue-url-path"},
             });
+            UNIT_ASSERT(!body.Contains("QueueUrl"));
             auto res = SendHttpRequestXmlRaw(
-                queuePath,
+                encodedPath,
                 {body.data(), body.size()},
                 FormAuthorizationStr("ru-central1"));
             UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, res.Body);

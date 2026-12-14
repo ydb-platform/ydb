@@ -47,10 +47,10 @@ namespace NKikimr {
             | uniqPart;
     }
 
-    // Block key reserved for local lease confirmation in bridged storage (see NBridge::MaxLocalLease), out of the tablet id
-    // space, as is its bitwise complement keeping versions of tablet blocks: the group fence lives in the parts of the
-    // bridged group, and local confirmations stop in the part having it up to the generation of the group.
-    inline constexpr ui64 BridgeGroupFenceTabletId = 0x8080'0000'0000'0002ull;
+    // The group fence stops local lease confirmations in a bridge part through the blocked group generation
+    // (see NBridge::MaxLocalLease). The id and its complement are outside the tablet id space. Keep the high bit
+    // clear because BlobDepot reserves it for tablet storage info versions.
+    inline constexpr ui64 BridgeGroupFenceTabletId = 0x7fff'f000'0000'0001ull;
 
     // blob storage controller (exactly one per domain in default state storage group)
     inline ui64 MakeBSControllerID() {

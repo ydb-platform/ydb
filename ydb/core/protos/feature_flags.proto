@@ -554,5 +554,9 @@ message TFeatureFlags {
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created on Linux; on other platforms the root must always exist.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
-    optional bool EnableGlobalReplicationAsyncIndexCommit = 430 [default = false, (RequireRestart) = true];
+    // Allow creating INTEROPERABLE_JSON changefeeds. Existing streams keep their format.
+    optional bool EnableChangefeedInteroperableJsonFormat = 430 [default = false];
+    // Request INTEROPERABLE_JSON for new replication changefeeds on the source cluster.
+    optional bool EnableAsyncReplicationInteroperableJson = 431 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 432 [default = false, (RequireRestart) = true];
 }

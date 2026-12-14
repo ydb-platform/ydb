@@ -202,7 +202,9 @@ JOIN_SRCS(
 
 JOIN_SRCS(
     all_datashard_split.cpp
-    datashard_async_index_split_merge.cpp
+    datashard_async_index_split_merge_client.cpp
+    datashard_async_index_split_merge_collect.cpp
+    datashard_async_index_split_merge_transfer.cpp
     datashard_split_dst.cpp
     datashard_split_src.cpp
 )

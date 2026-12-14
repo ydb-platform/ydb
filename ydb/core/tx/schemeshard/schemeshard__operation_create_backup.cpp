@@ -272,6 +272,17 @@ struct TBackup {
         return TRUCalculator::ReadTable(bytes);
     }
 
+    static TMaybe<TStringBuf> GetExpectedDigestAlgorithm(
+        const TOperationId& opId,
+        const TTxState& txState,
+        TSchemeShard* ss)
+    {
+        if (FindActiveChecksumExportItem(ss, opId.GetTxId(), txState)) {
+            return NYql::NDigest::GetAlgorithmName(NYql::NDigest::EAlgorithm::CityHash64);
+        }
+        return Nothing();
+    }
+
     static void Finish(const TOperationId& opId, TTxState& txState, TOperationContext& context) {
         const auto& pathId = txState.TargetPathId;
         const TPath sourcePath = TPath::Init(pathId, context.SS);
@@ -324,21 +335,20 @@ struct TBackup {
         backupInfo.StartDateTime = txState.StartTime.Seconds();
         backupInfo.CompletionDateTime = ts;
         backupInfo.TotalShardCount = table->GetPartitions().size();
+        backupInfo.SuccessShardCount = CountIf(txState.ShardStatuses, [](const auto& kv) {
+            return kv.second.Success;
+        });
+        backupInfo.ShardStatuses = std::move(txState.ShardStatuses);
         backupInfo.DataTotalSize = txState.DataTotalSize;
 
         NIceDb::TNiceDb db(context.GetDB());
         const auto exportItem = FindActiveChecksumExportItem(context.SS, opId.GetTxId(), txState);
-        TMaybe<TStringBuf> algorithm;
-        if (exportItem) {
-            algorithm = NYql::NDigest::GetAlgorithmName(NYql::NDigest::EAlgorithm::CityHash64);
-        }
-        backupInfo.SuccessShardCount =
-            FinalizeShardStatuses(opId, txState, algorithm, context.SS, db);
-        backupInfo.ShardStatuses = std::move(txState.ShardStatuses);
         if (exportItem && backupInfo.SuccessShardCount == backupInfo.TotalShardCount) {
             try {
+                const auto algorithm =
+                    NYql::NDigest::GetAlgorithmName(NYql::NDigest::EAlgorithm::CityHash64);
                 backupInfo.TableDigest =
-                    backupInfo.GetMergedTableDigest(*algorithm, false).Serialize();
+                    backupInfo.GetMergedTableDigest(algorithm, false).Serialize();
             } catch (const std::exception& e) {
                 const auto& [info, itemIdx] = *exportItem;
                 info->Items.at(itemIdx).Issue =

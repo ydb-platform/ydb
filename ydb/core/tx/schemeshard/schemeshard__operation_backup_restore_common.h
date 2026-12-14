@@ -15,37 +15,6 @@
 
 namespace NKikimr::NSchemeShard {
 
-inline ui32 FinalizeShardStatuses(
-    TOperationId opId,
-    TTxState& txState,
-    TMaybe<TStringBuf> expectedAlgorithm,
-    TSchemeShard* ss,
-    NIceDb::TNiceDb& db)
-{
-    ui32 count = 0;
-    for (auto& [shardIdx, status] : txState.ShardStatuses) {
-        if (status.Success && expectedAlgorithm) {
-            if (status.DataDigest.empty()) {
-                status.Success = false;
-                status.Error = "shard did not provide a table digest";
-            } else {
-                try {
-                    status.GetValidatedDataDigest(
-                        *expectedAlgorithm, txState.TxType == TTxState::TxRestore);
-                } catch (const std::exception& e) {
-                    status.Success = false;
-                    status.Error = e.what();
-                }
-            }
-            if (!status.Success) {
-                ss->PersistTxShardStatus(db, opId, shardIdx, status);
-            }
-        }
-        count += status.Success;
-    }
-    return count;
-}
-
 template <typename TKind>
 class TConfigurePart: public TSubOperationState {
     const TTxState::ETxType TxType;
@@ -198,6 +167,27 @@ public:
             new NMetering::TEvMetering::TEvWriteMeteringJson(std::move(billRecord)));
     }
 
+private:
+    static void ValidateShardDigest(
+        TTxState::TShardStatus& status,
+        TStringBuf algorithm,
+        bool validateRowCount)
+    {
+        if (status.DataDigest.empty()) {
+            status.Success = false;
+            status.Error = "shard did not provide a table digest";
+            return;
+        }
+
+        try {
+            status.GetValidatedDataDigest(algorithm, validateRowCount);
+        } catch (const std::exception& e) {
+            status.Success = false;
+            status.Error = e.what();
+        }
+    }
+
+public:
     static void CollectStats(TOperationId operationId, const TEvDataShard::TEvSchemaChanged::TPtr& ev, TOperationContext& context) {
         const auto& evRecord = ev->Get()->Record;
 
@@ -221,25 +211,24 @@ public:
         const auto& result = evRecord.GetOpResult();
 
         auto [status, inserted] = txState.ShardStatuses.try_emplace(shardIdx);
-        auto& shardStatus = status->second;
         if (inserted) {
+            auto& shardStatus = status->second;
             shardStatus.Success = result.GetSuccess();
             shardStatus.Error = result.GetExplain();
             shardStatus.BytesProcessed = result.GetBytesProcessed();
             shardStatus.RowsProcessed = result.GetRowsProcessed();
-        }
 
-        const bool gotDigest = shardStatus.Success
-            && result.GetSuccess()
-            && shardStatus.DataDigest.empty()
-            && !result.GetDataDigest().empty();
-        if (gotDigest) {
-            shardStatus.DataDigest = result.GetDataDigest();
-        }
-        if (inserted || gotDigest) {
+            if (shardStatus.Success) {
+                shardStatus.DataDigest = result.GetDataDigest();
+                if (const auto algorithm =
+                        TKind::GetExpectedDigestAlgorithm(operationId, txState, context.SS))
+                {
+                    ValidateShardDigest(
+                        shardStatus, *algorithm, txState.TxType == TTxState::TxRestore);
+                }
+            }
             context.SS->PersistTxShardStatus(db, operationId, shardIdx, shardStatus);
-        }
-        if (inserted) {
+
             const ui64 ru = TKind::RequestUnits(shardStatus.BytesProcessed, shardStatus.RowsProcessed);
             Bill(operationId, txState.TargetPathId, shardIdx, ru, context);
         }

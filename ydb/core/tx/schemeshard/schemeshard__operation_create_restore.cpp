@@ -154,13 +154,13 @@ struct TRestore {
         restoreInfo.StartDateTime = txState.StartTime.Seconds();
         restoreInfo.CompletionDateTime = ts;
         restoreInfo.TotalShardCount = table->GetPartitions().size();
+        restoreInfo.SuccessShardCount = CountIf(txState.ShardStatuses, [](const auto& kv) {
+            return kv.second.Success;
+        });
+        restoreInfo.ShardStatuses = std::move(txState.ShardStatuses);
         restoreInfo.DataTotalSize = txState.DataTotalSize;
 
         NIceDb::TNiceDb db(context.GetDB());
-        const auto algorithm = GetExpectedDigestAlgorithm(opId, txState, context.SS);
-        restoreInfo.SuccessShardCount =
-            FinalizeShardStatuses(opId, txState, algorithm, context.SS, db);
-        restoreInfo.ShardStatuses = std::move(txState.ShardStatuses);
         context.SS->PersistCompletedRestore(db, opId.GetTxId(), txState, restoreInfo);
 
         table->IsRestore = false;

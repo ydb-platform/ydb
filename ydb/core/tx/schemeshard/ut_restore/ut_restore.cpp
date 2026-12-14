@@ -3080,28 +3080,33 @@ value {
         THashMap<ui64, NSchemeShard::TShardIdx> shards;
         THashSet<ui64> replied;
         ui64 missingDigestTablet = 0;
-        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == TEvHive::EvCreateTabletReply) {
-                const auto& record = ev->Get<TEvHive::TEvCreateTabletReply>()->Record;
+        ui64 restoreTxId = 0;
+        auto observer =
+            runtime.AddObserver<TEvHive::TEvCreateTabletReply>([&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
                 shards.emplace(
                     record.GetTabletID(),
                     NSchemeShard::TShardIdx(
                         record.GetOwner(), TLocalShardIdx(record.GetOwnerIdx())));
-            } else if (ev->GetTypeRewrite() == TEvDataShard::EvSchemaChanged) {
-                auto& record = ev->Get<TEvDataShard::TEvSchemaChanged>()->Record;
-                if (record.GetOpResult().GetSuccess()) {
-                    if (replied.insert(record.GetOrigin()).second) {
-                        UNIT_ASSERT(!record.GetOpResult().GetDataDigest().empty());
-                    }
-                    if (!missingDigestTablet) {
-                        missingDigestTablet = record.GetOrigin();
-                    }
-                    if (record.GetOrigin() == missingDigestTablet) {
-                        record.MutableOpResult()->ClearDataDigest();
-                    }
-                }
+            });
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> replies(runtime, [&](const auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!record.GetOpResult().GetSuccess()) {
+                return false;
             }
-            return TTestActorRuntime::EEventAction::PROCESS;
+            if (replied.insert(record.GetOrigin()).second) {
+                UNIT_ASSERT(!record.GetOpResult().GetDataDigest().empty());
+            }
+            if (!missingDigestTablet) {
+                missingDigestTablet = record.GetOrigin();
+                restoreTxId = record.GetTxId();
+            }
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), restoreTxId);
+            if (record.GetOrigin() == missingDigestTablet) {
+                record.MutableOpResult()->ClearDataDigest();
+                return false;
+            }
+            return true;
         });
 
         TestImport(runtime, 102, "/MyRoot", Sprintf(R"(
@@ -3110,14 +3115,36 @@ value {
                 items { source_prefix: "" destination_path: "/MyRoot/Restored" }
             }
         )", port));
-        env.TestWaitNotification(runtime, 102);
-        runtime.SetObserverFunc(observer);
+        runtime.WaitFor("second restore shard reply blocked", [&] {
+            return !replies.empty();
+        });
         UNIT_ASSERT_VALUES_EQUAL(replied.size(), 2);
         UNIT_ASSERT(shards.contains(missingDigestTablet));
+        const auto shardIdx = shards.at(missingDigestTablet);
+        const TString readStatus = Sprintf(R"(
+            (
+                (let key '(
+                    '('TxId (Uint64 '%lu))
+                    '('OwnerShardId (Uint64 '%lu))
+                    '('LocalShardId (Uint64 '%lu))
+                ))
+                (return (AsList (SetResult 'Shard (SelectRow 'TxShardStatus key '('Error 'Success)))))
+            )
+        )", restoreTxId, ui64(shardIdx.GetOwnerId()), ui64(shardIdx.GetLocalId()));
+        const auto persisted = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, readStatus);
+        const auto& selected = persisted.GetValue().GetStruct(0).GetOptional();
+        UNIT_ASSERT(selected.HasOptional());
+        const auto& row = selected.GetOptional();
+        UNIT_ASSERT_VALUES_EQUAL(
+            row.GetStruct(0).GetOptional().GetText(), "shard did not provide a table digest");
+        UNIT_ASSERT(!row.GetStruct(1).GetOptional().GetBool());
+
+        replies.Stop().Unblock();
+        env.TestWaitNotification(runtime, 102);
         const auto result = TestGetImport(runtime, 102, "/MyRoot", Ydb::StatusIds::CANCELLED);
         const auto issues = NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues());
         const TString expectedIssue = TStringBuilder()
-            << "shard: " << shards.at(missingDigestTablet)
+            << "shard: " << shardIdx
             << ", error: shard did not provide a table digest";
         UNIT_ASSERT_STRING_CONTAINS(issues, expectedIssue);
         UNIT_ASSERT(!issues.Contains(", shard:"));

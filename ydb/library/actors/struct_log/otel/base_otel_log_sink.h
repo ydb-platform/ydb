@@ -171,7 +171,7 @@ private:
     bool IsAlive() const;
     void SendLogRequest(TRequestSPtr request);
     void ScheduleRetryRequest(TRequestSPtr request, std::optional<TDuration> retryBackoffOverride = std::nullopt);
-    static std::optional<TDuration> TryExtractRetryDelay(const grpc::Status& status);
+    std::optional<TDuration> TryExtractRetryDelay(const grpc::Status& status);
     void RetryRequest(TRequestSPtr request, bool alarmExpired);
     void RemoveActiveRequest(ui64 requestId);
     bool CheckRetryCount(TRequestSPtr request);

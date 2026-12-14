@@ -107,12 +107,12 @@ void TCommandWorkloadTopicRunWrite::Config(TConfig& config)
     config.Opts->MutuallyExclusive("commit-period", "tx-commit-interval");
 
     config.Opts->AddLongOption("commit-messages", "DEPRECATED. Use --tx-commit-messages instead. Number of messages per transaction")
-        .DefaultValue(1'000'000)
+        .Optional()
         .Hidden()
         .StoreResult(&Scenario.CommitMessages);
     config.Opts->AddLongOption("tx-commit-messages", "Number of messages to commit transaction. "
-                                                            " Both tx-commit-messages and tx-commit-interval can trigger transaction commit.")
-        .DefaultValue(1'000'000)
+                                                            " Both tx-commit-messages and tx-commit-interval can trigger transaction commit. Default: 1000000 messages.")
+        .Optional()
         .StoreResult(&Scenario.CommitMessages);
     config.Opts->AddLongOption("max-memory-usage-per-producer", "Max memory usage per producer in bytes.")
         .DefaultValue(HumanReadableSize(15_MB, SF_BYTES))

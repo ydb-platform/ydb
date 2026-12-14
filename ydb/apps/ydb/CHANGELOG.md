@@ -1,3 +1,5 @@
+* Fixed `ydb workload topic run write` ignoring an explicit `--tx-commit-messages` or `--commit-messages` value.
+
 ## 2.36.0 ##
 
 * Added support for relative database paths in CLI commands. Workload and backup commands still require an absolute database path.

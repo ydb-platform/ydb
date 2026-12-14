@@ -21,6 +21,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/yql/dq/transform/yql_common_dq_transform.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_backup.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
@@ -943,6 +944,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         addExpression("default_value", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
         addExpression("stored_value", "Uint64", "key + 1ul", false, true);
+        schema.MutableColumns(2)->MutableDefaultFromExpression()->AddDependencyColumnNames("stale");
         addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
         addExpression("lambda_value", "Uint64", "(($x?) -> (COALESCE($x, RandomNumber(1))))() -- comment", true, true);
         addExpression("legacy_string", "ByteString", "CAST('legacy' AS String)", true, true);
@@ -963,15 +965,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         };
 
         const auto valid = validate();
-        UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.DebugString());
         const auto& validated = valid->Get()->Record.GetResult();
         UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), 6);
         for (const auto& column : validated.GetColumns()) {
             if (column.GetName() == "stored_value" || column.GetName() == "virtual_value") {
-                UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(column.GetDependencies(0), "key");
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromExpression().DependencyColumnNamesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromExpression().GetDependencyColumnNames(0), "key");
             } else {
-                UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromExpression().DependencyColumnNamesSize(), 0);
             }
         }
 
@@ -981,9 +983,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             definition.SetExprText(text);
             const auto response = validate();
             const auto& result = response->Get()->Record;
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.DebugString());
             UNIT_ASSERT(!result.HasResult());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetError(), issue);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetIssues()), issue);
         };
 
         rejects("RandomNumber(1);", "DEFAULT expression of column default_value must be a single scalar expression");
@@ -1015,8 +1017,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         for (const auto& [text, issue] : invalidGenerated) {
             generated.SetExprText(text);
             const auto response = validate();
-            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, response->Get()->Record.GetError());
-            UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.GetError(), issue);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, response->Get()->Record.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response->Get()->Record.GetIssues()), issue);
         }
     }
 
@@ -1061,14 +1063,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
 
         const auto accepted = validate(wide);
-        UNIT_ASSERT_VALUES_EQUAL_C(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, accepted->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, accepted->Get()->Record.DebugString());
         const auto& validated = accepted->Get()->Record.GetResult();
         UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), 128);
         ui32 generatedCount = 0;
         for (const auto& column : validated.GetColumns()) {
-            if (column.DependenciesSize()) {
-                UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(column.GetDependencies(0), "key");
+            if (column.GetDefaultFromExpression().DependencyColumnNamesSize()) {
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromExpression().DependencyColumnNamesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromExpression().GetDependencyColumnNames(0), "key");
                 ++generatedCount;
             }
         }
@@ -1084,8 +1086,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         expression.SetExprText(TStringBuilder() << "CAST('" << TString(2 * stringLimit, 'x') << "' AS String)");
 
         const auto rejected = validate(oversized);
-        UNIT_ASSERT_VALUES_EQUAL_C(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, rejected->Get()->Record.GetError());
-        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.GetError(),
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, rejected->Get()->Record.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(rejected->Get()->Record.GetIssues()),
             TStringBuilder() << "SQL text for column value exceeds the column expression byte limit of " << stringLimit);
         UNIT_ASSERT(!rejected->Get()->Record.HasResult());
 
@@ -1100,8 +1102,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         for (bool writable : {true, false}) {
             expression.SetWritable(writable);
             const auto result = validate(oversized);
-            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result->Get()->Record.GetError());
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), TStringBuilder() << "too many SQL tokens, allowed: " << nodeLimit);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result->Get()->Record.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result->Get()->Record.GetIssues()), TStringBuilder() << "too many SQL tokens, allowed: " << nodeLimit);
             UNIT_ASSERT(!result->Get()->Record.HasResult());
         }
     }
@@ -1129,10 +1131,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             const auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
             UNIT_ASSERT(result);
             if (!writable && EnableIndexStreamWrite) {
-                UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.GetError());
+                UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.DebugString());
             } else {
-                UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result->Get()->Record.GetError());
-                UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), writable
+                UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result->Get()->Record.DebugString());
+                UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result->Get()->Record.GetIssues()), writable
                     ? "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults"
                     : "Generated columns require EnableIndexStreamWrite");
                 UNIT_ASSERT(!result->Get()->Record.HasResult());
@@ -1163,10 +1165,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT(response);
             const auto& result = response->Get()->Record;
             if (stored == EnableStored) {
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS, result.GetError());
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS, result.DebugString());
             } else {
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
-                UNIT_ASSERT_STRING_CONTAINS(result.GetError(), stored
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.DebugString());
+                UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetIssues()), stored
                     ? "STORED GENERATED columns are disabled. Column: value"
                     : "VIRTUAL GENERATED columns are disabled. Column: value");
             }
@@ -1188,7 +1190,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.SendValidation(2, probe);
         const auto busy = test.ReceiveValidation(probe);
         UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 2u);
-        UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.DebugString());
         UNIT_ASSERT(steps.empty());
 
         steps.Stop();
@@ -1196,7 +1198,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.CheckQuerySucceeded();
         const auto validated = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(validated->Cookie, 1u);
-        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
     }
 
     Y_UNIT_TEST(QueuedColumnExpressionValidationCanBeCancelled) {
@@ -1220,7 +1222,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.CheckQuerySucceeded();
         const auto validated = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(validated->Cookie, 4u);
-        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
     }
 
     Y_UNIT_TEST(ExpiredColumnExpressionValidationIsNotDispatched) {
@@ -1260,12 +1262,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         send("/Root/Other");
         const auto wrong = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(wrong->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE,
-            wrong->Get()->Record.GetError());
+            wrong->Get()->Record.DebugString());
 
         send("/Root");
         const auto valid = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
-            valid->Get()->Record.GetError());
+            valid->Get()->Record.DebugString());
 
         auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
         pool->Record.AddSlots()->SetAssignedTenant("/Root/Compute");
@@ -1273,11 +1275,11 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         send("/Root");
         const auto stale = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(stale->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE,
-            stale->Get()->Record.GetError());
+            stale->Get()->Record.DebugString());
         send("/Root/Compute");
         const auto assigned = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(assigned->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
-            assigned->Get()->Record.GetError());
+            assigned->Get()->Record.DebugString());
     }
 
     Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {
@@ -1306,12 +1308,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(0, probe);
         const auto busy = test.ReceiveValidation(probe);
-        UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.DebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(workers, 1u, "A query was admitted while the only compile slot was occupied");
 
         bootstraps.Unblock();
         const auto validated = test.ReceiveValidation();
-        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
         if constexpr (SplitFirst) {
             const auto response = test.Runtime.GrabEdgeEvent<TEvKqp::TEvSplitResponse>(test.Edge, TDuration::Seconds(30));
             UNIT_ASSERT(response);
@@ -1340,17 +1342,17 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto unrelated = test.Runtime.AllocateEdgeActor();
         test.SendValidation(3, unrelated);
         const auto independent = test.ReceiveValidation(unrelated);
-        UNIT_ASSERT_VALUES_EQUAL_C(independent->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, independent->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(independent->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, independent->Get()->Record.DebugString());
 
         bootstraps.Unblock();
         const auto first = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 1u);
-        UNIT_ASSERT_VALUES_EQUAL_C(first->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, first->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(first->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, first->Get()->Record.DebugString());
 
         test.SendValidation(4, retryActor, owner);
         const auto next = test.ReceiveValidation(retryActor);
         UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 4u);
-        UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.DebugString());
     }
 
     Y_UNIT_TEST_TWIN(CancelledColumnExpressionValidationHoldsSlotUntilDone, AfterFirstColumn) {
@@ -1387,7 +1389,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.SendValidation(2);
         const auto retry = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 2u);
-        UNIT_ASSERT_VALUES_EQUAL_C(retry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, retry->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(retry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, retry->Get()->Record.DebugString());
 
         NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> cancelledReplies(test.Runtime,
             [&](const auto& ev) { return ev->GetRecipientRewrite() == test.Edge && ev->Cookie == 1; });
@@ -1399,7 +1401,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.SendValidation(3);
         const auto result = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 3u);
-        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.DebugString());
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {

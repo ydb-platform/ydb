@@ -9,7 +9,6 @@ SRCS(
 PEERDIR(
     library/cpp/json
     library/cpp/lwtrace
-    ydb/core/kqp/common/compilation/protos
     ydb/core/kqp/common/simple
     ydb/core/protos
     ydb/core/util
@@ -20,7 +19,5 @@ PEERDIR(
 )
 
 END()
-
-RECURSE(protos)
 
 RECURSE_FOR_TESTS(ut)

@@ -1,10 +1,54 @@
 #include "volatile_tx.h"
 #include "datashard_impl.h"
+#include "datashard_locks_db.h"
+#include "setup_sys_locks.h"
 #include <library/cpp/resource/resource.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr::NDataShard {
+
+    EVolatileReadSetDecision ClassifyVolatileReadSet(const NKikimrTx::TEvReadSet& record,
+            std::optional<ui64> expectedStep)
+    {
+        using TReadSet = NKikimrTx::TEvReadSet;
+        using TData = NKikimrTx::TReadSetData;
+        if (record.GetFlags() & TReadSet::FLAG_NO_DATA) {
+            Y_ENSURE(!(record.GetFlags() & TReadSet::FLAG_EXPECT_READSET));
+            YDB_LOG_TRACE("Received readset without data",
+                {"txId", record.GetTxId()},
+                {"srcTabletId", record.GetTabletSource()},
+                {"dstTabletId", record.GetTabletDest()});
+            return EVolatileReadSetDecision::Retry;
+        }
+
+        TData data;
+        Y_ENSURE(data.ParseFromString(record.GetReadSet()),
+            "Failed to parse readset from " << record.GetTabletSource() << " to " << record.GetTabletDest());
+        const auto decision = data.GetDecision();
+        if (decision == TData::DECISION_COMMIT) {
+            // A vote for a different version cannot resolve this attempt.
+            if (expectedStep && record.GetStep() != *expectedStep) {
+                YDB_LOG_TRACE("Commit readset has a different plan step",
+                    {"txId", record.GetTxId()},
+                    {"srcTabletId", record.GetTabletSource()},
+                    {"dstTabletId", record.GetTabletDest()},
+                    {"receivedStep", record.GetStep()},
+                    {"expectedStep", *expectedStep});
+                return EVolatileReadSetDecision::Retry;
+            }
+            return EVolatileReadSetDecision::Commit;
+        }
+
+        YDB_LOG_TRACE("Received readset with a negative decision",
+            {"txId", record.GetTxId()},
+            {"srcTabletId", record.GetTabletSource()},
+            {"dstTabletId", record.GetTabletDest()},
+            {"decision", ui32(decision)},
+            {"flags", record.GetFlags()});
+        return decision == TData::DECISION_ABORT && (record.GetFlags() & TReadSet::FLAG_NOT_FATAL)
+            ? EVolatileReadSetDecision::Retry : EVolatileReadSetDecision::Abort;
+    }
 
     class TVolatileTxPersistence {
         friend struct TVolatileTxInfo;
@@ -23,6 +67,15 @@ namespace NKikimr::NDataShard {
                 TxInfo->Persistence = nullptr;
                 TxInfo = nullptr;
             }
+        }
+
+        void EraseRetainedLocks(TDataShard& self, TTransactionContext& txc) {
+            TDataShardLocksDb locksDb(self, txc);
+            TSetupSysLocks guardLocks(self, &locksDb);
+            for (ui64 lockId : TxInfo->LockIds) {
+                self.SysLocksTable().EraseLock(lockId);
+            }
+            self.SysLocksTable().ApplyLocks();
         }
 
     protected:
@@ -114,6 +167,9 @@ namespace NKikimr::NDataShard {
                 Self->CommitLockChangeRecords(db, info->TxId, getGroup(), info->Version, Collected);
             }
 
+            if (!info->LockIds.empty()) {
+                EraseRetainedLocks(*Self, txc);
+            }
             Self->VolatileTxManager.PersistRemoveVolatileTx(info, txc);
 
             if (info->AddCommitted) {
@@ -177,12 +233,21 @@ namespace NKikimr::NDataShard {
             for (auto& pr : Self->GetUserTables()) {
                 auto tid = pr.second->LocalTid;
                 for (ui64 commitTxId : info->CommitTxIds) {
+                    // Only a retained lock can own the deltas after a retryable abort.
+                    // A lock subscription may already have removed the lock while
+                    // leaving its data under the volatile manager's ownership.
+                    if (KeepsLockChanges(commitTxId)) {
+                        continue;
+                    }
                     if (txc.DB.HasOpenTx(tid, commitTxId)) {
                         txc.DB.RemoveTx(tid, commitTxId);
                         Self->AbortHnswIndexChanges(tid, commitTxId, txc.DB);
                         Self->GetConflictsCache().GetTableCache(tid).RemoveUncommittedWrites(commitTxId, txc.DB);
                     }
                 }
+            }
+            if (!info->AbortNotFatal && !info->LockIds.empty()) {
+                EraseRetainedLocks(*Self, txc);
             }
 
             Self->VolatileTxManager.RemoveFromTxMap(info);
@@ -197,10 +262,13 @@ namespace NKikimr::NDataShard {
                 Y_ENSURE(ok, "Failed to serialize an abort decision readset");
 
                 NIceDb::TNiceDb db(txc.DB);
+                // Persist the replacement decision and its flag together so
+                // the arbiter resends the same outcome after a reboot.
+                const ui32 flags = info->AbortNotFatal ? NKikimrTx::TEvReadSet::FLAG_NOT_FATAL : 0;
                 for (ui64 seqNo : info->ArbiterReadSets) {
-                    auto rsInfo = Self->OutReadSets.ReplaceReadSet(db, seqNo, bodyStr);
+                    auto rsInfo = Self->OutReadSets.ReplaceReadSet(db, seqNo, bodyStr, flags);
                     if (Y_LIKELY(rsInfo.TxId == info->TxId)) {
-                        auto msg = Self->PrepareReadSet(rsInfo.Step, rsInfo.TxId, rsInfo.From, rsInfo.To, bodyStr, seqNo);
+                        auto msg = Self->PrepareReadSet(rsInfo.Step, rsInfo.TxId, rsInfo.From, rsInfo.To, bodyStr, seqNo, flags);
                         ReadSets.push_back(std::move(msg));
                     }
                 }
@@ -230,8 +298,13 @@ namespace NKikimr::NDataShard {
                 Self->SendReadSets(ctx, std::move(ReadSets));
             }
 
-            // Make a copy since it will disappear soon
-            auto commitTxIds = info->CommitTxIds;
+            TVector<ui64> removeLockChanges;
+            for (ui64 commitTxId : info->CommitTxIds) {
+                // Recheck because the lock may have been removed while the abort was being persisted.
+                if (!KeepsLockChanges(commitTxId)) {
+                    removeLockChanges.push_back(commitTxId);
+                }
+            }
 
             // Run callbacks only after we successfully persist aborted tx
             Self->VolatileTxManager.RunAbortCallbacks(info);
@@ -242,8 +315,7 @@ namespace NKikimr::NDataShard {
 
             Y_DEBUG_ABORT_UNLESS(!TxInfo, "TTxVolatileTxAbort has an unexpected link to a removed volatile tx");
 
-            // Schedule removal of all lock changes we were supposed to commit
-            for (ui64 commitTxId : commitTxIds) {
+            for (ui64 commitTxId : removeLockChanges) {
                 Self->ScheduleRemoveLockChanges(commitTxId);
             }
 
@@ -251,6 +323,10 @@ namespace NKikimr::NDataShard {
         }
 
     private:
+        bool KeepsLockChanges(ui64 lockId) const {
+            return TxInfo->AbortNotFatal && Self->SysLocksTable().GetRawLock(lockId);
+        }
+
         TVector<THolder<TEvTxProcessing::TEvReadSet>> ReadSets;
     };
 
@@ -360,6 +436,7 @@ namespace NKikimr::NDataShard {
 
             auto* info = res.first->second.get();
             info->TxId = txId;
+            info->CommitId = details.GetCommitId();
             info->State = state;
             info->Version = TRowVersion(details.GetVersionStep(), details.GetVersionTxId());
             info->CommitTxIds.insert(details.GetCommitTxIds().begin(), details.GetCommitTxIds().end());
@@ -526,6 +603,13 @@ namespace NKikimr::NDataShard {
         return nullptr;
     }
 
+    bool TVolatileTxManager::OwnsLockDeltas(ui64 lockId) const {
+        auto* info = FindByCommitTxId(lockId);
+        // After the retryable abort has recorded its LocalDB changes, the lock
+        // owns the deltas again. Lock removals execute after those changes.
+        return info && !(info->AbortNotFatal && UnstableVolatileTxByVersion.contains(info));
+    }
+
     void TVolatileTxManager::PersistAddVolatileTx(
             ui64 txId, const TRowVersion& version,
             TConstArrayRef<ui64> commitTxIds,
@@ -535,9 +619,12 @@ namespace NKikimr::NDataShard {
             bool commitOrdered,
             bool isArbiter,
             bool disableExpectations,
-            TTransactionContext& txc)
+            TTransactionContext& txc,
+            ui64 commitId,
+            TVector<ui64> lockIds)
     {
         using Schema = TDataShard::Schema;
+        Y_ENSURE(commitId || lockIds.empty());
 
         auto res = VolatileTxs.insert(
             std::make_pair(txId, std::make_unique<TVolatileTxInfo>()));
@@ -546,8 +633,10 @@ namespace NKikimr::NDataShard {
 
         auto* info = res.first->second.get();
         info->TxId = txId;
+        info->CommitId = commitId;
         info->Version = version;
         info->CommitTxIds.insert(commitTxIds.begin(), commitTxIds.end());
+        info->LockIds = std::move(lockIds);
         if (!commitOrdered) {
             // Note: CommitOrdered already implies dependencies on all preceding transactions
             info->Dependencies = dependencies;
@@ -617,6 +706,9 @@ namespace NKikimr::NDataShard {
         }
         if (info->DisableExpectations) {
             details.SetDisableExpectations(true);
+        }
+        if (info->CommitId) {
+            details.SetCommitId(info->CommitId);
         }
 
         db.Table<Schema::TxVolatileDetails>().Key(info->TxId).Update(
@@ -806,12 +898,14 @@ namespace NKikimr::NDataShard {
         std::push_heap(WaitingSnapshotEvents.begin(), WaitingSnapshotEvents.end());
     }
 
-    void TVolatileTxManager::AbortWaitingTransaction(TVolatileTxInfo* info) {
+    void TVolatileTxManager::AbortWaitingTransaction(TVolatileTxInfo* info, bool notFatal) {
         Y_ENSURE(info && info->State == EVolatileTxState::Waiting);
+        Y_ENSURE(!notFatal || info->CommitId);
 
         ui64 txId = info->TxId;
 
         // Move tx to aborting, but don't persist yet, we need a separate transaction for that
+        info->AbortNotFatal = notFatal;
         ChangeState(info, EVolatileTxState::Aborting);
 
         // Aborted transactions don't have dependencies
@@ -882,47 +976,11 @@ namespace NKikimr::NDataShard {
             return true;
         }
 
-        bool committed = [&]() {
-            if (record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_NO_DATA) {
-                Y_ENSURE(!(record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_EXPECT_READSET),
-                    "Unexpected FLAG_EXPECT_READSET + FLAG_NO_DATA in ProcessReadSet");
-                YDB_LOG_TRACE("TVolatileTxManager::ProcessReadSet: processed readset without data",
-                    {"srcTabletId", srcTabletId},
-                    {"dstTabletId", dstTabletId},
-                    {"tabletId", Self->TabletID()});
-                return false;
-            }
-
-            NKikimrTx::TReadSetData data;
-            bool ok = data.ParseFromString(record.GetReadSet());
-            Y_ENSURE(ok, "Failed to parse readset from " << srcTabletId << " to " << dstTabletId);
-
-            if (data.GetDecision() != NKikimrTx::TReadSetData::DECISION_COMMIT) {
-                YDB_LOG_TRACE("TVolatileTxManager::ProcessReadSet: processed readset with decision",
-                    {"decision", ui32(data.GetDecision())},
-                    {"srcTabletId", srcTabletId},
-                    {"dstTabletId", dstTabletId},
-                    {"tabletId", Self->TabletID()});
-                return false;
-            }
-
-            if (record.GetStep() != info->Version.Step) {
-                YDB_LOG_TRACE("TVolatileTxManager::ProcessReadSet: readset step mismatch, treating like abort due to divergence",
-                    {"srcTabletId", srcTabletId},
-                    {"dstTabletId", dstTabletId},
-                    {"receivedStep", record.GetStep()},
-                    {"expectedStep", info->Version.Step},
-                    {"tabletId", Self->TabletID()});
-                return false;
-            }
-
-            return true;
-        }();
-
-        if (!committed) {
+        const auto decision = ClassifyVolatileReadSet(record, info->Version.Step);
+        if (decision != EVolatileReadSetDecision::Commit) {
             // We need to wait until volatile tx abort is committed to send rs acks
             info->DelayedAcks.push_back(std::move(ack));
-            AbortWaitingTransaction(info);
+            AbortWaitingTransaction(info, /* notFatal */ info->CommitId && decision == EVolatileReadSetDecision::Retry);
             return false;
         }
 

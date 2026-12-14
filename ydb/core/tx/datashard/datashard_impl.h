@@ -776,9 +776,10 @@ class TDataShard
             struct To :             Column<6, NScheme::NTypeIds::Uint64> {};
             struct Body :           Column<7, NScheme::NTypeIds::String> { using Type = TString; };
             struct SplitTraj :      Column<8, NScheme::NTypeIds::String> { using Type = TString; };
+            struct Flags :          Column<9, NScheme::NTypeIds::Uint32> {};
 
             using TKey = TableKey<Seqno>;
-            using TColumns = TableColumns<Seqno, Step, TxId, Origin, From, To, Body, SplitTraj>;
+            using TColumns = TableColumns<Seqno, Step, TxId, Origin, From, To, Body, SplitTraj, Flags>;
         };
 
         struct PlanQueue : Table<7> {
@@ -1778,12 +1779,13 @@ public:
                                    const TMap<std::pair<ui64, ui64>, TString>& outReadSets,
                                    TVector<THolder<TEvTxProcessing::TEvReadSet>> &preparedRS,
                                    TTransactionContext& txc,
-                                   const TActorContext& ctx);
+                                   const TActorContext& ctx,
+                                   ui32 flags = 0);
     THolder<TEvTxProcessing::TEvReadSet> PrepareReadSet(ui64 step, ui64 txId, ui64 source, ui64 target,
-                                                        const TString& body, ui64 seqno);
+                                                        const TString& body, ui64 seqno, ui32 flags = 0);
     THolder<TEvTxProcessing::TEvReadSet> PrepareReadSetExpectation(ui64 step, ui64 txId, ui64 source, ui64 target);
     void SendReadSet(const TActorContext& ctx, THolder<TEvTxProcessing::TEvReadSet>&& rs);
-    void SendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno);
+    void SendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno, ui32 flags = 0);
     bool AddExpectation(ui64 target, ui64 step, ui64 txId);
     bool RemoveExpectation(ui64 target, ui64 txId);
     void SendReadSetExpectation(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target);
@@ -1792,7 +1794,7 @@ public:
     bool ProcessReadSetExpectation(TEvTxProcessing::TEvReadSet::TPtr& ev);
     void SendReadSets(const TActorContext& ctx,
                       TVector<THolder<TEvTxProcessing::TEvReadSet>> &&readsets);
-    void ResendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno);
+    void ResendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno, ui32 flags);
     void SendDelayedAcks(const TActorContext& ctx, TVector<THolder<IEventHandle>>& delayedAcks) const;
     void GetCleanupReplies(TOperation* op, std::vector<std::unique_ptr<IEventHandle>>& cleanupReplies);
     void GetCleanupReplies(const TOperation::TPtr& op, std::vector<std::unique_ptr<IEventHandle>>& cleanupReplies);

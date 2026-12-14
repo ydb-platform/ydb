@@ -699,14 +699,15 @@ public:
         bool keepOutReadSets = writeOp->IsOutRSStored();
 
         const auto* kqpLocks = writeTx->GetKqpLocks() ? &writeTx->GetKqpLocks().value() : nullptr;
+        const ui64 commitId = writeOp->GetCommitId();
 
-        auto ensureAbortOutReadSets = [&]() -> std::optional<EExecutionStatus> {
+        auto ensureAbortOutReadSets = [&](ui32 flags = 0) -> std::optional<EExecutionStatus> {
             if (!op->IsImmediate() && !keepOutReadSets) {
                 op->OutReadSets().clear();
                 op->AwaitingDecisions().clear();
                 KqpFillOutReadSets(op->OutReadSets(), kqpLocks, NKikimrTx::TReadSetData::DECISION_ABORT, tabletId);
                 if (!op->OutReadSets().empty()) {
-                    DataShard.PrepareAndSaveOutReadSets(op->GetStep(), op->GetTxId(), op->OutReadSets(), op->PreparedOutReadSets(), txc, ctx);
+                    DataShard.PrepareAndSaveOutReadSets(op->GetStep(), op->GetTxId(), op->OutReadSets(), op->PreparedOutReadSets(), txc, ctx, flags);
                     preparedOutReadSets = true;
                 }
                 keepOutReadSets = true;
@@ -805,34 +806,49 @@ public:
 
             const bool requireReadOnlyLocks = op->IsReadOnly() || op->HasFlag(TTxFlags::ReadOnlyPrepare);
 
-            auto [validated, brokenLocks] = op->HasVolatilePrepareFlag()
-                ? KqpValidateVolatileTx(sysLocks, kqpLocks, useGenericReadSets, txId,
-                    op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks, requireReadOnlyLocks)
-                : KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets,
-                    allowAncestorLocks, requireReadOnlyLocks);
-
-            if (!validated) {
-                YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: aborting because locks are not valid",
-                    {"operation", *op},
-                    {"tabletId", tabletId});
-                writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "Operation is aborting because locks are not valid");
-                writeOp->GetWriteResult()->Record.MutableTxStats()->SetLocksBrokenAsVictim(brokenLocks.size());
-
-                // Get victim QuerySpanId from the first broken lock
-                TMaybe<ui64> victimQuerySpanId = brokenLocks.empty() ? Nothing()
-                    : sysLocks.GetVictimQuerySpanIdForLock(brokenLocks[0].GetLockId());
-                NDataIntegrity::LogVictimDetected(ctx, tabletId, "Write transaction was a victim of broken locks",
-                                                  victimQuerySpanId);
-
-                {
-                    auto* txStats = writeOp->GetWriteResult()->Record.MutableTxStats();
-                    for (const auto& brokenLock : brokenLocks) {
-                        FillDeferredBreakerInfo(brokenLock.GetLockId(), txStats);
-                    }
+            auto [decision, brokenLocks] = [&]() {
+                if (op->HasVolatilePrepareFlag()) {
+                    return KqpValidateVolatileTx(sysLocks, kqpLocks, useGenericReadSets, txId, op->GetStep(), commitId,
+                        op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks, requireReadOnlyLocks);
                 }
+                auto [validated, brokenLocks] = KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets,
+                    allowAncestorLocks, requireReadOnlyLocks);
+                return std::tuple(validated ? EVolatileReadSetDecision::Commit : EVolatileReadSetDecision::Abort,
+                    std::move(brokenLocks));
+            }();
 
-                for (auto& brokenLock : brokenLocks) {
-                    writeOp->GetWriteResult()->Record.MutableTxLocks()->Add()->Swap(&brokenLock);
+            if (decision == EVolatileReadSetDecision::Retry) {
+                // No local vote was recorded. Preserve the locks and deltas for a new TxId.
+                Y_ENSURE(commitId && brokenLocks.empty());
+                writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL,
+                    "Distributed commit attempt aborted by a readset");
+                return ensureAbortOutReadSets(NKikimrTx::TEvReadSet::FLAG_NOT_FATAL).value_or(EExecutionStatus::Executed);
+            }
+
+            if (decision == EVolatileReadSetDecision::Abort) {
+                // Local validation reports the broken locks. A peer can abort
+                // the attempt even when all of our locks are valid.
+                if (commitId && brokenLocks.empty()) {
+                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED,
+                        "Distributed commit aborted by a readset");
+                } else {
+                    YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: aborting because locks are not valid",
+                        {"operation", *op},
+                        {"tabletId", tabletId});
+                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "Operation is aborting because locks are not valid");
+                    writeOp->GetWriteResult()->Record.MutableTxStats()->SetLocksBrokenAsVictim(brokenLocks.size());
+
+                    // Get victim QuerySpanId from the first broken lock
+                    TMaybe<ui64> victimQuerySpanId = brokenLocks.empty() ? Nothing()
+                        : sysLocks.GetVictimQuerySpanIdForLock(brokenLocks[0].GetLockId());
+                    NDataIntegrity::LogVictimDetected(ctx, tabletId, "Write transaction was a victim of broken locks",
+                                                      victimQuerySpanId);
+
+                    auto* txStats = writeOp->GetWriteResult()->Record.MutableTxStats();
+                    for (auto& brokenLock : brokenLocks) {
+                        FillDeferredBreakerInfo(brokenLock.GetLockId(), txStats);
+                        writeOp->GetWriteResult()->Record.MutableTxLocks()->Add()->Swap(&brokenLock);
+                    }
                 }
 
                 KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
@@ -855,7 +871,7 @@ public:
 
             const bool isArbiter = op->HasVolatilePrepareFlag() && KqpLocksIsArbiter(tabletId, kqpLocks);
 
-            KqpCommitLocks(kqpLocks, sysLocks, userDb, allowAncestorLocks);
+            auto retainedLocks = KqpCommitLocks(kqpLocks, sysLocks, userDb, allowAncestorLocks, commitId != 0);
 
             if (writeTx->HasOperations()) {
                 for (validatedOperationIndex = 0; validatedOperationIndex < writeTx->GetOperations().size(); ++validatedOperationIndex) {
@@ -914,7 +930,8 @@ public:
             // Note: any transaction (e.g. immediate or non-volatile) may decide to commit as volatile due to dependencies
             // Such transactions would have no participants and become immediately committed
             auto commitTxIds = userDb.GetVolatileCommitTxIds();
-            if (commitTxIds || isArbiter) {
+            // A retryable lock-only participant still needs a final decision from its peers.
+            if (commitTxIds || isArbiter || commitId) {
                 if (op->GetRemainReadSets()) {
                     for (const auto& [key, received] : inReadSets) {
                         if (received.empty()) {
@@ -933,7 +950,9 @@ public:
                     userDb.GetVolatileCommitOrdered(),
                     isArbiter,
                     /* disable expectations */ !participants.empty() && !op->HasVolatilePrepareFlag(),
-                    txc
+                    txc,
+                    commitId,
+                    std::move(retainedLocks)
                 );
             } else {
                 awaitingDecisions.clear();

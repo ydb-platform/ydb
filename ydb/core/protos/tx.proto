@@ -357,6 +357,9 @@ message TEvReadSet {
         // receiver is expected to send a readset to the source shard, even
         // when there is no data, in which case FLAG_NO_DATA should be used.
         FLAG_EXPECT_READSET = 4;
+
+        // DECISION_ABORT only rejects this attempt. Keep the locks and deltas for a retry.
+        FLAG_NOT_FATAL = 8;
     }
 
     optional uint64 Step = 1;

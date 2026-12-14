@@ -1919,7 +1919,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
         const bool wait = state == ELockDependencyState::Waiting;
         runTx([&](auto& txc) {
             if (state == ELockDependencyState::Aborting) {
-                manager.AbortWaitingTransaction(manager.FindByTxId(c1));
+                manager.AbortWaitingTransaction(manager.FindByTxId(c1), /* notFatal */ false);
                 UNIT_ASSERT(manager.FindByTxId(c1)->State == EVolatileTxState::Aborting);
             }
             NMiniKQL::TEngineHostCounters counters;

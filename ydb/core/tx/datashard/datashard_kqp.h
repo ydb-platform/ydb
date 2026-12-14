@@ -5,6 +5,7 @@
 #include "operation.h"
 #include "key_validator.h"
 #include "datashard_user_db.h"
+#include "volatile_tx.h"
 
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/protos/query_stats.pb.h>
@@ -28,9 +29,10 @@ std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateLocks(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
     bool useGenericReadSets, const TInputOpData::TInReadSets& inReadSets,
     bool allowAncestorLocks, bool requireReadOnlyLocks);
-std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
+std::tuple<EVolatileReadSetDecision, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
-    bool useGenericReadSets, ui64 txId, const TVector<NKikimrTx::TEvReadSet>& delayedInReadSets,
+    bool useGenericReadSets, ui64 txId, ui64 planStep, ui64 commitId,
+    const TVector<NKikimrTx::TEvReadSet>& delayedInReadSets,
     TInputOpData::TAwaitingDecisions& awaitingDecisions, TOutputOpData::TOutReadSets& outReadSets,
     bool allowAncestorLocks, bool requireReadOnlyLocks);
 void KqpFillOutReadSets(
@@ -46,9 +48,9 @@ bool KqpLocksIsArbiter(ui64 tabletId, const NKikimrDataEvents::TKqpLocks* kqpLoc
 
 void KqpEraseLocks(
     const NKikimrDataEvents::TKqpLocks* kqpLocks, TSysLocks& sysLocks, bool allowAncestorLocks);
-void KqpCommitLocks(
+TVector<ui64> KqpCommitLocks(
     const NKikimrDataEvents::TKqpLocks* kqpLocks, TSysLocks& sysLocks,
-    IDataShardUserDb& userDb, bool allowAncestorLocks);
+    IDataShardUserDb& userDb, bool allowAncestorLocks, bool isRetryableCommit);
 
 void KqpUpdateDataShardStatCounters(TDataShard& dataShard, const NMiniKQL::TEngineHostCounters& counters);
 

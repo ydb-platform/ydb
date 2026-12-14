@@ -12,6 +12,8 @@
 
 #include <ydb/library/aclib/user_context.h>
 
+#include <util/generic/is_in.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
@@ -773,7 +775,11 @@ bool TPipeline::SaveInReadSet(const TEvTxProcessing::TEvReadSet &rs,
         return Self->GetVolatileTxManager().ProcessReadSet(rs, std::move(ack), txc);
     }
 
-    if (step <= OutdatedReadSetStep()) {
+    auto op = Self->TransQueue.FindTxInFly(txId);
+    const bool outdated = step <= OutdatedReadSetStep();
+    const auto* writeOp = op ? TWriteOperation::TryCastWriteOperation(op) : nullptr;
+    const bool retryableCommit = writeOp && writeOp->GetCommitId();
+    if (outdated && !retryableCommit) {
         YDB_LOG_INFO_CTX(ctx, "Outdated readset",
             {"step", step},
             {"txId", txId},
@@ -789,7 +795,7 @@ bool TPipeline::SaveInReadSet(const TEvTxProcessing::TEvReadSet &rs,
     // But it's also possible tx was executed on this tablet but its step
     // is not finished yet (e.g. due to out-of-order). In this case we should
     // store ack and send it after its step become outdated.
-    if (!Self->TransQueue.Has(txId)) {
+    if (!op) {
         YDB_LOG_INFO_CTX(ctx, "Unexpected readset in state",
             {"state", Self->State},
             {"step", step},
@@ -801,16 +807,14 @@ bool TPipeline::SaveInReadSet(const TEvTxProcessing::TEvReadSet &rs,
         return false;
     }
 
-    TOperation::TPtr op = Self->TransQueue.FindTxInFly(txId);
-    Y_ENSURE(op);
-
     bool isActive = op->IsCompleted() || op->IsExecuting() || op->IsWaitingDependencies();
     bool isVolatile = op->HasVolatilePrepareFlag();
 
     // Avoid persisting small readsets and keep them delayed in memory instead
     // Note: readsets are usually 2 bytes with a single decision proto field
     if (isActive || isVolatile || rs.Record.GetReadSet().size() <= 8) {
-        if (isVolatile && !op->GetStep() && !op->GetPredictedStep()) {
+        // A retryable attempt can still classify an outdated vote after it gets a plan.
+        if (isVolatile && !outdated && !op->GetStep() && !op->GetPredictedStep()) {
             op->SetPredictedStep(step);
             AddPredictedPlan(step, txId, ctx);
         }
@@ -1811,6 +1815,19 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
         default:
             badRequest(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, TStringBuilder() << "Unknown txmode: " << rec.txmode());
             return writeOp;
+    }
+
+    if (rec.GetCommitId()) {
+        const auto tabletId = Self->TabletID();
+        const auto& locks = rec.GetLocks();
+        if (!writeOp->HasVolatilePrepareFlag() || rec.OperationsSize() || rec.GetLockTxId()
+            || locks.GetOp() != NKikimrDataEvents::TKqpLocks::Commit || !locks.LocksSize()
+            || !IsIn(locks.GetSendingShards(), tabletId) || !IsIn(locks.GetReceivingShards(), tabletId))
+        {
+            badRequest(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
+                "CommitId requires a volatile commit of existing locks with the shard participating in both directions");
+            return writeOp;
+        }
     }
 
     bool hasWriteSeqNum = false;

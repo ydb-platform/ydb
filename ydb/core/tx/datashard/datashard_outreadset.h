@@ -44,6 +44,7 @@ struct TReadSetKey {
 
 struct TReadSetInfo : TReadSetKey {
     ui64 Step = 0;
+    ui32 Flags = 0;
     bool OnHold = false;
     std::optional<TString> Body;
 
@@ -64,9 +65,9 @@ public:
     {}
 
     bool LoadReadSets(NIceDb::TNiceDb& db);
-    void SaveReadSet(NIceDb::TNiceDb& db, ui64 seqNo, ui64 step, const TReadSetKey& rsKey, const TString& body);
+    void SaveReadSet(NIceDb::TNiceDb& db, ui64 seqNo, ui64 step, const TReadSetKey& rsKey, const TString& body, ui32 flags);
     void RemoveReadSet(NIceDb::TNiceDb& db, ui64 seqNo);
-    TReadSetInfo ReplaceReadSet(NIceDb::TNiceDb& db, ui64 seqNo, const TString& body);
+    TReadSetInfo ReplaceReadSet(NIceDb::TNiceDb& db, ui64 seqNo, const TString& body, ui32 flags);
     void SaveAck(const TActorContext& ctx, TAutoPtr<TEvTxProcessing::TEvReadSetAck> ev);
     void AckForDeletedDestination(ui64 tabletId, ui64 seqNo, const TActorContext &ctx);
     bool ResendRS(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx, ui64 seqNo);

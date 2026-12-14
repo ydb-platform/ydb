@@ -329,14 +329,15 @@ bool KqpLocksIsArbiter(ui64 tabletId, const NKikimrDataEvents::TKqpLocks* kqpLoc
     return KqpLocksHasArbiter(kqpLocks) && kqpLocks->GetArbiterShard() == tabletId;
 }
 
-std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
+std::tuple<EVolatileReadSetDecision, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
-    bool useGenericReadSets, ui64 txId, const TVector<NKikimrTx::TEvReadSet>& delayedInReadSets,
+    bool useGenericReadSets, ui64 txId, ui64 planStep, ui64 commitId,
+    const TVector<NKikimrTx::TEvReadSet>& delayedInReadSets,
     TInputOpData::TAwaitingDecisions& awaitingDecisions, TOutputOpData::TOutReadSets& outReadSets,
     bool allowAncestorLocks, bool requireReadOnlyLocks)
 {
     if (kqpLocks == nullptr || !NeedValidateLocks(kqpLocks->GetOp())) {
-        return {true, {}};
+        return {EVolatileReadSetDecision::Commit, {}};
     }
 
     // Volatile transactions cannot work with non-generic readsets
@@ -359,7 +360,7 @@ std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
         auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks);
 
         if (!brokenLocks.empty()) {
-            return {false, std::move(brokenLocks)};
+            return {EVolatileReadSetDecision::Abort, std::move(brokenLocks)};
         }
     } else {
         Y_ENSURE(!isArbiter, "Arbiter is not in the sending shards set");
@@ -387,8 +388,7 @@ std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
             awaitingDecisions.insert(srcTabletId);
         }
 
-        bool aborted = false;
-
+        const auto expectedStep = commitId ? std::optional{planStep} : std::nullopt;
         for (const auto& record : delayedInReadSets) {
             ui64 srcTabletId = record.GetTabletSource();
             ui64 dstTabletId = record.GetTabletDest();
@@ -404,31 +404,10 @@ std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
                 continue;
             }
 
-            if (record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_NO_DATA) {
-                Y_ENSURE(!(record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_EXPECT_READSET), "Unexpected FLAG_EXPECT_READSET + FLAG_NO_DATA in delayed readsets");
-
-                // No readset data: participant aborted the transaction
-                YDB_LOG_TRACE("Processed readset without data from srcTabletId to dstTabletId, will abort tx",
-                    {"srcTabletId", srcTabletId},
-                    {"dstTabletId", dstTabletId},
-                    {"txId", txId});
-                aborted = true;
-                break;
-            }
-
-            NKikimrTx::TReadSetData data;
-            bool ok = data.ParseFromString(record.GetReadSet());
-            Y_ENSURE(ok, "Failed to parse readset from " << srcTabletId << " to " << dstTabletId);
-
-            if (data.GetDecision() != NKikimrTx::TReadSetData::DECISION_COMMIT) {
-                // Explicit decision that is not a commit, need to abort
-                YDB_LOG_TRACE("Processed decision from srcTabletId to dstTabletId for tx",
-                    {"decision", ui32(data.GetDecision())},
-                    {"srcTabletId", srcTabletId},
-                    {"dstTabletId", dstTabletId},
-                    {"txId", txId});
-                aborted = true;
-                break;
+            const auto decision = ClassifyVolatileReadSet(record, expectedStep);
+            if (decision != EVolatileReadSetDecision::Commit) {
+                awaitingDecisions.clear();
+                return {commitId ? decision : EVolatileReadSetDecision::Abort, {}};
             }
 
             YDB_LOG_TRACE("Processed commit decision from srcTabletId to dstTabletId for tx",
@@ -436,11 +415,6 @@ std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
                 {"dstTabletId", dstTabletId},
                 {"txId", txId});
             awaitingDecisions.erase(srcTabletId);
-        }
-
-        if (aborted) {
-            awaitingDecisions.clear();
-            return {false, {}};
         }
     } else {
         Y_ENSURE(!isArbiter, "Arbiter is not in the receiving shards set");
@@ -475,7 +449,7 @@ std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
         }
     }
 
-    return {true, {}};
+    return {EVolatileReadSetDecision::Commit, {}};
 }
 
 void KqpFillOutReadSets(
@@ -611,14 +585,15 @@ void KqpEraseLocks(
     }
 }
 
-void KqpCommitLocks(
+TVector<ui64> KqpCommitLocks(
     const NKikimrDataEvents::TKqpLocks* kqpLocks, TSysLocks& sysLocks,
-    IDataShardUserDb& userDb, bool allowAncestorLocks)
+    IDataShardUserDb& userDb, bool allowAncestorLocks, bool isRetryableCommit)
 {
     if (kqpLocks == nullptr) {
-        return;
+        return {};
     }
 
+    TVector<ui64> retainedLocks;
     const ui64 selfShardId = sysLocks.SelfShardId();
 
     if (NeedCommitLocks(kqpLocks->GetOp())) {
@@ -635,16 +610,20 @@ void KqpCommitLocks(
             YDB_LOG_TRACE("KqpCommitLock",
                 {"lockProto", lockProto.ShortDebugString()});
 
-            sysLocks.CommitLock(lockProto.GetLockId());
+            const ui64 lockId = lockProto.GetLockId();
+            sysLocks.CommitLock(lockId, isRetryableCommit);
+            if (isRetryableCommit) {
+                retainedLocks.push_back(lockId);
+            }
 
             TTableId tableId(lockProto.GetSchemeShard(), lockProto.GetPathId());
-            auto txId = lockProto.GetLockId();
-
-            userDb.CommitChanges(tableId, txId);
+            userDb.CommitChanges(tableId, lockId);
         }
     } else {
+        Y_ENSURE(!isRetryableCommit);
         KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
     }
+    return retainedLocks;
 }
 
 void KqpPrepareInReadsets(TInputOpData::TInReadSets& inReadSets, const NKikimrDataEvents::TKqpLocks& kqpLocks, ui64 tabletId)

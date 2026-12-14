@@ -172,6 +172,9 @@ public:
     void FillVolatileTxData(TDataShard* self);
 
     TString GetTxBody() const;
+    ui64 GetCommitId() const {
+        return WriteRequest ? WriteRequest->Record.GetCommitId() : 0;
+    }
     bool TrySetTxBody(const TString& txBody);
     void SetTxBody(const TString& txBody);
     void ClearTxBody();

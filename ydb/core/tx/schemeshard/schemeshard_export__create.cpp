@@ -8,6 +8,7 @@
 #include "schemeshard_xxport__tx_base.h"
 
 #include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/tx/datashard/export_data_format.h>
 #include <ydb/core/ydb_convert/table_description.h>
 
@@ -545,7 +546,7 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
         YDB_LOG_DEBUG("TExport::TTxProgress: DoExecute");
 
         if (AllocateResult) {
-            OnAllocateResult();
+            OnAllocateResult(txc);
         } else if (ModifyResult) {
             OnModifyResult(txc, ctx);
         } else if (SchemeUploadResult) {
@@ -588,9 +589,20 @@ private:
         Send(Self->SelfId(), CopyTablesPropose(Self, txId, exportInfo));
     }
 
-    void TransferData(TExportInfo& exportInfo, ui32 itemIdx, TTxId txId) {
+    TMaybe<TString> TransferData(TExportInfo& exportInfo, ui32 itemIdx, TTxId txId) {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         auto& item = exportInfo.Items[itemIdx];
+
+        auto propose = BackupPropose(Self, txId, exportInfo, itemIdx);
+        if (NeedsS3IndexSchemaCheck(exportInfo, item)) {
+            const auto snapshot = TPath::Resolve(ExportItemPathName(Self, exportInfo, itemIdx), Self);
+            if (snapshot.IsResolved() && !snapshot.IsDeleted()) {
+                const auto& description = propose->Record.GetTransaction(0).GetBackup().GetTable();
+                if (auto issue = FindIndexSchemaMismatch(item, description, GetCopiedIndexTables(snapshot))) {
+                    return issue;
+                }
+            }
+        }
 
         item.SubState = ESubState::Proposed;
 
@@ -601,7 +613,8 @@ private:
         );
 
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-        Send(Self->SelfId(), BackupPropose(Self, txId, exportInfo, itemIdx));
+        Send(Self->SelfId(), std::move(propose));
+        return Nothing();
     }
 
     template <typename Func>
@@ -995,6 +1008,72 @@ private:
         return itemPath.Base()->PathId;
     }
 
+    static bool NeedsS3IndexSchemaCheck(const TExportInfo& exportInfo, const TExportInfo::TItem& item) {
+        return exportInfo.Kind == TExportInfo::EKind::S3 && exportInfo.IncludeIndexData
+            && item.SourcePathType == NKikimrSchemeOp::EPathTypeTable;
+    }
+
+    static THashSet<TString> GetCopiedIndexTables(const TPath& snapshot) {
+        THashSet<TString> paths;
+        for (const auto& [indexName, indexPathId] : snapshot.Base()->GetChildren()) {
+            const auto indexPath = snapshot.Child(indexName);
+            if (indexPath.IsDeleted() || !indexPath.IsTableIndex() || indexPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync)) {
+                continue;
+            }
+
+            for (const auto& [implName, implPathId] : indexPath.Base()->GetChildren()) {
+                if (!indexPath.Child(implName).IsDeleted()) {
+                    paths.insert(JoinPath({indexName, implName}));
+                }
+            }
+        }
+        return paths;
+    }
+
+    static TMaybe<TString> FindIndexSchemaMismatch(const TExportInfo::TItem& item,
+        const NKikimrSchemeOp::TPathDescription& description, THashSet<TString> copiedIndexTables)
+    {
+        if (!description.HasTable()) {
+            return Nothing();
+        }
+
+        // Match the index layout advertised by the S3 uploader.
+        Ydb::Table::CreateTableRequest scheme;
+        try {
+            FillIndexDescription(scheme, description.GetTable());
+        } catch (const yexception& error) {
+            return TStringBuilder() << "Cannot describe indexes of table '" << item.SourcePathName << "': " << error.what();
+        }
+
+        const bool compactFulltext = AppData()->FeatureFlags.GetEnableCompactFulltextIndex();
+        for (const auto& index : scheme.indexes()) {
+            if (index.has_global_async_index()) {
+                continue;
+            }
+
+            const auto type = NTableIndex::TryConvertIndexType(index.type_case(), compactFulltext);
+            if (!type) {
+                continue;
+            }
+
+            const TVector<TString> keys(index.index_columns().begin(), index.index_columns().end());
+            for (const auto implName : NTableIndex::GetImplTables(*type, keys)) {
+                const auto relativePath = JoinPath({index.name(), TString(implName)});
+                if (!copiedIndexTables.erase(relativePath)) {
+                    return TStringBuilder() << "Export schema expects index implementation table '"
+                        << item.SourcePathName << '/' << relativePath << "' which is missing from export snapshot";
+                }
+            }
+        }
+
+        if (!copiedIndexTables.empty()) {
+            return TStringBuilder() << "Export schema is missing the index for implementation table '"
+                << item.SourcePathName << '/' << *copiedIndexTables.begin() << "' in export snapshot";
+        }
+
+        return Nothing();
+    }
+
     TMaybe<TString> FindIndexSnapshotMismatch(const TExportInfo& exportInfo) const {
         THashMap<ui32, THashSet<TString>> plannedIndexTables;
         for (const auto& item : exportInfo.Items) {
@@ -1015,28 +1094,24 @@ private:
             }
 
             auto& planned = plannedIndexTables[itemIdx];
-            for (const auto& [indexName, indexPathId] : snapshot.Base()->GetChildren()) {
-                const auto indexPath = snapshot.Child(indexName);
-                if (indexPath.IsDeleted() || !indexPath.IsTableIndex() || indexPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync)) {
-                    continue;
-                }
-
-                for (const auto& [implName, implPathId] : indexPath.Base()->GetChildren()) {
-                    if (indexPath.Child(implName).IsDeleted()) {
-                        continue;
-                    }
-
-                    const TString relativePath = JoinPath({indexName, implName});
-                    if (!planned.erase(relativePath)) {
-                        return TStringBuilder() << "Unexpected index implementation table '"
-                            << item.SourcePathName << '/' << relativePath << "' in export snapshot";
-                    }
+            auto copiedIndexTables = GetCopiedIndexTables(snapshot);
+            for (const auto& relativePath : copiedIndexTables) {
+                if (!planned.erase(relativePath)) {
+                    return TStringBuilder() << "Unexpected index implementation table '"
+                        << item.SourcePathName << '/' << relativePath << "' in export snapshot";
                 }
             }
 
             if (!planned.empty()) {
                 return TStringBuilder() << "Export snapshot is missing index implementation table '"
                     << item.SourcePathName << '/' << *planned.begin() << "'";
+            }
+
+            if (NeedsS3IndexSchemaCheck(exportInfo, item)) {
+                const auto description = DescribeExportPath(Self, item.SourcePathId);
+                if (auto issue = FindIndexSchemaMismatch(item, description, std::move(copiedIndexTables))) {
+                    return issue;
+                }
             }
         }
 
@@ -1339,7 +1414,7 @@ private:
         AuditLogExportEnd(*exportInfo, Self);
     }
 
-    void OnAllocateResult() {
+    void OnAllocateResult(TTransactionContext& txc) {
         Y_ABORT_UNLESS(AllocateResult);
 
         const auto txId = TTxId(AllocateResult->Get()->TxIds.front());
@@ -1375,7 +1450,15 @@ private:
             }
             itemIdx = PopFront(exportInfo->PendingItems);
             if (IsPathTypeTransferrable(exportInfo->Items.at(itemIdx))) {
-                TransferData(*exportInfo, itemIdx, txId);
+                if (auto issue = TransferData(*exportInfo, itemIdx, txId)) {
+                    auto& item = exportInfo->Items.at(itemIdx);
+                    item.State = EState::Cancelled;
+                    item.Issue = std::move(*issue);
+                    NIceDb::TNiceDb db(txc.DB);
+                    Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                    CancelAndPersistExport(exportInfo, itemIdx, "index schema mismatch", db);
+                    return;
+                }
             } else {
                 YDB_LOG_WARN("TExport::TTxProgress: OnAllocateResult allocated a needless txId for an item transferring",
                     {"id", id},

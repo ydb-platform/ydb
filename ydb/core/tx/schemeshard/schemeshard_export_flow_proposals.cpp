@@ -72,7 +72,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
     return propose;
 }
 
-static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const TPathId& pathId) {
+NKikimrSchemeOp::TPathDescription DescribeExportPath(TSchemeShard* ss, const TPathId& pathId) {
     NKikimrSchemeOp::TDescribeOptions opts;
     opts.SetReturnPartitioningInfo(false);
     opts.SetReturnPartitionConfig(true);
@@ -106,7 +106,7 @@ static TString ComputeIndexItemSuffix(
     TStringBuf indexName;
     TStringBuf implTableName;
     if (parentPath.IsResolved() && TStringBuf(item.SourcePathName).TrySplit('/', indexName, implTableName)) {
-        const auto parentDescription = GetDescription(ss, parentPath.Base()->PathId);
+        const auto parentDescription = DescribeExportPath(ss, parentPath.Base()->PathId);
         // Reserve all feed slots, including omitted feeds, just as the uploader
         // does when assigning index prefixes in the table metadata.
         idx = AppData()->FeatureFlags.GetEnableChangefeedsExport()
@@ -199,7 +199,7 @@ void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription
 }
 
 void FillPartitioning(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& desc, const TPathId& exportItemPathId) {
-    auto copiedPath = GetDescription(ss, exportItemPathId);
+    auto copiedPath = DescribeExportPath(ss, exportItemPathId);
     const auto& copiedTable = copiedPath.GetTable();
 
     *desc.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
@@ -211,17 +211,17 @@ void FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, 
         return;
     }
 
-    auto sourceDescription = GetDescription(ss, sourcePath.Base()->PathId);
+    auto sourceDescription = DescribeExportPath(ss, sourcePath.Base()->PathId);
     if (sourceDescription.HasTable()) {
         FillSetValForSequences(
             ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
         FillPartitioning(ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
         for (const auto& cdcStream : sourceDescription.GetTable().GetCdcStreams()) {
-            auto cdcPathDesc =  GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
+            auto cdcPathDesc =  DescribeExportPath(ss, TPathId::FromProto(cdcStream.GetPathId()));
             for (const auto& child : cdcPathDesc.GetChildren()) {
                 if (child.GetPathType() == NKikimrSchemeOp::EPathTypePersQueueGroup) {
                     *task.AddChangefeedUnderlyingTopics() =
-                        GetDescription(ss, TPathId(child.GetSchemeshardId(), child.GetPathId()));
+                        DescribeExportPath(ss, TPathId(child.GetSchemeshardId(), child.GetPathId()));
                 }
             }
         }

@@ -2112,6 +2112,74 @@ namespace {
             return *TestEnv;
         }
 
+        void CheckExportCancelledBeforeUpload(ui64 exportId, TStringBuf expectedIssue) {
+            Env().TestWaitNotification(Runtime(), exportId);
+            const auto result = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            const auto& issues = result.GetResponse().GetEntry().GetIssues();
+            UNIT_ASSERT_VALUES_EQUAL(issues.size(), 1);
+            UNIT_ASSERT_STRING_CONTAINS(issues.Get(0).message(), expectedIssue);
+            UNIT_ASSERT(S3Mock().GetData().empty());
+        }
+
+        void CheckExportCancellationDuringAddIndex(bool readyBeforeCopy, TStringBuf expectedIssue) {
+            EnvOptions().EnableIndexMaterialization(true);
+            auto& env = Env();
+            auto& runtime = Runtime();
+            const ui64 schemeShard = TTestTxConfig::SchemeShard;
+            ui64 txId = 100;
+
+            TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+            )");
+            env.TestWaitNotification(runtime, txId);
+            UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(1u)}, {TCell::Make(42u)});
+
+            TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
+            const ui64 buildId = ++txId;
+            TestBuildIndex(runtime, buildId, schemeShard, "/MyRoot", "/MyRoot/Table", "index", {"value"});
+            runtime.WaitFor("index backfill", [&] { return !backfill.empty(); });
+
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> copy(runtime, [](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                return record.TransactionSize() && record.GetTransaction(0).HasCreateConsistentCopyTables();
+            });
+
+            const ui64 exportId = ++txId;
+            TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                  endpoint: "localhost:%d"
+                  scheme: HTTP
+                  include_index_data: true
+                  items {
+                    source_path: "/MyRoot/Table"
+                    destination_prefix: ""
+                  }
+                }
+            )", S3Port()));
+            runtime.WaitFor("export copy", [&] { return !copy.empty(); });
+
+            if (readyBeforeCopy) {
+                backfill.Stop().Unblock();
+                env.TestWaitNotification(runtime, buildId);
+                UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId).GetIndexBuild().GetState(),
+                    Ydb::Table::IndexBuildState::STATE_DONE);
+            }
+            copy.Stop().Unblock();
+
+            CheckExportCancelledBeforeUpload(exportId, expectedIssue);
+
+            if (!readyBeforeCopy) {
+                TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/index"), {
+                    NLs::IndexState(NKikimrSchemeOp::EIndexStateWriteOnly),
+                });
+                backfill.Stop().Unblock();
+                env.TestWaitNotification(runtime, buildId);
+            }
+        }
+
         void CheckExportDuringIndexRebuild(bool includeIndexData, bool encrypted) {
             EnvOptions().EnableIndexMaterialization(true);
             auto& env = Env();
@@ -7379,10 +7447,19 @@ state: STATE_ENABLED
     }
 
     Y_UNIT_TEST(CancelExportWhenIndexBecomesReadyBeforeCopy) {
+        CheckExportCancellationDuringAddIndex(/*readyBeforeCopy=*/true,
+            "Unexpected index implementation table '/MyRoot/Table/index/indexImplTable' in export snapshot");
+    }
+
+    Y_UNIT_TEST(CancelExportWhileIndexIsWriteOnly) {
+        CheckExportCancellationDuringAddIndex(/*readyBeforeCopy=*/false,
+            "Export schema expects index implementation table '/MyRoot/Table/index/indexImplTable' which is missing from export snapshot");
+    }
+
+    Y_UNIT_TEST(CancelExportWhenIndexIsAddedAfterCopy) {
         EnvOptions().EnableIndexMaterialization(true);
         auto& env = Env();
         auto& runtime = Runtime();
-        const ui64 schemeShard = TTestTxConfig::SchemeShard;
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -7392,19 +7469,19 @@ state: STATE_ENABLED
             KeyColumnNames: ["key"]
         )");
         env.TestWaitNotification(runtime, txId);
-        UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(1u)}, {TCell::Make(42u)});
-
-        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
-        const ui64 buildId = ++txId;
-        TestBuildIndex(runtime, buildId, schemeShard, "/MyRoot", "/MyRoot/Table", "index", {"value"});
-        runtime.WaitFor("index backfill", [&] { return !backfill.empty(); });
-
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> copy(runtime, [](const auto& ev) {
-            const auto& record = ev->Get()->Record;
-            return record.TransactionSize() && record.GetTransaction(0).HasCreateConsistentCopyTables();
-        });
 
         const ui64 exportId = ++txId;
+        bool copyProposed = false;
+        auto observeCopy = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() && record.GetTransaction(0).HasCreateConsistentCopyTables()) {
+                copyProposed = true;
+            }
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> transfer(runtime, [&](const auto& ev) {
+            return copyProposed && ev->Cookie == exportId;
+        });
+
         TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
@@ -7416,22 +7493,16 @@ state: STATE_ENABLED
               }
             }
         )", S3Port()));
-        runtime.WaitFor("export copy", [&] { return !copy.empty(); });
+        runtime.WaitFor("export transfer txId", [&] { return !transfer.empty(); });
 
-        backfill.Stop().Unblock();
-        env.TestWaitNotification(runtime, buildId);
-        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId).GetIndexBuild().GetState(),
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", "index", {"value"});
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId).GetIndexBuild().GetState(),
             Ydb::Table::IndexBuildState::STATE_DONE);
-        copy.Stop().Unblock();
+        transfer.Stop().Unblock();
 
-        env.TestWaitNotification(runtime, exportId);
-        const auto result = TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        const auto& entry = result.GetResponse().GetEntry();
-        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(),
-            "Unexpected index implementation table '/MyRoot/Table/index/indexImplTable' in export snapshot");
-        UNIT_ASSERT(!HasS3File("/scheme.pb"));
-        UNIT_ASSERT(!HasS3File("/export_complete.json"));
+        CheckExportCancelledBeforeUpload(exportId,
+            "Export schema expects index implementation table '/MyRoot/Table/index/indexImplTable' which is missing from export snapshot");
     }
 
     Y_UNIT_TEST(ExportDuringIndexRebuild) {

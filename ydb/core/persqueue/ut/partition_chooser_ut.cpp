@@ -53,8 +53,9 @@ NKikimrSchemeOp::TPersQueueGroupDescription CreateConfig0(bool splitMergeEnabled
     }
 
 
-    config->SetTopicName("/Root/topic-1");
-    config->SetTopicPath("/Root");
+    config->SetTopicName("/Root/dir/topic-1");
+    config->SetTopicPath("/Root/dir/topic-1");
+    config->SetYdbDatabasePath("/Root");
 
     return result;
 }
@@ -718,7 +719,7 @@ Y_UNIT_TEST(TPartitionChooserActor_SplitMergeDisabled_BadSourceId_Test) {
 
 static constexpr ui64 TestTopicId = 1234567890;
 static constexpr ui64 TestOwnerId = 100;
-static const TString TestTopicKey = ToString(TestTopicId);
+static const TString TestTopicKey = "dir/topic-1+" + ToString(TestTopicId);
 
 Y_UNIT_TEST(TPartitionChooserActor_TopicId_NewSourceId_WriteByIdKey_Test) {
     // With a topic Id the mapping row is written with the id key, not the topic name.
@@ -759,7 +760,7 @@ Y_UNIT_TEST_TWIN(TPartitionChooserActor_ReplicatedTopicIdPreferred, SplitMergeEn
         CreatePQTabletMock(server, 1, ETopicPartitionStatus::Active);
     }
 
-    const TString localKey = ToString(TestTopicId + 1);
+    const TString localKey = "dir/topic-1+" + ToString(TestTopicId + 1);
     WriteToTable(server, "A_Replicated_Source", 0, 21, localKey);
     WriteToTable(server, "A_Replicated_Source", 1, 13, TestTopicKey);
     auto result = ChoosePartition(server, config, "A_Replicated_Source");

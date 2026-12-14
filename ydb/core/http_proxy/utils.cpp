@@ -2,6 +2,7 @@
 
 #include "http_req.h"
 
+#include <library/cpp/string_utils/quote/quote.h>
 #include <library/cpp/string_utils/url/url.h>
 #include <ydb/core/base/path.h>
 #include <ydb/library/http/rfc7239_forwarded.h>
@@ -215,14 +216,41 @@ TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext) {
     return MakeSqsRequestEndpoint(request.Host, request.Headers, tlsSecure);
 }
 
-TString ParseDatabasePathFromRequestUrl(TStringBuf url) {
-    const TStringBuf path = url.Before('?');
-    // AWS Java SDK v1 posts QueueUrl operations to the queue URL path
-    // (/v1/<len>//<database>/...), not to the database endpoint.
-    if (auto parsed = NSqsTopic::ParseQueueUrlPath(path); parsed.has_value()) {
-        return parsed->Database;
+namespace {
+
+struct TQueueRequestTarget {
+    TString DecodedPath;
+    TString Database;
+};
+
+// Java SDK v1 percent-encodes '/' inside a QueueUrl value (%2F) and leaves the
+// length delimiters in place. Lengths count decoded bytes, so decode once before
+// parsing. A second encoding pass would turn %252F into a literal %2F, which is
+// not a separator.
+TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
+    const TString decoded = UrlUnescapeRet(url.Before('?'));
+    auto parsed = NSqsTopic::ParseQueueUrlPath(decoded);
+    if (!parsed.has_value()) {
+        return {};
     }
-    return CanonizePath(TString{path});
+    return TQueueRequestTarget{decoded, std::move(parsed->Database)};
+}
+
+} // namespace
+
+TString QueueUrlPathFromRequestTarget(TStringBuf url) {
+    if (auto target = TryParseQueueRequestTarget(url)) {
+        return target->DecodedPath;
+    }
+    return {};
+}
+
+TString ParseDatabasePathFromRequestUrl(TStringBuf url) {
+    const TStringBuf rawPath = url.Before('?');
+    if (auto target = TryParseQueueRequestTarget(url)) {
+        return target->Database;
+    }
+    return CanonizePath(TString{rawPath});
 }
 
 } // namespace NKikimr::NHttpProxy

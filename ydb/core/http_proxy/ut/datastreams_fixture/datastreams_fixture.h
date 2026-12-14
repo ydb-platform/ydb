@@ -30,6 +30,9 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/string/builder.h>
+#include <util/string/cast.h>
+
 using TJMap = NJson::TJsonValue::TMapType;
 using TJVector = NJson::TJsonValue::TArray;
 
@@ -57,6 +60,43 @@ T GetByPath(const NJson::TJsonValue& msg, TStringBuf path) {
     if constexpr (std::is_same<T, TJVector>::value) {
         return ret.GetArraySafe();
     }
+}
+
+// AWS Java SDK v1 percent-encodes '/' inside a length-delimited QueueUrl value
+// and keeps the structural slashes. "/v1/5//Root/..." becomes "/v1/5/%2FRoot/...".
+inline TString EncodeJavaSdkQueueTarget(TStringBuf path) {
+    constexpr TStringBuf prefix = "/v1";
+    if (!path.StartsWith(prefix)) {
+        return TString{path};
+    }
+    TStringBuilder out;
+    out << prefix;
+    TStringBuf rest = path.Tail(prefix.size());
+    for (int i = 0; i < 3; ++i) {
+        if (!rest.SkipPrefix("/")) {
+            return TString{path};
+        }
+        TStringBuf lengthText;
+        if (!rest.TrySplit('/', lengthText, rest)) {
+            return TString{path};
+        }
+        size_t length = 0;
+        if (!TryFromString(lengthText, length) || rest.size() < length) {
+            return TString{path};
+        }
+        const TStringBuf value = rest.Head(length);
+        rest.Skip(length);
+        out << '/' << lengthText << '/';
+        for (const char c : value) {
+            if (c == '/') {
+                out << "%2F";
+            } else {
+                out << c;
+            }
+        }
+    }
+    out << rest;
+    return TString(out);
 }
 
 class THttpProxyTestMock : public NUnitTest::TBaseFixture {

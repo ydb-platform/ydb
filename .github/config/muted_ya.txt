@@ -144,6 +144,7 @@ ydb/tests/functional/restarts test_restarts.py.TestRestartSingleBlock42.test_res
 ydb/tests/functional/restarts test_restarts.py.TestRestartSingleMirror3DC.test_restart_single_node_is_ok
 ydb/tests/functional/secrets py3test.[*/*] chunk
 ydb/tests/functional/secrets test_read_secret.py.test_admin_read_rejects_missing_secret_and_directory
+ydb/tests/functional/secrets test_read_secret.py.test_cluster_administrator_cannot_read_unowned_secret_with_drop_only
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_are_scoped_to_one_database
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[]
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[test-value]

@@ -57,15 +57,12 @@ public:
     static TString GetDefaultTableName(const TString& eventSource);
 
     static NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings
-    GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& sink,
-        const NKikimrConfig::TLogConfig_TSink* defaultSink);
+    GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective);
 
     static NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-    GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
-        const NKikimrConfig::TLogConfig_TSink* defaultSink);
+    GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink);
 
-    std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
-        const NKikimrConfig::TLogConfig_TSink* defaultSink);
+    std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink);
     void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx);
 
     STFUNC(StateWork) {
@@ -262,14 +259,7 @@ TString TLogSettingsConfigurator::GetDefaultTableName(const TString& eventSource
 }
 
 NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings
-TLogSettingsConfigurator::GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& sink,
-    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
-
-    NKikimrConfig::TLogConfig_TSink effective;
-    if (defaultSink != nullptr) {
-        effective.CopyFrom(*defaultSink);
-    }
-    effective.MergeFrom(sink);
+TLogSettingsConfigurator::GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
 
     NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings settings;
 
@@ -288,20 +278,13 @@ TLogSettingsConfigurator::GetColumnShardDatabaseSettings(const NKikimrConfig::TL
 
     // Apply default table name
     if (settings.TableName.empty()) {
-        settings.TableName = GetDefaultTableName(sink.GetSource());
+        settings.TableName = GetDefaultTableName(effective.GetSource());
     }
     return settings;
 }
 
 NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
-    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
-
-    NKikimrConfig::TLogConfig_TSink effective;
-    if (defaultSink != nullptr) {
-        effective.CopyFrom(*defaultSink);
-    }
-    effective.MergeFrom(sink);
+TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
 
     NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
     settings.CollectorUri = effective.GetCollectorUri();
@@ -319,22 +302,14 @@ TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TS
     return settings;
 }
 
-std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
-    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
+std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
 
     auto eventSource = sink.GetSource();
+    auto destination = sink.GetDestination();
 
-    TString destination;
-    if (sink.HasDestination()) {
-        destination = sink.GetDestination();
-    } else if (defaultSink != nullptr && defaultSink->HasDestination()) {
-        destination = defaultSink->GetDestination();
-    }
-
-#define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()                   \
-             && destination == Class :: GetSinkDestinationName()) {                                           \
-        auto settings = GetSettings(sink, defaultSink);                                                       \
-        return std::make_shared<Class>(settings);                                                             \
+#define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
+             && destination == Class :: GetSinkDestinationName()) {                            \
+        return std::make_shared<Class>(GetSettings(sink));                                     \
     }
 
 #define TRY_CREATE_EVENT_SINK(TemplateClass, LogClass, GetSettings)                                           \
@@ -401,7 +376,13 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
             continue;
         }
 
-        auto sinkConfig = sink.ShortDebugString();
+        NKikimrConfig::TLogConfig_TSink effectiveSettings;
+        if (defaultSinkPtr != nullptr) {
+            effectiveSettings.CopyFrom(*defaultSinkPtr);
+        }
+        effectiveSettings.MergeFrom(sink);
+
+        auto sinkConfig = effectiveSettings.ShortDebugString();
         YDB_LOG_CREATE_CONTEXT({"sinkConfig", sinkConfig});
 
         if (!sink.HasSource()) {
@@ -410,7 +391,7 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
         }
 
         TStringBuilder key;
-        key << sinkConfig << " defaults: " << defaultSinkConfig;
+        key << sinkConfig;
 
         if (keys.contains(key)) {
             YDB_LOG_ERROR("LogSinksConfig: Configuration has duplicate sinks");
@@ -425,7 +406,7 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
             newSinks[key] = it->second;
             oldSinks.erase(it);
         } else {
-            auto sinkPtr = CreateLogSink(sink, defaultSinkPtr);
+            auto sinkPtr = CreateLogSink(effectiveSettings);
             if (sinkPtr != nullptr) {
                 YDB_LOG_INFO("LogSinksConfig: Create sink");
 

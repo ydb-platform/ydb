@@ -12,6 +12,8 @@
 
 #include <util/generic/string.h>
 
+#include <optional>
+
 namespace NKikimr {
 namespace NMiniKQL {
 namespace NDqHashOperatorCommon {
@@ -38,6 +40,10 @@ struct TCombinerNodes {
 
     std::vector<TFastFinalizeDescriptor> FastFinalize;
     TString FastFinalizeError;
+
+    std::vector<bool> NativeStringKeys;
+    std::vector<ui32> NativeStringKeySources;
+    std::vector<std::optional<ui32>> DirectFinishKeys;
 
     std::vector<bool> PasstroughtItems;
 

@@ -1,6 +1,7 @@
 #include "actorsystem.h"
 #include "debug.h"
 #include "executor_pool_basic.h"
+#include "executor_pool_jail.h"
 #include "executor_pool_shared.h"
 #include "harmonizer/harmonizer.h"
 #include "hfunc.h"
@@ -220,6 +221,16 @@ void TieBasicPoolsAndSharedPool(const std::vector<std::unique_ptr<TBasicExecutor
 ////////////////////////////////////////////////////////////////////////////////
 
 Y_UNIT_TEST_SUITE(ExecutorPoolsTests) {
+
+    Y_UNIT_TEST(JailRegistersLastValidPool) {
+        // An empty CPU mask avoids changing the current thread's affinity.
+        TExecutorPoolJail jail(2, {});
+        jail.AddPool(1, {0});
+        jail.Arrest(1, 0);
+        UNIT_ASSERT(!jail.ReevaluateJailCpuMask());
+        jail.Free(1, 0);
+        UNIT_ASSERT(jail.ReevaluateJailCpuMask());
+    }
 
     Y_UNIT_TEST(UnitedPoolSlotLimitIncludesOwnedAndForeignSlots) {
         auto harmonizer = MakeHarmonizer(0);

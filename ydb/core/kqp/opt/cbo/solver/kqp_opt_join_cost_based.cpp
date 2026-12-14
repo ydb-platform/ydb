@@ -1,6 +1,7 @@
 #include "kqp_opt_join_cost_based.h"
 #include "kqp_opt_join_condition_completion.h"
-#include "kqp_opt_dphyp_solver.h"
+#include "kqp_opt_property_solver.h"
+#include "properties/distribution.h"
 #include "kqp_opt_make_join_hypergraph.h"
 #include "kqp_opt_cbo_latency_predictor.h"
 
@@ -386,16 +387,15 @@ public:
         const TOptimizerHints& hints = {},
         TCBOOptimizerStats* stats = nullptr
     ) override {
-        auto relsCount = joinTree->Labels().size();
+        const auto relsCount = joinTree->Labels().size();
+        const bool trackDistribution = EnableShuffleElimination && relsCount <= OptimizerSettings_.ShuffleEliminationJoinNumCutoff;
 
-        if (EnableShuffleElimination && relsCount <= OptimizerSettings_.ShuffleEliminationJoinNumCutoff) {
-            return JoinSearchImpl<TNodeSet64, TDPHypSolverShuffleElimination<TNodeSet64>>(joinTree, false, hints, stats);
-        } else if (relsCount <= 64) { // The algorithm is more efficient.
-            return JoinSearchImpl<TNodeSet64, TDPHypSolverClassic<TNodeSet64>>(joinTree, EnableShuffleElimination, hints, stats);
-        } else if (64 < relsCount && relsCount <= 128) {
-            return JoinSearchImpl<TNodeSet128, TDPHypSolverClassic<TNodeSet128>>(joinTree, EnableShuffleElimination, hints, stats);
-        } else if (128 < relsCount && relsCount <= 192) {
-            return JoinSearchImpl<TNodeSet192, TDPHypSolverClassic<TNodeSet192>>(joinTree, EnableShuffleElimination, hints, stats);
+        if (relsCount <= 64) {
+            return JoinSearchImpl<TNodeSet64>(joinTree, trackDistribution, hints, stats);
+        } else if (relsCount <= 128) {
+            return JoinSearchImpl<TNodeSet128>(joinTree, trackDistribution, hints, stats);
+        } else if (relsCount <= 192) {
+            return JoinSearchImpl<TNodeSet192>(joinTree, trackDistribution, hints, stats);
         }
 
         ComputeStatistics(joinTree, this->Pctx);
@@ -411,34 +411,18 @@ private:
     using TNodeSet128 = std::bitset<128>;
     using TNodeSet192 = std::bitset<192>;
 
-    template <typename TNodeSet, typename TDpHypImpl>
-    auto GetDPHypImpl(TJoinHypergraph<TNodeSet>& hypergraph) {
-        if (EnableShuffleElimination) {
-            TOrderingStatesAssigner<TNodeSet> assigner(hypergraph, TableAliases);
-            assigner.Assign(*OrderingsFSM);
-        }
-
-        auto hardTimeout = std::chrono::milliseconds(OptimizerSettings_.CBOHardTimeout);
-        if constexpr (std::is_same_v<TDpHypImpl, TDPHypSolverClassic<TNodeSet>>) {
-            return TDPHypSolverClassic<TNodeSet>(hypergraph, this->Pctx, hardTimeout);
-        } else if constexpr (std::is_same_v<TDpHypImpl, TDPHypSolverShuffleElimination<TNodeSet>>) {
-            return TDPHypSolverShuffleElimination<TNodeSet>(
-                hypergraph, this->Pctx, *OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides, hardTimeout);
-        } else {
-            static_assert(false, "No such DPHyp implementation");
-        }
-    }
-
-    template <typename TNodeSet, typename TDPHypImpl>
+    template <typename TNodeSet>
     std::shared_ptr<TJoinOptimizerNode> JoinSearchImpl(
         const std::shared_ptr<TJoinOptimizerNode>& joinTree,
-        bool postEnumerationShuffleElimination /* we eliminate shuffles during enum algo only in case of TDPHypSolverShuffleElimination */,
-        const TOptimizerHints& hints = {},
-        TCBOOptimizerStats* stats = nullptr
+        bool trackDistribution,
+        const TOptimizerHints& hints,
+        TCBOOptimizerStats* stats
     ) {
-        TJoinHypergraph<TNodeSet> hypergraph = MakeJoinHypergraph<TNodeSet>(joinTree, hints);
-        TDPHypImpl solver = GetDPHypImpl<TNodeSet, TDPHypImpl>(hypergraph);
-        YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << solver.Type();
+        auto hypergraph = MakeJoinHypergraph<TNodeSet>(joinTree, hints);
+        if (EnableShuffleElimination) {
+            TOrderingStatesAssigner<TNodeSet>(hypergraph, TableAliases).Assign(*OrderingsFSM);
+        }
+        YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << (trackDistribution ? "DPHypShuffleElimination" : "DPHypClassic");
 
         // Use fast ML model to predict approximately how long it would take to run full CBO
         // on this query and find the optimal plan
@@ -476,7 +460,13 @@ private:
 
         std::shared_ptr<TJoinOptimizerNodeInternal> bestJoinOrder;
         try {
-            bestJoinOrder = solver.Solve(hints);
+            const auto timeout = std::chrono::milliseconds(OptimizerSettings_.CBOHardTimeout);
+            auto search = [&](auto... properties) {
+                return TPropertyJoinSolver(hypergraph, Pctx, timeout, properties...).Solve(hints);
+            };
+            bestJoinOrder = trackDistribution
+                ? search(TDistributionProperty(*OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides))
+                : search();
         } catch (const std::exception& e) {
             YQL_CLOG(WARN, CoreDq) << "CBO hard timeout exceeded, falling back to default join order: " << e.what();
             ExprCtx.AddWarning(YqlIssue(
@@ -488,9 +478,7 @@ private:
             ComputeStatistics(joinTree, this->Pctx);
             return joinTree;
         }
-        if (postEnumerationShuffleElimination) {
-            Y_ENSURE(OrderingsFSM != nullptr);
-
+        if (EnableShuffleElimination && !trackDistribution) {
             EliminateShuffles(hypergraph, bestJoinOrder, *OrderingsFSM);
         }
 
@@ -503,7 +491,7 @@ private:
         return resTree;
     }
 
-    // If enumeration algorithm doesn't support shuffle elimination (dphyp classic for ex.) - we do post eliminate with this function.
+    // Above the cutoff, apply the same distribution rules to the chosen tree.
     template <typename TNodeSet>
     void EliminateShuffles(
         TJoinHypergraph<TNodeSet>& graph,
@@ -526,40 +514,12 @@ private:
         auto edge = graph.FindEdgeBetween(lhsNodes, rhsNodes);
         Y_ASSERT(edge != nullptr);
 
-        std::int64_t leftJoinKeysOrderingIdx = edge->LeftJoinKeysShuffleOrderingIdx;
-        std::int64_t rightJoinKeysOrderingIdx = edge->RightJoinKeysShuffleOrderingIdx;
-
-        joinNode->Stats.LogicalOrderings = fsm.CreateState();
-        switch (joinNode->JoinAlgo) {
-            case EJoinAlgoType::GraceJoin:
-            case EJoinAlgoType::ReverseBlockJoin:
-            {
-                const auto [lhsShuffled, rhsShuffled] = edge->GetShuffleReuse(left->Stats, right->Stats, OptimizerSettings_.ShuffleEliminationBothSides);
-                joinNode->ShuffleLeftSideByOrderingIdx = lhsShuffled
-                    ? TJoinOptimizerNodeInternal::DontShuffle : leftJoinKeysOrderingIdx;
-                joinNode->ShuffleRightSideByOrderingIdx = rhsShuffled
-                    ? TJoinOptimizerNodeInternal::DontShuffle : rightJoinKeysOrderingIdx;
-
-                joinNode->Stats.LogicalOrderings.SetOrdering(leftJoinKeysOrderingIdx);
-
-                break;
-            }
-            case EJoinAlgoType::MapJoin:
-            case EJoinAlgoType::LookupJoin: {
-                joinNode->Stats.LogicalOrderings = left->Stats.LogicalOrderings;
-                break;
-            }
-            case EJoinAlgoType::LookupJoinReverse: {
-                joinNode->Stats.LogicalOrderings = right->Stats.LogicalOrderings;
-                break;
-            }
-            default:
-                Y_UNUSED(joinNode->JoinAlgo);
-        }
-
-        joinNode->Stats.LogicalOrderings.InduceNewOrderings(
-            left->Stats.LogicalOrderings.GetFDs() | right->Stats.LogicalOrderings.GetFDs() | edge->FDs
-        );
+        const TDistributionProperty distribution(fsm, OptimizerSettings_.ShuffleEliminationBothSides);
+        const auto rule = distribution.ForCut(graph, lhsNodes, rhsNodes).Bind(*edge, joinNode->JoinAlgo);
+        TJoinActions actions;
+        rule.Enforce(actions, left->Stats, right->Stats);
+        rule.Deliver(joinNode->Stats, left->Stats, right->Stats, actions);
+        actions.Apply(*joinNode);
     }
 
 private:

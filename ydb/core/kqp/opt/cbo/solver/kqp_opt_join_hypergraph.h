@@ -73,22 +73,6 @@ public:
         std::int64_t LeftJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
         std::int64_t RightJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
 
-        // Returns {reuseLeft, reuseRight}. Each true value means we can skip that input's shuffle.
-        // Reuse requires a matching join key order and one hash argument per join key.
-        std::pair<bool, bool> GetShuffleReuse(TOptimizerStatistics& left, TOptimizerStatistics& right, bool allowBothSides) const {
-            const auto matches = [](auto& orderings, i64 ordering, size_t keyCount) {
-                return orderings.ContainsShuffle(ordering) && orderings.GetShuffleHashFuncArgsCount() == static_cast<i64>(keyCount);
-            };
-            const bool reuseLeft = matches(left.LogicalOrderings, LeftJoinKeysShuffleOrderingIdx, LeftJoinKeys.size());
-            const bool reuseRight = matches(right.LogicalOrderings, RightJoinKeysShuffleOrderingIdx, RightJoinKeys.size());
-            if (reuseLeft && reuseRight && !allowBothSides) {
-                // Shuffle the smaller input when the join needs at least one exchange.
-                const bool shuffleLeft = left.ByteSize < right.ByteSize;
-                return {!shuffleLeft, shuffleLeft};
-            }
-            return {reuseLeft, reuseRight};
-        }
-
         // JoinKind may not be commutative, so we need to know which edge is original and which is reversed.
         bool IsReversed;
         int64_t ReversedEdgeId = -1;

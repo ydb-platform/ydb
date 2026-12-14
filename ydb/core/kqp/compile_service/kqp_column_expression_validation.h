@@ -18,13 +18,13 @@ struct TModuleResolverState;
 struct TEvColumnExpressionValidationDone
     : TEventLocal<TEvColumnExpressionValidationDone, EventSpaceBegin(TEvents::ES_PRIVATE)>
 {
-    TEvColumnExpressionValidationDone(TActorId owner,
+    TEvColumnExpressionValidationDone(TActorId requestSender,
         THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> response)
-        : Owner(owner)
+        : RequestSender(requestSender)
         , Response(std::move(response))
     {}
 
-    const TActorId Owner;
+    const TActorId RequestSender;
     THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> Response;
 };
 
@@ -32,7 +32,6 @@ NActors::IActor* CreateColumnExpressionValidationWorker(
     NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr request,
     const NKikimrConfig::TTableServiceConfig& tableServiceConfig,
     std::shared_ptr<const TKqpSettings> settings,
-    TIntrusivePtr<TModuleResolverState> modules,
-    TActorId owner);
+    TIntrusivePtr<TModuleResolverState> modules);
 
 } // namespace NKikimr::NKqp

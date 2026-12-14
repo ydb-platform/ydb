@@ -162,12 +162,11 @@ public:
 
     TColumnExpressionValidationWorker(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr request,
         const TTableServiceConfig& tableServiceConfig, TKqpSettings::TConstPtr settings,
-        TIntrusivePtr<TModuleResolverState> modules, TActorId owner)
+        TIntrusivePtr<TModuleResolverState> modules)
         : Request(std::move(request))
         , TableServiceConfig(tableServiceConfig)
         , Settings(std::move(settings))
         , Modules(std::move(modules))
-        , Owner(owner)
         , Deadline(TInstant::MicroSeconds(Request->Get()->Record.GetDeadlineMicros()))
     {}
 
@@ -192,7 +191,7 @@ private:
                 valid = ValidateBatch();
             } catch (const std::exception& e) {
                 YDB_LOG_ERROR("Unexpected column expression validation exception",
-                    {"owner", Owner}, {"cookie", Request->Cookie}, {"error", e.what()});
+                    {"sender", Request->Sender}, {"cookie", Request->Cookie}, {"error", e.what()});
                 internalError = true;
             }
         }
@@ -247,7 +246,7 @@ private:
             IssuesToMessage(issues, record.MutableIssues());
         }
 
-        Send(Parent, new TEvColumnExpressionValidationDone(Owner, std::move(response)));
+        Send(Parent, new TEvColumnExpressionValidationDone(Request->Sender, std::move(response)));
         PassAway();
     }
 
@@ -317,7 +316,6 @@ private:
     const TTableServiceConfig TableServiceConfig;
     const TKqpSettings::TConstPtr Settings;
     const TIntrusivePtr<TModuleResolverState> Modules;
-    const TActorId Owner;
     const TInstant Deadline;
     TActorId Parent;
     TExprContext Ctx;
@@ -336,11 +334,10 @@ IActor* CreateColumnExpressionValidationWorker(
     NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr request,
     const NKikimrConfig::TTableServiceConfig& tableServiceConfig,
     std::shared_ptr<const TKqpSettings> settings,
-    TIntrusivePtr<TModuleResolverState> modules,
-    TActorId owner)
+    TIntrusivePtr<TModuleResolverState> modules)
 {
     return new TColumnExpressionValidationWorker(std::move(request), tableServiceConfig, std::move(settings),
-        std::move(modules), owner);
+        std::move(modules));
 }
 
 } // namespace NKikimr::NKqp

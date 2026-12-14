@@ -349,7 +349,8 @@ namespace NKikimr::NStorage {
             requiredNodeIds.insert(node.GetNodeId());
         }
         const bool skipStoragePoolConversion = cmd.GetSkipStoragePoolConversion();
-        RequireBridgeCapability(BridgeFeatureLevel, std::move(requiredNodeIds), {}, [this, skipStoragePoolConversion] {
+        RequireBridgeCapability(GetConversionBridgeFeatureLevel(*Self->Cfg->BridgeConfig), std::move(requiredNodeIds), {},
+                [this, skipStoragePoolConversion] {
             NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
             if (auto error = ConvertStorageConfigToBridge(&config, *Self->Cfg->BridgeConfig,
                     skipStoragePoolConversion)) {

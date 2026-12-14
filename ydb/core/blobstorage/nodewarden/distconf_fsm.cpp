@@ -177,9 +177,12 @@ namespace NKikimr::NStorage {
         // The previous root may have lost a selfheal actor mid-reconfiguration.
         // Pull fresh statuses even if Sentinel has observed no node changes.
         StartStateStorageSelfHealRefresh();
+        ScheduleBeat();
     }
 
     void TDistributedConfigKeeper::UnbecomeRoot() {
+        Beats.clear();
+        RecoveredRetirement.reset(); // the leases may have been extended by other roots meanwhile
         AbortRootProbe();
         CancelStateStorageSelfHealRefresh();
         StateStorageSelfHealRefreshStarted = false;
@@ -575,8 +578,11 @@ namespace NKikimr::NStorage {
 
         // find the latest actual configuration with quorum
         NKikimrBlobStorage::TStorageConfig *persistedConfig = nullptr;
+        bool persistedPublished = false;
         for (auto& [generation, item] : configsWithQuorum) {
-            persistedConfig = std::get<1>(item); // we pick the latest
+            const auto& [published, config] = item;
+            persistedConfig = config; // we pick the latest
+            persistedPublished = published;
         }
 
         const NKikimrBlobStorage::TStorageConfig *recoveryProposal = nullptr;
@@ -704,6 +710,22 @@ namespace NKikimr::NStorage {
                     .PropositionBase = *recoveryProposal,
                     .ConfigToPropose = *recoveryProposal};
         }
+        if (persistedConfig && !persistedPublished && persistedConfig->GetGeneration() > StorageConfig->GetGeneration()) {
+            const auto *parent = persistedConfig->HasPrevConfig() ? &persistedConfig->GetPrevConfig() : nullptr;
+            auto& drives = persistentConfigs.at(TStorageConfigMeta(*persistedConfig)).HavingDisksProposedOrCommitted;
+            const auto until = GetRecoveredRetirement(*persistedConfig, parent, drives);
+            if (!until) { // proposed again to get through the gate
+                return {.RecoveredConfig = *StorageConfig,
+                        .RequiresRecoveryProposition = true,
+                        .PropositionBase = parent ? std::make_optional(*parent) : std::nullopt,
+                        .ConfigToPropose = *persistedConfig};
+            } else if (TActivationContext::Monotonic() < *until) {
+                return {.ErrorReason = "Waiting out pile leases of the grants the recovered configuration retires",
+                        .RetryAt = *until};
+            }
+        } else {
+            RecoveredRetirement.reset();
+        }
 
         if (!StorageConfig->GetGeneration() && bootstrapProposalSeen && !persistedConfig) {
             std::vector<TSuccessfulDisk> emptyDisks;
@@ -829,7 +851,7 @@ namespace NKikimr::NStorage {
                    && proposition.ConfigRecoveryGeneration == ConfigRecoveryGeneration);
     }
 
-    void TDistributedConfigKeeper::ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res) {
+    void TDistributedConfigKeeper::ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res, bool afterLeaseGate) {
         if (!CurrentProposition) {
             Y_DEBUG_ABORT("no currently proposed StorageConfig");
             return SwitchToError("no currently proposed StorageConfig");
@@ -855,11 +877,27 @@ namespace NKikimr::NStorage {
         }
 
         const bool advancesConflict = IsConflictingGenerationAdvance(proposition);
+        const auto *base = proposition.StorageConfig.HasPrevConfig() ? &proposition.StorageConfig.GetPrevConfig() : nullptr;
         if (!IsPropositionCurrent(proposition)) {
             finishWithError("Configuration changed while proposing; configuration recovery is required");
             ScheduleConfigRecovery();
         } else if (TStringStream err; HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(),
-                *Cfg, proposition.MindPrev, &err)) {
+                *Cfg, proposition.MindPrev, &err) && HasPileLeaseQuorum(base, successfulDisks, &err)) {
+            // Apply the config once the leases of the grants it retires have run out. A queued failover waits too,
+            // as it would have to recover the proposition with quorum anyway.
+            const TMonotonic now = TActivationContext::Monotonic();
+            const TMonotonic gate = afterLeaseGate ? TMonotonic() : GetPileLeaseGate(proposition, *res);
+            if (now < gate) {
+                YDB_LOG_INFO("Proposition waits for pile leases of the grants it retires to run out",
+                    {"marker", "NWDC93"},
+                    {"generation", proposition.StorageConfig.GetGeneration()},
+                    {"wait", gate - now});
+                proposition.GatedGather.emplace(std::move(*res));
+                TActivationContext::Schedule(gate, new IEventHandle(TEvPrivate::EvPileLeaseGate, 0, SelfId(), {},
+                    nullptr, proposition.ScatterCookie));
+                CurrentProposition.emplace(std::move(proposition));
+                return;
+            }
             // apply configuration and spread it
             if (advancesConflict || proposition.RecoveryProposition) {
                 ConfigRecoveryRequired = false;
@@ -1095,6 +1133,9 @@ namespace NKikimr::NStorage {
                                 auto *status = response->AddStatus();
                                 SelfNode.Serialize(status->MutableNodeId());
                                 status->SetStatus(TEvGather::TProposeStorageConfig::ACCEPTED);
+                                // since now the node acknowledges no beats of the roots of older configs, so these are all
+                                // the leases it could let them confirm
+                                FillPileLeaseHorizons(status);
                             }
                             auto *status = response->MutableStatus(0);
                             for (const auto& [path, ok, guid] : msg.StatusPerPath) {

@@ -82,83 +82,6 @@ namespace {
             TStringBuilder() << "decommit status " << NKikimrBlobStorage::TGroupDecommitStatus::E_Name(expected));
     }
 
-    // keeps events matching the predicate until released
-    class TEventHold {
-        TEnvironmentSetup& Env;
-        const std::function<bool(IEventHandle&)> Predicate;
-        bool Hold = true;
-        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> Held;
-
-    public:
-        TEventHold(TEnvironmentSetup& env, std::function<bool(IEventHandle&)> predicate)
-            : Env(env)
-            , Predicate(std::move(predicate))
-        {}
-
-        bool Filter(ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            if (Hold && Predicate(*ev)) {
-                Held.emplace_back(nodeId, std::move(ev));
-                return false;
-            }
-            return true;
-        }
-
-        bool HasHeld() const {
-            return !Held.empty();
-        }
-
-        void WaitForHeld() {
-            for (ui32 i = 0; i < 120 && Held.empty(); ++i) {
-                Env.Sim(TDuration::Seconds(1));
-            }
-            UNIT_ASSERT(!Held.empty());
-        }
-
-        void Release() {
-            Hold = false;
-            for (auto& [nodeId, ev] : std::exchange(Held, {})) {
-                ResendEvent(Env, nodeId, std::move(ev));
-            }
-        }
-    };
-
-    // runtime has the only filter function, this one combines several filters
-    class TFilterChain {
-        using TFilter = std::function<bool(ui32, std::unique_ptr<IEventHandle>&)>;
-
-        TEnvironmentSetup& Env;
-        std::deque<TFilter> Filters;
-        std::deque<TEventHold> Holds;
-
-    public:
-        TFilterChain(TEnvironmentSetup& env)
-            : Env(env)
-        {
-            Env.Runtime->FilterFunction = [this](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-                for (auto& filter : Filters) {
-                    if (!filter(nodeId, ev)) {
-                        return false;
-                    }
-                }
-                return true;
-            };
-        }
-
-        ~TFilterChain() {
-            Env.Runtime->FilterFunction = {};
-        }
-
-        void Add(TFilter filter) {
-            Filters.push_back(std::move(filter));
-        }
-
-        TEventHold& AddHold(std::function<bool(IEventHandle&)> predicate) {
-            TEventHold& hold = Holds.emplace_back(Env, std::move(predicate));
-            Add([&hold](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) { return hold.Filter(nodeId, ev); });
-            return hold;
-        }
-    };
-
     // BlobDepot agent forwards assimilation requests to the proxy serving the physical part of the decommitted group,
     // which is the bridge proxy in case of bridge proxy group; remember it, as it is not reachable through service id
     void CaptureBridgeProxyBehindAgent(TFilterChain& chain, std::optional<TActorId>& res) {
@@ -188,10 +111,13 @@ namespace {
         return res;
     }
 
-    TEnvironmentSetup::TSettings MakeBridgedSettings() {
+    TEnvironmentSetup::TSettings MakeBridgedSettings(bool localLeases = false) {
         return {
             .NodeCount = 16,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .PrepareRuntime = [localLeases](TTestActorSystem& runtime) {
+                runtime.GetAppDataBridgeConfig().SetEnableLocalLeaseConfirmation(localLeases);
+            },
             .LocationGenerator = GetBridgedLocation,
             .SetupHive = true,
             .SelfManagementConfig = true,
@@ -515,6 +441,27 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
 
     Y_UNIT_TEST(CheckIntegrityUsesLateMappingAfterDone) {
         CheckIntegrityAfterDecommit(true);
+    }
+
+    // parts of the decommitted group stop getting blocks, so the group fence goes to every one of them first
+    Y_UNIT_TEST(DecommitFencesGroupFirst) {
+        TEnvironmentSetup env(MakeBridgedSettings(true));
+        TDataChecker checker(env);
+        const ui32 groupId = PrepareBridgedCluster(env, checker);
+        SetupSchemeCacheStub(env);
+        const auto parts = GetPileGroups(env, groupId);
+        TSet<ui32> fenced;
+        TFilterChain chain(env);
+        auto& fence = HoldGroupFence(chain, fenced, parts.at(1));
+        const auto response = DecommitGroup(env, groupId);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        fence.WaitForHeld();
+        env.Sim(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(fenced, TSet<ui32>(parts.begin(), parts.end()));
+        UNIT_ASSERT_EQUAL(GetDecommitStatus(env, groupId), NKikimrBlobStorage::TGroupDecommitStatus::PENDING);
+        fence.Release();
+        WaitForDecommitStatus(env, groupId, NKikimrBlobStorage::TGroupDecommitStatus::DONE);
+        checker.CheckAll();
     }
 
     // bridge proxy group with its own pile groups is decommitted as a whole, pile groups vanish along with their VDisks

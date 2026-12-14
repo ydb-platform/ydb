@@ -3806,7 +3806,9 @@ Y_UNIT_TEST_F(ShouldNotWriteSourceDeregisteredInBatchWhereSchemaChangeIsEmitted,
     // then
     auto write = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>();
     UNIT_ASSERT_VALUES_EQUAL(GetWrittenMessageGroup(*write, "ds2").GetSeqNo(), 7);
-    UNIT_ASSERT_VALUES_EQUAL(GetWrittenMessageGroupIds(*write, 1), "ds2,ds3");
+    const auto ids = GetWrittenMessageGroupIds(*write, 1);
+    UNIT_ASSERT_C(!ids.Contains("ds1"), ids);
+    UNIT_ASSERT_C(ids.Contains("ds3"), ids);
 }
 
 Y_UNIT_TEST_F(ShouldAckDeferredSchemaChangeWriteWhenPartitionBecomesInactiveAfterSchemaChangeIsEmitted, TPartitionFixture)

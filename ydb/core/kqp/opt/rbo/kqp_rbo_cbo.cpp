@@ -2,6 +2,8 @@
 #include "kqp_rbo_lookup_join.h"
 #include "kqp_rbo_utils.h"
 
+#include <utility>
+
 namespace {
 
 using namespace NYql;
@@ -92,24 +94,6 @@ bool IsSharedRelNode(const std::shared_ptr<IBaseOptimizerNode>& node) {
     }
     const auto& op = std::static_pointer_cast<TRBORelOptimizerNode>(node)->Op;
     return op->Kind == EOperator::Replicate;
-}
-
-// The key of the lookup cost of a target: the right join keys name the right relation and its columns
-TString MakeLookupCostKey(const TVector<TJoinColumn>& rightJoinKeys, EJoinKind joinKind) {
-    TVector<TString> keys;
-    keys.reserve(rightJoinKeys.size());
-
-    for (const auto& key : rightJoinKeys) {
-        keys.push_back(TStringBuilder() << key.RelName << '.' << key.AttributeName);
-    }
-    std::sort(keys.begin(), keys.end());
-
-    TStringBuilder result;
-    result << static_cast<ui32>(joinKind);
-    for (const auto& key : keys) {
-        result << ',' << key;
-    }
-    return result;
 }
 
 // costPerLeftRow is set when the target is chosen by cost
@@ -307,10 +291,15 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
             if (costBased && !IsLookupJoinRewritable(KqpCtx, leftJoinKeys, rightJoinKeys, joinKind)) {
                 return false;
             }
+            LastLookupCost.reset();
             std::optional<double> costPerLeftRow;
             const bool applicable = IsLookupJoinApplicable(left, right, leftJoinKeys, rightJoinKeys, joinKind, *this, Lineage, costPerLeftRow);
-            if (applicable && costPerLeftRow) {
-                LookupCostPerLeftRow[MakeLookupCostKey(rightJoinKeys, joinKind)] = *costPerLeftRow;
+            if (applicable && costPerLeftRow && !rightJoinKeys.empty()) {
+                LastLookupCost = TLookupCost{
+                    .RightRelation = rightJoinKeys.front().RelName,
+                    .JoinKind = joinKind,
+                    .CostPerLeftRow = *costPerLeftRow,
+                };
             }
             return applicable;
         }
@@ -356,13 +345,15 @@ TOptimizerStatistics TRBOProviderContext::ComputeJoinStats(
         return stats;
     }
 
-    // A hinted lookup join is not checked for applicability, so its target has no cost
-    const auto it = LookupCostPerLeftRow.find(MakeLookupCostKey(rightJoinKeys, joinKind));
-    if (it == LookupCostPerLeftRow.end()) {
+    // The cost of the target IsJoinApplicable just chose for this join. The keys here can differ from the keys of
+    // the check: they carry every predicate between the sides. A hinted lookup join is not checked, so it has none.
+    const auto lookupCost = std::exchange(LastLookupCost, std::nullopt);
+    if (!lookupCost || rightJoinKeys.empty() || lookupCost->RightRelation != rightJoinKeys.front().RelName
+        || lookupCost->JoinKind != joinKind) {
         return stats;
     }
 
-    stats.Cost = EstimateLookupJoinCost(*this, leftStats, rightStats, stats.Nrows, stats.ByteSize, it->second);
+    stats.Cost = EstimateLookupJoinCost(*this, leftStats, rightStats, stats.Nrows, stats.ByteSize, lookupCost->CostPerLeftRow);
     return stats;
 }
 }

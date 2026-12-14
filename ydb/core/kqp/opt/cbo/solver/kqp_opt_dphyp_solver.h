@@ -4,8 +4,12 @@
 #include "kqp_opt_join_tree_node.h"
 #include "bitset.h"
 
+#include <util/generic/hash.h>
 #include <util/generic/scope.h>
+#include <util/generic/utility.h>
 #include <util/generic/yexception.h>
+
+#include <optional>
 
 namespace NKikimr::NKqp {
 
@@ -95,39 +99,197 @@ private:
     ui32 CountCCRec(const TNodeSet&, const TNodeSet&, ui32, ui32);
 
 protected:
-    // The found edge of a csg-cmp pair with the conditions of every other inner edge between its sides added.
-    // The found edge alone can miss the keys that make the join a PK join, e.g. part.p_partkey = l_partkey
-    // instead of ps_partkey = l_partkey, ps_suppkey = l_suppkey. The keys are used to estimate the join only.
-    typename TJoinHypergraph<TNodeSet>::TEdge MakeCostEdge(
+    // The join keys to cost a csg-cmp pair with, by reference: the keys of the found edge, or a copy of them with the
+    // conditions of the other inner edges between the sides added. The keys are used to estimate the join only.
+    struct TCostKeys {
+        const TVector<TJoinColumn>& LeftJoinKeys;
+        const TVector<TJoinColumn>& RightJoinKeys;
+    };
+
+    // The found edge alone can miss the keys that make the join a PK join, e.g. part.p_partkey = l_partkey instead of
+    // ps_partkey = l_partkey, ps_suppkey = l_suppkey. The cost model reads the other keys only to find the PK of a side,
+    // which is the key of one relation of it (see KeyOwners). So a condition is added only if it brings a column of a
+    // key owner not seen yet: the PK test sees every key column with a condition across, while the transitive repeats
+    // of a dense graph and the columns no key can use are not copied. The keys stay valid until the next call.
+    TCostKeys MakeCostKeys(
         const TNodeSet& s1,
         const TNodeSet& s2,
-        const typename TJoinHypergraph<TNodeSet>::TEdge& edge
+        const typename TJoinHypergraph<TNodeSet>::TEdge& edge,
+        const TNodeSet& s1KeyOwners,
+        const TNodeSet& s2KeyOwners
     ) const {
-        auto costEdge = edge;
-        if (edge.JoinKind != EJoinKind::InnerJoin || edge.LeftAny || edge.RightAny) {
-            return costEdge;
+        const TCostKeys foundKeys{edge.LeftJoinKeys, edge.RightJoinKeys};
+        if (!IsCostKeyEdge(edge)) {
+            return foundKeys;
         }
+
+        const auto& edges = Graph_.GetEdges();
+        auto& index = GetCostEdgeIndex();
+        const size_t foundEdgeId = &edge - edges.data();
+        Y_ENSURE(foundEdgeId < edges.size(), "the found edge must belong to the graph");
 
         const bool leftIsS1 = IsSubset(edge.Left, s1);
         const TNodeSet& lhs = leftIsS1 ? s1 : s2;
         const TNodeSet& rhs = leftIsS1 ? s2 : s1;
-        for (const auto& other : Graph_.GetEdges()) {
-            if (other.JoinKind != EJoinKind::InnerJoin || other.LeftAny || other.RightAny || !other.Bridges(lhs, rhs)) {
+        const TNodeSet& lhsKeyOwners = leftIsS1 ? s1KeyOwners : s2KeyOwners;
+        const TNodeSet& rhsKeyOwners = leftIsS1 ? s2KeyOwners : s1KeyOwners;
+        if (lhsKeyOwners.none() && rhsKeyOwners.none()) {
+            return foundKeys;
+        }
+
+        index.NextStamp();
+        for (const auto& [leftId, rightId] : index.KeyIds[foundEdgeId]) {
+            index.Mark(leftId, rightId);
+        }
+        ExtraCostKeys_.clear();
+        for (size_t node = 0; node < NNodes_; ++node) {
+            if (!lhs[node]) {
                 continue;
             }
-            for (size_t i = 0; i < other.LeftJoinKeys.size(); ++i) {
-                bool present = false;
-                for (size_t j = 0; j < costEdge.LeftJoinKeys.size() && !present; ++j) {
-                    present = costEdge.LeftJoinKeys[j] == other.LeftJoinKeys[i] && costEdge.RightJoinKeys[j] == other.RightJoinKeys[i];
+            for (const ui32 edgeId : index.EdgesByFirstLeftNode[node]) {
+                if (edgeId == foundEdgeId || !edges[edgeId].Bridges(lhs, rhs)) {
+                    continue;
                 }
-                if (!present) {
-                    costEdge.LeftJoinKeys.push_back(other.LeftJoinKeys[i]);
-                    costEdge.RightJoinKeys.push_back(other.RightJoinKeys[i]);
+                const auto& keyIds = index.KeyIds[edgeId];
+                for (ui32 i = 0; i < keyIds.size(); ++i) {
+                    const auto [leftId, rightId] = keyIds[i];
+                    if (index.IsNewKeyColumn(leftId, index.LeftSeen, lhsKeyOwners)
+                        || index.IsNewKeyColumn(rightId, index.RightSeen, rhsKeyOwners)) {
+                        index.Mark(leftId, rightId);
+                        ExtraCostKeys_.emplace_back(edgeId, i);
+                    }
                 }
             }
         }
-        return costEdge;
+        if (ExtraCostKeys_.empty()) {
+            return foundKeys;
+        }
+
+        // assign() reuses the capacity of the buffers, the copies are the only allocations left
+        CostLeftKeys_.assign(edge.LeftJoinKeys.begin(), edge.LeftJoinKeys.end());
+        CostRightKeys_.assign(edge.RightJoinKeys.begin(), edge.RightJoinKeys.end());
+        for (const auto& [edgeId, i] : ExtraCostKeys_) {
+            CostLeftKeys_.push_back(edges[edgeId].LeftJoinKeys[i]);
+            CostRightKeys_.push_back(edges[edgeId].RightJoinKeys[i]);
+        }
+        return {CostLeftKeys_, CostRightKeys_};
     }
+
+    // The key of a base relation is named by bare column names. Binding it to the relation lets the PK test of a
+    // join it reaches ignore a column of the same name from another relation. The copy keeps a shared key intact.
+    static void BindKeyColumnsToRelation(IBaseOptimizerNode& relation) {
+        auto& keyColumns = relation.Stats.KeyColumns;
+        if (!keyColumns || !keyColumns->Relation.empty()) {
+            return;
+        }
+        const auto labels = relation.Labels();
+        if (labels.size() != 1) {
+            return;
+        }
+        auto bound = MakeIntrusive<TOptimizerStatistics::TKeyColumns>(keyColumns->Data);
+        bound->Relation = labels.front();
+        keyColumns = std::move(bound);
+    }
+
+    static bool IsCostKeyEdge(const typename TJoinHypergraph<TNodeSet>::TEdge& edge) {
+        return edge.JoinKind == EJoinKind::InnerJoin && !edge.LeftAny && !edge.RightAny;
+    }
+
+    // The relations whose key can be the key of a plan for the side: the relation the key is bound to, every relation of
+    // the side if the binding is unknown, none if the plan has no key
+    TNodeSet KeyOwners(const TOptimizerStatistics& stats, const TNodeSet& side) const {
+        TNodeSet owners;
+        if (!stats.KeyColumns) {
+            return owners;
+        }
+        const auto& index = GetCostEdgeIndex();
+        const auto it = index.NodeByLabel.find(stats.KeyColumns->Relation);
+        if (it == index.NodeByLabel.end() || !side[it->second]) {
+            return side;
+        }
+        owners[it->second] = 1;
+        return owners;
+    }
+
+    // Built once per graph for MakeCostKeys: the inner edges by the first node of their left side, and every
+    // join key as a column id, so that a split compares integers instead of strings
+    struct TCostEdgeIndex {
+        TVector<TVector<ui32>> EdgesByFirstLeftNode;
+        TVector<TVector<std::pair<ui32, ui32>>> KeyIds;  // by edge id, the column ids of its key pairs
+        THashMap<TString, ui32> NodeByLabel;
+        TVector<ui32> ColumnNode;  // by column id, the node of its relation, or Max<ui32>() if no node has its label
+        // The stamp of the split that last saw a column on the left or the right side, by column id
+        TVector<ui32> LeftSeen;
+        TVector<ui32> RightSeen;
+        ui32 Stamp = 0;
+
+        void NextStamp() {
+            if (++Stamp == 0) {
+                std::fill(LeftSeen.begin(), LeftSeen.end(), 0);
+                std::fill(RightSeen.begin(), RightSeen.end(), 0);
+                Stamp = 1;
+            }
+        }
+
+        void Mark(ui32 leftId, ui32 rightId) {
+            LeftSeen[leftId] = Stamp;
+            RightSeen[rightId] = Stamp;
+        }
+
+        // A column of a key owner of its side (or of an unknown relation) not seen in the current split yet
+        bool IsNewKeyColumn(ui32 columnId, const TVector<ui32>& seen, const TNodeSet& keyOwners) const {
+            const ui32 node = ColumnNode[columnId];
+            return seen[columnId] != Stamp && (node == Max<ui32>() || keyOwners[node]);
+        }
+    };
+
+    TCostEdgeIndex& GetCostEdgeIndex() const {
+        if (CostEdgeIndex_) {
+            return *CostEdgeIndex_;
+        }
+
+        auto& index = CostEdgeIndex_.emplace();
+        THashMap<std::pair<TString, TString>, ui32> columnIds;
+        const auto columnId = [&](const TJoinColumn& column) {
+            return columnIds.emplace(std::make_pair(column.RelName, column.AttributeName), columnIds.size()).first->second;
+        };
+
+        const auto& nodes = Graph_.GetNodes();
+        for (size_t node = 0; node < NNodes_; ++node) {
+            for (const auto& label : nodes[node].RelationOptimizerNode->Labels()) {
+                index.NodeByLabel.emplace(label, node);
+            }
+        }
+
+        const auto& edges = Graph_.GetEdges();
+        index.EdgesByFirstLeftNode.resize(NNodes_);
+        index.KeyIds.resize(edges.size());
+        for (size_t edgeId = 0; edgeId < edges.size(); ++edgeId) {
+            const auto& edge = edges[edgeId];
+            if (!IsCostKeyEdge(edge)) {
+                continue;
+            }
+            for (size_t i = 0; i < edge.LeftJoinKeys.size(); ++i) {
+                index.KeyIds[edgeId].emplace_back(columnId(edge.LeftJoinKeys[i]), columnId(edge.RightJoinKeys[i]));
+            }
+            index.EdgesByFirstLeftNode[GetLowestSetBit(edge.Left)].push_back(edgeId);
+        }
+        index.LeftSeen.assign(columnIds.size(), 0);
+        index.RightSeen.assign(columnIds.size(), 0);
+        index.ColumnNode.assign(columnIds.size(), Max<ui32>());
+        for (const auto& [column, id] : columnIds) {
+            if (const auto it = index.NodeByLabel.find(column.first); it != index.NodeByLabel.end()) {
+                index.ColumnNode[id] = it->second;
+            }
+        }
+        return index;
+    }
+
+    // Filled on the first split that needs it: the graph does not change during the search
+    mutable std::optional<TCostEdgeIndex> CostEdgeIndex_;
+    mutable TVector<std::pair<ui32, ui32>> ExtraCostKeys_;  // edge id, key index
+    mutable TVector<TJoinColumn> CostLeftKeys_;
+    mutable TVector<TJoinColumn> CostRightKeys_;
 
     TJoinHypergraph<TNodeSet>& Graph_;
     size_t NNodes_;
@@ -281,10 +443,12 @@ public:
     THashMap<TNodeSet, std::vector<std::shared_ptr<IBaseOptimizerNode>>, std::hash<TNodeSet>> DpTable_;
     TOrderingsStateMachine& OrderingsFSM;
 
-    // Keys of every edge between the sides of the pair being emitted (see MakeCostEdge), used only to estimate its joins
-    const typename TJoinHypergraph<TNodeSet>::TEdge* CostEdge_ = nullptr;
-    const typename TJoinHypergraph<TNodeSet>::TEdge& CostKeys(const typename TJoinHypergraph<TNodeSet>::TEdge& edge) const {
-        return CostEdge_ ? *CostEdge_ : edge;
+    using TCostKeys = typename TDPHypSolverBase<TNodeSet, TDPHypSolverShuffleElimination<TNodeSet>>::TCostKeys;
+
+    // The keys to cost the pair being emitted with (see MakeCostKeys), used only to estimate its joins
+    std::optional<TCostKeys> CostKeys_;
+    TCostKeys CostKeys(const typename TJoinHypergraph<TNodeSet>::TEdge& edge) const {
+        return CostKeys_ ? *CostKeys_ : TCostKeys{edge.LeftJoinKeys, edge.RightJoinKeys};
     }
 };
 
@@ -367,7 +531,8 @@ private:
     auto maybeBytesHint = this->BytesHintsTable_.contains(joined) ? this->BytesHintsTable_[joined] : nullptr;
     auto maybeJoinAlgoHint = this->JoinAlgoHintsTable_.contains(joined) ? this->JoinAlgoHintsTable_[joined] : nullptr;
 
-    const auto costEdge = this->MakeCostEdge(s1, s2, *csgCmpEdge);
+    const auto costKeys = this->MakeCostKeys(s1, s2, *csgCmpEdge,
+        this->KeyOwners(DpTable_.at(s1)->Stats, s1), this->KeyOwners(DpTable_.at(s2)->Stats, s2));
     auto bestJoin = PickBestJoin(
         leftNodes,
         rightNodes,
@@ -375,8 +540,8 @@ private:
         csgCmpEdge->IsCommutative,
         csgCmpEdge->LeftJoinKeys,
         csgCmpEdge->RightJoinKeys,
-        costEdge.LeftJoinKeys,
-        costEdge.RightJoinKeys,
+        costKeys.LeftJoinKeys,
+        costKeys.RightJoinKeys,
         this->Pctx_,
         maybeCardHint,
         maybeBytesHint,
@@ -592,6 +757,7 @@ template<typename TNodeSet,  typename TDerived> std::shared_ptr<TJoinOptimizerNo
         TNodeSet s{};
         s[i] = 1;
 
+        BindKeyColumnsToRelation(*nodes[i].RelationOptimizerNode);
         Derived.InitDpEntry(s, nodes[i].RelationOptimizerNode);
 
         if (CardHintsTable_.contains(s)){
@@ -1159,9 +1325,15 @@ template<typename TNodeSet> void TDPHypSolverShuffleElimination<TNodeSet>::EmitC
     auto maybeBytesHint = this->BytesHintsTable_.contains(joined) ? this->BytesHintsTable_[joined] : nullptr;
     auto maybeJoinAlgoHint = this->JoinAlgoHintsTable_.contains(joined) ? this->JoinAlgoHintsTable_[joined] : nullptr;
 
-    const auto costEdge = this->MakeCostEdge(s1, s2, *csgCmpEdge);
-    CostEdge_ = &costEdge;
-    Y_DEFER { CostEdge_ = nullptr; };  // also on a timeout exception, costEdge dies with this frame
+    const auto keyOwners = [this](const TNodeSet& side) {
+        TNodeSet owners;
+        for (const auto& node : DpTable_.at(side)) {
+            owners |= this->KeyOwners(node->Stats, side);
+        }
+        return owners;
+    };
+    CostKeys_.emplace(this->MakeCostKeys(s1, s2, *csgCmpEdge, keyOwners(s1), keyOwners(s2)));
+    Y_DEFER { CostKeys_.reset(); };  // also on a timeout exception, the next pair overwrites the buffers
 
     for (const auto& leftNode: *leftNodes) {
         for (const auto& rightNode: *rightNodes) {

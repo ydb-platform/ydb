@@ -8,6 +8,9 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <algorithm>
+#include <tuple>
+
 namespace NKikimr::NKqp::NOpt {
 
 using namespace NYql;
@@ -364,13 +367,33 @@ bool IsPKJoin(const TOptimizerStatistics& stats, const TVector<TJoinColumn>& joi
         return false;
     }
 
+    // Keys name bare columns: a key bound to its relation needs the columns of that relation, not a namesake
+    const auto& relation = stats.KeyColumns->Relation;
     for (const auto& name : stats.KeyColumns->Data) {
-        if (std::find_if(joinKeys.begin(), joinKeys.end(),
-                         [&](const TJoinColumn& c) { return c.AttributeName == name; }) == joinKeys.end()) {
+        if (std::find_if(joinKeys.begin(), joinKeys.end(), [&](const TJoinColumn& c) {
+                return c.AttributeName == name && (relation.empty() || c.RelName == relation);
+            }) == joinKeys.end()) {
             return false;
         }
     }
     return true;
+}
+
+// Join keys can name one column several times, e.g. C.id in A.id = C.id and B.id = C.id of a transitive closure
+ui32 CountDistinctColumns(const TVector<TJoinColumn>& columns) {
+    const auto less = [](const TJoinColumn* a, const TJoinColumn* b) {
+        return std::tie(a->RelName, a->AttributeName) < std::tie(b->RelName, b->AttributeName);
+    };
+    const auto equal = [](const TJoinColumn* a, const TJoinColumn* b) {
+        return a->RelName == b->RelName && a->AttributeName == b->AttributeName;
+    };
+    TVector<const TJoinColumn*> sorted;
+    sorted.reserve(columns.size());
+    for (const auto& column : columns) {
+        sorted.push_back(&column);
+    }
+    std::sort(sorted.begin(), sorted.end(), less);
+    return std::unique(sorted.begin(), sorted.end(), equal) - sorted.begin();
 }
 
 const TMultiColumnStatistics* FindJoinKeyTupleStats(const TOptimizerStatistics& stats, const TVector<TJoinColumn>& joinKeys) {
@@ -532,9 +555,9 @@ double TKqpProviderContext::ComputeBothSidesByteSize(
     double lhsRowBytes = leftStats.Nrows ? (leftStats.ByteSize / std::max(leftStats.Nrows, 1.0)) : 0.0;
     double rhsRowBytes = rightStats.Nrows ? (rightStats.ByteSize / std::max(rightStats.Nrows, 1.0)) : 0.0;
 
-    /* columns with duplicate names are removed */
+    /* columns with duplicate names are removed, at most every column of the right side */
     double rhsColBytes = rightStats.Ncols ? (rhsRowBytes / std::max<double>(rightStats.Ncols, 1.0)) : 0.0;
-    double duplicateWidth = commonRightJoinKeys * rhsColBytes;
+    double duplicateWidth = std::min<double>(commonRightJoinKeys, std::max(rightStats.Ncols, 0)) * rhsColBytes;
 
     double rowWidth = CONSTS_BYTESIZE_MULT * std::max(0.0, lhsRowBytes + rhsRowBytes - duplicateWidth);
     return rowWidth * newCardinality;
@@ -572,9 +595,9 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
     double newByteSize{};
     double selectivity = 1.0;
 
-    /* only columns used within a given query */
-    ui32 commonJoinKeys = rightJoinKeys.size();
-    ui32 newNCols = std::max<ui32>(0, leftStats.Ncols + rightStats.Ncols - commonJoinKeys);
+    /* only columns used within a given query; a right column is dropped once however many keys name it */
+    const ui32 commonJoinKeys = CountDistinctColumns(rightJoinKeys);
+    int newNCols = std::max(0, leftStats.Ncols + rightStats.Ncols - static_cast<int>(commonJoinKeys));
 
     bool isAntiOrSemiJoin = (joinKind == EJoinKind::LeftSemi || joinKind == EJoinKind::RightSemi || joinKind == EJoinKind::LeftOnly || joinKind == EJoinKind::RightOnly);
     bool isCrossJoin = (joinKind == EJoinKind::Cross);

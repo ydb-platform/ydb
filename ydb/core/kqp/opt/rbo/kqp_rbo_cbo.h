@@ -3,6 +3,8 @@
 #include "kqp_operator.h"
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
 
+#include <optional>
+
 namespace NKikimr::NKqp {
 
 // A CBO column is named by its decimal ID, as in expression members, and
@@ -91,8 +93,13 @@ struct TRBOProviderContext : public TKqpProviderContext {
     NYql::TTypeAnnotationContext* TypeCtx;
 
 private:
-    // The cost per left row of the target IsJoinApplicable chose, by the right join keys and the join kind. The solver
-    // computes the stats of a join right after checking it is applicable, and the target does not depend on the left side.
-    THashMap<TString, double> LookupCostPerLeftRow;
+    // The cost per left row of the target the last lookup join IsJoinApplicable accepted chose. The solver computes the
+    // stats of a join right after checking it is applicable, so ComputeJoinStats takes it (mutable: it is const there).
+    struct TLookupCost {
+        TString RightRelation;
+        EJoinKind JoinKind;
+        double CostPerLeftRow;
+    };
+    mutable std::optional<TLookupCost> LastLookupCost;
 };
 }

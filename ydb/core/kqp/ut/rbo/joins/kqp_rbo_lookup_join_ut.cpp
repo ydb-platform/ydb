@@ -1049,6 +1049,44 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         }
     }
 
+    // a.rid = b.rid and b.rid = r.id imply a.rid = r.id, so the cost keys of {a,b} x {r} name r.id twice while the
+    // applicability check of the lookup join sees it once. The lookup must still be costed by its probes: 100000 left
+    // rows probing r cost more than reading r, so no lookup join is chosen.
+    Y_UNIT_TEST(LookupJoinCostWithTransitiveKeys) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
+        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schemeResult = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/a` (id Int64 NOT NULL, rid Int64, PRIMARY KEY (id));
+            CREATE TABLE `/Root/b` (rid Int64 NOT NULL, v Int64, PRIMARY KEY (rid));
+            CREATE TABLE `/Root/r` (id Int64 NOT NULL, w Int64, PRIMARY KEY (id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        const TString query = R"(
+            PRAGMA ydb.OptimizerHints = 'Rows(a # 100000) Bytes(a # 2400000) Rows(b # 100000) Bytes(b # 2400000) Rows(r # 1000000) Bytes(r # 16000000)';
+            SELECT a.id, r.w
+            FROM `/Root/a` AS a
+            JOIN `/Root/b` AS b ON a.rid = b.rid
+            JOIN `/Root/r` AS r ON b.rid = r.id;
+        )";
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        const auto plan = TString{*explained.GetStats()->GetPlan()};
+        const auto ast = TString{*explained.GetStats()->GetAst()};
+        PrintPlan(plan, false);
+        UNIT_ASSERT_C(!plan.Contains("Join (Lookup)") && !ast.Contains("KqpIndexLookupJoin"), plan << "\n" << ast);
+    }
+
     // From level 4 on the CBO chooses a lookup join only where the rewrite rule builds one. A lookup join the rewrite rule
     // gives up on runs as a shuffle join, which the CBO did not cost: a right side filter the lookup can not apply, a join
     // kind without lookup joins, IS NOT DISTINCT FROM keys, stream lookup joins off. Two join keys on one right column are

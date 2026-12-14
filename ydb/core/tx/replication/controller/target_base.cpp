@@ -344,6 +344,10 @@ void TTargetBase::Shutdown(const TActorContext& ctx) {
     }
 }
 
+void TTargetBase::ResetWorkerRegistar() {
+    Reset(WorkerRegistar);
+}
+
 void TTargetBase::Reset(TActorId& id) {
     if (auto actorId = std::exchange(id, {})) {
         TlsActivationContext->AsActorContext().Send(actorId, new TEvents::TEvPoison());

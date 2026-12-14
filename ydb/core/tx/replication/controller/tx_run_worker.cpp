@@ -217,6 +217,7 @@ public:
             return true;
         }
         if (!Self->CanRunTargetWorkers(key.first, key.second)) {
+            replication->FindTarget(key.second)->ResetWorkerRegistar();
             return true;
         }
 

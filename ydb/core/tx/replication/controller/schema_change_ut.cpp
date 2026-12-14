@@ -3701,6 +3701,63 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         }), "Worker set was not completed after the worker was registered again");
     }
 
+    Y_UNIT_TEST(ShouldCompleteWorkerSetWhenDeferredPauseRecoversReplicationAfterRejectedCompletion) {
+        // given
+        TTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 2);
+        const auto workers = AttachWorkersOfTwoTargets(env, info);
+        const auto barrierWorker = workers.first;
+        const auto rejectedWorker = workers.second;
+        RequestPause(env, info, 706);
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT(stop);
+            SendWorkerStopped(env, info.ControllerId, TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        WaitForPaused(env, info);
+        const auto controller = InstallControllerGate(env, info.ControllerId,
+            [targetId = rejectedWorker.TargetId()](THolder<IActor> actor, TActorId notify) {
+                return new TCompleteWorkerSetGate(std::move(actor), targetId, notify);
+            });
+        RequestStandBy(env, info, 707);
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30)));
+        }
+        const auto blocked = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(blocked);
+        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Tag, TCompleteWorkerSetGate::Blocked);
+        AttachWorkers(env, info.ControllerId, {barrierWorker, rejectedWorker});
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, barrierWorker);
+        }, 300));
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, schema));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30)));
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, schema, true));
+        const auto applied = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(applied && applied->Get()->Record.GetApplied());
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(barrierWorker,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "reader failed"));
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
+        env.SendAsync(controller, new TEvents::TEvWakeup(TCompleteWorkerSetGate::Release));
+        const auto released = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(released);
+        UNIT_ASSERT_VALUES_EQUAL(released->Get()->Tag, TCompleteWorkerSetGate::Released);
+        DescribeReplication(env, info);
+        UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, rejectedWorker));
+
+        // when
+        RequestPause(env, info, 708);
+
+        // then
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, rejectedWorker);
+        }, 300), "A worker set rejected during Error was not registered again after the replication recovered");
+    }
+
     Y_UNIT_TEST(DoneAfterDestinationNameConflict) {
         for (const auto status : {NKikimrScheme::StatusPathDoesNotExist,
                 NKikimrScheme::StatusSuccess, NKikimrScheme::StatusSchemeError}) {

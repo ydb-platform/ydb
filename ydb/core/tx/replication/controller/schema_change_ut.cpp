@@ -88,6 +88,15 @@ NKikimrReplication::TSchemaChange MakeSyncIndexSchemaChange() {
     return schema;
 }
 
+NKikimrReplication::TSchemaChange MakeVectorIndexSchemaChange() {
+    auto schema = MakeSchemaChange(100, 10, 2, false);
+    auto& index = *schema.MutableIndexes()->AddItems();
+    index.SetName("by_vector");
+    index.SetType("GlobalVectorKmeansTree");
+    index.AddIndexColumns("value");
+    return schema;
+}
+
 void AddSyncIndex(NYdb::NTable::TSession& session, const TString& table, const TString& index) {
     const auto result = session.ExecuteSchemeQuery(TStringBuilder()
         << "ALTER TABLE `" << table << "` ADD INDEX " << index << " GLOBAL SYNC ON (value);").GetValueSync();
@@ -1071,6 +1080,26 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
             UNIT_ASSERT_VALUES_EQUAL(desc.GetState().HasPaused(), !expectedInitialScan);
             UNIT_ASSERT_VALUES_EQUAL(desc.GetState().HasStandBy(), expectedInitialScan);
         }
+    }
+
+    Y_UNIT_TEST(ShouldWarnAboutSourceAsyncIndexWhenAsyncIndexReplicationDisabled) {
+        // given
+        NTestHelpers::TFeatureFlags flags;
+        flags.SetEnableAsyncIndexReplication(false);
+        TTestEnv env(flags, true, NTestHelpers::ERuntimeMode::Simulated);
+
+        // when
+        const auto info = StartReplication(env, 1, "root@builtin", false, true, NKikimrSchemeOp::EIndexTypeGlobalAsync);
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+
+        // then
+        const auto description = DescribeReplication(env, info);
+        const auto& record = description->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(record.TargetsSize(), 1, record.ShortDebugString());
+        const auto& target = record.GetTargets(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, target.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(target.GetIssues(0).severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+        UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "by_value");
     }
 }
 
@@ -3562,6 +3591,102 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT_C(result, "Controller dropped the schema change report");
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(result->Get()->Record.GetWorker()), worker);
+    }
+
+    Y_UNIT_TEST(ShouldWarnAboutSourceIndexWhenDestinationDoesNotReplicateIt) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, MakeVectorIndexSchemaChange()));
+
+        // then
+        const auto released = env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(
+            env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(released, "Controller did not release the worker");
+        const auto description = DescribeReplication(env, info);
+        const auto& record = description->Get()->Record;
+        UNIT_ASSERT_C(record.GetState().HasStandBy(), record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetTargets(0).IssuesSize(), 1, record.ShortDebugString());
+        const auto& issue = record.GetTargets(0).GetIssues(0);
+        UNIT_ASSERT_VALUES_EQUAL(issue.severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+        UNIT_ASSERT_STRING_CONTAINS(issue.message(), "by_vector");
+    }
+
+    Y_UNIT_TEST(ShouldKeepSourceIndexWarningWhenControllerRestarts) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto schema = MakeVectorIndexSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, info.ControllerId, worker, schema);
+
+        // when
+        RestartController(env, info.ControllerId);
+
+        // then
+        const auto description = DescribeReplication(env, info);
+        const auto& target = description->Get()->Record.GetTargets(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, target.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "by_vector");
+    }
+
+    Y_UNIT_TEST(ShouldKeepSourceIndexWarningWhenSchemaChangeHasNoIndexMetadata) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto withIndex = MakeVectorIndexSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, withIndex));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, info.ControllerId, worker, withIndex);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, info)->Get()->Record.GetTargets(0).IssuesSize(), 1);
+        const auto withoutIndexMetadata = MakeSchemaChange(200, 20, 3, false);
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, withoutIndexMetadata));
+
+        // then
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        const auto description = DescribeReplication(env, info);
+        const auto& target = description->Get()->Record.GetTargets(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, target.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "by_vector");
+    }
+
+    Y_UNIT_TEST(ShouldClearSourceIndexWarningWhenSchemaChangeNoLongerListsIndex) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto withIndex = MakeVectorIndexSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, withIndex));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, info.ControllerId, worker, withIndex);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, info)->Get()->Record.GetTargets(0).IssuesSize(), 1);
+        auto withoutIndex = MakeSchemaChange(200, 20, 3, false);
+        withoutIndex.MutableIndexes();
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, withoutIndex));
+
+        // then
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        const auto description = DescribeReplication(env, info);
+        UNIT_ASSERT_VALUES_EQUAL_C(description->Get()->Record.GetTargets(0).IssuesSize(), 0,
+            description->Get()->Record.ShortDebugString());
     }
 
     Y_UNIT_TEST(ReportsAddedIndexesThatAreNotFollowed) {

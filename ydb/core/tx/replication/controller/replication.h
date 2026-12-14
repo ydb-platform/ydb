@@ -119,6 +119,9 @@ public:
         virtual const TString& GetIssue() const = 0;
         virtual void SetIssue(const TString& value) = 0;
 
+        virtual const TVector<TString>& GetNotReplicatedIndexes() const = 0;
+        virtual void SetNotReplicatedIndexes(const TVector<TString>& value) = 0;
+
         virtual void AddWorker(ui64 id) = 0;
         virtual void RemoveWorker(ui64 id) = 0;
         virtual TVector<ui64> GetWorkers() const = 0;

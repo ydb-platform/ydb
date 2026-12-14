@@ -197,6 +197,14 @@ void TTargetBase::SetIssue(const TString& value) {
     TruncatedIssue(Issue);
 }
 
+const TVector<TString>& TTargetBase::GetNotReplicatedIndexes() const {
+    return NotReplicatedIndexes;
+}
+
+void TTargetBase::SetNotReplicatedIndexes(const TVector<TString>& value) {
+    NotReplicatedIndexes = value;
+}
+
 void TTargetBase::AddWorker(ui64 id) {
     if (Workers.try_emplace(id).second) {
         TLagProvider::AddPendingLag(id);

@@ -967,6 +967,21 @@ class YdbTopicWorkload(WorkloadBase):
         # Удаляем тестовый топик
         self._cleanup_test_topic(topic_name)
 
+    def run_with_shared_duration(self):
+        scenarios = self.get_workload_thread_funcs()
+        original_duration = self.duration
+        deadline = time.monotonic() + int(original_duration)
+        try:
+            for i, scenario in enumerate(scenarios):
+                # Include time spent in setup, draining and validation when
+                # budgeting the remaining scenarios on this host.
+                remaining = deadline - time.monotonic()
+                self.duration = str(max(1, int(remaining / (len(scenarios) - i))))
+                logger.info("Starting %s with %s seconds of load", scenario.__name__, self.duration)
+                scenario()
+        finally:
+            self.duration = original_duration
+
     def get_workload_thread_funcs(self):
         tests = [
             self.__loop,

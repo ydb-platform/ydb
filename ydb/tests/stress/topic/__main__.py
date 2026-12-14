@@ -73,8 +73,10 @@ if __name__ == '__main__':
         chunk_index=args.chunk_index,
         chunk_size=args.chunk_size
     )
-    if args.worker_cli:
+    if not args.worker_cli:
+        run_attempt(workload)
+    elif args.chunk_index is None or args.chunk_size is None:
+        workload.run_with_shared_duration()
+    else:
         workload.start()
         workload.join()
-    else:
-        run_attempt(workload)

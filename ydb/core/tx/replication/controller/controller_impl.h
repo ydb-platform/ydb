@@ -462,6 +462,8 @@ private:
 
     THashSet<ui64> DeferredAlters;
     THashSet<TWorkerId> BootQueue;
+    // Why the last boot pass held back a queued worker.
+    THashMap<TWorkerId, TStringBuf> BootSkipReasons;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;
     THashSet<TWorkerId> RemoveQueue;
     TPartitionSplitMergeTransitions SplitMergeTransitions;

@@ -335,6 +335,14 @@ class TController::TTxIndexBuild: public TTxBase {
                 // ROW: every partition is past its first heartbeat, so the scan is applied.
                 // JOINING here was left by a controller that predates ROW index builds.
                 if (build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING) {
+                    // Without a GLOBAL replication nothing commits the write txs of that join.
+                    const bool hasGlobal = AnyOf(Self->Replications, [](const auto& item) {
+                        return item.second->GetConfig().GetConsistencySettings().HasGlobal();
+                    });
+                    if (build.GetPhase() == TBuild::JOINING && !hasGlobal) {
+                        Self->GlobalWriteTxs.DropIndexJoin(TRowVersion::FromProto(build.GetJoinVersion()), Self->CommittingTxId);
+                        Self->SaveGlobalWriteTxs(db);
+                    }
                     build.ClearJoinVersion();
                     build.ClearAssignments();
                     build.SetPhase(TBuild::MAKING_READY);

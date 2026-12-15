@@ -280,6 +280,9 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
     if (worker->second.HasSession()) {
         return "already assigned";
     }
+    if (const auto* reason = BootSkipReasons.FindPtr(id)) {
+        return *reason;
+    }
 
     // Inspect the same prerequisites as ProcessBootQueue without choosing a node.
     const auto replication = Find(id.ReplicationId());

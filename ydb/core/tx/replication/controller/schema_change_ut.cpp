@@ -6661,15 +6661,35 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         WaitForAppliedSchemaBarrier(env, info.ControllerId, env.Base);
         env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::FILLING);
 
-        // A controller that predates ROW index builds takes the GLOBAL path and persists a join.
+        // A controller that predates ROW index builds takes the GLOBAL path and persists a join
+        // with its write tx and one opened after it.
         auto build = ReadIndexBuild(env, info.ControllerId, worker);
         build.SetPhase(NKikimrReplication::TIndexBuildState::JOINING);
         TRowVersion(300, 0).ToProto(build.MutableJoinVersion());
         WriteIndexBuild(env, info.ControllerId, worker, build);
+        const auto txIdQuery = [](ui64 step) {
+            return Sprintf(R"((
+                (let key '('('VersionStep (Uint64 '%lu)) '('VersionTxId (Uint64 '0))))
+                (return (AsList (SetResult 'Row (SelectRow 'TxIds key '('WriteTxId)))))
+            ))", step);
+        };
+        const auto hasTxId = [&](ui64 step) {
+            const auto result = ReadControllerQuery(env.GetRuntime(), info.ControllerId, txIdQuery(step));
+            return result.GetValue().GetStruct(0).GetOptional().HasOptional();
+        };
+        for (const ui64 step : {300, 400}) {
+            NKikimrMiniKQL::TResult result;
+            UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), info.ControllerId, Sprintf(R"((
+                (let key '('('VersionStep (Uint64 '%lu)) '('VersionTxId (Uint64 '0))))
+                (let row '('('WriteTxId (Uint64 '%lu)) '('FromVersionStep (Uint64 '%lu)) '('FromVersionTxId (Uint64 '0))))
+                (return (AsList (UpdateRow 'TxIds key row)))
+            ))", step, 900000 + step, step), result), NKikimrProto::OK);
+        }
         RestartController(env, info.ControllerId);
         AttachWorkers(env, info.ControllerId, {env.Base, worker});
         env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::JOINING);
         env.AssertIndexWriteOnly();
+        UNIT_ASSERT(hasTxId(300) && hasTxId(400));
 
         env.ReportProgress(worker, 1, TRowVersion(200, 8));
         UNIT_ASSERT_C(WaitFor([&] {
@@ -6678,6 +6698,10 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
             .GetTable().GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateReady);
         UNIT_ASSERT(!ReadIndexBuild(env, info.ControllerId, worker).HasJoinVersion());
+        UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+
+        RestartController(env, info.ControllerId);
+        UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
     }
 
     Y_UNIT_TEST(RowSyncIndexFillSurvivesControllerRestart) {
@@ -6711,13 +6735,13 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         AttachWorkers(env, info.ControllerId, {env.Base}, false);
         env.AddSourceIndex();
         env.ReportSchemaChange();
-        // The controller has tried to boot the worker and held it back for the older service.
+        // A boot pass has held the worker back for the older service.
         UNIT_ASSERT(WaitFor([&] {
             NActorsProto::TRemoteHttpInfo request;
             request.SetMethod(HTTP_METHOD_GET);
             request.SetPath("/app");
             return env.Send<NMon::TEvRemoteHttpInfoRes>(info.ControllerId, new NMon::TEvRemoteHttpInfo(std::move(request)))
-                ->Get()->Html.Contains("waiting for ROW index heartbeat support");
+                ->Get()->Html.Contains("skipped: waiting for ROW index heartbeat support");
         }, 600));
         env.GetRuntime().Send(new IEventHandle(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()));
         TAutoPtr<IEventHandle> handle;

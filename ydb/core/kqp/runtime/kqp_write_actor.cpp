@@ -4747,6 +4747,10 @@ public:
             return std::nullopt;
         }
 
+        if (settings.TransactionSettings.CollectAffectedRows) {
+            AffectedRowsTargets.insert(settings.TablePath);
+        }
+
         return token;
     }
 
@@ -6771,6 +6775,16 @@ public:
         });
         TKqpTableWriterStatistics::AddLockStats(&result, LocksBrokenAsBreaker, LocksBrokenAsVictim, BreakerQuerySpanIds,
                                                 DeferredBreakerQuerySpanIds, DeferredBreakerNodeIds);
+        // An empty DML input can finish without any shard request that reports a table access.
+        if (!AffectedRowsTargets.empty()) {
+            for (const auto& table : result.GetTables()) {
+                AffectedRowsTargets.erase(table.GetTablePath());
+            }
+            for (const auto& path : AffectedRowsTargets) {
+                result.AddTables()->SetTablePath(path);
+            }
+            AffectedRowsTargets.clear();
+        }
         return result;
     }
 
@@ -6863,6 +6877,8 @@ private:
     // The same table must not appear in both sets.
     THashSet<TPathId> StreamWrittenIndexImplTables;
     THashSet<TPathId> DirectWrittenIndexImplTables;
+    // Include these DML targets in affected-row statistics even if the input was empty.
+    THashSet<TString> AffectedRowsTargets;
 
     bool IsImmediateCommit = false;
     bool TxPlanned = false;

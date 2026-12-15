@@ -88,8 +88,28 @@ static bool IsDirectReadCmd(const auto& cmd) {
     return cmd.GetDirectReadId() != 0;
 }
 
+namespace {
 
-TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrapConfig& bootstrapCfg, const NKikimrPQ::TPartitions& partitionsData, const TPartitionGraph& graph, ui32 partitionId) {
+void KeepKeyRangeMessageGroups(TEvPQ::TMessageGroups& messageGroups, const NKikimrPQ::TPQTabletConfig& tabletConfig, ui32 partitionId) {
+    const auto* partition = GetPartitionConfig(tabletConfig, partitionId);
+    AFL_ENSURE(partition)("partition_id", partitionId);
+
+    const bool createdByEarlierConfig = partition->GetCreateVersion() && partition->GetCreateVersion() < tabletConfig.GetVersion();
+    if (createdByEarlierConfig) {
+        messageGroups.clear();
+        return;
+    }
+
+    const auto keyTypes = MakePartitionKeyTypes(tabletConfig);
+    const auto keyRange = TPartitionKeyRange::Parse(partition->GetKeyRange());
+    EraseNodesIf(messageGroups, [&](const auto& group) {
+        return !Intersects(group.second.KeyRange, keyRange, keyTypes);
+    });
+}
+
+} // anonymous
+
+TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrapConfig& bootstrapCfg, const NKikimrPQ::TPartitions& partitionsData, const NKikimrPQ::TPQTabletConfig& tabletConfig, const TPartitionGraph& graph, ui32 partitionId) {
     TEvPQ::TMessageGroupsPtr explicitMessageGroups = std::make_shared<TEvPQ::TMessageGroups>();
 
     for (const auto& mg : bootstrapCfg.GetExplicitMessageGroups()) {
@@ -109,9 +129,16 @@ TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrap
                 for (const auto& g : p.GetMessageGroup()) {
                     auto& group = (*explicitMessageGroups)[g.GetId()];
                     group.SeqNo = std::max(group.SeqNo, g.GetSeqNo());
+                    if (g.HasKeyRange()) {
+                        group.KeyRange = TPartitionKeyRange::Parse(g.GetKeyRange());
+                    }
                 }
             }
         }
+    }
+
+    if (tabletConfig.GetSplitByPartitionKey()) {
+        KeepKeyRangeMessageGroups(*explicitMessageGroups, tabletConfig, partitionId);
     }
 
     return explicitMessageGroups;
@@ -351,6 +378,18 @@ struct TPersQueue::TReplyToActor {
     TActorId ActorId;
     TEventBasePtr Event;
 };
+
+bool TPersQueue::IsTopicMutateDisabled(const TActorContext& ctx) const {
+    return AppData(ctx)->FeatureFlags.GetEnableSourceTopicMutateRestricted();
+}
+
+bool TPersQueue::IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const {
+    if (!ReplicationEnabled(Config) || AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()) {
+        return false;
+    }
+    const auto* consumer = GetConsumer(Config, consumerName);
+    return !consumer || consumer->GetReplicateOffsets();
+}
 
 void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error)
 {
@@ -1497,7 +1536,7 @@ void TPersQueue::HandleDeleteSessionRequest(
 
 void TPersQueue::HandleCreateSessionRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
                                             const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
-                                            const TActorId& pipeClient, const TActorId&
+                                            const TActorId& pipeClient, const TActorId& sender
 ) {
     PQ_ENSURE(req.HasCmdCreateSession());
     const auto& cmd = req.GetCmdCreateSession();
@@ -1521,6 +1560,7 @@ void TPersQueue::HandleCreateSessionRequest(const ui64 responseCookie, NWilson::
                 responseCookie, cmd.GetClientId(), 0, cmd.GetSessionId(), cmd.GetPartitionSessionId(), cmd.GetGeneration(), cmd.GetStep(),
                 pipeClient, TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION, 0, false
         );
+        event->ReadSessionActor = sender;
 
         if (isDirectRead) {
             auto pipeIter = PipesInfo.find(pipeClient);
@@ -1632,7 +1672,8 @@ void TPersQueue::FillBatchInfo(
 }
 
 void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
-                                    const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx)
+                                    const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
+                                    const TActorId& mirrorer)
 {
     auto& pqConfig = AppData(ctx)->PQConfig;
 
@@ -1935,6 +1976,7 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
             initialSeqNo,
             TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked
         );
+    event->MirrorerActor = mirrorer;
     ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
 }
 
@@ -2000,6 +2042,7 @@ void TPersQueue::HandleGetOwnershipRequest(const ui64 responseCookie, NWilson::T
     InitResponseBuilder(responseCookie, 1, COUNTER_LATENCY_PQ_GET_OWNERSHIP);
     THolder<TEvPQ::TEvChangeOwner> event = MakeHolder<TEvPQ::TEvChangeOwner>(responseCookie, owner, pipeClient, sender,
             req.GetCmdGetOwnership().GetForce(), req.GetCmdGetOwnership().GetRegisterIfNotExists());
+    event->WriteSessionQuotaWaitTime = TDuration::MilliSeconds(Max<i64>(0, req.GetCmdGetOwnership().GetQuotaWaitTimeMs()));
     ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
 }
 
@@ -2007,7 +2050,7 @@ void TPersQueue::HandleGetOwnershipRequest(const ui64 responseCookie, NWilson::T
 void TPersQueue::HandleReadRequest(
         const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
         const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
-        const TActorId& pipeClient, const TActorId&
+        const TActorId& pipeClient, const TActorId& sender
 ) {
     PQ_ENSURE(req.HasCmdRead());
 
@@ -2080,6 +2123,7 @@ void TPersQueue::HandleReadRequest(
                                        clientDC,
                                        cmd.GetExternalOperation(),
                                        pipeClient);
+        event->ReadSessionActor = sender;
 
         ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
     }
@@ -2657,6 +2701,32 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         return;
     }
 
+    if (IsTopicMutateDisabled(ctx)
+        && req.CmdWriteSize() > 0)
+    {
+        ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::ERROR,
+                   "Topic mutations are temporarily disabled");
+        return;
+    }
+
+    if (req.HasCmdSetClientOffset()
+        && IsConsumerOffsetCommitDisabled(req.GetCmdSetClientOffset().GetClientId(), ctx)) {
+        ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST,
+                   "Commits for consumer are disabled");
+        return;
+    }
+
+    if (IsTopicMutateDisabled(ctx)
+        && req.HasCmdSetClientOffset())
+    {
+        const auto* consumer = GetConsumer(Config, req.GetCmdSetClientOffset().GetClientId());
+        if (!consumer || consumer->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+            ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::ERROR,
+                       "Topic mutations are temporarily disabled");
+            return;
+        }
+    }
+
     if (req.HasWriteId()) {
         HandleEventForSupportivePartition(responseCookie, ev, ev->Sender, ctx);
         return;
@@ -2674,7 +2744,8 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
     } else if (req.HasCmdGetClientOffset()) {
         HandleGetClientOffsetRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
     } else if (req.CmdWriteSize()) {
-        HandleWriteRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
+        const auto mirrorer = ev->Get()->FromMirrorer ? ev->Sender : TActorId{};
+        HandleWriteRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx, mirrorer);
     } else if (req.HasCmdUpdateWriteTimestamp()) {
         HandleUpdateWriteTimestampRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
     } else if (req.HasCmdRead()) {
@@ -3131,6 +3202,22 @@ void TPersQueue::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TAc
 
     switch (event.GetTxBodyCase()) {
     case NKikimrPQ::TEvProposeTransaction::kData:
+        if (IsTopicMutateDisabled(ctx)
+            && !Txs.contains(event.GetTxId())
+            && !AnyOf(EvProposeTransactionQueue, [&](const auto& pending) {
+                return pending->GetRecord().GetTxId() == event.GetTxId();
+            }))
+        {
+            // Retries of accepted proposals must continue the transaction protocol.
+            const TString reason = "Topic mutations are temporarily disabled";
+            ev->Get()->ExecuteSpan.EndError(reason);
+            SendProposeTransactionAbort(ActorIdFromProto(event.GetSourceActor()),
+                                       event.GetTxId(),
+                                       NKikimrPQ::TError::ERROR,
+                                       reason,
+                                       ctx);
+            return;
+        }
         HandleDataTransaction(ev->Release(), ctx);
         break;
     case NKikimrPQ::TEvProposeTransaction::kConfig:
@@ -3291,6 +3378,21 @@ void TPersQueue::HandleDataTransaction(TAutoPtr<TEvPersQueue::TEvProposeTransact
     }
 
     EnsureCanonical(txBody);
+
+    if (txBody.GetImmediate()) {
+        for (const auto& operation : txBody.GetOperations()) {
+            if ((HasKafkaReadCommit(operation)
+                    || (HasTopicReadCommit(operation) && !GetReadOnlyCheckCommitedToFinish(operation)))
+                && IsConsumerOffsetCommitDisabled(GetReadConsumer(operation), ctx)) {
+                SendProposeTransactionAbort(ActorIdFromProto(event.GetSourceActor()),
+                                           event.GetTxId(),
+                                           NKikimrPQ::TError::BAD_REQUEST,
+                                           "Commits for consumer are disabled",
+                                           ctx);
+                return;
+            }
+        }
+    }
 
     const bool hasDeferredFinalize = HasDeferredPublicationFinalizeOperation(txBody);
     if (hasDeferredFinalize) {
@@ -4179,36 +4281,6 @@ void TPersQueue::AddCmdDeleteTx(NKikimrClient::TKeyValueRequest& request,
     range->SetIncludeTo(false);
 }
 
-void TPersQueue::AddCmdWriteConfig(TEvKeyValue::TEvRequest* request,
-                                   const NKikimrPQ::TPQTabletConfig& cfg,
-                                   const NKikimrPQ::TBootstrapConfig& bootstrapCfg,
-                                   const NKikimrPQ::TPartitions& partitionsData,
-                                   const TActorContext& ctx)
-{
-    PQ_ENSURE(request);
-
-    TString str;
-    PQ_ENSURE(cfg.SerializeToString(&str));
-
-    auto write = request->Record.AddCmdWrite();
-    write->SetKey(KeyConfig());
-    write->SetValue(str);
-    write->SetTactic(AppData(ctx)->PQConfig.GetTactic());
-    write->SetStorageChannel(NKikimrClient::TKeyValueRequest::INLINE);
-
-    auto graph = MakePartitionGraph(cfg);
-    for (const auto& partition : cfg.GetPartitions()) {
-        auto explicitMessageGroups = CreateExplicitMessageGroups(bootstrapCfg, partitionsData, graph, partition.GetPartitionId());
-
-        TSourceIdWriter sourceIdWriter(ESourceIdFormat::Proto);
-        for (const auto& [id, mg] : *explicitMessageGroups) {
-            sourceIdWriter.RegisterSourceId(id, mg.SeqNo, 0, ctx.Now(), std::move(mg.KeyRange), false);
-        }
-
-        sourceIdWriter.FillRequest(request, TPartitionId(partition.GetPartitionId()));
-    }
-}
-
 void TPersQueue::AddCmdWriteTabletTxInfo(NKikimrClient::TKeyValueRequest& request)
 {
     NKikimrPQ::TTabletTxInfo info;
@@ -4393,6 +4465,11 @@ void TPersQueue::SendEvTxCalcPredicateToPartitions(const TActorContext& ctx,
         }
 
         if (HasTopicReadCommit(operation)) {
+            if (!GetReadOnlyCheckCommitedToFinish(operation)
+                && IsConsumerOffsetCommitDisabled(GetReadConsumer(operation), ctx)) {
+                forcePredicateFalse = true;
+            }
+
             event->AddOperation(GetReadConsumer(operation),
                                 GetReadCommitOffsetsBegin(operation),
                                 GetReadCommitOffsetsEnd(operation),
@@ -4402,6 +4479,9 @@ void TPersQueue::SendEvTxCalcPredicateToPartitions(const TActorContext& ctx,
                                 GetReadSessionId(operation));
         }
         if (HasKafkaReadCommit(operation)) {
+            if (IsConsumerOffsetCommitDisabled(GetReadConsumer(operation), ctx)) {
+                forcePredicateFalse = true;
+            }
             Y_VALIDATE(operation.GetRead().GetKafka().HasCommitOffsetsEnd(),
                 "kafka read commit operation without CommitOffsetsEnd");
             event->AddKafkaOffsetCommitOperation(GetReadConsumer(operation), GetReadCommitOffsetsEnd(operation));
@@ -4485,7 +4565,7 @@ void TPersQueue::SendEvTxCommitToPartitions(const TActorContext& ctx,
 
     auto graph = MakePartitionGraph(tx.TabletConfig);
     for (const ui32 partitionId : tx.Partitions) {
-        auto explicitMessageGroups = CreateExplicitMessageGroups(tx.BootstrapConfig, tx.PartitionsData, graph, partitionId);
+        auto explicitMessageGroups = CreateExplicitMessageGroups(tx.BootstrapConfig, tx.PartitionsData, tx.TabletConfig, graph, partitionId);
         auto event = std::make_unique<TEvPQ::TEvTxCommit>(tx.Step, tx.TxId, explicitMessageGroups);
 
         event->SerializedTx = serializedTx;
@@ -5165,14 +5245,11 @@ void TPersQueue::SendProposeTransactionOverloaded(const TActorId& target,
 void TPersQueue::SendEvProposePartitionConfig(const TActorContext& ctx,
                                               TDistributedTransaction& tx)
 {
-    auto graph = MakePartitionGraph(tx.TabletConfig);
-
     for (auto& [partitionId, partition] : Partitions) {
         if (partitionId.IsSupportivePartition()) {
             continue;
         }
 
-        auto explicitMessageGroups = CreateExplicitMessageGroups(tx.BootstrapConfig, tx.PartitionsData, graph, partitionId.OriginalPartitionId);
         auto event = std::make_unique<TEvPQ::TEvProposePartitionConfig>(tx.Step, tx.TxId);
 
         event->TopicConverter = tx.TopicConverter;
@@ -5423,6 +5500,7 @@ NTabletPipe::TClientConfig TPersQueue::GetPipeClientConfig()
 
 void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext& ctx)
 {
+    const bool readBalancerChanged = ReadBalancerActorId != ev->Sender;
     ReadBalancerActorId = ev->Sender;
 
     const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
@@ -5430,6 +5508,9 @@ void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
 
     for (auto& p : Partitions) {
         ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(event.SubDomainOutOfSpace()));
+        if (readBalancerChanged) {
+            ctx.Send(p.second.Actor, new TEvPQ::TEvReadBalancerChanged());
+        }
     }
 }
 
@@ -5571,6 +5652,15 @@ void TPersQueue::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const T
             {"toString", ev->ToString()});
     }
 
+    if (ReadBalancerActorId) {
+        ctx.Send(ReadBalancerActorId, ev->Release().Release());
+    }
+}
+
+void TPersQueue::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx) {
+    if (!AppData(ctx)->FeatureFlags.GetEnableTopicSchemaReplication()) {
+        return;
+    }
     if (ReadBalancerActorId) {
         ctx.Send(ReadBalancerActorId, ev->Release().Release());
     }
@@ -5906,6 +5996,7 @@ bool TPersQueue::HandleHook(STFUNC_SIG)
         HFuncTraced(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
         HFuncTraced(TEvPQ::TEvCheckPartitionStatusRequest, Handle);
         HFuncTraced(TEvPQ::TEvPartitionScaleStatusChanged, Handle);
+        HFuncTraced(TEvPQ::TEvApplyReplicationConfig, Handle);
         HFuncTraced(TEvPQ::TBroadcastPartitionError, Handle);
         hFuncTraced(NLongTxService::TEvLongTxService::TEvLockStatus, Handle);
         HFuncTraced(TEvPQ::TEvReadingPartitionStatusRequest, Handle);

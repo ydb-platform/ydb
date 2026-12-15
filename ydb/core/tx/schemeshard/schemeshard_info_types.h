@@ -3574,6 +3574,7 @@ struct TCdcStreamSettings {
     using EMode = NKikimrSchemeOp::ECdcStreamMode;
     using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
     using EState = NKikimrSchemeOp::ECdcStreamState;
+    using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
 
     #define OPTION(type, name) \
         TSelf&& With##name(type value) && { \
@@ -3591,6 +3592,7 @@ struct TCdcStreamSettings {
     OPTION(EState, State);
     OPTION(bool, UserSIDs);
     OPTION(bool, TraceIds);
+    OPTION(EPartitioningMode, PartitioningMode);
 
     #undef OPTION
 };
@@ -3640,6 +3642,7 @@ struct TCdcStreamInfo
             .WithAwsRegion(desc.GetAwsRegion())
             .WithUserSIDs(desc.GetUserSIDs())
             .WithTraceIds(desc.GetTraceIds())
+            .WithPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
         );
         TPtr alterData = result->CreateNextVersion();
         alterData->State = EState::ECdcStreamStateReady;
@@ -3666,6 +3669,7 @@ struct TCdcStreamInfo
         }
         desc.SetUserSIDs(UserSIDs);
         desc.SetTraceIds(TraceIds);
+        desc.SetPartitioningMode(PartitioningMode);
     }
 
     void FinishAlter() {
@@ -3880,6 +3884,8 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TInstant StartTime = TInstant::Zero();
     TInstant EndTime = TInstant::Zero();
+
+    TMaybe<TString> CancelRequestedBy;
 
     bool EnableChecksums = false;
     bool EnablePermissions = false;
@@ -4359,8 +4365,16 @@ struct TIncrementalRestoreState {
         explicit TTableOperationState(const TOperationId& opId) : OperationId(opId) {}
 
         bool AllShardsComplete() const {
-            return CompletedShards.size() + FailedShards.size() == ExpectedShards.size() &&
-                    !ExpectedShards.empty();
+            if (ExpectedShards.empty()) {
+                return false;
+            }
+            // Unexpected or overlapping replies cannot replace a missing expected shard.
+            for (const auto& shard : ExpectedShards) {
+                if (!CompletedShards.contains(shard) && !FailedShards.contains(shard)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         bool HasFailures() const {

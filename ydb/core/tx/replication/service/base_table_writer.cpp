@@ -562,8 +562,12 @@ class TLocalTableWriter
                     continue;
                 }
 
-                if (auto it = TxIds.upper_bound(version); !IndexBuild && it != TxIds.end()) {
-                    record->RewriteTxId(it->second);
+                if (auto it = TxIds.upper_bound(version);
+                    !IndexBuild
+                    && it != TxIds.end()
+                    && TRowVersion::FromProto(it->second.GetBegin()) <= version)
+                {
+                    record->RewriteTxId(it->second.GetTxId());
                     if (PendingTxId.empty()) {
                         records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
                     } else {
@@ -613,21 +617,7 @@ class TLocalTableWriter
 
         TVector<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo> records;
         if (IndexBuild) {
-            for (const auto& assignment : ev->Get()->Record.GetVersionTxIds()) {
-                const auto begin = TRowVersion::FromProto(assignment.GetBegin());
-                const auto end = TRowVersion::FromProto(assignment.GetVersion());
-                for (auto it = PendingTxId.begin(); it != PendingTxId.end();) {
-                    auto& record = PendingRecords.at(*it);
-                    const auto version = TRowVersion(record->GetStep(), record->GetTxId());
-                    if (begin <= version && version < end) {
-                        record->RewriteTxId(assignment.GetTxId());
-                        BlockedRecords.insert(*it);
-                        it = PendingTxId.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
+            RewritePendingTxIds(ev->Get()->Record);
             if (PendingTxId.empty()) {
                 // Replies can cross in flight at C. Preserve topic order by
                 // draining the batch only after both scopes have answered.
@@ -644,9 +634,31 @@ class TLocalTableWriter
             return;
         }
 
+        if (ev->Get()->Record.VersionTxIdsSize() && ev->Get()->Record.GetVersionTxIds(0).HasBegin()) {
+            for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
+                TxIds.emplace(TRowVersion::FromProto(kv.GetVersion()), kv);
+            }
+            RewritePendingTxIds(ev->Get()->Record);
+
+            for (auto it = BlockedRecords.begin();
+                it != BlockedRecords.end()
+                && (PendingTxId.empty() || *it < *PendingTxId.begin());)
+            {
+                Y_ABORT_UNLESS(PendingRecords.contains(*it));
+                records.emplace_back(*it, TablePathId, PendingRecords.at(*it)->GetBody().size());
+                it = BlockedRecords.erase(it);
+            }
+
+            if (records) {
+                EnqueueRecords(std::move(records));
+            }
+
+            return;
+        }
+
         for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
             const auto version = TRowVersion::FromProto(kv.GetVersion());
-            TxIds.emplace(version, kv.GetTxId());
+            TxIds.emplace(version, kv);
 
             auto pendingIt = PendingTxId.begin();
             auto blockedIt = BlockedRecords.begin();
@@ -703,6 +715,28 @@ class TLocalTableWriter
 
         if (records) {
             EnqueueRecords(std::move(records));
+        }
+    }
+
+    void RewritePendingTxIds(const NKikimrReplication::TEvTxIdResult& result) {
+        TMap<TRowVersion, const NKikimrReplication::TEvTxIdResult::TVersionTxId*> endToAssignment;
+        for (const auto& assignment : result.GetVersionTxIds()) {
+            endToAssignment.emplace(TRowVersion::FromProto(assignment.GetVersion()), &assignment);
+        }
+
+        for (auto it = PendingTxId.begin(); it != PendingTxId.end();) {
+            auto& record = PendingRecords.at(*it);
+            const auto version = TRowVersion(record->GetStep(), record->GetTxId());
+            const auto assignment = endToAssignment.upper_bound(version);
+            if (assignment != endToAssignment.end()
+                && TRowVersion::FromProto(assignment->second->GetBegin()) <= version)
+            {
+                record->RewriteTxId(assignment->second->GetTxId());
+                BlockedRecords.insert(*it);
+                it = PendingTxId.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
@@ -907,7 +941,7 @@ private:
     bool RefreshingSchema = false;
 
     THashMap<ui64, NChangeExchange::IChangeRecord::TPtr> PendingRecords;
-    TMap<TRowVersion, ui64> TxIds; // key is non-inclusive right hand edge
+    TMap<TRowVersion, NKikimrReplication::TEvTxIdResult::TVersionTxId> TxIds; // key is non-inclusive right hand edge
     TSet<ui64> PendingTxId;
     TSet<ui64> BlockedRecords;
     TRowVersion PendingHeartbeat = TRowVersion::Min();

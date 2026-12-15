@@ -6,6 +6,7 @@ import threading
 from ydb.tests.stress.oltp_workload.workload.type.fulltext_index import WorkloadFulltextIndex
 from ydb.tests.stress.oltp_workload.workload.type.vector_index import WorkloadVectorIndex
 from ydb.tests.stress.oltp_workload.workload.type.json_index import WorkloadJsonIndex
+from ydb.tests.stress.oltp_workload.workload.type.index_ttl import WorkloadIndexTtl
 from ydb.tests.stress.oltp_workload.workload.type.insert_delete_all_types import WorkloadInsertDeleteAllTypes
 from ydb.tests.stress.oltp_workload.workload.type.select_partition import WorkloadSelectPartition
 from ydb.tests.stress.oltp_workload.workload.type.secondary_index import WorkloadSecondaryIndex
@@ -49,6 +50,7 @@ class WorkloadRunner:
             WorkloadBloomFilterIndex(self.client, self.name, stop),
             WorkloadTli(self.client, self.name, stop),
             WorkloadCombinedIndexes(self.client, self.name, stop, seed=self.seed),
+            WorkloadIndexTtl(self.client, self.name, stop),
         ]
 
         if enabled_workloads is not None:

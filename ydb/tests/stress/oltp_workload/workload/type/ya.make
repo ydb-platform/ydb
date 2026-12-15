@@ -5,6 +5,7 @@ PY_SRCS(
     fulltext_index.py
     vector_index.py
     json_index.py
+    index_ttl.py
     insert_delete_all_types.py
     select_partition.py
     secondary_index.py

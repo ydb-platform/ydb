@@ -12,6 +12,14 @@ TEvChangeExchange::TEvAddSender::TEvAddSender(const TTableId& userTableId, TEvCh
 {
 }
 
+TEvChangeExchange::TEvAddSender::TEvAddSender(const TTableId& userTableId, const TPathId& streamPathId, const TSerializedTableRange& shardKeyRange)
+    : UserTableId(userTableId)
+    , Type(TEvChangeExchange::ESenderType::CdcStream)
+    , PathId(streamPathId)
+    , ShardKeyRange(shardKeyRange)
+{
+}
+
 TString TEvChangeExchange::TEvAddSender::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {"
         << " UserTableId: " << UserTableId

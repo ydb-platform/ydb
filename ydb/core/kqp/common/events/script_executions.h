@@ -128,6 +128,7 @@ struct TEvGetScriptExecutionOperationResponse : public TEventLocal<TEvGetScriptE
 
     TEvGetScriptExecutionOperationResponse(const Ydb::StatusIds::StatusCode status, NYql::TIssues issues)
         : Status(status)
+        , RequestStatus(status)
         , Issues(std::move(issues))
     {}
 
@@ -427,6 +428,7 @@ struct TEvScriptFinalizeRequest : public TEventLocal<TEvScriptFinalizeRequest, T
         std::optional<TString> QueryAst;
         const i64 LeaseGeneration = 0;
         const bool CancelledByUser = false; // User cancel API; false when status is CANCELLED from execution (e.g. streaming retry).
+        bool RunnerLost = false;
         std::optional<TString> QueryPlanCompressionMethod;
         std::optional<TString> QueryAstCompressionMethod;
     };
@@ -455,6 +457,7 @@ struct TEvScriptFinalizeResponse : public TEventLocal<TEvScriptFinalizeResponse,
 struct TEvSaveScriptFinalStatusResponse : public TEventLocal<TEvSaveScriptFinalStatusResponse, TKqpScriptExecutionEvents::EvSaveScriptFinalStatusResponse> {
     bool ApplicateScriptExternalEffectRequired = false;
     bool FinalStatusAlreadySaved = false;
+    TString CheckpointGraphIdToCheck;
     bool ExecutionEntryExists = true;
     TString CustomerSuppliedId;
     TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
@@ -511,6 +514,8 @@ struct TEvDescribeResourceIdResponse : public TEventLocal<TEvDescribeResourceIdR
 
     const TDescription Description;
 };
+
+struct TEvEnsureScriptExecutionTables : public TEventLocal<TEvEnsureScriptExecutionTables, TKqpScriptExecutionEvents::EvEnsureScriptExecutionTables> {};
 
 struct TEvScriptExecutionsTablesCreationFinished : public TEventLocal<TEvScriptExecutionsTablesCreationFinished, TKqpScriptExecutionEvents::EvScriptExecutionsTableCreationFinished> {
     TEvScriptExecutionsTablesCreationFinished(const bool success, NYql::TIssues issues)

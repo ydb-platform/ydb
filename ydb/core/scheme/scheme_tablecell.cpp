@@ -398,7 +398,7 @@ namespace {
         return true;
     }
 
-    Y_FORCE_INLINE bool TryDeserializeCellVec(const TString& data, TVector<TCell>& resultCells) {
+    Y_FORCE_INLINE bool TryDeserializeCellVec(std::string_view data, TVector<TCell>& resultCells) {
         resultCells.clear();
         if (data.empty()) {
             return true;
@@ -478,6 +478,10 @@ TCell TSerializedCellVec::ExtractCell(std::string_view data, size_t pos) {
         }
     }
     return cell;
+}
+
+bool TSerializedCellVec::TryParseCells(std::string_view data, TVector<TCell>& cells) {
+    return TryDeserializeCellVec(data, cells);
 }
 
 bool TSerializedCellVec::DoTryParse() {

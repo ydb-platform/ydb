@@ -330,7 +330,7 @@ Y_UNIT_TEST_SUITE(BatchMemory) {
     }
 
     Y_UNIT_TEST(BatchFindPosWithBatchSizeAndMultipart) {
-        TBatch batch(0, 0);
+        TBatch batch(100, 0);
         const auto ts = TInstant::Seconds(100);
         constexpr ui32 totalSize = 100;
 
@@ -339,24 +339,35 @@ Y_UNIT_TEST_SUITE(BatchMemory) {
             ts, ts, 0, "", "", 5));
         batch.AddBlob(TClientBlob(
             TString("src"), 6, TString("p0"), TPartData{0, 2, totalSize},
-            ts, ts, totalSize, "", ""));
+            ts, ts, totalSize, "", "", 3));
         batch.AddBlob(TClientBlob(
             TString("src"), 6, TString("p1"), TPartData{1, 2, totalSize},
-            ts, ts, totalSize, "", ""));
+            ts, ts, totalSize, "", "", 3));
         batch.AddBlob(TClientBlob(
             TString("src"), 7, TString("next"), TMaybe<TPartData>(),
             ts, ts, 0, "", "", 3));
 
-        UNIT_ASSERT(batch.HasOffsetDelta());
-        UNIT_ASSERT_VALUES_EQUAL(batch.GetCount(), 9u);
-        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(0, 0).BlobIdx, 0u);
-        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(4, 0).BlobIdx, 0u);
-        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(5, 0).BlobIdx, 1u);
-        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(5, 1).BlobIdx, 2u);
-        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(6, 0).BlobIdx, 3u);
-        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(8, 0).BlobIdx, 3u);
-        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(5, 2).BlobIdx, Max<ui32>());
-        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(9, 0).BlobIdx, Max<ui32>());
+        for (bool unpacked : {false, true}) {
+            if (unpacked) {
+                batch.Pack();
+                batch.Unpack();
+            }
+            UNIT_ASSERT(batch.HasOffsetDelta());
+            UNIT_ASSERT_VALUES_EQUAL(batch.GetCount(), 11u);
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(100, 0).BlobIdx, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(104, 0).BlobIdx, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(105, 0).BlobIdx, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(105, 1).BlobIdx, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(107, 0).BlobIdx, 1u);
+            const auto part = batch.FindPos(107, 1);
+            UNIT_ASSERT_VALUES_EQUAL(part.BlobIdx, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(part.Offset, 105u);
+            UNIT_ASSERT_VALUES_EQUAL(part.PartNo, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(108, 0).BlobIdx, 3u);
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(110, 0).BlobIdx, 3u);
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(105, 2).BlobIdx, Max<ui32>());
+            UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(111, 0).BlobIdx, Max<ui32>());
+        }
     }
 
     Y_UNIT_TEST(BatchFindPosSurvivesPackUnpack) {
@@ -864,6 +875,10 @@ Y_UNIT_TEST_SUITE(BatchPacking) {
         TBuffer packedSnapshot = batch.PackedData;
         batch.Unpack();
         AssertClientBlobsEqual(expected, batch.Blobs);
+        const TVector<ui64> offsets{0, 1, 2, 3, 6};
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(batch.Blobs[i].OffsetFromBatchStart, offsets[i]);
+        }
 
         batch.Pack();
         UNIT_ASSERT(batch.PackedData == packedSnapshot);
@@ -896,6 +911,9 @@ Y_UNIT_TEST_SUITE(BatchPacking) {
         batch.Unpack();
         AssertClientBlobsEqual(expected, batch.Blobs);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetInternalPartsCount(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.Blobs[0].OffsetFromBatchStart, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.Blobs[1].OffsetFromBatchStart, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.Blobs[2].OffsetFromBatchStart, 1u);
         UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(0, 0).BlobIdx, 0u);
         UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(0, 1).BlobIdx, 1u);
         UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(1, 0).BlobIdx, 2u);
@@ -915,7 +933,21 @@ Y_UNIT_TEST_SUITE(BatchPacking) {
         UNIT_ASSERT(batch.Blobs.empty());
         UNIT_ASSERT_VALUES_EQUAL(result.size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(result[0].LogicalMessageCount, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(result[0].OffsetFromBatchStart, 0u);
         UNIT_ASSERT_VALUES_EQUAL(result[0].Data, "data");
+    }
+
+    Y_UNIT_TEST(UnpackPreservesOffsetsBeyondUi32) {
+        TBatch batch(0, 0);
+        batch.AddBlob(MakeSimpleBlob("src", 1, "first", MAX_LOGICAL_MESSAGE_COUNT));
+        batch.AddBlob(MakeSimpleBlob("src", 2, "second", MAX_LOGICAL_MESSAGE_COUNT));
+        batch.AddBlob(MakeSimpleBlob("src", 3, "third", 3));
+        batch.AddBlob(MakeSimpleBlob("src", 4, "last"));
+        batch.Pack();
+        batch.Unpack();
+
+        UNIT_ASSERT_VALUES_EQUAL(batch.Blobs.size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.Blobs.back().OffsetFromBatchStart, (1ull << 32) + 1);
     }
 
     Y_UNIT_TEST(UncompressedFallbackRoundtrip) {
@@ -990,6 +1022,20 @@ Y_UNIT_TEST_SUITE(BatchPacking) {
         UNIT_ASSERT_VALUES_EQUAL(pos.BlobIdx, 1u);
         UNIT_ASSERT_VALUES_EQUAL(pos.Offset, 10u);
         UNIT_ASSERT_VALUES_EQUAL(pos.PartNo, 1u);
+    }
+
+    Y_UNIT_TEST(FindPosWithOrdinaryMessagesAndOffsetDelta) {
+        TBatch batch(100, 0);
+        batch.SetOffsetDelta(0);
+        batch.AddBlob(MakeSimpleBlob("src", 1, "first"));
+        batch.AddBlob(MakeSimpleBlob("src", 2, "second"));
+        batch.Pack();
+        batch.Unpack();
+
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetOffsetDelta(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(101, 0).BlobIdx, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(101, 1).BlobIdx, Max<ui32>());
+        UNIT_ASSERT_VALUES_EQUAL(batch.FindPos(102, 0).BlobIdx, Max<ui32>());
     }
 
     Y_UNIT_TEST(FromBlobsPreservesOrderAndCount) {
@@ -1159,6 +1205,79 @@ Y_UNIT_TEST_SUITE(Head) {
         UNIT_ASSERT_VALUES_EQUAL(head.FindPos(106, 0), 1u);
     }
 
+    Y_UNIT_TEST(FindPosRewindsMultipartClientBatch) {
+        const TTestMaxHeaderSizeGuard guard(true);
+        const auto ts = TInstant::Seconds(1);
+        constexpr ui64 offset = 100;
+        constexpr ui16 totalParts = 3;
+
+        for (ui32 logicalMessageCount : {1u, 5u}) {
+            for (ui32 bytesPerPart : {4u, static_cast<ui32>(512_KB)}) {
+                for (bool packed : {false, true}) {
+                    THead head;
+                    head.Offset = offset - 2;
+                    head.AddBatch(TBatch(offset - 2, 0));
+                    head.AddBlob(MakeSimpleBlob("src", 1, "before-a"));
+                    head.AddBlob(MakeSimpleBlob("src", 2, "before-b"));
+                    for (ui16 partNo = 0; partNo < totalParts; ++partNo) {
+                        if (partNo > 0) {
+                            head.AddBatch(TBatch(offset, partNo));
+                        }
+                        head.AddBlob(TClientBlob(
+                            TString("src"), 3, TString(bytesPerPart, 'x'),
+                            TPartData{partNo, totalParts, bytesPerPart * totalParts},
+                            ts, ts, bytesPerPart * totalParts, "", "",
+                            logicalMessageCount, logicalMessageCount > 1));
+                    }
+                    head.AddBlob(MakeSimpleBlob("src", 4, "after"));
+                    if (packed) {
+                        for (ui32 i = 0; i < totalParts; ++i) {
+                            head.MutableBatch(i).Pack();
+                        }
+                    }
+
+                    UNIT_ASSERT_VALUES_EQUAL(head.FindPos(offset - 3, 0), Max<ui32>());
+                    UNIT_ASSERT_VALUES_EQUAL(head.FindPos(offset - 1, 0), 0u);
+                    for (ui16 partNo = 0; partNo < totalParts; ++partNo) {
+                        // Both the container's start and an interior logical offset
+                        // must select the storage batch holding the requested part.
+                        UNIT_ASSERT_VALUES_EQUAL(head.FindPos(offset, partNo), partNo);
+                        UNIT_ASSERT_VALUES_EQUAL(
+                            head.FindPos(offset + logicalMessageCount - 1, partNo), partNo);
+                    }
+                    // The next message is in the last storage batch: do not rewind.
+                    UNIT_ASSERT_VALUES_EQUAL(head.FindPos(offset + logicalMessageCount, 0), 2u);
+                    for (ui32 i = 0; i < totalParts; ++i) {
+                        UNIT_ASSERT_VALUES_EQUAL(head.GetBatch(i).Packed, packed);
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(FindPosKeepsLegacyBatchesAndGaps) {
+        THead head;
+        head.Offset = 100;
+        TBatch legacy(100, 0);
+        legacy.AddBlob(MakeSimpleBlob("src", 1, "legacy"));
+        legacy.ClearOffsetDelta();
+        legacy.Pack();
+        head.AddBatch(legacy);
+
+        TBatch batch(110, 0);
+        batch.AddBlob(MakeSimpleBlob("src", 2, "client batch", 5, true));
+        batch.Pack();
+        head.AddBatch(batch);
+
+        UNIT_ASSERT(!head.GetBatch(0).HasOffsetDelta());
+        UNIT_ASSERT(head.GetBatch(1).HasOffsetDelta());
+        UNIT_ASSERT_VALUES_EQUAL(head.FindPos(99, 0), Max<ui32>());
+        UNIT_ASSERT_VALUES_EQUAL(head.FindPos(100, 0), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(head.FindPos(105, 0), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(head.FindPos(110, 0), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(head.FindPos(113, 0), 1u);
+    }
+
     Y_UNIT_TEST(AddBlobUpdatesInternalParts) {
         THead head;
         head.Offset = 0;
@@ -1233,6 +1352,151 @@ Y_UNIT_TEST_SUITE(Head) {
         UNIT_ASSERT(!head.GetLastBatch().Packed);
         UNIT_ASSERT_VALUES_EQUAL(head.GetLastBatch().Blobs[0].LogicalMessageCount, 3u);
         UNIT_ASSERT(head.GetLastBatch().Blobs[0].IsBatch);
+    }
+
+    Y_UNIT_TEST(OffsetDeltaWithoutBatchingSurvivesPack) {
+        THead head;
+        head.Offset = 100;
+        head.AddBatch(TBatch(100, 0));
+        head.AddBlob(MakeSimpleBlob("src", 1, "ordinary message"));
+
+        UNIT_ASSERT(!head.GetLastBatch().HasOffsetDelta());
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 1u);
+        head.MutableLastBatch().Pack();
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 1u);
+        head.MutableLastBatch().Unpack();
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 1u);
+    }
+
+    Y_UNIT_TEST(OffsetDeltaWithoutBatchingIncludesLastPackedBatch) {
+        THead head;
+        head.Offset = 100;
+        // These are internal storage batches; every client message occupies one offset.
+        for (ui64 offset : {100u, 105u}) {
+            head.AddBatch(TBatch(offset, 0));
+            for (ui64 i = 0; i < 5; ++i) {
+                head.AddBlob(MakeSimpleBlob("src", offset + i, "ordinary message"));
+            }
+            UNIT_ASSERT(!head.GetLastBatch().HasOffsetDelta());
+            head.MutableLastBatch().Pack();
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(head.GetCount(), 10u);
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 10u);
+    }
+
+    void CheckOrdinaryMultipartOffsetDelta(bool includeFirstPart) {
+        THead head;
+        head.Offset = 100;
+        head.PartNo = includeFirstPart ? 0 : 1;
+        const auto ts = TInstant::Seconds(1);
+        if (includeFirstPart) {
+            head.AddBatch(TBatch(100, 0));
+            head.AddBlob(TClientBlob(
+                TString("src"), 1, TString(512_KB, 'x'), TPartData{0, 2, 1_MB},
+                ts, ts, 1_MB, "", ""));
+            head.MutableLastBatch().Pack();
+        }
+
+        // An internal batch may end with an intermediate part; offset delta still
+        // includes that message once the head ends on its last part.
+        head.AddBatch(TBatch(100, 1));
+        head.AddBlob(TClientBlob(
+            TString("src"), 1, TString(512_KB, 'x'), TPartData{1, 2, 1_MB},
+            ts, ts, 1_MB, "", ""));
+
+        UNIT_ASSERT(!head.GetLastBatch().HasOffsetDelta());
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 1u);
+        head.MutableLastBatch().Pack();
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 1u);
+        head.MutableLastBatch().Unpack();
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 1u);
+    }
+
+    Y_UNIT_TEST(OffsetDeltaWithoutBatchingMultipartAcrossBatchesSurvivesPack) {
+        CheckOrdinaryMultipartOffsetDelta(true);
+    }
+
+    Y_UNIT_TEST(OffsetDeltaWithoutBatchingLastPartSurvivesPack) {
+        CheckOrdinaryMultipartOffsetDelta(false);
+    }
+
+    Y_UNIT_TEST(GetOffsetDeltaIncludesIncompleteTrailingPart) {
+        THead head;
+        head.Offset = 100;
+        head.AddBatch(TBatch(100, 0));
+        const auto ts = TInstant::Seconds(1);
+        head.AddBlob(TClientBlob(
+            TString("src"), 1, TString(512_KB, 'x'), TPartData{0, 2, 1_MB},
+            ts, ts, 1_MB, "", ""));
+
+        UNIT_ASSERT_VALUES_EQUAL(head.GetCount(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 1u);
+
+        head.AddBlob(TClientBlob(
+            TString("src"), 1, TString(512_KB, 'y'), TPartData{1, 2, 1_MB},
+            ts, ts, 1_MB, "", ""));
+        UNIT_ASSERT_VALUES_EQUAL(head.GetCount(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 1u);
+    }
+
+    Y_UNIT_TEST(AddPackedBatchPreservesTrailingOffsetDelta) {
+        const TTestMaxHeaderSizeGuard guard(true);
+        const auto ts = TInstant::Seconds(1);
+        for (ui32 logicalMessageCount : {1u, 5u}) {
+            THead head;
+            head.Offset = 100;
+            head.AddBatch(TBatch(100, 0));
+            head.AddBlob(MakeSimpleBlob("src", 1, "first message"));
+
+            TBatch first(101, 0);
+            first.SetOffsetDelta(0); // Explicitly use the extended header, independently of the default flag.
+            first.AddBlob(MakeSimpleBlob("src", 2, "second message"));
+            first.AddBlob(TClientBlob(
+                TString("src"), 3, TString(512_KB, 'x'), TPartData{0, 2, 1_MB},
+                ts, ts, 1_MB, "", "", logicalMessageCount, logicalMessageCount > 1));
+            first.Pack();
+            UNIT_ASSERT(first.Blobs.empty());
+
+            head.AddBatch(first);
+            UNIT_ASSERT_VALUES_EQUAL(head.GetCount(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(head.TrailingOffsetDelta, logicalMessageCount);
+            UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 2u + logicalMessageCount);
+
+            TBatch last(102, 1);
+            last.SetOffsetDelta(0);
+            last.AddBlob(TClientBlob(
+                TString("src"), 3, TString(512_KB, 'y'), TPartData{1, 2, 1_MB},
+                ts, ts, 1_MB, "", "", logicalMessageCount, logicalMessageCount > 1));
+            last.Pack();
+
+            head.AddBatch(last);
+            UNIT_ASSERT_VALUES_EQUAL(head.GetCount(), 2u + logicalMessageCount);
+            UNIT_ASSERT_VALUES_EQUAL(head.TrailingOffsetDelta, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), 2u + logicalMessageCount);
+        }
+    }
+
+    Y_UNIT_TEST(AddPackedBatchWithCompleteMultipartMessage) {
+        const TTestMaxHeaderSizeGuard guard(true);
+        const auto ts = TInstant::Seconds(1);
+        for (ui32 logicalMessageCount : {1u, 5u}) {
+            TBatch batch(100, 0);
+            batch.SetOffsetDelta(0);
+            for (ui16 partNo : {0, 1}) {
+                batch.AddBlob(TClientBlob(
+                    TString("src"), 1, TString(512_KB, 'x'), TPartData{partNo, 2, 1_MB},
+                    ts, ts, 1_MB, "", "", logicalMessageCount, logicalMessageCount > 1));
+            }
+            batch.Pack();
+
+            THead head;
+            head.Offset = 100;
+            head.AddBatch(batch);
+            UNIT_ASSERT_VALUES_EQUAL(head.GetCount(), logicalMessageCount);
+            UNIT_ASSERT_VALUES_EQUAL(head.TrailingOffsetDelta, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(head.GetOffsetDelta(), logicalMessageCount);
+        }
     }
 
     Y_UNIT_TEST(GetOffsetDeltaWithLMC) {

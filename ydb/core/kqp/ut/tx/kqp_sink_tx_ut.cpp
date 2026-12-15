@@ -1,6 +1,9 @@
 #include "kqp_sink_common.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/cms/console/console.h>
+#include <ydb/core/kqp/common/buffer/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/kqp_user_request_context.h>
@@ -24,6 +27,177 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 Y_UNIT_TEST_SUITE(KqpSinkTx) {
+    struct TReturningAfterBlindUpsertFixture {
+        static TKikimrSettings MakeSettings(bool enableIndexStreamWrite) {
+            TKikimrSettings settings;
+            settings.SetWithSampleTables(false);
+            settings.FeatureFlags.SetEnableForceImmediateEffectsExecution(false);
+            auto* config = settings.AppConfig.MutableTableServiceConfig();
+            config->SetEnableStreamWrite(false);
+            config->SetEnableIndexStreamWrite(enableIndexStreamWrite);
+            return settings;
+        }
+
+        explicit TReturningAfterBlindUpsertFixture(bool enableIndexStreamWrite)
+            : Kikimr(MakeSettings(enableIndexStreamWrite))
+            , Session(Kikimr.GetQueryClient().GetSession().GetValueSync().GetSession())
+        {
+            AssertSuccessResult(Session.ExecuteQuery(
+                "CREATE TABLE T (k Int32 NOT NULL, v Int32 NOT NULL, PRIMARY KEY (k))",
+                TTxControl::NoTx()).ExtractValueSync());
+        }
+
+        void CheckCommittedRows(const TString& expected) {
+            auto read = Session.ExecuteQuery("SELECT k, v FROM T ORDER BY k",
+                TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            AssertSuccessResult(read);
+            CompareYson(expected, FormatResultSetYson(read.GetResultSet(0)));
+        }
+
+        TKikimrRunner Kikimr;
+        TSession Session;
+    };
+
+    Y_UNIT_TEST_TWIN(BlindUpsertThenInsertReturningSameKey, EnableIndexStreamWrite) {
+        TReturningAfterBlindUpsertFixture fixture(EnableIndexStreamWrite);
+        auto result = fixture.Session.ExecuteQuery(R"(
+            UPSERT INTO T (k, v) VALUES (1, 10);
+            INSERT INTO T (k, v) VALUES (1, 20) RETURNING k;
+        )", TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+        UNIT_ASSERT_C(HasIssue(result.GetIssues(), NYql::TIssuesIds::KIKIMR_CONSTRAINT_VIOLATION),
+            result.GetIssues().ToString());
+        fixture.CheckCommittedRows("[]");
+    }
+
+    static void CheckReturningAfterBlindUpsert(bool enableIndexStreamWrite, const TString& returningQuery) {
+        TReturningAfterBlindUpsertFixture fixture(enableIndexStreamWrite);
+        auto first = fixture.Session.ExecuteQuery("UPSERT INTO T (k, v) VALUES (1, 10)",
+            TTxControl::BeginTx(TTxSettings::SerializableRW())).ExtractValueSync();
+        AssertSuccessResult(first);
+        auto tx = first.GetTransaction();
+        UNIT_ASSERT(tx && tx->IsActive());
+
+        // A separate request can return v from its input while the first write is still deferred.
+        auto second = fixture.Session.ExecuteQuery(returningQuery, TTxControl::Tx(*tx)).ExtractValueSync();
+        AssertSuccessResult(second);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetResultSets().size(), 1u);
+        CompareYson("[[20]]", FormatResultSetYson(second.GetResultSet(0)));
+
+        AssertSuccessResult(tx->Commit().ExtractValueSync());
+        fixture.CheckCommittedRows("[[1;20]]");
+    }
+
+    Y_UNIT_TEST_TWIN(BlindUpsertThenUpsertReturningAcrossRequests, EnableIndexStreamWrite) {
+        CheckReturningAfterBlindUpsert(EnableIndexStreamWrite, "UPSERT INTO T (k, v) VALUES (1, 20) RETURNING v");
+    }
+
+    Y_UNIT_TEST_TWIN(BlindUpsertThenReplaceReturningAcrossRequests, EnableIndexStreamWrite) {
+        CheckReturningAfterBlindUpsert(EnableIndexStreamWrite, "REPLACE INTO T (k, v) VALUES (1, 20) RETURNING v");
+    }
+
+    Y_UNIT_TEST_TWIN(BlindUpsertThenWriteTwoTablesReturningFromSecond, EnableIndexStreamWrite) {
+        auto settings = TReturningAfterBlindUpsertFixture::MakeSettings(EnableIndexStreamWrite);
+        settings.SetUseRealThreads(false);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                CREATE TABLE A (k Int32 NOT NULL, v Int32 NOT NULL, PRIMARY KEY (k));
+                CREATE TABLE B (k Int32 NOT NULL, v Int32 NOT NULL, PRIMARY KEY (k));
+            )", TTxControl::NoTx()).ExtractValueSync();
+        });
+        AssertSuccessResult(create);
+
+        auto first = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO A (k, v) VALUES (1, 10)",
+                TTxControl::BeginTx(TTxSettings::SerializableRW())).ExtractValueSync();
+        });
+        AssertSuccessResult(first);
+        auto tx = first.GetTransaction();
+        UNIT_ASSERT(tx && tx->IsActive());
+
+        size_t flushCount = 0;
+        auto flushObserver = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvKqpBuffer::TEvFlush>(
+            [&](auto&) { ++flushCount; });
+        auto second = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                UPSERT INTO A (k, v) VALUES (1, 20);
+                REPLACE INTO B (k, v) VALUES (7, 70) RETURNING v;
+            )", TTxControl::Tx(*tx)).ExtractValueSync();
+        });
+        AssertSuccessResult(second);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetResultSets().size(), 1u);
+        CompareYson("[[70]]", FormatResultSetYson(second.GetResultSet(0)));
+        UNIT_ASSERT_VALUES_EQUAL(flushCount, 0u);
+
+        AssertSuccessResult(kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); }));
+        auto read = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT k, v FROM A",
+                TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        AssertSuccessResult(read);
+        CompareYson("[[1;20]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST_TWIN(BlindUpsertThenDeleteOnReturningKey, EnableIndexStreamWrite) {
+        TReturningAfterBlindUpsertFixture fixture(EnableIndexStreamWrite);
+        auto result = fixture.Session.ExecuteQuery(R"(
+            UPSERT INTO T (k, v) VALUES (1, 10);
+            DELETE FROM T ON (k) VALUES (1) RETURNING k;
+        )", TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).ExtractValueSync();
+        AssertSuccessResult(result);
+        CompareYson("[[1]]", FormatResultSetYson(result.GetResultSet(0)));
+        fixture.CheckCommittedRows("[]");
+    }
+
+    Y_UNIT_TEST(CommitPreservesUpsertOrderAcrossExecutors) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false)
+            .SetEnableForceImmediateEffectsExecution(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(true);
+        config->SetEnableIndexStreamWrite(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE Items (Key Uint32 NOT NULL, V Uint32 NOT NULL, PRIMARY KEY (Key))",
+                TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        auto tx = kikimr.RunCall([&] {
+            return session.BeginTransaction(TTxSettings::SerializableRW()).ExtractValueSync().GetTransaction();
+        });
+        size_t flushCount = 0;
+        auto flushObserver = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvKqpBuffer::TEvFlush>(
+            [&](auto&) { ++flushCount; });
+        // Each executor assigns priority zero. The first and middle statements overwrite the same key.
+        for (ui32 i = 0; i < 129; ++i) {
+            auto params = TParamsBuilder().AddParam("$k").Uint32(i == 64 ? 0 : i).Build()
+                .AddParam("$v").Uint32(i).Build().Build();
+            auto write = kikimr.RunCall([&] {
+                return session.ExecuteQuery(R"(
+                    DECLARE $k AS Uint32;
+                    DECLARE $v AS Uint32;
+                    UPSERT INTO Items (Key, V) VALUES ($k, $v) RETURNING Key;
+                )", TTxControl::Tx(tx), params).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(flushCount, 0);
+        auto commit = kikimr.RunCall([&] { return tx.Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+        auto read = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT V FROM Items WHERE Key = 0u", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson("[[64u]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
     class TDeferredEffects : public TTableDataModificationTester {
     protected:
         void DoExecute() override {
@@ -73,6 +247,40 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         TDeferredEffects tester;
         tester.SetIsOlap(true);
         tester.Execute();
+    }
+
+    static void CheckUpsertPreservesDefaultFromPreviousStatement(TStringBuf columnDefinition, bool enableIndexStreamWrite, bool withReturning) {
+        auto settings = TReturningAfterBlindUpsertFixture::MakeSettings(enableIndexStreamWrite);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableCompileTimeDefaults(true);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteQuery(
+            TStringBuilder() << "CREATE TABLE T (k Int32 NOT NULL, d " << columnDefinition << ", p Int32 NOT NULL, PRIMARY KEY (k))",
+            TTxControl::NoTx()).ExtractValueSync());
+
+        const TString query = TStringBuilder()
+            << "UPSERT INTO T (k, d, p) VALUES (7, 77, 10);"
+            << "UPSERT INTO T (k, p) VALUES (7, 20)" << (withReturning ? " RETURNING p;" : ";");
+        auto write = session.ExecuteQuery(query, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).ExtractValueSync();
+        AssertSuccessResult(write);
+        if (withReturning) {
+            UNIT_ASSERT_VALUES_EQUAL(write.GetResultSets().size(), 1u);
+            CompareYson("[[20]]", FormatResultSetYson(write.GetResultSet(0)));
+        }
+
+        // RETURNING p cannot reveal a stale lookup of d. Check the row in a new transaction.
+        auto read = session.ExecuteQuery("SELECT k, d, p FROM T", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(read);
+        CompareYson("[[7;77;20]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST_QUAD(UpsertPreservesSerialFromPreviousStatement, EnableIndexStreamWrite, WithReturning) {
+        CheckUpsertPreservesDefaultFromPreviousStatement("Serial", EnableIndexStreamWrite, WithReturning);
+    }
+
+    Y_UNIT_TEST(LegacyUpsertPreservesLiteralDefaultFromPreviousStatement) {
+        CheckUpsertPreservesDefaultFromPreviousStatement("Int32 NOT NULL DEFAULT 42",
+            /* enableIndexStreamWrite */ false, /* withReturning */ false);
     }
 
     class TExplicitTcl : public TTableDataModificationTester {
@@ -3445,6 +3653,77 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         tester.SetIsOlap(false);
         tester.SetUseRealThreads(false);
         tester.Execute();
+    }
+
+    static void UpdateIndexStreamWriteConfig(TKikimrRunner& kikimr, bool enable) {
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+
+        NKikimrConfig::TAppConfig config = *kikimr.GetTestServer().GetSettings().AppConfig;
+        config.MutableTableServiceConfig()->SetEnableIndexStreamWrite(enable);
+
+        for (const auto& service : {
+                MakeKqpProxyID(runtime.GetNodeId()),
+                MakeKqpCompileServiceID(runtime.GetNodeId())}) {
+            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            *request->Record.MutableConfig() = config;
+            runtime.Send(service, edgeActor, request.Release());
+            auto response = runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(
+                edgeActor, TDuration::Seconds(10));
+            UNIT_ASSERT_C(response, "KQP service must acknowledge the EnableIndexStreamWrite update");
+        }
+    }
+
+    Y_UNIT_TEST(IndexStreamWriteToggleInsideTransaction) {
+        TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+
+        TKikimrRunner kikimr(settings);
+
+        auto client = kikimr.GetQueryClient();
+        auto create = client.ExecuteQuery(Q_(R"(
+            CREATE TABLE `/Root/test` (
+                Key Uint32 NOT NULL,
+                Value1 String,
+                Value2 String,
+                PRIMARY KEY (Key),
+                INDEX idx1 GLOBAL SYNC ON (Value1),
+                INDEX idx2 GLOBAL SYNC ON (Value2)
+            );
+        )"), TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), EStatus::SUCCESS, create.GetIssues().ToString());
+
+        auto session = client.GetSession().GetValueSync().GetSession();
+        auto txResult = session.BeginTransaction(TTxSettings::SerializableRW()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(txResult.GetStatus(), EStatus::SUCCESS, txResult.GetIssues().ToString());
+        auto tx = txResult.GetTransaction();
+
+        auto result = session.ExecuteQuery(Q_(R"(
+            PRAGMA kikimr.KqpForceImmediateEffectsExecution="true";
+            UPSERT INTO `/Root/test` (Key, Value1, Value2) VALUES (1u, "a1", "b1");
+        )"), TTxControl::Tx(tx)).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        UpdateIndexStreamWriteConfig(kikimr, false);
+
+        result = session.ExecuteQuery(Q_(R"(
+            PRAGMA kikimr.KqpForceImmediateEffectsExecution="true";
+            UPSERT INTO `/Root/test` (Key, Value1, Value2) VALUES (2u, "a2", "b2");
+        )"), TTxControl::Tx(tx)).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
+        // The abort must come from the index maintenance mode conflict, not from anything else.
+        UNIT_ASSERT_C(HasIssue(result.GetIssues(), NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED,
+            [](const NYdb::NIssue::TIssue& issue) {
+                return issue.GetMessage().find(
+                    "both through the index stream write and through direct writes") != std::string::npos;
+            }), result.GetIssues().ToString());
+
+        result = session.ExecuteQuery(Q_(R"(
+            PRAGMA kikimr.KqpForceImmediateEffectsExecution="true";
+            SELECT * FROM `/Root/test` ORDER BY Key;
+        )"), TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        CompareYson(R"([])", FormatResultSetYson(result.GetResultSet(0)));
     }
 }
 

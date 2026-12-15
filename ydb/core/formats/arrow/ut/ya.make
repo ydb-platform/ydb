@@ -7,6 +7,7 @@ PEERDIR(
     contrib/libs/apache/arrow
     ydb/library/arrow_kernels
     ydb/library/formats/arrow/simple_builder
+    ydb/core/formats/arrow/accessor/abstract
     ydb/core/formats/arrow/filter
     ydb/core/formats/arrow/hash
     ydb/core/formats/arrow/printer
@@ -40,6 +41,7 @@ SRCS(
     ut_column_filter.cpp
     ut_dictionary.cpp
     ut_hash.cpp
+    ut_minmax.cpp
     ut_printer.cpp
     ut_program_step.cpp
     ut_reader.cpp

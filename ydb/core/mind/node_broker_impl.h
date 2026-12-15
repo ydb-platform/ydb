@@ -3,6 +3,7 @@
 #include "node_broker.h"
 #include "slot_indexes_pool.h"
 
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/cms/console/console.h>
@@ -67,17 +68,20 @@ public:
                     TEvNodeBroker::TEvRegistrationRequest::TPtr request,
                     NActors::TScopeId scopeId,
                     TSubDomainKey servicedSubDomain,
-                    TString error)
+                    TString error,
+                    TBridgeInfo::TPtr bridgeInfo)
                 : Request(request)
                 , ScopeId(scopeId)
                 , ServicedSubDomain(servicedSubDomain)
                 , Error(std::move(error))
+                , BridgeInfo(std::move(bridgeInfo))
             {}
 
             TEvNodeBroker::TEvRegistrationRequest::TPtr Request;
             NActors::TScopeId ScopeId;
             TSubDomainKey ServicedSubDomain;
             TString Error;
+            TBridgeInfo::TPtr BridgeInfo;
         };
 
         struct TEvProcessSubscribersQueue : public TEventLocal<TEvProcessSubscribersQueue, EvProcessSubscribersQueue> {};
@@ -88,6 +92,8 @@ private:
 
     static constexpr TDuration MIN_LEASE_DURATION = TDuration::Minutes(5);
 
+    // the location with the pile name set, or dropped for nullopt
+    static TNodeLocation WithBridgePileName(const TNodeLocation& location, const std::optional<TString>& pileName);
 
     struct TNodeInfo : public TEvInterconnect::TNodeInfo {
         TNodeInfo() = delete;

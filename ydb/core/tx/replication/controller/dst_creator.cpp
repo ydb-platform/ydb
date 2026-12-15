@@ -386,12 +386,15 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         const auto& tenant = AppData()->TenantName;
         const auto database = CanonizePath(Database);
         ColumnExpressionRequest->Record.SetLogicalDatabase(database);
-        if (!std::exchange(DiscoverColumnExpressionService, false) &&
+        const bool forceDiscovery = std::exchange(DiscoverColumnExpressionService, false);
+        if (!forceDiscovery &&
             (CanonizePath(tenant) == database || (tenant.empty() && SplitPath(database).size() == 1)))
         {
             return SendColumnExpressionRequest(SelfId().NodeId(), database);
         }
-        ColumnExpressionDiscoverer = Register(CreateDiscoverer(NKqp::MakeKqpResourceExchangeBoardPath, database, SelfId()));
+        const auto preferredLocalService = forceDiscovery ? TActorId{} : NKqp::MakeKqpCompileServiceID(SelfId().NodeId());
+        ColumnExpressionDiscoverer = Register(CreateDiscoverer(NKqp::MakeKqpResourceExchangeBoardPath,
+            database, SelfId(), preferredLocalService));
     }
 
     void SendColumnExpressionRequest(ui32 node, const TString& computeDatabase) {
@@ -422,6 +425,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
         ColumnExpressionDiscoverer = {};
         const auto& discovered = *ev->Get();
+        if (discovered.LocalNodeId) {
+            return SendColumnExpressionRequest(discovered.LocalNodeId, discovered.Database);
+        }
         if (discovered.InfoEntries.empty()) {
             return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No KQP node found for replication database");
         }

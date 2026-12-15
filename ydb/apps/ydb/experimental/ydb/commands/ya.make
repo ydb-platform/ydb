@@ -4,7 +4,6 @@ SRCS(
     generate.cpp
     udf_package.cpp
     ydb_root.cpp
-    ydb_service_experimental_fq.cpp
     ydb_service_experimental.cpp
     ydb_service_udf.cpp
     ydb_sql.cpp
@@ -23,7 +22,6 @@ PEERDIR(
     ydb/apps/ydb/commands
     ydb/library/workload/imdb
     ydb/public/api/protos
-    ydb/public/lib/fq
     ydb/public/lib/json_value
     ydb/public/lib/operation_id
     ydb/public/lib/ydb_cli/commands

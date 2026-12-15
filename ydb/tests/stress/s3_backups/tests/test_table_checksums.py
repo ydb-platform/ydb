@@ -19,7 +19,6 @@ class TestTableChecksums(StressFixture):
     @pytest.fixture(autouse=True)
     def setup(self):
         yield from self.setup_cluster(
-            nodes=2,
             use_in_memory_pdisks=True,
             extra_feature_flags={
                 "enable_backup_table_checksum": True,
@@ -41,7 +40,7 @@ class TestTableChecksums(StressFixture):
         with ydb.SessionPool(self.driver, size=8) as pool:
             pool.retry_operation_sync(lambda session: session.execute_scheme(
                 f"CREATE TABLE `{source}` (key Uint64 NOT NULL, value Utf8, PRIMARY KEY (key)) "
-                "WITH (UNIFORM_PARTITIONS = 4);"
+                "WITH (PARTITION_AT_KEYS = (256ul, 512ul, 768ul));"
             ))
             for start in range(0, 1024, 64):
                 values = ",".join(f'({key}ul, "initial_{key}"u)' for key in range(start, start + 64))

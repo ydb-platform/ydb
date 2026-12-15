@@ -89,6 +89,9 @@ public:
         bool skipChecksumValidation = false)
     {
         auto check = [&](const auto& result) {
+            UNIT_ASSERT_VALUES_EQUAL(
+                result.Metadata().Settings.SkipChecksumValidation_.value_or(false),
+                skipChecksumValidation);
             const auto operation = this->WaitOpStatus(result, expected);
             if (issue) {
                 UNIT_ASSERT(operation);
@@ -336,7 +339,7 @@ public:
             R"(
             CREATE TABLE `/Root/Other` (
                 key Uint64 NOT NULL, value Utf8, PRIMARY KEY (key)
-            ) WITH (UNIFORM_PARTITIONS = 4);
+            ) WITH (PARTITION_AT_KEYS = (2ul, 3ul, 4ul));
         )",
             false);
         Query(

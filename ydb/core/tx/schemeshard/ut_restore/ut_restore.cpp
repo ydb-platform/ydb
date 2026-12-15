@@ -6678,13 +6678,17 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             };
             expected.AddRow(cells);
         }
-        const auto metadata = NBackup::TMetadata::WithTableChecksum(
-            R"({"version": 1})",
-            {
-                .Count = DisableChecksumOnReboot ? 1 : expected.GetState().GetCount(),
-                .Hash = HexEncode(expected.GetState().GetHashBytes()),
-                .Algorithm = "Sha256",
-            });
+        const NBackup::TTableChecksum restoredChecksum{
+            .Count = expected.GetState().GetCount(),
+            .Hash = HexEncode(expected.GetState().GetHashBytes()),
+            .Algorithm = "Sha256",
+        };
+        auto backupChecksum = restoredChecksum;
+        if constexpr (DisableChecksumOnReboot) {
+            backupChecksum.Count = 1;
+        }
+        const auto metadata =
+            NBackup::TMetadata::WithTableChecksum(R"({"version": 1})", backupChecksum);
 
         const auto data = GenerateTestData(
             R"(
@@ -6782,6 +6786,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto& entry = desc.GetResponse().GetEntry();
         if constexpr (DisableChecksumOnReboot) {
             UNIT_ASSERT_STRING_CONTAINS(entry.DebugString(), "table checksum mismatch");
+            UNIT_ASSERT_STRING_CONTAINS(
+                entry.DebugString(), "; actual " + restoredChecksum.ToString());
             return;
         }
         UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Import::ImportProgress::PROGRESS_DONE);

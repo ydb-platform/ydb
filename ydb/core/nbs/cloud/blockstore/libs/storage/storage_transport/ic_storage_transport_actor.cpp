@@ -89,9 +89,11 @@ void RejectRequestsForNode(
     for (auto it = map.begin(); it != map.end();) {
         auto& request = it->second;
         if (request->ServiceId.NodeId() == nodeId) {
+            // The node is gone while the connect, PBuffer registration
+            // included, is pending.
             NKikimrBlobStorage::NDDisk::TEvConnectResult record;
-            SetSessionBrokenError(record);
-            request->DisconnectPromise.SetValue(nodeId);
+            SetUndeliveryError(record);
+            request->ConnectPromise.SetValue(std::move(record));
 
             map.erase(it++);
         } else {

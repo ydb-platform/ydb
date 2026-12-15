@@ -632,10 +632,8 @@ bool ValidateGeneratedColumnDependencies(
                 return false;
             }
             if (column.GetDefaultFromExpression().GetStored()
-                && dependencyColumn->DefaultKind == ETableColumnDefaultKind::FromSequence)
+                && !ValidateStoredGeneratedSerialDependency(*dependencyColumn, columnName, errStr))
             {
-                errStr = TStringBuilder() << "STORED generated column '" << columnName
-                    << "' cannot depend on Serial column '" << dependency << "'";
                 return false;
             }
             if (source && (alteredColumns.contains(*dependencyId) || dependencyColumn->IsBuildInProgress || dependencyColumn->SetNotNullInProgress)) {

@@ -55,12 +55,21 @@ void CheckGeneratedBuildMetadata(TTestActorRuntime& runtime, ui64 buildId, const
     const auto persisted = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"((
         (let range '('('Id (Null) (Void)) '('ColumnNo (Null) (Void))))
         (return (AsList (SetResult 'Result
-            (SelectRange 'BuildColumnOperationSettings range '('Id 'GeneratedProgram 'DefaultFromExpression) '()))))
+            (SelectRange 'BuildColumnOperationSettings range '('Id 'GeneratedProgram 'DefaultFromExpression 'BuildColumnId) '()))))
     ))");
     const auto rows = NClient::TValue::Create(persisted)[0]["List"];
     UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
     UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[0]["Id"]), buildId);
     UNIT_ASSERT_VALUES_EQUAL(TString(rows[0]["GeneratedProgram"]).empty(), terminal);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["BuildColumnId"]), column.ColumnId);
+    UNIT_ASSERT_VALUES_UNEQUAL(column.ColumnId, 0u);
+    const auto schema = DescribePath(runtime, "/MyRoot/Table");
+    for (const auto& liveColumn : schema.GetPathDescription().GetTable().GetColumns()) {
+        if (liveColumn.GetName() == column.ColumnName) {
+            UNIT_ASSERT_VALUES_EQUAL(liveColumn.GetId(), column.ColumnId);
+            UNIT_ASSERT_VALUES_EQUAL(liveColumn.GetIsBuildInProgress(), !terminal);
+        }
+    }
     NKikimrSchemeOp::TDefaultExpressionColumnDescription persistedExpression;
     UNIT_ASSERT(persistedExpression.ParseFromString(TString(rows[0]["DefaultFromExpression"])));
     UNIT_ASSERT_VALUES_EQUAL(persistedExpression.GetExprText(), text);

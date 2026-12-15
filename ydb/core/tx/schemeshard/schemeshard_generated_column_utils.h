@@ -13,4 +13,15 @@ inline bool IsVirtualGeneratedColumn(const TTableInfo::TColumn& column) {
     return generatedDesc.ParseFromString(column.DefaultValue) && !generatedDesc.GetStored();
 }
 
+inline bool ValidateStoredGeneratedSerialDependency(
+    const TTableInfo::TColumn& dependency, const TString& generatedColumnName, TString& error)
+{
+    if (dependency.DefaultKind == ETableColumnDefaultKind::FromSequence) {
+        error = TStringBuilder() << "STORED generated column '" << generatedColumnName
+            << "' cannot depend on Serial column '" << dependency.Name << "'";
+        return false;
+    }
+    return true;
+}
+
 } // namespace NKikimr::NSchemeShard

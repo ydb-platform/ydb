@@ -453,7 +453,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
 
     TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
         table, copyAlter, *appData->TypeRegistry, limits, subDomain,
-        featureFlags, errStr, localSequences, isInternal, tieringPolicySpecified);
+        featureFlags, errStr, localSequences, /*allowReplicationMode=*/ isInternal, tieringPolicySpecified);
     if (!alterData) {
         status = NKikimrScheme::StatusInvalidParameter;
         return nullptr;
@@ -1018,7 +1018,7 @@ public:
         NKikimrScheme::EStatus status;
         TTableInfo::TAlterDataPtr alterData = ParseParams(
             path, table, alter, IsShadowDataAllowed(), localSequences, errStr, status, context,
-            Transaction.GetInternal(), isGeneratedColumnBuild);
+            /*isInternal=*/ Transaction.GetInternal(), isGeneratedColumnBuild);
         if (!alterData) {
             result->SetError(status, errStr);
             return result;

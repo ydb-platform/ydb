@@ -3,6 +3,7 @@
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
+#include <ydb/core/tx/schemeshard/schemeshard_generated_column_utils.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
 
@@ -440,6 +441,20 @@ private:
         TConclusionSpecialStatus<Ydb::StatusIds::StatusCode, Ydb::StatusIds::SUCCESS, Ydb::StatusIds::BAD_REQUEST>;
 
     TYdbConclusionStatus ValidateGeneratedColumnBuild(const NKikimrIndexBuilder::TColumnBuildSettings& settings, TPathId tablePathId) const {
+        auto status = ValidateGeneratedColumnRequest(settings);
+        if (status.IsFail()) {
+            return status;
+        }
+        const auto& column = settings.column(0);
+        status = ValidateGeneratedColumnOutputType(column);
+        if (status.IsFail()) {
+            return status;
+        }
+        status = ValidateGeneratedColumnDependencies(column, tablePathId);
+        return status.IsFail() ? status : ValidateGeneratedColumnProgram(column);
+    }
+
+    TYdbConclusionStatus ValidateGeneratedColumnRequest(const NKikimrIndexBuilder::TColumnBuildSettings& settings) const {
         if (settings.column_size() != 1) {
             return TYdbConclusionStatus::Fail("ADD GENERATED cannot be combined with other column additions");
         }
@@ -461,6 +476,10 @@ private:
             return TYdbConclusionStatus::Fail("Expected a STORED GENERATED expression without DEFAULT or sequence");
         }
 
+        return TYdbConclusionStatus::Success();
+    }
+
+    TYdbConclusionStatus ValidateGeneratedColumnOutputType(const NKikimrIndexBuilder::TColumnBuildSetting& column) const {
         const auto& type = column.default_from_literal().type();
         const auto& itemType = type.has_optional_type() ? type.optional_type().item() : type;
         if (itemType.has_pg_type()) {
@@ -481,23 +500,30 @@ private:
                 << column.GetColumnName() << "': " << error);
         }
 
+        return TYdbConclusionStatus::Success();
+    }
+
+    TYdbConclusionStatus ValidateGeneratedColumnDependencies(const NKikimrIndexBuilder::TColumnBuildSetting& column, TPathId tablePathId) const {
+        const auto& expression = column.default_from_expression();
         const auto table = Self->Tables.at(tablePathId);
         for (const auto& dependency : expression.GetDependencyColumnNames()) {
-            const auto it = FindIf(table->Columns, [&](const auto& entry) {
-                return entry.second.Name == dependency && !entry.second.IsDropped();
-            });
-            if (it == table->Columns.end()) {
+            const auto* dependencyColumn = table->Columns.FindPtr(table->GetColumnIdByNameSlow(dependency));
+            if (!dependencyColumn) {
                 return TYdbConclusionStatus::Fail(TStringBuilder() << "Generated expression references an unknown column: " << dependency);
             }
-            if (it->second.IsGenerated()) {
+            if (dependencyColumn->IsGenerated()) {
                 return TYdbConclusionStatus::Fail("Generated expression references another generated column");
             }
-            if (it->second.DefaultKind == ETableColumnDefaultKind::FromSequence) {
-                return TYdbConclusionStatus::Fail(TStringBuilder()
-                    << "STORED generated column '" << column.GetColumnName() << "' cannot depend on Serial column '" << dependency << "'");
+            TString error;
+            if (!ValidateStoredGeneratedSerialDependency(*dependencyColumn, column.GetColumnName(), error)) {
+                return TYdbConclusionStatus::Fail(error);
             }
         }
 
+        return TYdbConclusionStatus::Success();
+    }
+
+    TYdbConclusionStatus ValidateGeneratedColumnProgram(const NKikimrIndexBuilder::TColumnBuildSetting& column) const {
         if (column.GetGeneratedProgram().empty()) {
             return TYdbConclusionStatus::Fail("Missing MiniKQL program for STORED GENERATED column");
         }

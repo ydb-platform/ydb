@@ -152,6 +152,8 @@ def run_replay(binary, query, *options, timeout=60, env=None):
         'query_type': 'QUERY_TYPE_SQL_DML',
         'query_cluster': 'local',
         'query_database': '/Root',
+        # Stable compilers still call GetStringSafe("query_syntax"); missing → Not a string.
+        'query_syntax': '1',
         'query_plan': EMPTY_PLAN,
         'table_metadata': json.dumps([]),
         **payload,

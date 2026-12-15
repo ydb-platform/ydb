@@ -77,14 +77,6 @@ private:
         request->Record.SetIssuer(map["issuer"].GetString());
         request->Record.SetAction(map["action"].GetString());
 
-        if (map.contains("drain_data")) {
-            if (!map["drain_data"].IsBoolean()) {
-                ReplyWithError("HTTP/1.1 400 Bad Request\r\n\r\ndrain_data must be a boolean", ctx);
-                return;
-            }
-            request->Record.SetDrainData(map["drain_data"].GetBoolean());
-        }
-
         auto &hosts = map["hosts"].GetArray();
         for (auto &host : hosts)
             *request->Record.AddHosts() = host.GetString();
@@ -97,12 +89,7 @@ private:
         if (params.contains("dry_run"))
             request->Record.SetDryRun(params.find("dry_run")->second == "true");
 
-        CreateCmsPipe(ctx);
-        if (request->Record.GetDrainData()) {
-            CreateTaskRequest = request.Release();
-        } else {
-            NTabletPipe::SendData(ctx, CmsPipe, request.Release());
-        }
+        SendToCms(request.Release(), ctx);
         Become(&TThis::StateCreateTask, ctx, TDuration::Seconds(60), new TEvents::TEvWakeup());
     }
 
@@ -151,8 +138,7 @@ private:
     void ProcessListTasksRequest(const TActorContext &ctx) {
         TAutoPtr<TEvCms::TEvWalleListTasksRequest> request = new TEvCms::TEvWalleListTasksRequest;
 
-        CreateCmsPipe(ctx);
-        NTabletPipe::SendData(ctx, CmsPipe, request.Release());
+        SendToCms(request.Release(), ctx);
         Become(&TThis::StateListTasks, ctx, TDuration::Seconds(60), new TEvents::TEvWakeup());
     }
 
@@ -206,8 +192,7 @@ private:
         TAutoPtr<TEvCms::TEvWalleCheckTaskRequest> request = new TEvCms::TEvWalleCheckTaskRequest;
         request->Record.SetTaskId(id);
 
-        CreateCmsPipe(ctx);
-        NTabletPipe::SendData(ctx, CmsPipe, request.Release());
+        SendToCms(request.Release(), ctx);
         Become(&TThis::StateCheckTask, ctx, TDuration::Seconds(60), new TEvents::TEvWakeup());
     }
 
@@ -257,8 +242,7 @@ private:
         TAutoPtr<TEvCms::TEvWalleRemoveTaskRequest> request = new TEvCms::TEvWalleRemoveTaskRequest;
         request->Record.SetTaskId(id);
 
-        CreateCmsPipe(ctx);
-        NTabletPipe::SendData(ctx, CmsPipe, request.Release());
+        SendToCms(request.Release(), ctx);
         Become(&TThis::StateRemoveTask, ctx, TDuration::Seconds(60), new TEvents::TEvWakeup());
     }
 
@@ -345,7 +329,7 @@ private:
         ReplyWithError(TString("HTTP/1.1 408 Request Timeout\r\n\r\nCMS request timeout"), ctx);
     }
 
-    void CreateCmsPipe(const TActorContext &ctx) {
+    void SendToCms(IEventBase *ev, const TActorContext &ctx) {
         Y_ABORT_UNLESS(!CmsPipe);
 
         NTabletPipe::TClientConfig pipeConfig;
@@ -354,28 +338,17 @@ private:
             .MaxRetryTime = TDuration::Seconds(10),
         };
         CmsPipe = ctx.RegisterWithSameMailbox(NTabletPipe::CreateClient(ctx.SelfID, MakeCmsID(), pipeConfig));
+        NTabletPipe::SendData(ctx, CmsPipe, ev);
     }
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const TActorContext &ctx) {
         TEvTabletPipe::TEvClientConnected *msg = ev->Get();
 
-        if (msg->ClientId != CmsPipe) {
+        if (msg->ClientId != CmsPipe || msg->Status == NKikimrProto::OK) {
             return;
         }
 
-        if (msg->Status != NKikimrProto::OK) {
-            HandlePipeDestroyed(ctx);
-            return;
-        }
-
-        if (CreateTaskRequest) {
-            NKikimrCms::TVersionInfo versionInfo;
-            if (!versionInfo.ParseFromString(msg->VersionInfo) || !versionInfo.GetSupportWalleDrainData()) {
-                ReplyWithError("HTTP/1.1 400 Bad Request\r\n\r\nCMS does not support drain_data", ctx);
-                return;
-            }
-            NTabletPipe::SendData(ctx, CmsPipe, CreateTaskRequest.Release());
-        }
+        HandlePipeDestroyed(ctx);
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TActorContext &ctx) {
@@ -396,7 +369,6 @@ private:
     }
 
     NMon::TEvHttpInfo::TPtr RequestEvent;
-    TAutoPtr<TEvCms::TEvWalleCreateTaskRequest> CreateTaskRequest;
     TActorId CmsPipe;
 };
 

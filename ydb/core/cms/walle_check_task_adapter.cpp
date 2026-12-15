@@ -38,9 +38,8 @@ public:
         auto &task = State->WalleTasks.find(id)->second;
         info.SetTaskId(id);
 
-        auto request = State->ScheduledRequests.find(task.RequestId);
-        if (request != State->ScheduledRequests.end() && request->second.Request.ActionsSize()) {
-            auto &req = request->second;
+        if (State->ScheduledRequests.contains(task.RequestId)) {
+            auto &req = State->ScheduledRequests.find(task.RequestId)->second;
 
             for (auto &action : req.Request.GetActions()) {
                 *info.AddHosts() = action.GetHost();

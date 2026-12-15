@@ -8,24 +8,14 @@
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <util/system/getpid.h>
 
-#include <algorithm>
-#include <limits>
-
 namespace NActors {
-    const ui32 RdmaRuntimeMaxQpPoolSize = std::numeric_limits<ui16>::max();
-
-    NInterconnect::NRdma::TRdmaRuntimeParams CreateRdmaRuntimeParams(
-            int maxWr, bool enableSendReceive, ui32 qpPoolSize, ui32 qpCachePoolId) noexcept {
-        qpPoolSize = std::min(qpPoolSize, RdmaRuntimeMaxQpPoolSize);
+    NInterconnect::NRdma::TRdmaRuntimeParams CreateRdmaRuntimeParams(int maxWr, bool enableSendReceive) noexcept {
         const int rdmaReceiveBufSize = TTcpPacketBuf::FullPacketSize;
         return {
             -1,
             maxWr,
             enableSendReceive ? maxWr : 0,
             enableSendReceive ? rdmaReceiveBufSize : 0,
-            static_cast<ui16>(qpPoolSize),
-            1024,
-            qpCachePoolId,
         };
     }
 
@@ -382,7 +372,7 @@ namespace NActors {
             DropOutgoingHandshake();
         } else if (ev->Sender == OutgoingHandshakeActor) {
             LOG_LOG_IC(NActorsServices::INTERCONNECT, "ICP20", handshakeSuccessLogPriority, "outgoing handshake succeeded");
-            if (auto rdmaDisabled = msg->RdmaHanshakeResult.GetDisabled()) {
+            if (auto rdmaDisabled = ev->Get()->RdmaHanshakeResult.GetDisabled()) {
                 runDelayedRdmaHandshakeTimer = rdmaDisabled->RunDelayedHandshake;
             }
             DropIncomingHandshake();

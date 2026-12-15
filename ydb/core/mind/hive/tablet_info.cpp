@@ -196,13 +196,10 @@ bool TTabletInfo::IsStopped() const {
     return VolatileState == EVolatileState::TABLET_VOLATILE_STATE_STOPPED;
 }
 
-bool TTabletInfo::IsAllowedByBalancerPolicy() const {
+bool TTabletInfo::IsGoodForBalancer(TInstant now) const {
     return (BalancerPolicy == EBalancerPolicy::POLICY_BALANCE)
-            && !Hive.IsInBalancerIgnoreList(GetTabletType());
-}
-
-bool TTabletInfo::IsInBalancerCooldown(TInstant now) const {
-    return now - LastBalancerDecisionTime <= Hive.GetTabletKickCooldownPeriod();
+            && !Hive.IsInBalancerIgnoreList(GetTabletType())
+            && (now - LastBalancerDecisionTime > Hive.GetTabletKickCooldownPeriod());
 }
 
 bool TTabletInfo::InitiateBoot(TNodeId node) {

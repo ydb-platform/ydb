@@ -261,9 +261,7 @@ public:
     void Complete(const TActorContext &ctx) override {
         LOG_DEBUG(ctx, NKikimrServices::CMS, "TTxLoadState Complete");
         Self->Become(&TCms::StateWork);
-        NKikimrCms::TVersionInfo versionInfo;
-        versionInfo.SetSupportWalleDrainData(true);
-        Self->SignalTabletActive(ctx, versionInfo.SerializeAsString());
+        Self->SignalTabletActive(ctx);
         Self->SchedulePermissionsCleanup(ctx);
         Self->ScheduleNotificationsCleanup(ctx);
         Self->ScheduleLogCleanup(ctx);

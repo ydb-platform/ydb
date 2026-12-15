@@ -478,8 +478,6 @@ class TJsonNodes : public TViewerPipeClient {
             if (Disconnected) {
                 if (SystemState.HasDisconnectTime()) {
                     return static_cast<int>(GetDisconnectTime().Seconds()) - static_cast<int>(now.Seconds()); // negative for disconnected nodes
-                } else if (SystemState.HasStartTime()) {
-                    return static_cast<int>(now.Seconds()) - static_cast<int>(GetStartTime().Seconds());
                 } else {
                     return std::nullopt;
                 }
@@ -732,9 +730,6 @@ class TJsonNodes : public TViewerPipeClient {
 
         void MergeFrom(const NKikimrWhiteboard::TSystemStateInfo& systemState, TInstant now) {
             SystemState.MergeFrom(systemState);
-            // we received valid data, so the node should not be considered disconnected
-            Disconnected = false;
-            Problems = false;
             Cleanup();
             CalcDatabase();
             CalcCpuUsage();
@@ -2140,18 +2135,14 @@ public:
         }
         if (FilterStorageStage == EFilterStorageStage::VSlots && VSlotsResponse && VSlotsResponse->IsDone()) {
             if (VSlotsResponse->IsOk()) {
-                if (!FilterGroupIds.empty()) {
-                    std::unordered_set<TNodeId> prevFilterNodeIds = std::move(FilterNodeIds);
-                    for (const auto& slotEntry : VSlotsResponse->Get()->Record.GetEntries()) {
-                        if (FilterGroupIds.count(slotEntry.GetInfo().GetGroupId()) > 0) {
-                            if (prevFilterNodeIds.empty() || prevFilterNodeIds.count(slotEntry.GetKey().GetNodeId()) > 0) {
-                                FilterNodeIds.insert(slotEntry.GetKey().GetNodeId());
-                            }
-                        }
-                    }
-                }
+                std::unordered_set<TNodeId> prevFilterNodeIds = std::move(FilterNodeIds);
                 std::unordered_map<std::pair<TNodeId, ui32>, std::size_t> slotsPerDisk;
                 for (const auto& slotEntry : VSlotsResponse->Get()->Record.GetEntries()) {
+                    if (FilterGroupIds.count(slotEntry.GetInfo().GetGroupId()) > 0) {
+                        if (prevFilterNodeIds.empty() || prevFilterNodeIds.count(slotEntry.GetKey().GetNodeId()) > 0) {
+                            FilterNodeIds.insert(slotEntry.GetKey().GetNodeId());
+                        }
+                    }
                     TNode* node = FindNode(slotEntry.GetKey().GetNodeId());
                     if (node) {
                         node->SysViewVDisks.emplace_back(slotEntry);

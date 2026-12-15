@@ -45,15 +45,6 @@ TString EBalancerTypeName(EBalancerType value) {
     }
 }
 
-TString EBalancerSuppressReasonName(EBalancerSuppressReason value) {
-    switch (value) {
-        case EBalancerSuppressReason::PreviousRunNoMovements: return "previous run of this type made no movements";
-        case EBalancerSuppressReason::AnotherBalancerRunning: return "another balancer is running";
-        case EBalancerSuppressReason::SubActorActivity: return "sub-actor activity";
-    }
-    return Sprintf("%d", static_cast<int>(value));
-}
-
 TString EResourceToBalanceName(EResourceToBalance value) {
     switch (value) {
         case EResourceToBalance::ComputeResources: return "ComputeResources";

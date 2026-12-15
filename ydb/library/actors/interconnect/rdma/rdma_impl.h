@@ -3,7 +3,6 @@
 #include "ctx.h"
 #include "events.h"
 #include "rdma.h"
-#include "rdma_qp_cache_impl.h"
 #include "mem_pool.h"
 
 #include <contrib/libs/ibdrv/include/infiniband/verbs.h>
@@ -15,9 +14,9 @@
 #include <library/cpp/threading/queue/mpsc_read_as_filled.h>
 
 
+
 #include <util/thread/lfqueue.h>
 #include <util/system/guard.h>
-#include <util/system/rwlock.h>
 #include <util/system/spinlock.h>
 #include <util/system/thread.h>
 #include <util/system/yield.h>
@@ -29,25 +28,22 @@
 
 namespace NInterconnect::NRdma {
 
-void Y_FORCE_INLINE TsanAcquire(const void* addr) {
+void Y_FORCE_INLINE MemoryOrderAcquire(void* addr) {
+    atomic_thread_fence(std::memory_order_acquire);
 #if defined(_tsan_enabled_)
-    __tsan_acquire(const_cast<void*>(addr));
+    __tsan_acquire(addr);
 #else
     Y_UNUSED(addr);
 #endif
 }
 
-void Y_FORCE_INLINE TsanRelease(void* addr) {
+void Y_FORCE_INLINE MemoryOrderRlease(void* addr) {
+    atomic_thread_fence(std::memory_order_release);
 #if defined(_tsan_enabled_)
     __tsan_release(addr);
 #else
     Y_UNUSED(addr);
 #endif
-}
-
-void Y_FORCE_INLINE MemoryOrderAcquire(const void* addr) {
-    atomic_thread_fence(std::memory_order_acquire);
-    TsanAcquire(addr);
 }
 
 NMonitoring::TDynamicCounterPtr MakeCounters(NMonitoring::TDynamicCounters* counters);
@@ -399,78 +395,32 @@ private:
     absl::flat_hash_map<ui32, NActors::TActorId> QpActors;
 };
 
-// Native verbs resources must outlive every QP created against them, but they
-// do not need to keep the ICq wrapper, its poller thread or pending builders
-// alive. TQueuePair holds this object directly to express that dependency.
-class TCqVerbsResources {
-public:
-    ~TCqVerbsResources() {
-        Y_UNUSED(Destroy());
-    }
-
-    int Destroy() noexcept {
-        int result = Srq.Destroy();
-
-        if (Cq) {
-            if (const int err = ibv_destroy_cq(Cq)) {
-                Cerr << "Unable to destroy CQ, err: " << err << ", errno: " << errno << Endl;
-                Y_DEBUG_ABORT_UNLESS(false);
-                if (!result) {
-                    result = err;
-                }
-            } else {
-                Cq = nullptr;
-            }
-        }
-
-        // The completion channel must be destroyed after its CQ.
-        if (!Cq && CompChannel) {
-            if (ibv_destroy_comp_channel(CompChannel)) {
-                Cerr << "Unable to destroy completion event channel, errno: " << errno << Endl;
-                Y_DEBUG_ABORT_UNLESS(false);
-                if (!result) {
-                    result = errno;
-                }
-            } else {
-                CompChannel = nullptr;
-            }
-        }
-
-        return result;
-    }
-
-    ibv_cq* Cq = nullptr;
-    TSrq Srq;
-    ibv_comp_channel* CompChannel = nullptr;
-};
-
 class TCqCommon : public ICq {
 public:
     TCqCommon(NActors::TActorSystem* as)
         : As(as)
-        , VerbsResources(std::make_shared<TCqVerbsResources>())
+        , Cq(nullptr)
     {}
 
     virtual ~TCqCommon() = default;
 
     virtual void ReturnWr(IWr*) noexcept = 0;
 
-    ibv_cq* GetCq() noexcept override {
-        return VerbsResources->Cq;
+    ibv_cq* GetCq() noexcept {
+        return Cq;
     }
 
-    ibv_srq* GetSrq() noexcept override {
-        return VerbsResources->Srq.Get();
+    ibv_srq* GetSrq() noexcept {
+        return Srq.Get();
     }
 
-    int Init(const TRdmaCtx* ctx, const TRdmaRuntimeParams& params, std::shared_ptr<IMemPool> memPool, struct ibv_comp_channel* ch, IQpCache::TPtr qpCache) noexcept {
-        QpCache = std::move(qpCache);
-        VerbsResources->Cq = ibv_create_cq(ctx->GetContext(), params.MaxCqe, nullptr, ch, 0);
-        if (!VerbsResources->Cq) {
+    int Init(const TRdmaCtx* ctx, const TRdmaRuntimeParams& params, std::shared_ptr<IMemPool> memPool, struct ibv_comp_channel* ch) noexcept {
+        Cq = ibv_create_cq(ctx->GetContext(), params.MaxCqe, nullptr, ch, 0);
+        if (!Cq) {
             return errno;
         }
         if (params.MaxSrqWr > 0) {
-            if (const int err = VerbsResources->Srq.Init(ctx, params, std::move(memPool))) {
+            if (const int err = Srq.Init(ctx, params, std::move(memPool))) {
                 if (const int destroyErr = DestroyCq()) {
                     return destroyErr;
                 }
@@ -481,7 +431,7 @@ public:
     }
 
     int Do(std::span<ibv_wc> wc) noexcept {
-        return ibv_poll_cq(VerbsResources->Cq, wc.size(), &wc.front());
+        return ibv_poll_cq(Cq, wc.size(), &wc.front());
     }
 
     virtual void Idle() noexcept {
@@ -489,44 +439,24 @@ public:
     }
 
     int DestroyCq() noexcept {
-        DrainQpCache();
-        return VerbsResources->Destroy();
-    }
-
-    TGetQpResult GetQp(const NActors::TActorContext& actorCtx) noexcept override {
-        TReadGuard guard(QpCacheLock);
-        if (!QpCache) {
-            return TQpNoResources();
+        if (const int err = Srq.Destroy()) {
+            return err;
         }
-        return QpCache->GetQp(actorCtx, shared_from_this());
-    }
-
-    void StopQpCache() noexcept override {
-        DrainQpCache();
+        if (Cq) {
+            if (const int err = ibv_destroy_cq(Cq)) {
+                Cerr << "Unable to destroy CQ, err: " << err << ", errno: " << errno << Endl;
+                Y_DEBUG_ABORT_UNLESS(false);
+                return err;
+            }
+            Cq = nullptr;
+        }
+        return 0;
     }
 
 protected:
-    std::shared_ptr<TCqVerbsResources> GetVerbsResources() noexcept override {
-        return VerbsResources;
-    }
-
-    void DrainQpCache() {
-        IQpCache::TPtr cache;
-        {
-            TWriteGuard guard(QpCacheLock);
-            cache.swap(QpCache);
-        }
-        if (cache) {
-            cache->Stop();
-        }
-    }
-
     NActors::TActorSystem* const As;
-    std::shared_ptr<TCqVerbsResources> VerbsResources;
-private:
-    TRWMutex QpCacheLock;
-    IQpCache::TPtr QpCache;
-
+    ibv_cq* Cq;
+    TSrq Srq;
 };
 
 class TWr : public ICq::IWr {
@@ -550,6 +480,7 @@ public:
     }
 
     void Reply(NActors::TActorSystem* as, const ibv_wc* wc) noexcept {
+        MemoryOrderAcquire(&Cb);
         if (Cb) {
             if (wc) {
                 if (wc->status == IBV_WC_SUCCESS) {
@@ -583,16 +514,7 @@ public:
 
     void AttachCb(std::function<void(NActors::TActorSystem* as, TEvRdmaIoDone*)> cb) noexcept {
         Cb = std::move(cb);
-    }
-
-    void TsanReleaseForCompletion() noexcept {
-        // The release fence is shared by the batch in BuildListOfVerbs.
-        TsanRelease(&Cb);
-    }
-
-    void TsanAcquireForCompletion() const noexcept {
-        // The acquire fence is shared by the completion batch in HandleWc.
-        TsanAcquire(&Cb);
+        MemoryOrderRlease(&Cb);
     }
 
     void ResetTimer() noexcept {
@@ -612,7 +534,7 @@ private:
 };
 
 template<class TCq>
-static ICq::TPtr CreateCq(const TRdmaCtx* ctx, NActors::TActorSystem* as, TRdmaRuntimeParams runtimeParams, std::shared_ptr<IMemPool> memPool, NMonitoring::TDynamicCounters* counter, IQpCache::TPtr qpCache, TCqDestroyer cqDestroyer) noexcept {
+static ICq::TPtr CreateCq(const TRdmaCtx* ctx, NActors::TActorSystem* as, TRdmaRuntimeParams runtimeParams, std::shared_ptr<IMemPool> memPool, NMonitoring::TDynamicCounters* counter) noexcept {
     const ibv_device_attr& attr = ctx->GetDevAttr();
     if (runtimeParams.MaxCqe <= 0) {
         runtimeParams.MaxCqe = attr.max_cqe;
@@ -632,8 +554,8 @@ static ICq::TPtr CreateCq(const TRdmaCtx* ctx, NActors::TActorSystem* as, TRdmaR
         runtimeParams.MaxSrqWr = Min(runtimeParams.MaxSrqWr, attr.max_srq_wr);
     }
 
-    auto p = std::make_unique<TCq>(as, runtimeParams.MaxWr, counter);
-    int err = p->Init(ctx, runtimeParams, std::move(memPool), std::move(qpCache));
+    auto p = std::make_shared<TCq>(as, runtimeParams.MaxWr, counter);
+    int err = p->Init(ctx, runtimeParams, std::move(memPool));
     if (err) {
         return nullptr;
     }
@@ -642,11 +564,7 @@ static ICq::TPtr CreateCq(const TRdmaCtx* ctx, NActors::TActorSystem* as, TRdmaR
        return nullptr;
     }
 
-    TCq* raw = p.release();
-    if (cqDestroyer) {
-        return ICq::TPtr(raw, std::move(cqDestroyer));
-    }
-    return ICq::TPtr(raw);
+    return p;
 }
 
 class TSimpleCqBase : public TCqCommon {
@@ -692,7 +610,6 @@ public:
 
     void SetTerminalError(int error) noexcept {
         TerminalError.store(error ? error : TSrq::CqTerminalError, std::memory_order_relaxed);
-        DrainQpCache();
     }
 
     TWrStats GetWrStats() const noexcept override {
@@ -733,7 +650,7 @@ public:
             return false;
         }
         auto cmd = new TSrq::TCmd{qpNum, TSrq::TCmd::RegQp, actorId};
-        return VerbsResources->Srq.EnqueueCmd(cmd);
+        return Srq.EnqueueCmd(cmd);
     }
 
     bool DeregisterQpAsync(ui32 qpNum) noexcept override {
@@ -741,7 +658,7 @@ public:
             return false;
         }
         auto cmd = new TSrq::TCmd{qpNum, TSrq::TCmd::DeregQp, NActors::TActorId()};
-        return VerbsResources->Srq.EnqueueCmd(cmd);
+        return Srq.EnqueueCmd(cmd);
     }
 
     // Builds and posts pending RDMA send WRs.
@@ -802,7 +719,7 @@ public:
         TThread::SetCurrentThreadName("RdmaCqThread");
         SetSigHandler();
         TSimpleCqBase* cq = reinterpret_cast<TSimpleCqBase*>(p);
-        cq->CqThreadId.store(pthread_self(), std::memory_order_relaxed);
+        cq->CqThreadId = pthread_self();
         cq->Loop();
         return nullptr;
     }
@@ -829,16 +746,16 @@ public:
                         }
                         VerbsBuildingState.Lock.Release();
                     }
-                    if (VerbsResources->Srq.HasPendingRefillSlots()) {
+                    if (Srq.HasPendingRefillSlots()) {
                         static constexpr ui64 SrqRefillRetryPeriod = 1024;
                         if ((++SrqRefillRetryCounter & (SrqRefillRetryPeriod - 1)) == 0) {
-                            if (auto error = VerbsResources->Srq.RetryPendingRefillSlots(1)) {
+                            if (auto error = Srq.RetryPendingRefillSlots(1)) {
                                 SetTerminalError(error);
                                 idleAllowed = false;
                                 MaybeIdle.store(false);
                             }
                         }
-                        if (VerbsResources->Srq.HasPendingRefillSlots()) {
+                        if (Srq.HasPendingRefillSlots()) {
                             idleAllowed = false;
                             MaybeIdle.store(false);
                             SpinLockPause();
@@ -862,10 +779,10 @@ public:
     }
 
     void HandleErr() noexcept {
-        VerbsResources->Srq.CloseCommands();
-        VerbsResources->Srq.ProcessCommands();
+        Srq.CloseCommands();
+        Srq.ProcessCommands();
         const int terminalError = TerminalError.load(std::memory_order_relaxed);
-        VerbsResources->Srq.NotifyTerminalError(As, terminalError);
+        Srq.NotifyTerminalError(As, terminalError);
         for (size_t i = 0; i < WrBuf.size(); i++) {
             TWr* wr = &WrBuf[i];
             wr->ReplyCqErr(As);
@@ -875,16 +792,14 @@ public:
     }
 
     void HandleWc(ibv_wc* wc, size_t sz) noexcept {
-        atomic_thread_fence(std::memory_order_acquire);
         for (size_t i = 0; i < sz; i++, wc++) {
             if (wc->wr_id & TSrq::SRQ_WR_MASK) {
-                VerbsResources->Srq.ProcessCommands();
-                if (auto error = VerbsResources->Srq.HandleWc(As, wc)) {
+                Srq.ProcessCommands();
+                if (auto error = Srq.HandleWc(As, wc)) {
                     SetTerminalError(error);
                 }
             } else {
                 TWr* wr = &WrBuf[wc->wr_id];
-                wr->TsanAcquireForCompletion();
                 double passed = wr->GetTimePassed();
                 RdmaDeviceVerbTimeUs->Collect(passed * 1000000.0);
                 wr->Reply(As, wc);
@@ -905,16 +820,14 @@ public:
     }
 
     void Awake() noexcept {
-        const pthread_t cqThreadId = CqThreadId.load(std::memory_order_relaxed);
-        if (cqThreadId) {
-            pthread_kill(cqThreadId, SIGUSR1);
+        if (CqThreadId) {
+            pthread_kill(CqThreadId, SIGUSR1);
         }
     }
 
 protected:
     bool IsCqThread() const noexcept {
-        const pthread_t cqThreadId = CqThreadId.load(std::memory_order_relaxed);
-        return cqThreadId && pthread_equal(pthread_self(), cqThreadId);
+        return CqThreadId && pthread_equal(pthread_self(), CqThreadId);
     }
 
     // External terminal notifications may arrive through async_fd while the poller
@@ -972,7 +885,7 @@ protected:
     ui64 SrqRefillRetryCounter = 0;
     NMonitoring::THistogramPtr RdmaDeviceVerbTimeUs;
 private:
-    std::atomic<pthread_t> CqThreadId = {};
+    pthread_t CqThreadId = {};
 };
 
 }

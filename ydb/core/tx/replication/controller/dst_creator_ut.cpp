@@ -185,8 +185,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto checkSwitchover = [&](const TString& src, const TString& dst) {
             TTopicMirrorSettings mirror;
             mirror.Config->SetConsumer("replicator");
-            runtime.Register(CreateDstTopicCreator(env.GetSender(), schemeShard, env.GetYdbProxy(),
-                "/Root", env.GetPathId("/Root"), 1, 1, src, dst, std::move(mirror), true));
+            runtime.Register(CreateDstTopicCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = schemeShard,
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .SrcPath = src,
+                .DstPath = dst,
+                .Switchover = true,
+            }, std::move(mirror)));
             return runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         };
         const auto behind = checkSwitchover("/Root/Dst", "/Root/Unsplit");

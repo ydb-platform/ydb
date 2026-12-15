@@ -4,3 +4,5 @@
 /.github/workflows/ydbdoc-* @ydb-platform/docs     
 /CHANGELOG.md @ydb-platform/changelog-reviewers
 /ydb/docs/ @ydb-platform/docs
+/ydb/tools/query_replay/ @ydb-platform/qp
+/ydb/tools/query_replay_yt/ @ydb-platform/qp

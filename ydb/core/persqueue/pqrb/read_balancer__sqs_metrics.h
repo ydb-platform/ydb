@@ -8,7 +8,7 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/generic/array_ref.h>
-#include <util/generic/maybe.h>
+#include <util/generic/vector.h>
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
 
@@ -49,50 +49,27 @@ private:
     i64 Written_ = 0;
 };
 
-// The YMQ queue leader collects into the same histograms while it serves messages from tables, so each update collects only the growth of the topic values.
-class TShadowHistogram {
-public:
-    TShadowHistogram() = default;
-    explicit TShadowHistogram(::NMonitoring::THistogramPtr histogram);
-
-    void Set(TConstArrayRef<ui64> values, const ::NMonitoring::TBucketBounds& bounds);
-    explicit operator bool() const {
-        return Histogram_ != nullptr;
-    }
-
-private:
-    ::NMonitoring::THistogramPtr Histogram_;
-    TVector<ui64> Written_; // empty until the first update, which only sets the baseline
-};
-
-// The YMQ queue leader adds to the same derivative sensors while it serves messages from tables, so each update adds only the growth of the topic value.
-class TShadowDerivative {
-public:
-    TShadowDerivative() = default;
-    explicit TShadowDerivative(::NMonitoring::TDynamicCounters::TCounterPtr counter);
-
-    void Set(ui64 value);
-    explicit operator bool() const {
-        return Counter_ != nullptr;
-    }
-
-private:
-    ::NMonitoring::TDynamicCounters::TCounterPtr Counter_;
-    TMaybe<ui64> Written_; // empty until the first update, which only sets the baseline
+// Cumulative values of the SQS consumer of one partition, as of its last statistics.
+struct TTopicSqsPartitionMetrics {
+    TVector<ui64> MessageLocks;
+    TVector<ui64> MessageLockingDuration;
+    TVector<ui64> WaitingLockingDuration;
+    ui64 MovedToDLQ = 0;
+    ui64 Purged = 0;
 };
 
 struct TTopicQueueLeaderCounters {
-    TShadowDerivative MessagesPurged;
-    TShadowHistogram MessageReceiveAttempts;
-    TShadowHistogram ClientMessageProcessing_Duration;
-    TShadowHistogram MessageReside_Duration;
+    ::NMonitoring::TDynamicCounters::TCounterPtr MessagesPurged;
+    ::NMonitoring::THistogramPtr MessageReceiveAttempts;
+    ::NMonitoring::THistogramPtr ClientMessageProcessing_Duration;
+    ::NMonitoring::THistogramPtr MessageReside_Duration;
 
     ::NMonitoring::TDynamicCounters::TCounterPtr DeleteMessage_Count;
     ::NMonitoring::TDynamicCounters::TCounterPtr ReceiveMessage_EmptyCount;
     ::NMonitoring::TDynamicCounters::TCounterPtr ReceiveMessage_Count;
     ::NMonitoring::TDynamicCounters::TCounterPtr ReceiveMessage_BytesRead;
 
-    TShadowDerivative MessagesMovedToDLQ;
+    ::NMonitoring::TDynamicCounters::TCounterPtr MessagesMovedToDLQ;
 
     ::NMonitoring::TDynamicCounters::TCounterPtr SendMessage_DeduplicationCount;
     ::NMonitoring::TDynamicCounters::TCounterPtr SendMessage_Count;
@@ -114,14 +91,9 @@ public:
 
     TTopicSqsMetricsHandler(const NKikimrPQ::TPQTabletConfig& tabletConfig, const NActors::TActorContext& ctx);
     ~TTopicSqsMetricsHandler();
-    void Update(
-        const TTabletLabeledCountersBase& clientLabeledCounters,
-        const TTabletLabeledCountersBase& mlpConsumerLabeledCounters,
-        TConstArrayRef<ui64> messageLockAttemptsValues,
-        TConstArrayRef<ui64> messageLockingDurationValues,
-        TConstArrayRef<ui64> waitingLockingDurationValues,
-        ui64 deletedByMovedToDlq
-    );
+    bool NeedsRecreation(const NKikimrPQ::TPQTabletConfig& tabletConfig) const;
+    void UpdatePartition(ui32 partitionId, const NKikimrPQ::TAggregatedCounters::TMLPConsumerCounters& consumerCounters);
+    void Update(const TTabletLabeledCountersBase& clientLabeledCounters, const TTabletLabeledCountersBase& mlpConsumerLabeledCounters);
     void AddProxyActionMetrics(const NKikimrPQ::TEvTopicSqsActionMetrics& metrics);
     void AddMessageMetrics(const NKikimrPQ::TEvTopicSqsActionMetrics& metrics);
 
@@ -129,8 +101,13 @@ private:
     void ApplyActionCounterMetrics(const TString& actionName, ui32 errorsCount, ui64 durationMs, ui64 workingDurationMs);
     void FlushPendingActionMetrics();
 
+    TString Account_;
+    TString QueueName_;
+    TString FolderId_;
     ETopicSqsCountersBackend Backend_;
     TTopicQueueLeaderCounters Counters_;
+    // The YMQ queue leader writes the same cumulative sensors, and a statistics round may lack some partitions, so only the growth of each partition is added.
+    absl::flat_hash_map<ui32, TTopicSqsPartitionMetrics> PartitionMetrics_;
 
     ui64 PendingSendMessageCount_ = 0;
     ui64 PendingBytesWritten_ = 0;

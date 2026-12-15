@@ -2243,6 +2243,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
     }
 
     Y_UNIT_TEST(AsyncS3PacksAndRepacks) {
+        using namespace NWrappers::NExternalStorage;
         TEnvironmentSetup env(MakeCoolingTestSettings());
         NKikimrBlobDepot::TS3BackendSettings::TAsyncMode async;
         async.SetTargetObjectBytes(16);
@@ -2281,7 +2282,26 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
         UNIT_ASSERT(bucket.GetObject(objects.front())); // Exactly 50% is still live.
 
+        // Stall the first repack read at router ingress and let the next uploader retry it.
+        const auto tablet = WaitForS3VirtualGroup(env, groupId);
+        Aws::Http::ContinueRequestHandler canContinue;
+        env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvGetObjectRequest::EventType && IsBlobDepotRouterRequest(*env.Runtime, *ev, tablet)) {
+                const auto& get = *ev->Get<TEvGetObjectRequest>();
+                const auto context = std::dynamic_pointer_cast<TS3GetContext>(get.GetRequestContext());
+                UNIT_ASSERT(context && context->Source == TS3GetContext::ESource::Cooling);
+                const auto now = env.Runtime->GetNode(node)->ActorSystem->Monotonic();
+                UNIT_ASSERT_VALUES_EQUAL(context->Deadline - now, TDuration::Minutes(2));
+                canContinue = get.GetRequest().GetContinueRequestHandler();
+                UNIT_ASSERT(canContinue && canContinue(nullptr));
+                return false;
+            }
+            return true;
+        };
         CollectS3GroupThrough(env, writer, groupId, middle);
+        WaitForS3Condition(env, [&] { return bool(canContinue); });
+        env.Runtime->FilterFunction = {};
+        WaitForS3Condition(env, [&] { return !canContinue(nullptr); }, TDuration::Minutes(3));
         WaitForS3Condition(env, [&] { return bucket.GetSize() == 1 && !bucket.GetObject(objects.front()); });
         const auto compacted = bucket.GetObjectKeys();
         UNIT_ASSERT_VALUES_EQUAL(compacted.size(), 1);

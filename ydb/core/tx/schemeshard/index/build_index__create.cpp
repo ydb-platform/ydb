@@ -463,6 +463,7 @@ private:
         if (expression.GetWritable()) {
             return TYdbConclusionStatus::Fail("Column addition with a DEFAULT expression is not supported");
         }
+
         const auto& flags = AppData()->FeatureFlags;
         if (!flags.GetEnableGeneratedStored()) {
             return TYdbConclusionStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "STORED GENERATED columns are disabled");
@@ -491,6 +492,7 @@ private:
             return TYdbConclusionStatus::Fail(TStringBuilder() << "Invalid primitive type for STORED GENERATED column '"
                 << column.GetColumnName() << "': " << static_cast<int>(itemType.type_id()));
         }
+
         NScheme::TTypeInfo typeInfo;
         TString typeMod;
         Ydb::StatusIds::StatusCode status;

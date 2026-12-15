@@ -520,10 +520,12 @@ class TGeneratedColumnScan final: public TBuildScanUpload<NKikimrServices::TActi
     NKikimrConfig::TGeneratedColumnBuildConfig GeneratedConfig;
     THolder<TEvGeneratedColumn::TEvEvaluateBatch> GeneratedInput;
     THolder<TEvGeneratedColumn::TEvResultBatch> GeneratedResult;
+
     NMonitoring::TDynamicCounters::TCounterPtr GeneratedWorkerMessages;
     NMonitoring::TDynamicCounters::TCounterPtr QueuedResultBytesCounter;
     ui64 GeneratedInputBytes = 0;
     ui64 QueuedResultBytes = 0;
+
     size_t GeneratedResultPos = 0;
     bool GeneratedWorkerReady = false;
     bool GeneratedBatchInFlight = false;
@@ -586,7 +588,35 @@ public:
     }
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
-        return FeedGenerated(key, *row);
+        const auto cells = *row;
+        Y_ENSURE(!GeneratedBatchInFlight);
+        const auto limit = GeneratedConfig.GetMaxEvaluationBatchBytes();
+        const auto bytes = TSerializedCellVec::SerializedSize(key)
+            + (cells.empty() ? 0 : TSerializedCellVec::SerializedSize(cells));
+        if (bytes > limit) {
+            UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+            UploadStatus.Issues.AddIssue(TStringBuilder() << "Generated column input exceeds the backfill row limit of " << limit << " bytes");
+            return EScan::Final;
+        }
+
+        if (GeneratedInput && bytes > limit - GeneratedInputBytes) {
+            SendGeneratedBatch();
+        }
+
+        // The iterator has already advanced, including when this row starts the next batch.
+        if (!GeneratedInput) {
+            GeneratedInput = MakeHolder<TEvGeneratedColumn::TEvEvaluateBatch>();
+            GeneratedInput->Reservation = UploadReservation;
+        }
+        GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec::Serialize(cells), bytes});
+        GeneratedInputBytes += bytes;
+
+        if (!GeneratedBatchInFlight && (GeneratedInputBytes == limit
+            || GeneratedInput->Rows.size() >= GeneratedConfig.GetMaxEvaluationBatchRows()))
+        {
+            SendGeneratedBatch();
+        }
+        return GeneratedBatchInFlight ? EScan::Sleep : EScan::Feed;
     }
 
     TAutoPtr<IDestructable> Finish(EStatus status) override {
@@ -609,36 +639,6 @@ private:
             default:
                 this->StateWork(ev);
         }
-    }
-
-    EScan FeedGenerated(TConstArrayRef<TCell> key, TConstArrayRef<TCell> cells) {
-        Y_ENSURE(!GeneratedBatchInFlight);
-        const auto limit = GeneratedConfig.GetMaxEvaluationBatchBytes();
-        const auto bytes = TSerializedCellVec::SerializedSize(key)
-            + (cells.empty() ? 0 : TSerializedCellVec::SerializedSize(cells));
-        if (bytes > limit) {
-            UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
-            UploadStatus.Issues.AddIssue(TStringBuilder() << "Generated column input exceeds the backfill row limit of " << limit << " bytes");
-            return EScan::Final;
-        }
-
-        if (GeneratedInput && bytes > limit - GeneratedInputBytes) {
-            SendGeneratedBatch();
-        }
-
-        // The iterator has already advanced, including when this row starts the next batch.
-        if (!GeneratedInput) {
-            GeneratedInput = MakeHolder<TEvGeneratedColumn::TEvEvaluateBatch>();
-            GeneratedInput->Reservation = UploadReservation;
-        }
-        GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec::Serialize(cells), bytes});
-        GeneratedInputBytes += bytes;
-        if (!GeneratedBatchInFlight && (GeneratedInputBytes == limit
-            || GeneratedInput->Rows.size() >= GeneratedConfig.GetMaxEvaluationBatchRows()))
-        {
-            SendGeneratedBatch();
-        }
-        return GeneratedBatchInFlight ? EScan::Sleep : EScan::Feed;
     }
 
     void SendGeneratedBatch() {
@@ -701,6 +701,7 @@ private:
             const auto bytes = row.Key.GetBuffer().size() + row.Value.size();
             QueuedResultBytes -= bytes;
             *QueuedResultBytesCounter -= bytes;
+
             const auto key = row.Key.GetCells();
             TVector<TCell> value;
             Y_ENSURE(TSerializedCellVec::TryParseCells(row.Value, value));
@@ -723,7 +724,6 @@ private:
         GeneratedBatchInFlight = false;
         Driver->Touch(std::exchange(GeneratedExhausted, false) ? EScan::Reset : EScan::Feed);
     }
-
 };
 
 class TBuildColumnsScan final: public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR> {

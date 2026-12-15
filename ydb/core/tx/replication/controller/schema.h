@@ -224,10 +224,15 @@ struct TControllerSchema: NIceDb::Schema {
         struct MissingCount: Column<8, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
         struct Issue: Column<9, NScheme::NTypeIds::Utf8> {};
         struct NotReplicatedIndexes: Column<10, NScheme::NTypeIds::Utf8> {}; // index names joined by '/'
+        struct Kind: Column<11, NScheme::NTypeIds::Uint8> {
+            using Type = TReplication::ETargetKind;
+            static constexpr Type Default = TReplication::ETargetKind::Table;
+        };
+        struct PartitionCount: Column<12, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<ReplicationId, Id, SrcPath, DstPath, SrcIdentity, State, TargetId, MissingCount, Issue,
-            NotReplicatedIndexes>;
+            NotReplicatedIndexes, Kind, PartitionCount>;
     };
 
     struct SchemaSync: Table<13> {
@@ -243,6 +248,19 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId>;
     };
 
+    struct ChecksumResults: Table<14> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct SourceStep: Column<3, NScheme::NTypeIds::Uint64> {};
+        struct SourceTxId: Column<4, NScheme::NTypeIds::Uint64> {};
+        // The attempt and the retained result expire independently.
+        struct Result: Column<5, NScheme::NTypeIds::String> {};
+        struct ReplicaChecksumTable: Column<6, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<ReplicationId, TargetId, SourceStep, SourceTxId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, SourceStep, SourceTxId, Result, ReplicaChecksumTable>;
+    };
+
     using TTables = SchemaTables<
         SysParams,
         Replications,
@@ -255,7 +273,8 @@ struct TControllerSchema: NIceDb::Schema {
         ProcessedSourceOffsets,
         CompletedSplitMergeWorkers,
         SchemaObjects,
-        SchemaSync
+        SchemaSync,
+        ChecksumResults
     >;
 
 }; // TControllerSchema

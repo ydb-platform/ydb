@@ -24,6 +24,7 @@ struct TColumnMetadata {
     bool NotNull = false;
     bool HasDefault = false;
     bool System = false; // Explicitly addressable, excluded from implicit columns.
+    bool HasSequenceDefault = false;
 };
 
 enum class ETableKind { Row, Column, External, View, SysView };

@@ -180,9 +180,8 @@ bool IsSameProtoType(const NKikimrMiniKQL::TType& actual, const NKikimrMiniKQL::
 
 bool CanCacheQuery(const NKqpProto::TKqpPhyQuery& query) {
     for (const auto& tx : query.GetTransactions()) {
-        if (tx.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME
-            || FindTableTruncateSink(tx))
-        {
+        // Keep CHECKSUM TABLE plans cacheable so Table API clients can execute them by prepared query ID.
+        if ((tx.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME && !tx.GetSchemeOperation().HasPublishChecksum()) || FindTableTruncateSink(tx)) {
             return false;
         }
 

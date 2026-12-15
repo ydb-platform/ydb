@@ -580,6 +580,7 @@ TString ToShortDebugString(const NKikimrTxDataShard::TEvFilterKMeansResponse& re
     // keys are not human readable and contain user data
     copy.ClearFirstKeyRows();
     copy.ClearLastKeyRows();
+    copy.ClearCompactBorders();
     return copy.ShortDebugString();
 }
 

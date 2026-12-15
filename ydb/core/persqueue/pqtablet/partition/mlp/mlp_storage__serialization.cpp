@@ -428,6 +428,7 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
     }
 
     BuildAndLinkMessageGroups();
+    DropReceiveAttemptsBehindHead();
     return true;
 }
 
@@ -679,6 +680,8 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
             .Expiry = TInstant::Seconds(receiveAttempt.GetExpirySeconds()),
         };
     }
+
+    DropReceiveAttemptsBehindHead();
 
     // Reset changes
     Batch = { this };

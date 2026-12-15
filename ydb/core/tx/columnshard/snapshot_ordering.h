@@ -55,7 +55,7 @@ public:
     ui64 GetMaxObservedStep() const;
     ui64 GetMinStepForTxProposal() const;
     NOlap::TSnapshot GetMaxAllowedScanSnapshot(const IPlannedTxs& plannedTxs) const;
-    NOlap::TSnapshot GetReadSnapshotForSchema(
+    NOlap::TSnapshot GetReadSnapshotForSnapshotlessWrite(
         const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const IPlannedTxs& plannedTxs) const;
     TNoTxWritePlan GetPlanForNoTxWrite(const IPlannedTxs& plannedTxs) const;
     void OnNoTxWriteCommitted(const NOlap::TSnapshot& snapshot);

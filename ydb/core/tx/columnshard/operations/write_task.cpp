@@ -59,7 +59,7 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
     writeOperation->SetBehaviour(Behaviour);
     writeOperation->SetDeadline(GetDeadline());
     const auto& index = owner->TablesManager.GetPrimaryIndexSafe();
-    const auto applyToMvccSnapshot = MvccSnapshot.Valid() ? MvccSnapshot : owner->SnapshotOrdering.GetReadSnapshotForSchema(*Schema,
+    const auto applyToMvccSnapshot = MvccSnapshot.Valid() ? MvccSnapshot : owner->SnapshotOrdering.GetReadSnapshotForSnapshotlessWrite(*Schema,
                                                                                index.GetVersionedIndex(), owner->GetProgressTxController());
     NOlap::TWritingContext wContext(owner->TabletID(), owner->SelfId(), Schema, owner->StoragesManager,
         owner->Counters.GetIndexationCounters().SplitterCounters, owner->Counters.GetCSCounters().WritingCounters, applyToMvccSnapshot, LockId,

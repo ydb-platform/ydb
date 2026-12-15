@@ -426,6 +426,22 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 1);
     }
 
+    Y_UNIT_TEST(NoTxInsertSeesQueuedUpsertOfSameKey) {
+        TTestShard shard;
+        const auto upsert = shard.QueueNoTxWriteAfterScan();
+        auto sender = shard.Runtime.AllocateEdgeActor();
+        const auto& schema = shard.Table.Schema;
+        UNIT_ASSERT(WriteData(shard.Runtime, sender, TxId, TableId, MakeTestBlob({ 1, 2 }, schema), schema, false, nullptr,
+            NEvWrite::EModificationType::Insert, /*lockId=*/0));
+        shard.WaitForScanQueuedBySnapshot();
+
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, upsert.GetPlanStep());
+        shard.ExpectNoTxReply(shard.Sender);
+        const auto reply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, Timeout);
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
+    }
+
     Y_UNIT_TEST(NoTxWriteWaitsForDistributedCommit) {
         TTestShard shard;
         const auto step = shard.ProposeDistributedCommit();
@@ -785,7 +801,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.Plan(step, { TxId, SecondTxId });
         shard.WaitForBlockedCommit(commits);
         const auto& versions = tablet.GetIndexVerified().GetVersionedIndex();
-        UNIT_ASSERT_VALUES_EQUAL(tablet.GetSnapshotOrdering().GetReadSnapshotForSchema(*versions.GetLastSchema(), versions,
+        UNIT_ASSERT_VALUES_EQUAL(tablet.GetSnapshotOrdering().GetReadSnapshotForSnapshotlessWrite(*versions.GetLastSchema(), versions,
                                      tablet.GetProgressTxController()), NOlap::TSnapshot(step, SecondTxId - 1));
         commits.Stop().Unblock();
     }

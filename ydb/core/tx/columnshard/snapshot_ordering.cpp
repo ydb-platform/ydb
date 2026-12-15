@@ -160,11 +160,13 @@ NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForWriteAbort(const IPlannedTxs& 
     return NextValidSnapshot(GetMaxAllowedScanSnapshot(plannedTxs));
 }
 
-NOlap::TSnapshot TSnapshotOrdering::GetReadSnapshotForSchema(
+NOlap::TSnapshot TSnapshotOrdering::GetReadSnapshotForSnapshotlessWrite(
     const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const IPlannedTxs& plannedTxs) const {
+    // To preserve read-after-write, the internal scan must see NoTx writes acknowledged before publication.
+    const auto lastPendingNoTx = plannedTxs.GetLastPendingNoTxSnapshot().value_or(NOlap::TSnapshot::Zero());
     // SchemeShard publishes the new schema as soon as it receives the schema transaction's plan step.
     // KQP can use it for a write before ColumnShard even executes the transaction. Its snapshot becomes readable after Complete().
-    const auto readSnapshot = std::max(GetMaxAllowedScanSnapshot(plannedTxs), schema.GetSnapshot());
+    const auto readSnapshot = std::max({ GetMaxAllowedScanSnapshot(plannedTxs), lastPendingNoTx, schema.GetSnapshot() });
     const auto nextSchema = versionedIndex.GetNextSchemaSnapshot(schema.GetVersion());
     return nextSchema ? std::min(readSnapshot, nextSchema->GetPreviousSnapshot()) : readSnapshot;
 }

@@ -583,9 +583,8 @@ Y_UNIT_TEST_SUITE(TTxProposalStep) {
 }
 
 Y_UNIT_TEST_SUITE(TWriteReadSnapshot) {
-    Y_UNIT_TEST(WithinRequestedSchemaVersion) {
+    void AddSchemaVersions(NOlap::TVersionedIndex & schemas) {
         const auto cache = std::make_shared<NOlap::TSchemaObjectsCache>();
-        NOlap::TVersionedIndex schemas;
         NKikimrSchemeOp::TColumnTableSchema proto;
         *proto.AddColumns() = NArrow::NTest::TTestColumn("pk", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)).CreateColumn(1);
         proto.AddKeyColumnNames("pk");
@@ -597,7 +596,24 @@ Y_UNIT_TEST_SUITE(TWriteReadSnapshot) {
         };
         addSchema(1, { 10, 10 });
         addSchema(2, { 10, 20 });
+    }
 
+    Y_UNIT_TEST(ReadIncludesLastNoTxWriteBehindPlannedTx) {
+        NOlap::TVersionedIndex schemas;
+        AddSchemaVersions(schemas);
+        TTestMediatorTime mediator(10);
+        TSnapshotOrdering ordering(mediator);
+        TTestPlannedTxs plans;
+        ordering.SetLastPlannedSnapshot({ 10, 50 });
+        plans.QueuedPlans = { { 10, 50 } };
+        plans.QueuedNoTxWrites = { { 10, 51 }, { 10, 52 } };
+
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSnapshotlessWrite(*schemas.GetLastSchema(), schemas, plans), TSnapshot(10, 52));
+    }
+
+    Y_UNIT_TEST(WithinRequestedSchemaVersion) {
+        NOlap::TVersionedIndex schemas;
+        AddSchemaVersions(schemas);
         TTestMediatorTime mediator(9);
         TSnapshotOrdering ordering(mediator);
         TTestPlannedTxs plans;
@@ -606,14 +622,14 @@ Y_UNIT_TEST_SUITE(TWriteReadSnapshot) {
         plans.AwaitingCompletion = TSnapshot(10, 20);
         const auto oldSchema = schemas.GetSchemaVerified(1);
         const auto currentSchema = schemas.GetSchemaVerified(2);
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSchema(*currentSchema, schemas, plans), TSnapshot(10, 20));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSnapshotlessWrite(*currentSchema, schemas, plans), TSnapshot(10, 20));
         plans.AwaitingCompletion.reset();
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSchema(*currentSchema, schemas, plans), TSnapshot(10, 29));
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSchema(*oldSchema, schemas, plans), TSnapshot(10, 19));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSnapshotlessWrite(*currentSchema, schemas, plans), TSnapshot(10, 29));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSnapshotlessWrite(*oldSchema, schemas, plans), TSnapshot(10, 19));
         plans.QueuedPlans.clear();
         mediator.Step = 11;
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSchema(*oldSchema, schemas, plans), TSnapshot(10, 19));
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSchema(*currentSchema, schemas, plans), TSnapshot::MaxForPlanStep(11));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSnapshotlessWrite(*oldSchema, schemas, plans), TSnapshot(10, 19));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSnapshotlessWrite(*currentSchema, schemas, plans), TSnapshot::MaxForPlanStep(11));
     }
 }
 

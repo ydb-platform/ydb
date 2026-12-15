@@ -1303,6 +1303,37 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
                 << newerHint.DebugPrint());
     }
 
+    Y_UNIT_TEST(ShouldKeepFlushTransportRegistryOnlyWhileSyncsArePending)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        // An idle vchunk keeps no registry of pending Syncs.
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            dirtyMap->GetFlushTransportRegistryCountDebugOnly());
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto key = MakeKey(10);
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+
+        auto hint = dirtyMap->MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(3, hint.GetAllHints().size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            3,
+            dirtyMap->GetFlushTransportRegistryCountDebugOnly());
+
+        // The registry of a DDisk is released when its last Sync completes.
+        FlushAll(hint, *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            dirtyMap->GetFlushTransportRegistryCountDebugOnly());
+    }
+
     Y_UNIT_TEST(ShouldNotFlushToDDiskWithPendingFlushAfterReenable)
     {
         auto vchunkConfig = MakeTestVChunkConfig();

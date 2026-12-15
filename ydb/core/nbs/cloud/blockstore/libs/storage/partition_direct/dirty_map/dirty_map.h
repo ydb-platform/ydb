@@ -96,6 +96,9 @@ public:
 
     // Sets the readable prefix of one DDisk for tests.
     void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);
+
+    // The number of DDisks that have a registry of pending flush Syncs.
+    [[nodiscard]] size_t GetFlushTransportRegistryCountDebugOnly() const;
     // Returns the first "fresh" range to be synced with data from another
     // replicas. Nullopt means that the disk is completely full of data. And you
     // can read it from anywhere.

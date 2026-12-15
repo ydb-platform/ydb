@@ -1239,6 +1239,11 @@ bool TBlocksDirtyMap::HasOlderOverlap(
     return found;
 }
 
+size_t TBlocksDirtyMap::GetFlushTransportRegistryCountDebugOnly() const
+{
+    return InflightFlushTransports.size();
+}
+
 bool TBlocksDirtyMap::HasInflightFlush(
     THostIndex host,
     TBlockRange16 range) const

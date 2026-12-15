@@ -660,6 +660,12 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         TDeserializer<TDLQMessageV1> deserializer(wal.GetAddedToDLQMessages());
         TDLQMessageV1 message;
         while(deserializer.Next(message)) {
+            // A legacy WAL may move a FIFO tail to the DLQ. Replay has already dropped that status,
+            // so the index must not keep an offset that is no longer DLQ: the delete policy commits it.
+            auto [msg, _] = GetMessageInt(message.Offset);
+            if (!msg || msg->GetStatus() != EMessageStatus::DLQ) {
+                continue;
+            }
             DLQMessages[message.Offset] = message.SeqNo;
             DLQQueue.push_back({
                 .Offset = message.Offset,

@@ -3871,6 +3871,29 @@ Y_UNIT_TEST_F(ShouldAdvanceSeqNoOfSourceWithoutPendingReplyWhenEmittedSchemaChan
     UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(5, "ds2"), 7);
 }
 
+Y_UNIT_TEST_F(ShouldNotAdvanceSeqNoWhenEmittedSchemaChangeHasSourceWithUnknownSeqNo, TPartitionFixture)
+{
+    // given
+    const TRowVersion version(100, 0);
+    auto ds1 = MakeExplicitMessageGroup(version, 0);
+    ds1.ClearLastSchemaChangeSeqNo();
+    CreatePartition({.Begin = 0, .End = 10, .MessageGroups = {
+        {"ds1", ds1},
+        {"ds2", MakeExplicitMessageGroup()},
+        {"ds3", MakeExplicitMessageGroup(version, 9)},
+    }});
+
+    // when
+    SendSchemaChangeWrite(2, "ds2", 7, version);
+
+    // then
+    UNIT_ASSERT(Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5)));
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 2, .SeqNo = 7});
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(3, "ds3"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(4, "ds2"), 7);
+}
+
 Y_UNIT_TEST_F(ShouldAdvanceSeqNoOfReleasedSchemaChangesWhenPartitionIsLoaded, TPartitionFixture)
 {
     // given
@@ -3912,10 +3935,12 @@ Y_UNIT_TEST_F(ShouldNotAdvanceSeqNoWhenReleasedSchemaChangeHasSourceWithUnknownS
 {
     // given
     const TRowVersion version(100, 0);
+    auto ds1 = MakeExplicitMessageGroup(version, 0);
+    ds1.ClearLastSchemaChangeSeqNo();
 
     // when
     CreatePartition({.Begin = 0, .End = 10, .MessageGroups = {
-        {"ds1", MakeExplicitMessageGroup(version, 0)},
+        {"ds1", ds1},
         {"ds2", MakeExplicitMessageGroup(version, 7)},
     }});
 

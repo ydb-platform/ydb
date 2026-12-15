@@ -510,6 +510,7 @@ void TBlocksDirtyMap::OnBelatedWrite(
         ReadyToEraseBelated.emplace(TInfoEraseBelated{
             .PBufferKey = pBufferKey,
             .Hosts = hosts.Confirmed});
+        NotifyWorkQueued();
     }
 }
 
@@ -722,6 +723,7 @@ void TBlocksDirtyMap::Register(
 
             ReadyToClone.erase(pBufferKey);
             ReadyToErase.erase(pBufferKey);
+            NotifyWorkQueued();
             break;
         }
         case IReadyQueue::EQueueType::Erase: {
@@ -729,8 +731,21 @@ void TBlocksDirtyMap::Register(
 
             ReadyToClone.erase(pBufferKey);
             ReadyToFlush.erase(pBufferKey);
+            NotifyWorkQueued();
             break;
         }
+    }
+}
+
+void TBlocksDirtyMap::SetWorkQueuedCallback(std::function<void()> callback)
+{
+    WorkQueued = std::move(callback);
+}
+
+void TBlocksDirtyMap::NotifyWorkQueued()
+{
+    if (WorkQueued) {
+        WorkQueued();
     }
 }
 

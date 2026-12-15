@@ -20,6 +20,8 @@
 #include <util/generic/set.h>
 #include <util/generic/vector.h>
 
+#include <functional>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 class TVChunkConfig;
@@ -48,6 +50,11 @@ public:
         ui32 blockSize,
         ui16 blockCount);
     ~TBlocksDirtyMap() override;
+
+    // Called each time a record is queued for flush or erase. The owner
+    // schedules the work: the release of a lock or of a range sync that
+    // queues a record has no other notification.
+    void SetWorkQueuedCallback(std::function<void()> callback);
 
     // Existing DDisks retain their Behind state; newly added DDisks start
     // with full Behind only when the VChunk is touched.
@@ -243,6 +250,7 @@ private:
         TBlockRange16 range) const;
     // Marks the pending Syncs to disabled or removed DDisks orphaned.
     void OrphanFlushTransports();
+    void NotifyWorkQueued();
     // Queues the records that waited for the completed Sync and starts the
     // range syncs it held back.
     void OnFlushTransportFinished(THostIndex host, TBlockRange16 range);
@@ -311,6 +319,8 @@ private:
     // the range is sent to the DDisk, and no range sync of the DDisk starts,
     // until it completes.
     TDeque<TInflightFlushTransportMap> InflightFlushTransports;
+
+    std::function<void()> WorkQueued;
 
     // DDisks freshness state.
     TVector<TDDiskState> DDiskStates;

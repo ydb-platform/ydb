@@ -579,7 +579,6 @@ void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
     DoFlush(false);
     DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
-    ScheduleCleaningUpIfNeeded();
 }
 
 void TVChunk::DoStart()
@@ -587,6 +586,13 @@ void TVChunk::DoStart()
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     DirectBlockGroup->Register(weak_from_this());
+    BlocksDirtyMap->SetWorkQueuedCallback(
+        [weakSelf = weak_from_this()]()
+        {
+            if (auto self = weakSelf.lock()) {
+                self->ScheduleCleaningUp();
+            }
+        });
 
     LOG_DEBUG(
         *ActorSystem,
@@ -1225,19 +1231,13 @@ void TVChunk::CleaningUp()
 
     DoFlush(true);
     DoErase(true, TBlocksDirtyMap::EEraseType::Standard);
+    DoErase(true, TBlocksDirtyMap::EEraseType::Belated);
     MaybeStartPersist();
     // Records postponed by a lock, a range sync or an older record stay
-    // queued, and the release of a blocker does not start the cleanup.
-    if (!Stopped) {
-        ScheduleCleaningUpIfNeeded();
-    }
-}
-
-void TVChunk::ScheduleCleaningUpIfNeeded()
-{
-    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
-
-    if (BlocksDirtyMap->NeedFlush() || BlocksDirtyMap->NeedErase()) {
+    // queued, and the release of a blocker queues nothing new.
+    if (!Stopped &&
+        (BlocksDirtyMap->NeedFlush() || BlocksDirtyMap->NeedErase()))
+    {
         ScheduleCleaningUp();
     }
 }
@@ -1369,10 +1369,6 @@ void TVChunk::OnConfigPersisted(
         TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
     DemoteIfNeeded();
-    // The config may have queued records for flush or erase, fewer than a
-    // batch: a host that is enabled again needs flushes, a disabled host may
-    // complete a flush.
-    ScheduleCleaningUpIfNeeded();
 }
 
 void TVChunk::ApplyConfig(

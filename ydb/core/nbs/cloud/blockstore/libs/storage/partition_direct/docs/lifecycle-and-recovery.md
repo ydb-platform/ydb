@@ -124,15 +124,17 @@ DDisk allows only one active Sync per block set. The records it
 postponed are requeued when it completes. Only completion of the
 transport request ends this wait. A DDisk that never answers keeps the
 range blocked on it; once its host is disabled, the record can complete
-its flush on the remaining DDisks.
+its flush on the remaining DDisks if at least three of them are enabled.
 
 Write completion starts flush work. Flush completion starts erase and state
 persistence. The cleanup timer retries small tails when no writes or flushes
 are in flight. Its forced pass still honors read locks, host availability and
 the persist-before-erase condition. While records stay queued for flush or
-erase, the pass schedules the timer again, so a record postponed by a lock,
-a range synchronization or an older record is retried after the blocker is
-released. The restore and a persisted config schedule the timer the same way.
+erase, the pass schedules the timer again, so a record postponed by a lock, a
+range synchronization or an older record is retried after the blocker is
+released. The dirty map also schedules the timer each time it queues a record
+for flush or erase, for example when a PB lock is released, a host is enabled
+again or records are restored.
 
 Explicit erase batches target the PB positions where writes were requested,
 including handoffs. They are separate requests to each PB. Failed erases are

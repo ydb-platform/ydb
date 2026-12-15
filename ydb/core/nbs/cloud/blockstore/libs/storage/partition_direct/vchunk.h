@@ -194,8 +194,6 @@ private:
     void OnTouchedPersisted();
 
     void ScheduleCleaningUp();
-    // Schedules the cleanup while records are queued for flush or erase.
-    void ScheduleCleaningUpIfNeeded();
     void CleaningUp();
 
     void UpdatePendingCounters();

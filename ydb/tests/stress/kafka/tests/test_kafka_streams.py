@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
 import pytest
-import library.python.port_manager
 import yatest
 
 from ydb.tests.library.stress.fixtures import StressFixture
@@ -10,20 +9,18 @@ from ydb.tests.library.stress.fixtures import StressFixture
 class TestYdbTopicWorkload(StressFixture):
     @pytest.fixture(autouse=True, scope="function")
     def setup(self, request):
-        port_manager = library.python.port_manager.PortManager()
-        self.kafka_api_port = port_manager.get_port()
         extra_feature_flags = [
             "enable_kafka_native_balancing",
             "enable_kafka_transactions",
             "enable_topic_compactification_by_key",
         ]
-        if request.node.name in ("test_batched_source", "test_direct_batched_produce"):
+        if request.node.name in ("test_batched_source", "test_direct_batched_produce", "test_streams_with_batching"):
             extra_feature_flags.extend([
                 "enable_topic_write_offset_delta_in_keys",
                 "enable_topic_messages_batching",
             ])
         yield from self.setup_cluster(
-            kafka_api_port=self.kafka_api_port,
+            kafka_api_port="auto",
             extra_feature_flags=extra_feature_flags,
             kafka_auto_create_topics=True,
         )
@@ -65,6 +62,9 @@ class TestYdbTopicWorkload(StressFixture):
 
     def test(self):
         self.run_workload(self.database)
+
+    def test_streams_with_batching(self):
+        self.run_workload(self.database, suffix="-batched-streams")
 
     def test_batched_source(self):
         self.run_workload(

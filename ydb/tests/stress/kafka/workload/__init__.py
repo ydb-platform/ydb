@@ -2,12 +2,14 @@ from collections import defaultdict
 from contextlib import ExitStack
 import shutil
 import subprocess
+import tempfile
 import signal
 import stat
 import os
 import textwrap
 import time
 import unittest
+import uuid
 import urllib.request
 import tarfile
 from library.python import resource
@@ -157,6 +159,7 @@ class Workload(unittest.TestCase):
         self.num_workers = num_workers
         self.duration = duration
         self.source_writer = source_writer
+        self.topic_cleanup = ExitStack()
         self.tmp_dirs = []
         self.archive_path = "https://storage.yandexcloud.net/ydb-ci/kafka/jdk-linux-x86_64.yandex.tgz"
         self.jar_path = "https://storage.yandexcloud.net/ydb-ci/kafka/e2e-kafka-api-tests-1.0-with-parameter-choice.jar"
@@ -216,7 +219,9 @@ class Workload(unittest.TestCase):
                 ("0", "0", False),
             ]
         checkerConsumer = "targetCheckerConsumer"
-        stream_consumers = [f"workload-consumer-{i}" for i in range(len(testOptions))]
+        # Each Kafka Streams application owns offsets and an internal changelog in the database.
+        attempt_id = uuid.uuid4().hex
+        stream_consumers = [f"streams-{attempt_id}-{i}" for i in range(len(testOptions))]
         self.create_topic(
             self.test_topic_path,
             list(dict.fromkeys(
@@ -240,9 +245,20 @@ class Workload(unittest.TestCase):
 
         try:
             bootstrap = self.kafka_bootstrap()
+            # YDB DescribeTopic can succeed before the Kafka brokers advertise the partition leaders.
+            with tempfile.TemporaryDirectory() as metadata_dir:
+                source = os.path.join(metadata_dir, "KafkaTopicsReady.java")
+                with open(source, "wb") as out:
+                    out.write(resource.find("KafkaTopicsReady.java"))
+                subprocess.run([
+                    java_path, "--class-path", jar_file_path, source, bootstrap,
+                    str(SOURCE_TOPIC_PARTITIONS), self.test_topic_path, *target_topic_names,
+                ], check=True, timeout=60)
             for i, parameters in enumerate(testOptions):
                 use_transactions, use_idempotence, _ = parameters
                 targetTopicName = target_topic_names[i]
+                # Workers may auto-create the changelog after startup and then exit before processing any data.
+                self.topic_cleanup.callback(self._drop_changelog, stream_consumers[i])
                 for j in range(self.num_workers):
                     label = (
                         f"target={targetTopicName}, worker={j}, "
@@ -256,7 +272,7 @@ class Workload(unittest.TestCase):
                         f"streams-store-{i * self.num_workers + j}",
                         self.test_topic_path,
                         targetTopicName,
-                        f"workload-consumer-{i}",
+                        stream_consumers[i],
                         use_transactions,
                         use_idempotence,
                     ], start_new_session=True)))
@@ -804,7 +820,12 @@ class Workload(unittest.TestCase):
             consumers=consumers,
             min_active_partitions=SOURCE_TOPIC_PARTITIONS,
         )
+        self.topic_cleanup.callback(self.driver.topic_client.drop_topic, topic)
         self.wait_topic_ready(topic, SOURCE_TOPIC_PARTITIONS)
+
+    def _drop_changelog(self, application_id):
+        with ydb.QuerySessionPool(self.driver) as pool:
+            pool.execute_with_retries(f"DROP TOPIC IF EXISTS `{application_id}-state-store-changelog`;")
 
     def wait_topic_ready(self, topic: str, min_partitions: int, timeout=30):
         deadline = time.time() + timeout
@@ -823,7 +844,9 @@ class Workload(unittest.TestCase):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.driver is not None:
+        try:
+            self.topic_cleanup.close()
+        finally:
             self.driver.stop()
-        for tmp_dir in self.tmp_dirs:
-            shutil.rmtree(tmp_dir)
+            for tmp_dir in self.tmp_dirs:
+                shutil.rmtree(tmp_dir)

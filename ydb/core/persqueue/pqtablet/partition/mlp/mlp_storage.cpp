@@ -385,35 +385,6 @@ void TStorage::MarkReceiveAttemptOffsetInvalid(ui64 offset) {
     InvalidatedReceiveAttemptOffsets_.insert(offset);
 }
 
-void TStorage::PruneRestoredReceiveAttempts() {
-    if (!KeepMessageOrder || ReceiveAttempts_.empty()) {
-        return;
-    }
-
-    std::vector<TString> drop;
-    for (auto& [receiveAttemptId, attempt] : ReceiveAttempts_) {
-        size_t kept = 0;
-        for (ui64 offset : attempt.Offsets) {
-            auto [message, _] = GetMessageInt(offset);
-            // A hole or a commit must not keep the attempt on the replay path: Read would
-            // return nothing and renew the expiry instead of falling through to Next.
-            if (!message || message->GetStatus() == EMessageStatus::Committed
-                || IsBehindHeadOfOrderedGroup(offset, *message)) {
-                continue;
-            }
-            attempt.Offsets[kept++] = offset;
-        }
-        if (kept == 0) {
-            drop.push_back(receiveAttemptId);
-        } else if (kept != attempt.Offsets.size()) {
-            attempt.Offsets.resize(kept);
-        }
-    }
-    for (const auto& receiveAttemptId : drop) {
-        ReceiveAttempts_.erase(receiveAttemptId);
-    }
-}
-
 void TStorage::CleanupReceiveAttempts(TInstant now) {
     if (ReceiveAttempts_.empty() && InvalidatedReceiveAttemptOffsets_.empty()) {
         return;
@@ -1338,7 +1309,6 @@ void TStorage::MoveFirstMessageFromFastZoneToSlowZone() {
 }
 
 TStorage::TSlowMessagesMap::iterator TStorage::RemoveMessageFromSlowZone(TSlowMessagesMap::iterator it) {
-    Batch.NoteSlowRemoval(it->first, it->second);
     RemoveMessage(it->first, it->second);
     return SlowMessages.erase(it);
 }
@@ -1778,12 +1748,10 @@ EOperationResult TStorage::DoCommit(ui64 offset, size_t& totalMetrics) {
     message->DeadlineDelta = 0;
 
     if (slowZone) {
-        Batch.NoteSlowRemoval(offset, *message);
         RemoveMessage(offset, *message);
         SlowMessages.erase(offset);
         Batch.DeleteFromSlow(offset);
     } else {
-        Batch.NoteFastGroupChange(*message);
         Batch.AddChange(offset);
     }
 
@@ -1924,8 +1892,6 @@ void TStorage::MoveBaseDeadline(TInstant newBaseDeadline, TInstant newBaseWriteT
 }
 
 void TStorage::FinishInitialization() {
-    PruneRestoredReceiveAttempts();
-
     // Delayed is not committed, so it stops both cursors. Locked and DLQ stop only the commit cursor.
     const auto isUncommitted = [](const auto& message) {
         return IsIn({EMessageStatus::Unprocessed, EMessageStatus::Delayed, EMessageStatus::DLQ, EMessageStatus::Locked}, message.GetStatus());
@@ -2061,43 +2027,6 @@ void TStorage::TBatch::MoveToSlow(ui64 offset) {
 
 void TStorage::TBatch::DeleteFromSlow(ui64 offset) {
     DeletedFromSlowZone.push_back(offset);
-}
-
-void TStorage::TBatch::NoteSlowRemoval(ui64 offset, const TMessage& message) {
-    if (!Storage->KeepMessageOrder || !message.HasMessageGroupId) {
-        return;
-    }
-    auto [it, inserted] = SlowGroupRemovals.try_emplace(message.MessageGroupIdHash, TSlowRemovalRange{offset, offset});
-    if (!inserted) {
-        it->second.MinOffset = Min(it->second.MinOffset, offset);
-        it->second.MaxOffset = Max(it->second.MaxOffset, offset);
-    }
-}
-
-void TStorage::TBatch::NoteFastGroupChange(const TMessage& message) {
-    if (!Storage->KeepMessageOrder || !message.HasMessageGroupId) {
-        return;
-    }
-    FastGroupChanges.insert(message.MessageGroupIdHash);
-}
-
-bool TStorage::TBatch::IncompatibleWithPreviousReader() const {
-    if (SlowGroupRemovals.empty()) {
-        return false;
-    }
-    // Absent SlowFirstOffset means the whole slow zone is deleted in offset order.
-    const ui64 slowBegin = Storage->SlowMessages.empty() ? Max<ui64>() : Storage->SlowMessages.begin()->first;
-    for (const auto& [group, range] : SlowGroupRemovals) {
-        if (FastGroupChanges.contains(group)) {
-            return true;
-        }
-        // An earlier offset is implied by SlowFirstOffset, which the previous reader applies
-        // after an explicit deletion of a later offset of the same group.
-        if (range.MinOffset < slowBegin && range.MaxOffset >= slowBegin) {
-            return true;
-        }
-    }
-    return false;
 }
 
 void TStorage::TBatch::SetPurged() {

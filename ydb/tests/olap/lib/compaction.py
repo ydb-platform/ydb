@@ -207,6 +207,7 @@ def wait_column_compaction(tables, execute_query, *, timeout=None, interval=1, s
         rows = {row['table_path']: row for row in execute_query(query, remaining)}
         now = time.monotonic()
         pending_tables = []
+        next_poll = now + interval
         for table in tables:
             row = rows[table]
             if row['pending']:
@@ -218,8 +219,11 @@ def wait_column_compaction(tables, execute_query, *, timeout=None, interval=1, s
                     stable_since[table] = now
                     previous[table] = snapshot
                 # The snapshot could have been read as early as the start of this poll.
-                if poll_started - stable_since[table] < stable_for:
+                stable_at = stable_since[table] + stable_for
+                if poll_started < stable_at:
                     pending_tables.append(table)
+                    next_poll = min(next_poll, stable_at)
         if pending_tables:
-            delay = interval if deadline is None else min(interval, max(0, deadline - now))
-            time.sleep(delay)
+            if deadline is not None:
+                next_poll = min(next_poll, deadline)
+            time.sleep(max(0, next_poll - time.monotonic()))

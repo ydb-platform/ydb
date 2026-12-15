@@ -219,7 +219,42 @@ def test_slow_poll_does_not_complete_stability_window(monkeypatch):
         return [{'table_path': 'a', 'pending': 0, 'portions': 2, 'fingerprint': int(start >= 110)}]
 
     compaction.wait_column_compaction(['a'], execute, timeout=360, interval=30, stable_for=120)
-    assert clock[0] == 280
+    assert clock[0] == 250
+
+
+def test_column_compaction_polls_at_end_of_stability_window(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    clock = [0]
+    polls = []
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(compaction, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+
+    def execute(query, remaining):
+        polls.append(clock[0])
+        advance({0: 49, 94: 14}.get(clock[0], 0))
+        return [{'table_path': 'a', 'pending': 0, 'portions': 2, 'fingerprint': 1}]
+
+    compaction.wait_column_compaction(['a'], execute, timeout=120, interval=15, stable_for=60)
+    assert polls == [0, 64, 79, 94, 109]
+
+
+def test_base_statistics_skips_wait_when_cbo_is_disabled(monkeypatch, caplog):
+    from concurrent.futures import Future
+    from unittest.mock import MagicMock
+    from ydb.tests.olap.lib import fill_tables
+
+    pool = MagicMock()
+    session = pool.checkout.return_value.__enter__.return_value
+    session.last_query_stats.query_plan = '{"Plan":{"Operators":[{"Name":"TableFullScan"}]}}'
+    monkeypatch.setattr(fill_tables, 'sleep', lambda delay: pytest.fail('Unexpected statistics wait'))
+    fill_tables._wait_base_statistics(pool, ['table'], 300, Future())
+    session.execute.assert_called_once()
+    assert 'TableFullScan has no E-Size' in caplog.text
 
 
 def test_base_statistics_retries_placeholder_with_remaining_timeout(monkeypatch):

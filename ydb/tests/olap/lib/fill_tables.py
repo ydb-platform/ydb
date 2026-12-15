@@ -202,7 +202,9 @@ def _has_base_statistics(plan):
         for op in node.get('Operators', []):
             if op.get('Name') == 'TableFullScan':
                 # KQP substitutes these estimates when the table size is unknown.
-                size = float(op.get('E-Size', 0))
+                if 'E-Size' not in op:
+                    raise ValueError('TableFullScan has no E-Size, cost-based optimization may be disabled')
+                size = float(op['E-Size'])
                 return size > 0 and not (size == 100000 and float(op.get('E-Rows', 0)) == 1000)
         nodes.extend(node.get('Plans', []))
     return False

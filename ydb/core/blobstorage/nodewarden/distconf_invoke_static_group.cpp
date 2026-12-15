@@ -149,27 +149,6 @@ namespace NKikimr::NStorage {
         return changed;
     }
 
-    void TInvokeRequestHandlerActor::ApplyDataCenterStates(const NKikimrBlobStorage::TDataCenterStates& command) {
-        RunCommonChecks();
-        auto config = *Self->StorageConfig;
-        try {
-            if (!ApplyStaticDataCenterStates(&config, command)) {
-                return StartDataCenterReconciliation(*Self->StorageConfig);
-            }
-            if (config.GetDataCenterQuorumEnabled()) {
-                throw yexception() << "Use ChangeDataCenterState to update the data center quorum";
-            }
-        } catch (const yexception& error) {
-            throw TExError() << error.what();
-        }
-        if (Self->StorageConfig->HasDataCenterStates()) {
-            ProposedStorageConfig = std::move(config);
-            DataCenterPreflight = true;
-            return StartDataCenterReconciliation(*Self->StorageConfig);
-        }
-        StartProposition(&config);
-    }
-
     void TDistributedConfigKeeper::RefreshStaticGroupRepairs() {
         if (!Scepter || !SelfManagementEnabled || !StorageConfig || !StorageConfig->GetGeneration()) {
             return StopStaticGroupRepairs();

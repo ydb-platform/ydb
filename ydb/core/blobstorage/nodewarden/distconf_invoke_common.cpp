@@ -309,9 +309,6 @@ namespace NKikimr::NStorage {
                     {"selfId", SelfId()},
                     {"command", op.Command});
                 switch (op.Command.GetRequestCase()) {
-                    case TQuery::kApplyDataCenterStates:
-                        return ApplyDataCenterStates(op.Command.GetApplyDataCenterStates());
-
                     case TQuery::kChangeDataCenterState:
                         return ChangeDataCenterState(op.Command.GetChangeDataCenterState());
 
@@ -506,9 +503,7 @@ namespace NKikimr::NStorage {
         if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled()
                 || current.HasDataCenterStates() != proposed.HasDataCenterStates()
                 || !before || !after || *before != *after) {
-            const char *command = current.GetDataCenterQuorumEnabled() || proposed.GetDataCenterQuorumEnabled()
-                ? "ChangeDataCenterState" : "ApplyDataCenterStates";
-            throw TExError() << "Use " << command << " to change DC availability";
+            throw TExError() << "Use ChangeDataCenterState to change DC availability";
         }
         CheckStaticGroupStateUpdate(proposed);
         const auto& currentPiles = current.GetClusterStateDetails().GetPileRegistry().GetPiles();
@@ -939,7 +934,7 @@ namespace NKikimr::NStorage {
             }
             RetrySelfHealConfirmationOrFinish(TResult::RACE, "Configuration was recovered; retry the original operation");
         } else if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query)) {
-            if (op->Command.HasApplyDataCenterStates() || op->Command.HasChangeDataCenterState()) {
+            if (op->Command.HasChangeDataCenterState()) {
                 StartDataCenterReconciliation(msg.ProposedConfig);
             } else if (msg.BallotCommitted) {
                 FinishConfigChange();

@@ -251,11 +251,16 @@ namespace NKikimr::NStorage {
                 }
             }
         }
-        if (current.GetDataCenterQuorumEnabled() && !proposed.GetDataCenterQuorumEnabled()
-                && std::ranges::any_of(proposed.GetDataCenterStates().GetDataCenter(), [](const auto& dc) {
-                    return dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
-                })) {
-            return "DC quorum policy cannot be removed while a data center is excluded";
+        if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled()) {
+            const auto excluded = std::ranges::count_if(proposed.GetDataCenterStates().GetDataCenter(), [](const auto& dc) {
+                return dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
+            });
+            if (proposed.GetDataCenterQuorumEnabled() && excluded != 1) {
+                return "DC quorum must be activated with exactly one excluded data center";
+            }
+            if (!proposed.GetDataCenterQuorumEnabled() && excluded) {
+                return "DC quorum policy cannot be removed while a data center is excluded";
+            }
         }
         if (auto error = ValidateConfig(proposed)) {
             return TStringBuilder() << "proposed config validation failed: " << *error;

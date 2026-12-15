@@ -191,6 +191,9 @@ public:
         size_t ChangedMessageCount() const;
         size_t DLQMessageCount() const;
         bool GetPurged() const;
+        // The previous reader applies fast-zone changes before slow-zone deletions and aborts
+        // when one ordered group loses an earlier slow message and a later message in one WAL.
+        bool IncompatibleWithPreviousReader() const;
 
     protected:
         void AddNewMessage(ui64 offset);
@@ -198,6 +201,8 @@ public:
         void AddToDLQ(ui64 offset, ui64 seqNo);
         void MoveToSlow(ui64 offset);
         void DeleteFromSlow(ui64 offset);
+        void NoteSlowRemoval(ui64 offset, const TMessage& message);
+        void NoteFastGroupChange(const TMessage& message);
         void SetPurged();
         void SetUpdateExternalLockedMessageGroupsId(ui32 parentPartitionId);
         void AddReceiveAttemptUpsert(const TString& receiveAttemptId, const TReceiveAttempt& attempt);
@@ -215,6 +220,13 @@ public:
         std::vector<TDLQMessage> AddedToDLQ;
         std::vector<ui64> MovedToSlowZone;
         std::vector<ui64> DeletedFromSlowZone;
+        struct TSlowRemovalRange {
+            ui64 MinOffset = 0;
+            ui64 MaxOffset = 0;
+            bool Any = false;
+        };
+        absl::flat_hash_map<ui32, TSlowRemovalRange> SlowGroupRemovals;
+        absl::flat_hash_set<ui32> FastGroupChanges;
         size_t CompactedMessages = 0;
         bool Purged = false;
         absl::flat_hash_set<ui32> UpdateExternalLockedMessageGroupsId;

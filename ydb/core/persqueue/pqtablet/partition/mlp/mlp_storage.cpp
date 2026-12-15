@@ -1138,6 +1138,7 @@ void TStorage::RemoveMessage(ui64 offset, const TMessage& message) {
 void TStorage::RemoveFirstMessageFromFastZone() {
     AFL_ENSURE(!Messages.empty());
     auto& message = Messages.front();
+    Batch.NoteFastGroupChange(message);
     RemoveMessage(FirstOffset, message);
     Messages.pop_front();
     ++FirstOffset;
@@ -1163,6 +1164,7 @@ void TStorage::MoveFirstMessageFromFastZoneToSlowZone() {
 }
 
 TStorage::TSlowMessagesMap::iterator TStorage::RemoveMessageFromSlowZone(TSlowMessagesMap::iterator it) {
+    Batch.NoteSlowRemoval(it->first, it->second);
     RemoveMessage(it->first, it->second);
     return SlowMessages.erase(it);
 }
@@ -1592,10 +1594,12 @@ EOperationResult TStorage::DoCommit(ui64 offset, size_t& totalMetrics) {
     message->DeadlineDelta = 0;
 
     if (slowZone) {
+        Batch.NoteSlowRemoval(offset, *message);
         RemoveMessage(offset, *message);
         SlowMessages.erase(offset);
         Batch.DeleteFromSlow(offset);
     } else {
+        Batch.NoteFastGroupChange(*message);
         Batch.AddChange(offset);
     }
 
@@ -1851,6 +1855,47 @@ void TStorage::TBatch::MoveToSlow(ui64 offset) {
 
 void TStorage::TBatch::DeleteFromSlow(ui64 offset) {
     DeletedFromSlowZone.push_back(offset);
+}
+
+void TStorage::TBatch::NoteSlowRemoval(ui64 offset, const TMessage& message) {
+    if (!Storage->KeepMessageOrder || !message.HasMessageGroupId) {
+        return;
+    }
+    auto& range = SlowGroupRemovals[message.MessageGroupIdHash];
+    if (!range.Any) {
+        range.MinOffset = offset;
+        range.MaxOffset = offset;
+        range.Any = true;
+        return;
+    }
+    range.MinOffset = Min(range.MinOffset, offset);
+    range.MaxOffset = Max(range.MaxOffset, offset);
+}
+
+void TStorage::TBatch::NoteFastGroupChange(const TMessage& message) {
+    if (!Storage->KeepMessageOrder || !message.HasMessageGroupId) {
+        return;
+    }
+    FastGroupChanges.insert(message.MessageGroupIdHash);
+}
+
+bool TStorage::TBatch::IncompatibleWithPreviousReader() const {
+    if (SlowGroupRemovals.empty()) {
+        return false;
+    }
+    // Absent SlowFirstOffset means the whole slow zone is deleted in offset order.
+    const ui64 slowBegin = Storage->SlowMessages.empty() ? Max<ui64>() : Storage->SlowMessages.begin()->first;
+    for (const auto& [group, range] : SlowGroupRemovals) {
+        if (FastGroupChanges.contains(group)) {
+            return true;
+        }
+        // An earlier offset is implied by SlowFirstOffset, which the previous reader applies
+        // after an explicit deletion of a later offset of the same group.
+        if (range.MinOffset < slowBegin && range.MaxOffset >= slowBegin) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void TStorage::TBatch::SetPurged() {

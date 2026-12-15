@@ -11,6 +11,7 @@
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/hfunc.h>
 
 #include <library/cpp/digest/md5/md5.h>
@@ -674,11 +675,14 @@ namespace NDiscoveryPrivate {
 }
 
 class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
+    using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
     TLookupPathFunc MakeLookupPath;
     const TString Database;
     const bool ReturnSerializedMessage;
     const TActorId ReplyTo;
     const TActorId CacheId;
+    const TActorId PreferredLocalService;
     NDiscovery::TDiscoveryPoll Poll;
     std::shared_ptr<const NDiscovery::TDiscoveryPoll> ActivePoll;
 
@@ -694,6 +698,10 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
         return ReturnSerializedMessage && !Poll.SnapshotHash.empty();
     }
 
+    static bool IsDatabase(const TNavigate::TEntry& entry) {
+        return entry.Path.size() == 1 || entry.Kind == TNavigate::KindSubdomain || entry.Kind == TNavigate::KindExtSubdomain;
+    }
+
     void Reply(IEventBase* ev) {
         Send(ReplyTo, ev);
         PassAway();
@@ -707,12 +715,14 @@ public:
     explicit TDiscoverer(
             TLookupPathFunc f, const TString& database,
             bool returnSerializedMessage,
-            const TActorId& replyTo, const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll)
+            const TActorId& replyTo, const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll,
+            const TActorId& preferredLocalService = {})
         : MakeLookupPath(f)
         , Database(database)
         , ReturnSerializedMessage(returnSerializedMessage)
         , ReplyTo(replyTo)
         , CacheId(cacheId)
+        , PreferredLocalService(preferredLocalService)
         , Poll(std::move(poll))
     {
     }
@@ -721,7 +731,12 @@ public:
         if (CacheId && !IsLongPoll()) {
             Lookup(Database);
         }
-        Navigate(Database);
+        TString localDatabase;
+        if (PreferredLocalService && TActivationContext::ActorSystem()->LookupLocalService(PreferredLocalService)) {
+            const auto& tenant = AppData()->TenantName;
+            localDatabase = tenant.empty() ? AppData()->DomainsInfo->GetDomain()->Name : tenant;
+        }
+        Navigate(Database, localDatabase);
 
         Become(&TThis::StateWork);
     }
@@ -784,14 +799,15 @@ public:
 
         const auto* response = SchemeCacheResponse.Get()->Request.Get();
 
-        Y_ABORT_UNLESS(response->ResultSet.size() == 1);
+        const bool hasLocalDatabase = response->ResultSet.size() == 2;
+        Y_ABORT_UNLESS(response->ResultSet.size() == 1 || hasLocalDatabase);
         const auto& entry = response->ResultSet.front();
 
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Handle",
             {"ev", SchemeCacheResponse->ToString()},
             {"entry", entry.ToString()});
 
-        if (response->ErrorCount > 0) {
+        if (hasLocalDatabase ? entry.Status != TNavigate::EStatus::Ok : response->ErrorCount > 0) {
             switch (entry.Status) {
             case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RootUnknown:
@@ -812,11 +828,7 @@ public:
                 "Database resolve failed with no certain result"));
         }
 
-        const auto isDomain = entry.Path.size() == 1;
-        const auto isSubDomain = entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSubdomain
-            || entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindExtSubdomain;
-
-        if (!isDomain && !isSubDomain) {
+        if (!IsDatabase(entry)) {
             YDB_LOG_WARN_COMP(NKikimrServices::DISCOVERY, "Path is not database",
                 {"path", CanonizePath(Database)});
             return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::ACCESS_DENIED,
@@ -828,6 +840,17 @@ public:
             Poll.DatabaseId = info.DomainKey;
         }
         const auto& computeDomain = info.GetComputeDomainKey();
+        if (hasLocalDatabase && info.IsServerless()) {
+            const auto& local = response->ResultSet.back();
+            if (local.Status == TNavigate::EStatus::Ok && local.DomainInfo
+                && local.DomainInfo->DomainKey == computeDomain && IsDatabase(local)) {
+                auto result = MakeHolder<TEvDiscovery::TEvDiscoveryData>();
+                result->Status = TEvStateStorage::TEvBoardInfo::EStatus::Ok;
+                result->Database = CanonizePath(local.Path);
+                result->LocalNodeId = SelfId().NodeId();
+                return Reply(result.Release());
+            }
+        }
         if (computeDomain != info.DomainKey) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
                 {"domainKey", info.DomainKey},
@@ -912,17 +935,23 @@ public:
     }
 
     template <typename T>
-    void Navigate(const T& id) {
+    void Navigate(const T& id, const TString& localDatabase = {}) {
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Navigate",
             {"path", id});
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
 
-        auto& entry = request->ResultSet.emplace_back();
-        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-        entry.RedirectRequired = false;
-        FillNavigateKey(id, entry);
+        const auto addEntry = [&](const auto& key) {
+            auto& entry = request->ResultSet.emplace_back();
+            entry.Operation = TNavigate::OpPath;
+            entry.RedirectRequired = false;
+            FillNavigateKey(key, entry);
+        };
+        addEntry(id);
+        if (localDatabase) {
+            addEntry(localDatabase);
+        }
 
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
         SchemeCacheResponse.Reset();
@@ -940,6 +969,12 @@ IActor* CreateDiscoverer(
 
 IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo) {
     return CreateDiscoverer(std::move(f), database, false, replyTo, {});
+}
+
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo,
+    const TActorId& preferredLocalService)
+{
+    return new TDiscoverer(std::move(f), database, false, replyTo, {}, {}, preferredLocalService);
 }
 
 IActor* CreateDiscoveryCache(const TString& endpointId, const TMaybe<TActorId>& nameserviceActorId) {

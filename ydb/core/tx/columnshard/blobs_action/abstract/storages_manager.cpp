@@ -62,13 +62,6 @@ bool IStoragesManager::LoadIdempotency(NTable::TDatabase& database) {
         return false;
     }
     TBlobManagerDb blobsDB(database);
-    THashSet<TString> tierStorageIds;
-    if (!blobsDB.LoadTierStorageIds(tierStorageIds)) {
-        return false;
-    }
-    for (const auto& storageId : tierStorageIds) {
-        GetOperator(storageId);
-    }
     for (auto&& i : GetStorages()) {
         if (!i.second->Load(blobsDB)) {
             return false;

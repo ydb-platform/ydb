@@ -8,8 +8,6 @@
 #include <ydb/core/tx/columnshard/defs.h>
 #include <ydb/core/util/gen_step.h>
 
-#include <util/generic/hash_set.h>
-
 namespace NKikimr::NTable {
 class TDatabase;
 }
@@ -75,7 +73,6 @@ public:
 
     [[nodiscard]] bool LoadTierLists(const TString& storageId, TTabletsByBlob& blobsToDelete, std::deque<TUnifiedBlobId>& draftBlobsToDelete,
         const TTabletId selfTabletId) override;
-    [[nodiscard]] bool LoadTierStorageIds(THashSet<TString>& storageIds);
 
     void AddTierBlobToDelete(const TString& storageId, const TUnifiedBlobId& blobId, const TTabletId tabletId) override;
     void RemoveTierBlobToDelete(const TString& storageId, const TUnifiedBlobId& blobId, const TTabletId tabletId) override;

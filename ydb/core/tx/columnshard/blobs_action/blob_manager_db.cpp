@@ -9,26 +9,6 @@ namespace NKikimr::NOlap {
 
 using namespace NKikimr::NColumnShard;
 
-namespace {
-
-template <class TTable>
-bool LoadStorageIds(NIceDb::TNiceDb& db, THashSet<TString>& storageIds) {
-    auto rowset = db.Table<TTable>().Select();
-    if (!rowset.IsReady()) {
-        return false;
-    }
-
-    while (!rowset.EndOfSet()) {
-        storageIds.emplace(rowset.template GetValue<typename TTable::StorageId>());
-        if (!rowset.Next()) {
-            return false;
-        }
-    }
-    return true;
-}
-
-}   // namespace
-
 bool TBlobManagerDb::LoadGCBarrierPreparation(TGenStep& genStep) {
     ui64 gen = 0;
     ui64 step = 0;
@@ -178,18 +158,6 @@ void TBlobManagerDb::EraseBlobToDelete(const TUnifiedBlobId& blobId, const TTabl
     db.Table<Schema::BlobsToDelete>().Key(blobId.ToStringNew()).Delete();
     db.Table<Schema::BlobsToDeleteWT>().Key(blobId.ToStringLegacy(), (ui64)tabletId).Delete();
     db.Table<Schema::BlobsToDeleteWT>().Key(blobId.ToStringNew(), (ui64)tabletId).Delete();
-}
-
-bool TBlobManagerDb::LoadTierStorageIds(THashSet<TString>& storageIds) {
-    NIceDb::TNiceDb db(Database);
-    THashSet<TString> localStorageIds;
-    if (!LoadStorageIds<Schema::TierBlobsDraft>(db, localStorageIds) || !LoadStorageIds<Schema::TierBlobsToDelete>(db, localStorageIds) ||
-        !LoadStorageIds<Schema::TierBlobsToDeleteWT>(db, localStorageIds)) {
-        return false;
-    }
-
-    storageIds.swap(localStorageIds);
-    return true;
 }
 
 bool TBlobManagerDb::LoadTierLists(

@@ -70,6 +70,49 @@ void CheckMapPullup(const TString& kind, bool fromLeft, EMapUse use, bool expect
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
+    Y_UNIT_TEST(KeylessLeftJoinKeysPreserveInputsAndFilters) {
+        for (const TString kind : {"Left", "Inner", "Right", "Full", "Cross"}) {
+            for (const bool keyed : {false, true}) {
+                TIdTestContext f;
+                const auto a = f.Id(), b = f.Id();
+                const auto left = f.Read({a}), right = f.Read({b});
+                TJoinIUs keys;
+                if (keyed) {
+                    keys.Add(a, b);
+                }
+                const auto predicate = MakeConstant("Bool", "true", f.Pos, &f.ExprCtx);
+                auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind, std::move(keys), TVector<TExpression>{predicate});
+                TIntrusivePtr<IOperator> input = join;
+                TAddKeylessLeftJoinKeysRule rule;
+                const bool expected = kind == "Left" && !keyed;
+                UNIT_ASSERT_VALUES_EQUAL(rule.MatchAndApply(input, f.RboCtx, f.Props), expected);
+                UNIT_ASSERT(input == join);
+                UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
+                UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
+                UNIT_ASSERT(join->JoinFilters.front().GetExpressionBody() == predicate.GetExpressionBody());
+                if (!expected) {
+                    UNIT_ASSERT(join->GetLeftInput() == left && join->GetRightInput() == right);
+                    continue;
+                }
+                UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+                UNIT_ASSERT_VALUES_EQUAL(join->JoinKeys.Items().size(), 1);
+                const auto [leftKey, rightKey, equalNulls] = join->JoinKeys.Items().front();
+                UNIT_ASSERT(leftKey != rightKey && !equalNulls);
+                const auto leftMap = CastOperator<TOpMap>(join->GetLeftInput());
+                const auto rightMap = CastOperator<TOpMap>(join->GetRightInput());
+                UNIT_ASSERT(leftMap->GetInput() == left && rightMap->GetInput() == right);
+                for (const auto& map : {leftMap, rightMap}) {
+                    UNIT_ASSERT_VALUES_EQUAL(map->GetMapElements().Items().size(), 1);
+                    const auto value = map->GetMapElements().Items().begin()->second.GetExpression().GetExpressionBody();
+                    UNIT_ASSERT(value->IsCallable("Uint64"));
+                    UNIT_ASSERT_VALUES_EQUAL(value->Head().Content(), "0");
+                }
+                auto root = f.Root(join, {{a, "left"}, {b, "right"}});
+                NTests::AssertIdInvariants(*join, root->PlanProps);
+            }
+        }
+    }
+
     Y_UNIT_TEST(ExpandReplicateReplacesAllPorts) {
         TIdTestContext f;
         f.Config->_KqpEnableSpilling = false;

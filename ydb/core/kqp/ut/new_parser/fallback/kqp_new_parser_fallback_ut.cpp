@@ -19,6 +19,71 @@ bool HasOptimizerFallbackIssue(const NYdb::NIssue::TIssues& issues) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
+    Y_UNIT_TEST_TWIN(KeylessLeftJoins, BlockHashJoin) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(true);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetUseBlockHashJoin(BlockHashJoin);
+        config->SetCompileQueryCacheSize(0);
+        TCapturedLog logs(true);
+        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
+        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
+        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
+        TKikimrRunner kikimr(settings);
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto schema = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/a` (id Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(id));
+            CREATE TABLE `/Root/b` (id Int64 NOT NULL, v Int64, PRIMARY KEY(id));
+            CREATE TABLE `/Root/empty` (id Int64 NOT NULL, v Int64, PRIMARY KEY(id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto inserted = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/a` (id, v) VALUES (1l, 1l), (2l, 1l);
+            UPSERT INTO `/Root/b` (id, v) VALUES (1l, 5l), (2l, 20l), (3l, 20l), (4l, NULL);
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        // FIXME: Exercise both runtimes while keyless LEFT JOINs use synthetic equality keys.
+        const TVector<std::pair<TString, TString>> queries = {
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON TRUE ORDER BY a.id, b.id;",
+                "[[1;[1];[5]];[1;[2];[20]];[1;[3];[20]];[1;[4];#];"
+                "[2;[1];[5]];[2;[2];[20]];[2;[3];[20]];[2;[4];#]]"},
+            {"SELECT a.v, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON b.v > 10 ORDER BY a.v, b.v;",
+                "[[1;[20]];[1;[20]];[1;[20]];[1;[20]]]"},
+            {"SELECT a.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON b.v > 100 ORDER BY a.id;",
+                "[[1;#];[2;#]]"},
+            {"SELECT a.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/empty` AS b ON TRUE ORDER BY a.id;",
+                "[[1;#];[2;#]]"},
+            {"SELECT a.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON FALSE ORDER BY a.id;",
+                "[[1;#];[2;#]]"},
+            {"SELECT a.id, b.v FROM `/Root/empty` AS a LEFT JOIN `/Root/b` AS b ON TRUE;", "[]"},
+        };
+        for (const ui32 cboLevel : {0, 4}) {
+            const TString pragmas = TStringBuilder() << "PRAGMA ydb.HashJoinMode = 'grace'; "
+                << "PRAGMA ydb.CostBasedOptimizationLevel = '" << cboLevel << "'; ";
+            if (cboLevel == 0) {
+                const auto explain = session.ExecuteQuery(pragmas + queries.front().first, NQuery::TTxControl::NoTx(),
+                    NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+                UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+                const TString ast{*explain.GetStats()->GetAst()};
+                UNIT_ASSERT_C(ast.Contains(BlockHashJoin ? "BlockHashJoinCore" : "GraceJoinCore"), ast);
+            }
+            for (const auto& [sql, expected] : queries) {
+                const auto logStart = logs.Snapshot().size();
+                const auto result = session.ExecuteQuery(pragmas + sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+                CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
+                const auto evidence = logs.Snapshot().substr(logStart);
+                UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+                UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+            }
+        }
+    }
+
     Y_UNIT_TEST_TWIN(SharedVolatileBindingsUseExplicitFrontendFallback, CompilerOptimizations) {
         NKikimrConfig::TAppConfig app;
         auto* config = app.MutableTableServiceConfig();

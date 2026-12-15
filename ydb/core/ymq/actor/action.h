@@ -304,6 +304,11 @@ protected:
     }
 
     bool ShouldReportTopicActionMetricsToPqrb() const {
+        // Filled in HandleConfiguration. SendReplyAndDie also runs before that
+        // (missing folder id, failed CreateAccountOnTheFly, request timeout).
+        if (!TopicCreated_.Defined()) {
+            return false;
+        }
         if (!IsTopicCreated()) {
             return false;
         }

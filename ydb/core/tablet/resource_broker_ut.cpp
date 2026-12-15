@@ -463,22 +463,28 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         auto sender = runtime.AllocateEdgeActor();
         auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
         auto broker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), counters));
+        runtime.RegisterService(MakeResourceBrokerID(), broker);
         WaitForBootstrap(runtime);
         auto submit = [&](ui64 id) {
-            auto event = new TEvResourceBroker::TEvSubmitTask(id, "managed", {{400, 100}}, "scan", 5, nullptr);
-            event->Task.KeepOnClientDeath = true;
-            runtime.Send(new IEventHandle(broker, sender, event));
+            auto event = MakeHolder<TEvResourceBroker::TEvSubmitTask>(id, "managed", TResourceValues{{400, 100}}, "scan", 5, nullptr);
+            auto reservation = event->MakeReservation(*runtime.GetActorSystem(0), sender);
+            runtime.Send(new IEventHandle(broker, sender, event.Release()));
+            return reservation;
         };
-        submit(1);
+        auto running = submit(1);
         WaitForResourceAllocation(runtime, 1);
-        submit(2);
+        auto queued = submit(2);
         runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvNotifyActorDied));
+        auto inFlight = running;
+        running = {};
         GetInstantResourceBroker(runtime, broker, sender);
-        CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 0, 1);
-        runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvFinishTask(2, true)));
+        queued = {};
         WaitForError(runtime, 2, TEvResourceBroker::TStatus::UNKNOWN_TASK);
-        runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvFinishTask(1, true)));
-        GetInstantResourceBroker(runtime, broker, sender);
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 0, 1);
+
+        inFlight = {};
+        const auto runningTasks = counters->GetSubgroup("queue", "queue_scan")->GetCounter("InFlyTasks");
+        runtime.WaitFor("last reservation released", [&] { return runningTasks->Val() == 0; }, TDuration::Seconds(10));
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 1, 0, 0);
     }
 

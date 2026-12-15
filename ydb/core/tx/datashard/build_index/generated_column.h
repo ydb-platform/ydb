@@ -4,6 +4,7 @@
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
+#include <ydb/core/tablet/resource_broker_reservation.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <yql/essentials/public/issue/yql_issue.h>
@@ -22,7 +23,7 @@ struct TEvGeneratedColumn {
     };
 
     struct TEvReady : TEventLocal<TEvReady, EvReady> {
-        std::shared_ptr<void> Reservation;
+        NResourceBroker::TResourceReservation Reservation;
         bool Success = false;
         NYql::TIssues Issues;
     };
@@ -38,12 +39,12 @@ struct TEvGeneratedColumn {
     };
 
     struct TEvEvaluateBatch : TEventLocal<TEvEvaluateBatch, EvEvaluateBatch> {
-        std::shared_ptr<void> Reservation;
+        NResourceBroker::TResourceReservation Reservation;
         TVector<TInputRow> Rows;
     };
 
     struct TEvResultBatch : TEventLocal<TEvResultBatch, EvResultBatch> {
-        std::shared_ptr<void> Reservation;
+        NResourceBroker::TResourceReservation Reservation;
         TVector<TOutputRow> Rows;
         NYql::TIssues Issues;
         bool HasMore = false;

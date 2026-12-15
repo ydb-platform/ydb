@@ -136,7 +136,7 @@ protected:
 
     IDriver* Driver = nullptr;
 
-    std::shared_ptr<void> GeneratedReservation;
+    NResourceBroker::TResourceReservation GeneratedReservation;
     TBufferData ReadBuf;
     TBufferData WriteBuf;
     TSerializedCellVec LastUploadedKey;

@@ -17,6 +17,7 @@ SRCS(
     resource_broker.cpp
     resource_broker.h
     resource_broker_impl.h
+    resource_broker_reservation.h
     tablet_counters.cpp
     tablet_counters.h
     tablet_counters_aggregator.cpp

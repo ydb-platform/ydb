@@ -9,12 +9,49 @@
 #include <util/generic/vector.h>
 #include <util/string/join.h>
 
+#include <atomic>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::RESOURCE_BROKER
 
 namespace NKikimr {
 namespace NResourceBroker {
 
 using namespace NKikimrResourceBroker;
+
+struct TResourceReservation::TState {
+    TState(TActorSystem& actorSystem, const TActorId& client, ui64 taskId)
+        : ActorSystem(actorSystem)
+        , Client(client)
+        , TaskId(taskId)
+    {}
+
+    ~TState() {
+        if (FinishOnDestruction.load(std::memory_order_relaxed)) {
+            ActorSystem.Send(new IEventHandle(MakeResourceBrokerID(), Client,
+                new TEvResourceBroker::TEvFinishTask(TaskId, true)));
+        }
+    }
+
+    TActorSystem& ActorSystem;
+    const TActorId Client;
+    const ui64 TaskId;
+    std::atomic<bool> FinishOnDestruction = true;
+};
+
+void TResourceReservation::Disarm() noexcept {
+    if (State) {
+        State->FinishOnDestruction.store(false, std::memory_order_relaxed);
+    }
+}
+
+TResourceReservation TEvResourceBroker::TEvSubmitTask::MakeReservation(TActorSystem& actorSystem, const TActorId& client) {
+    Y_ENSURE(Task.TaskId && !Task.OwnerLease);
+    TResourceReservation reservation;
+    reservation.State = std::make_shared<TResourceReservation::TState>(actorSystem, client, Task.TaskId);
+    Task.KeepOnClientDeath = true;
+    Task.OwnerLease = reservation.State;
+    return reservation;
+}
 
 TResourceLimit::TResourceLimit(const NKikimrResourceBroker::TResources &limit)
 {

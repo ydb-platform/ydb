@@ -20,26 +20,13 @@ namespace {
 using NResourceBroker::MakeResourceBrokerID;
 using NResourceBroker::TEvResourceBroker;
 
-struct TGeneratedColumnReservation {
-    static constexpr ui64 TaskId = 1;
-
-    TActorSystem* const ActorSystem;
-    const TActorId Client;
-    bool Submitted = true;
-
-    ~TGeneratedColumnReservation() {
-        if (Submitted) {
-            ActorSystem->Send(new IEventHandle(MakeResourceBrokerID(), Client,
-                new TEvResourceBroker::TEvFinishTask(TaskId, true)));
-        }
-    }
-};
-
 NGeneratedColumns::TRowColumn MakeColumnSchema(const TUserTable::TUserColumn& column) {
     return {column.Name, column.Type, column.NotNull, column.TypeMod};
 }
 
 class TGeneratedColumnWorker final : public TActorBootstrapped<TGeneratedColumnWorker> {
+    static constexpr ui64 ReservationTaskId = 1;
+
     struct TInputColumn {
         size_t Position;
         bool Key;
@@ -103,12 +90,10 @@ public:
             memory += bytes;
         }
 
-        Reservation = std::make_shared<TGeneratedColumnReservation>(TActivationContext::ActorSystem(), SelfId());
-        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(TGeneratedColumnReservation::TaskId,
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(ReservationTaskId,
             "generated_column_backfill", NResourceBroker::TResourceValues{{1, memory}}, "build_index", 10, nullptr);
         submit->SetOwner(TabletId, 0);
-        submit->Task.KeepOnClientDeath = true;
-        submit->Task.OwnerLease = Reservation;
+        Reservation = submit->MakeReservation(*TActivationContext::ActorSystem(), SelfId());
         Become(&TThis::StateWaitingForResources);
         Send(MakeResourceBrokerID(), submit.Release());
     }
@@ -130,14 +115,14 @@ private:
     }
 
     void Handle(TEvResourceBroker::TEvTaskOperationError::TPtr& ev) {
-        if (ev->Get()->TaskId == TGeneratedColumnReservation::TaskId) {
-            Reservation->Submitted = false;
+        if (ev->Get()->TaskId == ReservationTaskId) {
+            Reservation.Disarm();
             FailReady(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << ev->Get()->Status.Message);
         }
     }
 
     void Handle(TEvResourceBroker::TEvResourceAllocated::TPtr& ev) {
-        if (ev->Get()->TaskId != TGeneratedColumnReservation::TaskId) {
+        if (ev->Get()->TaskId != ReservationTaskId) {
             return;
         }
 
@@ -254,7 +239,7 @@ private:
     const NKikimrConfig::TGeneratedColumnBuildConfig Config;
     const ui64 TabletId;
     const ui64 UploadBatchBytes;
-    std::shared_ptr<TGeneratedColumnReservation> Reservation;
+    NResourceBroker::TResourceReservation Reservation;
     THolder<TEvGeneratedColumn::TEvEvaluateBatch> Batch;
     THolder<TEvGeneratedColumn::TEvResultBatch> Result;
     ui64 ResultBytes = 0;

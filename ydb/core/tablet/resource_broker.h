@@ -1,6 +1,7 @@
 #pragma once
 
 #include "defs.h"
+#include "resource_broker_reservation.h"
 
 #include <ydb/core/protos/resource_broker.pb.h>
 
@@ -118,6 +119,9 @@ struct TEvResourceBroker {
             Task.FollowerId = followerId;
             return *this;
         }
+
+        // Submit this event from client to the local resource broker.
+        TResourceReservation MakeReservation(TActorSystem& actorSystem, const TActorId& client);
     };
 
     struct TStatus {

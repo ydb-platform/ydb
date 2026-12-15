@@ -23,7 +23,7 @@ public:
         ui64 cookie,
         TBackoff backoff,
         std::optional<TColumnBuildTarget> columnBuild = std::nullopt,
-        std::shared_ptr<void> memoryReservation = {})
+        NResourceBroker::TResourceReservation memoryReservation = {})
         : TUploadRowsBase(std::move(rows), userCtx, TDuration::Max(), false, {}, std::move(memoryReservation))
         , Sender(sender)
         , Database(database)
@@ -138,7 +138,7 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
     TColumnBuildTarget target,
     ui64 cookie,
     TBackoff backoff,
-    std::shared_ptr<void> memoryReservation)
+    NResourceBroker::TResourceReservation memoryReservation)
 {
     return new TUploadRowsInternal(sender,
         database,

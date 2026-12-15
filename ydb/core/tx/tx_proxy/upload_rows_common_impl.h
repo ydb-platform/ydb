@@ -115,7 +115,7 @@ void DoLongTxWriteSameMailbox(const TActorContext& ctx, const TActorId& replyTo,
     const TWorkloadManagerContext& workloadManagerContext = {});
 
 struct TUploadRowsMemoryLease {
-    std::shared_ptr<void> Reservation;
+    NResourceBroker::TResourceReservation Reservation;
 };
 
 // Keep the local reservation alive until after the protobuf payload is destroyed.
@@ -123,7 +123,7 @@ struct TReservedUploadRowsRequest final
     : private TUploadRowsMemoryLease
     , public TEvDataShard::TEvUploadRowsRequest
 {
-    explicit TReservedUploadRowsRequest(const std::shared_ptr<void>& reservation)
+    explicit TReservedUploadRowsRequest(const NResourceBroker::TResourceReservation& reservation)
         : TUploadRowsMemoryLease{reservation}
     {}
 };
@@ -151,7 +151,7 @@ private:
         ui64 SentOverloadSeqNo = 0;
     };
 
-    const std::shared_ptr<void> MemoryReservation;
+    const NResourceBroker::TResourceReservation MemoryReservation;
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
     TUploadWorkloadManager WorkloadManager;
     TActorId SchemeCache;
@@ -241,7 +241,7 @@ public:
                              TDuration timeout = TDuration::Max(),
                              bool diskQuotaExceeded = false,
                              NWilson::TSpan span = {},
-                             std::shared_ptr<void> memoryReservation = {})
+                             NResourceBroker::TResourceReservation memoryReservation = {})
         : TBase()
         , MemoryReservation(std::move(memoryReservation))
         , UserCtx(userCtx)

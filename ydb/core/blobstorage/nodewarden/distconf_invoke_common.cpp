@@ -328,7 +328,9 @@ namespace NKikimr::NStorage {
         if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled()
                 || current.HasDataCenterStates() != proposed.HasDataCenterStates()
                 || !before || !after || *before != *after) {
-            throw TExError() << "Use ApplyDataCenterStates to change DC availability";
+            const char *command = current.GetDataCenterQuorumEnabled() || proposed.GetDataCenterQuorumEnabled()
+                ? "ChangeDataCenterState" : "ApplyDataCenterStates";
+            throw TExError() << "Use " << command << " to change DC availability";
         }
         CheckStaticGroupStateUpdate(proposed);
         StartProposition(request->MutableConfig());

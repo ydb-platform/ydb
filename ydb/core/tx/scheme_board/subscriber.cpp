@@ -26,6 +26,8 @@
 #include <util/string/cast.h>
 #include <util/generic/xrange.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SCHEME_BOARD_SUBSCRIBER
 
 namespace NKikimr {
@@ -341,6 +343,19 @@ namespace {
             return LessThan(other, unused);
         }
 
+        bool operator==(const TState&) const = default;
+
+        bool IsConfirmedAbsence() const {
+            return Deleted && Strong && !Version.Version;
+        }
+
+        TPathId PresentPathId() const {
+            return Deleted ? TPathId() : Version.PathId;
+        }
+
+        TState Tombstone() const {
+            return TState(true, TPathVersion(Version.PathId, Max<ui64>()));
+        }
     };
 
 } // anonymous
@@ -756,12 +771,16 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         return notify;
     }
 
-    TMap<TActorId, TState>::const_iterator SelectStateImpl() const {
+    bool IsEligible(const TState& state, const TPathId* pathId) const {
+        return (!SchemeBoardReplicaGroup || state.Strong) && (!pathId || state.PresentPathId() == *pathId);
+    }
+
+    TMap<TActorId, TState>::const_iterator SelectStateImpl(const TPathId* pathId = nullptr) const {
         Y_ABORT_UNLESS(!States.empty());
 
         auto newest = States.end();
         for (auto it = States.begin(); it != States.end(); ++it) {
-            if (SchemeBoardReplicaGroup && !it->second.Strong) {
+            if (!IsEligible(it->second, pathId)) {
                 continue;
             }
             if (newest == States.end() || newest->second.LessThan(it->second)) {
@@ -774,17 +793,17 @@ class TSubscriber: public TMonitorableActor<TDerived> {
 
     enum class ENotificationQuorum { Pending, Ready, Unavailable };
 
-    ENotificationQuorum GetNotificationQuorum() const {
+    ENotificationQuorum GetNotificationQuorum(const TPathId* pathId = nullptr) const {
         bool ready = true;
         for (const auto& group : ProxyGroups) {
             ui32 successes = 0;
             ui32 failures = 0;
             for (const auto& proxy : group.Proxies) {
                 if (const auto* state = States.FindPtr(proxy.Proxy)) {
-                    if (SchemeBoardReplicaGroup && !state->Strong) {
-                        ++failures;
-                    } else {
+                    if (IsEligible(*state, pathId)) {
                         ++successes;
+                    } else {
+                        ++failures;
                     }
                 }
             }
@@ -796,13 +815,34 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         return ready ? ENotificationQuorum::Ready : ENotificationQuorum::Pending;
     }
 
-    void ReportUnavailable() {
-        QuorumWaitCookie = 0;
-        if (!State || State->Strong) {
-            State = TState();
-            State->Deleted = true;
+    TMap<TActorId, TState>::const_iterator SelectConfirmedIncarnation() const {
+        // A majority in every group must also be a majority in the first one.
+        THashMap<TPathId, ui32> votes;
+        const auto& group = ProxyGroups.front();
+        for (const auto& proxy : group.Proxies) {
+            if (const auto* state = States.FindPtr(proxy.Proxy); state && state->Strong) {
+                const TPathId id = state->PresentPathId();
+                if (++votes[id] == group.Quorum) {
+                    if (GetNotificationQuorum(&id) == ENotificationQuorum::Ready) {
+                        return SelectStateImpl(&id);
+                    }
+                    break;
+                }
+            }
+        }
+        return States.end();
+    }
+
+    void NotifyUnavailable() {
+        if (!UnavailableReported) {
+            UnavailableReported = true;
             this->Send(Owner, new TSchemeBoardEvents::TEvNotifyDelete(Path, false));
         }
+    }
+
+    void ReportUnavailable() {
+        QuorumWaitCookie = 0;
+        NotifyUnavailable();
         if (CurrentSyncRequest) {
             this->Send(Owner, new NInternalEvents::TEvSyncResponse(Path, true), 0, CurrentSyncRequest);
             CurrentSyncRequest = 0;
@@ -894,20 +934,54 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             case ENotificationQuorum::Ready:
                 break;
             }
-            if (!CurrentSyncRequest) {
-                MaybeRunVersionSync();
-            }
         }
 
-        const auto newest = SelectStateImpl();
+        auto newest = SelectStateImpl();
         Y_ABORT_UNLESS(newest != States.end());
+        const bool wasAbsent = SchemeBoardReplicaGroup && State && State->IsConfirmedAbsence();
+        const bool hasAbsence = SchemeBoardReplicaGroup && std::ranges::any_of(States, [](const auto& entry) {
+            return entry.second.IsConfirmedAbsence();
+        });
+        if ((wasAbsent || hasAbsence) && !newest->second.Deleted) {
+            if (wasAbsent && StateChangedSinceResolve) {
+                // A delayed positive can belong to the incarnation whose deletion was just confirmed by name.
+                ReportUnavailable();
+                ResolveReplicas();
+                return;
+            }
+            // Version zero cannot order a confirmed absence against a live reply from a stale replica.
+            newest = SelectConfirmedIncarnation();
+            if (newest == States.end()) {
+                return ReportUnavailable();
+            }
+        }
         if (collectResponses) {
             selectedNotify = &Responses.at(newest->first);
         }
         const TState& newestState = newest->second;
         TString reason;
 
-        if (!State) {
+        const bool confirmsState = State && (*State == newestState || (SchemeBoardReplicaGroup && State->Deleted &&
+            (newestState.IsConfirmedAbsence() || (wasAbsent && !State->Version && newestState.Deleted))));
+        if (confirmsState) {
+            if (!UnavailableReported) {
+                return;
+            }
+            // A restarted replica can confirm absence without retaining the original tombstone and its version.
+            YDB_LOG_INFO("Restore last state",
+                {"owner", Owner},
+                {"state", *State});
+        } else if (SchemeBoardReplicaGroup && State && !State->Deleted && newestState.IsConfirmedAbsence()) {
+            if (StateChangedSinceResolve) {
+                // These negative replies may predate the live path we observed on a different replica.
+                // Fresh subscriptions ask the owning SchemeShard to confirm absence again.
+                ReportUnavailable();
+                ResolveReplicas();
+                return;
+            }
+            // Describe confirms absence by name without the PathId or the version of the dropped path.
+            State = State->Tombstone();
+        } else if (!State) {
             YDB_LOG_NOTICE("Set up state",
                 {"owner", Owner},
                 {"state", newestState});
@@ -919,7 +993,8 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                 {"state", *State},
                 {"newestState", newestState});
             State = newestState;
-        } else if (!State->Deleted && newestState.Deleted && newestState.Strong) {
+        } else if (!State->Deleted && newestState.Deleted && newestState.Strong &&
+                (!SchemeBoardReplicaGroup || newestState.Version.PathId == State->DomainId)) {
             YDB_LOG_NOTICE("Path was deleted new",
                 {"owner", Owner},
                 {"state", *State},
@@ -931,9 +1006,18 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                 {"owner", Owner},
                 {"state", *State},
                 {"newestState", newestState});
+            if (SchemeBoardReplicaGroup) {
+                // The ready replicas are all behind the last state observed by this subscriber.
+                ReportUnavailable();
+            }
             return;
         }
 
+        UnavailableReported = false;
+        StateChangedSinceResolve |= !confirmsState;
+        if (collectResponses && !CurrentSyncRequest) {
+            MaybeRunVersionSync();
+        }
         const auto& record = selectedNotify->Notify;
 
         if (!record.GetIsDeletion()) {
@@ -965,6 +1049,10 @@ class TSubscriber: public TMonitorableActor<TDerived> {
 
         EnqueueSyncRequest(ev);
 
+        if (UnavailableReported) {
+            // A reachable quorum may still be behind the last version delivered to the owner.
+            return ReportUnavailable();
+        }
         if (PendingSync) {
             YDB_LOG_TRACE("Pending sync");
             return;
@@ -974,11 +1062,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             ReportUnavailable();
             return;
         case ENotificationQuorum::Pending:
-            if (SchemeBoardReplicaGroup && State && !State->Strong) {
-                ReportUnavailable();
-            } else {
-                StartQuorumWaitTimeout();
-            }
+            StartQuorumWaitTimeout();
             return;
         case ENotificationQuorum::Ready:
             break;
@@ -1111,14 +1195,19 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         ProxyGroups.clear();
         States.clear();
         Responses.clear();
-        if (ev->Get()->SchemeBoardReplicaGroup && ev->Get()->SchemeBoardReplicaGroup != SchemeBoardReplicaGroup && State && State->Strong) {
-            this->Send(Owner, new TSchemeBoardEvents::TEvNotifyDelete(Path, false));
+        StateChangedSinceResolve = false;
+        const auto nextGroup = ev->Get()->SchemeBoardReplicaGroup;
+        if (nextGroup && State && State->Strong) {
+            NotifyUnavailable();
         }
-        SchemeBoardReplicaGroup = ev->Get()->SchemeBoardReplicaGroup;
+        if (!nextGroup || nextGroup != SchemeBoardReplicaGroup) {
+            State.Clear();
+        }
+        SchemeBoardReplicaGroup = nextGroup;
         if (!SchemeBoardReplicaGroup) {
             QuorumWaitCookie = 0;
+            UnavailableReported = false;
         }
-        State.Clear();
         PendingSync.clear();
         ReceivedSync.clear();
 
@@ -1188,7 +1277,10 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             fillState(state, *proxyState.MutableState());
         }
 
-        if (State) {
+        if (UnavailableReported) {
+            record.MutableState()->SetDeleted(true);
+            record.MutableState()->SetStrong(false);
+        } else if (State) {
             fillState(*State, *record.MutableState());
         }
 
@@ -1259,8 +1351,11 @@ public:
         );
         TMonitorableActor<TDerived>::Bootstrap();
 
-        const TActorId proxy = MakeStateStorageProxyID();
-        this->Send(proxy, new TEvStateStorage::TEvResolveSchemeBoard(Path, true), IEventHandle::FlagTrackDelivery);
+        ResolveReplicas();
+    }
+
+    void ResolveReplicas() {
+        this->Send(MakeStateStorageProxyID(), new TEvStateStorage::TEvResolveSchemeBoard(Path, true), IEventHandle::FlagTrackDelivery);
         this->Become(&TDerived::StateResolve);
     }
 
@@ -1324,6 +1419,8 @@ private:
     TMap<TActorId, TState> States;
     TMap<TActorId, TNotifyResponse> Responses;
     TMaybe<TState> State;
+    bool UnavailableReported = false;
+    bool StateChangedSinceResolve = false;
     ui32 SchemeBoardReplicaGroup = 0;
 
     ui64 DelayedSyncRequest;

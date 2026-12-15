@@ -28,6 +28,7 @@ message TEvDescribeRequest {
         string Path = 1;
         TPathId PathId = 2;
     }
+    optional bool RequireAuthoritative = 3; // By-name backup reads from a rotated group require a ready publisher.
 }
 
 message TEvDescribeResponse {

@@ -278,6 +278,8 @@ namespace NKikimr::NStorage {
         void ScheduleDataCenterRetry();
         void ApplyDataCenterStates(const NKikimrBlobStorage::TDataCenterStates& command);
         void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
+        void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,
+            const NKikimrBlobStorage::TStorageConfig& next, const THashSet<TString>& activeDataCenters) const;
         void PromoteStaticGroup(const TPromoteStaticGroup& op);
         void QueryConfig(const TQuery::TQueryConfig& request);
         void CollectConfig(std::function<void(TProcessCollectConfigsResult&&)> callback, bool allowConflictingGenerationAdvance = false);

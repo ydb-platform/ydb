@@ -9,6 +9,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <tuple>
+
 namespace NKikimr {
 namespace {
 
@@ -46,14 +48,20 @@ public:
     ui32 SignatureUpdateCount = 0;
     NKikimrProto::EReplyStatus Status = NKikimrProto::UNKNOWN;
     TActorId ReplyLeader;
+    ui32 ReplyGeneration = 0;
     ui64 ReplyClusterStateGeneration = Max<ui64>();
     ui64 ReplyClusterStateGuid = Max<ui64>();
     TEvStateStorage::TSignature Signatures;
     TVector<TEvStateStorage::TEvInfo::TFollowerInfo> Followers;
 
+    static TLookupFixture ForLayout(ui32 replicasPerGroup, ui32 minQuorum) {
+        return TLookupFixture(TOptions::SigNone, 1, {}, false, 0, 0, ERequest::Lookup, replicasPerGroup, minQuorum);
+    }
+
     explicit TLookupFixture(TOptions::ESigWaitMode mode = TOptions::SigNone, ui32 ringGroupCount = 1,
             const TVector<ERingGroupState>& ringGroupStates = {}, bool waitForAllRingGroups = false,
-            ui64 clusterStateGeneration = 0, ui64 clusterStateGuid = 0, ERequest kind = ERequest::Lookup) {
+            ui64 clusterStateGeneration = 0, ui64 clusterStateGuid = 0, ERequest kind = ERequest::Lookup,
+            ui32 replicasPerGroup = 5, ui32 minQuorum = 0) {
         InitializeStateStorageRuntime(Runtime);
         Runtime.SetScheduledEventFilter([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>&,
                                            TDuration, TInstant&) { return false; });
@@ -69,8 +77,9 @@ public:
         for (ui32 ringGroupIndex = 0; ringGroupIndex < info->RingGroups.size(); ++ringGroupIndex) {
             auto& group = info->RingGroups[ringGroupIndex];
             group.State = ringGroupStates.empty() ? ERingGroupState::PRIMARY : ringGroupStates.at(ringGroupIndex);
-            group.NToSelect = 5;
-            group.Rings.resize(5);
+            group.NToSelect = replicasPerGroup;
+            group.MinQuorum = minQuorum;
+            group.Rings.resize(replicasPerGroup);
             for (auto& ring : group.Rings) {
                 Replicas.push_back(Runtime.AllocateEdgeActor());
                 ring.Replicas.push_back(Replicas.back());
@@ -98,6 +107,7 @@ public:
                     ++ReplyCount;
                     Status = reply->Status;
                     ReplyLeader = reply->CurrentLeader;
+                    ReplyGeneration = reply->CurrentGeneration;
                     ReplyClusterStateGeneration = reply->ClusterStateGeneration;
                     ReplyClusterStateGuid = reply->ClusterStateGuid;
                     Signatures = reply->Signature;
@@ -485,6 +495,106 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
         f.Fail(4);
         f.ExpectReply(NKikimrProto::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeader, f.Leader);
+    }
+
+    Y_UNIT_TEST(DataCenterQuorumMixedRepliesAllowLeaderRecovery) {
+        // A 1+1+1 layout retains two votes after the first exclusion, even though 2/2 is also a simple majority.
+        for (const auto& [size, quorum, known] : {std::tuple{2u, 2u, 1u}, std::tuple{6u, 5u, 3u}, std::tuple{6u, 5u, 4u}}) {
+            for (bool emptyFirst : {false, true}) {
+                auto f = TLookupFixture::ForLayout(size, quorum);
+                for (ui32 i = 0; i < size; ++i) {
+                    const ui32 replica = emptyFirst ? size - 1 - i : i;
+                    if (replica < known) {
+                        f.KnownLeader(replica);
+                    } else {
+                        f.Empty(replica);
+                    }
+                    if (i + 1 < size) {
+                        f.ExpectPending();
+                    }
+                }
+                f.ExpectReply(NKikimrProto::RACE);
+                UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeader, f.Leader);
+                UNIT_ASSERT_VALUES_EQUAL(f.ReplyGeneration, 100);
+                UNIT_ASSERT(f.Signatures.Size() >= quorum);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(RaisedQuorumMixedRepliesRequireFiveRealReplies) {
+        for (ui32 failures : {1u, 2u}) {
+            auto f = TLookupFixture::ForLayout(6, 5);
+            f.Empty(0);
+            f.Empty(1);
+            f.KnownLeader(2);
+            f.KnownLeader(3);
+            f.Fail(4);
+            f.ExpectPending();
+            if (failures == 1) {
+                f.KnownLeader(5);
+                f.ExpectReply(NKikimrProto::RACE);
+            } else {
+                f.Fail(5);
+                f.ExpectReply(NKikimrProto::ERROR);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(RaisedQuorumMixedRepliesTimeOutWithoutQuorum) {
+        auto f = TLookupFixture::ForLayout(6, 5);
+        f.Empty(0);
+        f.Empty(1);
+        f.KnownLeader(2);
+        f.KnownLeader(3);
+        f.ExpectPending();
+        f.Elapse(TDuration::Seconds(30));
+        f.ExpectReply(NKikimrProto::TIMEOUT);
+    }
+
+    Y_UNIT_TEST(RaisedQuorumMixedRepliesTolerateOneSilentReplica) {
+        for (ui32 known : {3u, 4u}) {
+            auto f = TLookupFixture::ForLayout(6, 5);
+            for (ui32 i = 0; i < known; ++i) {
+                f.KnownLeader(i);
+            }
+            for (ui32 i = known; i < 5; ++i) {
+                f.Empty(i);
+            }
+            f.ExpectPending();
+            f.Elapse(TDuration::Seconds(30));
+            f.ExpectReply(NKikimrProto::RACE);
+            UNIT_ASSERT_VALUES_EQUAL(f.Signatures.Size(), 5);
+        }
+    }
+
+    Y_UNIT_TEST(RaisedQuorumWaitsForDecidingVote) {
+        for (bool empty : {false, true}) {
+            auto f = TLookupFixture::ForLayout(6, 5);
+            f.Empty(0);
+            f.KnownLeader(1);
+            for (ui32 i = 2; i < 6; ++i) {
+                if (i == 5) {
+                    f.ExpectPending();
+                }
+                if (empty) {
+                    f.Empty(i);
+                } else {
+                    f.KnownLeader(i);
+                }
+            }
+            f.ExpectReply(empty ? NKikimrProto::NODATA : NKikimrProto::OK);
+        }
+    }
+
+    Y_UNIT_TEST(OrdinaryQuorumKeepsEvenSplitLookupError) {
+        auto f = TLookupFixture::ForLayout(6, 0);
+        for (ui32 i = 0; i < 3; ++i) {
+            f.KnownLeader(i);
+        }
+        for (ui32 i = 3; i < 6; ++i) {
+            f.Empty(i);
+        }
+        f.ExpectReply(NKikimrProto::ERROR);
     }
 
     Y_UNIT_TEST(FollowersSurviveErrorsWithoutQuorumInEveryRingGroup) {

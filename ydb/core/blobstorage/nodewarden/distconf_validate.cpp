@@ -195,8 +195,8 @@ namespace NKikimr::NStorage {
 
     ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed) {
         if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled() ||
-                (current.GetDataCenterQuorumEnabled() && !google::protobuf::util::MessageDifferencer::Equals(
-                    current.GetDataCenterStates(), proposed.GetDataCenterStates()))) {
+                (current.GetDataCenterQuorumEnabled() &&
+                    ParseDataCenterStates(current.GetDataCenterStates()) != ParseDataCenterStates(proposed.GetDataCenterStates()))) {
             return Max<ui64>(1, current.GetSchemeBoardReplicaGroup()) + 1;
         }
         return current.GetSchemeBoardReplicaGroup();
@@ -571,6 +571,9 @@ namespace NKikimr::NStorage {
             return "The original SchemeBoard replica group must use the default identifier";
         }
         if (config.GetDataCenterQuorumEnabled()) {
+            if (!config.GetSelfManagementConfig().GetEnabled()) {
+                return "Cannot disable distconf self-management during data center failover";
+            }
             if (!config.HasDataCenterStates() || config.HasClusterState()) {
                 return "Invalid data center quorum policy";
             }

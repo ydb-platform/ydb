@@ -485,9 +485,9 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
     UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(rootPublisher, timeout));
     Context->HandshakeReplica(replica, tenantPublisher, tenant, 1);
 
-    auto checkSync = [&](const auto& path, ui64 cookie, bool partial) {
-        Context->Send(replica, reader, new NInternalEvents::TEvSyncVersionRequest(path), 0, cookie);
-        auto response = Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(reader, timeout);
+    auto checkSync = [&](const TActorId& subscriber, const auto& path, ui64 cookie, bool partial) {
+        Context->Send(replica, subscriber, new NInternalEvents::TEvSyncVersionRequest(path), 0, cookie);
+        auto response = Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(subscriber, timeout);
         UNIT_ASSERT(response);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, cookie);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetPartial(), partial);
@@ -502,8 +502,7 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
         UNIT_ASSERT(request.Record.GetOptions().GetShowPrivateTable());
         return forward;
     };
-    auto resolveInTenant = [&](const TString& path) {
-        Context->SubscribeReplica(replica, reader, path, false, otherTenant);
+    auto redirectToTenant = [&](const TString& path) {
         auto request = expectDescribe(path, root);
         auto redirect = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
         redirect->Record.SetPath(path);
@@ -514,8 +513,9 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
     };
 
     // The global SchemeShard has committed, but only the tenant can resolve this name.
-    auto lookup = resolveInTenant(existing);
-    checkSync(existing, 1, true);
+    Context->SubscribeReplica(replica, reader, existing, false, otherTenant);
+    auto lookup = redirectToTenant(existing);
+    checkSync(reader, existing, 1, true);
     auto found = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
     found->Record = GenerateDescribe(existing, pathId, 17);
     found->Record.SetStatus(NKikimrScheme::StatusSuccess);
@@ -531,23 +531,44 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
     UNIT_ASSERT(update);
     UNIT_ASSERT(!update->Get()->GetRecord().GetIsDeletion());
     UNIT_ASSERT_VALUES_EQUAL(update->Get()->GetRecord().GetVersion(), 17);
-    checkSync(existing, 2, false);
+    checkSync(reader, existing, 2, false);
     Context->UnsubscribeReplica(replica, reader, existing);
 
-    lookup = resolveInTenant(missing);
-    checkSync(missing, 3, true);
-    auto absent = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
-    absent->Record.SetPath(missing);
-    absent->Record.SetStatus(NKikimrScheme::StatusPathDoesNotExist);
-    Context->Send(lookup->Sender, pipe, absent.Release(), 0, lookup->Cookie);
-    // The first notification for a genuine miss must already carry an authoritative deletion.
-    const auto deletion = Context->GrabEdgeEvent<NInternalEvents::TEvNotify>(reader, timeout);
-    UNIT_ASSERT(deletion);
-    UNIT_ASSERT_VALUES_EQUAL(deletion->Get()->GetRecord().GetPath(), missing);
-    UNIT_ASSERT(deletion->Get()->GetRecord().GetIsDeletion());
-    UNIT_ASSERT(deletion->Get()->GetRecord().GetStrong());
-    checkSync(missing, 4, false);
+    Context->SubscribeReplica(replica, reader, missing, false, otherTenant);
+    lookup = redirectToTenant(missing);
+    // These subscribers arrived after Describe. Their negative answer must come from a fresh read.
+    const auto secondReader = Context->AllocateEdgeActor();
+    const auto thirdReader = Context->AllocateEdgeActor();
+    const auto leavingReader = Context->AllocateEdgeActor();
+    Context->SubscribeReplica(replica, secondReader, missing, false, root);
+    Context->SubscribeReplica(replica, thirdReader, missing, false, root);
+    Context->SubscribeReplica(replica, leavingReader, missing, false, root);
+    Context->UnsubscribeReplica(replica, leavingReader, missing);
+    checkSync(reader, missing, 3, true);
+    auto confirmAbsence = [&] {
+        auto absent = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        absent->Record.SetPath(missing);
+        absent->Record.SetStatus(NKikimrScheme::StatusPathDoesNotExist);
+        Context->Send(lookup->Sender, pipe, absent.Release(), 0, lookup->Cookie);
+    };
+    auto expectAbsence = [&](const TActorId& subscriber) {
+        const auto deletion = Context->GrabEdgeEvent<NInternalEvents::TEvNotify>(subscriber, timeout);
+        UNIT_ASSERT(deletion);
+        UNIT_ASSERT_VALUES_EQUAL(deletion->Get()->GetRecord().GetPath(), missing);
+        UNIT_ASSERT(deletion->Get()->GetRecord().GetIsDeletion());
+        UNIT_ASSERT(deletion->Get()->GetRecord().GetStrong());
+    };
+    confirmAbsence();
+    expectAbsence(reader);
+    lookup = redirectToTenant(missing);
+    checkSync(secondReader, missing, 1, true);
+    confirmAbsence();
+    expectAbsence(secondReader);
+    expectAbsence(thirdReader);
+    checkSync(reader, missing, 4, false);
     Context->UnsubscribeReplica(replica, reader, missing);
+    Context->UnsubscribeReplica(replica, secondReader, missing);
+    Context->UnsubscribeReplica(replica, thirdReader, missing);
 
     // A lookup by id already names its owner. The root hint cannot certify absence on the tenant's behalf.
     const TPathId tenantId(tenant, 124);
@@ -559,7 +580,23 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
     const auto& idRequest = static_cast<const TEvSchemeShard::TEvDescribeScheme&>(*byId->Get()->Ev).Record;
     UNIT_ASSERT_VALUES_EQUAL(idRequest.GetSchemeshardId(), tenantId.OwnerId);
     UNIT_ASSERT_VALUES_EQUAL(idRequest.GetPathId(), tenantId.LocalPathId);
-    checkSync(tenantId, 5, true);
+    checkSync(reader, tenantId, 5, true);
+
+    // A reply from a cancelled lookup cannot complete a later subscription to the same path id.
+    Context->UnsubscribeReplica(replica, reader, tenantId);
+    Context->SubscribeReplica(replica, reader, tenantId, false, root);
+    const auto retry = Context->GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe, timeout);
+    UNIT_ASSERT(retry && retry->Cookie != byId->Cookie);
+    auto missingId = [] {
+        auto result = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        result->Record.SetStatus(NKikimrScheme::StatusPathDoesNotExist);
+        return result;
+    };
+    Context->Send(byId->Sender, pipe, missingId().Release(), 0, byId->Cookie);
+    checkSync(reader, tenantId, 6, true);
+    Context->Send(retry->Sender, pipe, missingId().Release(), 0, retry->Cookie);
+    const auto deletedId = Context->GrabEdgeEvent<NInternalEvents::TEvNotify>(reader, timeout);
+    UNIT_ASSERT(deletedId && deletedId->Get()->GetRecord().GetStrong() && deletedId->Get()->GetRecord().GetIsDeletion());
 }
 
 void TReplicaTest::DataCenterFailoverWaitsForTenantRootByName() {

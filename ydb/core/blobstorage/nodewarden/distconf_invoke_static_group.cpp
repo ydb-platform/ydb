@@ -93,14 +93,18 @@ namespace NKikimr::NStorage {
             dataCenters.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
         }
         auto *serviceSet = config->MutableBlobStorageConfig()->MutableServiceSet();
+        const bool dcQuorum = config->GetDataCenterQuorumEnabled();
+        Y_ENSURE(!dcQuorum || serviceSet->GroupsSize(), "DC failover requires static mirror-3-dc groups");
         THashMap<TGroupId, ui32> generations;
         for (auto& group : *serviceSet->MutableGroups()) {
             if (!IsOrdinaryMirror3dcGroup(group)) {
+                Y_ENSURE(!dcQuorum, "DC failover requires ordinary mirror-3-dc static groups");
                 continue;
             }
             Y_ENSURE(group.RingsSize() == 3, "Static mirror-3-dc group must have three realms");
             TMirror3dcGroupConfiguration current = ReadMirror3dcConfiguration(group);
             std::array<bool, 3> excluded{};
+            THashSet<TString> realmDataCenters;
             for (ui32 realm = 0; realm < 3; ++realm) {
                 const auto& ring = group.GetRings(realm);
                 std::optional<TString> realmDataCenter;
@@ -114,6 +118,8 @@ namespace NKikimr::NStorage {
                     }
                 }
                 Y_ENSURE(realmDataCenter, "Empty static fail realm");
+                Y_ENSURE(!dcQuorum || realmDataCenters.insert(*realmDataCenter).second,
+                    "DC failover requires one static fail realm per data center");
                 auto it = nextStates.find(*realmDataCenter);
                 excluded[realm] = it != nextStates.end() && it->second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
             }

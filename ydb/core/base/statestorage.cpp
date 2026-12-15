@@ -258,7 +258,7 @@ void TStateStorageInfo::TSelection::MergeReply(EStatus status, EStatus *owner, u
 }
 
 bool TStateStorageInfo::TRingGroup::SameSelectionParameters(const TRingGroup& rg) const {
-    return Rings.size() == rg.Rings.size() && NToSelect == rg.NToSelect && Quorum() == rg.Quorum()
+    return Rings.size() == rg.Rings.size() && NToSelect == rg.NToSelect && MinQuorum == rg.MinQuorum
         && UseRingIndexForNodeSelection == rg.UseRingIndexForNodeSelection;
 }
 

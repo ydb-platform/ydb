@@ -5,6 +5,8 @@
 
 namespace NKikimr::NStorage {
 
+    using TInvokeRequestHandlerActor = TDistributedConfigKeeper::TInvokeRequestHandlerActor;
+
     namespace {
         using TStorageConfig = NKikimrBlobStorage::TStorageConfig;
         using TState = NKikimrBlobStorage::TDataCenterState;
@@ -12,6 +14,7 @@ namespace NKikimr::NStorage {
 
         struct TDataCenterChange {
             TStorageConfig Next;
+            THashSet<TString> ActiveDataCenters;
             bool Changed = false;
             bool SingleSurvivor = false;
         };
@@ -26,34 +29,36 @@ namespace NKikimr::NStorage {
             const auto previous = ParseDataCenterStates(base.GetDataCenterStates());
             Y_ENSURE(previous, previous.error());
             auto states = *previous;
-            THashSet<TString> dataCenters;
+            TDataCenterChange change{.Next = base};
+            auto& active = change.ActiveDataCenters;
             for (const auto& node : base.GetAllNodes()) {
                 const auto& dc = node.GetLocation().GetDataCenter();
                 Y_ENSURE(!dc.empty(), "Missing data center for node " << node.GetNodeId());
-                dataCenters.insert(dc);
+                active.insert(dc);
             }
-            Y_ENSURE(dataCenters.contains(command.GetName()), "Unknown data center: " << command.GetName());
-            const auto activeCount = [&] {
-                return std::ranges::count_if(dataCenters, [&](const TString& dc) {
-                    const auto it = states.find(dc);
-                    return it == states.end() || it->second != TState::EXCLUDED;
-                });
-            };
-            const auto before = activeCount();
+            Y_ENSURE(active.size() == 3, "DC failover requires exactly three named data centers for static nodes");
+            Y_ENSURE(active.contains(command.GetName()), "Unknown data center: " << command.GetName());
+            for (const auto& [dc, state] : states) {
+                if (state == TState::EXCLUDED) {
+                    active.erase(dc);
+                }
+            }
+
+            const auto before = active.size();
             if (command.GetFailed()) {
                 states[command.GetName()] = TState::EXCLUDED;
-            } else {
+                active.erase(command.GetName());
+            } else if (active.insert(command.GetName()).second) {
+                // Preserve an explicitly included DC when the requested state is already in effect.
                 states.erase(command.GetName());
             }
-            const auto after = activeCount();
-            Y_ENSURE(after, "Cannot exclude the last data center");
+            Y_ENSURE(!active.empty(), "Cannot exclude the last data center");
 
-            TDataCenterChange change{.Next = base};
-            change.SingleSurvivor = base.GetDataCenterQuorumEnabled() && before == 2 && after == 1;
-            change.Changed = ApplyStaticDataCenterStates(&change.Next, *previous, states);
-            const bool quorumEnabled = static_cast<size_t>(after) < dataCenters.size();
-            change.Changed |= quorumEnabled != base.GetDataCenterQuorumEnabled();
+            change.SingleSurvivor = base.GetDataCenterQuorumEnabled() && before == 2 && active.size() == 1;
+            const bool quorumEnabled = active.size() < 3 && (base.GetDataCenterQuorumEnabled() || command.GetFailed());
             change.Next.SetDataCenterQuorumEnabled(quorumEnabled);
+            change.Changed = ApplyStaticDataCenterStates(&change.Next, *previous, states);
+            change.Changed |= quorumEnabled != base.GetDataCenterQuorumEnabled();
             const ui64 replicaGroup = ExpectedSchemeBoardReplicaGroup(base, change.Next);
             Y_ENSURE(replicaGroup <= Max<ui32>(), "SchemeBoard replica group number exhausted");
             change.Next.SetSchemeBoardReplicaGroup(static_cast<ui32>(replicaGroup));
@@ -61,7 +66,50 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TDistributedConfigKeeper::TInvokeRequestHandlerActor::ChangeDataCenterState(const TQuery::TChangeDataCenterState& command) {
+    void TInvokeRequestHandlerActor::CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected,
+            const TChange& command, const TStorageConfig& next, const THashSet<TString>& activeDataCenters) const {
+        THashSet<TNodeIdentifier> capable;
+        for (const auto& item : collected.GetNodes()) {
+            if (!item.GetSupportsDataCenterQuorum() && item.NodeIdsSize()) {
+                throw TExError() << "Upgrade the connected static nodes before changing the data center quorum";
+            }
+            for (const auto& node : item.GetNodeIds()) {
+                capable.emplace(node);
+            }
+        }
+        for (const auto& node : Self->GetConnectedNodes()) {
+            if (!capable.contains(node)) {
+                throw TExRace() << "Data center capability collection did not cover the connected nodes";
+            }
+        }
+        // Returning replicas must speak the current protocol before their DC rejoins the quorum.
+        for (const auto& node : next.GetAllNodes()) {
+            if (!command.GetFailed() && node.GetLocation().GetDataCenter() == command.GetName()
+                    && !capable.contains(TNodeIdentifier(node))) {
+                throw TExNoQuorum() << "Data center capability was not confirmed for returning node " << node.GetNodeId();
+            }
+        }
+        THashMap<TString, std::pair<ui32, ui32>> drivesByDc;
+        EnumerateConfigDrives(next, 0, [&](const auto& node, const auto&) {
+            const auto& dc = node.GetLocation().GetDataCenter();
+            if (activeDataCenters.contains(dc)) {
+                auto& [supported, total] = drivesByDc[dc];
+                supported += capable.contains(TNodeIdentifier(node));
+                ++total;
+            }
+        });
+        for (const auto& [dc, counts] : drivesByDc) {
+            if (counts.first <= counts.second / 2) {
+                throw TExNoQuorum() << "Data center quorum support was not confirmed by enough drives in " << dc;
+            }
+        }
+        std::vector<TNodeIdentifier> nodes(capable.begin(), capable.end());
+        if (!HasNodeQuorum(next, nodes, {}, *Self->Cfg, nullptr, true)) {
+            throw TExNoQuorum() << "The nodes reporting data center quorum support do not cover the new quorum";
+        }
+    }
+
+    void TInvokeRequestHandlerActor::ChangeDataCenterState(const TQuery::TChangeDataCenterState& command) {
         RunCommonChecks(/*requireScepter=*/false);
         if (command.GetName().empty() || !command.HasFailed()) {
             throw TExError() << "Data center name and operational status are required";
@@ -84,6 +132,7 @@ namespace NKikimr::NStorage {
             // A survivor can still be running a configuration from before the first DC was excluded.
             // Use the newest published layout to evaluate the collection, then let recovery decide the base.
             const auto *base = Self->StorageConfig.get();
+            THashSet<const TStorageConfig*> verifiedCommittedConfigs;
             for (const auto& item : collected->GetCommittedConfigs()) {
                 const auto& config = item.GetConfig();
                 if (!item.DisksSize() || !config.GetGeneration()) {
@@ -92,6 +141,7 @@ namespace NKikimr::NStorage {
                 if (!Self->ObserveConfigGeneration(config) || config.GetSelfAssemblyUUID() != base->GetSelfAssemblyUUID()) {
                     throw TExNoQuorum() << "Inconsistent data center configuration evidence";
                 }
+                verifiedCommittedConfigs.insert(&config);
                 if (config.GetGeneration() > base->GetGeneration()) {
                     base = &config;
                 } else if (config.GetGeneration() == base->GetGeneration() && config.GetFingerprint() != base->GetFingerprint()) {
@@ -109,7 +159,8 @@ namespace NKikimr::NStorage {
             if (!Self->Scepter && !emergency && change.Changed) {
                 throw TExNoQuorum() << "No working root or previously prepared two-data-center configuration";
             }
-            auto result = Self->ProcessCollectConfigs(collected, std::nullopt, true, false, emergency ? &change.Next : base);
+            auto result = Self->ProcessCollectConfigs(collected, std::nullopt, true, false, emergency ? &change.Next : base,
+                /*bridgeFailover=*/false, &verifiedCommittedConfigs);
             if (result.ErrorReason || result.IsDistconfDisabledQuorum || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable data center configuration");
             }
@@ -151,48 +202,7 @@ namespace NKikimr::NStorage {
                 return StartDataCenterReconciliation(recovered);
             }
             if ((!base->GetDataCenterQuorumEnabled() && change.Next.GetDataCenterQuorumEnabled()) || !command.GetFailed()) {
-                THashSet<TNodeIdentifier> capable;
-                for (const auto& item : collected->GetNodes()) {
-                    if (!item.GetSupportsDataCenterQuorum() && item.NodeIdsSize()) {
-                        throw TExError() << "Upgrade the connected static nodes before changing the data center quorum";
-                    }
-                    for (const auto& node : item.GetNodeIds()) {
-                        capable.emplace(node);
-                    }
-                }
-                for (const auto& node : Self->GetConnectedNodes()) {
-                    if (!capable.contains(node)) {
-                        throw TExRace() << "Data center capability collection did not cover the connected nodes";
-                    }
-                }
-                // Returning replicas must speak the current protocol before their DC rejoins the quorum.
-                for (const auto& node : base->GetAllNodes()) {
-                    if (!command.GetFailed() && node.GetLocation().GetDataCenter() == command.GetName()
-                            && !capable.contains(TNodeIdentifier(node))) {
-                        throw TExNoQuorum() << "Data center capability was not confirmed for returning node " << node.GetNodeId();
-                    }
-                }
-                const auto states = ParseDataCenterStates(change.Next.GetDataCenterStates());
-                Y_ABORT_UNLESS(states);
-                THashMap<TString, std::pair<ui32, ui32>> drivesByDc;
-                EnumerateConfigDrives(change.Next, 0, [&](const auto& node, const auto&) {
-                    const auto& dc = node.GetLocation().GetDataCenter();
-                    const auto it = states->find(dc);
-                    if (it == states->end() || it->second != TState::EXCLUDED) {
-                        auto& [supported, total] = drivesByDc[dc];
-                        supported += capable.contains(TNodeIdentifier(node));
-                        ++total;
-                    }
-                });
-                for (const auto& [dc, counts] : drivesByDc) {
-                    if (counts.first <= counts.second / 2) {
-                        throw TExNoQuorum() << "Data center quorum support was not confirmed by enough drives in " << dc;
-                    }
-                }
-                std::vector<TNodeIdentifier> nodes(capable.begin(), capable.end());
-                if (!HasNodeQuorum(change.Next, nodes, {}, *Self->Cfg, nullptr, true)) {
-                    throw TExNoQuorum() << "The nodes reporting data center quorum support do not cover the new quorum";
-                }
+                CheckDataCenterCapabilities(*collected, command, change.Next, change.ActiveDataCenters);
             }
             if (!command.GetFailed() && recovered.HasDataCenterStates()) {
                 ProposedStorageConfig = std::move(change.Next);

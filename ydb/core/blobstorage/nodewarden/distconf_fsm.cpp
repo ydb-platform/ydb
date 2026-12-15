@@ -358,7 +358,7 @@ namespace NKikimr::NStorage {
     TDistributedConfigKeeper::TProcessCollectConfigsResult TDistributedConfigKeeper::ProcessCollectConfigs(
             TEvGather::TCollectConfigs *res, std::optional<TString> selfAssemblyUUID, bool dryRun,
             bool allowConflictingGenerationAdvance, const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig,
-            bool bridgeFailover) {
+            bool bridgeFailover, const THashSet<const NKikimrBlobStorage::TStorageConfig*> *verifiedCommittedConfigs) {
         if (res->GetMetadataOnly()) {
             return {.ErrorReason = "Configuration bodies are required for recovery"};
         }
@@ -373,11 +373,18 @@ namespace NKikimr::NStorage {
         THashSet<std::tuple<TNodeIdentifier, TString, ui64>> readDrivesWithGuid;
         ui64 maxSeenGeneration = 0;
         bool bootstrapProposalSeen = false;
+        const auto needsCapableVoters = [](const auto& item) {
+            const auto& config = item.GetConfig();
+            return item.DisksSize() && (config.GetDataCenterQuorumEnabled() || config.GetPrevConfig().GetDataCenterQuorumEnabled());
+        };
+        const bool checkCapabilities = std::ranges::any_of(res->GetProposedConfigs(), needsCapableVoters);
         THashSet<TNodeIdentifier> capableNodes;
+        std::vector<TNodeIdentifier> successfulNodes;
         for (const auto& item : res->GetNodes()) {
-            if (item.GetSupportsDataCenterQuorum()) {
-                for (const auto& node : item.GetNodeIds()) {
-                    capableNodes.emplace(node);
+            for (const auto& node : item.GetNodeIds()) {
+                successfulNodes.emplace_back(node);
+                if (checkCapabilities && item.GetSupportsDataCenterQuorum()) {
+                    capableNodes.emplace(successfulNodes.back());
                 }
             }
         }
@@ -387,12 +394,13 @@ namespace NKikimr::NStorage {
                 }) {
             for (const TEvGather::TCollectConfigs::TPersistentConfig& item : *field) {
                 const NKikimrBlobStorage::TStorageConfig& config = item.GetConfig();
-                if (!ObserveConfigGeneration(config)) {
+                const bool alreadyVerified = isCommitted && verifiedCommittedConfigs && verifiedCommittedConfigs->contains(&config);
+                if (!alreadyVerified && !ObserveConfigGeneration(config)) {
                     continue;
                 }
                 // A legacy voter might have persisted the bytes without understanding the quorum.
                 // A recovery collect must not turn a rejected activation into a chosen configuration.
-                if (!isCommitted && (config.GetDataCenterQuorumEnabled() || config.GetPrevConfig().GetDataCenterQuorumEnabled())
+                if (!isCommitted && needsCapableVoters(item)
                         && std::ranges::any_of(item.GetDisks(), [&](const auto& disk) {
                         return !capableNodes.contains(TNodeIdentifier(disk.GetNodeId()));
                     })) {
@@ -446,12 +454,6 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Calculate connected node quorum
 
-        std::vector<TNodeIdentifier> successfulNodes;
-        for (const auto& item : res->GetNodes()) {
-            for (const auto& node : item.GetNodeIds()) {
-                successfulNodes.emplace_back(node);
-            }
-        }
         const auto& quorumConfig = collectionQuorumConfig ? *collectionQuorumConfig : *StorageConfig;
         const bool nodeQuorum = HasNodeQuorum(quorumConfig, successfulNodes, TBridgePileId(), *Cfg,
             &err, true);

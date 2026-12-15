@@ -34,10 +34,7 @@ namespace NKikimr::NStorage {
             }
 
             const size_t activeDcs = std::ranges::count_if(ringsPerDc, [&](const auto& item) { return activeDataCenters.contains(item.first); });
-            if (activeDataCenters.size() > 2 && activeDcs == ringsPerDc.size()) {
-                return {}; // the excluded DCs do not participate in this ring group
-            }
-            if (activeDataCenters.size() <= 2 && activeDcs != activeDataCenters.size()) {
+            if (activeDcs != activeDataCenters.size()) {
                 return "DC failover requires State Storage rings in every remaining data center";
             }
             if (!activeDcs || ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
@@ -85,10 +82,17 @@ namespace NKikimr::NStorage {
             dcByNode.emplace(node.GetNodeId(), dc);
             activeDataCenters.insert(dc);
         }
+        // ChangeDataCenterState counts all static nodes, including nodes without a config drive.
+        if (activeDataCenters.size() != 3 || activeDataCenters.contains(TString())) {
+            return "DC failover requires exactly three named data centers for static nodes";
+        }
         for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
-            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED) {
-                activeDataCenters.erase(dc.GetName());
+            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED && !activeDataCenters.erase(dc.GetName())) {
+                return TStringBuilder() << "Unknown excluded data center: " << dc.GetName();
             }
+        }
+        if (activeDataCenters.empty() || activeDataCenters.size() == 3) {
+            return "DC failover requires one or two active data centers";
         }
         for (const auto& info : infos) {
             for (auto& group : info->RingGroups) {

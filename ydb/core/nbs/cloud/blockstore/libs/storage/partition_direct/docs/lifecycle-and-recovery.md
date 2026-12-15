@@ -99,9 +99,11 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
    correctness gates.
 3. At least three desired, enabled DDisks must be available. Flush targets
    **all** desired enabled DDisks, which may be more than the initial three.
-4. Overlapping DDisk reads or range synchronization postpone the flush.
-   A pending Sync of an overlapping range postpones the flush to its
-   DDisk only; see below. A postponed record stays queued for flush.
+4. Overlapping DDisk reads or range synchronization postpone the flush
+   to every DDisk. A range synchronization does so from the moment it is
+   registered, also while it waits to start. A pending Sync of an
+   overlapping range postpones the flush to its DDisk only; see below. A
+   postponed record stays queued for flush.
 5. The source is preferably the confirmed PB at the destination's host
    position; otherwise another confirmed PB is used. The same position is
    a logical pairing, not a physical locality guarantee.
@@ -127,17 +129,26 @@ cleanup pass sends the rest after the pending Sync completes.
 Only completion of the transport request ends this wait. The flush
 request timeout ends only the caller's accounting of the request. The
 transport request completes when DDisk answers or when the node of the
-DDisk disconnects. A Sync that never completes keeps its block range
-blocked on its DDisk. For example, in a cross-node flush DDisk can wait
-for its source read indefinitely if the source node dies after it
-received the read, while the node of the DDisk stays connected. The
-record then cannot finish flushing and newer overlapping records wait
-behind it. While the host of that DDisk is disabled, records complete
-their flush on the remaining DDisks if at least three of them are
-enabled, but the range on that DDisk stays blocked for flushes and range
-synchronization after the host returns. A tablet restart ends the wait:
-the new generation opens new DDisk sessions, and DDisk rejects the rest
-of a Sync of a replaced session.
+DDisk disconnects.
+
+A Sync that never completes keeps its block range blocked on its DDisk.
+For example, in a cross-node flush DDisk can wait for its source read
+indefinitely if the source node dies after it received the read, while
+the node of the DDisk stays connected. The effects:
+
+- While that DDisk is enabled, a record over the range cannot finish
+  flushing, and newer overlapping records wait behind it. Their PB
+  records are kept.
+- While the host of that DDisk is disabled, records complete their flush
+  on the remaining DDisks if at least three of them are enabled. The
+  range stays blocked on that DDisk after the host returns.
+- If that DDisk is fresh, its range synchronization stops at the chunk
+  that contains the range, and the DDisk stays fresh. While the
+  synchronization of that chunk waits to start, no record that overlaps
+  the chunk is flushed to any DDisk (gate 4).
+
+A tablet restart ends the wait: the new generation opens new DDisk
+sessions, and DDisk rejects the rest of a Sync of a replaced session.
 
 Write completion starts flush work. Flush completion starts erase and state
 persistence. The cleanup timer retries small tails when no writes or flushes

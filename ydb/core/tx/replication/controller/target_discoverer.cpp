@@ -22,7 +22,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
-#include <tuple>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -301,15 +301,6 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                     return RejectTarget(ev->Cookie, TopicMirrorError);
                 }
 
-                const auto dst = CanonizePath(path.second);
-                const auto [mapping, inserted] = TopicDestinationBySource.emplace(CanonicalSourcePath(path.first), dst);
-                if (!inserted && mapping->second != dst) {
-                    return RejectTarget(ev->Cookie, "A source topic cannot be replicated to multiple destinations");
-                }
-                if (inserted && !TopicDestinations.emplace(dst).second) {
-                    return RejectTarget(ev->Cookie, "Multiple source topics cannot share a destination");
-                }
-
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,
                     std::make_shared<TTargetTopic::TTopicConfig>(path.first, path.second));
             } else {
@@ -333,12 +324,39 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    void RejectTarget(ui32 idx, const TString& error) {
+    void AddFailure(const TString& src, const TString& error) {
         NYdb::NIssue::TIssues issues;
         issues.AddIssue(error);
-        Failed.emplace_back(Paths.at(idx).first, NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)));
+        Failed.emplace_back(src, NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)));
+    }
+
+    void RejectTarget(ui32 idx, const TString& error) {
+        AddFailure(Paths.at(idx).first, error);
         Pending.erase(idx);
         MaybeReply();
+    }
+
+    void ValidateAndDeduplicateTargets() {
+        THashMap<TString, std::pair<TReplication::ETargetKind, TString>> owners;
+        THashSet<TString> topicSources;
+
+        EraseIf(ToAdd, [&](const auto& target) {
+            const auto src = CanonicalSourcePath(target.Config->GetSrcPath());
+            const auto dst = CanonizePath(target.Config->GetDstPath());
+            const auto owner = std::make_pair(target.Kind, src);
+            const auto [it, inserted] = owners.emplace(dst, owner);
+            if (!inserted) {
+                if (it->second != owner) {
+                    AddFailure(src, TStringBuilder() << "Conflicting replication targets for destination " << dst);
+                }
+                return true;
+            }
+
+            if (target.Kind == TReplication::ETargetKind::Topic && !topicSources.insert(src).second) {
+                AddFailure(src, "A source topic cannot be replicated to multiple destinations");
+            }
+            return false;
+        });
     }
 
     void MaybeReply() {
@@ -346,14 +364,13 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             return;
         }
 
+        if (!Failed) {
+            ValidateAndDeduplicateTargets();
+        }
+
         if (Failed) {
             Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(Failed)));
         } else {
-            THashSet<std::tuple<TReplication::ETargetKind, TString, TString>> seen;
-            EraseIf(ToAdd, [&](const auto& target) {
-                return !seen.emplace(target.Kind, CanonicalSourcePath(target.Config->GetSrcPath()),
-                    CanonizePath(target.Config->GetDstPath())).second;
-            });
             Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(ToAdd), {}));
         }
 
@@ -539,8 +556,6 @@ private:
 
     bool TopicReplicationEnabled = false;
     TString TopicMirrorError;
-    THashMap<TString, TString> TopicDestinationBySource;
-    THashSet<TString> TopicDestinations;
 
     THashSet<ui32> Pending;
     THashSet<ui32> TopicParents;

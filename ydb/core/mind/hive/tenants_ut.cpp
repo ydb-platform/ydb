@@ -11,7 +11,7 @@
 
 #include "ut_common.h"
 
-#include <util/generic/set.h>
+#include <util/generic/hash_set.h>
 #include <util/string/join.h>
 
 #include <random>
@@ -38,9 +38,14 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         return result.DomainInfo;
     }
 
+    enum class ETenantNodeState {
+        Registered,
+        Disconnected,
+    };
+
     static void WaitForTenantNodes(TTestActorRuntime& runtime, const TActorId& sender, ui64 rootHive,
-            const NSchemeCache::TDomainInfo& tenantDomain, const TSet<ui32>& nodeIds) {
-        // Tenant creation can finish before its nodes have registered with both Hives.
+            const NSchemeCache::TDomainInfo& tenantDomain, const THashSet<ui32>& nodeIds,
+            ETenantNodeState expected = ETenantNodeState::Registered) {
         for (const auto hive : {rootHive, tenantDomain.Params.GetHive()}) {
             const auto deadline = TInstant::Now() + TDuration::Seconds(30);
             while (true) {
@@ -48,17 +53,26 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
                 TAutoPtr<IEventHandle> handle;
                 auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveNodeStats>(handle, TDuration::Seconds(30));
                 UNIT_ASSERT_C(reply, "No node stats from Hive " << hive);
-                auto missing = nodeIds;
+                THashSet<ui32> pending;
+                if (expected == ETenantNodeState::Registered) {
+                    pending = nodeIds;
+                }
                 for (const auto& node : reply->Record.GetNodeStats()) {
-                    const auto& domain = node.GetNodeDomain();
-                    if (!node.HasLastAliveTimestamp() && TPathId(domain.GetSchemeShard(), domain.GetPathId()) == tenantDomain.DomainKey) {
-                        missing.erase(node.GetNodeId());
+                    const ui32 nodeId = node.GetNodeId();
+                    if (node.HasLastAliveTimestamp() || !nodeIds.contains(nodeId)) {
+                        continue;
+                    }
+                    if (expected == ETenantNodeState::Disconnected) {
+                        pending.insert(nodeId);
+                    } else if (TPathId::FromDomainKey(node.GetNodeDomain()) == tenantDomain.DomainKey) {
+                        pending.erase(nodeId);
                     }
                 }
-                if (missing.empty()) {
+                if (pending.empty()) {
                     break;
                 }
-                UNIT_ASSERT_C(TInstant::Now() < deadline, "Hive " << hive << " still waiting for nodes " << JoinSeq(", ", missing));
+                UNIT_ASSERT_C(TInstant::Now() < deadline, "Hive " << hive << " still waiting for nodes " << JoinSeq(", ", pending)
+                    << (expected == ETenantNodeState::Disconnected ? " to disconnect" : " to register"));
                 Sleep(TDuration::MilliSeconds(100));
             }
         }
@@ -232,7 +246,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
 
         checkCounter(1);
         tenants.Free("/Root/db1", 1);
-        Sleep(TDuration::MilliSeconds(100));
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId}, ETenantNodeState::Disconnected);
 
         {
             Ydb::Maintenance::DropMaintenanceTaskRequest request;
@@ -304,7 +318,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             }
         };
 
-        TSet<ui32> nodeIds;
+        THashSet<ui32> nodeIds;
         for (const auto nodeIdx : tenants.List("/Root/db1")) {
             nodeIds.insert(runtime.GetNodeId(nodeIdx));
         }

@@ -123,6 +123,40 @@ class TestExecuteQueryWithFormats(BaseTestTableService):
                                                "--format", format])
         return self.canonical_result(output, self.tmp_path)
 
+    def test_profile_table_range_scan(self):
+        query = self.tmp_path / "range.yql"
+        query.write_text(f"SELECT id, value FROM `{self.table_path}` WHERE key < 4;")
+        explain = ["table", "query", "explain", "--file", str(query)]
+        preview = self.execute_ydb_cli_command(explain + ["--type", "data", "--ast"])
+        assert preview.startswith("Query AST:") and self.table_path in preview
+
+        # Run the same read on the scan service and retain a profile for inspection.
+        graph = self.tmp_path / "range.svg"
+        output = self.execute_ydb_cli_command(explain + [
+            "--type", "scan", "--timeout", "30000", "--analyze", "--format", "json-unicode", "--flame-graph", str(graph),
+        ])
+        assert output.startswith("Query Plan:\n")
+        plan, _ = json.JSONDecoder().raw_decode(output[len("Query Plan:\n"):].lstrip())
+        assert "TableRangeScan" in json.dumps(plan["Plan"])
+        assert os.path.basename(self.table_path) in json.dumps(plan["Plan"])
+        assert "<title>Query TASKS" in graph.read_text()
+
+    def test_query_diagnostics_after_migration_to_streaming(self):
+        query = f"SELECT key FROM `{self.table_path}` WHERE key < 4 ORDER BY key;"
+        # Compare the results and saved diagnostics before and after switching to the generic query service.
+        for kind in ("data", "generic"):
+            diagnostics = self.tmp_path / f"{kind}.json"
+            output = self.execute_ydb_cli_command([
+                "table", "query", "execute", "--type", kind, "--query", query, "--format", "json-unicode",
+                "--stats", "full", "--diagnostics-file", str(diagnostics),
+            ])
+            rows, stats = output.split("Statistics:", maxsplit=1)
+            assert [json.loads(row) for row in rows.splitlines() if row] == [{"key": 1}, {"key": 2}, {"key": 3}]
+            report = json.loads(diagnostics.read_text())
+            assert report["stats"] and report["stats"] in stats
+            assert self.table_path in report["ast"]
+            assert report["plan"]["meta"]["type"] == "query"
+
     def execute_scan_query(self, format):
         query = "SELECT * FROM `{}` WHERE key < 4;".format(self.table_path)
         output = self.execute_ydb_cli_command(["table", "query", "execute", "-t", "scan", "-q", query,

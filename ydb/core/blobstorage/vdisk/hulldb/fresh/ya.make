@@ -5,6 +5,7 @@ PEERDIR(
     ydb/core/blobstorage/vdisk/hulldb/base
     ydb/core/blobstorage/vdisk/protos
     ydb/core/protos
+    ydb/core/util
 )
 
 SRCS(
@@ -25,5 +26,6 @@ SRCS(
 END()
 
 RECURSE_FOR_TESTS(
+    index_bench
     ut
 )

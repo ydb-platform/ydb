@@ -1591,6 +1591,11 @@
                 "ColumnId": 35,
                 "ColumnName": "StorageSpaceExhausted",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 36,
+                "ColumnName": "TiersLimit",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -1631,7 +1636,8 @@
                     32,
                     33,
                     34,
-                    35
+                    35,
+                    36
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -2489,6 +2495,11 @@
                 "ColumnId": 30,
                 "ColumnName": "TablesMetricsLevel",
                 "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 31,
+                "ColumnName": "TiersLimit",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -2524,7 +2535,8 @@
                     27,
                     28,
                     29,
-                    30
+                    30,
+                    31
                 ],
                 "RoomID": 0,
                 "Codec": 0,

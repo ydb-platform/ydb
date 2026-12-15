@@ -14,6 +14,14 @@
 
 namespace {
 
+bool IsVirtualGeneratedColumn(const NKikimrSchemeOp::TColumnDescription& column) {
+    if (!column.HasDefaultFromExpression()) {
+        return false;
+    }
+    const auto& expression = column.GetDefaultFromExpression();
+    return !expression.GetStored() && !expression.GetWritable();
+}
+
 using namespace NKikimr;
 using namespace NSchemeShard;
 
@@ -310,14 +318,13 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
             return nullptr;
         }
 
-        auto colId = table->GetColumnIdByNameSlow(col.GetName());
-        bool altersExistingColumn = (colId != TTableInfo::InvalidColumnId);
+        const auto colId = table->GetColumnIdByNameSlow(col.GetName());
+        const bool altersExistingColumn = colId != TTableInfo::InvalidColumnId;
+        const bool isVirtualGenerated = IsVirtualGeneratedColumn(col);
 
-        // Adding a new NOT NULL column to an existing table requires a default,
-        // otherwise pre-existing rows would have no value for that column and
-        // would violate the constraint immediately. Altering an existing column (SET NOT NULL way)
-        // is handled separately and may validate existing data instead.
-        if (col.GetNotNull() && !hasDefault && !altersExistingColumn) {
+        // Existing rows need a default for a new physical NOT NULL column.
+        // SET NOT NULL on an existing column may validate its data separately.
+        if (col.GetNotNull() && !hasDefault && !altersExistingColumn && !isVirtualGenerated) {
             errStr = Sprintf("Not null columns without defaults are not supported.");
             status = NKikimrScheme::StatusInvalidParameter;
             return nullptr;
@@ -341,7 +348,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         return nullptr;
     }
 
-    if (copyAlter.HasTTLSettings() && copyAlter.GetTTLSettings().HasEnabled()) {
+    if (IsDeleteTtlEnabled(copyAlter.GetTTLSettings())) {
         for (const auto& [_, childPathId] : path.Base()->GetChildren()) {
             if (!context.SS->PathsById.contains(childPathId)) {
                 continue;
@@ -368,27 +375,19 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
     NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
+    const bool tieringPolicySpecified = copyAlter.GetPartitionConfig().HasTieringPolicy();
     if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, table->PartitionConfig(), copyAlter.GetPartitionConfig(), copyAlter.GetColumns(), appData, isServerless, errStr)
         || !TPartitionConfigMerger::VerifyAlterParams(table->PartitionConfig(), compilationPartitionConfig, appData, shadowDataAllowed, errStr)) {
         status = NKikimrScheme::StatusInvalidParameter;
         return nullptr;
     }
 
-    // Changing the SetNotNullInProgress or NotNull to true without the Internal flag set is not
-    // possible through normal API channels. However, there is a known hack that
-    // allows sending an arbitrary ModifyScheme directly to SchemeShard:
-    //
-    //   ./ydbd --server ... db schema exec modify_scheme.txt
-    //
-    // Note that checking the Internal flag is NOT a protection against a
-    // deliberate action by a potential attacker. Rather, it is an extra
-    // guard to prevent accidental ModifyScheme sends that could corrupt
-    // the schema object state.
-    //
-    // In addition, such verification protects against a potential bug on the client side.
+    // The Internal flag guards NOT NULL transitions against accidental ModifyScheme requests and client bugs.
     if (!isInternal) {
         for (auto& col : *copyAlter.MutableColumns()) {
-            if (col.HasNotNull() && col.GetNotNull()) {
+            const bool addsVirtualGenerated = IsVirtualGeneratedColumn(col)
+                && table->GetColumnIdByNameSlow(col.GetName()) == TTableInfo::InvalidColumnId;
+            if (col.HasNotNull() && col.GetNotNull() && !addsVirtualGenerated) {
                 status = NKikimrScheme::StatusInvalidParameter;
                 errStr = Sprintf("Cannot set NotNull to true on column '%s' in a ModifyScheme request — Internal flag is not set. "
                                     "To override, set Internal = true. This is dangerous: only do this if you know what you are doing", col.GetName().c_str());
@@ -417,13 +416,14 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
         .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
         .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
+        .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
         .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
+        .EnableAddColumnGeneratedVirtual = AppData()->FeatureFlags.GetEnableAddColumnGeneratedVirtual(),
     };
-
 
     TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
         table, copyAlter, *appData->TypeRegistry, limits, subDomain,
-        featureFlags, errStr, localSequences, isInternal);
+        featureFlags, errStr, localSequences, isInternal, tieringPolicySpecified);
     if (!alterData) {
         status = NKikimrScheme::StatusInvalidParameter;
         return nullptr;
@@ -790,6 +790,14 @@ public:
             return result;
         }
 
+        // Report a failed version guard even if the table has since been dropped.
+        const bool checkApplyIfBeforePathLookup = pathId && AnyOf(alter.GetColumns(), IsVirtualGeneratedColumn);
+        TString errStr;
+        if (checkApplyIfBeforePathLookup && !context.SS->CheckApplyIf(Transaction, errStr)) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
+            return result;
+        }
+
         TPath path = pathId
             ? TPath::Init(pathId, context.SS)
             : TPath::Resolve(parentPathStr, context.SS).Dive(name);
@@ -862,9 +870,7 @@ public:
             }
         }
 
-        TString errStr;
-
-        if (!context.SS->CheckApplyIf(Transaction, errStr)) {
+        if (!checkApplyIfBeforePathLookup && !context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }
@@ -1510,10 +1516,17 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
         return {CreateAlterTable(id, tx)};
     }
 
-    if (!path->IsTable()) {
-        if (path->IsColumnTable()) {
-            return {CreateAlterColumnTable(id, tx)};
+    if (path->IsColumnTable()) {
+        const auto* expression = FindIfPtr(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); });
+        if (expression) {
+            const TString error = expression->GetDefaultFromExpression().GetWritable()
+                ? "DEFAULT expressions are not supported in column tables"
+                : "Generated columns are not supported in column tables";
+            return {CreateReject(id, NKikimrScheme::StatusInvalidParameter, error)};
         }
+        return {CreateAlterColumnTable(id, tx)};
+    }
+    if (!path->IsTable()) {
         return {CreateAlterTable(id, tx)};
     }
 
@@ -1567,13 +1580,18 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
 
     // Index table (indexImplTable) altering:
     // - regular users can only alter a list of allowed fields
+    // - an internal operation may also tune the compaction policy: it does not touch the impl table
+    //   layout, and the alter goes through the consistent path below (an index part plus the table
+    //   part), which keeps the impl tables consistent with the rest of the index
     // - as a special case, admins can alter index table unconditionally:
     //   - but only cluster admins
     //   - and only the real ones, no "all users are admins by default" trick can be used here
     if (!(IsAdministrator(AppData(), context.UserToken.Get()) && !AppData()->AdministrationAllowedSIDs.empty())
         && (!CheckAllowedFields(alter, {"Name", "PathId", "PartitionConfig", "ReplicationConfig", "IncrementalBackupConfig"})
             || (alter.HasPartitionConfig()
-                && !CheckAllowedFields(alter.GetPartitionConfig(), {"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies"})
+                && !CheckAllowedFields(alter.GetPartitionConfig(), tx.GetInternal()
+                    ? THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies", "CompactionPolicy"}
+                    : THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies"})
             )
             || !CheckDefaultColumnFamilies(alter.GetPartitionConfig())
         )

@@ -78,13 +78,17 @@ Y_UNIT_TEST_SUITE(PartitionEndWatcher) {
         return TReadSessionEvent::TEndPartitionSessionEvent(partitionSession, {1}, {2});
     }
 
-    TReadSessionEvent::TDataReceivedEvent MakeTDataReceivedEvent() {
+    TEvYdbProxy::TReadTopicResult MakeReadTopicResult(ui64 offset = 31, ui64 logicalMessageCount = 1, bool compressed = false) {
+        using TEvent = TReadSessionEvent::TDataReceivedEvent;
         TPartitionSession::TPtr partitionSession = MakeIntrusive<MockPartitionSession>();
-        TReadSessionEvent::TDataReceivedEvent::TMessage msg("data", nullptr,
-            TReadSessionEvent::TDataReceivedEvent::TMessageInformation(31, "producer-id", 29, TInstant::Now(),
-                TInstant::Now(), nullptr, nullptr, 99, "message-group-id" ),
-            partitionSession);
-        return TReadSessionEvent::TDataReceivedEvent({ msg }, {}, partitionSession);
+        TEvent::TMessageInformation info(
+            offset, "producer-id", 29, TInstant::Now(), TInstant::Now(), nullptr, nullptr, 99, "message-group-id", logicalMessageCount);
+        if (compressed) {
+            TEvent::TCompressedMessage msg(ECodec::GZIP, "data", std::move(info), partitionSession);
+            return TEvYdbProxy::TReadTopicResult(TEvent({}, { msg }, partitionSession));
+        }
+        TEvent::TMessage msg("data", nullptr, std::move(info), partitionSession);
+        return TEvYdbProxy::TReadTopicResult(TEvent({ msg }, {}, partitionSession));
     }
 
     Y_UNIT_TEST(EmptyPartition) {
@@ -107,7 +111,7 @@ Y_UNIT_TEST_SUITE(PartitionEndWatcher) {
         MockActorOps actorOps;
         TPartitionEndWatcher watcher(&actorOps);
 
-        watcher.UpdatePendingCommittedOffset(MakeTDataReceivedEvent());
+        watcher.UpdatePendingCommittedOffset(MakeReadTopicResult().Messages);
         UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 0);
 
         watcher.SetCommittedOffset(19, client);
@@ -116,7 +120,7 @@ Y_UNIT_TEST_SUITE(PartitionEndWatcher) {
         watcher.SetEvent(std::move(MakeTEndPartitionSessionEvent()), client);
         UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 0);
 
-        watcher.SetCommittedOffset(31, client);
+        watcher.SetCommittedOffset(32, client);
 
         UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(actorOps.Events[0].first, client);
@@ -127,18 +131,36 @@ Y_UNIT_TEST_SUITE(PartitionEndWatcher) {
     }
 
     Y_UNIT_TEST(ShouldWaitForLastRecordCommitWhenSessionStartsAtIt) {
-        // given
-        TActorId client = MakeActorId();
-        MockActorOps actorOps;
-        TPartitionEndWatcher watcher(&actorOps);
-        watcher.Clear(31);
-        watcher.UpdatePendingCommittedOffset(MakeTDataReceivedEvent());
+        for (ui64 offset : { 0, 31 }) {
+            const auto client = MakeActorId();
+            MockActorOps actorOps;
+            TPartitionEndWatcher watcher(&actorOps);
+            watcher.Clear(offset);
+            watcher.UpdatePendingCommittedOffset(MakeReadTopicResult(offset).Messages);
+            watcher.SetEvent(MakeTEndPartitionSessionEvent(), client);
+            UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 0);
+            watcher.SetCommittedOffset(offset, client);
+            UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 0);
+            watcher.SetCommittedOffset(offset + 1, client);
+            UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 1);
+        }
+    }
 
-        // when
-        watcher.SetEvent(std::move(MakeTEndPartitionSessionEvent()), client);
-
-        // then
-        UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 0);
+    Y_UNIT_TEST(FinalMessageSpanningMultipleOffsets) {
+        for (bool compressed : { false, true }) {
+            const auto client = MakeActorId();
+            MockActorOps actorOps;
+            TPartitionEndWatcher watcher(&actorOps);
+            watcher.Clear(10);
+            watcher.UpdatePendingCommittedOffset(MakeReadTopicResult(10, 3, compressed).Messages);
+            watcher.SetEvent(MakeTEndPartitionSessionEvent(), client);
+            watcher.SetCommittedOffset(11, client);
+            UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 0);
+            watcher.SetCommittedOffset(12, client);
+            UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 0);
+            watcher.SetCommittedOffset(13, client);
+            UNIT_ASSERT_VALUES_EQUAL(actorOps.Events.size(), 1);
+        }
     }
 }
 

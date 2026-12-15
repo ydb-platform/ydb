@@ -519,11 +519,6 @@ public:
         Schedule(TDuration::Seconds(15), new TEvNodeWhiteboardNotify(PeriodicGeneration));
     }
 
-    void Handle(TEvThroughputAddRequest::TPtr& ev) {
-        TEvThroughputAddRequest *msg = ev->Get();
-        Mon->CountThroughput(msg->PutHandleClass, msg->Bytes);
-    }
-
     std::deque<NMon::TEvHttpInfo::TPtr> MonQueue;
 
     void Handle(NMon::TEvHttpInfo::TPtr &ev) {
@@ -554,7 +549,6 @@ public:
             Mon->PrepareForDormancy();
             NotifyNodeWhiteboard();
         } else {
-            Mon->ResetThroughput();
             StartPeriodicProcesses();
         }
     }
@@ -570,7 +564,6 @@ public:
             hFunc(TEvMonUpdate, Handle);
             hFunc(TEvThroughputUpdate, Handle);
             hFunc(TEvNodeWhiteboardNotify, Handle);
-            hFunc(TEvThroughputAddRequest, Handle);
             hFunc(TEvProxySessionsState, Handle);
             hFunc(TEvBlobStorage::TEvConfigureProxy, Handle);
             hFunc(TEvSetProxyDormant, Handle);

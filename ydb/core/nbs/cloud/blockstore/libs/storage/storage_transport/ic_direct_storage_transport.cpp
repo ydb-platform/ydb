@@ -179,13 +179,11 @@ public:
         if (!Finished.load(std::memory_order_relaxed) &&
             !WaitingReplies.empty())
         {
-            TVector<NKikimrBlobStorage::NDDisk::TDDiskId> remaining(
-                WaitingReplies.begin(),
-                WaitingReplies.end());
-            auto response = MakeWritePersistentBuffersResult(
+            auto response = MakeFailedIndirectWriteResult(
                 NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED,
                 SessionBrokenErrorMessage,
-                remaining);
+                CoordinatorId,
+                WaitingReplies);
             Finish(response->Record);
         }
     }
@@ -212,14 +210,12 @@ public:
         }
 
         if (ev->GetTypeRewrite() == TEvents::TEvUndelivered::EventType) {
-            // Mirror the actor path: report undelivery only for the
-            // coordinator.
-            auto response = MakeWritePersistentBuffersResult(
+            // Undelivery completes every pending indirect target.
+            auto response = MakeFailedIndirectWriteResult(
                 NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
                 UndeliveryErrorMessage,
-                std::span<const NKikimrBlobStorage::NDDisk::TDDiskId>(
-                    &CoordinatorId,
-                    1));
+                CoordinatorId,
+                WaitingReplies);
             Finish(response->Record);
             return true;
         }

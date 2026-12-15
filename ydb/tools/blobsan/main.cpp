@@ -467,8 +467,8 @@ int main(int argc, char **argv) {
     const ui32 numRealms = type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc ? 3 : 1;
     const ui32 numDomains = type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc ? 3 : BlobSubgroupSize;
     TBlobStorageGroupInfo info(type, 1, numDomains, numRealms);
-    auto& checker = info.GetQuorumChecker();
-    const TBlobStorageGroupInfo::TSubgroupVDisks failed(&info.GetTopology());
+    const auto& topology = info.GetTopology();
+    const TBlobStorageGroupInfo::TSubgroupVDisks failed(&topology);
     ui64 trashSize = 0;
 
     IInputStream& stream = Cin;
@@ -597,7 +597,7 @@ int main(int argc, char **argv) {
             const ui32 numNodes = std::popcount(blob.Info.Nodes);
 
             auto isFull = [&](const TSubgroupPartLayout& layout) {
-                return checker.GetBlobState(layout, failed) == TBlobStorageGroupInfo::EBS_FULL;
+                return TBlobStorageGroupInfo::GetGeometryBlobState(layout, failed) == TBlobStorageGroupInfo::EBS_FULL;
             };
 
             bool misplacedParts = false;
@@ -644,8 +644,8 @@ int main(int argc, char **argv) {
             const bool phantomLike = seenDisks != blob.Info.Nodes;
 
             if (phantomLike || numParts < type.MinimalRestorablePartCount() || numLocalParts < type.MinimalRestorablePartCount() ||
-                    !info.GetQuorumChecker().CheckFailModelForSubgroup(~TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
-                    &info.GetTopology(), blob.Info.Nodes))) {
+                    !TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(~TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
+                    &topology, blob.Info.Nodes))) {
                 // looks like phantom blob -- count found parts as trash
                 for (ui32 partIdx = 0; partIdx < TotalPartCount; ++partIdx) {
                     if (const ui32 disks = blob.Info.LocalLayout.GetDisksWithPart(partIdx)) {

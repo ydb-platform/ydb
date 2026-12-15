@@ -6,6 +6,7 @@
 #include "counters.h"
 #include "defs.h"
 #include "inflight_request_tracker.h"
+#include "snapshot_ordering.h"
 #include "tables_manager.h"
 
 #include "bg_tasks/events/local.h"
@@ -451,7 +452,8 @@ public:
     }
 
     inline TRowVersion LastCompleteTxVersion() const {
-        return TRowVersion(LastCompletedTx.GetPlanStep(), LastCompletedTx.GetTxId());
+        const auto snapshot = SnapshotOrdering.GetLastCompletedTx();
+        return TRowVersion(snapshot.GetPlanStep(), snapshot.GetTxId());
     }
 
     ui32 Generation() const {
@@ -502,6 +504,8 @@ private:
     TCountersManager Counters;
     TStartupTimeline StartupTimeline;
 
+    TMediatorTime MediatorTime;
+    TSnapshotOrdering SnapshotOrdering{ MediatorTime };
     std::unique_ptr<TTxController> ProgressTxController;
     std::unique_ptr<TOperationsManager> OperationsManager;
     std::shared_ptr<NOlap::NDataSharing::TSessionsManager> SharingSessionsManager;
@@ -522,17 +526,13 @@ private:
     // Per-path SeqNo tracking for path-specific schema operations (DropTable, CopyTable, MoveTable). In-memory only (not persisted)
     THashMap<TSchemeShardLocalPathId, TMessageSeqNo> LastSchemaSeqNoByPath;
     std::optional<NKikimrSubDomains::TProcessingParams> ProcessingParams;
-    ui64 LastPlannedStep = 0;
-    ui64 LastPlannedTxId = 0;
     NOlap::TSnapshot LastCleanupSnapshot = NOlap::TSnapshot::Zero();
-    NOlap::TSnapshot LastCompletedTx = NOlap::TSnapshot::Zero();
     ui64 LastExportNo = 0;
     THashMap<TSchemeShardLocalPathId, NKikimrTxColumnShard::TCompletedBackupTransaction> LastCompletedBackupTransactions;
     THashMap<ui64, NKikimrTxColumnShard::TCompletedBackupTransaction> LastCompletedBackupTransactionsByTxId;   // TxId -> BackupTransaction
     ui64 StatsReportRound = 0;
     TString OwnerPath;
 
-    TMediatorTime MediatorTime;
     const TDuration PeriodicWakeupActivationPeriod;
     TDuration FailActivationDelay = TDuration::Seconds(1);
     const TDuration StatsReportInterval;
@@ -603,13 +603,10 @@ private:
 
     void WaitPlanStep(ui64 step);
     void RescheduleWaitingReads();
-    NOlap::TSnapshot GetMaxReadVersion() const;
-    NOlap::TSnapshot GetMaxReadVersionForSchema(const ui64 schemaVersion) const;
     void PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const;
     NOlap::TSnapshot GetMinSnapshotForNewReads() const;
     bool MayStartScanAt(const NOlap::TSnapshot& snapshot, const NColumnShard::TSchemeShardLocalPathId& schemeShardLocalPathId) const;
     std::unique_ptr<NOlap::ISnapshotHolders> GetSnapshotHolders() const;
-    ui64 GetOutdatedStep() const;
 
     TDuration GetTxCompleteLag() const;
 
@@ -679,26 +676,6 @@ public:
 
     void EnqueueProgressTx(const TActorContext& ctx, const ui64 continueTxId = 0);
 
-    NOlap::TSnapshot GetLastTxSnapshot() const {
-        return NOlap::TSnapshot(LastPlannedStep, LastPlannedTxId);
-    }
-
-    NOlap::TSnapshot GetOutdatedSnapshot() const {
-        return NOlap::TSnapshot::MaxForPlanStep(GetOutdatedStep());
-    }
-
-    // NoTxWrites may be visible sometimes to current reads. It is a bug, and we are going to fix it
-    // someday https://github.com/ydb-platform/ydb/issues/32061
-    NOlap::TSnapshot GetSnapshotForNoTxWrites() const {
-        return GetOutdatedSnapshot();
-    }
-
-    // Internal write MUST NOT be visible to current reads, so we must commit them strictly after
-    // the youngest possible read snapshot.
-    NOlap::TSnapshot GetCurrentSnapshotForInternalModification() const {
-        return NOlap::TSnapshot::MaxForPlanStep(GetOutdatedStep() + 1);
-    }
-
     const std::shared_ptr<NOlap::NDataSharing::TSessionsManager>& GetSharingSessionsManager() const {
         return SharingSessionsManager;
     }
@@ -726,6 +703,10 @@ public:
         return TablesManager.MutablePrimaryIndexAsVerified<T>();
     }
 
+    const TSnapshotOrdering& GetSnapshotOrdering() const {
+        return SnapshotOrdering;
+    }
+
     TTxController& GetProgressTxController() const {
         YDB_LOG_VERIFY(ProgressTxController);
         return *ProgressTxController;
@@ -743,14 +724,6 @@ public:
 
     bool HasIndex() const {
         return !!TablesManager.GetPrimaryIndex();
-    }
-
-    NOlap::TSnapshot GetLastPlannedSnapshot() const {
-        return NOlap::TSnapshot(LastPlannedStep, LastPlannedTxId);
-    }
-
-    NOlap::TSnapshot GetLastCompletedTx() const {
-        return LastCompletedTx;
     }
 
     const std::shared_ptr<NOlap::NBackground::TSessionsManager>& GetBackgroundSessionsManager() const {

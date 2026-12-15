@@ -236,7 +236,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceSubscriptions) {
         fixture.Retry();
         UNIT_ASSERT(fixture.Fetcher() != firstFetcher);
 
-        for (const auto status : {Ydb::StatusIds::INTERNAL_ERROR, Ydb::StatusIds::UNAUTHORIZED, Ydb::StatusIds::BAD_REQUEST}) {
+        for (const auto status : { Ydb::StatusIds::INTERNAL_ERROR, Ydb::StatusIds::UNAUTHORIZED, Ydb::StatusIds::BAD_REQUEST }) {
             const auto fetcher = fixture.Fetcher();
             fixture.Reply(status);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Database.PendingSubscriptions.size(), 1);

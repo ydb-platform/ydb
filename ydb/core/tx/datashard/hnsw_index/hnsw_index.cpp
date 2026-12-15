@@ -63,7 +63,8 @@ namespace NKikimr::NDataShard {
                 case VectorIndexSettings::DISTANCE_MANHATTAN:
                     return std::make_unique<similarity::SpaceLp<float>>(1);
                 case VectorIndexSettings::SIMILARITY_INNER_PRODUCT:
-                    return std::make_unique<similarity::SpaceNegativeScalarProduct<float>>();
+                    return std::make_unique<similarity::SpaceNegativeScalarProduct<float>>(
+                        /*useDispatchedDotProduct=*/true);
                 default:
                     error = TStringBuilder() << "Unsupported metric for HNSW: " << static_cast<int>(metric);
                     return nullptr;
@@ -111,6 +112,20 @@ namespace NKikimr::NDataShard {
 
             bool IsValid() const {
                 return Data != nullptr && Dimension > 0;
+            }
+
+            double SquaredL2(const TFloatVectorView& other) const {
+                double sum = 0;
+                const auto* lhs = static_cast<const char*>(Data);
+                const auto* rhs = static_cast<const char*>(other.Data);
+                for (size_t i = 0; i < Dimension; ++i) {
+                    float a, b;
+                    std::memcpy(&a, lhs + i * sizeof(float), sizeof(a));
+                    std::memcpy(&b, rhs + i * sizeof(float), sizeof(b));
+                    const double delta = static_cast<double>(a) - b;
+                    sum += delta * delta;
+                }
+                return sum;
             }
         };
 
@@ -434,6 +449,16 @@ namespace NKikimr::NDataShard {
             return true;
         }
 
+        void EnableLosslessL2Bytes(ui64 budget, ui64 spareBytes, const std::atomic<bool>* cancelled = nullptr,
+                                   std::shared_ptr<void> reservation = {}) {
+            if (Index && SquaredGraphDistances
+                    && Dimension <= similarity::Hnsw<float>::MaxLosslessL2Dimension
+                    && Keys.size() <= spareBytes / Dimension
+                    && (!budget || EstimateMemoryBytes(Keys.size(), Dimension, Connectivity, KeyBytes, true) <= budget)) {
+                Index->EnableLosslessL2Bytes(cancelled, std::move(reservation));
+            }
+        }
+
         std::shared_ptr<void> Reservation;
         bool DeferDeletion = false;
         VectorIndexSettings Settings;
@@ -485,31 +510,14 @@ namespace NKikimr::NDataShard {
             const size_t baseK = Min(k, Graph->Keys.size());
             const size_t graphK = baseK + Min(Min(ChangeCount(), Graph->Keys.size() - baseK), Max<size_t>(k, efSearch));
             similarity::KNNQuery<float> query(*Graph->Space, queryObj.get(), static_cast<unsigned>(Max<size_t>(graphK, 1)));
-            if (Graph->Index) {
-                Graph->Index->SearchWithEf(&query, efSearch);
-            }
+            std::vector<similarity::Hnsw<float>::ByteL2Result> byteCandidates;
+            const bool exactByteDistances = Graph->Index && Graph->Index->SearchWithEf(&query, efSearch, &byteCandidates);
 
-            const similarity::KNNQueue<float>* queue = query.Result();
-            std::vector<std::pair<TString, float>> reversed;
-            reversed.reserve(queue->Size());
-            // KNNQueue is a max-heap over distance; popping yields farthest-first.
-            // Clone it since Result() is owned by the query and Pop() is destructive.
-            std::unique_ptr<similarity::KNNQueue<float>> mutableQueue(queue->Clone());
-            while (!mutableQueue->Empty()) {
-                const float graphDistance = mutableQueue->TopDistance();
-                // CreateIndex uses optimized squared L2 for SpaceLp(2), while
-                // journal scoring through Graph->Space returns ordinary L2.
-                const float distance = Graph->SquaredGraphDistances ? std::sqrt(graphDistance) : graphDistance;
-                const similarity::Object* obj = mutableQueue->Pop();
-                const size_t idx = static_cast<size_t>(obj->id());
-                if (idx < Graph->Keys.size()) {
-                    reversed.emplace_back(Graph->Keys[idx], distance);
-                }
-            }
-
-            using TCandidate = std::pair<float, TString>;
+            // A double can represent every squared byte distance exactly and
+            // compare it with the distance of a fractional journal vector.
+            using TCandidate = std::pair<double, TString>;
             std::priority_queue<TCandidate> nearest;
-            auto add = [&](const TString& key, float distance) {
+            auto add = [&](const TString& key, double distance) {
                 if (std::isnan(distance)) { result.Covered = false; return; }
                 TCandidate candidate(distance, key);
                 if (nearest.size() < k) {
@@ -520,10 +528,23 @@ namespace NKikimr::NDataShard {
                 }
             };
             size_t cleanGraphCandidates = 0;
-            for (const auto& candidate : reversed) {
-                if (!Changes->Find(candidate.first, readVersion, BaseVersion)) {
+            auto addGraph = [&](size_t idx, double distance) {
+                if (idx < Graph->Keys.size() && !Changes->Find(Graph->Keys[idx], readVersion, BaseVersion)) {
                     ++cleanGraphCandidates;
-                    add(candidate.first, candidate.second);
+                    add(Graph->Keys[idx], distance);
+                }
+            };
+            if (exactByteDistances) {
+                for (const auto& [id, distance] : byteCandidates) {
+                    addGraph(id, distance);
+                }
+            } else {
+                // Clone the query's heap before destructively popping its rows.
+                std::unique_ptr<similarity::KNNQueue<float>> candidates(query.Result()->Clone());
+                while (!candidates->Empty()) {
+                    const float distance = candidates->TopDistance();
+                    const auto* object = candidates->Pop();
+                    addGraph(object->id(), Graph->SquaredGraphDistances ? std::sqrt(distance) : distance);
                 }
             }
             if (graphK < Graph->Keys.size() && cleanGraphCandidates < k) {
@@ -535,12 +556,21 @@ namespace NKikimr::NDataShard {
                 auto deltaView = TFloatVectorView::FromSerialized(*visible->Vector);
                 if (!deltaView.IsValid() || deltaView.Dimension != Graph->Dimension) { continue; }
                 if (Graph->CosineDistances && deltaView.AllZero) { result.Covered = false; continue; }
-                similarity::Object deltaObj(-1, -1, Graph->Dimension * sizeof(float), deltaView.Data);
-                add(key, query.DistanceObjLeft(&deltaObj));
+                if (exactByteDistances) {
+                    add(key, view.SquaredL2(deltaView));
+                } else {
+                    similarity::Object deltaObj(-1, -1, Graph->Dimension * sizeof(float), deltaView.Data);
+                    const float distance = Graph->SquaredGraphDistances
+                        ? std::sqrt(similarity::HnswFloatL2SquaredDistance(*queryObj, deltaObj))
+                        : query.DistanceObjLeft(&deltaObj);
+                    add(key, distance);
+                }
             }
             result.Results.reserve(nearest.size());
             while (!nearest.empty()) {
-                result.Results.emplace_back(nearest.top().second, nearest.top().first);
+                const auto distance = nearest.top().first;
+                result.Results.emplace_back(nearest.top().second,
+                    static_cast<float>(exactByteDistances ? std::sqrt(distance) : distance));
                 nearest.pop();
             }
             std::reverse(result.Results.begin(), result.Results.end());
@@ -649,6 +679,12 @@ namespace NKikimr::NDataShard {
         Impl->Graph->Reservation = std::move(reservation);
     }
 
+    void THnswIndex::ReleaseLosslessL2Bytes() {
+        if (Impl->Graph->Index) {
+            Impl->Graph->Index->ReleaseLosslessL2Bytes();
+        }
+    }
+
     void THnswIndex::SaveGraph(std::ostream& output) const {
         TSnapshotStreamBuf buffer(output.rdbuf());
         std::ostream out(&buffer);
@@ -748,14 +784,16 @@ namespace NKikimr::NDataShard {
                 }
                 graph->AddVector(std::move(key), data, allZero);
             }
+            ui64 spareBytes = 0;
             if (rows) {
                 const ui64 inputs = rows * (ui64(dimension) * sizeof(float) + 128) + graph->KeyBytes;
                 if (inputs >= maxMemoryBytes)
                     ythrow yexception() << "HNSW snapshot exceeds memory budget";
                 graph->Index = std::make_unique<similarity::Hnsw<float>>(false, *graph->Space, graph->Objects);
-                graph->Index->LoadTopology(in, connectivity, maxMemoryBytes - inputs);
+                spareBytes = graph->Index->LoadTopology(in, connectivity, maxMemoryBytes - inputs);
             }
             CheckChecksum(input, buffer.Checksum());
+            graph->EnableLosslessL2Bytes(maxMemoryBytes, spareBytes);
             return std::unique_ptr<THnswIndex>(new THnswIndex(std::make_unique<TImpl>(std::move(graph))));
         } catch (const std::exception& ex) {
             error = ex.what();
@@ -764,7 +802,7 @@ namespace NKikimr::NDataShard {
     }
 
     size_t THnswIndex::EstimateMemoryBytes(size_t rowCount, size_t dimension, ui32 connectivity,
-                                           size_t serializedKeyBytes) {
+                                           size_t serializedKeyBytes, bool losslessL2) {
         // NMSLIB retains the pointer-based graph alongside the optimized graph.
         // Level zero reserves 2*M+1 neighbor pointers in each HnswNode and
         // 2*M+1 ids in the optimized representation. Higher levels and container
@@ -775,9 +813,10 @@ namespace NKikimr::NDataShard {
         // NMSLIB retains the source Object and copies its raw vector into the
         // contiguous optimized-search index. We no longer retain a third copy in
         // YDB wire format; GetVector() reconstructs its trailing format byte.
-        const size_t bytesPerRow = SaturatingAdd(
+        const size_t losslessBytes = losslessL2 && dimension <= similarity::Hnsw<float>::MaxLosslessL2Dimension ? dimension : 0;
+        const size_t bytesPerRow = SaturatingAdd(SaturatingAdd(
             SaturatingAdd(SaturatingMultiply(dimension, 2 * sizeof(float)), EstimatedBytesPerNodeOverhead),
-            friendBytes);
+            friendBytes), losslessBytes);
         return SaturatingAdd(SaturatingMultiply(rowCount, bytesPerRow), serializedKeyBytes);
     }
 
@@ -785,23 +824,11 @@ namespace NKikimr::NDataShard {
         const Ydb::Table::VectorIndexSettings& settings,
         const std::vector<std::pair<TString, TString>>& keysAndVectors,
         ui64 maxMemoryBytes,
-        TString& error, bool allowEmpty, const std::atomic<bool>* cancelled)
+        TString& error, bool allowEmpty, const std::atomic<bool>* cancelled,
+        std::shared_ptr<void> byteL2Reservation)
     {
         if (settings.vector_type() != VectorIndexSettings::VECTOR_TYPE_FLOAT) {
             error = "HNSW index is only supported for float vectors";
-            return nullptr;
-        }
-
-        Ydb::Table::KMeansTreeSettings hnswSettings;
-        *hnswSettings.mutable_settings() = settings;
-        TString settingsError;
-        if (!NKMeans::ValidateHnswSettingsPartial(hnswSettings, settingsError)) {
-            error = TStringBuilder() << "Invalid HNSW settings: " << settingsError;
-            return nullptr;
-        }
-
-        if (keysAndVectors.empty() && !allowEmpty) {
-            error = "No vectors to build HNSW index from";
             return nullptr;
         }
 
@@ -815,6 +842,23 @@ namespace NKikimr::NDataShard {
                     break;
                 }
             }
+        }
+        if (dimension > Max<ui32>()) {
+            error = "Invalid HNSW settings: vector_dimension is too large";
+            return nullptr;
+        }
+        Ydb::Table::KMeansTreeSettings hnswSettings;
+        *hnswSettings.mutable_settings() = settings;
+        hnswSettings.mutable_settings()->set_vector_dimension(dimension);
+        TString settingsError;
+        if (!NKMeans::ValidateHnswSettingsPartial(hnswSettings, settingsError)) {
+            error = TStringBuilder() << "Invalid HNSW settings: " << settingsError;
+            return nullptr;
+        }
+
+        if (keysAndVectors.empty() && !allowEmpty) {
+            error = "No vectors to build HNSW index from";
+            return nullptr;
         }
         if (dimension == 0) {
             error = "Could not determine vector dimension";
@@ -865,6 +909,11 @@ namespace NKikimr::NDataShard {
 
         if (!graph->Build(settings, cancelled)) {
             error = "Failed to build HNSW index";
+            return nullptr;
+        }
+        graph->EnableLosslessL2Bytes(maxMemoryBytes, Max<ui64>(), cancelled, std::move(byteL2Reservation));
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            error = "HNSW build cancelled";
             return nullptr;
         }
 
@@ -935,9 +984,11 @@ namespace NKikimr::NDataShard {
         return Impl->Dim();
     }
 
-    size_t THnswIndex::EstimatedMemoryBytes() const {
+    size_t THnswIndex::EstimatedMemoryBytes(bool includeLosslessL2) const {
+        const auto& index = Impl->Graph->Index;
         return EstimateMemoryBytes(
-            Impl->Size(), Impl->Dim(), Impl->GetConnectivity(), Impl->GetKeyBytes());
+            Impl->Size(), Impl->Dim(), Impl->GetConnectivity(), Impl->GetKeyBytes(),
+            includeLosslessL2 && index && index->HasLosslessL2Bytes());
     }
 
 } // namespace NKikimr::NDataShard

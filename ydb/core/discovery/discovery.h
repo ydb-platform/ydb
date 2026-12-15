@@ -3,6 +3,7 @@
 #include <ydb/core/base/events.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/bridge.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -15,6 +16,8 @@ struct TEvDiscovery {
     enum EEv {
         EvError = EventSpaceBegin(TKikimrEvents::ES_DISCOVERY),
         EvDiscoveryData,
+        EvTriggerRediscovery,
+        EvRediscoveryComplete,
         EvEnd
     };
 
@@ -24,6 +27,7 @@ struct TEvDiscovery {
             RESOLVE_ERROR,
             DATABASE_NOT_EXIST,
             ACCESS_DENIED,
+            REDISCOVERY_REQUESTED,
         };
 
         EStatus Status;
@@ -35,6 +39,16 @@ struct TEvDiscovery {
         {
         }
     };
+
+    struct TEvTriggerRediscovery : public TEventLocal<TEvTriggerRediscovery, EvTriggerRediscovery> {
+        explicit TEvTriggerRediscovery(TPathId databaseId)
+            : DatabaseId(databaseId)
+        {}
+
+        const TPathId DatabaseId;
+    };
+
+    struct TEvRediscoveryComplete : public TEventLocal<TEvRediscoveryComplete, EvRediscoveryComplete> {};
 
     struct TEvDiscoveryData : public TEventLocal<TEvDiscoveryData, EvDiscoveryData> {
         TString CachedMessage;
@@ -51,6 +65,7 @@ namespace NDiscovery {
 struct TDiscoveryPoll {
     TString SnapshotHash;
     bool Ssl = false;
+    TPathId DatabaseId = {};
 };
 
 class TCachedMessageData {

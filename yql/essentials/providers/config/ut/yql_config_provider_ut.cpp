@@ -36,6 +36,67 @@ IGraphTransformer::TStatus ApplyPragma(IDataProvider& provider, TExprContext& ct
 } // namespace
 
 Y_UNIT_TEST_SUITE(TConfigProviderFlagsTest) {
+Y_UNIT_TEST(DeferredPragmaStopsFollowingConfiguration) {
+    TTypeAnnotationContext types;
+    TExprContext ctx;
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {});
+    UNIT_ASSERT(provider->Initialize(ctx));
+    const auto pos = ctx.AppendPosition(TPosition(1, 1));
+    const auto source = ctx.NewCallable(pos, "DataSource", {ctx.NewAtom(pos, "config")});
+    const auto deferred = ctx.NewCallable(pos, "EvaluateAtom", {ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, "true")})});
+    const auto first = ctx.NewCallable(pos, "Configure!", {ctx.NewWorld(pos), source, ctx.NewAtom(pos, "UdfSupportsYield"), deferred});
+    const auto last = ctx.NewCallable(pos, "Configure!", {first, source, ctx.NewAtom(pos, "Diagnostics")});
+    TExprNode::TPtr output;
+    UNIT_ASSERT(provider->GetConfigurationTransformer().Transform(last, output, ctx) == IGraphTransformer::TStatus::Ok);
+    UNIT_ASSERT(output == last);
+    UNIT_ASSERT(!types.UdfSupportsYield && !types.Diagnostics);
+    UNIT_ASSERT_C(ApplyPragma(*provider, ctx, "UdfSupportsYield", {"false"}) == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
+    auto evaluated = ctx.ChangeChild(*first, 3, ctx.NewAtom(pos, "true"));
+    auto resumed = ctx.ChangeChild(*last, 0, TExprNode::TPtr(evaluated));
+    UNIT_ASSERT(provider->GetConfigurationTransformer().Transform(resumed, output, ctx) == IGraphTransformer::TStatus::Ok);
+    UNIT_ASSERT(output->Child(0) == evaluated.Get());
+    UNIT_ASSERT(types.UdfSupportsYield && types.Diagnostics);
+}
+
+Y_UNIT_TEST(PartialTypeCheckKeepsDeferredConfigurationInGraph) {
+    TTypeAnnotationContext types;
+    TExprContext ctx;
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
+    UNIT_ASSERT(provider->Initialize(ctx));
+    const auto pos = ctx.AppendPosition(TPosition(1, 1));
+    const auto deferred = ctx.NewCallable(pos, "EvaluateAtom", {ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, "true")})});
+    const auto input = ctx.NewCallable(pos, "Configure!", {ctx.NewWorld(pos), ctx.NewCallable(pos, "DataSource", {ctx.NewAtom(pos, "config")}),
+                                                           ctx.NewAtom(pos, "UdfSupportsYield"), deferred});
+    const auto root = ctx.NewList(pos, {input});
+    TExprNode::TPtr output;
+    UNIT_ASSERT(provider->GetConfigurationTransformer().Transform(root, output, ctx) == IGraphTransformer::TStatus::Ok);
+    UNIT_ASSERT(output == root);
+}
+
+Y_UNIT_TEST(DynamicLibraryPartialTypeCheckDoesNotCompileContent) {
+    TTypeAnnotationContext types;
+    TExprContext ctx;
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
+    UNIT_ASSERT(provider->Initialize(ctx));
+    const auto status = ApplyPragma(*provider, ctx, "DynamicLibrary", {"module", "not a library"});
+    UNIT_ASSERT_C(status == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
+    UNIT_ASSERT(!types.Modules);
+}
+
+Y_UNIT_TEST(DynamicLibraryRegistersModule) {
+    TTypeAnnotationContext types;
+    types.Modules = std::make_shared<TModuleResolver>(NSQLTranslation::TTranslators(nullptr, nullptr, nullptr),
+                                                      TModulesTable{}, 0, THashMap<TString, TString>{}, NSQLTranslation::TExtendedSqlFlags{});
+    TExprContext ctx;
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {});
+    UNIT_ASSERT(provider->Initialize(ctx));
+    const auto status = ApplyPragma(*provider, ctx, "DynamicLibrary", {"module", "((let value (Int32 '42)) (export value))", "yqls"});
+    UNIT_ASSERT_C(status == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
+    const auto* module = types.Modules->GetModule("/dynlib/module");
+    UNIT_ASSERT(module);
+    UNIT_ASSERT_VALUES_EQUAL(module->Symbols().at("value")->Head().Content(), "42");
+}
+
 Y_UNIT_TEST(PartialTypeCheckToleratesMissingFullResultDataSink) {
     TTypeAnnotationContext types;
     TExprContext ctx;

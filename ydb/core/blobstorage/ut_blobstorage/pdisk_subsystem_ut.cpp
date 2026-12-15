@@ -3,6 +3,7 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_sector_sealing.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
 #include <ydb/library/pdisk_io/aio.h>
+#include <ydb/library/testlib/helpers.h>
 
 namespace {
 
@@ -632,6 +633,45 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
         TestMetadataTimeout<true>();
     }
 
+    Y_UNIT_TEST_TWIN(PrepareOnEmptyTemporaryPDisk, uncertain) {
+        TEnvironmentSetup env({.NodeCount = 1});
+        auto& runtime = env.Runtime;
+        const auto edge = runtime->AllocateEdgeActor(1);
+        const auto warden = MakeBlobStorageNodeWardenID(1);
+        const TString path = "/mock/empty-voter";
+        const auto readEmpty = [&] {
+            runtime->Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+            const auto read = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge, false,
+                runtime->GetClock() + TDuration::Seconds(1));
+            UNIT_ASSERT(read);
+            UNIT_ASSERT(read->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA);
+        };
+        readEmpty();
+        const size_t disksCreated = env.PDiskActors.size();
+        if constexpr (uncertain) {
+            const auto pdisk = env.PDiskActors.back();
+            runtime->FilterFunction = [pdisk](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->Sender == pdisk && ev->GetTypeRewrite() == NPDisk::TEvReadMetadataResult::EventType) {
+                    ev->Get<NPDisk::TEvReadMetadataResult>()->Uncertain = true;
+                }
+                return true;
+            };
+        }
+        NKikimrBlobStorage::TConfigBallot ballot;
+        ballot.SetRound(1);
+        ActorIdToProto(edge, ballot.MutableRootId());
+        runtime->Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenWriteMetadata(path, ballot, std::nullopt)), 1);
+        const auto vote = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge, false,
+            runtime->GetClock() + TDuration::Seconds(1));
+        UNIT_ASSERT(vote);
+        UNIT_ASSERT(vote->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(vote->Get()->Rejected, !uncertain);
+        UNIT_ASSERT(!vote->Get()->Record);
+        runtime->FilterFunction = nullptr;
+        readEmpty();
+        UNIT_ASSERT_VALUES_EQUAL(env.PDiskActors.size(), disksCreated + uncertain);
+    }
+
     Y_UNIT_TEST(MetadataFailureReleasesTemporaryPDisk) {
         for (const bool write : {false, true}) {
             for (const bool undelivered : {false, true}) {
@@ -1071,6 +1111,58 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
         TAutoPtr<TEventHandle<NPDisk::TEvCutLog>> cut = mock.Wait<NPDisk::TEvCutLog>();
         UNIT_ASSERT_VALUES_EQUAL(cut->Get()->Owner, mock.Owner);
         UNIT_ASSERT_VALUES_EQUAL(cut->Get()->FreeUpToLsn, 6);
+    }
+
+    Y_UNIT_TEST(ReadOnlyPDiskRejectsLogWrites) {
+        TMockOwner mock(false);
+        const auto makeLog = [&](ui64 lsn, void* cookie) {
+            return MakeHolder<NPDisk::TEvLog>(mock.Owner, mock.OwnerRound, 0, TRcBuf(TString("x")),
+                TLsnSeg(lsn, lsn), cookie);
+        };
+        mock.Send(makeLog(1, nullptr).Release());
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvLogResult>()->Get()->Status, NKikimrProto::OK);
+
+        const auto restart = [&](bool readOnly) {
+            const auto config = MakeIntrusive<TPDiskConfig>(TMockOwner::Guid, 1u, ui64{0});
+            config->ReadOnly = readOnly;
+            mock.Send(new TEvBlobStorage::TEvAskWardenRestartPDiskResult(1, NPDisk::TMainKey{}, true, config));
+        };
+        const auto expectRejectedLog = [&](ui64 lsn, void* cookie) {
+            auto reply = mock.Wait<NPDisk::TEvLogResult>();
+            const auto* result = reply->Get();
+            UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::CORRUPTED);
+            UNIT_ASSERT_VALUES_EQUAL(result->ErrorReason, "PDisk is in read-only mode");
+            UNIT_ASSERT_VALUES_EQUAL(result->Results.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Results.front().Lsn, lsn);
+            UNIT_ASSERT(result->Results.front().Cookie == cookie);
+        };
+
+        restart(true);
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>()->Get()->Status, NKikimrProto::OK);
+
+        char cookies[3] = {};
+        mock.Send(makeLog(2, &cookies[0]).Release());
+        auto batch = std::make_unique<NPDisk::TEvMultiLog>();
+        batch->AddLog(makeLog(3, &cookies[1]));
+        batch->AddLog(makeLog(4, &cookies[2]));
+        mock.Send(batch.release());
+        for (ui64 index = 0; index < 3; ++index) {
+            expectRejectedLog(index + 2, &cookies[index]);
+        }
+
+        mock.Send(new NPDisk::TEvReadLog(mock.Owner, mock.OwnerRound));
+        auto reply = mock.Wait<NPDisk::TEvReadLogResult>();
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Results.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Results.front().Lsn, 1);
+
+        // The restart can run before EvResume processes this queued write.
+        mock.Send(makeLog(5, nullptr).Release());
+        restart(false);
+        expectRejectedLog(5, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>()->Get()->Status, NKikimrProto::OK);
+        mock.Send(makeLog(5, nullptr).Release());
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvLogResult>()->Get()->Status, NKikimrProto::OK);
     }
 
     Y_UNIT_TEST(ChangeExpectedSlotCount) {

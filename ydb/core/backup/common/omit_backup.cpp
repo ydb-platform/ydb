@@ -7,7 +7,11 @@
 namespace NKikimr::NBackup {
 
 bool IsChangefeedOmittedFromBackup(const Ydb::Table::ChangefeedDescription& changefeed) {
-    return IsOmittedFromBackup(changefeed.attributes())
+    // Continuous backup uses the internal Proto format, which has no public
+    // ChangefeedFormat value. Older S3 exports contain these feeds without a format.
+    const bool isContinuousBackup = changefeed.format() == Ydb::Table::ChangefeedFormat::FORMAT_UNSPECIFIED
+        && TStringBuf(changefeed.name()).EndsWith("_continuousBackupImpl");
+    return isContinuousBackup || IsOmittedFromBackup(changefeed.attributes())
         || changefeed.attributes().count(std::string(ASYNC_REPLICATION_ATTRIBUTE)) > 0;
 }
 

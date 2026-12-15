@@ -1,0 +1,2 @@
+-- TODO: Restore SELECT * after fixing RBO column order (id, val, created_on instead of created_on, id, val).
+SELECT created_on, id, val FROM t;

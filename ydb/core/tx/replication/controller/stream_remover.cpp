@@ -1,5 +1,6 @@
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "stream_remover.h"
 #include "util.h"
 
@@ -11,6 +12,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 
 #include <util/generic/algorithm.h>
+
+#include <optional>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -39,6 +42,17 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void DropStream() {
+        if (Kind == TReplication::ETargetKind::Topic && SrcIdentity) {
+            // The path may name a replacement by now: only the followed topic holds the consumer.
+            Verifying = true;
+            Become(&TThis::StateWork);
+            Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(SrcPath, {}), 0, ProxyGeneration);
+            return;
+        }
+        SendDrop();
+    }
+
+    void SendDrop() {
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
@@ -65,7 +79,9 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             hFunc(TEvYdbProxy::TEvAlterTableResponse, HandleResult);
             hFunc(TEvYdbProxy::TEvAlterTopicResponse, HandleResult);
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
         default:
             return StateBase(ev);
         }
@@ -86,7 +102,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         if (!result.IsSuccess()) {
             if (IsRetryableError(result)) {
                 YDB_LOG_DEBUG("Retry");
-                return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+                return Retry();
             }
 
             YDB_LOG_ERROR("Error",
@@ -98,7 +114,12 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
                 if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
                     return CheckParentDirectory(SrcPath);
                 }
-                return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+                return Retry();
+            }
+            // Only a confirmed absence counts as removed: a failure keeps the stream for a retry.
+            if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
+                Failure = std::move(result);
+                return CheckStreamAbsent();
             }
         } else {
             YDB_LOG_INFO("Success",
@@ -108,10 +129,83 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         Reply(std::move(result));
     }
 
+    void CheckStreamAbsent() {
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, {}), 0, ProxyGeneration);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
+        if (ev->Cookie != ProxyGeneration || !Failure) {
+            return;
+        }
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            const auto changefeeds = result.GetTableDescription().GetChangefeedDescriptions();
+            const bool present = AnyOf(changefeeds, [&](const auto& changefeed) {
+                return TStringBuf(changefeed.GetName()) == StreamName;
+            });
+            if (!present) {
+                return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+            }
+        } else if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
+            return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+        } else if (IsRetryableError(result)) {
+            return Retry();
+        }
+        Reply(std::move(*Failure));
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+        if (ev->Cookie != ProxyGeneration || !Verifying) {
+            return;
+        }
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            const auto txId = result.GetTopicDescription().GetCreationTimestamp().TxId;
+            if (txId && ToString(txId) != SrcIdentity) {
+                // A cached describe may lag behind: confirm with SchemeShard before taking the topic for gone.
+                YDB_LOG_DEBUG("Described topic differs from the followed one",
+                    {"identity", SrcIdentity},
+                    {"described", txId});
+                Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(SrcPath, {}), 0, ProxyGeneration);
+                return;
+            }
+            Verifying = false;
+            return SendDrop();
+        }
+        if (IsRetryableError(result)) {
+            return Retry();
+        }
+        // Gone, or not describable by this account: the listing tells.
+        CheckParentDirectory(SrcPath);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
+        if (ev->Cookie != ProxyGeneration || !Verifying) {
+            return;
+        }
+        using EType = NYdb::NScheme::ESchemeEntryType;
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            const auto& entry = result.GetEntry();
+            if (!EqualToOneOf(entry.Type, EType::Topic, EType::PqGroup) || ToString(entry.CreatedAt.TxId) != SrcIdentity) {
+                YDB_LOG_INFO("Source topic was replaced, its consumer went with it",
+                    {"identity", SrcIdentity},
+                    {"current", entry.CreatedAt.TxId});
+                return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+            }
+            Verifying = false;
+            return SendDrop();
+        }
+        if (IsRetryableError(result)) {
+            return Retry();
+        }
+        CheckParentDirectory(SrcPath);
+    }
+
     void CheckParentDirectory(TString childPath) {
         const TString parent(ExtractParent(childPath));
         if (parent.empty()) {
-            return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+            return Retry();
         }
 
         ChildPath = std::move(childPath);
@@ -134,7 +228,8 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         });
         return child == children.end()
             || (ChildPath == SrcPath
-                && !EqualToOneOf(child->Type, EType::Topic, EType::PqGroup, EType::Unknown));
+                && (!EqualToOneOf(child->Type, EType::Topic, EType::PqGroup, EType::Unknown)
+                    || (SrcIdentity && ToString(child->CreatedAt.TxId) != SrcIdentity)));
     }
 
     void Handle(TEvYdbProxy::TEvListDirectoryResponse::TPtr& ev) {
@@ -147,6 +242,9 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             if (SourceTopicIsGone(result)) {
                 return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
             }
+            if (std::exchange(Verifying, false)) {
+                return SendDrop();
+            }
         } else if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
             return CheckParentDirectory(TString(ExtractParent(ChildPath)));
         } else {
@@ -155,7 +253,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
                 {"issues", result.GetIssues().ToOneLineString()});
         }
 
-        Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        Retry();
     }
 
     void Reply(NYdb::TStatus result) {
@@ -163,9 +261,27 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         PassAway();
     }
 
+    void Retry() {
+        // Give the slot to other removers while the source is unavailable.
+        Send(Parent, new TEvPrivate::TEvCancelDropStream());
+        Become(&TThis::StateRetry);
+        Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+    }
+
+    STATEFN(StateRetry) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateRetry"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == ProxyGeneration) {
-            DropStream();
+            Failure.reset();
+            RequestPermission();
         }
     }
 
@@ -175,12 +291,17 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             ++ProxyGeneration;
             if (CurrentStateFunc() == &TThis::StateWork) {
                 DropStream();
+            } else if (CurrentStateFunc() == &TThis::StateRetry) {
+                Failure.reset();
+                RequestPermission();
             }
         }
     }
 
     void Cancel() {
-        Send(Parent, new TEvPrivate::TEvCancelDropStream());
+        if (CurrentStateFunc() != &TThis::StateRetry) {
+            Send(Parent, new TEvPrivate::TEvCancelDropStream());
+        }
         PassAway();
     }
 
@@ -189,21 +310,15 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_STREAM_REMOVER;
     }
 
-    explicit TStreamRemover(
-            const TActorId& parent,
-            const TActorId& proxy,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TString& srcPath,
-            const TString& streamName)
-        : Parent(parent)
-        , YdbProxy(proxy)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , SrcPath(srcPath)
-        , StreamName(streamName)
+    explicit TStreamRemover(const TStreamRemoverSettings& settings)
+        : Parent(settings.Parent)
+        , YdbProxy(settings.Proxy)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , SrcPath(settings.SrcPath)
+        , StreamName(settings.StreamName)
+        , SrcIdentity(settings.SrcIdentity)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -238,7 +353,10 @@ private:
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
     const TString StreamName;
+    const TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
     TString ChildPath;
+    bool Verifying = false; // listing the source before the drop
+    std::optional<NYdb::TStatus> Failure; // a drop error waiting for the stream's absence to be checked
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(10);
@@ -249,18 +367,28 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
     auto srcPath = target->GetSrcPath();
+    TString srcIdentity;
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
+        if (const auto* object = replication->GetSchemaSync().FindByTargetId(targetId)) {
+            srcIdentity = object->SrcIdentity;
+        }
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
             : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
-    return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName());
+    return CreateStreamRemover({
+        .Parent = ctx.SelfID,
+        .Proxy = replication->GetYdbProxy(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Kind = target->GetKind(),
+        .SrcPath = srcPath,
+        .StreamName = target->GetStreamName(),
+        .SrcIdentity = srcIdentity,
+    });
 }
 
-IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
-        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName)
-{
-    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName);
+IActor* CreateStreamRemover(TStreamRemoverSettings s) {
+    return new TStreamRemover(s);
 }
 
 }

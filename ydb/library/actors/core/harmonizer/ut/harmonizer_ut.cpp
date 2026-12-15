@@ -198,6 +198,28 @@ Y_UNIT_TEST_SUITE(HarmonizerTests) {
         UNIT_ASSERT_VALUES_EQUAL(stats.DecreasingThreadsByStarvedState, 0);
     }
 
+    Y_UNIT_TEST(EnableControlsStatsCollection) {
+        struct TCountingPool : TMockExecutorPool {
+            ui32 Reads = 0;
+
+            TCpuConsumption GetThreadCpuConsumption(i16 threadIdx) override {
+                ++Reads;
+                return TMockExecutorPool::GetThreadCpuConsumption(threadIdx);
+            }
+        } pool;
+
+        const ui64 ts = Us2Ts(1'000'000);
+        auto harmonizer = MakeHarmonizer(ts);
+        harmonizer->AddPool(&pool);
+        harmonizer->Enable(false);
+        harmonizer->Harmonize(ts * 2);
+        UNIT_ASSERT_VALUES_EQUAL(pool.Reads, 0u);
+
+        harmonizer->Enable(true);
+        harmonizer->Harmonize(ts * 4);
+        UNIT_ASSERT(pool.Reads > 0);
+    }
+
     Y_UNIT_TEST(TestHarmonize) {
         ui64 currentTs = 1000000;
         std::unique_ptr<IHarmonizer> harmonizer(MakeHarmonizer(currentTs));

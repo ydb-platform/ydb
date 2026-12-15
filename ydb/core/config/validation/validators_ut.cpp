@@ -461,6 +461,61 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT(res.empty());
     }
 
+    Y_UNIT_TEST(RejectNestedRingIndexPolicyBeforeBootstrapAndAllowItsRemoval) {
+        NKikimrConfig::TAppConfig app;
+        app.MutableSelfManagementConfig()->SetEnabled(true);
+        auto* domains = app.MutableDomainsConfig();
+        auto* legacy = domains->AddStateStorage();
+        auto* explicitBoard = domains->MutableExplicitStateStorageBoardConfig();
+        for (auto* config : {legacy, explicitBoard}) {
+            FillRing(config == legacy ? config->MutableRing() : config->AddRingGroups());
+            auto valid = *config;
+            auto* group = config->HasRing() ? config->MutableRing() : config->MutableRingGroups(0);
+            group->MutableRing(0)->SetUseRingIndexForNodeSelection(true);
+
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(ValidateStateStorageConfig(app, errors), EValidationResult::Error);
+            UNIT_ASSERT_STRING_CONTAINS(errors.at(0), "must be set on the ring group");
+            UNIT_ASSERT(!ValidateStateStorageConfig("Board", valid, *config).empty());
+            UNIT_ASSERT(ValidateStateStorageConfig("Board", *config, valid).empty());
+            config->Swap(&valid);
+        }
+    }
+
+    Y_UNIT_TEST(BootstrapLayoutAcceptsPersistedRingIndexMigration) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.AddRingGroups();
+        FillRing(group, 3, 3);
+        group->SetUseRingIndexForNodeSelection(true);
+        group->MutableRing(0)->SetIsDisabled(true);
+        UNIT_ASSERT(ValidateStateStorageConfigLayout("SchemeBoard", config).empty());
+        group->SetNToSelect(4);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "SchemeBoard RingGroups[0].NToSelect");
+        group->SetNToSelect(3);
+        group->SetWriteOnly(true);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "WriteOnly");
+    }
+
+    Y_UNIT_TEST(RingIndexSelectionRequiresNewGroup) {
+        NKikimrConfig::TStateStorageConfig current;
+        FillRing(current.MutableRing());
+        auto changed = current;
+        changed.MutableRing()->SetUseRingIndexForNodeSelection(true);
+        UNIT_ASSERT(!ValidateStateStorageConfig("SchemeBoard", current, changed).empty());
+
+        current.ClearRing();
+        FillRing(current.AddRingGroups());
+        auto* other = current.AddRingGroups();
+        FillRing(other);
+        other->SetRingGroupActorIdOffset(32);
+        changed = current;
+        changed.MutableRingGroups(1)->SetUseRingIndexForNodeSelection(true);
+        for (bool reassign : {false, true}) {
+            UNIT_ASSERT(ValidateStateStorageConfig("SchemeBoard", current, current, reassign).empty());
+            UNIT_ASSERT(!ValidateStateStorageConfig("SchemeBoard", current, changed, reassign).empty());
+        }
+    }
+
     Y_UNIT_TEST(SelectionBoundsForSuppliedSections) {
         for (bool selfManagement : {false, true}) {
             for (ui32 section : xrange<ui32>(4)) {

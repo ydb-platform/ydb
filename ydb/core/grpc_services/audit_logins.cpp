@@ -9,7 +9,7 @@ namespace NGRpcService {
 
 void AuditLogLogin(IAuditCtx* ctx, const TString& database, const Ydb::Auth::LoginRequest& request,
                    const Ydb::Auth::LoginResponse& response, const TString& errorDetails,
-                   const TString& sanitizedToken, const TString& userSID, bool isAdmin)
+                   const TString& sanitizedToken, bool isAdmin, const TString& userSID)
 {
     static const TString GrpcLoginComponentName = "grpc-login";
 
@@ -19,8 +19,8 @@ void AuditLogLogin(IAuditCtx* ctx, const TString& database, const Ydb::Auth::Log
         reason = response.operation().issues(0).message();
     }
 
-    NAudit::LogLoginOperationResult(GrpcLoginComponentName, ctx->GetPeerName(), database, request.user(), userSID,
-        status, reason, errorDetails, sanitizedToken, isAdmin);
+    NAudit::LogLoginOperationResult(GrpcLoginComponentName, ctx->GetPeerName(), database, request.user(), status, reason,
+        errorDetails, sanitizedToken, isAdmin, userSID);
 }
 
 }

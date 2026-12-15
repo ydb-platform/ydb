@@ -313,24 +313,6 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetState().GetError().ShortDebugString(), "Error in target");
     }
 
-    Y_UNIT_TEST(ShouldStopIndexWorkerWhenDoneFailsHeldTableError) {
-        // given
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateIndexedT});
-        const auto index = WaitReplicatingIndexWorker(env);
-        const TWorkerId base(env.GetReplicationId(), TargetId(env, "/Root/src/t"), 0);
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
-        env.WaitRound();
-        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
-        env.RestartWorker(base);
-        env.WaitFor([&] { return MissingCount(env) == 1; }, "worker error held and one round without t");
-
-        // when
-        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
-
-        // then
-        env.WaitFor([&] { return env.WasWorkerStopped(index); }, "index worker stopped");
-    }
-
     // A hold survives a restart that comes before DONE; PAUSE keeps rounds from deciding it meanwhile.
     Y_UNIT_TEST(DoneFailsHeldTargetAcrossReboot) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});

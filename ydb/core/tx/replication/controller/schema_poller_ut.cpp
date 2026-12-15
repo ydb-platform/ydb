@@ -135,6 +135,7 @@ class TMockProxy: public TActor<TMockProxy> {
         const auto key = "path:" + path;
         State->CallTimes[key] = TActivationContext::Now();
         if (State->Silent.contains(key)) {
+            ++State->Calls[key];
             return;
         }
         auto status = State->Inject(key);
@@ -689,14 +690,28 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
     Y_UNIT_TEST(SilentProxyFailsRoundOnTimeout) {
         for (const auto* key : {"path:/Root/app", "list:/Root/app", "path:/Root/app/old"}) {
-            TFixture f;
-            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
-            f.State->Tables["/Root/app/t"] = TableProto(false);
-            f.State->Silent.insert(key);
+            for (const bool strict : {false, true}) {
+                TFixture f;
+                if (strict) {
+                    f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                        NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+                }
+                f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+                f.State->Tables["/Root/app/t"] = TableProto(false);
+                f.State->Silent.insert(key);
 
-            auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
-            UNIT_ASSERT_C(!result->Success, key);
-            UNIT_ASSERT_STRING_CONTAINS(result->Error, "timeout");
+                auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
+                if (!strict && TStringBuf(key) == "path:/Root/app/old") {
+                    // A known object's check is per object: it stays, the round goes on.
+                    UNIT_ASSERT_C(result->Success, result->Error);
+                    UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+                    UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Targets.size(), 1);
+                    UNIT_ASSERT(!result->VersionCoversScope);
+                    continue;
+                }
+                UNIT_ASSERT_C(!result->Success, key);
+                UNIT_ASSERT_STRING_CONTAINS(result->Error, "timeout");
+            }
         }
     }
 
@@ -770,6 +785,24 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             UNIT_ASSERT(!FindAbsent(*result, "/Root/app/obj").Gone);
             UNIT_ASSERT(!result->VersionCoversScope);
         }
+    }
+
+    // Both the describe of the listed replacement and the check of the known object time out.
+    Y_UNIT_TEST(ReplacementCheckTimeoutKeepsTheRound) {
+        TFixture f;
+        f.State->Paths["/Root/app/obj"] = EType::Table;
+        f.State->Dirs["/Root/app"] = {Entry("obj", EType::Table, 10, 40), Entry("a", EType::Table, 1, 5)};
+        f.State->Tables["/Root/app/a"] = TableProto(false);
+        f.State->Silent.insert("table:/Root/app/obj");
+        f.State->Silent.insert("path:/Root/app/obj");
+
+        auto result = f.Run(f.Request({{"/Root/app/obj", "20"}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/a").Targets.size(), 1);
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/obj"));
+        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/obj").Gone);
+        UNIT_ASSERT(!result->VersionCoversScope);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/obj"), 6); // the timeout is retried
     }
 
     Y_UNIT_TEST(DescribeTimeoutFailsRoundUnderStrictPolicy) {

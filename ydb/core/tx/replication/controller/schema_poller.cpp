@@ -604,7 +604,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Inflight.erase(it);
             return StartWalk();
         }
-        if ((it->second.Kind == EKind::DescribeTable || it->second.Kind == EKind::DescribeTopic)
+        if ((it->second.Kind == EKind::DescribeTable || it->second.Kind == EKind::DescribeTopic
+                || it->second.Kind == EKind::CheckKnown)
             && !FailsReplicationOnObjectError())
         {
             // Handled like the SDK's own deadline reply, whichever comes first; the late one finds no request.
@@ -614,6 +615,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             const NYdb::TStatus status(NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED, std::move(issues));
             if (MaybeRetry(*req, status)) {
                 return;
+            }
+            if (req->Kind == EKind::CheckKnown) {
+                // Not known to be gone: the known object stays and the next walk decides.
+                Partial = true;
+                if (!Result->Error) {
+                    Result->Error = TStringBuilder() << "Cannot check " << req->SrcPath << ": " << StatusString(status);
+                }
+                Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = req->SrcPath, .Gone = false});
+                return MaybeDone();
             }
             return Undescribed(*req, status);
         }

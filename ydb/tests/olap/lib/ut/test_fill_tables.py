@@ -201,6 +201,32 @@ def test_wait_column_compaction_checks_all_tables_until_idle_together():
     assert next(pending_counts, None) is None
 
 
+def test_column_compaction_waits_for_stable_active_portions(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    clock = [0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(compaction, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+
+    def execute(query, remaining):
+        assert 'primary_index_portion_stats' in query
+        assert 'Activity = 1' in query
+        return [
+            {'table_path': 'a', 'pending': int(clock[0] == 60), 'portions': 2, 'fingerprint': 1},
+            {'table_path': 'b', 'pending': 0, 'portions': 3, 'fingerprint': 2 if clock[0] < 180 else 3},
+        ]
+
+    compaction.wait_column_compaction(['a', 'b'], execute, timeout=360, interval=30, stable_for=120)
+    assert clock[0] == 300
+    clock[0] = 0
+    with pytest.raises(TimeoutError, match='Compaction timed out'):
+        compaction.wait_column_compaction(['a', 'b'], execute, timeout=200, interval=30, stable_for=120)
+
+
 @pytest.mark.parametrize('workload', ['clickbench', 'query'])
 def test_fill_validates_all_explicit_inputs_before_clear(monkeypatch, tmp_path, workload):
     from ydb.tests.olap.lib.fill_tables import Dataset
@@ -414,9 +440,16 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
 
     from unittest.mock import MagicMock
 
+    from threading import Event
+
+    analysis_started = Event()
+
+    def wait_for_columns(tables, *args, **kwargs):
+        observed['column'] = tables
+        assert analysis_started.wait(timeout=5)
+
     def execute_query(query, **kwargs):
-        assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
-        assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
+        analysis_started.set()
         queries.append(query)
 
     pool = MagicMock()
@@ -428,7 +461,7 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
     monkeypatch.setattr(fill_tables.ydb, 'QuerySessionPool', lambda driver: pool)
     monkeypatch.setattr(fill_tables, 'execute_command', lambda *args, **kwargs: ExecutionResult(json.dumps(entries), '', False, 0))
     monkeypatch.setattr(fill_tables, 'force_datashard_compact_legacy', lambda tables, *a, **k: observed.update(row=tables))
-    monkeypatch.setattr(fill_tables, 'wait_column_compaction', lambda tables, *a, **k: observed.update(column=tables))
+    monkeypatch.setattr(fill_tables, 'wait_column_compaction', wait_for_columns)
 
     filler = TableFiller('ydb')
     filler._wait_compaction(fill_tables.Dataset(workload, 'data', tables=selection), 60, 'legacy',
@@ -438,7 +471,7 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
     assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
     assert sorted(queries) == sorted(f'ANALYZE `/Root/db/data/{name}`;' for name in row_names + column_names)
     assert sorted(call.args[0] for call in session.explain.call_args_list) == sorted(
-        f'SELECT * FROM `/Root/db/data/{name}`' for name in column_names
+        f'SELECT * FROM `/Root/db/data/{name}`' for name in row_names + column_names
     )
 
 
@@ -569,6 +602,8 @@ def test_sdk_compaction_uses_cli_environment_token(monkeypatch, iam_token, expec
     connect = Mock(return_value=driver)
     compact = Mock()
     pool = MagicMock()
+    session = pool.__enter__.return_value.checkout.return_value.__enter__.return_value
+    session.explain.return_value = {'Plan': {'Operators': [{'Name': 'TableFullScan', 'E-Size': 123}]}}
     sessions = Mock(return_value=pool)
     monkeypatch.setattr(fill_tables.ydb, 'QuerySessionPool', sessions)
     monkeypatch.setattr(YdbCluster, '_create_ydb_driver', connect)

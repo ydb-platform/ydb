@@ -209,7 +209,7 @@ def _wait_base_statistics(pool, tables, timeout):
     # Without a size estimate ANALYZE can scan every shard separately, even for small tables.
     deadline = monotonic() + timeout
     pending = set(tables)
-    LOGGER.info('Waiting for base statistics for %d column tables', len(pending))
+    LOGGER.info('Waiting for base statistics for %d tables', len(pending))
     while pending and monotonic() < deadline:
         for table in list(pending):
             remaining = deadline - monotonic()
@@ -670,37 +670,43 @@ class TableFiller:
                 stack.callback(driver.stop)
             else:
                 driver = YdbCluster.get_ydb_driver()
-            if row_tables:
-                LOGGER.info('Compacting %d DataShard tables under %s using %s', len(row_tables), path, datashard_compaction)
-                if datashard_compaction == 'legacy':
-                    if not YdbCluster.ydb_mon_port:
-                        raise ValueError('Legacy DataShard compaction requires a monitoring port')
-                    force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
-                else:
-                    force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
 
-            if column_tables:
-                def execute_query(query, remaining):
-                    return self._read_cli_json(
-                        cli + ['sql', '--format', 'json-unicode-array', '-s', query],
-                        stage='Read compaction statistics', path=path, timeout=min(60, remaining),
-                    )
+            def compact():
+                if row_tables:
+                    LOGGER.info('Compacting %d DataShard tables under %s using %s', len(row_tables), path, datashard_compaction)
+                    if datashard_compaction == 'legacy':
+                        if not YdbCluster.ydb_mon_port:
+                            raise ValueError('Legacy DataShard compaction requires a monitoring port')
+                        force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
+                    else:
+                        force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
 
-                LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
-                wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
+                if column_tables:
+                    def execute_query(query, remaining):
+                        return self._read_cli_json(
+                            cli + ['sql', '--format', 'json-unicode-array', '-s', query],
+                            stage='Read compaction statistics', path=path, timeout=min(60, remaining),
+                        )
+
+                    LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
+                    remaining = compaction_time_left(deadline)
+                    stable_for = min(120, remaining / 2)
+                    wait_column_compaction(column_tables, execute_query, timeout=remaining,
+                                           interval=stable_for / 4, stable_for=stable_for)
 
             def analyze(table):
                 LOGGER.info('Analyzing %s', table)
                 settings = ydb.BaseRequestSettings().with_timeout(timeout)
                 pool.execute_with_retries(f'ANALYZE {_quote_table(table)};', settings=settings)
 
-            with ydb.QuerySessionPool(driver) as pool:
-                if column_tables:
-                    _wait_base_statistics(pool, column_tables, timeout=min(timeout, 120))
-                with ThreadPoolExecutor() as executor:
-                    jobs = [executor.submit(analyze, table) for table in row_tables + column_tables]
-                    for job in jobs:
-                        job.result()
+            with ydb.QuerySessionPool(driver) as pool, ThreadPoolExecutor() as executor:
+                compaction = executor.submit(compact)
+                tables = row_tables + column_tables
+                _wait_base_statistics(pool, tables, timeout=min(timeout, 300))
+                jobs = [executor.submit(analyze, table) for table in tables]
+                for job in jobs:
+                    job.result()
+                compaction.result()
 
     @staticmethod
     def _validate_dataset(dataset: Dataset, *, initialize):

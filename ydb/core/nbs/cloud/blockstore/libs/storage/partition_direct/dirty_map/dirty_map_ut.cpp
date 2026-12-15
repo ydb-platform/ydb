@@ -1489,6 +1489,90 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->EndRangeSync(sync.SyncId, false);
     }
 
+    Y_UNIT_TEST(ShouldNotRequeueRequestedRecordsAfterFlushConfirmed)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        constexpr size_t batchSize = 10;
+        for (ui16 i = 0; i < batchSize; ++i) {
+            const auto key = MakeKey(10 + i);
+            const auto range = TBlockRange16::WithLength(i * 10, 10);
+            dirtyMap->RegisterInflightWrite(key, range);
+            dirtyMap->WriteFinished(
+                key,
+                range,
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        }
+
+        auto hint = dirtyMap->MakeFlushHint(batchSize);
+        UNIT_ASSERT_VALUES_EQUAL(3, hint.GetAllHints().size());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetFlushPendingCount());
+
+        // One DDisk confirms the batch. Every record has been requested on
+        // every DDisk, so none of them is ready to flush.
+        const THostRoute route0{
+            .SourceHostIndex = 0,
+            .DestinationHostIndex = 0};
+        dirtyMap->FlushFinished(
+            route0,
+            MakePBufferKeys(hint.GetAllHints().at(route0).Segments),
+            {});
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetFlushPendingCount());
+
+        // A single new record does not fill a batch.
+        const auto key = MakeKey(100);
+        const auto range = TBlockRange16::WithLength(200, 10);
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        UNIT_ASSERT_VALUES_EQUAL(
+            "",
+            dirtyMap->MakeFlushHint(batchSize).DebugPrint());
+    }
+
+    Y_UNIT_TEST(ShouldAllowEndRangeSyncFromStartTrigger)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto key = MakeKey(10);
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        auto hint = dirtyMap->MakeFlushHint(1);
+        const THostRoute route0{
+            .SourceHostIndex = 0,
+            .DestinationHostIndex = 0};
+
+        // Several range syncs of DDisk 0 wait for the Sync. Each one ends
+        // as soon as it starts, as a copier with nothing to copy does.
+        TVector<TSyncHint> syncs;
+        for (ui16 i = 0; i < 8; ++i) {
+            syncs.push_back(
+                dirtyMap->BeginRangeSync(0, TBlockRange16::WithLength(i, 20)));
+        }
+        size_t started = 0;
+        for (const auto& sync: syncs) {
+            UNIT_ASSERT(!sync.ReadyToStart.HasValue());
+            const ui64 syncId = sync.SyncId;
+            sync.ReadyToStart.Subscribe(
+                [&, syncId](const NThreading::TFuture<void>&)
+                {
+                    ++started;
+                    dirtyMap->EndRangeSync(syncId, true);
+                });
+        }
+
+        dirtyMap->FlushFinished(route0, {key}, {});
+        UNIT_ASSERT_VALUES_EQUAL(syncs.size(), started);
+    }
+
     Y_UNIT_TEST(ShouldEraseOverlappingWritesInAscendingOrder)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();

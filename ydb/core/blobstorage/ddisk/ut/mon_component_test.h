@@ -8,7 +8,7 @@
 namespace NKikimr::NDDisk {
 
 inline NJson::TJsonValue ComponentData(const TString& html, TStringBuf attribute, size_t index = 0, size_t start = 0) {
-    const TString marker = TString(attribute) + "=\"";
+    TString marker = TString(attribute) + "=\"";
     for (size_t i = 0; i <= index; ++i) {
         start = html.find(marker, start);
         UNIT_ASSERT_C(start != TString::npos, attribute);
@@ -26,14 +26,14 @@ inline NJson::TJsonValue ComponentData(const TString& html, TStringBuf attribute
 }
 
 inline NJson::TJsonValue TabletBar(const TString& html, TStringBuf kind) {
-    const auto start = html.find("data-share-bar=\"" + TString(kind) + "\"");
+    auto start = html.find("data-share-bar=\"" + TString(kind) + "\"");
     UNIT_ASSERT(start != TString::npos);
     return ComponentData(html, "data-allocation", 0, start);
 }
 
 inline NJson::TJsonValue TabletSegment(const TString& html, TStringBuf kind, ui64 id) {
-    const auto bar = TabletBar(html, kind);
-    for (const auto& segment : bar["segments"].GetArraySafe()) {
+    auto bar = TabletBar(html, kind);
+    for (auto& segment : bar["segments"].GetArraySafe()) {
         if (segment["key"].GetString() == ToString(id)) {
             return segment;
         }

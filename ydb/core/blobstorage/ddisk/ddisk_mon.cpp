@@ -61,7 +61,7 @@ TString Capacity(ui64 chunks, ui64 chunkSize) {
 }
 
 TString ByteRate(double value) {
-    for (const auto& [size, unit] : {std::pair<double, TStringBuf>{1ull << 40, "TiB/s"},
+    for (auto& [size, unit] : {std::pair<double, TStringBuf>{1ull << 40, "TiB/s"},
             {1ull << 30, "GiB/s"}, {1ull << 20, "MiB/s"}, {1ull << 10, "KiB/s"}}) {
         if (value >= size) {
             return Sprintf("%.2f ", value / size) + TString(unit);
@@ -74,7 +74,7 @@ TString Uptime(const TDDiskMonInfo& info) {
     if (!info.StartedAt || info.CollectedAt < info.StartedAt) {
         return "unknown";
     }
-    const ui64 seconds = (info.CollectedAt - info.StartedAt).Seconds();
+    ui64 seconds = (info.CollectedAt - info.StartedAt).Seconds();
     TStringStream out;
     if (seconds >= 86400) {
         out << seconds / 86400 << "d ";
@@ -90,7 +90,7 @@ TString Uptime(const TDDiskMonInfo& info) {
 }
 
 TString StateBadge(TStringBuf state) {
-    const TStringBuf tone = state == "Ready" ? "ready" : state == "Broken" ? "broken"
+    TStringBuf tone = state == "Ready" ? "ready" : state == "Broken" ? "broken"
         : state == "Recovering" || state == "Stopping" ? "pending" : "unknown";
     return "<span class=\"ddisk-state ddisk-state-" + TString(tone) + "\">" + Html(state) + "</span>";
 }
@@ -108,7 +108,7 @@ void Cell(TStringStream* out, TStringBuf value) {
 }
 
 TString GroupDigits(TString value) {
-    const auto dot = value.find('.');
+    auto dot = value.find('.');
     size_t position = dot == TString::npos ? value.size() : dot;
     while (position > 3) {
         position -= 3;
@@ -134,14 +134,14 @@ void Fields(TStringStream* out, TStringBuf title, const std::vector<TDDiskMonFie
     if (fields.empty()) {
         Field(out, "State", "unknown");
     }
-    for (const auto& field : fields) {
+    for (auto& field : fields) {
         Field(out, field.Name, field.Value);
     }
     *out << "</tbody></table>";
 }
 
 TStringBuf DiagnosticValue(const std::vector<TDDiskMonField>& fields, TStringBuf name) {
-    for (const auto& field : fields) {
+    for (auto& field : fields) {
         if (field.Name == name) {
             return field.Value;
         }
@@ -152,7 +152,7 @@ TStringBuf DiagnosticValue(const std::vector<TDDiskMonField>& fields, TStringBuf
 void DiagnosticFields(TStringStream* out, TStringBuf title, const std::vector<TDDiskMonField>& fields,
         std::initializer_list<std::pair<TStringBuf, TStringBuf>> names) {
     *out << "<h4>" << Html(title) << "</h4><table class=\"table table-condensed\"><tbody>";
-    for (const auto& [key, label] : names) {
+    for (auto& [key, label] : names) {
         auto value = DiagnosticValue(fields, key);
         if (value == "true") {
             value = key == "Reservation in flight" ? "Yes" : "Enabled";
@@ -195,7 +195,7 @@ void Diagnostics(TStringStream* out, const TDDiskMonInfo& info) {
     DiagnosticFields(out, "Since start", info.Lifecycle, {
         {"Unaligned write payloads", "Unaligned write payloads"}});
     *out << "</section><section><h3>Shutdown</h3><table class=\"table table-condensed\"><tbody>";
-    const auto stopping = DiagnosticValue(info.Lifecycle, "Stopping");
+    auto stopping = DiagnosticValue(info.Lifecycle, "Stopping");
     auto yesNo = [](TStringBuf value) -> TStringBuf {
         return value == "true" ? "Yes" : value == "false" ? "No" : "unknown";
     };
@@ -216,7 +216,7 @@ void Diagnostics(TStringStream* out, const TDDiskMonInfo& info) {
     Fields(out, "Identity", info.Identity);
     *out << "</section><section><h3>Recovery</h3><table class=\"table table-condensed\"><tbody>";
     auto recovery = [&](TStringBuf key, TStringBuf label) {
-        const auto value = DiagnosticValue(info.Recovery, key);
+        auto value = DiagnosticValue(info.Recovery, key);
         Field(out, label, value == "true" ? "Complete" : value == "false" ? "Pending" : "unknown");
     };
     recovery("PDisk initialized", "PDisk initialization");
@@ -235,7 +235,7 @@ void Diagnostics(TStringStream* out, const TDDiskMonInfo& info) {
 
 void Table(TStringStream* out, std::initializer_list<TStringBuf> headers) {
     *out << "<div class=\"table-responsive\"><table class=\"table table-condensed\"><thead><tr>";
-    for (const auto header : headers) {
+    for (auto header : headers) {
         *out << "<th>" << Html(header) << "</th>";
     }
     *out << "</tr></thead><tbody>";
@@ -279,17 +279,17 @@ void Operations(TStringStream* out, TStringBuf title, const std::vector<TDDiskMo
         } else {
             Table(out, {"Operation", "Last IOPS", "Last throughput", "Requests total", "OK total", "Errors total", "Transferred total", "In flight now"});
         }
-        const size_t first = scope == EOperationScope::DDisk ? 0 : 3;
-        const size_t last = scope == EOperationScope::DDisk ? 3 : std::size(OperationSeries);
+        size_t first = scope == EOperationScope::DDisk ? 0 : 3;
+        size_t last = scope == EOperationScope::DDisk ? 3 : std::size(OperationSeries);
         for (size_t index = first; index < last; ++index) {
-            const auto& series = OperationSeries[index];
-            const auto it = std::find_if(operations.begin(), operations.end(), [&series](const auto& op) {
+            auto& series = OperationSeries[index];
+            auto it = std::find_if(operations.begin(), operations.end(), [&series](const auto& op) {
                 return op.Name == series.Name;
             });
             if (it == operations.end()) {
                 continue;
             }
-            const auto& op = *it;
+            auto& op = *it;
             *out << "<tr><td><span class=\"ddisk-operation-swatch\" aria-hidden=\"true\" style=\"background:"
                 << series.Color << "\"></span>" << Html(series.Label) << "</td>";
             if (scope != EOperationScope::DirectIo) {
@@ -314,8 +314,8 @@ void Operations(TStringStream* out, TStringBuf title, const std::vector<TDDiskMo
     } else {
         Table(out, {"Operation", "Requests", "In flight", "OK", "Error", "Bytes", "Bytes in flight"});
     }
-    for (const auto& op : operations) {
-        const bool isDDisk = op.Name == "Read" || op.Name == "Write" || op.Name == "Sync";
+    for (auto& op : operations) {
+        bool isDDisk = op.Name == "Read" || op.Name == "Write" || op.Name == "Sync";
         if (scope == EOperationScope::DDisk && !isDDisk) {
             continue;
         }
@@ -348,30 +348,30 @@ std::optional<TSpaceAllocation> SpaceAllocation(const TDDiskMonInfo& info,
             || pb->ChunkSize != info.ChunkSize) {
         return std::nullopt;
     }
-    const auto& sample = *pb->PDiskSpace;
-    const ui64 classified = dataChunks + info.IntegrityChunks + pb->AllocatedChunks + info.ReservedChunks;
+    auto& sample = *pb->PDiskSpace;
+    ui64 classified = dataChunks + info.IntegrityChunks + pb->AllocatedChunks + info.ReservedChunks;
     // Independent snapshots may disagree. Retain all known allocations.
-    const ui64 allocated = std::max(sample.UsedChunks, classified);
-    const ui64 remaining = sample.TotalChunks > allocated ? sample.TotalChunks - allocated : 0;
-    const ui64 available = std::min(remaining, sample.FreeChunks);
+    ui64 allocated = std::max(sample.UsedChunks, classified);
+    ui64 remaining = sample.TotalChunks > allocated ? sample.TotalChunks - allocated : 0;
+    ui64 available = std::min(remaining, sample.FreeChunks);
     return TSpaceAllocation{sample.TotalChunks, allocated, available, remaining - available, classified};
 }
 
 bool SpaceShare(TStringStream* out, const TDDiskMonInfo& info, const TPersistentBufferMonInfo* pb) {
-    const auto allocation = SpaceAllocation(info, pb, info.DataChunks);
+    auto allocation = SpaceAllocation(info, pb, info.DataChunks);
     if (!allocation) {
         *out << "<p class=\"text-muted\">Fair share unavailable: waiting for a fresh PDisk space sample.</p>";
         return false;
     }
-    const auto& sample = *pb->PDiskSpace;
-    const auto [quota, allocated, available, shortfall, classified] = *allocation;
-    const ui64 scale = std::max(quota, allocated);
+    auto& sample = *pb->PDiskSpace;
+    auto [quota, allocated, available, shortfall, classified] = *allocation;
+    ui64 scale = std::max(quota, allocated);
     struct TSegment {
         TStringBuf Key;
         TStringBuf Name;
         ui64 Chunks;
     };
-    const TSegment segments[] = {
+    TSegment segments[] = {
         {"data", "Data chunks", info.DataChunks},
         {"integrity", "Checksums", info.IntegrityChunks},
         {"pb", "PersistentBuffer", pb->AllocatedChunks},
@@ -392,9 +392,9 @@ bool SpaceShare(TStringStream* out, const TDDiskMonInfo& info, const TPersistent
     data["legend"] = true;
     data["capacity"] = scale * info.ChunkSize;
     data["segments"] = NJson::TJsonValue(NJson::JSON_ARRAY);
-    const std::array<TStringBuf, 7> colors = {"#377bba", "#9e79bd", "#5caaa5", "#d4d7dc", "#939ba5", "#f0f2f5", "#f5d6d6"};
+    std::array<TStringBuf, 7> colors = {"#377bba", "#9e79bd", "#5caaa5", "#d4d7dc", "#939ba5", "#f0f2f5", "#f5d6d6"};
     for (size_t i = 0; i < std::size(segments); ++i) {
-        const auto& segment = segments[i];
+        auto& segment = segments[i];
         if (!segment.Chunks && (segment.Key == "shortfall" || segment.Key == "other")) {
             continue;
         }
@@ -446,7 +446,7 @@ void Space(TStringStream* out, const TDDiskMonInfo& info, const TPersistentBuffe
         "<div class=\"ddisk-space-title\"><h3>Allocated chunks</h3><span>Chunk size <strong>"
         << (info.ChunkSize ? Bytes(info.ChunkSize) : TString("unknown")) << "</strong></span></div>";
     Table(out, {"Resource", "Chunks", "Allocation"});
-    const auto row = [&](TStringBuf key, TStringBuf name, ui64 count, ui64 size) {
+    auto row = [&](TStringBuf key, TStringBuf name, ui64 count, ui64 size) {
         *out << "<tr class=\"ddisk-space-resource ddisk-space-resource-" << key << "\">";
         Cell(out, name);
         Number(out, count);
@@ -531,12 +531,12 @@ void SpaceHistory(TStringStream* out, const TDDiskMonInfo& info) {
     *out << "<section class=\"ddisk-space-history\"><h4>Allocated space history</h4>";
     std::map<ui64, std::array<std::optional<ui64>, 4>> samples;
     for (size_t i = 0; i < info.SpaceHistory.size(); ++i) {
-        const auto& history = info.SpaceHistory[i];
+        auto& history = info.SpaceHistory[i];
         if (!history.Error.empty()) {
             *out << "<p class=\"text-muted\">" << Html(history.Error) << "</p></section>";
             return;
         }
-        for (const auto& sample : history.Samples) {
+        for (auto& sample : history.Samples) {
             if (sample.Timestamp <= info.CollectedAt && info.CollectedAt - sample.Timestamp < TDuration::Minutes(5)) {
                 samples[sample.Timestamp.Seconds()][i] = sample.Bytes;
             }
@@ -545,16 +545,16 @@ void SpaceHistory(TStringStream* out, const TDDiskMonInfo& info) {
     auto data = Chart("Allocated space history", "bytes", info.CollectedAt, true);
     data["emptyText"] = "Collecting space history";
     data["tooltipTotal"] = "Allocated";
-    const std::array<TStringBuf, 4> colors = {"#377bba", "#9e79bd", "#5caaa5", "#d4d7dc"};
-    const std::array<TStringBuf, 4> names = {"Data chunks", "Checksums", "PersistentBuffer", "Empty reserve"};
+    std::array<TStringBuf, 4> colors = {"#377bba", "#9e79bd", "#5caaa5", "#d4d7dc"};
+    std::array<TStringBuf, 4> names = {"Data chunks", "Checksums", "PersistentBuffer", "Empty reserve"};
     for (size_t i = 0; i < names.size(); ++i) {
         auto series = Series(names[i], colors[i], true);
         std::optional<ui64> previous;
-        for (const auto& [second, values] : samples) {
+        for (auto& [second, values] : samples) {
             if (previous && second > *previous + 1) {
                 Point(&series, TInstant::Seconds(*previous + 1), {});
             }
-            const bool complete = std::all_of(values.begin(), values.end(), [](const auto& v) { return v.has_value(); });
+            bool complete = std::all_of(values.begin(), values.end(), [](const auto& v) { return v.has_value(); });
             Point(&series, TInstant::Seconds(second), complete ? std::optional<double>(*values[i]) : std::nullopt);
             previous = second;
         }
@@ -582,7 +582,7 @@ void MemoryChart(TStringStream* out, TStringBuf title, TStringBuf tooltipLabel, 
     auto data = Chart(title, "bytes", now);
     auto series = Series(tooltipLabel, color);
     std::optional<TInstant> previous;
-    for (const auto& sample : memory.Samples) {
+    for (auto& sample : memory.Samples) {
         if (sample.Timestamp < now - TDuration::Minutes(5) || sample.Timestamp > now) {
             continue;
         }
@@ -654,27 +654,27 @@ void MemoryHistory(TStringStream* out, const TDDiskMonInfo& info) {
 }
 
 void OperationRateChart(TStringStream* out, const TDDiskMonInfo& info, EOperationScope scope, bool throughput) {
-    const size_t first = scope == EOperationScope::DDisk ? 0 : 3;
-    const size_t last = scope == EOperationScope::DDisk ? 3 : std::size(OperationSeries);
+    size_t first = scope == EOperationScope::DDisk ? 0 : 3;
+    size_t last = scope == EOperationScope::DDisk ? 3 : std::size(OperationSeries);
     *out << "<section><h4>" << (throughput ? "Throughput" : "Requests") << "</h4>";
     if (!info.OperationHistoryError.empty()) {
         *out << "<p class=\"text-muted\">" << Html(info.OperationHistoryError) << "</p></section>";
         return;
     }
-    const TString title = TString(scope == EOperationScope::DDisk ? "DDisk " : "Shared DirectIO ")
+    TString title = TString(scope == EOperationScope::DDisk ? "DDisk " : "Shared DirectIO ")
         + (throughput ? "bytes per second" : "requests per second");
     auto data = Chart(title, throughput ? "bytesPerSecond" : "iops", info.CollectedAt);
     for (size_t op = first; op < last; ++op) {
         auto series = Series(OperationSeries[op].Label, OperationSeries[op].Color);
         std::optional<TInstant> previous;
-        for (const auto& sample : info.RateHistory) {
+        for (auto& sample : info.RateHistory) {
             if (sample.Timestamp < info.CollectedAt - TDuration::Minutes(5) || sample.Timestamp > info.CollectedAt) {
                 continue;
             }
             if (previous && sample.Timestamp.Seconds() > previous->Seconds() + 1) {
                 Point(&series, *previous + TDuration::Seconds(1), {});
             }
-            const auto& rate = sample.Rates[op];
+            auto& rate = sample.Rates[op];
             Point(&series, sample.Timestamp, rate
                 ? std::optional<double>(throughput ? rate->BytesPerSecond : rate->Iops) : std::nullopt);
             previous = sample.Timestamp;
@@ -695,7 +695,7 @@ void OperationHistory(TStringStream* out, const TDDiskMonInfo& info, EOperationS
 }
 
 void WaitingRequests(TStringStream* out, const TDDiskMonInfo& info) {
-    const auto metric = [out](TStringBuf label, std::optional<ui64> value) {
+    auto metric = [out](TStringBuf label, std::optional<ui64> value) {
         *out << "<tr>";
         Cell(out, label);
         *out << "<td>";
@@ -726,11 +726,11 @@ void TabletField(TStringStream* out, TStringBuf name, TStringBuf value) {
 
 void Tablet(TStringStream* out, const TDDiskMonInfo& info,
     const TDDiskMonQuery& query) {
-    const ui64 tabletId = *query.TabletId;
-    const TString listQuery = "tab=tablets" + (query.AfterTabletId
+    ui64 tabletId = *query.TabletId;
+    TString listQuery = "tab=tablets" + (query.AfterTabletId
         ? "&afterTabletId=" + ToString(*query.AfterTabletId) : TString());
-    const TString tabletQuery = listQuery + "&tabletId=" + ToString(tabletId);
-    const auto pageLink = [&query](TStringBuf target, TStringBuf label, TStringBuf fragment = {}) {
+    TString tabletQuery = listQuery + "&tabletId=" + ToString(tabletId);
+    auto pageLink = [&query](TStringBuf target, TStringBuf label, TStringBuf fragment = {}) {
         TString url(target);
         if (query.RefreshRate) {
             url += "&refreshRate=" + ToString(query.RefreshRate);
@@ -742,7 +742,7 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
         const TDDiskMonConnection* Session = nullptr;
     };
     std::map<ui32, TGroup> groups;
-    for (const auto& session : info.Connections) {
+    for (auto& session : info.Connections) {
         if (session.TabletId == tabletId) {
             groups[session.DirectBlockGroupIndex].Session = &session;
         }
@@ -762,7 +762,7 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
 .ddisk-connection-type{display:inline-block;background:#eef2f5;border-radius:3px;padding:2px 7px;margin-right:6px;}
 @media(max-width:600px){.ddisk-tablet-grid{grid-template-columns:minmax(0,1fr);gap:12px;}}
 </style><div class="ddisk-tablet" id="ddisk-tablet-detail">)HTML";
-    const auto disk = std::find_if(info.Tablets.begin(), info.Tablets.end(), [tabletId](const auto& row) {
+    auto disk = std::find_if(info.Tablets.begin(), info.Tablets.end(), [tabletId](const auto& row) {
         return row.TabletId == tabletId;
     });
     *out << "<p>&larr; " << pageLink(listQuery, "Tablets") << "</p><p class=\"text-muted\">DDisk "
@@ -779,17 +779,17 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
     TabletField(out, "Mapped chunks", disk != info.Tablets.end() ? ToString(disk->DataChunks)
         : info.MoreTablets ? TString("unknown") : TString("0"));
     // Current mappings may have changed since the periodic stats snapshot.
-    const auto sample = std::find_if(info.TabletStats.begin(), info.TabletStats.end(), [tabletId](const auto& row) {
+    auto sample = std::find_if(info.TabletStats.begin(), info.TabletStats.end(), [tabletId](const auto& row) {
         return row.TabletId == tabletId;
     });
-    const bool haveSample = info.StatsAvailable && sample != info.TabletStats.end();
+    bool haveSample = info.StatsAvailable && sample != info.TabletStats.end();
     TabletField(out, "Share of tablet space", haveSample && info.StatsChunks
         ? Sprintf("%.1f%%", 100.0 * sample->Chunks / info.StatsChunks) : TString("-"));
     *out << "</dl></section><section><h3>DDisk operations</h3>";
     if (haveSample) {
-        const auto& stats = *sample;
+        auto& stats = *sample;
         Table(out, {"Operation", "IOPS", "Throughput"});
-        const std::array<TStringBuf, 3> names = {"Read", "Write", "Sync"};
+        std::array<TStringBuf, 3> names = {"Read", "Write", "Sync"};
         double iops = 0, bytes = 0;
         for (size_t i = 0; i < names.size(); ++i) {
             *out << "<tr>";
@@ -815,7 +815,7 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
     ui32 chunkCount = 0;
     ui64 lastChunk = 0;
     bool moreChunks = info.MoreChunks;
-    for (const auto& chunk : chunks) {
+    for (auto& chunk : chunks) {
         if (query.AfterVChunk && chunk.VChunk <= *query.AfterVChunk) {
             continue;
         }
@@ -846,8 +846,8 @@ void Tablet(TStringStream* out, const TDDiskMonInfo& info,
     *out << "</section><section id=\"ddisk-connections-panel\" class=\"ddisk-tablet-panel\" role=\"tabpanel\" aria-labelledby=\"ddisk-connections-tab\"><h3>DBG connections</h3>";
     *out << "<div class=\"table-responsive\">";
     Table(out, {"DBG index", "Node", "Generation", "Sequence", "Interconnect session"});
-    for (const auto& [index, group] : groups) {
-        const auto& session = *group.Session;
+    for (auto& [index, group] : groups) {
+        auto& session = *group.Session;
         *out << "<tr>";
         Number(out, index);
         Number(out, session.NodeId);
@@ -896,7 +896,7 @@ root.querySelector('[role=tablist]').addEventListener('keydown',function(event){
 
 TDDiskMonRate TabletRate(const TDDiskMonTabletStats& row) {
     TDDiskMonRate result;
-    for (const auto& rate : row.Rates) {
+    for (auto& rate : row.Rates) {
         result.Iops += rate.Iops;
         result.BytesPerSecond += rate.BytesPerSecond;
     }
@@ -927,21 +927,21 @@ TStringBuf TabletColor(ui32 slot) {
 }
 
 void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersistentBufferMonInfo* pb, const TDDiskMonQuery& query) {
-    const auto color = [&](ui64 id) {
-        const auto it = info.StatsColorSlots.find(id);
+    auto color = [&](ui64 id) {
+        auto it = info.StatsColorSlots.find(id);
         return it == info.StatsColorSlots.end() ? TStringBuf("#d5d8de") : TabletColor(it->second);
     };
-    const auto percent = [](double value, double total) {
+    auto percent = [](double value, double total) {
         if (total <= 0) {
             return TString("-");
         }
-        const double share = std::max(0.0, value / total * 100);
+        double share = std::max(0.0, value / total * 100);
         return share > 0 && share < .1 ? TString("<0.1%") : Sprintf("%.1f%%", share);
     };
-    const ui64 dataChunks = std::max(info.StatsChunks, info.DataChunks);
-    const auto allocation = SpaceAllocation(info, pb, dataChunks);
-    const TString base = "tab=tablets";
-    const auto link = [&query](TStringBuf target, TStringBuf label) {
+    ui64 dataChunks = std::max(info.StatsChunks, info.DataChunks);
+    auto allocation = SpaceAllocation(info, pb, dataChunks);
+    TString base = "tab=tablets";
+    auto link = [&query](TStringBuf target, TStringBuf label) {
         return Link(target, label, query.RefreshRate);
     };
     *out << R"(<style>
@@ -954,11 +954,11 @@ void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersi
 .ddisk-tablet-search{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:24px;}
 .ddisk-tablet-search input[type=text]{max-width:310px;width:100%;}.ddisk-tablet-pages{display:flex;gap:20px;justify-content:flex-end;}
 </style><section class="ddisk-tablet-resources" aria-label="Tablet resource shares">)";
-    const auto bar = [&](TStringBuf kind, TStringBuf title, const auto& shares, double total) {
-        const bool space = kind == "space";
-        const bool iops = kind == "iops";
-        const auto value = [&](const auto& row) {
-            const auto rate = TabletRate(row);
+    auto bar = [&](TStringBuf kind, TStringBuf title, const auto& shares, double total) {
+        bool space = kind == "space";
+        bool iops = kind == "iops";
+        auto value = [&](const auto& row) {
+            auto rate = TabletRate(row);
             return space ? double(row.Chunks) * info.ChunkSize : iops ? rate.Iops : rate.BytesPerSecond;
         };
         if (space) {
@@ -969,7 +969,7 @@ void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersi
             }
             total = allocation->Quota * info.ChunkSize;
         }
-        const TString formatted = space ? Bytes(ui64(total)) : iops ? Sprintf("%.1f ops/s", total) : ByteRate(total);
+        TString formatted = space ? Bytes(ui64(total)) : iops ? Sprintf("%.1f ops/s", total) : ByteRate(total);
         *out << "<div class=\"ddisk-share-head\"><strong>" << title << "</strong>"
             << "<span class=\"ddisk-share-total\">" << formatted << "</span></div>";
         NJson::TJsonValue data(NJson::JSON_MAP);
@@ -981,7 +981,7 @@ void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersi
         data["emptyText"] = space ? "No allocated data chunks" : "No I/O activity";
         data["capacity"] = space ? double(std::max(allocation->Quota, allocation->Allocated)) * info.ChunkSize : total;
         data["segments"] = NJson::TJsonValue(NJson::JSON_ARRAY);
-        const auto segment = [&](TStringBuf key, TStringBuf label, double amount, TStringBuf segmentColor, TString target) {
+        auto segment = [&](TStringBuf key, TStringBuf label, double amount, TStringBuf segmentColor, TString target) {
             NJson::TJsonValue item(NJson::JSON_MAP);
             item["key"] = TString(key);
             item["label"] = TString(label);
@@ -996,20 +996,20 @@ void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersi
             data["segments"].AppendValue(std::move(item));
         };
         double selected = 0;
-        for (const auto& row : shares) {
-            const double amount = value(row);
+        for (auto& row : shares) {
+            double amount = value(row);
             selected += amount;
             if (amount > 0 && total > 0) {
-                const auto id = ToString(row.TabletId);
+                auto id = ToString(row.TabletId);
                 segment(id, id, amount, color(row.TabletId), base + "&searchTabletId=" + id);
             }
         }
-        const double rest = std::max(0.0, (space ? double(dataChunks) * info.ChunkSize : total) - selected);
+        double rest = std::max(0.0, (space ? double(dataChunks) * info.ChunkSize : total) - selected);
         if (rest > total * 1e-12 && total > 0 && (space || info.StatsTablets > shares.size())) {
-            const ui64 otherCount = info.StatsTablets > shares.size() ? info.StatsTablets - shares.size() : 0;
-            const TString label = otherCount ? "Other / " + ToString(otherCount) + " tablets" : TString("Other data");
+            ui64 otherCount = info.StatsTablets > shares.size() ? info.StatsTablets - shares.size() : 0;
+            TString label = otherCount ? "Other / " + ToString(otherCount) + " tablets" : TString("Other data");
             TString target = otherCount ? base + "&other=" + TString(kind) : TString();
-            const auto selectedId = query.SearchTabletId ? query.SearchTabletId : query.StatsSelectedTabletId;
+            auto selectedId = query.SearchTabletId ? query.SearchTabletId : query.StatsSelectedTabletId;
             if (!target.empty() && selectedId) {
                 target += "&highlightTabletId=" + ToString(*selectedId);
             }
@@ -1054,8 +1054,8 @@ void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersi
     *out << "<div class=\"table-responsive\"><table class=\"table table-condensed tablet-stats\"><thead><tr>"
         "<th>Tablet</th><th>IOPS (share)</th><th>Throughput (share)</th><th>Chunks (allocated bytes)</th><th>Share of fair quota</th>"
         "</tr></thead><tbody>";
-    for (const auto& row : info.TabletStats) {
-        const auto rate = TabletRate(row);
+    for (auto& row : info.TabletStats) {
+        auto rate = TabletRate(row);
         *out << "<tr data-tablet-row=\"" << row.TabletId << "\" data-tablet-id=\"" << row.TabletId << "\"><td>"
             << "<span class=\"ddisk-share-swatch\" style=\"background:" << color(row.TabletId) << "\"></span>"
             << link("tab=tablets&tabletId=" + ToString(row.TabletId), ToString(row.TabletId)) << "</td>";
@@ -1087,7 +1087,7 @@ void TabletResources(TStringStream* out, const TDDiskMonInfo& info, const TPersi
 
 void TopTablets(TStringStream* out, const TDDiskMonInfo& info, const TDDiskMonQuery& query) {
     *out << "<div class=\"ddisk-operation-heading\"><h3>Top 10 tablets</h3><div>";
-    for (const auto& [key, title] : std::initializer_list<std::pair<TStringBuf, TStringBuf>>{
+    for (auto& [key, title] : std::initializer_list<std::pair<TStringBuf, TStringBuf>>{
             {"iops", "IOPS"}, {"throughput", "Throughput"}, {"chunks", "Space"}}) {
         *out << "<a class=\"btn btn-default" << (query.StatsSort == key ? " active" : "")
             << "\" href=\"?tab=overview&amp;sort=" << key;
@@ -1098,8 +1098,8 @@ void TopTablets(TStringStream* out, const TDDiskMonInfo& info, const TDDiskMonQu
     }
     *out << "</div></div><div class=\"ddisk-operation-rates table-responsive\">";
     Table(out, {"Tablet", "IOPS", "Throughput", "Allocated space"});
-    for (const auto& row : info.TabletStats) {
-        const auto rate = TabletRate(row);
+    for (auto& row : info.TabletStats) {
+        auto rate = TabletRate(row);
         *out << "<tr><td><a href=\"?tab=tablets&amp;tabletId=" << row.TabletId << "\">" << row.TabletId << "</a></td>";
         Cell(out, Sprintf("%.1f", rate.Iops));
         Cell(out, ByteRate(rate.BytesPerSecond));
@@ -1114,14 +1114,14 @@ void TopTablets(TStringStream* out, const TDDiskMonInfo& info, const TDDiskMonQu
 }
 
 void Tablets(TStringStream* out, const TDDiskMonInfo& info, const TDDiskMonQuery& query) {
-    const auto pageLink = [&query](TStringBuf target, TStringBuf label) {
+    auto pageLink = [&query](TStringBuf target, TStringBuf label) {
         return Link(target, label, query.RefreshRate);
     };
     struct TRow {
         const TDDiskMonTablet* Disk = nullptr;
     };
     std::map<ui64, TRow> rows;
-    for (const auto& t : info.Tablets) {
+    for (auto& t : info.Tablets) {
         if (!query.AfterTabletId || t.TabletId > *query.AfterTabletId) {
             rows[t.TabletId].Disk = &t;
         }
@@ -1130,7 +1130,7 @@ void Tablets(TStringStream* out, const TDDiskMonInfo& info, const TDDiskMonQuery
     Table(out, {"Tablet ID", "Mapped chunks", "Data allocation"});
     ui32 shown = 0;
     ui64 last = 0;
-    for (const auto& [id, row] : rows) {
+    for (auto& [id, row] : rows) {
         if (shown == TDDiskMonQuery::MaxRows) {
             break;
         }
@@ -1155,7 +1155,7 @@ void Tablets(TStringStream* out, const TDDiskMonInfo& info, const TDDiskMonQuery
     if (!shown) {
         *out << "<p>No tablets in this page.</p>";
     }
-    const bool more = rows.size() > shown || info.MoreTablets;
+    bool more = rows.size() > shown || info.MoreTablets;
     if (shown && more) {
         *out << "<p>" << pageLink("tab=tablets&afterTabletId=" + ToString(last), "Next tablets") << "</p>";
     }
@@ -1167,20 +1167,20 @@ void Tablets(TStringStream* out, const TDDiskMonInfo& info, const TDDiskMonQuery
 TString RenderDDiskMonPage(const TDDiskMonInfo& info, const TPersistentBufferMonInfo* pb,
     const TDDiskMonQuery& query, TStringBuf pbError) {
     TStringStream out;
-    const auto pageLink = [&query](TStringBuf target, TStringBuf label) {
+    auto pageLink = [&query](TStringBuf target, TStringBuf label) {
         return Link(target, label, query.RefreshRate);
     };
     if (query.RefreshRate) {
-        const ui64 timeout = std::min<ui64>(ui64(query.RefreshRate) * 1000, 2147483647);
+        ui64 timeout = std::min<ui64>(ui64(query.RefreshRate) * 1000, 2147483647);
         out << "<script>setTimeout(function(){window.location.reload();}," << timeout << ");</script>";
     }
     if (query.TabletId) {
         Tablet(&out, info, query);
         return out.Str();
     }
-    const TString tab = query.Tab == "analytics" ? "tablets" : query.Tab == "tablets" || query.Tab == "space" || query.Tab == "operations" || query.Tab == "diagnostics" ? query.Tab : "overview";
+    TString tab = query.Tab == "analytics" ? "tablets" : query.Tab == "tablets" || query.Tab == "space" || query.Tab == "operations" || query.Tab == "diagnostics" ? query.Tab : "overview";
     out << "<p>Node " << info.NodeId << " / PDisk " << info.PDiskId << " / Slot " << info.SlotId << "</p><ul class=\"nav nav-tabs\">";
-    for (const auto& [key, title] : std::initializer_list<std::pair<TStringBuf, TStringBuf>>{{"overview", "Overview"}, {"tablets", "Tablets"}, {"space", "Space"}, {"operations", "Operations"}, {"diagnostics", "Diagnostics"}}) {
+    for (auto& [key, title] : std::initializer_list<std::pair<TStringBuf, TStringBuf>>{{"overview", "Overview"}, {"tablets", "Tablets"}, {"space", "Space"}, {"operations", "Operations"}, {"diagnostics", "Diagnostics"}}) {
         out << "<li" << (tab == key ? " class=\"active\"" : "") << ">" << pageLink("tab=" + TString(key), title) << "</li>";
     }
     out << "</ul>";
@@ -1231,7 +1231,7 @@ TString RenderDDiskMonPage(const TDDiskMonInfo& info, const TPersistentBufferMon
             << "</span></div><div class=\"ddisk-operation-rates\">";
         Table(&out, {"Operation", "IOPS", "Throughput"});
         for (TStringBuf name : {TStringBuf("Read"), TStringBuf("Write"), TStringBuf("Sync")}) {
-            const auto it = std::find_if(info.Operations.begin(), info.Operations.end(), [name](const auto& op) {
+            auto it = std::find_if(info.Operations.begin(), info.Operations.end(), [name](const auto& op) {
                 return op.Name == name;
             });
             out << "<tr>";

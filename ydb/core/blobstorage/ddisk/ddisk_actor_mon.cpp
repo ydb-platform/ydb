@@ -47,7 +47,7 @@ std::vector<TValue> TakeRows(std::map<TKey, TValue> rows) {
 
 bool ParseQuery(const TCgiParameters& params, TDDiskMonQuery* query) {
     if (params.Has("tab")) {
-        const auto& tab = params.Get("tab");
+        auto& tab = params.Get("tab");
         if (tab != "overview" && tab != "tablets" && tab != "space"
                 && tab != "operations" && tab != "diagnostics" && tab != "analytics") {
             return false;
@@ -193,7 +193,7 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
             return;
         }
         auto* registry = GetInMemoryMetrics();
-        const auto memories = Histories();
+        auto memories = Histories();
         for (size_t i = 0; i < WaitingMemory.size(); ++i) {
             auto* memory = memories[i];
             if (!memory) {
@@ -232,7 +232,7 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
         Info.StatsChunks = ev->Get()->TotalChunks;
         Info.StatsIops = ev->Get()->TotalIops;
         Info.StatsBytesPerSecond = ev->Get()->TotalBytesPerSecond;
-        for (const auto& row : ev->Get()->Tablets) {
+        for (auto& row : ev->Get()->Tablets) {
             TDDiskMonTabletStats value;
             value.TabletId = row.TabletId;
             value.Chunks = row.DataMappedChunks;
@@ -267,9 +267,9 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
                         return;
                     }
                     // Include a predecessor to calculate the first visible rate.
-                    const auto begin = Info.CollectedAt - TDuration::Minutes(5) - TDuration::Seconds(2);
-                    for (const auto& record : TOperationMetricsFrontend::ReadRecords(line, begin, Info.CollectedAt)) {
-                        const auto values = ReadOperationMetricValues(record.Value, std::make_index_sequence<11>{});
+                    auto begin = Info.CollectedAt - TDuration::Minutes(5) - TDuration::Seconds(2);
+                    for (auto&& record : TOperationMetricsFrontend::ReadRecords(line, begin, Info.CollectedAt)) {
+                        auto values = ReadOperationMetricValues(record.Value, std::make_index_sequence<11>{});
                         TDDiskMonCounterSample sample;
                         sample.Timestamp = record.Timestamp;
                         sample.SampledAt = TMonotonic::MicroSeconds(values[10]);
@@ -295,20 +295,20 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
                     return;
                 }
                 // Keep the last sample in each second. Group fields share a timestamp.
-                const auto append = [](TDDiskMonMemory* history, TInstant timestamp, ui64 value) {
+                auto append = [](TDDiskMonMemory* history, TInstant timestamp, ui64 value) {
                     if (!history->Samples.empty() && history->Samples.back().Timestamp.Seconds() == timestamp.Seconds()) {
                         history->Samples.back() = {timestamp, value};
                     } else {
                         history->Samples.push_back({timestamp, value});
                     }
                 };
-                const auto begin = Info.CollectedAt - TDuration::Minutes(5);
+                auto begin = Info.CollectedAt - TDuration::Minutes(5);
                 if (ev->Cookie == 2) {
-                    for (const auto& record : line.ReadRecordsAsInRange<ui64>(begin, Info.CollectedAt)) {
+                    for (auto&& record : line.ReadRecordsAsInRange<ui64>(begin, Info.CollectedAt)) {
                         append(&memory, record.Timestamp, record.Value);
                     }
                 } else {
-                    for (const auto& record : TSpaceMetricsFrontend::ReadRecords(line, begin, Info.CollectedAt)) {
+                    for (auto&& record : TSpaceMetricsFrontend::ReadRecords(line, begin, Info.CollectedAt)) {
                         append(&Info.SpaceHistory[0], record.Timestamp, record.Value.Get<TSpaceMetrics::TData>());
                         append(&Info.SpaceHistory[1], record.Timestamp, record.Value.Get<TSpaceMetrics::TChecksums>());
                         append(&Info.SpaceHistory[2], record.Timestamp, record.Value.Get<TSpaceMetrics::TPersistentBuffer>());
@@ -345,7 +345,7 @@ class TDDiskMonRequestActor : public TActorBootstrapped<TDDiskMonRequestActor> {
         if (WaitingStats) {
             Info.StatsError = "Tablet statistics unavailable: request timed out";
         }
-        const auto histories = Histories();
+        auto histories = Histories();
         for (size_t i = 0; i < histories.size(); ++i) {
             if (histories[i] && WaitingMemory[i ? 1 : 0]) {
                 histories[i]->Error = "History request timed out";
@@ -406,7 +406,7 @@ void TDDiskActor::RegisterMonPage() {
     }
     auto* actorsPage = mon->RegisterIndexPage("actors", "Actors");
     auto* ddisksPage = actorsPage->RegisterIndexPage("ddisks", "DDisks");
-    const TString path = Sprintf("ddisk_p%09" PRIu32 "_s%09" PRIu32,
+    TString path = Sprintf("ddisk_p%09" PRIu32 "_s%09" PRIu32,
         BaseInfo.PDiskId, BaseInfo.VDiskSlotId);
     mon->RegisterActorPage(ddisksPage, path, TStringBuilder() << "DDisk " << DDiskId, false,
         TActivationContext::ActorSystem(), SelfId());
@@ -484,11 +484,11 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
     info.PendingAllocation = ChunkManager.GetPendingAllocationCount();
     // Summary and diagnostics use counters. Only tablet details need individual chunks.
     if (query.TabletId) {
-        const ui64 id = *query.TabletId;
-        if (const auto it = Tablets.find(id); it != Tablets.end()) {
+        ui64 id = *query.TabletId;
+        if (auto it = Tablets.find(id); it != Tablets.end()) {
             info.Tablets.push_back({id, it->second.Stats.Chunks});
             std::map<ui64, TDDiskMonChunk> chunks;
-            for (const auto& [vchunk, ref] : it->second.ChunkRefs) {
+            for (auto& [vchunk, ref] : it->second.ChunkRefs) {
                 if (query.AfterVChunk && vchunk <= *query.AfterVChunk) {
                     continue;
                 }
@@ -498,7 +498,7 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
                 chunk.Pins = ref.ChunkRefPins;
                 chunk.PendingAllocation = ref.AllocationPending;
                 if (IntegrityManager) {
-                    if (const auto* extent = IntegrityManager->FindExtentRef({id, vchunk})) {
+                    if (auto* extent = IntegrityManager->FindExtentRef({id, vchunk})) {
                         chunk.IntegrityChunk = extent->IntegrityChunkIdx;
                         chunk.IntegritySlot = extent->ExtentSlot;
                     }
@@ -508,7 +508,7 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
             info.Chunks = TakeRows(std::move(chunks));
         }
         std::map<ui32, TDDiskMonConnection> connections;
-        for (const auto& connection : Connections) {
+        for (auto& connection : Connections) {
             if (!connection.Active || connection.TabletId != id) {
                 continue;
             }
@@ -525,13 +525,13 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
     } else if (query.Tab == "tablets") {
         // Local fallback when there is no stats actor. Do not walk ChunkRefs here.
         std::map<ui64, TDDiskMonTablet> tablets;
-        for (const auto& [id, state] : Tablets) {
+        for (auto& [id, state] : Tablets) {
             if (!query.AfterTabletId || id > *query.AfterTabletId) {
                 AddRow(&tablets, id, TDDiskMonTablet{id, state.Stats.Chunks}, &info.MoreTablets);
             }
         }
-        for (const auto& connection : Connections) {
-            const auto id = connection.TabletId;
+        for (auto& connection : Connections) {
+            auto id = connection.TabletId;
             if (connection.Active && !Tablets.contains(id) && (!query.AfterTabletId || id > *query.AfterTabletId)) {
                 AddRow(&tablets, id, TDDiskMonTablet{id}, &info.MoreTablets);
             }
@@ -557,7 +557,7 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
     }
     LIST_COUNTERS_INTERFACE_OPS(MON_OPERATION)
 #undef MON_OPERATION
-    const auto now = TActivationContext::Monotonic();
+    auto now = TActivationContext::Monotonic();
     if (!Stopping && MonRateWindow && now >= MonRateSampledAt && now - MonRateSampledAt <= 2 * MonRatePeriod) {
         info.RateWindowSeconds = MonRateWindow.SecondsFloat();
         for (auto& operation : info.Operations) {

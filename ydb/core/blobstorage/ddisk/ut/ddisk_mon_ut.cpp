@@ -7,8 +7,8 @@
 
 namespace NKikimr::NDDisk {
 ui64 SpaceValue(const TString& html, TStringBuf label) {
-    const auto bar = ComponentData(html, "data-allocation");
-    for (const auto& segment : bar["segments"].GetArraySafe()) {
+    auto bar = ComponentData(html, "data-allocation");
+    for (auto& segment : bar["segments"].GetArraySafe()) {
         if (segment["label"].GetString() == label) {
             return segment["value"].GetUInteger();
         }
@@ -43,12 +43,12 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         query.RefreshRate = 1;
         query.SearchTabletId = 11;
         auto html = RenderDDiskMonPage(info, &pb, query, {});
-        const auto bar = ComponentData(html, "data-allocation", 2);
+        auto bar = ComponentData(html, "data-allocation", 2);
         UNIT_ASSERT_VALUES_EQUAL(bar["capacity"].GetDouble(), 102400);
-        const auto& segments = bar["segments"].GetArraySafe();
+        auto& segments = bar["segments"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(segments.size(), 6);
-        const std::array<TStringBuf, 6> labels = {"11", "Other / 1 tablets", "Checksums", "PersistentBuffer", "Empty reserve", "Unallocated share"};
-        const std::array<ui64, 6> chunks = {10, 10, 1, 5, 4, 70};
+        std::array<TStringBuf, 6> labels = {"11", "Other / 1 tablets", "Checksums", "PersistentBuffer", "Empty reserve", "Unallocated share"};
+        std::array<ui64, 6> chunks = {10, 10, 1, 5, 4, 70};
         for (size_t i = 0; i < labels.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL(segments[i]["label"].GetString(), labels[i]);
             UNIT_ASSERT_VALUES_EQUAL(segments[i]["value"].GetDouble(), chunks[i] * info.ChunkSize);
@@ -57,16 +57,16 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
             UNIT_ASSERT(!segments[i].Has("href"));
         }
         info.StatsTablets = 1;
-        const auto otherData = ComponentData(RenderDDiskMonPage(info, &pb, query, {}), "data-allocation", 2);
+        auto otherData = ComponentData(RenderDDiskMonPage(info, &pb, query, {}), "data-allocation", 2);
         UNIT_ASSERT(!otherData["segments"].GetArraySafe()[1].Has("href"));
         UNIT_ASSERT(html.Contains("<th>Share of fair quota</th>"));
         UNIT_ASSERT(html.Contains("<td>10.0%</td>"));
         UNIT_ASSERT(!html.Contains("Reserve shortfall"));
         pb.PDiskSpace->FreeChunks = 40;
-        const auto limited = ComponentData(RenderDDiskMonPage(info, &pb, query, {}), "data-allocation", 2);
+        auto limited = ComponentData(RenderDDiskMonPage(info, &pb, query, {}), "data-allocation", 2);
         UNIT_ASSERT_VALUES_EQUAL(limited["segments"].GetArraySafe().back()["value"].GetDouble(), 30 * info.ChunkSize);
         UNIT_ASSERT_VALUES_EQUAL(limited["segments"].GetArraySafe().back()["pattern"].GetString(), "striped");
-        const auto unavailable = RenderDDiskMonPage(info, nullptr, query, {});
+        auto unavailable = RenderDDiskMonPage(info, nullptr, query, {});
         UNIT_ASSERT(unavailable.Contains("Fair share unavailable"));
         UNIT_ASSERT(!unavailable.Contains("<td>50.0%</td>"));
         UNIT_ASSERT(unavailable.Contains("<td>-</td>"));
@@ -116,7 +116,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         samples[4].SampledAt = samples[3].SampledAt;
         samples[5].SampledAt = samples[4].SampledAt + TDuration::Seconds(1);
         samples[5].Counters = samples[4].Counters;
-        const auto history = CalculateDDiskMonRateHistory(samples);
+        auto history = CalculateDDiskMonRateHistory(samples);
         UNIT_ASSERT(!history[0].Rates[0]);
         UNIT_ASSERT_VALUES_EQUAL(history[1].Rates[0]->Iops, 2);
         UNIT_ASSERT_VALUES_EQUAL(history[1].Rates[0]->BytesPerSecond, 200);
@@ -142,7 +142,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         UNIT_ASSERT(html.Contains("DDisk requests per second"));
         UNIT_ASSERT(!html.Contains("PersistentBuffer interface operations"));
         UNIT_ASSERT(html.Contains("Shared DirectIO"));
-        const auto io = ComponentData(html, "data-chart", 2);
+        auto io = ComponentData(html, "data-chart", 2);
         UNIT_ASSERT_VALUES_EQUAL(io["series"][0]["points"][0]["value"].GetDouble(), 65536);
         UNIT_ASSERT(!html.Contains("PB timeout"));
     }
@@ -162,8 +162,8 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         TDDiskMonQuery query;
         query.Tab = "operations";
         auto html = RenderDDiskMonPage(info, nullptr, query, {});
-        const auto data = ComponentData(html, "data-chart");
-        const auto& points = data["series"][0]["points"].GetArraySafe();
+        auto data = ComponentData(html, "data-chart");
+        auto& points = data["series"][0]["points"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(points.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(points[0]["value"].GetDouble(), 8);
         UNIT_ASSERT(points[1]["value"].IsNull());
@@ -186,10 +186,10 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         info.Operations.push_back(read);
         TDDiskMonQuery query;
         query.Tab = "operations";
-        const auto html = RenderDDiskMonPage(info, nullptr, query, {});
-        const auto start = html.find("ddisk-operation-table\">");
+        auto html = RenderDDiskMonPage(info, nullptr, query, {});
+        auto start = html.find("ddisk-operation-table\">");
         UNIT_ASSERT(start != TString::npos);
-        const auto table = html.substr(start, html.find("</table>", start) - start);
+        auto table = html.substr(start, html.find("</table>", start) - start);
         UNIT_ASSERT(table.Contains("<th>Transferred total</th><th>In flight now</th>"));
         UNIT_ASSERT(table.Contains("<td>2 <span class=\"text-muted\">(8.00 KiB)</span></td>"));
         UNIT_ASSERT(table.Contains("<th>Last IOPS</th><th>Last throughput</th>"));
@@ -213,8 +213,8 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         info.Memory.Samples = {{TInstant::Seconds(590), 1ull << 20}, {TInstant::Seconds(592), 2ull << 20}};
         pb.Memory.Samples = {{TInstant::Seconds(593), 0}};
         html = RenderDDiskMonPage(info, &pb, query, {});
-        const auto memory = ComponentData(html, "data-chart", 1);
-        const auto& points = memory["series"][0]["points"].GetArraySafe();
+        auto memory = ComponentData(html, "data-chart", 1);
+        auto& points = memory["series"][0]["points"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(points.size(), 3);
         UNIT_ASSERT(points[1]["value"].IsNull());
         UNIT_ASSERT(html.Contains("DDisk checksum cache (estimated)"));
@@ -251,11 +251,11 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         }
         info.SpaceHistory[0].Samples.push_back({TInstant::Seconds(596), 1ull << 20}); // incomplete
         html = RenderDDiskMonPage(info, &pb, query, {});
-        const auto data = ComponentData(html, "data-chart");
-        const auto& series = data["series"].GetArraySafe();
+        auto data = ComponentData(html, "data-chart");
+        auto& series = data["series"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(series.size(), 4);
         UNIT_ASSERT_VALUES_EQUAL(data["settings"]["type"].GetString(), "area");
-        const auto& points = series[0]["points"].GetArraySafe();
+        auto& points = series[0]["points"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(points[0]["time"].GetUInteger(), 590000);
         UNIT_ASSERT_VALUES_EQUAL(points[0]["value"].GetDouble(), 1ull << 20);
         UNIT_ASSERT(points[1]["value"].IsNull());
@@ -288,9 +288,9 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         }
         TDDiskMonQuery query;
         query.Tab = "space";
-        const auto html = RenderDDiskMonPage(info, nullptr, query, {});
-        const auto space = ComponentData(html, "data-chart");
-        const auto memory = ComponentData(html, "data-chart", 1);
+        auto html = RenderDDiskMonPage(info, nullptr, query, {});
+        auto space = ComponentData(html, "data-chart");
+        auto memory = ComponentData(html, "data-chart", 1);
         UNIT_ASSERT(space["series"][0]["step"].GetBoolean());
         UNIT_ASSERT(!memory["series"][0]["step"].GetBoolean());
         UNIT_ASSERT_VALUES_EQUAL(space["series"][0]["points"][1]["value"].GetDouble(), 0);
@@ -307,27 +307,27 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
             {TInstant::Seconds(592) + TDuration::MilliSeconds(150), 1ull << 20}};
         TDDiskMonQuery query;
         query.Tab = "space";
-        const auto html = RenderDDiskMonPage(info, nullptr, query, {});
-        const auto memory = ComponentData(html, "data-chart", 1);
-        const auto& points = memory["series"][0]["points"].GetArraySafe();
+        auto html = RenderDDiskMonPage(info, nullptr, query, {});
+        auto memory = ComponentData(html, "data-chart", 1);
+        auto& points = memory["series"][0]["points"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(points.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(points[1]["time"].GetUInteger(), 591200);
         UNIT_ASSERT_VALUES_EQUAL(points[2]["time"].GetUInteger(), 592150);
     }
 
     Y_UNIT_TEST(RatesUseMeasuredIntervalAndRejectCounterReset) {
-        const auto rate = CalculateDDiskMonRate(10, 100, 25, 1124, TDuration::Seconds(5));
+        auto rate = CalculateDDiskMonRate(10, 100, 25, 1124, TDuration::Seconds(5));
         UNIT_ASSERT(rate);
         UNIT_ASSERT_DOUBLES_EQUAL(rate->Iops, 3.0, 1e-9);
         UNIT_ASSERT_DOUBLES_EQUAL(rate->BytesPerSecond, 204.8, 1e-9);
-        const auto idle = CalculateDDiskMonRate(25, 1124, 25, 1124, TDuration::Seconds(7));
+        auto idle = CalculateDDiskMonRate(25, 1124, 25, 1124, TDuration::Seconds(7));
         UNIT_ASSERT(idle);
         UNIT_ASSERT_VALUES_EQUAL(idle->Iops, 0);
         UNIT_ASSERT_VALUES_EQUAL(idle->BytesPerSecond, 0);
         UNIT_ASSERT(!CalculateDDiskMonRate(10, 100, 9, 100, TDuration::Seconds(5)));
         UNIT_ASSERT(!CalculateDDiskMonRate(10, 100, 10, 99, TDuration::Seconds(5)));
         UNIT_ASSERT(!CalculateDDiskMonRate(10, 100, 25, 1124, TDuration::Zero()));
-        const auto delayed = CalculateDDiskMonRate(10, 100, 25, 1124, TDuration::Seconds(10));
+        auto delayed = CalculateDDiskMonRate(10, 100, 25, 1124, TDuration::Seconds(10));
         UNIT_ASSERT_DOUBLES_EQUAL(delayed->Iops, 1.5, 1e-9);
     }
 
@@ -444,7 +444,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         query.TabletId = 11;
         query.AfterTabletId = 10;
         query.RefreshRate = 5;
-        const auto html = RenderDDiskMonPage(info, &pb, query, {});
+        auto html = RenderDDiskMonPage(info, &pb, query, {});
         UNIT_ASSERT(html.Contains("selected-session"));
         UNIT_ASSERT(!html.Contains("other-session"));
         UNIT_ASSERT(html.Contains("<h2>Tablet 11</h2>"));
@@ -478,7 +478,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         query.Tab = "tablets";
         query.TabletId = 19;
         query.DirectBlockGroupIndex = 7;
-        const auto html = RenderDDiskMonPage(info, &pb, query, {});
+        auto html = RenderDDiskMonPage(info, &pb, query, {});
         UNIT_ASSERT(!html.Contains("removing &lt;pending&gt;"));
         UNIT_ASSERT(!html.Contains("<dt>Barrier generation</dt><dd>0</dd>"));
         UNIT_ASSERT(!html.Contains("<dt>Barrier LSN</dt><dd>0</dd>"));
@@ -492,7 +492,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         info.DataChunks = 128;
         TDDiskMonQuery query;
         query.Tab = "space";
-        const auto html = RenderDDiskMonPage(info, nullptr, query, "timeout");
+        auto html = RenderDDiskMonPage(info, nullptr, query, "timeout");
         UNIT_ASSERT(html.Contains("Shared space unavailable: timeout"));
         UNIT_ASSERT(html.Contains("<td>PersistentBuffer</td><td>unknown</td><td>unknown</td>"));
         UNIT_ASSERT(html.Contains("<td>Classified total</td><td>unknown</td><td>unknown</td>"));
@@ -504,7 +504,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         TDDiskMonInfo info;
         TDDiskMonQuery query;
         query.RefreshRate = 4294967295u;
-        const auto html = RenderDDiskMonPage(info, nullptr, query, {});
+        auto html = RenderDDiskMonPage(info, nullptr, query, {});
         UNIT_ASSERT(html.Contains("},2147483647);</script>"));
         UNIT_ASSERT(html.Contains("tab=operations&amp;refreshRate=4294967295"));
     }
@@ -602,9 +602,9 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         pb.Registrations.push_back(registration);
         TDDiskMonQuery query;
         query.TabletId = 11;
-        for (const auto oldIndex : {std::optional<ui32>{}, std::optional<ui32>{7}}) {
+        for (auto oldIndex : {std::optional<ui32>{}, std::optional<ui32>{7}}) {
             query.DirectBlockGroupIndex = oldIndex;
-            const auto html = RenderDDiskMonPage(info, &pb, query, {});
+            auto html = RenderDDiskMonPage(info, &pb, query, {});
             UNIT_ASSERT(!html.Contains("&amp;dbgIndex="));
             UNIT_ASSERT(!html.Contains("<h2>DBG "));
             UNIT_ASSERT(html.Contains("<th>Node</th>"));
@@ -635,7 +635,7 @@ Y_UNIT_TEST_SUITE(TDDiskMonRenderer) {
         TDDiskMonQuery query;
         query.TabletId = 11;
         query.VChunk = 0; // Old nested-page links still open the tablet.
-        const auto html = RenderDDiskMonPage(info, nullptr, query, {});
+        auto html = RenderDDiskMonPage(info, nullptr, query, {});
         UNIT_ASSERT(!html.Contains("&amp;vChunk="));
         UNIT_ASSERT(!html.Contains("<h2>Virtual chunk"));
         UNIT_ASSERT(html.Contains("<th>Checksum chunk</th>"));

@@ -36,6 +36,7 @@ PEERDIR(
     library/cpp/yson
     library/cpp/yson/node
     yql/essentials/public/langver
+    yql/essentials/public/escaping
     yql/essentials/public/udf
     yql/essentials/utils
     yql/essentials/core/issue
@@ -48,7 +49,6 @@ PEERDIR_FROM_POLICY(
     ALLOW
     statbox/qb3/ast_builder
     statbox/qb4/udfs/enum_based
-    statbox/uv
     classifieds/vsdwh/tools/ci/jobs/yql_udf/parser
     logos/projects/ads/mldwh/querygen
     toloka/analytics/programs/yql_parser

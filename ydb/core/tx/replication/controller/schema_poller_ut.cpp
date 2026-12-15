@@ -81,6 +81,7 @@ struct TProxyState {
     THashMap<TString, TString> BumpOnList; // listing this dir moves the version of that database
     THashMap<TString, std::pair<TString, std::pair<ui64, ui64>>> SwitchOnList; // listing this dir recreates that path
     THashMap<TString, std::pair<ui64, ui64>> ListedSelf; // a listing served by another database: its self entry
+    THashMap<TString, TDeque<std::pair<ui64, ui64>>> DescribedAs; // a path's describes in turn, then CreatedAt
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
     THashSet<TString> ListedOnce; // full paths gone from their directory after its first listing
@@ -150,7 +151,11 @@ class TMockProxy: public TActor<TMockProxy> {
             return Reply<TEvYdbProxy::TEvDescribePathResponse>(ev, TProxyState::Status(*status),
                 NYdb::NScheme::TSchemeEntry());
         }
-        const auto createdAt = State->CreatedAt.Value(path, std::make_pair<ui64, ui64>(1, 1));
+        auto createdAt = State->CreatedAt.Value(path, std::make_pair<ui64, ui64>(1, 1));
+        if (auto* next = State->DescribedAs.FindPtr(path); next && !next->empty()) {
+            createdAt = next->front();
+            next->pop_front();
+        }
         auto entry = Entry(path, State->Paths.at(path), createdAt.first, createdAt.second);
         if (const auto* version = State->Versions.FindPtr(path)) {
             entry.Version = *version;
@@ -1056,6 +1061,90 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             result = f.Run(std::move(request));
             UNIT_ASSERT_C(result->Success, result->Error);
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root"), 1);
+        }
+    }
+
+    // A answers the database describe and its recheck; B, a tenant, the root describe and listing at the same path.
+    Y_UNIT_TEST(DatabaseScopeRootWithoutStepIsMismatch) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->CreatedAt["/Root"] = {100, 1};
+        f.State->DescribedAs["/Root"] = {{100, 1}, {0, 1}};
+        f.State->ListedSelf["/Root"] = {0, 1};
+        f.State->Dirs["/Root"] = {Entry("t", EType::Table, 1, 9)};
+        f.State->Tables["/Root/t"] = TableProto(false);
+        auto request = f.Request({{"/Root/t", "5"}});
+        request.Roots = {{"/Root", "/Dst"}};
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT(!result->Success);
+        UNIT_ASSERT(result->SourceMismatch);
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root /Root is not the described database: /Root was created at 100:1, now at unknown");
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root"), 0);
+    }
+
+    // The ancestor listing of an inner root records A's /Root/a before the outer root's describe comes from B.
+    Y_UNIT_TEST(OverlappingRootsCompareDescribedIdentity) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->CreatedAt["/Root"] = {100, 1};
+        f.State->Paths["/Root/a"] = EType::Directory;
+        f.State->CreatedAt["/Root/a"] = {200, 5}; // B's describe
+        f.State->ListedSelf["/Root/a"] = {100, 5};
+        f.State->Dirs["/Root"] = {Entry("a", EType::Directory, 100, 5)};
+        f.State->Dirs["/Root/a"] = {Entry("b", EType::Directory, 100, 6)};
+        f.State->Paths["/Root/a/b"] = EType::Directory;
+        f.State->CreatedAt["/Root/a/b"] = {100, 6};
+        f.State->Dirs["/Root/a/b"] = {};
+        f.State->Errors["path:/Root/a"] = {NYdb::EStatus::UNAVAILABLE}; // the outer describe answers after the listings
+        auto request = f.Request();
+        request.Roots = {{"/Root/a/b", "/Dst/b"}, {"/Root/a", "/Dst/a"}};
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT(!result->Success);
+        UNIT_ASSERT(result->SourceMismatch);
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source directory /Root/a answered as created at 100:5 and at 200:5");
+        UNIT_ASSERT(result->SourceRootIdentities.empty());
+    }
+
+    // Sibling roots share one listing of their parent and are each checked against it.
+    Y_UNIT_TEST(SiblingRootsShareAncestorListing) {
+        auto setup = [](TFixture& f) {
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {100, 1};
+            for (const auto* name : {"a", "b", "c"}) {
+                const auto path = TString("/Root/") + name;
+                f.State->Paths[path] = EType::Directory;
+                f.State->CreatedAt[path] = {100, 10 + ui64(name[0] - 'a')};
+                f.State->Dirs[path] = {};
+            }
+        };
+        auto request = [](TFixture& f) {
+            auto request = f.Request();
+            request.Roots = {{"/Root/a", "/Dst/a"}, {"/Root/b", "/Dst/b"}, {"/Root/c", "/Dst/c"}};
+            return request;
+        };
+        {
+            TFixture f;
+            setup(f);
+            auto result = f.Run(request(f));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->SourceRootIdentities.Value("/Root/c", ""), "100:12");
+        }
+        {
+            // B describes c: the shared listing still checks it.
+            TFixture f;
+            setup(f);
+            f.State->CreatedAt["/Root/c"] = {200, 12};
+            f.State->ListedSelf["/Root/c"] = {200, 12};
+            f.State->Dirs["/Root"] = {Entry("a", EType::Directory, 100, 10), Entry("b", EType::Directory, 100, 11),
+                Entry("c", EType::Directory, 100, 12)};
+            auto result = f.Run(request(f));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT(result->SourceMismatch);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root /Root/c is not in the described database: described at 200:12, listed at 100:12");
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/c"), 0);
         }
     }
 

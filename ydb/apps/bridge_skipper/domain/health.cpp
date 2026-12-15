@@ -448,8 +448,13 @@ THealthEvaluation EvaluatePiles(
             clean &= !part && !reply->Classification.Truncated;
             newestBsc = std::max(newestBsc, reply->SentAt);
         }
-        // Cached replies from the previous BSC placement can still establish a
-        // negative verdict, but cannot seed or advance the new clean window.
+        if (!clean && (!bsc.empty() || !fallback.empty())) {
+            state.CleanEvidenceFrom[pile] = now;
+        }
+        // Cached replies can still establish a negative verdict, but starting
+        // or advancing a clean window needs evidence from after its reset.
+        const auto cleanFrom = state.CleanEvidenceFrom.find(pile);
+        clean &= cleanFrom == state.CleanEvidenceFrom.end() || newestBsc >= cleanFrom->second;
         clean &= !state.RolesChangedAt || newestBsc >= *state.RolesChangedAt;
         if (clean) {
             keptPiles.insert(pile);
@@ -504,6 +509,9 @@ THealthEvaluation EvaluatePiles(
                 : clean ? "BSC cleanliness warm-up is incomplete" : "No conclusive BSC or connectivity verdict");
         }
     }
+    std::erase_if(state.CleanEvidenceFrom, [&](const auto& entry) {
+        return !view.Piles.contains(entry.first);
+    });
     for (auto it = state.CleanSince.begin(); it != state.CleanSince.end();) {
         if (!keptPiles.contains(it->first)) {
             it = state.CleanSince.erase(it);

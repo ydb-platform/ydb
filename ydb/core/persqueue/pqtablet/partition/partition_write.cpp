@@ -343,7 +343,7 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
             // Still take Max / keep newer LastSchemaChange if that invariant ever breaks.
             const ui64 registerSeqNo = Max(seqNo, sit->second.SeqNo);
             auto scInfo = SelectSchemaChangeForAck(
-                TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data, seqNo},
+                TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data},
                 sit->second.LastSchemaChange);
             // Keep the source's last data offset: schema changes do not advance the log.
             SourceIdStorage.RegisterSourceId(s, sit->second.Updated(
@@ -430,11 +430,11 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                     if (*scVersion > *scCommittedForDecision) {
                         // Persist LastSchemaChange without bumping SeqNo until the write is actually ACKed.
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data, seqNo}));
+                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, seqNo));
                     } else {
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
                             seqNo, offset, CurrentTimestamp,
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data, seqNo}, producerEpoch));
+                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, producerEpoch));
                     }
                 } else {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
@@ -1555,7 +1555,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
             {"scVersion", *scVersion}
         );
 
-        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data, p.Msg.SeqNo});
+        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data}, p.Msg.SeqNo);
 
         return true;
     }

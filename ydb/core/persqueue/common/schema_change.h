@@ -14,7 +14,6 @@ namespace NKikimr::NPQ {
 struct TSchemaChangeInfo {
     TRowVersion Version;
     TString Data;
-    ui64 SeqNo = 0;
 
     static TSchemaChangeInfo Parse(const NKikimrPQ::TSchemaChangeInfo& proto);
     void Serialize(NKikimrPQ::TSchemaChangeInfo& proto) const;

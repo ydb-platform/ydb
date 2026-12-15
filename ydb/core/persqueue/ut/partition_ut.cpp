@@ -2790,7 +2790,7 @@ NKikimrPQ::TMessageGroupInfo MakeExplicitMessageGroup(const TRowVersion& schemaC
     schemaChange.SetStep(schemaChangeVersion.Step);
     schemaChange.SetTxId(schemaChangeVersion.TxId);
     schemaChange.SetData("schema change");
-    schemaChange.SetSeqNo(schemaChangeSeqNo);
+    group.SetLastSchemaChangeSeqNo(schemaChangeSeqNo);
     return group;
 }
 
@@ -3797,7 +3797,7 @@ Y_UNIT_TEST_F(ShouldFailDeferredSchemaChangeWriteWhenPartitionBecomesInactive, T
     UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(1)));
 }
 
-Y_UNIT_TEST_F(ShouldPersistSeqNoInLastSchemaChangeWhenSchemaChangeWriteIsDeferred, TPartitionFixture)
+Y_UNIT_TEST_F(ShouldPersistLastSchemaChangeSeqNoWhenSchemaChangeWriteIsDeferred, TPartitionFixture)
 {
     // given
     CreatePartition();
@@ -3811,7 +3811,7 @@ Y_UNIT_TEST_F(ShouldPersistSeqNoInLastSchemaChangeWhenSchemaChangeWriteIsDeferre
     auto write = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
     UNIT_ASSERT(write);
     const auto ds1 = GetWrittenMessageGroup(*write, "ds1");
-    UNIT_ASSERT_VALUES_EQUAL(ds1.GetLastSchemaChange().GetSeqNo(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(ds1.GetLastSchemaChangeSeqNo(), 5);
     UNIT_ASSERT_VALUES_EQUAL(ds1.GetSeqNo(), 0);
 }
 

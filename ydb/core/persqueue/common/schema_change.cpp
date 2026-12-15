@@ -8,7 +8,6 @@ TSchemaChangeInfo TSchemaChangeInfo::Parse(const NKikimrPQ::TSchemaChangeInfo& p
     return TSchemaChangeInfo{
         .Version = TRowVersion(proto.GetStep(), proto.GetTxId()),
         .Data = proto.GetData(),
-        .SeqNo = proto.GetSeqNo(),
     };
 }
 
@@ -16,7 +15,6 @@ void TSchemaChangeInfo::Serialize(NKikimrPQ::TSchemaChangeInfo& proto) const {
     proto.SetStep(Version.Step);
     proto.SetTxId(Version.TxId);
     proto.SetData(Data);
-    proto.SetSeqNo(SeqNo);
 }
 
 }

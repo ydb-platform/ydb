@@ -178,13 +178,15 @@ TSourceIdInfo TSourceIdInfo::Updated(ui64 seqNo, ui64 offset, TInstant writeTs, 
 TSourceIdInfo TSourceIdInfo::Updated(ui64 seqNo, ui64 offset, TInstant writeTs, TSchemaChangeInfo&& schemaChange, TMaybe<i16> producerEpoch) const {
     auto copy = Updated(seqNo, offset, writeTs, producerEpoch);
     copy.LastSchemaChange = std::move(schemaChange);
+    copy.LastSchemaChangeSeqNo = seqNo;
 
     return copy;
 }
 
-TSourceIdInfo TSourceIdInfo::Updated(TSchemaChangeInfo&& schemaChange) const {
+TSourceIdInfo TSourceIdInfo::Updated(TSchemaChangeInfo&& schemaChange, ui64 schemaChangeSeqNo) const {
     auto copy = *this;
     copy.LastSchemaChange = std::move(schemaChange);
+    copy.LastSchemaChangeSeqNo = schemaChangeSeqNo;
 
     return copy;
 }
@@ -247,6 +249,7 @@ TSourceIdInfo TSourceIdInfo::Parse(const NKikimrPQ::TMessageGroupInfo& proto) {
     }
     if (proto.HasLastSchemaChange()) {
         result.LastSchemaChange = TSchemaChangeInfo::Parse(proto.GetLastSchemaChange());
+        result.LastSchemaChangeSeqNo = proto.GetLastSchemaChangeSeqNo();
     }
 
     return result;
@@ -273,6 +276,7 @@ void TSourceIdInfo::Serialize(NKikimrPQ::TMessageGroupInfo& proto) const {
     }
     if (LastSchemaChange) {
         LastSchemaChange->Serialize(*proto.MutableLastSchemaChange());
+        proto.SetLastSchemaChangeSeqNo(LastSchemaChangeSeqNo);
     }
 }
 
@@ -535,7 +539,7 @@ void TSourceIdStorage::AdvanceSeqNoToReleasedSchemaChanges(const TRowVersion& re
 
             auto& info = jt->second;
             if (info.LastSchemaChange && info.LastSchemaChange->Version <= released) {
-                info.SeqNo = Max(info.SeqNo, info.LastSchemaChange->SeqNo);
+                info.SeqNo = Max(info.SeqNo, info.LastSchemaChangeSeqNo);
             }
         }
     }

@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -532,15 +533,14 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         PathNormalizer = AppData(ctx)->GetPathNormalizer();
-        PeepholeEnabled = AppData(ctx)->FeatureFlags.GetEnableKqpPeepholeCache();
-        ConfigurePeepholeCache(false);
+        HandleFeatureFlagsChanged();
+        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("KQP peephole cache"));
 
         QueryReplayBackend.Reset(CreateQueryReplayBackend(TableServiceConfig, Counters, QueryReplayFactory));
         ui32 tableServiceConfigKind = (ui32) NKikimrConsole::TConfigItem::TableServiceConfigItem;
         Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
              new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(
-                 {tableServiceConfigKind, NKikimrConsole::TConfigItem::ResourcePathPrefixMappingItem,
-                  NKikimrConsole::TConfigItem::FeatureFlagsItem}),
+                 {tableServiceConfigKind, NKikimrConsole::TConfigItem::ResourcePathPrefixMappingItem}),
              IEventHandle::FlagTrackDelivery);
 
         Become(&TKqpCompileService::MainState);
@@ -572,6 +572,7 @@ private:
 
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
             HFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
+            sFunc(TEvFeatureFlags::TEvChanged, HandleFeatureFlagsChanged);
             hFunc(TEvents::TEvUndelivered, HandleUndelivery);
 
             hFunc(TEvKqp::TEvListQueryCacheQueriesRequest, Handle);
@@ -734,6 +735,10 @@ private:
 
     void PassAway() override {
         Send(MakeTenantPoolRootID(), new TEvents::TEvUnsubscribe());
+        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe());
+        if (PeepholeCache) {
+            PeepholeCache->Clear();
+        }
         if (DatabaseType == EDatabaseType::Unknown) {
             Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(MakeConsoleID()));
         }
@@ -849,8 +854,12 @@ private:
         Send(ev->Sender, response.release());
     }
 
+    void HandleFeatureFlagsChanged() {
+        ConfigurePeepholeCache(false);
+    }
+
     void ConfigurePeepholeCache(bool invalidate) {
-        const bool enabled = CompileCacheV2 && TableServiceConfig.GetEnableNewRBO() && PeepholeEnabled;
+        const bool enabled = CompileCacheV2 && TableServiceConfig.GetEnableNewRBO() && AppData()->FeatureFlags.GetEnableKqpPeepholeCache();
         if (enabled == bool(PeepholeCache) && !invalidate) {
             return;
         }
@@ -859,7 +868,8 @@ private:
             PeepholeCache->Clear();
         }
         constexpr size_t Budget = 64_MB;
-        PeepholeCache = enabled ? std::make_shared<TKqpPeepholeCache>(Budget) : nullptr;
+        PeepholeCache = enabled ? std::make_shared<TKqpPeepholeCache>(Budget,
+            Counters->GetKqpCounters()->GetSubgroup("subsystem", "peephole_cache")) : nullptr;
     }
 
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev, const TActorContext& ctx) {
@@ -870,14 +880,7 @@ private:
             PathNormalizer = *ev->Get()->PathNormalizer;
         }
 
-        std::optional<TString> diff;
-        if (event.GetConfig().HasTableServiceConfig()) {
-            diff = ShouldInvalidateCompileCache(TableServiceConfig, event.GetConfig().GetTableServiceConfig());
-            TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
-        }
-        if (event.GetConfig().HasFeatureFlags()) {
-            PeepholeEnabled = event.GetConfig().GetFeatureFlags().GetEnableKqpPeepholeCache();
-        }
+        auto diff = ShouldInvalidateCompileCache(TableServiceConfig, event.GetConfig().GetTableServiceConfig());
         if (aliasesChanged || diff.has_value()) {
             YDB_LOG_NOTICE("Query cache was invalidated due to config change, config change differencer",
                 {"output", diff.value_or("path aliases changed")});
@@ -886,6 +889,7 @@ private:
             ++ConfigGeneration;
         }
 
+        TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
         ValidationQueue.SetLimits(TableServiceConfig.GetColumnExpressionValidationConfig());
         ConfigurePeepholeCache(aliasesChanged || diff.has_value());
         YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");
@@ -1225,7 +1229,7 @@ private:
                     }
                 }
 
-                if (rule.Write == EWrite::Publish && compileRequest.CompileSettings.KeepInCache && !isStale
+                if (rule.Write == EWrite::Publish && !isStale
                     && compileResult->UsedNewRbo && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
                     PeepholeCache->Publish(std::move(ev->Get()->CacheOutput.NewPeephole));
                 }
@@ -1662,7 +1666,6 @@ private:
 private:
     TKqpQueryCachePtr QueryCache;
     const bool CompileCacheV2;
-    bool PeepholeEnabled = false;
     std::shared_ptr<TKqpPeepholeCache> PeepholeCache;
     EDatabaseType DatabaseType = EDatabaseType::Unknown;
     bool DatabaseTypeCheckScheduled = false;

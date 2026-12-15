@@ -289,12 +289,13 @@ void AddGrowth(const NMonitoring::TDynamicCounters::TCounterPtr& counter, ui64 p
     }
 }
 
+// Empty previous values are zeros.
 void CollectGrowth(const NMonitoring::THistogramPtr& histogram, const NMonitoring::TBucketBounds& bounds, TConstArrayRef<ui64> previous, TConstArrayRef<ui64> current) {
-    if (!histogram || current.size() != bounds.size() + 1 || previous.size() != current.size()) {
+    if (!histogram || current.size() != bounds.size() + 1 || (!previous.empty() && previous.size() != current.size())) {
         return;
     }
     for (size_t i = 0; i < current.size(); ++i) {
-        if (const ui64 growth = CumulativeGrowth(previous[i], current[i]); growth > 0) {
+        if (const ui64 growth = CumulativeGrowth(previous.empty() ? 0 : previous[i], current[i]); growth > 0) {
             histogram->Collect(i < bounds.size() ? bounds[i] : Max<double>(), growth);
         }
     }
@@ -352,7 +353,7 @@ bool TTopicSqsMetricsHandler::NeedsRecreation(const NKikimrPQ::TPQTabletConfig& 
 void TTopicSqsMetricsHandler::UpdatePartition(ui32 partitionId, const NKikimrPQ::TAggregatedCounters::TMLPConsumerCounters& consumerCounters) {
     TTopicSqsPartitionMetrics current = MakePartitionMetrics(consumerCounters);
     const auto [it, inserted] = PartitionMetrics_.try_emplace(partitionId);
-    if (!inserted) { // the first statistics of a partition only set the baseline
+    if (!inserted) { // values of a partition seen for the first time (e.g. after a PQRB restart) only set the baseline
         const TTopicSqsPartitionMetrics& previous = it->second;
         CollectGrowth(Counters_.MessageReceiveAttempts, MLP_LOCKS_BOUNDS, previous.MessageLocks, current.MessageLocks);
         CollectGrowth(Counters_.ClientMessageProcessing_Duration, SLOW_LATENCY_BOUNDS, previous.MessageLockingDuration, current.MessageLockingDuration);
@@ -361,6 +362,10 @@ void TTopicSqsMetricsHandler::UpdatePartition(ui32 partitionId, const NKikimrPQ:
         AddGrowth(Counters_.MessagesPurged, previous.Purged, current.Purged);
     }
     it->second = std::move(current);
+}
+
+void TTopicSqsMetricsHandler::AddUnreportedPartition(ui32 partitionId) {
+    PartitionMetrics_.try_emplace(partitionId);
 }
 
 TTopicSqsMetricsHandler::~TTopicSqsMetricsHandler() {

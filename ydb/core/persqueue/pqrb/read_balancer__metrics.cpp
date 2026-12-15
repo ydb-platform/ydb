@@ -8,6 +8,8 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/library/actors/core/actor.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NPQ {
 
 namespace {
@@ -342,10 +344,11 @@ void TTopicMetricsHandler::UpdateMetrics() {
     for (auto& [partitionId, partitionStatus] : PartitionStatuses) {
         collector.Collect(partitionStatus);
         if (SqsMetricsHandler_) {
-            for (const auto& consumer : partitionStatus.GetAggregatedCounters().GetMLPConsumerCounters()) {
-                if (consumer.GetConsumer() == SqsConsumerName) {
-                    SqsMetricsHandler_->UpdatePartition(partitionId, consumer);
-                }
+            const auto& consumers = partitionStatus.GetAggregatedCounters().GetMLPConsumerCounters();
+            if (const auto* consumer = FindIfPtr(consumers, [](const auto& c) { return c.GetConsumer() == SqsConsumerName; })) {
+                SqsMetricsHandler_->UpdatePartition(partitionId, *consumer);
+            } else {
+                SqsMetricsHandler_->AddUnreportedPartition(partitionId);
             }
         }
     }

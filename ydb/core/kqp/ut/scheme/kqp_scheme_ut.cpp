@@ -13357,6 +13357,53 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
     }
 
+    Y_UNIT_TEST(AlterTransferRejectsPartialIamRotation) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+        auto session = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        const auto execute = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        execute("CREATE TABLE `/Root/table` (id Uint64, PRIMARY KEY (id));");
+        execute(R"(
+            CREATE TRANSFER `/Root/transfer`
+                FROM `/Root/topic` TO `/Root/table` USING ($x) -> { RETURN <| id:$x._offset |> }
+            WITH (ENDPOINT = 'localhost:2135', DATABASE = '/Root',
+                  SERVICE_ACCOUNT_ID = 'original-account', INITIAL_TOKEN_SECRET_PATH = '/Root/initial');
+        )");
+
+        // A state change forwards the full stored configuration to the controller.
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        NKikimrReplication::TConnectionParams params;
+        auto observer = runtime.AddObserver<NKikimr::NReplication::TEvController::TEvAlterReplication>([&](const auto& ev) {
+            params = ev->Get()->Record.GetConfig().GetSrcConnectionParams();
+        });
+        const auto checkOriginalCredentials = [&] {
+            const auto& iam = params.GetIamCredentials();
+            UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceAccountId(), "original-account");
+            UNIT_ASSERT_VALUES_EQUAL(iam.GetInitialToken().GetTokenSecretName(), "/Root/initial");
+            UNIT_ASSERT(!iam.GetInitialToken().HasToken());
+            params.Clear();
+        };
+        execute("ALTER TRANSFER `/Root/transfer` SET (STATE = 'PAUSED');");
+        checkOriginalCredentials();
+
+        const auto result = kikimr.RunCall([&] {
+            return session.ExecuteSchemeQuery(R"(
+                ALTER TRANSFER `/Root/transfer` SET (SERVICE_ACCOUNT_ID = 'new-account', INITIAL_TOKEN = '');
+            )").GetValueSync();
+        });
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "INITIAL_TOKEN must not be empty");
+        UNIT_ASSERT(!params.HasIamCredentials());
+
+        execute("ALTER TRANSFER `/Root/transfer` SET (STATE = 'STANDBY');");
+        checkOriginalCredentials();
+    }
+
     Y_UNIT_TEST(AlterTransfer) {
         using namespace NReplication;
 

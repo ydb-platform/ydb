@@ -1008,6 +1008,28 @@ namespace {
         return true;
     }
 
+    bool IsIamSetting(TStringBuf name) {
+        return name == "service_account_id"
+            || name == "initial_token"
+            || name == "initial_token_secret_name"
+            || name == "initial_token_secret_path"
+            || name == "resource_id";
+    }
+
+    // The gateway omits empty strings. Reject explicit empty replacements
+    // while we can still distinguish them from omitted IAM settings.
+    bool ValidateAlterIamSettings(const TCoNameValueTupleList& settings, TExprContext& ctx) {
+        for (auto setting : settings) {
+            const auto name = setting.Name().Value();
+            if (IsIamSetting(name) && setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value().empty()) {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << to_upper(TString(name)) << " must not be empty"));
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool ParseAsyncReplicationSettingsBase(
         TReplicationSettingsBase& dstSettings, const TCoNameValueTupleList& srcSettings, TExprContext& ctx, TPositionHandle pos,
         bool disableOldSecretCreation, const TString& objectName = "replication"
@@ -3853,20 +3875,8 @@ public:
                 return SyncError();
             }
 
-            // The gateway omits empty strings. Reject explicit empty replacements
-            // while we can still distinguish them from omitted IAM settings.
-            if (settings.Settings.IamCredentials) {
-                for (auto setting : alterReplication.ReplicationSettings()) {
-                    const auto name = setting.Name().Value();
-                    if ((name == "service_account_id" || name == "initial_token" || name == "resource_id"
-                            || name == "initial_token_secret_name" || name == "initial_token_secret_path")
-                        && setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value().empty())
-                    {
-                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
-                            TStringBuilder() << to_upper(TString(name)) << " must not be empty"));
-                        return SyncError();
-                    }
-                }
+            if (!ValidateAlterIamSettings(alterReplication.ReplicationSettings(), ctx)) {
+                return SyncError();
             }
 
             auto cluster = TString(alterReplication.DataSink().Cluster());
@@ -3991,6 +4001,10 @@ public:
             if (!ParseTransferSettings(settings.Settings, alterTransfer.TransferSettings(), ctx, alterTransfer.Pos(),
                 SessionCtx->Config().FeatureFlags.GetDisableOldSecretCreation())
             ) {
+                return SyncError();
+            }
+
+            if (!ValidateAlterIamSettings(alterTransfer.TransferSettings(), ctx)) {
                 return SyncError();
             }
 

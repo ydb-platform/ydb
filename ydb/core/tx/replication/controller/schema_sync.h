@@ -100,6 +100,7 @@ bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked
 bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicated>>& indexes); // nullopt: unknown, keep
+bool SetNotReplicated(TSchemaSyncState& state, TVector<TNotReplicated> walked); // sorted; false: unchanged
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);
 void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state); // the SchemaSync row only

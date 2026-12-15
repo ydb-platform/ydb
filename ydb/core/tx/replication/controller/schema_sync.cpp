@@ -10,6 +10,8 @@
 #include <util/string/builder.h>
 #include <util/string/join.h>
 
+#include <tuple>
+
 namespace NKikimr::NReplication::NController {
 
 namespace {
@@ -133,6 +135,18 @@ bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<
         return false;
     }
     object.NotReplicatedIndexes = *indexes;
+    return true;
+}
+
+bool SetNotReplicated(TSchemaSyncState& state, TVector<TNotReplicated> walked) {
+    // Replies arrive in any order: keep the list sorted so an unchanged walk compares equal.
+    Sort(walked, [](const TNotReplicated& a, const TNotReplicated& b) {
+        return std::tie(a.Path, a.Topic, a.Reason) < std::tie(b.Path, b.Topic, b.Reason);
+    });
+    if (state.NotReplicated == walked) {
+        return false;
+    }
+    state.NotReplicated = std::move(walked);
     return true;
 }
 

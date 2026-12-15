@@ -155,6 +155,18 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(object.NotReplicatedIndexes.empty());
     }
 
+    Y_UNIT_TEST(NotReplicatedOrderIsCanonical) {
+        TSchemaSyncState state;
+        const TVector<TNotReplicated> sorted = {{"/Root/src/a", "ra", true}, {"/Root/src/b", "rb", false}};
+        UNIT_ASSERT(SetNotReplicated(state, {sorted[1], sorted[0]}));
+        UNIT_ASSERT_VALUES_EQUAL(state.NotReplicated, sorted);
+        UNIT_ASSERT(!SetNotReplicated(state, sorted));
+        UNIT_ASSERT(!SetNotReplicated(state, {sorted[1], sorted[0]}));
+        UNIT_ASSERT(SetNotReplicated(state, {sorted[0]}));
+        UNIT_ASSERT(SetNotReplicated(state, {}));
+        UNIT_ASSERT(state.NotReplicated.empty());
+    }
+
     Y_UNIT_TEST(PersistNotReplicated) {
         using Schema = TControllerSchema;
         NTable::TDatabase database;

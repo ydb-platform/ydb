@@ -31,7 +31,7 @@ constexpr ui16 MaxRangeLength = 8;
 constexpr size_t MaxRecordCount = 40;
 constexpr size_t TraceLength = 60;
 // The runs are reproducible: a failure names its seed and step.
-constexpr ui64 SeedCount = 100;
+constexpr ui64 SeedCount = 300;
 constexpr size_t StepCount = 3000;
 
 // Drives a dirty map with random operations and checks what it hands out

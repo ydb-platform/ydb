@@ -815,13 +815,14 @@ class Workload(unittest.TestCase):
 
     def drop_topics(self):
         errors = []
-        with ydb.QuerySessionPool(self.driver) as pool:
-            for topic in self.changelog_topics:
-                try:
-                    pool.execute_with_retries(f"DROP TOPIC IF EXISTS `{topic}`;")
-                except ydb.Error as error:
-                    errors.append(f"{topic}: {error}")
-        for topic in self.topic_names:
+        topics = self.topic_names.copy()
+        if self.changelog_topics:
+            try:
+                children = self.driver.scheme_client.list_directory(self.database).children
+                topics.extend(child.name for child in children if child.name in self.changelog_topics)
+            except ydb.Error as error:
+                errors.append(f"listing changelogs in {self.database}: {error}")
+        for topic in topics:
             try:
                 self.driver.topic_client.drop_topic(topic)
             except ydb.Error as error:

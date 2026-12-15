@@ -3079,6 +3079,11 @@
                 "ColumnId": 18,
                 "ColumnName": "LoadSplitLineage",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 19,
+                "ColumnName": "BuildColumnId",
+                "ColumnType": "Uint32"
             }
         ],
         "ColumnsDropped": [],
@@ -3102,7 +3107,8 @@
                     15,
                     16,
                     17,
-                    18
+                    18,
+                    19
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -8458,6 +8464,21 @@
                 "ColumnId": 8,
                 "ColumnName": "BitReverseSequenceValue",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 9,
+                "ColumnName": "DefaultFromExpression",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 10,
+                "ColumnName": "BuildColumnId",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 11,
+                "ColumnName": "GeneratedProgram",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
@@ -8471,7 +8492,10 @@
                     5,
                     6,
                     7,
-                    8
+                    8,
+                    9,
+                    10,
+                    11
                 ],
                 "RoomID": 0,
                 "Codec": 0,

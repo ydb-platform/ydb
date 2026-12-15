@@ -92,6 +92,74 @@ void EraseAll(const TEraseHints& eraseHints, TBlocksDirtyMap& dirtyMap)
     }
 }
 
+void WriteToPrimaryHosts(
+    TBlocksDirtyMap& dirtyMap,
+    TPBufferKey key,
+    TBlockRange16 range)
+{
+    dirtyMap.RegisterInflightWrite(key, range);
+    dirtyMap.WriteFinished(
+        key,
+        range,
+        MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+}
+
+struct TPendingSync
+{
+    THostRoute Route;
+    TPBufferKey Key;
+};
+
+// Leaves an orphaned Sync on each of DDisks 0, 1 and 2, over [10..12],
+// [13..15] and [16..18]. Each Sync belongs to a record that is flushed to the
+// other three DDisks while the host of the Sync is disabled. The four DDisks
+// of vchunkConfig are enabled again on return.
+TVector<TPendingSync> LeaveOrphanedSyncs(
+    TVChunkConfig& vchunkConfig,
+    TBlocksDirtyMap& dirtyMap)
+{
+    TVector<TPendingSync> orphans;
+    for (THostIndex host = 0; host < 3; ++host) {
+        const auto key = MakeKey(10 + host);
+        WriteToPrimaryHosts(
+            dirtyMap,
+            key,
+            TBlockRange16::WithLength(10 + 3 * host, 3));
+
+        auto hint = dirtyMap.MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(4, hint.GetAllHints().size());
+        for (const auto& [route, flushHint]: hint.GetAllHints()) {
+            if (route.DestinationHostIndex == host) {
+                orphans.push_back({.Route = route, .Key = key});
+            } else {
+                dirtyMap.FlushFinished(route, {key}, {});
+            }
+        }
+
+        vchunkConfig.DisableHost(host);
+        dirtyMap.UpdateConfig(vchunkConfig, true);
+        vchunkConfig.EnableHost(host);
+        dirtyMap.UpdateConfig(vchunkConfig, true);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(3, orphans.size());
+    UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap.GetFlushPendingCount());
+    UNIT_ASSERT_VALUES_EQUAL(3, dirtyMap.GetErasePendingCount());
+    return orphans;
+}
+
+THostMask GetDestinations(const TFlushHints& flushHints, TPBufferKey key)
+{
+    THostMask destinations;
+    for (const auto& [route, flushHint]: flushHints.GetAllHints()) {
+        UNIT_ASSERT_VALUES_EQUAL(1, flushHint.Segments.size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            key.Print(),
+            flushHint.Segments[0].PBufferKey.Print());
+        destinations.Set(route.DestinationHostIndex);
+    }
+    return destinations;
+}
+
 }   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1466,6 +1534,88 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(
             keyB.Print(),
             MakePBufferKeys(retryHint.Segments).at(0).Print());
+    }
+
+    Y_UNIT_TEST(ShouldFlushRecordPostponedByOrphanedSyncsAfterHostsReturn)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        vchunkConfig.PromoteHost(3);
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+        dirtyMap->SetReadablePrefixDebugOnly(3, DefaultBlockSize * 1024);
+
+        const auto orphans = LeaveOrphanedSyncs(vchunkConfig, *dirtyMap);
+
+        // The newer record overlaps the three orphaned Syncs. With DDisk 3
+        // disabled, every enabled destination still has a pending Sync over
+        // the range, so nothing is sent.
+        vchunkConfig.DisableHost(3);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        const auto key = MakeKey(20);
+        WriteToPrimaryHosts(*dirtyMap, key, TBlockRange16::WithLength(10, 9));
+        UNIT_ASSERT(dirtyMap->MakeFlushHint(1).GetAllHints().empty());
+
+        // The orphaned Syncs complete while every host is disabled.
+        for (THostIndex host = 0; host < 3; ++host) {
+            vchunkConfig.DisableHost(host);
+        }
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        for (const auto& orphan: orphans) {
+            dirtyMap->FlushFinished(orphan.Route, {orphan.Key}, {});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            dirtyMap->GetFlushTransportRegistryCountDebugOnly());
+        UNIT_ASSERT(dirtyMap->MakeFlushHint(1).GetAllHints().empty());
+
+        // When the hosts return, the record is flushed to all of them.
+        for (THostIndex host = 0; host < 4; ++host) {
+            vchunkConfig.EnableHost(host);
+        }
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        const auto hint = dirtyMap->MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            THostMask::MakeAll(4).Print(),
+            GetDestinations(hint, key).Print());
+        UNIT_ASSERT_VALUES_EQUAL("", dirtyMap->CheckInvariantsDebugOnly());
+    }
+
+    Y_UNIT_TEST(ShouldFlushPostponedWrittenRecordToEnabledHost)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        vchunkConfig.PromoteHost(3);
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+        dirtyMap->SetReadablePrefixDebugOnly(3, DefaultBlockSize * 1024);
+
+        const auto orphans = LeaveOrphanedSyncs(vchunkConfig, *dirtyMap);
+
+        // Every enabled destination has a pending Sync over the range of the
+        // newer record, so nothing is sent.
+        vchunkConfig.DisableHost(3);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        const auto key = MakeKey(20);
+        WriteToPrimaryHosts(*dirtyMap, key, TBlockRange16::WithLength(10, 9));
+        UNIT_ASSERT(dirtyMap->MakeFlushHint(1).GetAllHints().empty());
+
+        // A DDisk without a pending Sync gets the record as soon as it is
+        // enabled.
+        vchunkConfig.EnableHost(3);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        const auto hint3 = dirtyMap->MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            THostMask::MakeOne(3).Print(),
+            GetDestinations(hint3, key).Print());
+        UNIT_ASSERT(dirtyMap->MakeFlushHint(1).GetAllHints().empty());
+
+        // The other DDisks get it once their pending Syncs complete.
+        for (const auto& orphan: orphans) {
+            dirtyMap->FlushFinished(orphan.Route, {orphan.Key}, {});
+        }
+        const auto hint = dirtyMap->MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            THostMask::MakeAll(3).Print(),
+            GetDestinations(hint, key).Print());
+        UNIT_ASSERT(dirtyMap->MakeFlushHint(1).GetAllHints().empty());
+        UNIT_ASSERT_VALUES_EQUAL("", dirtyMap->CheckInvariantsDebugOnly());
     }
 
     Y_UNIT_TEST(ShouldStartRangeSyncAfterPendingFlushToReenabledHost)

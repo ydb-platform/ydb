@@ -18,11 +18,9 @@
 #include <ydb/library/yql/utils/actor_log/log.h>
 
 #include <util/string/split.h>
-#include <util/string/strip.h>
 #include <util/system/fs.h>
 #include <util/datetime/base.h>
 #include <util/generic/yexception.h>
-#include <cctype>
 #include <exception>
 
 using namespace NActors;
@@ -33,32 +31,6 @@ constexpr size_t MaxOutputFieldBytes = 1024 * 1024; // 1 MiB per heavy text fiel
 constexpr TStringBuf TruncatedSuffix = "...[truncated]";
 constexpr TStringBuf FailedToFindUdfPrefix = "Failed to find UDF function: ";
 
-// Best-effort module name from --udf-file path (libunicode_udf.so → Unicode).
-TString GuessUdfModuleFromPath(const TString& path) {
-    TString name = path;
-    const size_t slash = name.rfind('/');
-    if (slash != TString::npos) {
-        name = name.substr(slash + 1);
-    }
-    if (name.StartsWith("lib")) {
-        name = name.substr(3);
-    }
-    if (name.EndsWith(".so")) {
-        name.resize(name.size() - 3);
-    }
-    if (name.EndsWith("_udf")) {
-        name.resize(name.size() - 4);
-    }
-    name = StripString(name);
-    if (name.empty()) {
-        return {};
-    }
-    name.to_lower();
-    name[0] = toupper(name[0]);
-    return name;
-}
-
-// "Failed to find UDF function: Unicode.IsUtf" → "Unicode"
 TString ExtractMissingUdfModule(const TString& message) {
     const size_t pos = message.find(FailedToFindUdfPrefix);
     if (pos == TString::npos) {
@@ -133,7 +105,6 @@ class TQueryReplayMapper
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
     bool UdfLoadFailed = false;
-    THashSet<TString> FailedUdfModules;
 
 public:
     static TString GetFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) {
@@ -171,12 +142,11 @@ public:
         }
     }
 
-    // udf_load_failed only when the missing module is from a failed --udf-file.
     TString ResolveFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status,
         const TString& message) const {
-        if (status == TQueryReplayEvents::CompileError && !FailedUdfModules.empty()) {
+        if (UdfLoadFailed && status == TQueryReplayEvents::CompileError) {
             const TString module = ExtractMissingUdfModule(message);
-            if (!module.empty() && FailedUdfModules.contains(module)) {
+            if (!module.empty() && FunctionRegistry->GetModuleFunctions(module).empty()) {
                 return "udf_load_failed";
             }
         }
@@ -205,21 +175,20 @@ public:
         NKikimr::NMiniKQL::TUdfModuleRemappings remappings;
         THashSet<TString> usedUdfPaths;
 
-        auto noteFailedUdf = [&](const TString& path) {
-            UdfLoadFailed = true;
-            const TString module = GuessUdfModuleFromPath(path);
-            if (!module.empty()) {
-                FailedUdfModules.insert(module);
-            }
-        };
-
         auto tryLoadUdf = [&](const TString& path) -> bool {
             try {
-                FunctionRegistry->LoadUdfs(path, remappings, 0);
+                THashSet<TString> loadedModules;
+                FunctionRegistry->LoadUdfs(path, remappings, 0, {}, &loadedModules);
+                if (loadedModules.empty()) {
+                    Cerr << "Failed to load UDF '" << path
+                        << "': no UDF modules registered" << Endl;
+                    UdfLoadFailed = true;
+                    return false;
+                }
                 return true;
             } catch (const yexception& e) {
                 Cerr << "Failed to load UDF '" << path << "': " << e.what() << Endl;
-                noteFailedUdf(path);
+                UdfLoadFailed = true;
                 return false;
             }
         };
@@ -235,7 +204,7 @@ public:
             } else {
                 Cerr << "Failed to load UDF '" << realPath << "': file not found"
                     << " (also missing as '" << udfPath << "' in job cwd)" << Endl;
-                noteFailedUdf(realPath);
+                UdfLoadFailed = true;
             }
         }
 
@@ -436,7 +405,11 @@ int main(int argc, const char** argv) {
     auto userJobSpec = NYT::TUserJobSpec();
     userJobSpec.MemoryLimit(5_GB);
 
-    for(const auto& [udf, udfInJob]: GetJobFiles(config.UdfFiles)) {
+    for (const auto& [udf, udfInJob] : GetJobFiles(config.UdfFiles)) {
+        if (!NFs::Exists(udf)) {
+            Cerr << "Skipping missing --udf-file for YT upload: " << udf << Endl;
+            continue;
+        }
         userJobSpec.AddLocalFile(udf, NYT::TAddLocalFileOptions().PathInJob(udfInJob));
     }
 

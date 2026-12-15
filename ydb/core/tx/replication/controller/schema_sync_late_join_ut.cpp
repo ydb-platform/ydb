@@ -852,6 +852,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
     enum class EForbiddenOrder {
         SameBatchForbiddenFirst,
         SameBatchForbiddenLast,
+        SameRoundForbiddenAndNeighbour,
         NeighbourAfterBlock,
         ForbiddenAfterNeighbour,
     };
@@ -933,6 +934,27 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             deadline = TInstant::Now() + bound;
             sameBatch(createT4, createT3);
             break;
+        case EForbiddenOrder::SameRoundForbiddenAndNeighbour: {
+            controller = InstallStreamLimiterGate(env, log);
+            // No round starts while paused; let one in flight finish, then create both before the resume.
+            NKikimrSchemeOp::TReplicationDescription pause;
+            pause.MutableState()->MutablePaused();
+            UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+            env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+            Sleep(TDuration::Seconds(3));
+            const auto lastRound = env.Describe().GetSchemaSync().GetLastRoundTime().ShortDebugString();
+            createT3();
+            createT4();
+            UNIT_ASSERT_VALUES_EQUAL(env.Describe().GetSchemaSync().GetLastRoundTime().ShortDebugString(), lastRound);
+            NKikimrSchemeOp::TReplicationDescription resume;
+            resume.MutableState()->MutableStandBy();
+            deadline = TInstant::Now() + bound;
+            UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+            // Both targets are registered by the first round after the resume: both creates reach the limiter.
+            env.WaitFor([&] { return log->HeldCreates.load() == 2; }, "both creates held", left());
+            release();
+            break;
+        }
         case EForbiddenOrder::NeighbourAfterBlock:
             createT3();
             env.WaitFor(t3Blocked, "t3 blocked");
@@ -998,6 +1020,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
     Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameBatchForbiddenLast) {
         ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameBatchForbiddenLast);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameRound) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameRoundForbiddenAndNeighbour);
     }
 
     Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourJoiningAfterBlock) {

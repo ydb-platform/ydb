@@ -11,6 +11,7 @@ from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.stress.fixtures import StressFixture
 from ydb.tests.stress.common.instrumented_client import InstrumentedYdbClient
 from ydb.tests.stress.olap_workload.workload.type.rename_tables import WorkloadRenameTables
+from ydb.tests.stress.olap_workload.workload.type.transactions import WorkloadTransactions
 
 
 class TestYdbWorkload(StressFixture):
@@ -70,6 +71,40 @@ class TestYdbWorkload(StressFixture):
             assert workload.writes == (0 if outcome == "unconfirmed" else 1)
             rows = query(f"SELECT COUNT(*) AS n FROM `{target}`", False)[0].rows
             assert rows[0].n == 1 + workload.writes
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("committed", [True, False])
+    def test_undetermined_transaction(self, committed):
+        stop = threading.Event()
+        client = InstrumentedYdbClient(self.endpoint, self.database, use_query_service=True)
+        try:
+            workload = WorkloadTransactions(client, "test_transaction", stop)
+            query = client.query
+            insert_calls = []
+            lost_reply = ydb.Undetermined("lost commit response")
+
+            def lose_insert_reply(statement, is_ddl, **kwargs):
+                if "INSERT INTO" not in statement:
+                    return query(statement, is_ddl, **kwargs)
+                insert_calls.append(statement)
+                stop.set()
+                if committed:
+                    query(statement, is_ddl, **kwargs)
+                raise lost_reply
+
+            with patch.object(client, "query", side_effect=lose_insert_reply):
+                if committed:
+                    workload._loop(0)
+                else:
+                    with pytest.raises(ydb.Undetermined) as error:
+                        workload._loop(0)
+                    assert error.value is lost_reply
+
+            assert len(insert_calls) == 1
+            assert workload.inserts == int(committed)
+            rows = query(f"SELECT COUNT(*) AS n FROM `{workload.table_path}`", False)[0].rows
+            assert rows[0].n == 1 + workload.inserts
         finally:
             client.close()
 

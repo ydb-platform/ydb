@@ -257,8 +257,8 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
     Y_UNIT_TEST(TopTenUsesIndependentRankingsAndPreservesCookie) {
         TTestActorSystem runtime(1);
         runtime.Start();
-        const auto owner = runtime.AllocateEdgeActor(1);
-        const auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
+        auto owner = runtime.AllocateEdgeActor(1);
+        auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
         auto batch = std::make_unique<TEvTabletStatsBatch>();
         for (ui64 id = 1; id <= 20; ++id) {
             TTabletStatsSample sample;
@@ -271,13 +271,13 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         runtime.Send(new IEventHandle(actor, owner, new TEvTabletStatsChanged()), 1);
         runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
         runtime.Send(new IEventHandle(actor, owner, batch.release()), 1);
-        for (const auto& [sort, first] : std::initializer_list<std::pair<TString, ui64>>{
+        for (auto& [sort, first] : std::initializer_list<std::pair<TString, ui64>>{
                 {"iops", 20}, {"throughput", 7}, {"chunks", 1}}) {
             auto request = std::make_unique<TEvGetTabletStats>();
             request->RankBy = sort;
             request->Limit = 100;
             runtime.Send(new IEventHandle(actor, owner, request.release(), 0, 71), 1);
-            const auto reply = runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
+            auto reply = runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
             UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 71);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Tablets.size(), 10);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Tablets.front().TabletId, first);
@@ -289,9 +289,9 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
     Y_UNIT_TEST(ResourceSnapshotIsBoundedAndSearchable) {
         TTestActorSystem runtime(1);
         runtime.Start();
-        const auto owner = runtime.AllocateEdgeActor(1);
-        const auto reader = runtime.AllocateEdgeActor(1);
-        const auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
+        auto owner = runtime.AllocateEdgeActor(1);
+        auto reader = runtime.AllocateEdgeActor(1);
+        auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
         for (ui64 first = 1; first <= 201; first += 100) {
             auto batch = std::make_unique<TEvTabletStatsBatch>();
             for (ui64 id = first; id < first + 100; ++id) {
@@ -308,7 +308,7 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
             runtime.Send(new IEventHandle(actor, owner, new TEvGetTabletStats()), 1);
             runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
         }
-        const auto snapshot = [&](std::optional<ui64> search, std::optional<ui64> after = {}) {
+        auto snapshot = [&](std::optional<ui64> search, std::optional<ui64> after = {}) {
             auto request = std::make_unique<TEvGetTabletStatsSnapshot>();
             request->Query.SearchTabletId = search;
             request->Query.AfterTabletId = after;
@@ -317,7 +317,7 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
             UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 71);
             return reply->Get()->Info;
         };
-        const auto all = snapshot({});
+        auto all = snapshot({});
         UNIT_ASSERT_VALUES_EQUAL(all.StatsTablets, 300);
         UNIT_ASSERT_VALUES_EQUAL(all.StatsChunks, 45150);
         UNIT_ASSERT_VALUES_EQUAL(all.TabletStats.size(), 100);
@@ -327,7 +327,7 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         std::set<ui64> visited;
         auto page = all;
         do {
-            for (const auto& row : page.TabletStats) {
+            for (auto& row : page.TabletStats) {
                 UNIT_ASSERT(visited.insert(row.TabletId).second);
             }
             if (!page.StatsNextTabletId) {
@@ -339,12 +339,12 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         for (ui64 id = 1; id <= 300; ++id) {
             UNIT_ASSERT(visited.contains(id));
         }
-        const auto found = snapshot(200);
+        auto found = snapshot(200);
         UNIT_ASSERT_VALUES_EQUAL(found.TabletStats.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(found.TabletStats.front().TabletId, 200);
         UNIT_ASSERT_VALUES_EQUAL(found.StatsChunks, all.StatsChunks);
         UNIT_ASSERT_VALUES_EQUAL(found.StatsIops, all.StatsIops);
-        const auto missing = snapshot(999);
+        auto missing = snapshot(999);
         UNIT_ASSERT(missing.TabletStats.empty());
         auto batch = std::make_unique<TEvTabletStatsBatch>();
         TTabletStatsSample updated;
@@ -362,7 +362,7 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         runtime.Send(new IEventHandle(actor, owner, batch.release()), 1);
         runtime.Send(new IEventHandle(actor, owner, new TEvGetTabletStats()), 1);
         runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
-        const auto changed = snapshot({});
+        auto changed = snapshot({});
         UNIT_ASSERT_VALUES_EQUAL(changed.StatsTablets, 299);
         UNIT_ASSERT_VALUES_EQUAL(changed.StatsChunks, 45150 - 300 + 1000 - 1);
         UNIT_ASSERT_DOUBLES_EQUAL(changed.StatsIops, 45150 - 1 + 10000 - 300, 1e-6);

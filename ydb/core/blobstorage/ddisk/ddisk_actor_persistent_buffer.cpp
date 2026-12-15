@@ -778,7 +778,7 @@ namespace NKikimr::NDDisk {
             for (auto& [_, pb] : PersistentBuffers) {
                 // Only records surviving both barrier and fast erase replay contribute live bytes.
                 pb.Size = 0;
-                for (const auto& [__, record] : pb.Records) {
+                for (auto& [__, record] : pb.Records) {
                     pb.Size += record.Size;
                     Y_ABORT_UNLESS(!record.Sectors.empty());
                     const auto& hs = record.Sectors[0];
@@ -2506,7 +2506,7 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::UpdatePersistentBufferMonRegistration(TPersistentBufferTabletKey key) {
-        const bool registered = PersistentBufferBarriersManager.HasBarrier(key.TabletId, key.DirectBlockGroupIndex)
+        bool registered = PersistentBufferBarriersManager.HasBarrier(key.TabletId, key.DirectBlockGroupIndex)
             || PersistentBufferRegistrations.contains(key) || PersistentBufferRemovals.contains(key);
         auto tablet = PersistentBufferMonTablets.find(key.TabletId);
         if (tablet == PersistentBufferMonTablets.end()) {
@@ -2523,7 +2523,7 @@ namespace NKikimr::NDDisk {
                 ++PersistentBufferMonRegistrations;
             }
         } else {
-            const auto ns = row.Namespaces.find(key.DirectBlockGroupIndex);
+            auto ns = row.Namespaces.find(key.DirectBlockGroupIndex);
             if (ns != row.Namespaces.end() && !ns->second.Records) {
                 row.Namespaces.erase(ns);
                 --row.Info.Registrations;
@@ -2560,16 +2560,16 @@ namespace NKikimr::NDDisk {
         PersistentBufferMonTablets.clear();
         PersistentBufferMonLiveBytes = 0;
         PersistentBufferMonRegistrations = 0;
-        for (const auto& [key, buffer] : PersistentBuffers) {
+        for (auto& [key, buffer] : PersistentBuffers) {
             UpdatePersistentBufferMonData({key.TabletId, key.DirectBlockGroupIndex}, buffer.Records.size(), buffer.Size);
         }
-        for (const auto& key : PersistentBufferRegistrations) {
+        for (auto& key : PersistentBufferRegistrations) {
             UpdatePersistentBufferMonRegistration(key);
         }
-        for (const auto& [key, _] : PersistentBufferRemovals) {
+        for (auto& [key, _] : PersistentBufferRemovals) {
             UpdatePersistentBufferMonRegistration(key);
         }
-        for (const auto& [key, _] : PersistentBufferBarriersManager.PersistentBufferBarriersLocation) {
+        for (auto& [key, _] : PersistentBufferBarriersManager.PersistentBufferBarriersLocation) {
             UpdatePersistentBufferMonRegistration(key);
         }
     }
@@ -2593,7 +2593,7 @@ namespace NKikimr::NDDisk {
         reply->PendingEvents = PendingPersistentBufferEvents.size();
         reply->PerTabletStorageLimit = PersistentBufferFormat.PerTabletStorageLimit;
 
-        if (const auto& query = ev->Get()->MonQuery) {
+        if (auto& query = ev->Get()->MonQuery) {
             auto& mon = reply->MonInfo.emplace();
             mon.CollectedAt = TActivationContext::Now();
             mon.StartedAt = StartedAt;
@@ -2622,40 +2622,40 @@ namespace NKikimr::NDDisk {
             mon.RestoreReadsInFlight = PersistentBufferRestoreChunksInflight;
             mon.IoStalled = IoStalled;
             mon.OwnDrainComplete = OwnDrainComplete;
-            if (NormalizedOccupancy >= 0) {
-                mon.NormalizedOccupancy = NormalizedOccupancy;
-            }
             if (LastPDiskSpace && mon.CollectedAt >= LastPDiskSpace->CollectedAt
                     && mon.CollectedAt - LastPDiskSpace->CollectedAt
                         <= TDuration::MilliSeconds(ui64(PersistentBufferFormat.UpdateFreeSpaceInfoMilliseconds) * 3)) {
                 mon.PDiskSpace = LastPDiskSpace;
+                if (NormalizedOccupancy >= 0) {
+                    mon.NormalizedOccupancy = NormalizedOccupancy;
+                }
             }
 
-            if (query->SummaryOnly && !query->TabletId) {
+            if (query->SummaryOnly && !query->TabletId && !ev->Get()->DescribeTablets && !ev->Get()->DescribeFreeSpace) {
                 Send(ev->Sender, reply.release(), 0, ev->Cookie);
                 return;
             }
 
             if (query->TabletId) {
-                const auto tablet = PersistentBufferMonTablets.find(*query->TabletId);
+                auto tablet = PersistentBufferMonTablets.find(*query->TabletId);
                 if (tablet != PersistentBufferMonTablets.end()) {
                     mon.Tablets.push_back(tablet->second.Info);
-                    for (const auto& [index, ns] : tablet->second.Namespaces) {
+                    for (auto& [index, ns] : tablet->second.Namespaces) {
                         TPersistentBufferMonInfo::TRegistration item;
                         item.DirectBlockGroupIndex = index;
                         item.Records = ns.Records;
                         item.LiveBytes = ns.LiveBytes;
                         item.Registered = PersistentBufferBarriersManager.HasBarrier(*query->TabletId, index);
                         if (item.Registered) {
-                            const auto barrier = PersistentBufferBarriersManager.GetBarrier(*query->TabletId, index);
+                            auto barrier = PersistentBufferBarriersManager.GetBarrier(*query->TabletId, index);
                             item.BarrierGeneration = barrier.Generation;
                             item.BarrierLsn = barrier.Lsn;
                         }
-                        const TPersistentBufferTabletKey key{*query->TabletId, index};
+                        TPersistentBufferTabletKey key{*query->TabletId, index};
                         if (PersistentBufferRegistrations.contains(key)) {
                             item.RemovalStage = "Registering";
                         }
-                        if (const auto removal = PersistentBufferRemovals.find(key); removal != PersistentBufferRemovals.end()) {
+                        if (auto removal = PersistentBufferRemovals.find(key); removal != PersistentBufferRemovals.end()) {
                             using EStage = TPersistentBufferRemoval::EStage;
                             switch (removal->second.Stage) {
                                 case EStage::Drain: item.RemovalStage = "Drain"; break;
@@ -2668,7 +2668,7 @@ namespace NKikimr::NDDisk {
                         mon.Registrations.push_back(std::move(item));
                     }
                 }
-            } else {
+            } else if (!query->SummaryOnly) {
                 auto it = query->AfterTabletId ? PersistentBufferMonTablets.upper_bound(*query->AfterTabletId)
                     : PersistentBufferMonTablets.begin();
                 for (; it != PersistentBufferMonTablets.end() && mon.Tablets.size() < TPersistentBufferSnapshotQuery::MaxRows; ++it) {

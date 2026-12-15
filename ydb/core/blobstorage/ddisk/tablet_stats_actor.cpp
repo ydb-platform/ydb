@@ -44,7 +44,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
 
     static std::pair<double, double> Rates(const TDDiskMonTabletStats& row) {
         double iops = 0, bytes = 0;
-        for (const auto& rate : row.Rates) {
+        for (auto& rate : row.Rates) {
             iops += rate.Iops;
             bytes += rate.BytesPerSecond;
         }
@@ -52,7 +52,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
     }
 
     void Remove(const TDDiskMonTabletStats& row) {
-        const auto [iops, bytes] = Rates(row);
+        auto [iops, bytes] = Rates(row);
         ByThroughput.erase({bytes, row.TabletId});
         ByIops.erase({iops, row.TabletId});
         ByChunks.erase({row.Chunks, row.TabletId});
@@ -85,7 +85,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
                 row.Rates[i] = CalculateDDiskMonRate(sample.Previous[i].Requests, sample.Previous[i].Bytes,
                     sample.Current[i].Requests, sample.Current[i].Bytes, sample.Elapsed).value_or(TDDiskMonRate{});
             }
-            const auto [iops, bytes] = Rates(row);
+            auto [iops, bytes] = Rates(row);
             ByThroughput.emplace(bytes, row.TabletId);
             ByIops.emplace(iops, row.TabletId);
             ByChunks.emplace(row.Chunks, row.TabletId);
@@ -115,7 +115,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
         info.StatsBytesPerSecond = std::max(0.0, TotalBytesPerSecond);
         info.StatsAvailable = true;
         // Each walk examines at most 30 ranked entries, irrespective of tablet count.
-        const auto leaders = [&](const auto& index, long double total) {
+        auto leaders = [&](const auto& index, long double total) {
             std::vector<TDDiskMonTabletStats> result;
             long double selected = 0;
             for (auto it = index.rbegin(); it != index.rend() && result.size() < 30 && it->first > 0; ++it) {
@@ -133,9 +133,9 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
         auto throughputShares = leaders(ByThroughput, info.StatsBytesPerSecond);
         auto iopsShares = leaders(ByIops, info.StatsIops);
         auto spaceShares = leaders(ByChunks, TotalChunks);
-        const auto selectedId = request.Query.SearchTabletId ? request.Query.SearchTabletId : request.Query.StatsSelectedTabletId;
+        auto selectedId = request.Query.SearchTabletId ? request.Query.SearchTabletId : request.Query.StatsSelectedTabletId;
         if (selectedId) {
-            const auto it = Tablets.find(*selectedId);
+            auto it = Tablets.find(*selectedId);
             if (it != Tablets.end()) {
                 // Search uses one of the 30 segment slots, never an extra slot.
                 for (auto* shares : {&throughputShares, &iopsShares, &spaceShares}) {
@@ -152,8 +152,8 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
         }
         std::set<ui64> prominent;
         std::vector<ui64> prominentOrder;
-        for (const auto* shares : {&throughputShares, &iopsShares, &spaceShares}) {
-            for (const auto& row : *shares) {
+        for (auto* shares : {&throughputShares, &iopsShares, &spaceShares}) {
+            for (auto& row : *shares) {
                 if (prominent.insert(row.TabletId).second) {
                     prominentOrder.push_back(row.TabletId);
                 }
@@ -165,12 +165,12 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
         }
         std::erase_if(ParticipantSlots, [&](const auto& item) { return !prominent.contains(item.first); });
         std::array<bool, 90> usedColors{};
-        for (const auto& [id, slot] : ParticipantSlots) {
+        for (auto& [id, slot] : ParticipantSlots) {
             usedColors[slot] = true;
         }
         for (ui64 id : prominent) {
             if (!ParticipantSlots.contains(id)) {
-                const auto free = std::find(usedColors.begin(), usedColors.end(), false);
+                auto free = std::find(usedColors.begin(), usedColors.end(), false);
                 Y_ABORT_UNLESS(free != usedColors.end());
                 ParticipantSlots.emplace(id, free - usedColors.begin());
                 *free = true;
@@ -179,13 +179,13 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
         info.ParticipantSlots = ParticipantSlots;
         std::set<ui64> excluded;
         if (!request.Query.StatsOther.empty()) {
-            for (const auto& row : info.StatsShares) {
+            for (auto& row : info.StatsShares) {
                 excluded.insert(row.TabletId);
             }
         }
         info.StatsFilteredTablets = Tablets.size() - excluded.size();
         if (request.Query.SearchTabletId) {
-            const auto it = Tablets.find(*request.Query.SearchTabletId);
+            auto it = Tablets.find(*request.Query.SearchTabletId);
             info.StatsFilteredTablets = it != Tablets.end();
             if (it != Tablets.end()) {
                 info.TabletStats.push_back(it->second);
@@ -218,7 +218,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
     }
 
     void Handle(TEvGetTabletStats::TPtr ev) {
-        const auto exportRow = [](const TDDiskMonTabletStats& row) {
+        auto exportRow = [](const TDDiskMonTabletStats& row) {
             TTabletStats result;
             result.TabletId = row.TabletId;
             result.DataMappedChunks = row.Chunks;
@@ -235,8 +235,8 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
         result->TotalIops = std::max(0.0, TotalIops);
         result->TotalBytesPerSecond = std::max(0.0, TotalBytesPerSecond);
         if (!query.RankBy.empty()) {
-            const auto top = [&](const auto& index) {
-                const size_t limit = std::clamp<size_t>(query.Limit, 1, 10);
+            auto top = [&](const auto& index) {
+                size_t limit = std::clamp<size_t>(query.Limit, 1, 10);
                 for (auto it = index.rbegin(); it != index.rend() && result->Tablets.size() < limit; ++it) {
                     result->Tablets.push_back(exportRow(Tablets.at(it->second)));
                 }

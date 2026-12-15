@@ -139,6 +139,16 @@ private:
     i64 Key;
 };
 
+struct TTxDropTable : ITransaction {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        txc.DB.Alter().DropTable(101);
+        return true;
+    }
+    void Complete(const TActorContext& ctx) override {
+        ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+    }
+};
+
 class TTxFullScan : public ITransaction {
 public:
     TTxFullScan(ui32 tableId, int& readRows)
@@ -241,7 +251,7 @@ private:
 Y_UNIT_TEST_SUITE(Vacuum) {
     ui32 TestTabletFlags = ui32(NFake::TDummy::EFlg::Comp) | ui32(NFake::TDummy::EFlg::Vac);
 
-    Y_UNIT_TEST(CompletionMayStopTablet) {
+    void CheckCompletionMayStopTablet(bool moveData) {
         class TContextCheckingTablet : public NFake::TDummy {
         public:
             TContextCheckingTablet(const TActorId& tablet, TTabletStorageInfo* info, const TActorId& edge)
@@ -263,10 +273,11 @@ Y_UNIT_TEST_SUITE(Vacuum) {
             return new TContextCheckingTablet(tablet, info, env.Edge);
         });
         env.WaitFor<NFake::TEvReady>();
+        const ui32 expectedSnapshots = moveData ? 6 : 3;
         ui32 snapshots = 0;
         ui32 finalSnapshotStep = 0;
         auto commits = env->AddObserver<TEvTablet::TEvCommit>([&](auto& ev) {
-            if (ev->Get()->IsSnapshot && ++snapshots == 3) {
+            if (ev->Get()->IsSnapshot && ++snapshots == expectedSnapshots) {
                 finalSnapshotStep = ev->Get()->Step;
             }
         });
@@ -275,13 +286,25 @@ Y_UNIT_TEST_SUITE(Vacuum) {
                 ev->Get()->YellowMoveChannels.push_back(1);
             }
         });
-        env.SendSync(new NFake::TEvCall{[](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{[moveData](auto* executor, const auto& ctx) {
             executor->StartVacuum(234ull);
+            if (moveData) {
+                // Both owner notifications are due when the last run completes.
+                executor->StartMoveDataVacuumFromOwner({4});
+            }
             ctx.Send(ctx.SelfID, new NFake::TEvReturn);
         }});
         auto ev = env.GrabEdgeEvent<NFake::TEvDataCleaned>();
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->VacuumGeneration, 234);
-        UNIT_ASSERT_VALUES_EQUAL(snapshots, 3);
+        UNIT_ASSERT_VALUES_EQUAL(snapshots, expectedSnapshots);
+    }
+
+    Y_UNIT_TEST(CompletionMayStopTablet) {
+        CheckCompletionMayStopTablet(false);
+    }
+
+    Y_UNIT_TEST(CompletionMayStopTabletBeforeMoveDataNotification) {
+        CheckCompletionMayStopTablet(true);
     }
 
     Y_UNIT_TEST(StartVacuumNoTables) {
@@ -817,16 +840,6 @@ Y_UNIT_TEST_SUITE(Vacuum) {
                 return info;
             }
         } starter;
-        struct TTxDropTable : ITransaction {
-            bool Execute(TTransactionContext& txc, const TActorContext&) override {
-                txc.DB.Alter().DropTable(101);
-                return true;
-            }
-            void Complete(const TActorContext& ctx) override {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
-            }
-        };
-
         TMyEnvBase env;
         auto fire = [&] {
             // Enable history tracking at boot, then pause cutting until S2.
@@ -1149,6 +1162,23 @@ Y_UNIT_TEST_SUITE(MoveData) {
         UNIT_ASSERT_EQUAL(MoveData(env, {3}), NKikimrTabletBase::TEvMoveDataResponse::Success);
     }
 
+    Y_UNIT_TEST(DropTableWithPendingCompaction) {
+        TMyEnvBase env;
+        env.FireDummyTablet(TestTabletFlags);
+        env.SendSync(new NFake::TEvExecute{new TTxInitSchema({101})});
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 42, "a")});
+
+        TBlockEvents<NResourceBroker::TEvResourceBroker::TEvResourceAllocated> compaction(*env);
+        env.SendAsync(new TEvTablet::TEvMoveData({4}));
+        env->WaitFor("pending vacuum compaction", [&] { return !compaction.empty(); });
+        env.SendSync(new NFake::TEvExecute{new TTxDropTable});
+        compaction.Stop().Unblock();
+
+        auto response = env.GrabEdgeEvent<TEvTablet::TEvMoveDataResponse>();
+        UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        UNIT_ASSERT_EQUAL(MoveData(env, {4}), NKikimrTabletBase::TEvMoveDataResponse::Success);
+    }
+
     Y_UNIT_TEST(RepeatedGroupsShareVacuum) {
         TMyEnvBase env;
         env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
@@ -1229,6 +1259,77 @@ Y_UNIT_TEST_SUITE(MoveData) {
             return new NFake::TDummy(tablet, info, env.Edge, TestTabletFlags);
         }, 0, &starter);
         return env.GrabEdgeEvent<NFake::TEvReady>()->Get()->ActorId;
+    }
+
+    Y_UNIT_TEST(SnapshotMovedIntoCompactedTable) {
+        struct TSnapshot : NFake::TDummySnapshotContext {
+            const ui32 Source = 102;
+
+            TConstArrayRef<ui32> TablesToSnapshot() const override {
+                return {&Source, 1};
+            }
+
+            NFake::TEvExecute* OnFinished() override {
+                return new NFake::TEvExecute{[](auto*, const auto& ctx) {
+                    ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                }};
+            }
+        };
+        struct TTxSnapshot : ITransaction {
+            TTxSnapshot(TSnapshot* snapshot, bool move)
+                : Snapshot(snapshot), Move(move)
+            {}
+
+            bool Execute(TTransactionContext& txc, const TActorContext&) override {
+                if (Move) {
+                    txc.Env.MoveSnapshot(*Snapshot, Snapshot->Source, 101);
+                    txc.Env.DropSnapshot(Snapshot);
+                } else {
+                    txc.Env.MakeSnapshot(Snapshot);
+                }
+                return true;
+            }
+
+            void Complete(const TActorContext& ctx) override {
+                if (Move) {
+                    ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                }
+            }
+
+            TSnapshot* const Snapshot;
+            const bool Move;
+        };
+
+        TMyEnvBase env;
+        const TString value(100 * 1024, 's');
+        env.FireDummyTablet(TestTabletFlags);
+        env.SendSync(new NFake::TEvExecute{new TTxConfigureExternalBlobs(101)});
+        env.SendSync(new NFake::TEvExecute{new TTxConfigureExternalBlobs(102)});
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(102, 1, value, ValueColumnId, TRowVersion(1, 1))});
+        env.SendSync(new NFake::TEvCompact(102));
+        env.WaitFor<NFake::TEvCompacted>();
+        const auto tablet = RestartWithReassignedBlobChannel(env);
+
+        TIntrusivePtr<TSnapshot> snapshot = new TSnapshot;
+        env.SendSync(new NFake::TEvExecute{new TTxSnapshot(snapshot.Get(), false)});
+        UNIT_ASSERT_VALUES_EQUAL(env.GrabEdgeEvent<NFake::TEvCompacted>()->Get()->Table, 102u);
+        UNIT_ASSERT_VALUES_EQUAL(LiveExternalBlobs(env, 2, value).size(), 1u);
+
+        // Finish the destination pass while the source still owns its old-group part.
+        TBlockEvents<NResourceBroker::TEvResourceBroker::TEvSubmitTask> source(*env, [](const auto& ev) {
+            return ev->Get()->Task.Name.StartsWith("gen0-table-102-");
+        });
+        env.SendEv(tablet, new TEvTablet::TEvMoveData({2}));
+        env->WaitFor("source compaction submission", [&] { return !source.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(env.GrabEdgeEvent<NFake::TEvCompacted>()->Get()->Table, 101u);
+        env.SendSync(new NFake::TEvExecute{new TTxSnapshot(snapshot.Get(), true)});
+        source.Stop().Unblock();
+
+        auto response = env.GrabEdgeEvent<TEvTablet::TEvMoveDataResponse>();
+        UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        UNIT_ASSERT(LiveExternalBlobs(env, 2, value).empty());
+        UNIT_ASSERT_VALUES_EQUAL(LiveExternalBlobs(env, 3, value).size(), 1u);
+        env.SendSync(new NFake::TEvExecute{new TTxCheckBlobVersions(1, value, {})});
     }
 
     void WriteBlobVersions(TMyEnvBase& env, i64 key, const TString& value) {

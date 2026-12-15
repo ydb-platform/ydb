@@ -108,6 +108,16 @@ void TVacuumLogic::OnPartsAttached(ui32 tableId) {
     }
 }
 
+bool TVacuumLogic::NeedsCompactionAfterMove(ui32 src, ui32 dst) const {
+    // The part left the source before its forced pass finished. If the
+    // destination already took its snapshot, neither pass may see the part.
+    if (ActiveGroups.empty() || !CompactingTables.contains(src)) {
+        return false;
+    }
+    const auto* table = CompactingTables.FindPtr(dst);
+    return !table || table->ScanStarted;
+}
+
 void TVacuumLogic::OnCompactionPrepared(ui32 tableId, ui64 compactionId) {
     if (auto logl = Logger->Log(ELnLev::Dbg03)) {
         logl << "TVacuumLogic: OnCompactionPrepared"
@@ -115,7 +125,7 @@ void TVacuumLogic::OnCompactionPrepared(ui32 tableId, ui64 compactionId) {
             << ", state: " << State
             << ", current Vacuum tag: " << CurrentVacuumTag;
     }
-    Y_ENSURE(State == EVacuumState::PendingCompaction);
+    Y_ENSURE(State == EVacuumState::PendingCompaction || State == EVacuumState::WaitCompaction);
     CompactingTables[tableId] = {tableId, compactionId};
 }
 
@@ -142,11 +152,21 @@ void TVacuumLogic::OnCompleteCompaction(
         return;
     }
 
-    if (auto it = CompactingTables.find(tableId); it != CompactingTables.end()) {
-        if (finishedCompactionInfo.Edge >= it->second.CompactionId) {
-            CompactingTables.erase(it);
-        }
+    const auto* table = CompactingTables.FindPtr(tableId);
+    if (table && finishedCompactionInfo.Edge >= table->CompactionId) {
+        RemoveCompactingTable(tableId);
     }
+}
+
+void TVacuumLogic::OnTableDropped(ui32 tableId) {
+    // Dropping a table cancels its forced task without a completion callback.
+    if (State == EVacuumState::WaitCompaction) {
+        RemoveCompactingTable(tableId);
+    }
+}
+
+void TVacuumLogic::RemoveCompactingTable(ui32 tableId) {
+    CompactingTables.erase(tableId);
     if (CompactingTables.empty()) {
         ChangeState(EVacuumState::PendingFirstSnapshot);
     }

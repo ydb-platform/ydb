@@ -46,6 +46,8 @@ public:
     void StartMoveDataVacuum(THashSet<ui32> groups, bool hasPendingPartSwitches);
     THashSet<ui32> OnBeginCompaction(ui32 tableId);
     void OnPartsAttached(ui32 tableId);
+    bool NeedsCompactionAfterMove(ui32 src, ui32 dst) const;
+    void OnTableDropped(ui32 tableId);
     void OnCompactionPrepared(ui32 tableId, ui64 compactionId);
     bool NeedCompaction() const { return State == EVacuumState::PendingCompaction; }
     void WaitCompaction();
@@ -58,6 +60,7 @@ public:
     bool NeedGC() const;
 
 private:
+    void RemoveCompactingTable(ui32 tableId);
     void CompleteVacuum(const TActorContext& ctx);
     void StartFinalSnapshot();
     void ChangeState(EVacuumState to);

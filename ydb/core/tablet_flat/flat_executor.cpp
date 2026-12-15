@@ -2834,6 +2834,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
             for (auto& snapshot : Scans->Drop(change->Deleted[num])) {
                 ReleaseScanLocks(std::move(snapshot->Barrier), *snapshot->Subset);
             }
+            VacuumLogic->OnTableDropped(change->Deleted[num]);
             LogicRedo->CutLog(change->Deleted[num], edge, commit->GcDelta);
         }
 
@@ -2895,7 +2896,11 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
 
                     // Find the minimum available epoch that would correspond to source maximum
                     NTable::TEpoch srcEpoch = srcSubset->Flatten[0]->Epoch;
-                    NTable::TEpoch dstEpoch = NTable::TEpoch::Zero();
+                    // With no older destination data, the moved part is the new
+                    // top epoch. Keep it adjacent to the head so a forced pass
+                    // with no frozen memtable can compact it immediately.
+                    NTable::TEpoch dstEpoch = !*dstSubset && dstSubset->TxStatus.empty()
+                        ? dstSubset->Head : NTable::TEpoch::Zero();
                     for (const NTable::TPartView& partView : dstSubset->Flatten) {
                         dstEpoch = Min(dstEpoch, partView->Epoch);
                     }
@@ -2949,6 +2954,9 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
                     }
                     FinishPartMerge(dst);
                     CompactionLogic->BorrowedParts(dst, rebased);
+                    if (VacuumLogic->NeedsCompactionAfterMove(src, dst)) {
+                        VacuumLogic->OnCompactionPrepared(dst, CompactionLogic->PrepareForceCompaction(dst));
+                    }
 
                     // Serialize rebased parts as moved from the source table
                     NKikimrExecutorFlat::TTablePartSwitch proto;
@@ -6034,19 +6042,20 @@ void TExecutor::StartMoveDataVacuumFromOwner(THashSet<ui32> groups) {
 }
 
 void TExecutor::VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) {
-    // Owner callbacks may synchronously request another vacuum.
+    // Owner callbacks may synchronously request another vacuum or detach the tablet.
+    const auto tabletId = TabletId();
     const bool notifyOwner = std::exchange(MoveDataVacuumInProgress, false);
     auto subscribers = std::exchange(MoveDataSubscribers, {});
 
     if (generation) {
         Owner->VacuumComplete(generation, ctx);
     }
-    if (notifyOwner) {
+    if (notifyOwner && Owner) {
         Owner->MoveDataCompleted(ctx);
     }
     for (const auto& actor : subscribers) {
         ctx.Send(actor, new TEvTablet::TEvMoveDataResponse(
-            TabletId(),
+            tabletId,
             NKikimrTabletBase::TEvMoveDataResponse::Success));
     }
 }

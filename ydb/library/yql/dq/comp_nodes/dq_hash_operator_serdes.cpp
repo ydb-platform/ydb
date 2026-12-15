@@ -140,6 +140,7 @@ void ParseNativeStringKeys(TCallable& callable, NDqHashOperatorCommon::TCombiner
         }
     }
 
+    std::vector<ui32> sourceUses(items.size());
     for (size_t k = 0; k < keys.size(); ++k) {
         const auto source = std::find_if(items.begin(), items.end(), [&](TRuntimeNode item) {
             return item.GetNode() == keys[k].GetNode();
@@ -149,6 +150,7 @@ void ParseNativeStringKeys(TCallable& callable, NDqHashOperatorCommon::TCombiner
             return;
         }
         nodes.NativeStringKeySources[k] = source - items.begin();
+        ++sourceUses[nodes.NativeStringKeySources[k]];
         auto* type = keys[k].GetStaticType();
         if (type->IsOptional()) {
             type = AS_TYPE(TOptionalType, type)->GetItemType();
@@ -157,15 +159,9 @@ void ParseNativeStringKeys(TCallable& callable, NDqHashOperatorCommon::TCombiner
         nodes.NativeStringKeys[k] = slot && (*slot == NUdf::EDataSlot::String || *slot == NUdf::EDataSlot::Utf8) &&
             !stateUsage.Contains(keyArgs[k]) && !stateUsage.Contains(*source) && !finishUsage.Contains(finishKeys[k]);
     }
-    // Aliases of an input must agree before its owning value can be omitted
-    std::vector<bool> materialized(items.size(), false);
+    // Repeated keys share the backing buffer of the unboxed input
     for (size_t k = 0; k < keys.size(); ++k) {
-        if (!nodes.NativeStringKeys[k]) {
-            materialized[nodes.NativeStringKeySources[k]] = true;
-        }
-    }
-    for (size_t k = 0; k < keys.size(); ++k) {
-        if (materialized[nodes.NativeStringKeySources[k]]) {
+        if (sourceUses[nodes.NativeStringKeySources[k]] > 1) {
             nodes.NativeStringKeys[k] = false;
         }
     }

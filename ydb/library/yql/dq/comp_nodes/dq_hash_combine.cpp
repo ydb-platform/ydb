@@ -2117,12 +2117,8 @@ public:
                 blockItem = InputReaders[i]->GetItem(*array, CurrentInputBatchPtr);
             }
             if (NativeStrings && NativeInputKeys[i]) {
-                const auto string = blockItem ? TDqHashCombineString::Borrow(blockItem.AsStringRef()) : TDqHashCombineString{};
-                for (size_t k = 0; k < KeyTypes.size(); ++k) {
-                    if (Nodes.NativeStringKeys[k] && Nodes.NativeStringKeySources[k] == i) {
-                        PrefetchStringKeys[PrefetchCount * KeyTypes.size() + k] = string;
-                    }
-                }
+                PrefetchStringKeys[PrefetchCount * KeyTypes.size() + *NativeInputKeys[i]] =
+                    blockItem ? TDqHashCombineString::Borrow(blockItem.AsStringRef()) : TDqHashCombineString{};
                 RowBuffer[i] = TUnboxedValuePod{};
             } else {
                 RowBuffer[i] = InputItemConverters[i]->MakeValue(blockItem, Ctx.HolderFactory);

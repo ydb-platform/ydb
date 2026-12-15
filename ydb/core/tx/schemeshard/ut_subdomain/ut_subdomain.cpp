@@ -2199,14 +2199,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         auto initialDomainDesc = DescribePath(runtime, "/MyRoot");
         ui64 expectedDomainPaths = initialDomainDesc.GetPathDescription().GetDomainDescription().GetPathsInside();
 
-        TLocalPathId subdomainPathId = GetNextLocalPathId(runtime, txId);
-
-        TestCreateSubDomain(runtime, txId++,  "/MyRoot",
+        TestCreateSubDomain(runtime, ++txId,  "/MyRoot",
                             "Name: \"USER_0\"");
-        env.TestWaitNotification(runtime, 100);
+        env.TestWaitNotification(runtime, txId);
         expectedDomainPaths += 1;
 
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
+        const auto describeResult = DescribePath(runtime, "/MyRoot/USER_0");
+        const auto subdomainPathId = describeResult.GetPathId();
+        TestDescribeResult(describeResult,
                            {NLs::IsSubDomain("USER_0"),
                             NLs::PathVersionEqual(3),
                             NLs::PathsInsideDomain(0),
@@ -2216,13 +2216,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {NLs::PathsInsideDomain(expectedDomainPaths),
                             NLs::ShardsInsideDomain(0)});
 
-        TestAlterSubDomain(runtime, txId++,  "/MyRoot",
+        TestAlterSubDomain(runtime, ++txId,  "/MyRoot",
                            "PlanResolution: 50 "
                            "Coordinators: 1 "
                            "Mediators: 2 "
                            "TimeCastBucketsPerMediator: 2 "
                            "Name: \"USER_0\"");
-        env.TestWaitNotification(runtime, 101);
+        env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
                            {LsCheckSubDomainParamsAfterAlter("USER_0", 2, subdomainPathId),
                             NLs::PathVersionEqual(4),
@@ -2233,7 +2233,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {NLs::PathsInsideDomain(expectedDomainPaths),
                             NLs::ShardsInsideDomain(0)});
 
-        TestAlterSubDomain(runtime, txId++,  "/MyRoot",
+        TestAlterSubDomain(runtime, ++txId,  "/MyRoot",
                            "StoragePools { "
                            "  Name: \"pool-1\" "
                            "  Kind: \"pool-kind-1\" "
@@ -2251,7 +2251,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            "  Kind: \"hdd-2\""
                            "}"
                            "Name: \"USER_0\"");
-        env.TestWaitNotification(runtime, 102);
+        env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
                            {NLs::StoragePoolsEqual({"pool-1", "pool-2", "pool-hdd-1", "pool-hdd-2"}),
                             NLs::PathVersionEqual(5),
@@ -2261,7 +2261,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {NLs::PathsInsideDomain(expectedDomainPaths),
                             NLs::ShardsInsideDomain(0)});
 
-        TestAlterSubDomain(runtime, txId++,  "/MyRoot",
+        TestAlterSubDomain(runtime, ++txId,  "/MyRoot",
                            "StoragePools { "
                            "  Name: \"pool-1\" "
                            "  Kind: \"pool-kind-1\" "
@@ -2283,7 +2283,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            "  Kind: \"hdd-2\""
                            "}"
                            "Name: \"USER_0\"");
-        env.TestWaitNotification(runtime, 103);
+        env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
                            {NLs::StoragePoolsEqual({"pool-1", "pool-2", "pool-hdd-1", "pool-hdd-2", "pool-hdd-3"}),
                             NLs::PathVersionEqual(6),
@@ -2293,8 +2293,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                            {NLs::PathsInsideDomain(expectedDomainPaths),
                             NLs::ShardsInsideDomain(0)});
 
-        TestDropSubDomain(runtime, txId++,  "/MyRoot", "USER_0");
-        env.TestWaitNotification(runtime, 104);
+        TestDropSubDomain(runtime, ++txId,  "/MyRoot", "USER_0");
+        env.TestWaitNotification(runtime, txId);
         expectedDomainPaths -= 1;
 
         TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),

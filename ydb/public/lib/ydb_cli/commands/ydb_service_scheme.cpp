@@ -40,6 +40,30 @@ TString ParentPath(TStringBuf path) {
     return slash == TStringBuf::npos ? TString(".") : TString(path.substr(0, slash == 0 ? 1 : slash));
 }
 
+TString NormalizeSchemePath(const TString& path) {
+    auto result = NormalizePath(path);
+    if (result.StartsWith("./")) {
+        result.erase(0, 2);
+    }
+    return result;
+}
+
+// A relative -d is resolved under the domain, not under '/'. The first
+// component of an absolute argument is that domain. Keep RPC paths as given.
+TString DatabaseRoot(const TString& database, const TString& path) {
+    if (database.StartsWith('/')) {
+        return NormalizePath(database);
+    }
+    if (!path.StartsWith('/')) {
+        return ".";
+    }
+    return NormalizePath(Join('/', path.substr(0, path.find('/', 1)), database));
+}
+
+TString ComparablePath(const TString& path, const TString& database) {
+    return path.StartsWith('/') ? path : NormalizePath(Join('/', database, path));
+}
+
 void AdjustCopyPath(TString& path, const TClientCommand::TConfig& config) {
     if (path.empty()) {
         throw TMisuseException() << "Source and destination paths must not be empty";
@@ -48,16 +72,19 @@ void AdjustCopyPath(TString& path, const TClientCommand::TConfig& config) {
         throw TMisuseException() << "Parent navigation (..) is not supported in a copy path";
     }
     AdjustPath(path, config);
-    path = NormalizePath(path);
+    path = NormalizeSchemePath(path);
     if (path.empty()) {
         throw TMisuseException() << "Cannot copy from or to the cluster root";
     }
 }
 
 void CheckDatabaseBoundary(NScheme::TSchemeClient& client, const TString& path, const TString& database,
-                       const NScheme::TDescribePathSettings& settings) {
-    if (database.StartsWith('/') && !IsWithinPath(database, path)) {
+                           const NScheme::TDescribePathSettings& settings) {
+    if (path.StartsWith('/') && !IsWithinPath(database, path)) {
         throw TMisuseException() << "Path must be within the connected database: " << path;
+    }
+    if (path == database) {
+        return;
     }
     // A nested database can be a lexical descendant of the connected database.
     // Do not cross its boundary even if DescribePath is allowed there.
@@ -66,7 +93,7 @@ void CheckDatabaseBoundary(NScheme::TSchemeClient& client, const TString& path, 
     {
         const auto result = client.DescribePath(parent, settings).ExtractValueSync();
         NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
-        if (result.GetEntry().Type == NScheme::ESchemeEntryType::SubDomain && ParentPath(parent) != "/") {
+        if (result.GetEntry().Type == NScheme::ESchemeEntryType::SubDomain) {
             throw TMisuseException() << "Path must be within the connected database: " << path;
         }
     }
@@ -143,11 +170,12 @@ void TCommandRemoveSchemeObject::Config(TConfig& config) {
 void TCommandRemoveSchemeObject::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
     ParsePath(config, 0);
-    if (Path.empty() || (Path.StartsWith('/') && NormalizePath(Path).empty())) {
+    Path = NormalizeSchemePath(Path);
+    if (Path.empty()) {
         throw TMisuseException() << "Cannot remove the cluster root";
     }
     if (!DirectoryOnly) {
-        if (Path == "." || Path == NormalizePath(config.Database)) {
+        if (Path == "." || Path == DatabaseRoot(config.Database, Path)) {
             throw TMisuseException() << "Cannot remove a database with scheme rm";
         }
         if (NDump::HasParentPathComponent(Path)) {
@@ -163,7 +191,7 @@ int TCommandRemoveSchemeObject::Run(TConfig& config) {
     auto driver = CreateDriver(config);
     NScheme::TSchemeClient schemeClient(driver);
     if (!DirectoryOnly) {
-        CheckDatabaseBoundary(schemeClient, Path, NormalizePath(config.Database), FillSettings(NScheme::TDescribePathSettings()));
+        CheckDatabaseBoundary(schemeClient, Path, DatabaseRoot(config.Database, Path), FillSettings(NScheme::TDescribePathSettings()));
     }
     const auto defaultPrompt = Recursive || !DirectoryOnly ? ERecursiveRemovePrompt::Once : ERecursiveRemovePrompt::Never;
     const auto settings = FillSettings(TRemoveDirectoryRecursiveSettings())
@@ -207,7 +235,7 @@ void TCommandCopySchemeObject::Config(TConfig& config) {
     TYdbOperationCommand::Config(config);
     config.Opts->AddLongOption('r', "recursive", "Copy an empty directory or a directory containing only row tables. Nested directories are not supported")
         .StoreTrue(&Recursive);
-    config.Opts->AddLongOption("best-effort", "Skip unsupported objects and continue after individual errors. An incomplete copy returns a nonzero exit code")
+    config.Opts->AddLongOption("best-effort", "Skip unsupported entries. Still stop on any copy error. An incomplete copy returns a nonzero exit code")
         .StoreTrue(&BestEffort);
     config.SetFreeArgsNum(2);
     SetFreeArgTitle(0, "<source>", "Scheme path to copy");
@@ -233,7 +261,7 @@ void TCommandCopySchemeObject::ResolveDestination(NScheme::TSchemeClient& scheme
         NStatusHelpers::ThrowOnErrorOrPrintIssues(destination);
         throw TMisuseException() << "Destination already exists: " << Destination;
     }
-    if (IsWithinPath(Source, Destination)) {
+    if (IsWithinPath(ComparablePath(Source, database), ComparablePath(Destination, database))) {
         throw TMisuseException() << "Cannot copy a path onto itself or into its own subtree";
     }
     CheckDatabaseBoundary(schemeClient, Destination, database, describeSettings);
@@ -260,7 +288,7 @@ int TCommandCopySchemeObject::Run(TConfig& config) {
     auto driver = CreateDriver(config);
     NScheme::TSchemeClient schemeClient(driver);
     const auto describeSettings = FillSettings(NScheme::TDescribePathSettings());
-    const auto database = NormalizePath(config.Database);
+    const auto database = DatabaseRoot(config.Database, Source.StartsWith('/') ? Source : Destination);
     CheckDatabaseBoundary(schemeClient, Source, database, describeSettings);
     const auto source = schemeClient.DescribePath(Source, describeSettings).ExtractValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(source);
@@ -276,15 +304,15 @@ int TCommandCopySchemeObject::Run(TConfig& config) {
     ResolveDestination(schemeClient, database);
 
     NTable::TTableClient tableClient(driver);
-    const auto copySettings = FillSettings(NTable::TCopyTableSettings());
+    const auto copySettings = FillSettings(NTable::TCopyTablesSettings());
     const auto sessionSettings = FillSettings(NTable::TCreateSessionSettings());
     const auto copyTable = [&](const TString& src, const TString& dst) -> TStatus {
         auto session = tableClient.GetSession(sessionSettings).ExtractValueSync();
         if (!session.IsSuccess()) {
             return session;
         }
-        // Do not retry: CopyTable can return success when a destination appears concurrently.
-        return session.GetSession().CopyTable(src, dst, copySettings).ExtractValueSync();
+        // Unlike CopyTable, CopyTables fails atomically if another client created the destination.
+        return session.GetSession().CopyTables({NTable::TCopyItem(src, dst)}, copySettings).ExtractValueSync();
     };
 
     if (sourceType == ESchemeEntryType::Table) {
@@ -332,14 +360,10 @@ int TCommandCopySchemeObject::Run(TConfig& config) {
         if (!status.IsSuccess()) {
             Cerr << "Failed: " << src << " -> " << dst << " (" << status.GetStatus() << "): "
                  << status.GetIssues().ToString() << Endl;
-            incomplete = true;
-            if (!BestEffort) {
-                break;
-            }
-        } else {
-            NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
-            Cout << "Copied: " << src << " -> " << dst << Endl;
+            return EXIT_FAILURE;
         }
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+        Cout << "Copied: " << src << " -> " << dst << Endl;
     }
     return incomplete ? EXIT_FAILURE : EXIT_SUCCESS;
 }
@@ -671,7 +695,7 @@ int TCommandChangeOwner::Run(TConfig& config) {
 
     const auto listing = RecursiveList(client, Path, TRecursiveListSettings()
         .ListDirectorySettings(FillSettings(NScheme::TListDirectorySettings()))
-        .SkipMode(ERecursiveListSkipMode::None)
+        .SkipMode(ERecursiveListSkipMode::Virtual)
         .SkipOldSecrets(false));
     NStatusHelpers::ThrowOnErrorOrPrintIssues(listing.Status);
     for (const auto& entry : listing.Entries) {

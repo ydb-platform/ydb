@@ -634,6 +634,31 @@ class TestSchemeOperations:
         execute_ydb_cli_command(node, ydb_database, ["scheme", "cp", "-r", "empty", "empty-copy"])
         assert not driver.scheme_client.list_directory(f"{ydb_database}/empty-copy").children
 
+    def test_relative_database_paths(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        name = ydb_database.rsplit("/", 1)[-1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme(f"CREATE TABLE `{name}` (key Uint64, PRIMARY KEY (key));")
+        execute_ydb_cli_command(node, name, ["scheme", "mkdir", "src"])
+
+        for source, target in [
+            ("././src", "src/new"),
+            ("./src", f"{ydb_database}/src/new"),
+            (f"{ydb_database}/src", "./src/new"),
+        ]:
+            result = run_ydb_cli_command(node, name, ["scheme", "cp", "-r", source, target], check_exit_code=False)
+            assert result.exit_code != 0 and b"own subtree" in result.std_err
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        scheme = driver.scheme_client
+        assert not scheme.list_directory(f"{ydb_database}/src").children
+
+        execute_ydb_cli_command(node, name, ["scheme", "cp", f"{ydb_database}/{name}", "dst"])
+        execute_ydb_cli_command(node, name, ["scheme", "rm", "-f", name])
+        assert scheme.describe_path(f"{ydb_database}/dst").name == "dst"
+        execute_ydb_cli_command(node, name, ["scheme", "rm", "-rf", f"{ydb_database}/dst"])
+        assert not {name, "dst"}.intersection(entry.name for entry in scheme.list_directory(ydb_database).children)
+
     def test_rm_preserves_directory_and_database_guards(self, ydb_cluster, ydb_database, ydb_client_session):
         node = ydb_cluster.nodes[1]
         execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
@@ -683,6 +708,25 @@ class TestSchemeOperations:
         answer("y")
         missing = run_ydb_cli_command(node, ydb_database, ["scheme", "describe", target], check_exit_code=False)
         assert missing.exit_code != 0
+
+    def test_rm_interactive_keeps_declined_subtree(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            for name in ("keep", "remove"):
+                session.execute_scheme(f"CREATE TABLE `dir/{name}` (key Uint64, PRIMARY KEY (key));")
+
+        args = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database.rsplit("/", 1)[-1],
+                "scheme", "rm", "-ri", "dir"]
+        with pexpect.spawn(ydb_bin(), args, encoding="utf-8", timeout=15, env={**os.environ, "TERM": "xterm"}) as child:
+            for _ in range(2):
+                keep = child.expect_exact(["dir/keep'", "dir/remove'"]) == 0
+                child.expect_exact("[y/N]")
+                child.send("n\r" if keep else "y\r")
+            BaseInteractiveTest.close_interactive(child)
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        scheme = driver.scheme_client
+        assert [entry.name for entry in scheme.list_directory(f"{ydb_database}/dir").children] == ["keep"]
 
     def test_chown_descendants(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
         node = ydb_cluster.nodes[1]

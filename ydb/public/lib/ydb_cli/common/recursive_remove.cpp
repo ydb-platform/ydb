@@ -10,6 +10,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
+#include <util/generic/function_ref.h>
+#include <util/generic/hash_set.h>
 #include <util/string/builder.h>
 #include <util/system/type_name.h>
 
@@ -154,6 +156,36 @@ bool Prompt(ERecursiveRemovePrompt mode, const TString& path, NScheme::ESchemeEn
     }
 }
 
+class TRemovalPrompt {
+public:
+    explicit TRemovalPrompt(ERecursiveRemovePrompt mode)
+        : Mode(mode)
+    {}
+
+    TStatus RemoveIfConfirmed(const TString& path, ESchemeEntryType type, TFunctionRef<TStatus()> remove) {
+        // Only per-object prompting is stateful; these removals run serially.
+        if (Mode != ERecursiveRemovePrompt::Always) {
+            return remove();
+        }
+        if (Preserved.contains(path)) {
+            return TStatus(EStatus::SUCCESS, {});
+        }
+        if (Prompt(path, type)) {
+            return remove();
+        }
+
+        // Dropping a container (e.g. a backup collection) may cascade to a declined child.
+        for (auto slash = path.rfind('/'); slash != TString::npos && slash > 0; slash = path.rfind('/', slash - 1)) {
+            Preserved.insert(path.substr(0, slash));
+        }
+        return TStatus(EStatus::SUCCESS, {});
+    }
+
+private:
+    ERecursiveRemovePrompt Mode;
+    THashSet<TString> Preserved;
+};
+
 template <typename TClient, typename TSettings>
 using TRemoveFunc = TStatus(*)(TClient&, const TString&, const TSettings&);
 
@@ -164,19 +196,17 @@ TStatus Remove(
     TClient& specializedClient,
     const ESchemeEntryType type,
     const TString& path,
-    ERecursiveRemovePrompt prompt,
+    TRemovalPrompt& prompt,
     const TRemoveDirectorySettings& settings
 ) {
-    if (Prompt(prompt, path, type, false)) {
+    return prompt.RemoveIfConfirmed(path, type, [&] {
         auto status = func(specializedClient, path, TSettings(settings));
         if (status.GetStatus() == EStatus::SCHEME_ERROR && schemeClient.DescribePath(path).ExtractValueSync().GetStatus() == EStatus::SCHEME_ERROR) {
             Cerr << "WARNING: Couldn't delete path: \'" << path << "\'. It was probably already deleted in another process" << Endl;
             return TStatus(EStatus::SUCCESS, {});
         }
         return status;
-    } else {
-        return TStatus(EStatus::SUCCESS, {});
-    }
+    });
 }
 
 TStatus Remove(
@@ -188,7 +218,7 @@ TStatus Remove(
     NKeyValue::TKeyValueClient& keyValueClient,
     const ESchemeEntryType type,
     const TString& path,
-    ERecursiveRemovePrompt prompt,
+    TRemovalPrompt& prompt,
     const TRemoveDirectorySettings& settings
 ) {
     switch (type) {
@@ -429,9 +459,10 @@ namespace NInternal {
                 .SessionPoolSettings(NQuery::TSessionPoolSettings().MaxActiveSessions(settings.Threads_))),
             coordinationClient = NCoordination::TClient(driver),
             keyValueClient = NKeyValue::TKeyValueClient(driver),
+            prompt = TRemovalPrompt(settings.Prompt_),
             settings
         ](const TSchemeEntry& entry) mutable {
-            return Remove(schemeClient, tableClient, topicClient, queryClient, coordinationClient, keyValueClient, entry.Type, TString(entry.Name), settings.Prompt_, settings);
+            return Remove(schemeClient, tableClient, topicClient, queryClient, coordinationClient, keyValueClient, entry.Type, TString(entry.Name), prompt, settings);
         };
     }
 

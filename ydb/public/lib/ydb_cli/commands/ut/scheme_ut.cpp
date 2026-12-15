@@ -28,7 +28,10 @@ public:
     Entry::Type ListedSourceType = Entry::DIRECTORY;
     Entry::Type ChildType = Entry::TABLE;
     bool DestinationPopulated = false;
+    Ydb::StatusIds::StatusCode SessionStatus = Ydb::StatusIds::SUCCESS;
+    Ydb::StatusIds::StatusCode CopyStatus = Ydb::StatusIds::SCHEME_ERROR;
     std::atomic_uint SessionAttempts = 0;
+    std::atomic_uint CopyAttempts = 0;
     std::atomic_uint OwnerChanges = 0;
     std::atomic_uint SubdomainReads = 0;
     std::atomic_uint UnexpectedRequests = 0;
@@ -74,7 +77,9 @@ private:
             return Reply(response, Ydb::StatusIds::SCHEME_ERROR);
         }
         Ydb::Scheme::DescribePathResult result;
-        result.mutable_self()->set_type(request->path() == "/Root/nested" || request->path() == "/Root"
+        result.mutable_self()->set_type(
+            request->path() == "/Root/nested" || request->path() == "/Root"
+            || request->path() == "/Root/mydb" || request->path() == "mydb" || request->path() == "/Root/mydb/nested"
             ? Entry::DATABASE : SourceType);
         response->mutable_operation()->mutable_result()->PackFrom(result);
         return Reply(response);
@@ -86,6 +91,25 @@ private:
         Ydb::Scheme::ListDirectoryResult result;
         if (request->path() == "/Root") {
             result.mutable_self()->set_type(ParentType);
+        } else if (request->path() == "/Root/.metadata") {
+            result.mutable_self()->set_type(Entry::DIRECTORY);
+            for (const auto* name : {"secrets", "ordinary"}) {
+                auto* child = result.add_children();
+                child->set_name(name);
+                child->set_type(Entry::DIRECTORY);
+            }
+        } else if (request->path() == "/Root/.metadata/ordinary") {
+            return Reply(response, Ydb::StatusIds::UNAUTHORIZED);
+        } else if (request->path() == "/Root/store") {
+            result.mutable_self()->set_type(Entry::COLUMN_STORE);
+            for (const auto* name : {".sys", ".sys_health", ".metadata_user", ".tmp_user", ".backups_user"}) {
+                auto* child = result.add_children();
+                child->set_name(name);
+                child->set_type(Entry::DIRECTORY);
+            }
+            result.add_children()->set_type(Entry::SYS_VIEW);
+        } else if (TStringBuf(request->path()).StartsWith("/Root/store/") && request->path() != "/Root/store/.sys") {
+            result.mutable_self()->set_type(Entry::DIRECTORY);
         } else if (request->path() == "/Root/src") {
             result.mutable_self()->set_type(ListedSourceType);
             for (const auto* name : {"a", "b"}) {
@@ -93,6 +117,8 @@ private:
                 child->set_name(name);
                 child->set_type(ChildType);
             }
+        } else if (ChildType == Entry::DIRECTORY && request->path() == "/Root/src/a") {
+            return Reply(response, Ydb::StatusIds::UNAUTHORIZED);
         } else if (ChildType == Entry::DATABASE && (request->path() == "/Root/src/a" || request->path() == "/Root/src/b")) {
             ++SubdomainReads;
             result.mutable_self()->set_type(Entry::DATABASE);
@@ -119,7 +145,23 @@ private:
         Ydb::Table::CreateSessionResponse* response) override
     {
         ++SessionAttempts;
-        return Reply(response, Ydb::StatusIds::BAD_REQUEST);
+        Ydb::Table::CreateSessionResult result;
+        result.set_session_id("scheme-test-session");
+        response->mutable_operation()->mutable_result()->PackFrom(result);
+        return Reply(response, SessionStatus);
+    }
+
+    grpc::Status CopyTables(grpc::ServerContext*, const Ydb::Table::CopyTablesRequest* request,
+        Ydb::Table::CopyTablesResponse* response) override
+    {
+        ++CopyAttempts;
+        if (request->tables_size() != 1
+            || (request->tables(0).source_path() != "/Root/src" && request->tables(0).source_path() != "/Root/src/a")
+            || (request->tables(0).destination_path() != "/Root/dst" && request->tables(0).destination_path() != "/Root/dst/a"))
+        {
+            ++UnexpectedRequests;
+        }
+        return Reply(response, CopyStatus);
     }
 
     grpc::Status ModifyPermissions(grpc::ServerContext*, const Ydb::Scheme::ModifyPermissionsRequest* request,
@@ -137,6 +179,7 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "", "dst"}), yexception, "must not be empty");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "src", "../dst"}), yexception, "Parent navigation");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/", "dst"}, "/"), yexception, "cluster root");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/src", "dst"}, "/"), yexception, "Use --recursive");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/Root2/src", "dst"}), yexception, "connected database");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "-r", "/Root", "dst"}), yexception, "unsupported entry type");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "../dir"}), yexception, "Parent navigation");
@@ -145,10 +188,15 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
     }
 
     Y_UNIT_TEST(NonPathDatabaseName) {
-        // An alias does not identify a path prefix. In particular, "src" has no slash.
+        // A relative database name is interpreted under the cluster's domain.
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "."}, "alias"), yexception, "Cannot remove a database");
         UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "src", "dst"}, "alias"), yexception, "Use --recursive");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/Root/src", "dst"}, "alias"), yexception, "Use --recursive");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/Root/mydb/src", "dst"}, "mydb"), yexception, "Use --recursive");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"cp", "/Root/mydb2/src", "dst"}, "mydb"), yexception, "connected database");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "/Root/mydb/nested/t"}, "mydb"), yexception, "connected database");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "mydb/t"}, "mydb"), yexception, "connected database");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "././"}, "mydb"), yexception, "Cannot remove a database");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TServer().Run({"rm", "-rf", "/Root/mydb"}, "mydb"), yexception, "Cannot remove a database");
     }
 
     Y_UNIT_TEST(RejectNestedDatabases) {
@@ -188,13 +236,54 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
         UNIT_ASSERT_VALUES_EQUAL(destination.SessionAttempts.load(), 0);
     }
 
-    Y_UNIT_TEST(BestEffortKeepsGoingAfterTableFailure) {
-        TServer stop;
-        UNIT_ASSERT_VALUES_EQUAL(stop.Run({"cp", "-r", "src", "dst"}), EXIT_FAILURE);
-        UNIT_ASSERT_VALUES_EQUAL(stop.SessionAttempts.load(), 1);
-        TServer keepGoing;
-        UNIT_ASSERT_VALUES_EQUAL(keepGoing.Run({"cp", "-r", "--best-effort", "src", "dst"}), EXIT_FAILURE);
-        UNIT_ASSERT_VALUES_EQUAL(keepGoing.SessionAttempts.load(), 2);
+    Y_UNIT_TEST(CopyRejectsConcurrentDestination) {
+        TServer server;
+        server.SourceType = Entry::TABLE;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run({"cp", "src", "dst"}), yexception, "SCHEME_ERROR");
+        UNIT_ASSERT_VALUES_EQUAL(server.CopyAttempts.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
+    }
+
+    Y_UNIT_TEST(BestEffortStopsAtFirstRpcFailure) {
+        TServer session;
+        session.SessionStatus = Ydb::StatusIds::BAD_REQUEST;
+        UNIT_ASSERT_VALUES_EQUAL(session.Run({"cp", "-r", "--best-effort", "src", "dst"}), EXIT_FAILURE);
+        UNIT_ASSERT_VALUES_EQUAL(session.SessionAttempts.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(session.CopyAttempts.load(), 0);
+
+        for (auto status : {Ydb::StatusIds::SCHEME_ERROR, Ydb::StatusIds::PRECONDITION_FAILED,
+                            Ydb::StatusIds::OVERLOADED, Ydb::StatusIds::UNAVAILABLE, Ydb::StatusIds::UNDETERMINED}) {
+            TServer server;
+            server.CopyStatus = status;
+            UNIT_ASSERT_VALUES_EQUAL(server.Run({"cp", "-r", "--best-effort", "src", "dst"}), EXIT_FAILURE);
+            UNIT_ASSERT_VALUES_EQUAL(server.CopyAttempts.load(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
+        }
+    }
+
+    Y_UNIT_TEST(RecursiveChownSkipsOnlyVirtualAndPrivateChildren) {
+        TServer store;
+        UNIT_ASSERT_VALUES_EQUAL(store.Run({"permissions", "chown", "-R", "store", "user"}), EXIT_SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(store.UnexpectedRequests.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(store.OwnerChanges.load(), 5);
+
+        TServer table;
+        table.ListedSourceType = Entry::COLUMN_TABLE;
+        UNIT_ASSERT_VALUES_EQUAL(table.Run({"permissions", "chown", "-R", "src", "user"}), EXIT_SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(table.OwnerChanges.load(), 1);
+    }
+
+    Y_UNIT_TEST(RemovalSkipsLegacySecretsButVisitsOtherDirectories) {
+        TServer server;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run({"rm", "-rf", ".metadata"}), yexception, "UNAUTHORIZED");
+        UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
+    }
+
+    Y_UNIT_TEST(RecursiveChownAbortsBeforeMutationOnListingError) {
+        TServer server;
+        server.ChildType = Entry::DIRECTORY;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run({"permissions", "chown", "-R", "src", "user"}), yexception, "UNAUTHORIZED");
+        UNIT_ASSERT_VALUES_EQUAL(server.OwnerChanges.load(), 0);
     }
 
     Y_UNIT_TEST(StopAtFirstChangeOwnerError) {

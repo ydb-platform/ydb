@@ -158,33 +158,19 @@ void TBuildSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
     } else {
         std::shared_ptr<arrow::RecordBatch> pkBatch =
             NArrow::TColumnOperator().Extract(OriginalBatch, Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->fields());
-        auto batches = NArrow::NMerger::TRWSortableBatchPosition::SplitByBordersInIntervalPositions(
-            OriginalBatch, Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->field_names(), WriteData.GetData()->GetSeparationPoints());
         NColumnShard::TWriteResult wResult(WriteData.GetWriteMetaPtr(), WriteData.GetSize(), pkBatch, false, OriginalBatch->num_rows());
-        std::vector<TPortionWriteController::TInsertPortion> portions;
-        ISnapshotSchema::TWriteBlobPrepareStats totalStats;
-        for (auto&& batch : batches) {
-            if (!batch) {
-                continue;
-            }
-            ISnapshotSchema::TWriteBlobPrepareStats prepareStats;
-            auto portionConclusion =
-                Context.GetActualSchema()->PrepareForWrite(Context.GetActualSchema(), WriteData.GetWriteMeta().GetPathId().InternalPathId, batch,
-                    WriteData.GetWriteMeta().GetModificationType(), Context.GetStoragesManager(), Context.GetSplitterCounters(), &prepareStats);
-            totalStats.DataDuration += prepareStats.DataDuration;
-            totalStats.DataBytes += prepareStats.DataBytes;
-            totalStats.IndexDuration += prepareStats.IndexDuration;
-            totalStats.IndexBytes += prepareStats.IndexBytes;
-            if (portionConclusion.IsFail()) {
-                NColumnShard::TrackWritePrepareBlobs(
-                    WriteData.GetWriteMeta(), totalStats.DataDuration, totalStats.DataBytes, totalStats.IndexDuration, totalStats.IndexBytes);
-                ReplyError(portionConclusion.GetErrorMessage(), NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Request);
-                return;
-            }
-            portions.emplace_back(portionConclusion.DetachResult());
-        }
+        ISnapshotSchema::TWriteBlobPrepareStats prepareStats;
+        auto portionConclusion = Context.GetActualSchema()->PrepareForWrite(Context.GetActualSchema(),
+            WriteData.GetWriteMeta().GetPathId().InternalPathId, OriginalBatch, WriteData.GetWriteMeta().GetModificationType(),
+            Context.GetStoragesManager(), Context.GetSplitterCounters(), &prepareStats);
         NColumnShard::TrackWritePrepareBlobs(
-            WriteData.GetWriteMeta(), totalStats.DataDuration, totalStats.DataBytes, totalStats.IndexDuration, totalStats.IndexBytes);
+            WriteData.GetWriteMeta(), prepareStats.DataDuration, prepareStats.DataBytes, prepareStats.IndexDuration, prepareStats.IndexBytes);
+        if (portionConclusion.IsFail()) {
+            ReplyError(portionConclusion.GetErrorMessage(), NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Request);
+            return;
+        }
+        std::vector<TPortionWriteController::TInsertPortion> portions;
+        portions.emplace_back(portionConclusion.DetachResult());
         auto writeController = std::make_shared<NOlap::TPortionWriteController>(
             Context.GetTabletActorId(), WriteData.GetBlobsAction(), wResult, std::move(portions));
         WriteData.GetWriteMetaPtr()->OnStage(NEvWrite::EWriteStage::SlicesReady);

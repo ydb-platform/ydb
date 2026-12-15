@@ -159,11 +159,6 @@ protected:
     }
 
 public:
-    virtual NArrow::NMerger::TIntervalPositions GetBucketPositions() const override {
-        NArrow::NMerger::TIntervalPositions result = Levels.back()->GetBucketPositions(PrimaryKeysSchema);
-        return result;
-    }
-
     ~TOptimizerPlanner() = default;
 
     TOptimizerPlanner(const TInternalPathId pathId, const std::shared_ptr<IStoragesManager>& storagesManager,

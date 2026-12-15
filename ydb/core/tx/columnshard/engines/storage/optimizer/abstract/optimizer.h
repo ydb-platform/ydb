@@ -370,8 +370,6 @@ public:
         return DoDebugString();
     }
 
-    virtual NArrow::NMerger::TIntervalPositions GetBucketPositions() const = 0;
-
     NJson::TJsonValue SerializeToJsonVisual() const {
         return DoSerializeToJsonVisual();
     }

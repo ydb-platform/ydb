@@ -645,7 +645,6 @@ private:
     TPortionsPool Others;
     TInstant NextActualizeInstant = TInstant::Zero();
     std::optional<NArrow::TSimpleRow> NextBorder;
-    YDB_READONLY_DEF(std::optional<NArrow::NMerger::TSortableBatchPosition>, StartPos);
 
     void MoveNextBorderTo(TPortionsBucket& dest) {
         dest.NextBorder = NextBorder;
@@ -740,16 +739,12 @@ public:
         return TModificationGuard(*this);
     }
 
-    TPortionsBucket(
-        const std::shared_ptr<TPortionInfo>& portion, const std::shared_ptr<arrow::Schema>& pkSchema, const std::shared_ptr<TCounters>& counters)
+    TPortionsBucket(const std::shared_ptr<TPortionInfo>& portion, const std::shared_ptr<TCounters>& counters)
         : MainPortion(portion)
         , Counters(counters)
         , Others(Counters, GetCommonFreshnessCheckDuration())
     {
         if (MainPortion) {
-            NArrow::NMerger::TSortableBatchPosition sBatchPosition(
-                MainPortion->IndexKeyStart().ToBatch(), 0, pkSchema->field_names(), {}, false);
-            StartPos = std::move(sBatchPosition);
             Counters->PortionsAlone->AddPortion(MainPortion);
         }
     }
@@ -1051,7 +1046,7 @@ private:
     }
 
     void AddBucket(const std::shared_ptr<TPortionInfo>& portion) {
-        auto insertInfo = Buckets.emplace(portion->IndexKeyStart(), std::make_shared<TPortionsBucket>(portion, PrimaryKeysSchema, Counters));
+        auto insertInfo = Buckets.emplace(portion->IndexKeyStart(), std::make_shared<TPortionsBucket>(portion, Counters));
         YDB_LOG_VERIFY(insertInfo.second);
         if (insertInfo.first == Buckets.begin()) {
             RemoveBucketFromRating(LeftBucket);
@@ -1072,7 +1067,7 @@ public:
         const std::shared_ptr<TCounters>& counters)
         : PrimaryKeysSchema(primaryKeysSchema)
         , StoragesManager(storagesManager)
-        , LeftBucket(std::make_shared<TPortionsBucket>(nullptr, primaryKeysSchema, counters))
+        , LeftBucket(std::make_shared<TPortionsBucket>(nullptr, counters))
         , Counters(counters)
     {
         AddBucketToRating(LeftBucket);
@@ -1187,15 +1182,6 @@ public:
             }
         }
     }
-
-    NArrow::NMerger::TIntervalPositions GetBucketPositions() const {
-        NArrow::NMerger::TIntervalPositions result;
-        for (auto&& i : Buckets) {
-            YDB_LOG_VERIFY(i.second->GetStartPos());
-            result.AddPosition(*i.second->GetStartPos(), false);
-        }
-        return result;
-    }
 };
 
 class TOptimizerPlanner: public IOptimizerPlanner {
@@ -1258,10 +1244,6 @@ protected:
     }
 
 public:
-    virtual NArrow::NMerger::TIntervalPositions GetBucketPositions() const override {
-        return Buckets.GetBucketPositions();
-    }
-
     TOptimizerPlanner(const TInternalPathId pathId, const std::shared_ptr<IStoragesManager>& storagesManager,
         const std::shared_ptr<arrow::Schema>& primaryKeysSchema, const std::optional<ui64>& nodePortionsCountLimit)
         : TBase(pathId, nodePortionsCountLimit)

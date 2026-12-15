@@ -590,11 +590,6 @@ public:
     }
 
 private:
-    NArrow::NMerger::TIntervalPositions GetBucketPositions() const override {
-        // We allow and encourage intersections
-        return {};
-    }
-
     std::vector<TTaskDescription> DoGetTasksDescription() const override {
         // TODO
         return {};

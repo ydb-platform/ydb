@@ -100,10 +100,6 @@ public:
         , Container(container) {
     }
 
-    TContainerWithIndexes<TDataContainer> BuildWithAnotherContainer(const std::shared_ptr<TDataContainer>& container) const {
-        return TContainerWithIndexes<TDataContainer>(GetColumnIndexes(), container);
-    }
-
     bool operator!() const {
         return !HasContainer();
     }

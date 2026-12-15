@@ -259,10 +259,6 @@ protected:
         Core.DoActualize(currentInstant);
     }
 
-    NArrow::NMerger::TIntervalPositions GetBucketPositions() const override {
-        return {};
-    }
-
     std::vector<TTaskDescription> DoGetTasksDescription() const override {
         return {};
     }

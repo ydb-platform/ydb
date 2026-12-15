@@ -189,10 +189,6 @@ public:
         return OptimizerPlanner->SerializeToJsonVisual();
     }
 
-    NArrow::NMerger::TIntervalPositions GetBucketPositions() const {
-        return OptimizerPlanner->GetBucketPositions();
-    }
-
     void BuildActualizationTasks(NActualizer::TTieringProcessContext& context, const TDuration actualizationLag) const;
 
     std::vector<std::shared_ptr<TColumnEngineChanges>> GetOptimizationTasks(

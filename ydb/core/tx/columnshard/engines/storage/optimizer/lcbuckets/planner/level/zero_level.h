@@ -19,10 +19,6 @@ private:
 
     std::set<TOrderedPortion> Portions;
 
-    virtual NArrow::NMerger::TIntervalPositions DoGetBucketPositions(const std::shared_ptr<arrow::Schema>& /*pkSchema*/) const override {
-        return NArrow::NMerger::TIntervalPositions();
-    }
-
     virtual std::optional<TPortionsChain> DoGetAffectedPortions(
         const NArrow::TSimpleRow& /*from*/, const NArrow::TSimpleRow& /*to*/, const TMayUsePortion& /*mayUsePortion*/) const override {
         return std::nullopt;

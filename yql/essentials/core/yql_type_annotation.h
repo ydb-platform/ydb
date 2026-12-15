@@ -114,6 +114,8 @@ public:
         UserData_ = userData;
     }
 
+    void SetQueryLangVer(TLangVersion langVer);
+
     void SetUrlLoader(IUrlLoader::TPtr loader) {
         UrlLoader_ = loader;
     }
@@ -163,16 +165,18 @@ public:
     TString GetFileAliasPrefix() const override;
 
 private:
-    bool AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TMaybe<TLangVersion> langVer = Nothing(), std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr);
+    bool AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TLangVersion langVer, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr);
     THashMap<TString, TLibraryCohesion> FilterLibsByVersion() const;
     static TString ExtractPackageNameFromModule(TStringBuf moduleName);
     TString SubstParameters(const TString& str);
     bool IsSExpr(bool isYql, bool isYqls, const TString& body) const;
+    TLangVersion GetAttachedLibraryLangVer() const;
 
     const NSQLTranslation::TTranslators Translators_;
     THolder<TExprContext> OwnedCtx_;
     const TModulesTable* ParentModules_ = nullptr;
     TUserDataStorage::TPtr UserData_;
+    TLangVersion QueryLangVer_ = UnknownLangVersion;
     IUrlLoader::TPtr UrlLoader_;
     TMaybe<NYT::TNode> Parameters_;
     TCredentials::TPtr Credentials_;

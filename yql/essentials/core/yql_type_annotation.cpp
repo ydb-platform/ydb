@@ -598,7 +598,7 @@ bool TModuleResolver::AddFromFile(const std::string_view& file, TExprContext& ct
         }
     }
 
-    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos);
+    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, GetAttachedLibraryLangVer());
 }
 
 bool TModuleResolver::AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos) {
@@ -627,7 +627,7 @@ bool TModuleResolver::AddFromMemory(const std::string_view& file, const TString&
         }
     }
 
-    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, Nothing(), exports, imports);
+    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, GetAttachedLibraryLangVer(), exports, imports);
 }
 
 bool TModuleResolver::IsSExpr(bool isYql, bool isYqls, const TString& body) const {
@@ -666,7 +666,7 @@ bool TModuleResolver::AddDynamicLibrary(TStringBuf name, const TString& body, TS
     return AddFromMemory(moduleName, moduleName, syntax == "yqls", body, ctx, 1, 0, pos, langVer);
 }
 
-bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TMaybe<TLangVersion> langVer, std::vector<TString>* exports, std::vector<TString>* imports) {
+bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TLangVersion langVer, std::vector<TString>* exports, std::vector<TString>* imports) {
     auto query = body;
     if (QContext_.CanRead()) {
         auto item = QContext_.GetReader()->Get({.Component = ModuleResolverComponent, .Label = fullName}).GetValueSync();
@@ -695,7 +695,7 @@ bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& modu
         if (GetProjectSettings()) {
             settings.ProjectSettings = *GetProjectSettings();
         }
-        settings.LangVer = langVer.GetOrElse(settings.LangVer);
+        settings.LangVer = langVer;
         settings.File = fullName;
         settings.ClusterMapping = ClusterMapping_;
         ParseTranslationSettings(SqlFlags_, settings);
@@ -751,6 +751,23 @@ bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& modu
 
     Libs_[moduleName][packageVersion] = std::move(cohesion);
     return true;
+}
+
+void TModuleResolver::SetQueryLangVer(TLangVersion langVer) {
+    if (langVer != UnknownLangVersion &&
+        IsAvailableOn(langVer, EBackportCompatibleFeaturesMode::None,
+                      NFeature::FixLibraryTranslationLangver)) {
+        QueryLangVer_ = langVer;
+    } else {
+        QueryLangVer_ = UnknownLangVersion;
+    }
+}
+
+TLangVersion TModuleResolver::GetAttachedLibraryLangVer() const {
+    if (QueryLangVer_ != UnknownLangVersion) {
+        return QueryLangVer_;
+    }
+    return MinLangVersion;
 }
 
 bool TModuleResolver::Link(TExprContext& ctx) {

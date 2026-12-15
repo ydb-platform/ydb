@@ -211,6 +211,8 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     if (auto* object = FindSchemaObject(replication, *replication.FindTarget(targetId)); object && object->TargetId == targetId) {
         object->TargetId = 0;
         object->NotReplicatedIndexes.clear();
+        object->RemovalRetryAfter = {};
+        object->RemovalRetryDelay = {};
         if (object->State == ESchemaObjectState::Dropping) {
             EraseSchemaObject(db, rid, object->Id);
             replication.GetSchemaSync().Objects.erase(object->Id);

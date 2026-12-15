@@ -182,16 +182,19 @@ class TReplication::TImpl: public TLagProvider {
         return nullptr;
     }
 
-    bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now) const {
-        const auto* table = Targets.FindPtr(object.TargetId);
-        if (!table || IsRemovalRetryDue(object, now)) {
-            return false;
+    THashSet<ui64> CollectFailedRemovalTables() const {
+        THashSet<ui64> tables;
+        for (const auto& [id, target] : Targets) {
+            if (!IsFailedTargetRemoval(*target.Ptr)) {
+                continue;
+            }
+            if (target->GetKind() != ETargetKind::IndexTable) {
+                tables.insert(id);
+            } else if (const auto* table = FindBaseTableTarget(*target.Ptr)) {
+                tables.insert(table->GetId());
+            }
         }
-        return AnyOf(Targets, [&](const auto& kv) {
-            const auto& target = *kv.second.Ptr;
-            return (&target == table->Ptr.Get() || FindBaseTableTarget(target) == table->Ptr.Get())
-                && IsFailedTargetRemoval(target);
-        });
+        return tables;
     }
 
     // The version alone may skip the walk only when nothing waits for a round's decision.
@@ -205,6 +208,7 @@ class TReplication::TImpl: public TLagProvider {
         if (IsIntervalDue(SchemaSync.LastWalkTime, now, walkInterval)) {
             return true;
         }
+        const auto failedRemovals = CollectFailedRemovalTables();
         for (const auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Blocked && !object.TargetId && !object.MissingCount
                 && !IsBlockedRetryDue(object, now))
@@ -212,7 +216,7 @@ class TReplication::TImpl: public TLagProvider {
                 continue; // a blocked join waits out its backoff; its cleanup is done
             }
             if ((object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked)
-                && IsRemovalBackingOff(object, now))
+                && IsRemovalBackingOff(object, now, failedRemovals))
             {
                 continue; // a failed removal waits out its backoff
             }
@@ -909,8 +913,8 @@ void TReplication::SetSchemaWalkAgain(bool value) {
     Impl->SchemaWalkAgain = value;
 }
 
-bool TReplication::IsSchemaObjectRemovalBackingOff(const TSchemaObject& object, TInstant now) const {
-    return Impl->IsRemovalBackingOff(object, now);
+THashSet<ui64> TReplication::CollectFailedRemovalTables() const {
+    return Impl->CollectFailedRemovalTables();
 }
 
 void TReplication::MarkLateTarget(ui64 id) {

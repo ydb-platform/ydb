@@ -182,6 +182,24 @@ void SetObjectColumn(TSchemaSyncEnv& env, const TString& srcPath, const TString&
     UNIT_ASSERT_C(updated, "no object for " << srcPath);
 }
 
+ui64 ObjectColumn(TSchemaSyncEnv& env, const TString& srcPath, const TString& column) {
+    const auto rid = env.GetReplicationId();
+    const auto objects = env.LocalQuery(Sprintf(R"((
+        (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+        (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('SrcPath '%s) '()))))
+    ))", rid, rid, column.c_str())).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+    for (ui32 i = 0; i < objects.ListSize(); ++i) {
+        const auto& row = objects.GetList(i);
+        // Struct members are sorted by name: the RemovalRetry* column comes before SrcPath.
+        if (row.GetStruct(1).GetOptional().GetText() == srcPath) {
+            const auto& value = row.GetStruct(0);
+            return value.HasOptional() ? value.GetOptional().GetUint64() : 0;
+        }
+    }
+    UNIT_FAIL("no object for " << srcPath);
+    return 0;
+}
+
 TString LastWalkTime(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
     return desc.GetSchemaSync().GetLastWalkTime().ShortDebugString();
 }
@@ -556,6 +574,30 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
             UNIT_ASSERT_VALUES_EQUAL_C(LastWalkTime(round), walk, round.ShortDebugString());
             UNIT_ASSERT_VALUES_EQUAL(TargetStreamState(env, rid, indexTid), static_cast<ui32>(TReplication::EStreamState::Error));
         }
+    }
+
+    // Table and index changefeed drops failing in one attempt advance the object's backoff once.
+    Y_UNIT_TEST(SiblingStreamDropFailuresAdvanceBackoffOnce) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {R"(CREATE TABLE `/Root/src/t` (
+            key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));)", CreateKeep});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 3 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto desc = env.Describe();
+        const auto tid = TargetId(desc, "/Root/dst/t");
+        ui64 indexTid = 0;
+        for (const auto& target : desc.GetTargets()) {
+            if (target.GetDstPath().StartsWith("/Root/dst/t/")) {
+                indexTid = target.GetId();
+            }
+        }
+        UNIT_ASSERT(indexTid);
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "removal");
+
+        FailStreamDrop(env, rid, indexTid);
+        FailStreamDrop(env, rid, tid);
+        UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
     }
 
     // Repeated removal failures at a 1 s poll are retried a bounded number of times, not on every round.

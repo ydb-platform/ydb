@@ -724,6 +724,111 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(joinRetryDelay(), TDuration::Seconds(30).MicroSeconds());
     }
 
+    ui64 LateObjectColumn(TSchemaSyncEnv& env, const TString& column) {
+        const auto rid = env.GetReplicationId();
+        const auto rows = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('SrcPath '%s) '()))))
+        ))", rid, rid, column.c_str())).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < rows.ListSize(); ++i) {
+            // Struct members are sorted by name: the RemovalRetry* column comes before SrcPath.
+            if (rows.GetList(i).GetStruct(1).GetOptional().GetText() == "/Root/src/late") {
+                const auto& value = rows.GetList(i).GetStruct(0);
+                return value.HasOptional() ? value.GetOptional().GetUint64() : 0;
+            }
+        }
+        UNIT_FAIL("no object");
+        return 0;
+    }
+
+    void SetLateObjectColumn(TSchemaSyncEnv& env, const TString& column, ui64 value) {
+        const auto rid = env.GetReplicationId();
+        const auto rows = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id 'SrcPath) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < rows.ListSize(); ++i) {
+            if (rows.GetList(i).GetStruct(1).GetOptional().GetText() == "/Root/src/late") {
+                env.LocalQuery(Sprintf(R"((
+                    (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                    (return (AsList (UpdateRow 'SchemaObjects object '('('%s (Uint64 '%lu))))))
+                ))", rid, rows.GetList(i).GetStruct(0).GetOptional().GetUint64(), column.c_str(), value));
+                return;
+            }
+        }
+        UNIT_FAIL("no object");
+    }
+
+    ui32 LateStreamState(TSchemaSyncEnv& env, ui64 tid) {
+        const auto row = env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+        ))", env.GetReplicationId(), tid)).GetValue().GetStruct(0).GetOptional();
+        return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
+    }
+
+    // A stream-only cleanup of a blocked join that succeeds after a failure leaves no removal history on the row.
+    Y_UNIT_TEST(StreamOnlyCleanupResetsRemovalBackoff) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+        const auto rid = env.GetReplicationId();
+        const auto tid = env.Describe().GetTargets(0).GetId();
+        env.WaitFor([&] {
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+            return LateStreamState(env, tid) == ui32(TReplication::EStreamState::Error);
+        }, "stream drop failed");
+        UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
+
+        env.SetDropStreamLimit(1);
+        env.WaitFor([&] {
+            env.PokeDropStreamQueue();
+            return env.Describe().TargetsSize() == 0 && SrcStreams(env, "/Root/src/late") == 0;
+        }, "cleanup retried after the backoff");
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+        UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryDelay"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryAfter"), 0);
+    }
+
+    // A sibling's stream create completing resumes the cleanup but leaves a failed removal to its backoff.
+    Y_UNIT_TEST(CreateCompletionKeepsFailedSiblingBackoff) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Error, TReplication::EStreamState::Error},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Creating},
+        });
+        SetLateObjectColumn(env, "RemovalRetryDelay", TDuration::Minutes(10).MicroSeconds());
+        SetLateObjectColumn(env, "RemovalRetryAfter", (TInstant::Now() + TDuration::Minutes(9)).MicroSeconds());
+        env.SetCreateStreamLimit(0);
+        env.SetDropStreamLimit(0);
+        env.RebootController();
+        env.WaitRound();
+        ui64 tid = 0;
+        ui64 indexTid = 0;
+        const auto desc = env.Describe();
+        for (const auto& target : desc.GetTargets()) {
+            (target.GetDstPath() == "/Root/dst/late" ? tid : indexTid) = target.GetId();
+        }
+        UNIT_ASSERT(tid && indexTid);
+        UNIT_ASSERT_VALUES_EQUAL(LateStreamState(env, tid), ui32(TReplication::EStreamState::Error));
+
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] { return LateStreamState(env, indexTid) == ui32(TReplication::EStreamState::Removing); },
+            "index cleanup resumed by its create result");
+        UNIT_ASSERT_VALUES_EQUAL(LateStreamState(env, tid), ui32(TReplication::EStreamState::Error));
+    }
+
     // A blocked join waiting out its backoff, its cleanup done, leaves the rounds to the version check.
     Y_UNIT_TEST(BlockedJoinInBackoffDoesNotForceWalks) {
         TSchemaSyncEnv env;

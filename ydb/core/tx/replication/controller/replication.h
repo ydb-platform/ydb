@@ -22,7 +22,6 @@ namespace NKikimrReplication {
 
 namespace NKikimr::NReplication::NController {
 
-struct TSchemaObject;
 struct TSchemaSyncState;
 
 class TReplication: public TSimpleRefCount<TReplication> {
@@ -230,8 +229,8 @@ public:
     void SetVersionCoversScope(bool value);
     // A walk left work for the next one (a partition increase waits for its destination): walk on the next poll.
     void SetSchemaWalkAgain(bool value);
-    // A failed removal of the object's table or index targets waits out its backoff.
-    bool IsSchemaObjectRemovalBackingOff(const TSchemaObject& object, TInstant now) const;
+    // Table targets whose own removal or an index's removal failed.
+    THashSet<ui64> CollectFailedRemovalTables() const;
     // A catalog target whose worker failed waits, workers stopped, for a round to decide.
     void HoldTarget(ui64 id, const TString& error);
     bool IsTargetHeld(ui64 id) const;

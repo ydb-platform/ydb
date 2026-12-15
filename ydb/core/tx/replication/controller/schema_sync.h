@@ -68,7 +68,10 @@ struct TSchemaSyncState {
 bool IsIntervalDue(TInstant last, TInstant now, TDuration interval);
 bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now);
 bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now);
+// Failures of sibling targets within one attempt advance the delay once.
 void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now);
+// failedRemovalTables: TReplication::CollectFailedRemovalTables.
+bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashSet<ui64>& failedRemovalTables);
 // A failed drop of our destination or of the source stream, with no stream work left.
 bool IsFailedTargetRemoval(const TReplication::ITarget& target);
 

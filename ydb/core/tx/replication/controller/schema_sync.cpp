@@ -72,8 +72,15 @@ bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now) {
 }
 
 void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now) {
+    if (!IsRemovalRetryDue(object, now)) {
+        return;
+    }
     object.RemovalRetryDelay = Min(Max(object.RemovalRetryDelay * 2, TDuration::Seconds(5)), TDuration::Minutes(10));
     object.RemovalRetryAfter = now + object.RemovalRetryDelay;
+}
+
+bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashSet<ui64>& failedRemovalTables) {
+    return object.TargetId && !IsRemovalRetryDue(object, now) && failedRemovalTables.contains(object.TargetId);
 }
 
 bool IsFailedTargetRemoval(const TReplication::ITarget& target) {

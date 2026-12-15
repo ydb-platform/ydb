@@ -10,6 +10,7 @@
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/library/aclib/aclib.h>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -1252,6 +1253,78 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
     Y_UNIT_TEST(ShadowDataClearedAfterRebootUniq) {
         ShadowDataClearedAfterReboot(NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique);
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncAfterUnfreeze) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        ui64 txId = 100;
+
+        auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        config->Record.MutableConfig()->MutableFeatureFlags()->SetEnableRebuildGlobalSyncIndexes(true);
+        SetConfig(runtime, schemeShard, std::move(config));
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "Index"
+              Type: EIndexTypeGlobal
+              KeyColumnNames: ["value"]
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "value1");
+
+        const auto describeImplTable = [&] {
+            auto result = DescribePrivatePath(runtime, "/MyRoot/Table/Index/indexImplTable", true);
+            TestDescribeResult(result, {NLs::PathExist, NLs::IsTable});
+            return result;
+        };
+        const auto sourceId = describeImplTable().GetPathId();
+        const auto setFreezeState = [&](NKikimrSchemeOp::EFreezeState state) {
+            auto* request = AlterTableRequest(++txId, "/MyRoot/Table/Index", R"(Name: "indexImplTable")");
+            request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+            request->Record.MutableTransaction(0)->MutableAlterTable()->MutablePartitionConfig()->SetFreezeState(state);
+            AsyncSend(runtime, schemeShard, request);
+            TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+            env.TestWaitNotification(runtime, txId);
+            const auto description = describeImplTable();
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().GetPartitionConfig().GetFreezeState(), state);
+        };
+        const auto rebuild = [&] {
+            const auto buildId = ++txId;
+            NKikimrIndexBuilder::TIndexBuildSettings settings;
+            settings.set_source_path("/MyRoot/Table");
+            settings.set_is_rebuild(true);
+            settings.mutable_index()->set_name("Index");
+            settings.mutable_index()->mutable_global_index();
+            ForwardToTablet(runtime, schemeShard, runtime.AllocateEdgeActor(),
+                new TEvIndexBuilder::TEvCreateRequest(buildId, "/MyRoot", std::move(settings)));
+
+            TAutoPtr<IEventHandle> handle;
+            const auto* response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(handle);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Record.GetStatus(), Ydb::StatusIds::SUCCESS, response->Record.DebugString());
+            env.TestWaitNotification(runtime, buildId);
+            return TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        };
+
+        setFreezeState(NKikimrSchemeOp::EFreezeState::Freeze);
+        const auto rejected = rebuild();
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "cannot replace a frozen implementation table");
+        UNIT_ASSERT_VALUES_EQUAL(describeImplTable().GetPathId(), sourceId);
+
+        setFreezeState(NKikimrSchemeOp::EFreezeState::Unfreeze);
+        const auto rebuilt = rebuild();
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
+        UNIT_ASSERT_UNEQUAL(describeImplTable().GetPathId(), sourceId);
     }
 
     void DropIndex(NKikimrSchemeOp::EIndexType indexType) {

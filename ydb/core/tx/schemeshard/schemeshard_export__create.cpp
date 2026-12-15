@@ -1045,19 +1045,8 @@ private:
             return TStringBuilder() << "Cannot describe indexes of table '" << item.SourcePathName << "': " << error.what();
         }
 
-        const bool compactFulltext = AppData()->FeatureFlags.GetEnableCompactFulltextIndex();
         for (const auto& index : scheme.indexes()) {
-            if (index.has_global_async_index()) {
-                continue;
-            }
-
-            const auto type = NTableIndex::TryConvertIndexType(index.type_case(), compactFulltext);
-            if (!type) {
-                continue;
-            }
-
-            const TVector<TString> keys(index.index_columns().begin(), index.index_columns().end());
-            for (const auto implName : NTableIndex::GetImplTables(*type, keys)) {
+            for (const auto implName : NTableIndex::GetBackupIndexImplTables(index)) {
                 const auto relativePath = JoinPath({index.name(), TString(implName)});
                 if (!copiedIndexTables.erase(relativePath)) {
                     return TStringBuilder() << "Export schema expects index implementation table '"

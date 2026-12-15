@@ -59,6 +59,7 @@ bool IsLocalTableIndex(Ydb::Table::TableIndex::TypeCase type);
 std::span<const std::string_view> GetImplTables(
     NKikimrSchemeOp::EIndexType indexType,
     std::span<const TString> indexKeys);
+std::span<const std::string_view> GetBackupIndexImplTables(const Ydb::Table::TableIndex& index);
 bool IsImplTable(std::string_view tableName);
 bool IsBuildImplTable(std::string_view tableName);
 // Impl tables of other indexes are independent replication targets. Async index impl tables are

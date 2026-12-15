@@ -195,6 +195,11 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             }
 
             const auto& impl = context.SS->Tables.at(sourceImpl.Base()->PathId);
+            const auto& sourceConfig = impl->PartitionConfig();
+            if (sourceConfig.GetFreezeState() == NKikimrSchemeOp::EFreezeState::Freeze) {
+                return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
+                    "REBUILD INDEX cannot replace a frozen implementation table")};
+            }
             if (tableInfo->IsAsyncReplica() || HasUnsupportedGlobalSyncRebuildMetadata(*impl, *source.Base(), *sourceImpl.Base())) {
                 return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
                     "GLOBAL SYNC index has unsupported implementation table metadata for rebuild")};
@@ -204,7 +209,8 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             indexDesc.ClearIndexImplTableDescriptions();
             auto& desc = *indexDesc.AddIndexImplTableDescriptions();
             auto& replacementConfig = *desc.MutablePartitionConfig();
-            replacementConfig = impl->PartitionConfig();
+            replacementConfig = sourceConfig;
+            replacementConfig.ClearFreezeState();
             replacementConfig.ClearStorageRooms();
             TPartitionConfigMerger::DeduplicateColumnFamiliesById(replacementConfig);
 

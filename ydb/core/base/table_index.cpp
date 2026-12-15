@@ -394,6 +394,21 @@ std::span<const std::string_view> GetImplTables(
     }
 }
 
+std::span<const std::string_view> GetBackupIndexImplTables(const Ydb::Table::TableIndex& index) {
+    // Both relevance layouts use the same public index type. Older schemas without
+    // per-table settings describe the legacy layout with a dictionary.
+    const auto& relevance = index.global_fulltext_relevance_index();
+    const bool compactRelevance = !relevance.has_dict_table_settings()
+        && (relevance.has_docs_table_settings() || relevance.has_stats_table_settings());
+    const auto type = TryConvertIndexType(index.type_case(), compactRelevance);
+    if (!type || *type == NKikimrSchemeOp::EIndexTypeGlobalAsync) {
+        return {};
+    }
+
+    const TVector<TString> keys(index.index_columns().begin(), index.index_columns().end());
+    return GetImplTables(*type, keys);
+}
+
 bool IsImplTable(std::string_view tableName) {
     return Contains(ImplTables, tableName);
 }

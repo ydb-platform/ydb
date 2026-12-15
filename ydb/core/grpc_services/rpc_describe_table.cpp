@@ -336,7 +336,8 @@ private:
             record->MutableOptions()->SetReturnSetVal(true);
         }
 
-        if (Request_->GetRequestType().GetOrElse("") == "dump") {
+        const TString requestType = Request_->GetRequestType().GetOrElse("");
+        if (requestType == "dump" || requestType == "replication" || requestType == "replication-discovery") {
             record->MutableOptions()->SetOmitIndexRebuildReplacements(true);
         }
 

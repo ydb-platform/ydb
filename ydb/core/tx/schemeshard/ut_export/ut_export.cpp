@@ -57,6 +57,8 @@
 #include <util/string/printf.h>
 #include <util/system/env.h>
 
+#include <optional>
+
 using namespace NSchemeShardUT_Private;
 using namespace NKikimr::NWrappers::NTestHelpers;
 
@@ -7165,7 +7167,9 @@ state: STATE_ENABLED
         TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
     }
 
-    void IndexMaterialization(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 s3Port, bool enabled, const TString& indexDesc) {
+    void IndexMaterialization(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 s3Port,
+        bool enabled, const TString& indexDesc, std::optional<bool> compactFulltextForExport = std::nullopt)
+    {
         ui64 txId = 100;
 
         TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
@@ -7181,6 +7185,12 @@ state: STATE_ENABLED
             %s
         )", indexDesc.c_str()));
         env.TestWaitNotification(runtime, txId);
+
+        auto& featureFlags = runtime.GetAppData().FeatureFlags;
+        const bool originalCompactFulltext = featureFlags.GetEnableCompactFulltextIndex();
+        if (enabled && compactFulltextForExport) {
+            featureFlags.SetEnableCompactFulltextIndex(*compactFulltextForExport);
+        }
 
         const auto expectedStatus = enabled ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::PRECONDITION_FAILED;
         TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
@@ -7200,6 +7210,7 @@ state: STATE_ENABLED
         }
 
         env.TestWaitNotification(runtime, txId);
+        TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
 
         auto desc = DescribePrivatePath(runtime, "/MyRoot/Table/index");
         const auto& tableIndex = desc.GetPathDescription().GetTableIndex();
@@ -7216,11 +7227,17 @@ state: STATE_ENABLED
         checkMarker("/export_complete.json");
         const bool materialized = indexType != NKikimrSchemeOp::EIndexTypeGlobalAsync;
         const auto metadata = NBackup::TMetadata::Deserialize(s3Mock.GetData().at("/metadata.json"));
-        UNIT_ASSERT(metadata.GetIndexes());
-        UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->empty(), !materialized);
-        for (const auto implTable : NTableIndex::GetImplTables(indexType, indexColumns)) {
-            const TString prefix = TStringBuilder() << "/index/" << implTable << "/";
+        const auto& indexes = metadata.GetIndexes();
+        const auto implTables = NTableIndex::GetImplTables(indexType, indexColumns);
+        UNIT_ASSERT(indexes);
+        UNIT_ASSERT_VALUES_EQUAL(indexes->size(), materialized ? implTables.size() : 0);
+        for (const auto implTable : implTables) {
+            const TString implTablePath = TStringBuilder() << "index/" << implTable;
+            const TString prefix = "/" + implTablePath + "/";
             if (materialized) {
+                UNIT_ASSERT_C(AnyOf(*indexes, [&](const auto& index) {
+                    return index.ImplTablePrefix == implTablePath;
+                }), implTablePath);
                 UNIT_ASSERT(s3Mock.GetData().FindPtr(prefix + "scheme.pb"));
                 checkMarker(prefix + "data_complete.json");
             } else {
@@ -7228,6 +7245,10 @@ state: STATE_ENABLED
                     UNIT_ASSERT_C(!key.StartsWith(prefix), key);
                 }
             }
+        }
+
+        if (compactFulltextForExport) {
+            featureFlags.SetEnableCompactFulltextIndex(originalCompactFulltext);
         }
 
         // Round-trip: import back and verify impl tables exist on the imported table.
@@ -7259,7 +7280,9 @@ state: STATE_ENABLED
         }
     }
 
-    void DoTestIndexMaterializationFulltext(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 s3Port, const TString& indexType) {
+    void DoTestIndexMaterializationFulltext(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 s3Port,
+        const TString& indexType, std::optional<bool> compactFulltextForExport = std::nullopt)
+    {
         IndexMaterialization(env, runtime, s3Mock, s3Port, true, Sprintf(R"(
             IndexDescription {
               Name: "index"
@@ -7277,7 +7300,7 @@ state: STATE_ENABLED
                 }
               }
             }
-        )", indexType.c_str()));
+        )", indexType.c_str()), compactFulltextForExport);
     }
 
     void DoTestIndexMaterializationJson(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 s3Port, bool compact) {
@@ -7574,6 +7597,12 @@ state: STATE_ENABLED
     Y_UNIT_TEST(IndexMaterializationGlobalFulltextRelevance) {
         EnvOptions().EnableIndexMaterialization(true).EnableCompactFulltextIndex(false);
         DoTestIndexMaterializationFulltext(Env(), Runtime(), S3Mock(), S3Port(), "EIndexTypeGlobalFulltextRelevance");
+    }
+
+    Y_UNIT_TEST(IndexMaterializationGlobalFulltextRelevanceAfterEnablingCompact) {
+        EnvOptions().EnableIndexMaterialization(true).EnableCompactFulltextIndex(false);
+        DoTestIndexMaterializationFulltext(Env(), Runtime(), S3Mock(), S3Port(), "EIndexTypeGlobalFulltextRelevance",
+            /*compactFulltextForExport=*/true);
     }
 
     Y_UNIT_TEST(IndexMaterializationGlobalFulltextCompactRelevance) {

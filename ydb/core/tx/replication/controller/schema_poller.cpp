@@ -67,7 +67,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             break;
         case EKind::DescribeTable:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath,
-                NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
+                NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)
+                    .RequestType("replication-discovery")), 0, id);
             break;
         }
         // The SDK call ends with the same timeout, so a retry never overlaps requests of an earlier one.

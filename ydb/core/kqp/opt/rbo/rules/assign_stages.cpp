@@ -135,18 +135,23 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TBroadcastConnection>(rightOutput)));
         }
         else {
-            TOrderedIUs<> leftShuffleKeys;
-            TOrderedIUs<> rightShuffleKeys;
-            for (const auto& [left, right, equalNulls] : join->JoinKeys.Items()) {
-                leftShuffleKeys.Append(left);
-                rightShuffleKeys.Append(right);
+            const auto& effectiveLeftShuffleKeys = join->GetInputShuffle(0);
+            const auto& effectiveRightShuffleKeys = join->GetInputShuffle(1);
+            const bool leftShuffleEliminated = effectiveLeftShuffleKeys.Items().empty();
+            const bool rightShuffleEliminated = effectiveRightShuffleKeys.Items().empty();
+            Y_ENSURE(!leftShuffleEliminated || !rightShuffleEliminated, "Join partitioning must be resolved");
+
+            // A cast in the join stage would be too late to affect the input hashes.
+            // FIXME: Should a shuffle join require matching key types here, or should it
+            // insert missing casts before shuffling? Revisit when we choose shuffle keys
+            // and how casts affect shuffle elimination for this join and subsequent joins.
+            Y_ENSURE(join->GetLeftInput()->GetTypeAnn() && join->GetRightInput()->GetTypeAnn(), "Missing shuffle join input types");
+            for (const auto& key : join->JoinKeys.Items()) {
+                const auto* leftType = join->GetLeftInput()->GetIUType(key.first, ctx.ExprCtx);
+                const auto* rightType = join->GetRightInput()->GetIUType(key.second, ctx.ExprCtx);
+                Y_ENSURE(leftType && rightType && IsSameAnnotation(RemoveOptionality(*leftType), RemoveOptionality(*rightType)),
+                    "Shuffle join keys must have the same value type before stage assignment");
             }
-            const auto& effectiveLeftShuffleKeys =
-                join->Props.LeftShuffleBy ? *join->Props.LeftShuffleBy : leftShuffleKeys;
-            const auto& effectiveRightShuffleKeys =
-                join->Props.RightShuffleBy ? *join->Props.RightShuffleBy : rightShuffleKeys;
-            const bool leftShuffleEliminated = join->Props.LeftShuffleBy && join->Props.LeftShuffleBy->Items().empty();
-            const bool rightShuffleEliminated = join->Props.RightShuffleBy && join->Props.RightShuffleBy->Items().empty();
 
             // Channel spilling (UseSpilling) is opt-in: without a specific need, backpressure
             // is preferred. There are two exceptions to this:

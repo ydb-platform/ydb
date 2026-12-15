@@ -358,12 +358,18 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         const auto takedown = SendDistconf(env, [&](auto& record) {
             *record.MutableSwitchBridgeClusterState()->MutableNewClusterState() = state;
         }, nodeId);
+        // RestartNode can dispatch the reply before the edge actor starts waiting.
+        auto& takedownReply = chain.AddHold([takedown](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType
+                && ev.GetRecipientRewrite() == takedown;
+        });
         WaitUntil(env, [&] { return held; }, "takedown held at the gate", TDuration::MilliSeconds(10), 1000);
         env.Sim(TDuration::MilliSeconds(100));
         inflate = false;
         UNIT_ASSERT(!found && !applied);
 
         env.RestartNode(root);
+        takedownReply.Release();
         env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(takedown); // whatever the outcome
         WaitUntil(env, [&] { return applied.has_value(); }, "recovered takedown applied", TDuration::MilliSeconds(100), 600);
         UNIT_ASSERT(found);

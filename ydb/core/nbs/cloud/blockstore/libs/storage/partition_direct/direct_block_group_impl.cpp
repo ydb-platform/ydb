@@ -1416,6 +1416,12 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
     if (HasError(connectError)) {
         return MakeFuture(TListPBufferResponse{.Error = connectError});
     }
+    // The removal releases only a pending connect, so the host may have been
+    // removed after the waited connect succeeded.
+    if (Connections.IsSlotDead(hostIndex)) {
+        return MakeFuture(TListPBufferResponse{
+            .Error = MakeError(E_REJECTED, "host removed")});
+    }
 
     // The connection is looked up after the wait: a host added meanwhile may
     // have relocated the connections.
@@ -2202,6 +2208,10 @@ void TDirectBlockGroup::OnPBuffersListed(
     }
 
     for (const auto& [hostIndex, metaVector]: response.ListOk) {
+        // A host removed while its listing was in flight is not restored from.
+        if (Connections.IsSlotDead(hostIndex)) {
+            continue;
+        }
         for (const auto& meta: metaVector) {
             RestoredPBuffers[meta.VChunkIndex].Meta.push_back(
                 {.PBufferKey = meta.PBufferKey,

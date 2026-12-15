@@ -1,6 +1,7 @@
 #include "schema_sync_ut_env.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/library/actors/core/executor_pool_base.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -217,6 +218,67 @@ ui64 IndexTargetId(TSchemaSyncEnv& env, const TString& dstPrefix) {
     }
     UNIT_FAIL("no index target under " << dstPrefix);
     return 0;
+}
+
+// Holds the controller's schema round wakeups; notifies on the first one.
+class TSchemaRoundGate: public TDecorator {
+public:
+    TSchemaRoundGate(THolder<IActor> actor, TActorId notify)
+        : TDecorator(std::move(actor))
+        , Notify(notify)
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        if (ev->GetTypeRewrite() != TEvPrivate::TEvRunSchemaSyncRound::EventType) {
+            return true;
+        }
+        if (Held.empty()) {
+            ctx.Send(Notify, new TEvents::TEvWakeup());
+        }
+        Held.push_back(std::move(ev));
+        return false;
+    }
+
+private:
+    const TActorId Notify;
+    TVector<TAutoPtr<IEventHandle>> Held;
+};
+
+class TGateInstaller: public TActorRunnableItem::TImpl<TGateInstaller> {
+public:
+    explicit TGateInstaller(THolder<IActor> installer)
+        : Installer(std::move(installer))
+    {}
+
+    void DoRun(IActor* controller) noexcept {
+        const std::unique_ptr<TGateInstaller> self(this);
+        if (controller) {
+            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
+        }
+    }
+
+private:
+    THolder<IActor> Installer;
+};
+
+// Swaps the gate in on the controller's mailbox (observers miss its self-sent events on real threads) and waits for a held round.
+void HoldSchemaRounds(TSchemaSyncEnv& env) {
+    auto& runtime = env.Destination.GetRuntime();
+    const auto controller = ResolveTablet(runtime, env.ControllerId);
+    const auto installed = runtime.AllocateEdgeActor();
+    const auto held = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([controller, held] {
+        auto& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> gate(new TSchemaRoundGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId())), held));
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
+        mailbox.AttachActor(controller.LocalId(), gate.Release());
+    }, installed));
+    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TGateInstaller(std::move(installer));
+    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30));
+    // A round timer is pending whenever no round runs: once it is held, none runs or starts.
+    runtime.GrabEdgeEvent<TEvents::TEvWakeup>(held, TDuration::Seconds(30));
 }
 
 bool IsDropping(TSchemaSyncEnv& env) {
@@ -624,9 +686,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RebootController();
         env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "removal");
-        // No round may retry the table before the index result: the next poll is an hour away.
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3600);
-        Sleep(TDuration::Seconds(2));
+        // No round may retry the table before the index result.
+        HoldSchemaRounds(env);
 
         FailStreamDrop(env, rid, tid);
         UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());

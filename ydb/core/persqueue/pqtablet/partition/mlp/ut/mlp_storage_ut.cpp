@@ -2103,6 +2103,33 @@ Y_UNIT_TEST(StorageSerialization_WAL_WithHole) {
     }
 }
 
+// The gap puts the group head in the slow zone and the tail in the fast zone.
+// Retention removes both in one batch. Replay removes the slow head before the fast tail.
+Y_UNIT_TEST(WalReplayOfFifoRetentionAcrossZones) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = true});
+    storage.SetRetentionPeriod(TDuration::Seconds(5));
+    UNIT_ASSERT(storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(storage.AddMessage(2, true, 7, now));
+
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    storage.ExtractBatch();
+    UNIT_ASSERT(storage.SerializeTo(snapshot));
+
+    timeProvider->Tick(TDuration::Seconds(6));
+    UNIT_ASSERT_VALUES_EQUAL(storage.Compact(), 2);
+
+    NKikimrPQ::TMLPStorageWAL wal;
+    UNIT_ASSERT(storage.ExtractBatch().SerializeTo(wal));
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = true});
+    UNIT_ASSERT(loaded.Initialize(snapshot));
+    UNIT_ASSERT(loaded.ApplyWAL(wal));
+    UNIT_ASSERT_VALUES_EQUAL(loaded.GetMessageCount(), 0);
+}
+
 Y_UNIT_TEST(StorageSerialization_WAL_WithMoveBaseTime_Deadline) {
     auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
 

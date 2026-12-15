@@ -126,20 +126,16 @@ public:
         }
     }
 
-    // Only queries that actually miss a UDF after a failed --udf-file load.
-    // Other compile_error (cluster down, etc.) keep their normal fail_reason.
+    // udf_load_failed only when setup load failed and this query misses a UDF.
     TString ResolveFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status,
         const TString& message) const {
-        if (UdfLoadFailed
-            && status == TQueryReplayEvents::CompileError
-            && message.Contains("Failed to find UDF function"))
-        {
+        if (UdfLoadFailed && status == TQueryReplayEvents::CompileError
+                && message.Contains("Failed to find UDF function")) {
             return "udf_load_failed";
         }
         return GetFailReason(status);
     }
 
-public:
     TQueryReplayMapper() = default;
 
     Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError);

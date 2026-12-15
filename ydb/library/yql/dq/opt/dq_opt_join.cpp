@@ -1379,6 +1379,22 @@ TExprNode::TPtr SqueezeJoinInputToDict(TExprNode::TPtr&& input, size_t width, co
 
 using TModifyKeysList = std::vector<std::tuple<TCoAtom, TCoAtom, ui32, const TTypeAnnotationNode*>>;
 
+const TTypeAnnotationNode* GetBlockHashShuffleKeyType(
+    const TTypeAnnotationNode* leftType,
+    const TTypeAnnotationNode* rightType,
+    const TTypeAnnotationNode* commonType,
+    TExprContext& ctx)
+{
+    const auto kind = commonType->GetKind();
+    if (kind == ETypeAnnotationKind::Optional || kind == ETypeAnnotationKind::Pg) {
+        return commonType;
+    }
+
+    // Block HashV1 includes optionality in the hash. Match the result type of a fallible StrictCast on both sides.
+    const auto castOptions = CastResult<true>(leftType, commonType) | CastResult<true>(rightType, commonType);
+    return castOptions & NUdf::ECastOptions::MayFail ? ctx.MakeType<TOptionalExprType>(commonType) : commonType;
+}
+
 template<bool LeftOrRight>
 TCoLambda PrepareJoinSide(
     TPositionHandle pos,
@@ -1615,9 +1631,10 @@ TExprBase DqBuildHashJoin(
             }
 
             if (commonType) {
-                // Hash shuffles must see the common key type before the block join runs.
-                const bool mixedKeyTypes = !IsSameAnnotation(*RemoveOptionalType(keyType1), *RemoveOptionalType(keyType2));
-                if (!useBlockHashJoin || mixedKeyTypes) {
+                if (!useBlockHashJoin || !IsSameAnnotation(*keyType1, *keyType2)) {
+                    if (useBlockHashJoin) {
+                        commonType = GetBlockHashShuffleKeyType(keyType1, keyType2, commonType, ctx);
+                    }
                     if (!IsSameAnnotation(*keyType1, *commonType)) {
                         TString rename = (TString("_yql_dq_key_left_") + ToString(i));
                         leftColumnRemap[leftJoinKeys[i].StringValue()] = rename;

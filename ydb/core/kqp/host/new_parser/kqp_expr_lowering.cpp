@@ -9,6 +9,7 @@
 
 #include <util/stream/str.h>
 #include <util/charset/utf8.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/scope.h>
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
@@ -221,7 +222,94 @@ public:
         }, expression.Value);
     }
 
+    TNode AlterTableTiers(const TAlterTableTiers& ddl, const TNameResolutionSettings& names) {
+        const auto pos = Pos(ddl.Range);
+        const auto tablePos = Pos(ddl.Table.Range);
+        const auto table = Identifier(ddl.Table);
+        if (table.empty()) {
+            Error(ddl.Table.Range, "Expected a table name");
+        }
+        const auto path = names.ResolveTablePath(names.DefaultCluster, table);
+        TExprNode::TListType actions;
+        // The provider accepts one settings list per tier in each action. An
+        // ALTER can also refine a tier added in the same schema transaction.
+        for (auto kind : {ETierActionKind::Add, ETierActionKind::Alter}) {
+            THashMap<TString, size_t> indices;
+            TVector<TExprNode::TListType> tiers;
+            THashSet<std::pair<size_t, TString>> seen;
+            for (const auto& action : ddl.Actions) {
+                if (action.Kind != kind) {
+                    continue;
+                }
+                const auto name = Identifier(action.Name);
+                if (name.empty()) {
+                    Error(action.Name.Range, "Expected a tier name");
+                }
+                const auto [it, inserted] = indices.emplace(name, tiers.size());
+                if (inserted) {
+                    const auto namePos = Pos(action.Name.Range);
+                    tiers.emplace_back().push_back(Ctx.NewList(namePos, {Atom(namePos, "name"), Atom(namePos, name)}));
+                } else if (kind == ETierActionKind::Add) {
+                    Error(action.Name.Range, TStringBuilder() << "Duplicate ADD TIER for '" << name << "'");
+                }
+                for (const auto& setting : action.Settings) {
+                    const auto key = to_lower(Identifier(setting.Name));
+                    if (!seen.emplace(it->second, key).second) {
+                        Error(setting.Name.Range, TStringBuilder() << "Duplicate setting '" << key << "' for tier '" << name << "'");
+                    }
+                    const auto keyPos = Pos(setting.Name.Range);
+                    tiers[it->second].push_back(Ctx.NewList(keyPos, {Atom(keyPos, key), TierSettingValue(key, setting)}));
+                }
+            }
+            if (!tiers.empty()) {
+                TExprNode::TListType entries;
+                for (auto& tier : tiers) {
+                    const auto tierPos = tier.front()->Pos();
+                    entries.push_back(Ctx.NewList(tierPos, std::move(tier)));
+                }
+                actions.push_back(Ctx.NewList(pos, {
+                    Atom(pos, kind == ETierActionKind::Add ? "addTiers" : "alterTiers"), Ctx.NewList(pos, std::move(entries))}));
+            }
+        }
+        return Call(pos, "Write!", {
+            Ctx.NewWorld(pos),
+            Call(pos, "DataSink", {Atom(pos, "kikimr"), Atom(pos, names.DefaultCluster)}),
+            Call(tablePos, "Key", {Ctx.NewList(tablePos, {Atom(tablePos, "tablescheme"),
+                Call(tablePos, "String", {Atom(tablePos, path)})})}),
+            Call(pos, "Void", {}),
+            Ctx.NewList(pos, {
+                Ctx.NewList(pos, {Atom(pos, "mode"), Atom(pos, "alter")}),
+                Ctx.NewList(pos, {Atom(pos, "actions"), Ctx.NewList(pos, std::move(actions))})})});
+    }
+
 private:
+    TNode TierSettingValue(TStringBuf key, const TTierSetting& setting) {
+        ELiteralKind expected;
+        if (key == "data" || key == "compression" || key == "cache_mode") {
+            expected = ELiteralKind::String;
+        } else if (key == "compression_level") {
+            expected = ELiteralKind::Integer;
+        } else if (key == "key_index_in_descriptor" || key == "group_indexes_in_descriptor") {
+            expected = ELiteralKind::Boolean;
+        } else {
+            Error(setting.Name.Range, TStringBuilder() << "Unknown tier setting '" << key << "'");
+        }
+        if (setting.Value.Kind != expected) {
+            Error(setting.ValueRange, TStringBuilder() << "Expected "
+                << (expected == ELiteralKind::String ? "a string" : expected == ELiteralKind::Integer ? "an integer" : "a boolean")
+                << " for tier setting '" << key << "'");
+        }
+        auto value = Literal(setting.Value, setting.ValueRange);
+        if (expected == ELiteralKind::String && !value->IsCallable("String") && !value->IsCallable("Utf8")) {
+            Error(setting.ValueRange, TStringBuilder() << "Expected a string for tier setting '" << key << "'");
+        }
+        i32 level;
+        if (key == "compression_level" && !TryFromString(value->Head().Content(), level)) {
+            Error(setting.ValueRange, "COMPRESSION_LEVEL is out of Int32 range");
+        }
+        return value;
+    }
+
     TPositionHandle Pos(const TSourceRange& range) {
         return Ctx.AppendPosition(TPosition(range.Column + 1, range.Line, Script.File));
     }
@@ -773,6 +861,15 @@ TExprNode::TPtr LowerExpression(const TExpression& expression, const TScriptAST&
 {
     try {
         return TLowerer(script, bindings, ctx, settings).Expression(expression);
+    } catch (const TLoweringError&) {
+        return {};
+    }
+}
+
+TExprNode::TPtr LowerAlterTableTiers(const TScriptAST& script, const TNameResolutionSettings& names, TExprContext& ctx) {
+    try {
+        const TExpressionBindings bindings;
+        return TLowerer(script, bindings, ctx, {}).AlterTableTiers(script.AlterTableTiers.value(), names);
     } catch (const TLoweringError&) {
         return {};
     }

@@ -581,6 +581,65 @@ Y_UNIT_TEST_SUITE(KqpNewYqlAst) {
         UNIT_ASSERT_VALUES_EQUAL(std::get<TLiteral>(hint.Values[0].Value).Spelling, "'a''b'");
     }
 
+    Y_UNIT_TEST(AlterTableTierActionsPreserveOrderAndLiterals) {
+        for (const TString& prefix : {TString(), TString("--!ansi_lexer\n")}) {
+            const auto sql = prefix + R"(
+                ALTER TABLE documents
+                    ADD TIER tier (DATA = 'rot', COMPRESSION = 'zstd', COMPRESSION_LEVEL = 0),
+                    ALTER TIER tier SET KEY_INDEX_IN_DESCRIPTOR false,
+                    ALTER TIER default SET COMPRESSION 'off';
+            )";
+            auto ast = Parse(sql);
+            UNIT_ASSERT(ast->AlterTableTiers);
+            UNIT_ASSERT(ast->Statements.empty());
+            const auto& alter = *ast->AlterTableTiers;
+            UNIT_ASSERT_VALUES_EQUAL(alter.Table.Spelling, "documents");
+            UNIT_ASSERT_VALUES_EQUAL(alter.Actions.size(), 3);
+            const auto& add = alter.Actions[0];
+            UNIT_ASSERT(add.Kind == ETierActionKind::Add);
+            UNIT_ASSERT_VALUES_EQUAL(add.Name.Spelling, "tier");
+            UNIT_ASSERT_VALUES_EQUAL(add.Settings.size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(add.Settings[0].Name.Spelling, "DATA");
+            UNIT_ASSERT(add.Settings[0].Value.Kind == ELiteralKind::String);
+            UNIT_ASSERT_VALUES_EQUAL(add.Settings[0].Value.Spelling, "'rot'");
+            const auto& level = add.Settings[2];
+            UNIT_ASSERT(level.Value.Kind == ELiteralKind::Integer);
+            UNIT_ASSERT_VALUES_EQUAL(level.Value.Spelling, "0");
+            UNIT_ASSERT_VALUES_EQUAL(sql.substr(level.ValueRange.Begin, level.ValueRange.End - level.ValueRange.Begin), "0");
+            const auto& change = alter.Actions[1];
+            UNIT_ASSERT(change.Kind == ETierActionKind::Alter);
+            UNIT_ASSERT_VALUES_EQUAL(change.Name.Spelling, "tier");
+            UNIT_ASSERT_VALUES_EQUAL(change.Settings.size(), 1);
+            UNIT_ASSERT(change.Settings[0].Value.Kind == ELiteralKind::Boolean);
+            UNIT_ASSERT_VALUES_EQUAL(change.Settings[0].Value.Spelling, "false");
+            UNIT_ASSERT_VALUES_EQUAL(alter.Actions[2].Name.Spelling, "default");
+        }
+    }
+
+    // These statements pass the grammar, but the native AST must delegate the entire script.
+    Y_UNIT_TEST(UnsupportedTierDdlRequestsFallback) {
+        for (const TString& prefix : {TString(), TString("--!ansi_lexer\n")}) {
+            for (const auto* sql : {
+                    "CREATE TABLE t (k Uint64, PRIMARY KEY (k), TIER cold (DATA = 'rot'));",
+                    "ALTER TABLE t ADD tier Uint32;",
+                    "ALTER TABLE t ADD FAMILY tier (DATA = 'ssd');",
+                    "ALTER TABLE t ADD COLUMN v Uint32, ADD TIER cold ();",
+                    "ALTER TABLE t ALTER TIER cold SET COMPRESSION 'lz4', ADD COLUMN v Uint32;",
+                    "EXPLAIN ALTER TABLE t ADD TIER cold ();",
+                    "SELECT 1; ALTER TABLE t ADD TIER cold ();",
+                    "ALTER TABLE t ADD TIER cold (); SELECT 1;"}) {
+                UNIT_ASSERT_EXCEPTION(ParseQueryWithNewParser(prefix + sql, {}, false), TNewYqlParserFallback);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(MalformedTierDdlReturnsSyntaxErrors) {
+        for (const auto* sql : {"ALTER TABLE t ADD TIER cold (DATA = );", "ALTER TABLE t DROP TIER cold;"}) {
+            const auto parsed = ParseQueryWithNewParser(sql, {}, false);
+            UNIT_ASSERT_C(!parsed.IsOk() && !parsed.Issues.Empty(), sql);
+        }
+    }
+
     Y_UNIT_TEST(DeleteStatementsRemainInScript) {
         for (const TString& prefix : {TString("SELECT 1;"), TString("PRAGMA OrderedColumns;")}) {
             auto ast = Parse(prefix + " DELETE FROM t;");

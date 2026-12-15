@@ -679,4 +679,7 @@ message TTableServiceConfig {
     optional bool EnableNewYqlParser = 162 [default = false, (InvalidateCompileCache) = true];
     // Enable optional compiler initialization, allocation and plan-finalization optimizations.
     optional bool EnableCompilerOptimizations = 163 [default = false, (InvalidateCompileCache) = true];
+
+    // Allow the new YQL parser to translate ALTER TABLE ADD/ALTER TIER.
+    optional bool EnableNativeTierDDL = 164 [default = false, (InvalidateCompileCache) = true];
 };

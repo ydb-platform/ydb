@@ -65,6 +65,8 @@ struct TNameResolutionSettings {
     // External parameter types belong to the caller's expression context and
     // names include '$'. SQL DECLARE takes precedence over these SDK types.
     THashMap<TString, const NYql::TTypeAnnotationNode*> Parameters = {};
+
+    TString ResolveTablePath(const TString& cluster, TString path) const;
 };
 
 // These IDs identify logical column occurrences, not catalog column numbers.

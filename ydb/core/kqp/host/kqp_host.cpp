@@ -7,6 +7,7 @@
 #include "kqp_native_metadata.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include "new_parser/kqp_expr_lowering.h"
 #include "new_parser/kqp_new_parser.h"
 #include "new_parser/kqp_name_resolver.h"
 #include "new_parser/kqp_pragma.h"
@@ -1600,6 +1601,20 @@ private:
                 NewParserAst = std::move(parsed.Ast);
                 SessionCtx->Query().TranslationSettings = translationSettings;
                 YQL_CLOG(INFO, ProviderKqp) << "New YQL AST construction succeeded";
+                if (NewParserAst->AlterTableTiers) {
+                    if (!SessionCtx->Config().GetEnableNativeTierDDL()) {
+                        ythrow TNewYqlParserFallback() << "Native tier DDL is disabled";
+                    }
+                    if (!IsIn({EKikimrQueryType::Ddl, EKikimrQueryType::Query, EKikimrQueryType::Script,
+                            EKikimrQueryType::YqlScript, EKikimrQueryType::YqlScriptStreaming}, SessionCtx->Query().Type)) {
+                        ythrow TNewYqlParserFallback() << "Tier DDL is unsupported for this query type";
+                    }
+                    // Schema writes go through the KQP provider independently of the query optimizer.
+                    result.QueryExpr = NNewYql::LowerAlterTableTiers(*NewParserAst, NewParserSettings, ctx);
+                    result.CommandTagName = "ALTER TABLE";
+                    sqlVersion = 1;
+                    return result;
+                }
                 if (SessionCtx->Config().GetEnableNewRBO() && SessionCtx->Query().PrepareOnly
                     && IsIn({EKikimrQueryType::Dml, EKikimrQueryType::Query, EKikimrQueryType::Scan}, SessionCtx->Query().Type)) {
                     NativeFrontendActive = true;

@@ -466,6 +466,26 @@ struct TStatement {
     std::variant<TQueryStatement, TPragmaStatement, TNamedBinding, TDeclareStatement, TWriteStatement> Value;
 };
 
+struct TTierSetting {
+    TIdentifier Name;
+    TSourceRange ValueRange;
+    TLiteral Value;
+};
+
+enum class ETierActionKind { Add, Alter };
+struct TTierAction {
+    TSourceRange Range;
+    ETierActionKind Kind;
+    TIdentifier Name;
+    TVector<TTierSetting> Settings;
+};
+
+struct TAlterTableTiers {
+    TSourceRange Range;
+    TIdentifier Table;
+    TVector<TTierAction> Actions;
+};
+
 // Pragmas remain interleaved with queries so each semantic pass can apply
 // settings in source order. File and AnsiLexer retain the context needed to
 // interpret copied spellings and produce diagnostics after ANTLR is gone.
@@ -473,6 +493,9 @@ struct TScriptAST {
     TString File;
     bool AnsiLexer = false;
     TVector<TStatement> Statements; // Includes pragmas in source order.
+    // Schema changes use a separate compilation path. Only a standalone ALTER
+    // can populate this field, in which case Statements is empty.
+    std::optional<TAlterTableTiers> AlterTableTiers;
 };
 
 } // namespace NKikimr::NKqp::NNewYql

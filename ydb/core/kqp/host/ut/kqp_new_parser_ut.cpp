@@ -46,9 +46,39 @@ void CheckProcessWideCaches() {
     }
 }
 
+// Exercise identifier positions directly, before AST support or validation of
+// type and setting names can affect the result.
+template <typename TLexer, typename TParser>
+void CheckTierIdentifiers() {
+    antlr4::ANTLRInputStream input(R"(
+        CREATE TABLE tier (tier Uint64, PRIMARY KEY (tier));
+        SELECT tier AS tier FROM tier;
+        ALTER TABLE t ADD tier Uint64;
+        ALTER TABLE t ADD TIER tier ();
+        ALTER TABLESTORE ts ADD COLUMN c tier;
+        ALTER TOPIC t ADD CONSUMER tier;
+        ALTER TOPIC t ALTER CONSUMER tier RESET (a, tier);
+        ALTER TOPIC t DROP CONSUMER tier;
+        ALTER TOPIC t RESET (a, tier);
+        SELECT * FROM t MATCH_RECOGNIZE (
+            AFTER MATCH SKIP TO tier PATTERN (a tier) DEFINE a AS true, tier AS false
+        );
+    )");
+    TLexer lexer(&input);
+    antlr4::CommonTokenStream tokens(&lexer);
+    TParser parser(&tokens);
+    UNIT_ASSERT(parser.sql_query());
+    UNIT_ASSERT_VALUES_EQUAL(parser.getNumberOfSyntaxErrors(), 0);
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlParser) {
+    Y_UNIT_TEST(TierRemainsAnIdentifier) {
+        CheckTierIdentifiers<NKqpDefaultAntlr4::SQLv1Antlr4Lexer, NKqpDefaultAntlr4::SQLv1Antlr4Parser>();
+        CheckTierIdentifiers<NKqpAnsiAntlr4::SQLv1Antlr4Lexer, NKqpAnsiAntlr4::SQLv1Antlr4Parser>();
+    }
+
     // The default generated target must honor the shared-cache build setting.
     Y_UNIT_TEST(ProcessWideDefaultDfaCache) {
         CheckProcessWideCaches<NKqpDefaultAntlr4::SQLv1Antlr4Lexer, NKqpDefaultAntlr4::SQLv1Antlr4Parser>();

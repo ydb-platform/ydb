@@ -113,7 +113,8 @@ public:
         result->AnsiLexer = ansiLexer;
         auto* list = Child(root, P::RuleSql_stmt_list);
         Require(list, root, "PRAGMA ANSI");
-        for (auto* statement : Children(list, P::RuleSql_stmt)) {
+        const auto statements = Children(list, P::RuleSql_stmt);
+        for (auto* statement : statements) {
             auto* core = Child(statement, P::RuleSql_stmt_core);
             TStatement item;
             item.Range = Range(statement);
@@ -138,6 +139,11 @@ public:
                 item.Value = Write(update, EWriteKind::Update);
             } else if (auto* remove = Child(core, P::RuleDelete_stmt)) {
                 item.Value = Write(remove, EWriteKind::Delete);
+            } else if (auto* alter = Child(core, P::RuleAlter_table_stmt)) {
+                Require(statements.size() == 1 && item.Explain == EExplainMode::None,
+                    statement, "ALTER TABLE in scripts or EXPLAIN");
+                result->AlterTableTiers = AlterTableTiers(alter);
+                return result;
             } else {
                 Unsupported(core, "this statement");
             }
@@ -147,6 +153,42 @@ public:
     }
 
 private:
+    TIdentifier WriteTarget(TContext* simple) {
+        Require(!Child(simple, P::RuleTable_hints), simple, "write table hints");
+        auto* core = Child(simple, P::RuleSimple_table_ref_core);
+        auto* object = Child(core, P::RuleObject_ref);
+        Require(object && !Child(object, P::RuleCluster_expr), core, "qualified or dynamic write targets");
+        auto* id = Child(object, P::RuleId_or_at);
+        Require(!Token(id, P::TOKEN_COMMAT), id, "anonymous write targets");
+        return Identifier(id);
+    }
+
+    TTierSetting TierSetting(TContext* name, TContext* context) {
+        auto* value = Child(context, P::RuleTier_setting_value);
+        return {Identifier(name), Range(value), LiteralValue(value)};
+    }
+
+    TAlterTableTiers AlterTableTiers(TContext* context) {
+        TAlterTableTiers result{Range(context), WriteTarget(Child(context, P::RuleSimple_table_ref)), {}};
+        for (auto* action : Children(context, P::RuleAlter_table_action)) {
+            if (auto* add = Child(action, P::RuleAlter_table_add_tier)) {
+                auto* tier = Child(add, P::RuleTier_entry);
+                TTierAction item{Range(action), ETierActionKind::Add, Identifier(Child(tier, P::RuleAn_id)), {}};
+                for (auto* entry : Children(tier, P::RuleTier_setting_entry)) {
+                    item.Settings.push_back(TierSetting(Child(entry, P::RuleAn_id), entry));
+                }
+                result.Actions.push_back(std::move(item));
+            } else if (auto* alter = Child(action, P::RuleAlter_table_alter_tier)) {
+                const auto names = Children(alter, P::RuleAn_id);
+                result.Actions.push_back({Range(action), ETierActionKind::Alter,
+                    Identifier(names[0]), {TierSetting(names[1], alter)}});
+            } else {
+                Unsupported(action, "this ALTER TABLE action");
+            }
+        }
+        return result;
+    }
+
     TWriteStatement Write(TContext* context, EWriteKind kind) {
         Require(!Token(context, P::TOKEN_BATCH), context, "BATCH writes");
         auto* simple = Child(context, P::RuleSimple_table_ref);
@@ -159,16 +201,10 @@ private:
             Require(!Token(into, P::TOKEN_ERASE), into, "ERASE BY");
             simple = Child(into, P::RuleSimple_table_ref);
         }
-        Require(!Child(simple, P::RuleTable_hints), simple, "write table hints");
-        auto* core = Child(simple, P::RuleSimple_table_ref_core);
-        auto* object = Child(core, P::RuleObject_ref);
-        Require(object && !Child(object, P::RuleCluster_expr), core, "qualified or dynamic write targets");
-        auto* id = Child(object, P::RuleId_or_at);
-        Require(!Token(id, P::TOKEN_COMMAT), id, "anonymous write targets");
         auto target = std::make_unique<TSource>();
         target->Range = Range(simple);
         TTable table;
-        table.Name = Identifier(id);
+        table.Name = WriteTarget(simple);
         target->Value = std::move(table);
         TWriteStatement result{};
         result.Kind = kind;
@@ -393,7 +429,7 @@ private:
 
     // Keep the original spelling, including suffixes and escapes. Numeric range
     // checks and string decoding need semantic settings and occur during lowering.
-    TExpressionPtr Literal(TContext* context) {
+    TLiteral LiteralValue(TContext* context) {
         ELiteralKind kind;
         if (Child(context, P::RuleInteger)) {
             kind = ELiteralKind::Integer;
@@ -410,7 +446,7 @@ private:
         } else {
             Unsupported(context, "this literal");
         }
-        return MakeExpression(context, TLiteral{kind, TString(context->getText())});
+        return {kind, TString(context->getText())};
     }
 
     // SQL predicates carry extra operands/modifiers that a binary operator cannot
@@ -848,7 +884,7 @@ private:
             case P::RuleAtom_expr:
                 return Atom(context);
             case P::RuleLiteral_value:
-                return Literal(context);
+                return MakeExpression(context, LiteralValue(context));
             case P::RuleBind_parameter:
                 return MakeExpression(context, TParameter{TString(context->getText())});
             case P::RuleLambda:

@@ -50,9 +50,6 @@ public:
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
-        if (!result.Success) {
-            Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
-        }
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
@@ -76,6 +73,7 @@ public:
                 YDB_LOG_NOTICE_CTX(ctx, "Schema sync disabled", {"rid", rid}, {"reason", result.Error});
                 return true;
             }
+            Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
             state.RoundIssue = result.Error;
             PersistSchemaSyncState(db, rid, state);
             return true;

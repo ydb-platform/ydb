@@ -24,8 +24,8 @@ We use the following symbols as abbreviations:
 1. ✅ ㉔ **Default values** for table columns (constant defaults released in 24.3; arbitrary default expressions remain a separate task)
 1. ✅ ㉔ **Asynchronous LLVM JIT** query compilation
 1. ✅ ㉔ **Parameters in DECLARE clause are becoming optional**, better SQL compatibility (25.1)
-1. 🚧 ㉔ Support for **computed columns in a table** (STORED and VIRTUAL implementations exist behind feature flags; rollout is in progress)
 1. 🚧 ㉔ **``INSERT INTO table FROM SELECT``** for large datasets (supported operations exist; removing large-write limits remains in progress) for column-oriented tables
+1. 🚧 ㉔ Support for **computed columns in a table** (STORED and VIRTUAL implementations exist behind feature flags; rollout is in progress)
 1. ❌ ㉔ Support for **temporary tables** (general YQL availability not established ❓)
 1. ✅ ㉔ Support for **VIEW** SQL clause (enabled by default in 24.4)
 1. ✅ ㉔ **Data Spilling** in case there is issufient amount of RAM (disk spilling released in 25.2; operator coverage and resource management continue to evolve)

@@ -16,8 +16,6 @@ PEERDIR(
     contrib/libs/yaml-cpp
     library/cpp/digest/old_crc
     library/cpp/json
-    library/cpp/protobuf/json
-    library/cpp/protobuf/util
     library/cpp/threading/future
     ydb/apps/ydb/commands
     ydb/library/workload/imdb

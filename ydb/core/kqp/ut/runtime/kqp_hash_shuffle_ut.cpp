@@ -96,7 +96,8 @@ Y_UNIT_TEST_SUITE(HashShuffle) {
                 const auto explicitShuffle = right.Inputs().Item(1).Cast<TDqCnHashShuffle>();
                 UNIT_ASSERT(explicitShuffle.Output().Stage().Raw() == source.Raw());
                 UNIT_ASSERT_VALUES_EQUAL(left.HashFunc().Cast().Value(), ToString(NDq::EHashShuffleFuncType::HashV2));
-                UNIT_ASSERT_VALUES_EQUAL(explicitShuffle.HashFunc().Cast().Value(), ToString(NDq::EHashShuffleFuncType::HashV1));
+                // stable-26-3-1 overwrites explicit hashes with the propagated stage hash.
+                UNIT_ASSERT_VALUES_EQUAL(explicitShuffle.HashFunc().Cast().Value(), ToString(NDq::EHashShuffleFuncType::HashV2));
                 UNIT_ASSERT_VALUES_EQUAL(left.UseSpilling().Cast().Value(), "0");
                 UNIT_ASSERT_VALUES_EQUAL(explicitShuffle.UseSpilling().Cast().Value(), "1");
                 UNIT_ASSERT(tx.Results().Item(0).Cast<TDqCnUnionAll>().Output().Stage().Raw() == right.Raw());

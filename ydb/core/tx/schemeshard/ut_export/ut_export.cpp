@@ -15,6 +15,7 @@
 #include <ydb/core/grpc_services/rpc_export_base.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/metering/metering.h>
+#include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
@@ -6127,8 +6128,23 @@ state: STATE_ENABLED
         UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions().size(), 15);
         const auto& config = topic.GetPQTabletConfig();
         UNIT_ASSERT(!config.HasPartitionStrategy());
-        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).GetTypeId(), NScheme::NTypeIds::String);
+        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 0);
+        for (const auto& partition : topic.GetPartitions()) {
+            UNIT_ASSERT(!partition.HasKeyRange());
+        }
+
+        bool delivered = false;
+        auto observer = Runtime().template AddObserver<NPQ::TEvPartitionWriter::TEvWriteResponse>([&](auto& ev) {
+            const auto& response = *ev->Get();
+            if (response.IsSuccess() && response.Record.GetPartitionResponse().CmdWriteResultSize() == 1) {
+                delivered = true;
+            }
+        });
+        const i64 numericKey = 0;
+        const TCell key = utf8Key ? TCell("00", 2) : TCell::Make(numericKey);
+        WriteOp(Runtime(), TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Restored", 0,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, {1}, TSerializedCellMatrix({key}, 1, 1), true);
+        Runtime().WaitFor("CDC write to the restored topic", [&] { return delivered; }, TDuration::Seconds(30));
     }
 
     Y_UNIT_TEST(SourceDatabaseRecordedForRowTable) {

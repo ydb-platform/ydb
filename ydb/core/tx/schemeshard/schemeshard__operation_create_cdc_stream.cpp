@@ -6,9 +6,7 @@
 #include "schemeshard_impl.h"
 
 #include <ydb/core/engine/mkql_proto.h>
-#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
-#include <ydb/services/lib/sharding/sharding.h>
 
 #include <util/generic/algorithm.h>
 
@@ -860,18 +858,7 @@ void DoCreatePqPart(
         pqConfig.SetSplitByPartitionKey(true);
     }
 
-    if (op.HasRestoredTopicPartitionCount()) {
-        auto& hash = *pqConfig.AddPartitionKeySchema();
-        hash.SetName("hash");
-        hash.SetTypeId(NScheme::NTypeIds::String);
-
-        // These are exclusive upper bounds for the same MD5 ranges the CDC sender uses.
-        for (ui32 i = 1; i < pqParams.TotalGroupCount; ++i) {
-            const auto range = NDataStreams::V1::RangeFromShardNumber(i, pqParams.TotalGroupCount);
-            auto& boundary = *desc.AddPartitionBoundaries();
-            boundary.AddTuple()->MutableOptional()->SetBytes(NPQ::AsKeyBound(range.Start));
-        }
-    } else if (!pqParams.ReplicationAutoPartitioning && !op.GetTopicAutoPartitioning()) {
+    if (!op.HasRestoredTopicPartitionCount() && !pqParams.ReplicationAutoPartitioning && !op.GetTopicAutoPartitioning()) {
         for (const auto& tag : table->KeyColumnIds) {
             Y_ABORT_UNLESS(table->Columns.contains(tag));
             const auto& column = table->Columns.at(tag);

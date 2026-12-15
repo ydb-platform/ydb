@@ -635,6 +635,13 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     const auto& changefeed = importChangefeedTopic.GetChangefeed();
     const auto& topic = importChangefeedTopic.GetTopic();
 
+    const TPath dstPath = TPath::Init(item.DstPathId, ss);
+    if (!dstPath->IsTable()) {
+        error = TStringBuilder() << "Cannot restore a changefeed on " << dstPath.PathString()
+            << ": changefeeds require a row table";
+        return nullptr;
+    }
+
     auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
     auto& record = propose->Record;
 
@@ -643,7 +650,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     modifyScheme.SetInternal(true);
     auto& cdcStream = *modifyScheme.MutableCreateCdcStream();
 
-    const TPath dstPath = TPath::Init(item.DstPathId, ss);
     modifyScheme.SetWorkingDir(dstPath.Parent().PathString());
     cdcStream.SetTableName(dstPath.LeafName());
 

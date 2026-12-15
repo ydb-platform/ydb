@@ -684,6 +684,46 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
     }
 
+    // A failed cleanup of a blocked join backs off on its own: the join keeps its 30 s delay.
+    Y_UNIT_TEST(FailedCleanupKeepsJoinBackoff) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+        const auto rid = env.GetReplicationId();
+        const auto tid = env.Describe().GetTargets(0).GetId();
+        const auto joinRetryDelay = [&] {
+            const auto rows = env.LocalQuery(Sprintf(R"((
+                (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+                (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('RetryDelay 'SrcPath) '()))))
+            ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            for (ui32 i = 0; i < rows.ListSize(); ++i) {
+                if (rows.GetList(i).GetStruct(1).GetOptional().GetText() == "/Root/src/late") {
+                    return rows.GetList(i).GetStruct(0).GetOptional().GetUint64();
+                }
+            }
+            UNIT_FAIL("no object");
+            return ui64(0);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(joinRetryDelay(), TDuration::Seconds(30).MicroSeconds());
+
+        env.WaitFor([&] {
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+            ))", rid, tid)).GetValue().GetStruct(0).GetOptional();
+            return row.GetOptional().GetStruct(0).GetOptional().GetUint32() == ui32(TReplication::EStreamState::Error);
+        }, "stream drop failed");
+        UNIT_ASSERT_VALUES_EQUAL(joinRetryDelay(), TDuration::Seconds(30).MicroSeconds());
+    }
+
     // A blocked join waiting out its backoff, its cleanup done, leaves the rounds to the version check.
     Y_UNIT_TEST(BlockedJoinInBackoffDoesNotForceWalks) {
         TSchemaSyncEnv env;

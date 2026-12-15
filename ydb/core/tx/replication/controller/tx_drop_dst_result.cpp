@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -110,9 +112,15 @@ public:
                 NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
             return true;
         }
-        if (object && object->State == ESchemaObjectState::Dropping && object->RetryDelay && Ev->Get()->IsSuccess()) {
-            object->RetryDelay = {};
-            object->RetryAfter = {};
+        // The backoff stays while another target of the object (its table or an index) has a failed removal.
+        if (object && object->RemovalRetryDelay && Ev->Get()->IsSuccess()
+            && !AnyOf(Self->CollectSchemaObjectTargets(*Replication, *object), [&](ui64 id) {
+                const auto* other = Replication->FindTarget(id);
+                return id != tid && other && IsFailedTargetRemoval(*other);
+            }))
+        {
+            object->RemovalRetryDelay = {};
+            object->RemovalRetryAfter = {};
             PersistSchemaObject(db, rid, *object);
         }
         if (target->GetKind() == TReplication::ETargetKind::Topic

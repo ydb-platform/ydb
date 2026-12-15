@@ -167,10 +167,37 @@ class TReplication::TImpl: public TLagProvider {
         return TDuration::Seconds(Max<ui32>(1, AppData()->ReplicationConfig.GetSchemaSyncPollIntervalSeconds()));
     }
 
+    const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const {
+        if (indexTarget.GetKind() != ETargetKind::IndexTable) {
+            return nullptr;
+        }
+
+        const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
+        for (const auto& [_, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
+                return target.Ptr.Get();
+            }
+        }
+
+        return nullptr;
+    }
+
+    bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now) const {
+        const auto* table = Targets.FindPtr(object.TargetId);
+        if (!table || IsRemovalRetryDue(object, now)) {
+            return false;
+        }
+        return AnyOf(Targets, [&](const auto& kv) {
+            const auto& target = *kv.second.Ptr;
+            return (&target == table->Ptr.Get() || FindBaseTableTarget(target) == table->Ptr.Get())
+                && IsFailedTargetRemoval(target);
+        });
+    }
+
     // The version alone may skip the walk only when nothing waits for a round's decision.
     bool IsWalkDue(TInstant now) const {
         if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
-            || VersionCoversScope != true)
+            || VersionCoversScope != true || SchemaWalkAgain)
         {
             return true;
         }
@@ -185,15 +212,9 @@ class TReplication::TImpl: public TLagProvider {
                 continue; // a blocked join waits out its backoff; its cleanup is done
             }
             if ((object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked)
-                && object.TargetId && !IsBlockedRetryDue(object, now))
+                && IsRemovalBackingOff(object, now))
             {
-                const auto* target = Targets.FindPtr(object.TargetId);
-                if (target && target->Ptr->GetDstState() == EDstState::Error
-                    && target->Ptr->GetStreamState() != EStreamState::Creating
-                    && target->Ptr->GetStreamState() != EStreamState::Removing)
-                {
-                    continue; // a failed removal waits out its backoff
-                }
+                continue; // a failed removal waits out its backoff
             }
             if (object.State != ESchemaObjectState::Active || object.MissingCount) {
                 return true;
@@ -559,6 +580,7 @@ private:
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
     std::optional<bool> VersionCoversScope; // known after a walk
+    bool SchemaWalkAgain = false;
 
     struct THold {
         TString Error;
@@ -632,18 +654,7 @@ void TReplication::RemoveTarget(ui64 id) {
 }
 
 const TReplication::ITarget* TReplication::FindBaseTableTarget(const ITarget& indexTarget) const {
-    if (indexTarget.GetKind() != TReplication::ETargetKind::IndexTable) {
-        return nullptr;
-    }
-
-    const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
-    for (const auto* target : GetTargets()) {
-        if (target->GetKind() == TReplication::ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
-            return target;
-        }
-    }
-
-    return nullptr;
+    return Impl->FindBaseTableTarget(indexTarget);
 }
 
 TVector<TReplication::ITarget*> TReplication::GetTargets() const {
@@ -892,6 +903,14 @@ void TReplication::OnSchemaRoundTimer() {
 
 void TReplication::SetVersionCoversScope(bool value) {
     Impl->VersionCoversScope = value;
+}
+
+void TReplication::SetSchemaWalkAgain(bool value) {
+    Impl->SchemaWalkAgain = value;
+}
+
+bool TReplication::IsSchemaObjectRemovalBackingOff(const TSchemaObject& object, TInstant now) const {
+    return Impl->IsRemovalBackingOff(object, now);
 }
 
 void TReplication::MarkLateTarget(ui64 id) {

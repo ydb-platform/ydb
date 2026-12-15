@@ -59,13 +59,28 @@ bool IsIntervalDue(TInstant last, TInstant now, TDuration interval) {
     return last > now || now >= last + interval;
 }
 
+static bool IsRetryDue(TInstant retryAfter, TDuration retryDelay, TInstant now) {
+    return now >= retryAfter || retryAfter > now + retryDelay;
+}
+
 bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now) {
-    return now >= object.RetryAfter || object.RetryAfter > now + object.RetryDelay;
+    return IsRetryDue(object.RetryAfter, object.RetryDelay, now);
+}
+
+bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now) {
+    return IsRetryDue(object.RemovalRetryAfter, object.RemovalRetryDelay, now);
 }
 
 void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now) {
-    object.RetryDelay = Min(Max(object.RetryDelay * 2, TDuration::Seconds(5)), TDuration::Minutes(10));
-    object.RetryAfter = now + object.RetryDelay;
+    object.RemovalRetryDelay = Min(Max(object.RemovalRetryDelay * 2, TDuration::Seconds(5)), TDuration::Minutes(10));
+    object.RemovalRetryAfter = now + object.RemovalRetryDelay;
+}
+
+bool IsFailedTargetRemoval(const TReplication::ITarget& target) {
+    const auto stream = target.GetStreamState();
+    return target.GetDstState() == TReplication::EDstState::Error
+        && (target.GetDstPathId() || stream == TReplication::EStreamState::Error)
+        && stream != TReplication::EStreamState::Creating && stream != TReplication::EStreamState::Removing;
 }
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
@@ -131,7 +146,9 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
         NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount),
         NIceDb::TUpdate<Schema::SchemaObjects::RetryAfter>(object.RetryAfter.MicroSeconds()),
-        NIceDb::TUpdate<Schema::SchemaObjects::RetryDelay>(object.RetryDelay.MicroSeconds()));
+        NIceDb::TUpdate<Schema::SchemaObjects::RetryDelay>(object.RetryDelay.MicroSeconds()),
+        NIceDb::TUpdate<Schema::SchemaObjects::RemovalRetryAfter>(object.RemovalRetryAfter.MicroSeconds()),
+        NIceDb::TUpdate<Schema::SchemaObjects::RemovalRetryDelay>(object.RemovalRetryDelay.MicroSeconds()));
 }
 
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId) {

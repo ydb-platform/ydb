@@ -81,6 +81,7 @@ public:
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             state.NotReplicated = result.NotReplicated;
+            Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
         state.RoundIssue.clear();
@@ -271,22 +272,12 @@ private:
         }
     }
 
-    // DONE and DROP retry a failed removal at once; rounds wait out its backoff.
-    bool IsRemovalBackingOff(const TSchemaObject& object) const {
-        return !IsBlockedRetryDue(object, Now) && AnyOf(Self->CollectSchemaObjectTargets(*Replication, object), [&](ui64 tid) {
-            const auto* target = Replication->FindTarget(tid);
-            return target && Self->IsFailedSchemaSyncRemoval(*Replication, *target);
-        });
-    }
-
     void StartDropPath(NIceDb::TNiceDb& db, ui64 objectId, const TString& reason, const TActorContext& ctx) {
         auto& object = Replication->GetSchemaSync().Objects.at(objectId);
         YDB_LOG_NOTICE_CTX(ctx, "Schema object drop path", {"rid", Replication->GetId()},
             {"srcPath", object.SrcPath}, {"reason", reason});
         object.State = ESchemaObjectState::Dropping;
         object.Issue = reason;
-        object.RetryDelay = {}; // a blocked join's backoff is not the removal's
-        object.RetryAfter = {};
         PersistSchemaObject(db, Replication->GetId(), object);
         Self->StartSchemaObjectRemoval(db, *Replication, objectId);
     }
@@ -313,8 +304,8 @@ private:
             }
         }
         for (const auto id : leaving) {
-            if (IsRemovalBackingOff(state.Objects.at(id))) {
-                continue;
+            if (Replication->IsSchemaObjectRemovalBackingOff(state.Objects.at(id), Now)) {
+                continue; // DONE and DROP retry a failed removal at once; rounds wait out its backoff
             }
             if (state.Objects.at(id).State == ESchemaObjectState::Dropping) {
                 Self->StartSchemaObjectRemoval(db, *Replication, id);
@@ -562,14 +553,9 @@ bool TController::IsSchemaSyncRemoval(TReplication& replication, const TReplicat
     return object && (object->State == ESchemaObjectState::Dropping || object->State == ESchemaObjectState::Blocked);
 }
 
-// A failed drop of our destination or of the source stream, with no stream work left;
-// a failed join still cleaning up its stream is not.
+// A failed join still cleaning up its stream is not a failed removal.
 bool TController::IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const {
-    const auto stream = target.GetStreamState();
-    return target.GetDstState() == TReplication::EDstState::Error
-        && (target.GetDstPathId() || stream == TReplication::EStreamState::Error)
-        && stream != TReplication::EStreamState::Creating && stream != TReplication::EStreamState::Removing
-        && IsSchemaSyncRemoval(replication, target);
+    return IsFailedTargetRemoval(target) && IsSchemaSyncRemoval(replication, target);
 }
 
 bool TController::RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication) {

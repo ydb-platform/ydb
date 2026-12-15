@@ -133,7 +133,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
     // DDL elsewhere in the source database moves its version; such walks are throttled and the version is kept.
     Y_UNIT_TEST(ExternalDdlWalkIsThrottled) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1}, "/Root/src", {}, {}, "root@builtin", 3600);
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == "[]"; }, "initial set replicated");
 
         TString walk;
@@ -147,8 +147,6 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         }, "idle rounds without a walk");
         const auto version = env.Describe().GetSchemaSync().GetVersion();
 
-        auto& config = env.Destination.GetRuntime().GetAppData().ReplicationConfig;
-        config.SetSchemaSyncMinVersionWalkIntervalSeconds(3600);
         env.Exec(env.Source, "CREATE TABLE `/Root/other` (key Uint32, value Utf8, PRIMARY KEY (key));");
         for (int i = 0; i < 3; ++i) {
             const auto desc = env.WaitRound();
@@ -156,7 +154,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetVersion(), version, desc.ShortDebugString());
         }
 
-        config.SetSchemaSyncMinVersionWalkIntervalSeconds(1);
+        // A restart walks once whatever the throttle: the held-back change was not lost.
+        env.RebootController();
         env.WaitFor([&] {
             return env.WaitRound().GetSchemaSync().GetLastWalkTime().ShortDebugString() != walk;
         }, "the held-back walk");

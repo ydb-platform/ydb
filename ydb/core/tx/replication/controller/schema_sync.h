@@ -43,6 +43,9 @@ struct TSchemaObject {
     // A blocked join is retried with a growing delay.
     TInstant RetryAfter;
     TDuration RetryDelay;
+    // A failed removal of its targets is retried by rounds with a growing delay.
+    TInstant RemovalRetryAfter;
+    TDuration RemovalRetryDelay;
 };
 
 struct TSchemaSyncState {
@@ -64,8 +67,10 @@ struct TSchemaSyncState {
 // Wall-clock checks that a backward clock step cannot stall: a deadline beyond its interval is due.
 bool IsIntervalDue(TInstant last, TInstant now, TDuration interval);
 bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now);
-// A failed removal of a leaving row is retried by rounds with a growing delay.
+bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now);
 void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now);
+// A failed drop of our destination or of the source stream, with no stream work left.
+bool IsFailedTargetRemoval(const TReplication::ITarget& target);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

@@ -1,3 +1,4 @@
+#include "changefeed_discovery.h"
 #include "logging.h"
 #include "private_events.h"
 #include "schema_poller.h"
@@ -21,7 +22,10 @@
 
 namespace NKikimr::NReplication::NController {
 
-class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
+class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
+    friend class TDstSchemeTxActor<TSchemaPoller>;
+    friend class TChangefeedDiscovery<TSchemaPoller>;
+    using TChangefeedDiscovery<TSchemaPoller>::Handle;
     using TResult = TEvPrivate::TEvSchemaRoundResult;
 
     enum class EKind {
@@ -154,6 +158,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (!Request.WalkDue && Result->Version && Result->Version == Request.KnownVersion) {
                 // Nothing visible changed in the source database since the last walk.
                 Result->Walked = false;
+                Result->RegisteredCdc = Request.RegisteredCdc;
                 YDB_LOG_DEBUG("Schema round skipped the walk",
                     {"roundId", RoundId},
                     {"version", *Result->Version});
@@ -284,12 +289,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
-        Result->Tables[req->TableIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath,
-            result.GetTableDescription());
+        auto& table = Result->Tables[req->TableIdx];
+        table.Targets = ExpandTableTargets(req->SrcPath, req->DstPath, result.GetTableDescription());
+        if (CdcOwner && !CollectChangefeeds(table.Targets.front(), result.GetTableDescription())) {
+            // Leave this table pending for the next walk without holding up other tables.
+            table.Targets.clear();
+        }
         MaybeDone();
     }
 
-    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+    void HandleTimeout(TEvents::TEvWakeup::TPtr& ev) {
         const ui64 tag = ev->Get()->Tag;
         const ui64 id = tag >> 1;
         if (tag & 1) {
@@ -361,8 +370,24 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             {"tables", Result->Tables.size()},
             {"listedDirs", Result->ListedDirs.size()},
             {"absent", Result->Absent.size()});
+        if (CdcOwner) {
+            Result->RegisteredCdc = Request.HasCdcTargets || AnyOf(Result->Tables, [](const auto& table) {
+                return !table.Targets.empty() && !table.Targets.front().CdcStreams.empty();
+            });
+            if (Request.RegisteredCdc != Result->RegisteredCdc) {
+                return RegisterChangefeeds(*Result->RegisteredCdc);
+            }
+        }
+        Reply();
+    }
+
+    void Reply() {
         Send(Parent, Result.Release());
         PassAway();
+    }
+
+    void RegistrationFailed(const TString& reason) {
+        Fail(reason);
     }
 
     // The round ends once no call it sent is live, so the next round never overlaps its requests.
@@ -397,7 +422,8 @@ public:
 
     explicit TSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,
             TSchemaRoundRequest request)
-        : Parent(parent)
+        : TChangefeedDiscovery(request.CdcOwner, request.DiscoveryRevision)
+        , Parent(parent)
         , ReplicationId(rid)
         , RoundId(roundId)
         , YdbProxy(proxy)
@@ -446,7 +472,7 @@ public:
             hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
+            hFunc(TEvents::TEvWakeup, HandleTimeout);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }

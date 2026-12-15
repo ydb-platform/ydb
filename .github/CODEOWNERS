@@ -227,7 +227,6 @@
 /ydb/tests/stress/streaming/ @ydb-platform/fq
 /ydb/tests/tools/datastreams_helpers/ @ydb-platform/fq
 /ydb/tests/tools/fq_runner/ @ydb-platform/fq
-/ydb/tests/tools/fqrun/ @ydb-platform/fq
 /ydb/tests/tools/kqprun/ @ydb-platform/fq
 /ydb/tests/tools/mdb_mock/ @ydb-platform/fq
 /ydb/tests/tools/s3_recipe/ @ydb-platform/fq

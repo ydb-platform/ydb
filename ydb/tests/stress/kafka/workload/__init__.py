@@ -817,8 +817,6 @@ class Workload(unittest.TestCase):
         for topic in self.topic_names:
             try:
                 self.driver.topic_client.drop_topic(topic)
-            except ydb.NotFound:
-                continue
             except ydb.Error as error:
                 errors.append(f"{topic}: {error}")
         if errors:

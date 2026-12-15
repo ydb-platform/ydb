@@ -16,7 +16,12 @@
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+<<<<<<< HEAD
 #include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
+=======
+#include <ydb/library/naming_conventions/scheme_object_names.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+>>>>>>> 8ec8e186694 (fix: defer schema sync join while a source index is building (#63135))
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -97,6 +102,27 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
     }
 
     return result;
+}
+
+TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc) {
+    THashSet<TString> building;
+    for (const auto& index : NYdb::TProtoAccessor::GetProto(desc).indexes()) {
+        if (index.status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING) {
+            building.insert(TString{index.name()});
+        }
+    }
+    for (const auto& index : desc.GetIndexDescriptions()) {
+        const TString name{index.GetIndexName()};
+        if (!building.contains(name) || index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+            continue;
+        }
+        const auto indexType = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+            AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+        if (indexType && NTableIndex::HasReplicatedImplTables(*indexType)) {
+            return name;
+        }
+    }
+    return {};
 }
 
 TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover) {

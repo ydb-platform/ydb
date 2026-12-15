@@ -724,6 +724,35 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
     }
 
+    Y_UNIT_TEST(TableWithBuildingIndexWaits) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9), Entry("u", EType::Table, 1, 10)};
+        f.State->Tables["/Root/app/t"] = TableProto(true);
+        f.State->Tables["/Root/app/t"].mutable_indexes(0)->set_status(Ydb::Table::TableIndexDescription::STATUS_BUILDING);
+        f.State->Tables["/Root/app/u"] = TableProto(true);
+        f.State->Tables["/Root/app/u"].mutable_indexes(0)->mutable_global_async_index();
+        f.State->Tables["/Root/app/u"].mutable_indexes(0)->set_status(Ydb::Table::TableIndexDescription::STATUS_BUILDING);
+
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& building = FindTable(*result, "/Root/app/t");
+        UNIT_ASSERT(building.Targets.empty());
+        UNIT_ASSERT_STRING_CONTAINS(building.Issue, "by_value");
+        // The destination builds an async index itself.
+        const auto& async = FindTable(*result, "/Root/app/u");
+        UNIT_ASSERT_VALUES_EQUAL(async.Targets.size(), 1);
+        UNIT_ASSERT(async.Issue.empty());
+
+        // A followed table is not described again: a build started on it never reaches the round as an issue.
+        result = f.Run(f.Request({{"/Root/app/t", "9"}}));
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
+        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Issue.empty());
+
+        f.State->Tables["/Root/app/t"].mutable_indexes(0)->set_status(Ydb::Table::TableIndexDescription::STATUS_READY);
+        result = f.Run(f.Request());
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Targets.size(), 2);
+    }
+
     Y_UNIT_TEST(TableDroppedBeforeDescribe) {
         {
             TFixture f;

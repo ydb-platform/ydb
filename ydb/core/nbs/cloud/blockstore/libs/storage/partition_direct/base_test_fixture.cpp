@@ -2,6 +2,8 @@
 
 #include <ydb/core/nbs/cloud/blockstore/libs/service/volume_config.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/coroutine/executor_ut.h>
+
 #include <ydb/core/base/appdata_fwd.h>
 
 #include <util/random/fast.h>
@@ -320,6 +322,24 @@ size_t TBaseFixture::ReplyUpdateRequests()
         r.Promise.SetValue(EPersistResult::Success);
     }
     return requests.size();
+}
+
+void TBaseFixture::FinishEraseRequests()
+{
+    const auto executor = DirectBlockGroup->GetExecutor();
+    for (int i = 0; i < 10; ++i) {
+        RunScheduledTasks().GetValue(TDuration::Seconds(10));
+        ReplyUpdateDirtyMapStateRequests();
+        DrainExecutor(executor);
+        {
+            auto guard = TGuard(PromisesGuard);
+            if (ErasePromises.empty()) {
+                return;
+            }
+        }
+        SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+        DrainExecutor(executor);
+    }
 }
 
 size_t TBaseFixture::ReplyUpdateDirtyMapStateRequests()

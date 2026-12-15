@@ -115,6 +115,10 @@ struct TBaseFixture: public NUnitTest::TBaseFixture
     size_t ReplyUpdateRequests();
     size_t ReplyUpdateDirtyMapStateRequests();
 
+    // Completes erase requests, with the cleanups and dirty map persists they
+    // wait for, until none is left.
+    void FinishEraseRequests();
+
     static auto& AccessBlocksDirtyMap(TVChunk& vchunk)
     {
         return *vchunk.BlocksDirtyMap;

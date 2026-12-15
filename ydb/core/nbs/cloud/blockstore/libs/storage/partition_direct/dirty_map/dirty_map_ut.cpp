@@ -1365,50 +1365,6 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->MakeFlushHint(1).DebugPrint());
     }
 
-    Y_UNIT_TEST(ShouldIgnoreLateFlushAckAfterHostReenabled)
-    {
-        auto vchunkConfig = MakeTestVChunkConfig();
-        vchunkConfig.PromoteHost(3);
-        auto dirtyMap = MakeDirtyMap(vchunkConfig);
-        dirtyMap->SetReadablePrefixDebugOnly(3, DefaultBlockSize * 1024);
-
-        const auto range = TBlockRange16::WithLength(10, 10);
-        const auto key = MakeKey(10);
-        dirtyMap->RegisterInflightWrite(key, range);
-        dirtyMap->WriteFinished(
-            key,
-            range,
-            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
-
-        // The flush to DDisk 0 stays pending, the others confirm.
-        auto hint = dirtyMap->MakeFlushHint(1);
-        THostRoute route0;
-        for (const auto& [route, flushHint]: hint.GetAllHints()) {
-            if (route.DestinationHostIndex == 0) {
-                route0 = route;
-            } else {
-                dirtyMap->FlushFinished(
-                    route,
-                    MakePBufferKeys(flushHint.Segments),
-                    {});
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(0, route0.DestinationHostIndex);
-
-        // Host 0 is disabled, the record is flushed to the remaining quorum,
-        // and the host is enabled again.
-        vchunkConfig.DisableHost(0);
-        dirtyMap->UpdateConfig(vchunkConfig, true);
-        vchunkConfig.EnableHost(0);
-        dirtyMap->UpdateConfig(vchunkConfig, true);
-
-        // The response of the dropped request must not be taken as a
-        // confirmation of the flushed record.
-        dirtyMap->FlushFinished(route0, {key}, {});
-        UNIT_ASSERT(dirtyMap->MakeFlushHint(1).Empty());
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetErasePendingCount());
-    }
-
     Y_UNIT_TEST(ShouldNotFlushNewerRecordToDDiskWithOrphanedFlush)
     {
         auto vchunkConfig = MakeTestVChunkConfig();
@@ -1468,8 +1424,10 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             THostMask::MakeAll(4).Exclude(THostMask::MakeOne(0)).Print(),
             destinations.Print());
 
-        // Once the Sync of A completes, B is flushed to DDisk 0 too.
+        // Once the Sync of A completes, B is flushed to DDisk 0 too. The
+        // response of the dropped request does not change A.
         dirtyMap->FlushFinished(route0, {keyA}, {});
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetErasePendingCount());
         auto retryB = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(1, retryB.GetAllHints().size());
         const auto& [retryRoute, retryHint] = *retryB.GetAllHints().begin();

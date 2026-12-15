@@ -2268,16 +2268,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         }
 
         // Erase requests of the flushed records must finish before teardown.
-        for (int i = 0; i < 10; ++i) {
-            {
-                auto guard = TGuard(PromisesGuard);
-                if (ErasePromises.empty()) {
-                    break;
-                }
-            }
-            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
-            DrainExecutor(executor);
-        }
+        FinishEraseRequests();
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
 
@@ -2370,18 +2361,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DrainExecutor(executor);
 
         // Erase requests of the flushed record must finish before teardown.
-        for (int i = 0; i < 10; ++i) {
-            RunScheduledTasks().GetValue(TDuration::Seconds(10));
-            DrainExecutor(executor);
-            {
-                auto guard = TGuard(PromisesGuard);
-                if (ErasePromises.empty()) {
-                    break;
-                }
-            }
-            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
-            DrainExecutor(executor);
-        }
+        FinishEraseRequests();
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
@@ -2461,19 +2441,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         }
         UNIT_ASSERT(WaitEraseRequests(1, TDuration::Seconds(1)));
 
-        for (int i = 0; i < 10; ++i) {
-            {
-                auto guard = TGuard(PromisesGuard);
-                if (ErasePromises.empty()) {
-                    break;
-                }
-            }
-            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
-            DrainExecutor(executor);
-            RunScheduledTasks().GetValue(TDuration::Seconds(10));
-            ReplyUpdateDirtyMapStateRequests();
-            DrainExecutor(executor);
-        }
+        FinishEraseRequests();
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
@@ -2534,26 +2502,14 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DrainExecutor(executor);
 
         // Erase requests of the flushed record must finish before teardown.
-        for (int i = 0; i < 10; ++i) {
-            RunScheduledTasks().GetValue(TDuration::Seconds(10));
-            DrainExecutor(executor);
-            {
-                auto guard = TGuard(PromisesGuard);
-                if (ErasePromises.empty()) {
-                    break;
-                }
-            }
-            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
-            DrainExecutor(executor);
-        }
+        FinishEraseRequests();
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
 
-    // The dirty map has a record queued for erase, fewer than a batch. A config
-    // change is persisted, and nothing else happens in the vchunk. The erase
-    // must still be sent.
-    Y_UNIT_TEST_F(ShouldEraseQueuedRecordAfterConfigPersisted, TBaseFixture)
+    // The dirty map has a record queued for erase, fewer than a batch, and
+    // nothing else happens in the vchunk. The erase must still be sent.
+    Y_UNIT_TEST_F(ShouldEraseQueuedRecordWithoutClientIo, TBaseFixture)
     {
         Init();
 
@@ -2594,32 +2550,19 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                         {});
                 }
                 UNIT_ASSERT(dirtyMap.NeedErase());
-
-                vchunk->SetHostState(3, EHostState::TemporaryOffline);
+                UNIT_ASSERT(IsMaintenanceArmed(*vchunk));
                 return true;
             })
             .GetValue(TDuration::Seconds(10));
 
         for (int i = 0; i < 4; ++i) {
-            ReplyUpdateRequests();
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
             ReplyUpdateDirtyMapStateRequests();
             DrainExecutor(executor);
-            RunScheduledTasks().GetValue(TDuration::Seconds(10));
-            DrainExecutor(executor);
         }
-        UNIT_ASSERT(!AccessConfig(*vchunk).GetEnabledDDisks().Get(3));
         UNIT_ASSERT(WaitEraseRequests(1, TDuration::Seconds(1)));
 
-        for (int i = 0; i < 10; ++i) {
-            {
-                auto guard = TGuard(PromisesGuard);
-                if (ErasePromises.empty()) {
-                    break;
-                }
-            }
-            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
-            DrainExecutor(executor);
-        }
+        FinishEraseRequests();
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
@@ -2757,17 +2700,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         completeCalls({3});
 
         // Erase requests of the flushed record must finish before teardown.
-        for (int i = 0; i < 10; ++i) {
-            runScheduledTasks();
-            {
-                auto guard = TGuard(PromisesGuard);
-                if (ErasePromises.empty()) {
-                    break;
-                }
-            }
-            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
-            DrainExecutor(executor);
-        }
+        FinishEraseRequests();
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }

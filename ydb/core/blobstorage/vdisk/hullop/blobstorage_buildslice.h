@@ -235,20 +235,24 @@ namespace NKikimr {
         Y_VERIFY_S(!addIt.Valid(), vctx->VDiskLogPrefix);
         Y_VERIFY_S(!delIt.Valid(), vctx->VDiskLogPrefix); // ensure we didn't miss something
 
-        // An empty rewrite can leave the last DoNotKeep in an overlapping Level 0 SST.
-        // Recheck its zero-output estimate before bidding for it on the next round.
-        if (ctask.SelectStrategy == NHullComp::ESelectStrategy::Emergency && ctask.GetSstsToAdd().Empty()) {
-            for (delIt.SeekToFirst(); delIt.Valid() && delIt.Get().Level == 0; delIt.Next()) {
-                const auto removed = delIt.Get().SstPtr;
-                const TKey firstKey = removed->FirstKey();
-                const TKey lastKey = removed->LastKey();
+        // Deleting or rewriting an SST on any level can leave the last DoNotKeep in
+        // Level 0. Recheck zero-output estimates before the next emergency bid.
+        if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+            delIt.SeekToFirst();
+            if (ctask.CollectDeletedSsts() && delIt.Valid() && res->Level0CurSstsNum()) {
+                // DelSst can remove many SSTs at once. Scan Level 0 once for the whole range.
+                TKey firstKey = delIt.Get().SstPtr->FirstKey();
+                TKey lastKey = delIt.Get().SstPtr->LastKey();
+                for (delIt.Next(); delIt.Valid(); delIt.Next()) {
+                    const auto removed = delIt.Get().SstPtr;
+                    firstKey = Min(firstKey, removed->FirstKey());
+                    lastKey = Max(lastKey, removed->LastKey());
+                }
                 auto it = res->GetLevel0SstIterator(res->Level0CurSstsNum());
                 for (it.SeekToFirst(); it.Valid(); it.Next()) {
                     const auto sst = it.Get();
-                    if (sst->LastKey() < firstKey || lastKey < sst->FirstKey()) {
-                        continue;
-                    }
-                    if (const auto ratio = sst->StorageRatio.Get(); ratio && ratio->CanDeleteSst()) {
+                    const auto ratio = sst->StorageRatio.Get();
+                    if (ratio && ratio->CanDeleteSst() && sst->FirstKey() <= lastKey && firstKey <= sst->LastKey()) {
                         sst->ResetStorageRatio();
                     }
                 }

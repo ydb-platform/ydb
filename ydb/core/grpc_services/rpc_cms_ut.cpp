@@ -301,7 +301,7 @@ using TAlterRpc = TGrpcRequestOperationCall<Ydb::Cms::AlterDatabaseRequest, Ydb:
 using TGetRpc = TGrpcRequestOperationCall<Ydb::Operations::GetOperationRequest, Ydb::Operations::GetOperationResponse>;
 using TOperation = Ydb::Operations::Operation;
 using TOperationParams = Ydb::Operations::OperationParams;
-using TEvConsole = NConsole::TEvConsole;
+namespace TEvConsole = NConsole::TEvConsole;
 
 TTenantTestConfig CmsRpcTestConfig() {
     auto config = DefaultTenantTestConfig;

@@ -428,6 +428,26 @@ void ClearStoredRootIdentities(TSchemaSyncEnv& env) {
     ))", env.GetReplicationId()));
 }
 
+void SetStoredObjectKind(TSchemaSyncEnv& env, const TString& srcPath, TReplication::ETargetKind kind) {
+    const auto rid = env.GetReplicationId();
+    const auto rows = env.LocalQuery(Sprintf(R"((
+        (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+        (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id 'SrcPath) '()))))
+    ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+    for (size_t i = 0; i < rows.ListSize(); ++i) {
+        const auto& row = rows.GetList(i); // members by name: Id, SrcPath
+        if (row.GetStruct(1).GetOptional().GetText() != srcPath) {
+            continue;
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SchemaObjects key '('('Kind (Uint8 '%u))))))
+        ))", rid, row.GetStruct(0).GetOptional().GetUint64(), static_cast<ui32>(kind)));
+        return;
+    }
+    UNIT_FAIL("no schema object " << srcPath);
+}
+
 // Rounds before the reboot persist the identity they hold: reboot until the controller loads none.
 void RebootWithoutDatabaseIdentity(TSchemaSyncEnv& env, TStringBuf issue, bool roots = false) {
     for (int attempt = 0; attempt < 10; ++attempt) {
@@ -876,6 +896,33 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         resume.MutableState()->MutableStandBy();
         UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
         AssertReplicaKept(env, ids, "Source identity not adopted: the replicated table /Root/src/d/t2 is not in the source");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+    }
+
+    // A cluster-local TxId match is not enough: the object at the path must be of the replicated kind.
+    Y_UNIT_TEST(UpgradedCatalogComparesObjectKind) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        // The catalog replicated a topic at t1; the source holds a table there with the same TxId.
+        SetStoredObjectKind(env, "/Root/src/t1", TReplication::ETargetKind::Topic);
+        env.RebootController();
+
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        AssertReplicaKept(env, ids, "Source identity not adopted: /Root/src/t1 is not a topic in the source");
         UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
         UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
     }

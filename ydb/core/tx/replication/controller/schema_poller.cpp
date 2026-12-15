@@ -51,7 +51,6 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         TBackoff Backoff = TBackoff(5);
         TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
         bool Recheck = false; // the identity check after the walk
-        TString Root; // ListAncestor: the scope root it leads to
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -225,16 +224,19 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             const auto database = CanonizePath(Request.SourceDatabase);
             const auto& databaseIdentity = Result->SourceDatabaseIdentity;
-            if (req->SrcPath == database && identity && databaseIdentity && !databaseIdentity.StartsWith(SysDirPrefix)
+            // An empty root identity is a mismatch too: it would leave the database listing unchecked.
+            if (req->SrcPath == database && databaseIdentity && !databaseIdentity.StartsWith(SysDirPrefix)
                 && identity != databaseIdentity)
             {
                 return FailMismatch(TStringBuilder() << "Source root " << req->SrcPath << " is not the described database: "
                     << IdentityChange(databaseIdentity, identity));
             }
+            if (!PinDir(req->SrcPath, identity)) {
+                return;
+            }
             if (identity) {
                 Result->SourceRootIdentities[req->SrcPath] = identity;
             }
-            DirIdentities.emplace(req->SrcPath, identity);
             switch (result.GetEntry().Type) {
             case NYdb::NScheme::ESchemeEntryType::SubDomain:
                 if (req->SrcPath != CanonizePath(Request.SourceDatabase)) {
@@ -245,8 +247,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             case NYdb::NScheme::ESchemeEntryType::Directory:
                 if (NeedsAnchor(req->SrcPath, identity)) {
                     // A root identity is stored only once listings tie it to the database's.
-                    DirIdentities.emplace(database, databaseIdentity.StartsWith(SysDirPrefix) ? TString() : databaseIdentity);
-                    SendRequest(TRequest{.Kind = EKind::ListAncestor, .SrcPath = database, .Root = req->SrcPath});
+                    if (!databaseIdentity.StartsWith(SysDirPrefix) && !PinDir(database, databaseIdentity)) {
+                        return;
+                    }
+                    ListAncestor(database, req->SrcPath);
+                    if (FailedError) {
+                        return;
+                    }
                 } else {
                     ListDirectory(req->SrcPath);
                 }
@@ -292,7 +299,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return ConfirmListed(*req, result);
         }
         if (req->Kind == EKind::ListAncestor) {
-            return ListAncestor(*req, result);
+            return AncestorListed(*req, result);
         }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
@@ -312,7 +319,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             const auto dst = *MapToDst(src);
             switch (child.Type) {
             case NYdb::NScheme::ESchemeEntryType::Directory:
-                DirIdentities.emplace(src, CreatedAtIdentity(child));
+                if (!PinDir(src, CreatedAtIdentity(child))) {
+                    return;
+                }
                 ListDirectory(src);
                 break;
             case NYdb::NScheme::ESchemeEntryType::Table: {
@@ -617,37 +626,80 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             && (!Request.SourceDatabaseIdentity || !Request.SourceRootIdentities.contains(root));
     }
 
-    // Lists from the database down to the scope root: each listing is checked by the one above it.
-    void ListAncestor(TRequest& req, const NYdb::NScheme::TListDirectoryResult& result) {
+    // Every answer about a directory must agree: the first one recorded does not win.
+    bool PinDir(const TString& path, const TString& identity) {
+        if (!identity) {
+            return true;
+        }
+        auto [it, inserted] = DirIdentities.emplace(path, identity);
+        if (!inserted && it->second && it->second != identity) {
+            FailMismatch(TStringBuilder() << "Source directory " << path << " answered as created at " << it->second
+                << " and at " << identity);
+            return false;
+        }
+        it->second = identity;
+        return true;
+    }
+
+    // Lists from the database down to the scope root; each directory is listed once a round for all roots below it.
+    void ListAncestor(const TString& path, const TString& root) {
+        if (const auto* children = AncestorListings.FindPtr(path)) {
+            return AncestorStep(path, root, *children);
+        }
+        auto& waiting = AncestorWaiters[path];
+        waiting.push_back(root);
+        if (waiting.size() == 1) {
+            SendRequest(TRequest{.Kind = EKind::ListAncestor, .SrcPath = path});
+        }
+    }
+
+    void AncestorListed(TRequest& req, const NYdb::NScheme::TListDirectoryResult& result) {
         if (!result.IsSuccess()) {
             if (MaybeRetry(req, result)) {
                 return;
             }
-            return Fail(TStringBuilder() << "Cannot list " << req.SrcPath << " to check source root " << req.Root
-                << ": " << StatusString(result));
+            return Fail(TStringBuilder() << "Cannot list " << req.SrcPath << " to check source root "
+                << AncestorWaiters[req.SrcPath].front() << ": " << StatusString(result));
         }
         if (!CheckListing(req.SrcPath, result)) {
             return;
         }
-        const TString name(TStringBuf(req.Root).substr(req.SrcPath.size() + 1).Before('/'));
-        const auto next = ChildOf(req.SrcPath, name);
-        const auto* entry = FindIfPtr(result.GetChildren(), [&](const auto& child) { return child.Name == name; });
-        const auto listed = entry ? CreatedAtIdentity(*entry) : TString();
-        if (next != req.Root) {
+        auto& children = AncestorListings[req.SrcPath];
+        for (const auto& child : result.GetChildren()) {
+            children[TString(child.Name)] = CreatedAtIdentity(child);
+        }
+        const auto roots = std::move(AncestorWaiters[req.SrcPath]);
+        AncestorWaiters.erase(req.SrcPath);
+        for (const auto& root : roots) {
+            AncestorStep(req.SrcPath, root, children);
+            if (FailedError) {
+                return;
+            }
+        }
+        MaybeDone();
+    }
+
+    // Each listing is checked by the one above it; the root's entry must be the root the walk described.
+    void AncestorStep(const TString& path, const TString& root, const THashMap<TString, TString>& children) {
+        const TString name(TStringBuf(root).substr(path.size() + 1).Before('/'));
+        const auto next = ChildOf(path, name);
+        const auto listed = children.Value(name, TString());
+        if (next != root) {
             if (!listed) {
-                return Fail(TStringBuilder() << "Cannot tie source root " << req.Root << " to database "
+                return Fail(TStringBuilder() << "Cannot tie source root " << root << " to database "
                     << CanonizePath(Request.SourceDatabase) << ": " << next << " is not listed with a creation step");
             }
-            DirIdentities.emplace(next, listed);
-            return SendRequest(TRequest{.Kind = EKind::ListAncestor, .SrcPath = next, .Root = req.Root});
+            if (!PinDir(next, listed)) {
+                return;
+            }
+            return ListAncestor(next, root);
         }
-        const auto described = DirIdentities.Value(req.Root, TString());
+        const auto described = Result->SourceRootIdentities.Value(root, TString());
         if (listed != described) {
-            return FailMismatch(TStringBuilder() << "Source root " << req.Root << " is not in the described database: "
+            return FailMismatch(TStringBuilder() << "Source root " << root << " is not in the described database: "
                 << "described at " << described << ", listed at " << (listed ? listed : "unknown"));
         }
-        ListDirectory(req.Root);
-        MaybeDone();
+        ListDirectory(root);
     }
 
     // A database root has TxId 1 everywhere, so the plan step tells clusters apart; a tenant root has none.
@@ -1046,6 +1098,8 @@ private:
     bool SourceMismatch = false;
     bool IdentityUnanswered = false; // a database or .sys describe gave no answer
     THashMap<TString, TString> DirIdentities; // the creation of each directory to list, as its parent showed it
+    THashMap<TString, TVector<TString>> AncestorWaiters; // a directory being listed, and the roots below it
+    THashMap<TString, THashMap<TString, TString>> AncestorListings; // a listed ancestor's children: name -> identity
     THolder<TResult> Result;
 
 }; // TSchemaPoller

@@ -144,6 +144,19 @@ namespace NKikimr::NStorage {
         };
         TEvScatter prepare;
         *prepare.MutablePrepareStorageConfig() = ballot;
+        auto* layout = prepare.MutableVotingLayout();
+        *layout = Self->VotingLayout;
+        if (layout->GetGeneration() > base->GetGeneration()) {
+            const auto source = GetConfigVoters(*base);
+            for (const auto& disk : source.GetDisks()) {
+                if (std::ranges::none_of(layout->GetDisks(), [&](const auto& member) {
+                        return member.GetNodeId().GetNodeId() == disk.GetNodeId().GetNodeId()
+                            && member.GetPath() == disk.GetPath();
+                    })) {
+                    *layout->AddDisks() = disk;
+                }
+            }
+        }
         IssueScatterTask(std::move(prepare), [this, base, ballot, current, retryHigher](TEvGather *res) {
             if (!current() || !res->HasPrepareStorageConfig()) {
                 throw TExRace() << "Root changed while preparing a configuration ballot";
@@ -170,6 +183,9 @@ namespace NKikimr::NStorage {
             if (!checkpoint || Self->IsBelowKnownAppliedConfig(*checkpoint)) {
                 throw TExRace() << "Prepared checkpoint is behind the published configuration";
             }
+            if (prepared.RetryPrepare && !retryHigher) {
+                throw TExNoQuorum() << "No majority for the new voting layout";
+            }
             if (prepared.Accepted && !prepared.NeedsCheckpointSync) {
                 return RecoverAcceptedConfig(ballot, prepared);
             }
@@ -180,6 +196,7 @@ namespace NKikimr::NStorage {
                 return CompletePrepare(ballot, *checkpoint);
             }
             TEvScatter commit;
+            *commit.MutableVotingLayout() = GetConfigVoters(*checkpoint);
             auto *request = commit.MutableProposeStorageConfig();
             *request->MutableBallot() = ballot;
             *request->MutableConfig() = *checkpoint;
@@ -198,8 +215,12 @@ namespace NKikimr::NStorage {
                     return CompletePrepare(ballot, *checkpoint);
                 }
                 auto acks = Self->GetProposalAcks(response, true);
-                if (acks.empty() || !HasConfigQuorum(*checkpoint, acks, TBridgePileId(), *Self->Cfg)) {
+                if (acks.empty() || !HasCommitQuorum(*checkpoint, acks, *Self->Cfg)) {
                     throw TExNoQuorum() << "No quorum for the recovered checkpoint";
+                }
+                if (prepared.RetryPrepare) {
+                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::ObserveVotingLayout, GetConfigVoters(*checkpoint));
+                    return PrepareConfigBallot(false);
                 }
                 CommitQuorumConfirmed = true;
                 CompletePrepare(ballot, *checkpoint);
@@ -723,8 +744,8 @@ namespace NKikimr::NStorage {
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
         YieldToQueuedFailover();
         auto connected = Self->GetConnectedNodes();
-        const bool newVote = !RecoveryProposition && Self->UsesConfigBallot(*Self->StorageConfig);
-        if (!HasNodeQuorum(*config, connected, TBridgePileId(), *Self->Cfg, nullptr, !newVote)) {
+        const bool voting = Self->UsesConfigBallot(*Self->StorageConfig);
+        if (!(voting && RecoveryProposition) && !HasNodeQuorum(*config, connected, TBridgePileId(), *Self->Cfg, nullptr, !voting)) {
             // we won't be able to have quorum for this configuration if we start proposing now
             throw TExNoQuorum() << "No quorum to start propose/commit configuration";
         }
@@ -863,6 +884,9 @@ namespace NKikimr::NStorage {
         } else if (RecoveryProposition && msg.BallotCommitted) {
             RecoveryProposition = false;
             CommitQuorumConfirmed = true;
+            if (!Self->HasPreparedBallot()) {
+                return PrepareConfigBallot();
+            }
             return ExecuteQuery();
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
             if (BridgeFailover) {

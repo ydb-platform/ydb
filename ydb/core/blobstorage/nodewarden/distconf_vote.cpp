@@ -1,6 +1,30 @@
 #include "distconf.h"
+#include "distconf_quorum.h"
 
 namespace NKikimr::NStorage {
+
+    void TDistributedConfigKeeper::ObserveVotingLayout(const NKikimrBlobStorage::TConfigVoters& layout) {
+        if (layout.GetGeneration() <= VotingLayout.GetGeneration() || !layout.DisksSize()) {
+            return;
+        }
+        VotingLayout = layout;
+        QuorumValid = false;
+        if (Binding && Binding->SessionId) {
+            auto push = std::make_unique<TEvNodeConfigPush>();
+            *push->Record.MutableVotingLayout() = VotingLayout;
+            SendEvent(*Binding, std::move(push));
+        }
+    }
+
+    void TDistributedConfigKeeper::ObservePendingCommit(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        const auto& pending = record.GetProposedStorageConfig();
+        if (StorageConfig && UsesConfigBallot(*StorageConfig) && pending.GetGeneration() > VotingLayout.GetGeneration()
+                && !record.GetCommitPendingFingerprint().empty() && IsValidConfigBallotRecord(record)
+                && UsesConfigBallot(pending) && pending.GetClusterUUID() == StorageConfig->GetClusterUUID()
+                && pending.GetSelfAssemblyUUID() == StorageConfig->GetSelfAssemblyUUID()) {
+            ObserveVotingLayout(GetConfigVoters(pending));
+        }
+    }
 
     void TDistributedConfigKeeper::WriteConfigVotes(ui64 cookie, TScatterTask& task, const NKikimrBlobStorage::TConfigBallot& ballot,
             const NKikimrBlobStorage::TStorageConfig* proposed, bool commit) {
@@ -16,8 +40,16 @@ namespace NKikimr::NStorage {
         }
 
         const TActorId warden = MakeBlobStorageNodeWardenID(SelfId().NodeId());
-        const auto config = proposed ? std::make_shared<const NKikimrBlobStorage::TStorageConfig>(*proposed) : nullptr;
-        for (const auto& path : GetDrives(*LocalCommittedStorageConfig)) {
+        const auto& layout = task.Request.HasVotingLayout() ? task.Request.GetVotingLayout() : VotingLayout;
+        TStorageConfigPtr config;
+        for (const auto& disk : layout.GetDisks()) {
+            if (TNodeIdentifier(disk.GetNodeId()) != SelfNode || !disk.HasGuid()) {
+                continue;
+            }
+            const auto& path = disk.GetPath();
+            if (proposed && !config) {
+                config = std::make_shared<const NKikimrBlobStorage::TStorageConfig>(*proposed);
+            }
             if (accept) {
                 const ui64 parent = proposed->GetPrevConfig().GetGeneration();
                 if (const auto it = PersistQ.find(path); it != PersistQ.end()
@@ -29,12 +61,19 @@ namespace NKikimr::NStorage {
             task.ConfigVote->PendingPaths.insert(path);
             ++task.AsyncOperationsPending;
             auto request = std::make_unique<TEvNodeWardenWriteMetadata>(path, ballot, config, commit);
+            request->Vote->ExpectedGuid = disk.GetGuid();
+            if (commit && TStorageConfigMeta(proposed->GetPrevConfig()) == TStorageConfigMeta(*LocalCommittedStorageConfig)) {
+                request->Vote->NewVoterBase = LocalCommittedStorageConfig;
+            }
             request->Vote->VotingCluster.emplace(LocalCommittedStorageConfig->GetSelfAssemblyUUID());
             Send(warden, request.release(), 0, cookie);
         }
     }
 
     void TDistributedConfigKeeper::Handle(TEvNodeWardenWriteMetadataResult::TPtr ev) {
+        if (const auto& result = *ev->Get(); result.Outcome == NPDisk::EPDiskMetadataOutcome::OK && result.Record) {
+            ObservePendingCommit(*result.Record);
+        }
         const auto it = ScatterTasks.find(ev->Cookie);
         if (it == ScatterTasks.end()) {
             return;

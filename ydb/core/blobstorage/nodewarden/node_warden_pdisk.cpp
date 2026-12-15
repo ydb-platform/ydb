@@ -1120,14 +1120,26 @@ namespace NKikimr::NStorage {
             }
             if (OriginalEv->GetTypeRewrite() == TEvNodeWardenWriteMetadata::EventType) {
                 const auto& write = *OriginalEv->Get<TEvNodeWardenWriteMetadata>();
-                if (msg->Outcome != NPDisk::EPDiskMetadataOutcome::OK) {
-                    const bool emptyDisk = msg->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA;
-                    return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, emptyDisk);
+                const bool emptyDisk = msg->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA;
+                if (emptyDisk && write.Vote && write.Vote->Commit && write.Vote->ExpectedGuid && write.Vote->NewVoterBase) {
+                    *record.MutableCommittedStorageConfig() = *write.Vote->NewVoterBase;
+                    if (CanInitializeConfigReplica(record, SelfId().NodeId(), write.Path)) {
+                        msg->Outcome = NPDisk::EPDiskMetadataOutcome::OK;
+                    }
                 }
-                if (write.Vote) {
+                if (emptyDisk && write.IsCheckpoint && ((write.NewVoterGuid && write.NewVoterGuid == msg->PDiskGuid)
+                        || CanInitializeConfigReplica(write.Record, SelfId().NodeId(), write.Path))) {
+                    *record.MutableCommittedStorageConfig() = write.Record.GetCommittedStorageConfig();
+                } else if (msg->Outcome != NPDisk::EPDiskMetadataOutcome::OK) {
+                    return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, emptyDisk);
+                } else if (write.Vote) {
                     const auto& vote = *write.Vote;
+                    if (vote.ExpectedGuid && vote.ExpectedGuid != msg->PDiskGuid) {
+                        return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
+                    }
                     const bool existingPromise = !vote.Config && ConfigBallotOrder(record.GetPromisedBallot()) == ConfigBallotOrder(vote.Ballot);
                     const bool existingCommit = vote.Commit && vote.Config &&
+                        ConfigBallotOrder(record.GetPromisedBallot()) == ConfigBallotOrder(vote.Ballot) &&
                         (TStorageConfigMeta(record.GetCommittedStorageConfig()) == TStorageConfigMeta(*vote.Config) ||
                             (!record.GetCommitPendingFingerprint().empty() &&
                                 TStorageConfigMeta(record.GetProposedStorageConfig()) == TStorageConfigMeta(*vote.Config)));

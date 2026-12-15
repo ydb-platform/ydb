@@ -1,4 +1,5 @@
 #include "distconf.h"
+#include "distconf_quorum.h"
 #include "node_warden_impl.h"
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
@@ -202,6 +203,9 @@ namespace NKikimr::NStorage {
             }
             const ui64 prevGeneration = StorageConfig ? StorageConfig->GetGeneration() : 0;
             StorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
+            if (IsSelfStatic && UsesConfigBallot(config) && config.GetGeneration() >= VotingLayout.GetGeneration()) {
+                VotingLayout = GetConfigVoters(config);
+            }
             OnPileLeaseConfigApplied(prevGeneration);
 
             if (IsSelfStatic) {
@@ -264,6 +268,7 @@ namespace NKikimr::NStorage {
 
             // there can be cases when config has been edited manually and has greater version than provided by the leader
             const bool advancesLocal = !LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() < config.GetGeneration();
+            const auto previous = LocalCommittedStorageConfig;
             LocalCommittedStorageConfig = CommittedStorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
 
             std::vector<TString> drives;
@@ -290,7 +295,7 @@ namespace NKikimr::NStorage {
                 drives.push_back(path);
             });
             if (!drives.empty()) {
-                PersistConfig({}, drives); // persist committed storage config
+                PersistConfig({}, drives, previous.get());
             }
             if (advancesLocal) {
                 PendingAcceptParents.clear();

@@ -205,8 +205,11 @@ namespace NKikimr::NStorage {
             if (!current.GetGeneration()) {
                 return "Enable configuration voting after bootstrapping the cluster";
             }
-            if (!HasSameConfigVoters(current, proposed)) {
-                return "Changing the set of configuration voters is not supported while using configuration voting";
+            if (!IsVotingConfig(current) && !HasSameConfigVoters(current, proposed)) {
+                return "Enable configuration voting separately from changing the disk list";
+            }
+            if (!GetConfigVoters(proposed).DisksSize()) {
+                return "Configuration voting requires one static group on configured disks";
             }
             if (current.GetSelfAssemblyUUID() != proposed.GetSelfAssemblyUUID() || current.GetClusterUUID() != proposed.GetClusterUUID()) {
                 return "Changing the cluster identity is not supported while using configuration voting";

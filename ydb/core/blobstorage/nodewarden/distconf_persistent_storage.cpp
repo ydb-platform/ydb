@@ -1,4 +1,5 @@
 #include "distconf.h"
+#include "distconf_quorum.h"
 #include <google/protobuf/util/json_util.h>
 
 #include <library/cpp/openssl/crypto/sha.h>
@@ -289,7 +290,10 @@ namespace NKikimr::NStorage {
             record.MutablePromisedBallot()->CopyFrom(ballot);
             return true;
         }
-        if (requested != promised || !TDistributedConfigKeeper::CheckFingerprint(*config)) {
+        if ((!commit || !votingCluster) && requested != promised) {
+            return false;
+        }
+        if (!TDistributedConfigKeeper::CheckFingerprint(*config)) {
             return false;
         }
         const auto& accepted = record.GetProposedStorageConfig();
@@ -298,6 +302,7 @@ namespace NKikimr::NStorage {
         const bool sameRound = record.HasAcceptedBallot() && requested == ConfigBallotOrder(record.GetAcceptedBallot());
         if (commit) {
             if (TStorageConfigMeta(base) == TStorageConfigMeta(*config)) {
+                record.MutablePromisedBallot()->CopyFrom(ballot);
                 return true;
             }
             if (!sameAccepted) {
@@ -308,6 +313,7 @@ namespace NKikimr::NStorage {
                 record.MutableProposedStorageConfig()->CopyFrom(*config);
                 record.MutableAcceptedBallot()->CopyFrom(ballot);
             }
+            record.MutablePromisedBallot()->CopyFrom(ballot);
             record.SetCommitPendingFingerprint(config->GetFingerprint());
             return true;
         }
@@ -373,10 +379,12 @@ namespace NKikimr::NStorage {
         const auto& item = PersistQ.at(path).front();
         PathsToRetry.erase(path);
         auto request = std::make_unique<TEvNodeWardenWriteMetadata>(path, item.Metadata, !item.Cookie);
+        request->NewVoterGuid = item.NewVoterGuid;
         WriteConfig(std::move(request), item.Cookie);
     }
 
-    ui64 TDistributedConfigKeeper::PersistConfig(TPersistCallback callback, const std::vector<TString>& drives) {
+    ui64 TDistributedConfigKeeper::PersistConfig(TPersistCallback callback, const std::vector<TString>& drives,
+            const NKikimrBlobStorage::TStorageConfig* previous) {
         YDB_LOG_DEBUG("PersistConfig",
             {"marker", "NWDC35"},
             {"metadataByPath", MetadataByPath});
@@ -411,6 +419,19 @@ namespace NKikimr::NStorage {
                 const auto pending = PendingAcceptParents.find(path);
                 item.MayConfirmAccept = !cookie && pending != PendingAcceptParents.end()
                     && metadata.GetCommittedStorageConfig().GetGeneration() > pending->second;
+                const auto& config = metadata.GetCommittedStorageConfig();
+                if (previous && UsesConfigBallot(*previous) && config.GetGeneration() == VotingLayout.GetGeneration()
+                        && TStorageConfigMeta(config.GetPrevConfig()) == TStorageConfigMeta(*previous)) {
+                    const auto matches = [&](const auto& disk) {
+                        return disk.GetNodeId().GetNodeId() == SelfId().NodeId() && disk.GetPath() == path;
+                    };
+                    const auto& disks = VotingLayout.GetDisks();
+                    if (const auto disk = std::ranges::find_if(disks, matches); disk != disks.end()
+                            && std::ranges::none_of(GetConfigVoters(*previous).GetDisks(), matches)) {
+                        item.NewVoterGuid = disk->GetGuid();
+                        item.MayConfirmAccept = true;
+                    }
+                }
                 while (queue.size() > 1 && queue.back().CanBeReplacedBy(item)) {
                     queue.pop_back();
                 }
@@ -687,6 +708,9 @@ namespace NKikimr::NStorage {
             } else {
                 // apply locally committed storage configuration if any, or else apply startup YAML config
                 ApplyStorageConfig(*(LocalCommittedStorageConfig ?: BaseConfig));
+                for (const auto& [path, record] : MetadataByPath) {
+                    ObservePendingCommit(record);
+                }
 
                 if (LocalCommittedStorageConfig) { // write back committed configuration to all drives that do not have it
                     std::vector<TString> drivesToWrite = GetDrives(*LocalCommittedStorageConfig);

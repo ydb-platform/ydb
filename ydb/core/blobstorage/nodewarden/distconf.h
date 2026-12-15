@@ -78,6 +78,7 @@ namespace NKikimr::NStorage {
             && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    bool CanInitializeConfigReplica(const NKikimrBlobStorage::TPDiskMetadataRecord& record, ui32 nodeId, const TString& path);
     bool CanPersistVotingConfig(const NKikimrBlobStorage::TPDiskMetadataRecord& current,
         const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool checkpoint);
 
@@ -396,6 +397,9 @@ namespace NKikimr::NStorage {
 
         // locally committed storage config
         TStorageConfigPtr LocalCommittedStorageConfig;
+        NKikimrBlobStorage::TConfigVoters VotingLayout;
+        void ObserveVotingLayout(const NKikimrBlobStorage::TConfigVoters& layout);
+        void ObservePendingCommit(const NKikimrBlobStorage::TPDiskMetadataRecord& record);
 
         // last reported storage config to NW
         std::tuple<TStorageConfigPtr, bool, TBridgeInfo::TPtr, TStorageConfigPtr> LastReportedStorageConfig;
@@ -415,6 +419,7 @@ namespace NKikimr::NStorage {
             ui64 Cookie = 0;
             bool Retrying = false;
             bool MayConfirmAccept = false;
+            std::optional<ui64> NewVoterGuid = {};
 
             bool CanBeReplacedBy(const TPersistQueueItem& next) const;
         };
@@ -625,7 +630,8 @@ namespace NKikimr::NStorage {
         TActorId ReadConfig(std::vector<TString> paths, ui64 cookie = 0);
         void WriteConfig(std::unique_ptr<TEvNodeWardenWriteMetadata> request, ui64 cookie);
         void StartPersistWrite(const TString& path);
-        ui64 PersistConfig(TPersistCallback callback, const std::vector<TString>& drives);
+        ui64 PersistConfig(TPersistCallback callback, const std::vector<TString>& drives,
+            const NKikimrBlobStorage::TStorageConfig* previous = nullptr);
         void CancelPersistConfig(ui64 cookie);
         void Handle(TEvPrivate::TEvStorageConfigStored::TPtr ev);
         void HandleRetryPersistConfig();
@@ -657,6 +663,7 @@ namespace NKikimr::NStorage {
         void StartBinding(ui32 nodeId);
         void BindToSession(TActorId sessionId);
         bool HasStaticGroupConfig() const;
+        bool NeedsRootProbe() const;
         void StartRootProbe(ui32 nodeId);
         void SendRootProbe(TActorId sessionId);
         void AbortRootProbe();
@@ -744,6 +751,7 @@ namespace NKikimr::NStorage {
             TStorageConfigPtr Accepted;
             bool NeedsCheckpointSync = false;
             bool CheckpointPublished = false;
+            bool RetryPrepare = false;
             TString Error;
         };
         TPrepareConfigResult GetPreparedConfig(

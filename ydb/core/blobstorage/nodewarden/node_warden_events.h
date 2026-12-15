@@ -23,7 +23,7 @@ namespace NKikimr::NStorage {
 
         bool IsUseful() const {
             return Record.BoundNodesSize() || Record.DeletedBoundNodeIdsSize() || Record.HasCacheUpdate()
-                || Record.HasSubtreeHeight() || Record.HasRequestedCommittedConfigGeneration();
+                || Record.HasSubtreeHeight() || Record.HasRequestedCommittedConfigGeneration() || Record.HasVotingLayout();
         }
     };
 
@@ -141,12 +141,15 @@ namespace NKikimr::NStorage {
             std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> Config;
             bool Commit;
             std::optional<TString> VotingCluster = {};
+            std::optional<ui64> ExpectedGuid = {};
+            std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> NewVoterBase = {};
         };
 
         TString Path;
         const TRecord& Record = TRecord::default_instance();
         std::unique_ptr<TVote> Vote;
         bool IsCheckpoint = false;
+        std::optional<ui64> NewVoterGuid;
 
         TEvNodeWardenWriteMetadata(TString path, TRecord record, bool isCheckpoint = false)
             : TEvNodeWardenWriteMetadata(std::move(path), std::make_shared<const TRecord>(std::move(record)), isCheckpoint)

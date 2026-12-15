@@ -1359,7 +1359,6 @@ public:
         Option("pdisk-key-file", TCfg::TPDiskKeyConfigFieldTag{});
         Option("sqs-file", TCfg::TSqsConfigFieldTag{});
         Option("http-proxy-file", TCfg::THttpProxyConfigFieldTag{});
-        Option("public-http-file", TCfg::TPublicHttpConfigFieldTag{});
         Option("feature-flags-file", TCfg::TFeatureFlagsFieldTag{});
         Option("rb-file", TCfg::TResourceBrokerConfigFieldTag{});
         Option("metering-file", TCfg::TMeteringConfigFieldTag{});

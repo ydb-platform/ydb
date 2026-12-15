@@ -247,7 +247,6 @@
 /ydb/core/fq/ @ydb-platform/fq
 /ydb/core/kqp/ut/federated_query @ydb-platform/fq
 /ydb/core/local_proxy @ydb-platform/fq
-/ydb/core/public_http/ @ydb-platform/fq
 /ydb/core/resource_pools @ydb-platform/fq
 /ydb/library/query_actor @ydb-platform/fq
 /ydb/library/sql_identifier @ydb-platform/fq

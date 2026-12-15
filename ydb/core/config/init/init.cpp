@@ -769,7 +769,6 @@ void AddProtoConfigOptions(IProtoConfigFileProvider& out) {
         {"pdisk-key-file", "pdisk encryption key configuration"},
         {"pq-file", "PersQueue config file"},
         {"pqcd-file", "PersQueue cluster discovery config file"},
-        {"public-http-file", "Public HTTP config file"},
         {"rb-file", "File with resource broker customizations"},
         {"sqs-file", "SQS config file"},
         {"sys-file", "actor system config file (use dummy config by default)"},

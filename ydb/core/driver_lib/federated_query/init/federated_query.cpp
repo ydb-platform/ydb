@@ -4,7 +4,6 @@
 #include <ydb/core/fq/libs/config/protos/fq_config.pb.h>
 #include <ydb/core/fq/libs/init/init.h>
 #include <ydb/core/fq/libs/shared_resources/interface/shared_resources.h>
-#include <ydb/core/public_http/http_service.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/tenant_pool.pb.h>
 #include <ydb/library/actors/core/actorsystem.h>
@@ -44,10 +43,6 @@ namespace NKikimr {
                     setup->LocalServices.emplace_back(serviceActorId,
                                                       NActors::TActorSetupCmd(actor, NActors::TMailboxType::HTSwap, appData->UserPoolId));
                 };
-
-                if (Config.HasPublicHttpConfig()) {
-                    NPublicHttp::Initialize(setup->LocalServices, *appData, Config.GetPublicHttpConfig());
-                }
 
                 NFq::Init(config, NodeId, actorRegistrator, appData, tenant,
                           Dependencies.PqCmConnections, SharedResources, Dependencies.FolderServiceFactory,

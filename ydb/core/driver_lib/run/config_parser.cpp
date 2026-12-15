@@ -85,7 +85,6 @@ void TRunCommandConfigParser::SetupLastGetOptForConfigFiles(NLastGetopt::TOpts& 
     opts.AddLongOption("yql-file", "Yql Analytics config file").OptionalArgument("PATH");
     opts.AddLongOption("fq-file", "Federated Query config file").OptionalArgument("PATH");
     opts.AddLongOption("pdisk-key-file", "pdisk encryption key config file").OptionalArgument("PATH");
-    opts.AddLongOption("public-http-file", "Public HTTP config file").OptionalArgument("PATH");
 }
 
 void TRunCommandConfigParser::ParseConfigFiles(const NLastGetopt::TOptsParseResult& res) {
@@ -229,9 +228,6 @@ void TRunCommandConfigParser::ParseConfigFiles(const NLastGetopt::TOptsParseResu
         Y_ABORT_UNLESS(ParsePBFromFile(res.Get("fq-file"), Config.AppConfig.MutableFederatedQueryConfig()));
     }
 
-    if (res.Has("public-http-file")) {
-        Y_ABORT_UNLESS(ParsePBFromFile(res.Get("public-http-file"), Config.AppConfig.MutablePublicHttpConfig()));
-    }
 }
 
 void TRunCommandConfigParser::SetupGlobalOpts(NLastGetopt::TOpts& opts) {

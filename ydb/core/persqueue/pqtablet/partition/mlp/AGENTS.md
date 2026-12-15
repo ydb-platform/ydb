@@ -5,7 +5,9 @@ Topics rules: [`AGENTS.md`](../../../AGENTS.md).
 `TStorage` (`mlp_storage.h`) holds one consumer's inflight messages.
 
 The fast zone (`Messages`) and the slow zone (`SlowMessages`) are where message
-rows are stored. Keep-message-order does not use them. With `KeepMessageOrder`,
+rows are stored. Every offset in the slow zone is less than every offset in
+the fast zone. The zones do not interleave: this is an invariant.
+Keep-message-order does not use them. With `KeepMessageOrder`,
 each message group is a separate offset list in `TMessageGroups`: messages of
 one group are linked by `TMessage::NextMessageGroupIdOffset` in increasing
 offset order. The current head is `TSingleMessageGroupIdInfo::FirstOffset`.

@@ -5518,7 +5518,7 @@ Y_UNIT_TEST(ReplayOfReceiveAttemptDoesNotRelockDemotedFifoTail) {
 
     auto expectHeadOnRetry = [&](TStorage& loaded) {
         loaded.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
-        loaded.InitMetrics();
+        loaded.FinishInitialization();
         auto [tail, unusedTail] = loaded.GetMessage(1);
         UNIT_ASSERT(tail != nullptr);
         UNIT_ASSERT_VALUES_EQUAL(tail->GetStatus(), TStorage::EMessageStatus::Unprocessed);
@@ -5542,6 +5542,110 @@ Y_UNIT_TEST(ReplayOfReceiveAttemptDoesNotRelockDemotedFifoTail) {
     TStorage fromSnapshot(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
     fromSnapshot.Initialize(legacySnapshot);
     expectHeadOnRetry(fromSnapshot);
+}
+
+// A later WAL removes the predecessor, so the offset named by the attempt is the head only after
+// recovery finishes. The attempt must still replay that offset and must not take a message added later.
+Y_UNIT_TEST(RestoredAttemptKeptWhenLaterWalPromotesTail) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+    const ui32 group = 7;
+    const TString attemptId = "retry";
+
+    TStorage ordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    ordered.SerializeTo(snapshot);
+    UNIT_ASSERT(ordered.AddMessage(0, true, group, now));
+    UNIT_ASSERT(ordered.AddMessage(1, true, group, now));
+    NKikimrPQ::TMLPStorageWAL addWAL;
+    ordered.ExtractBatch().SerializeTo(addWAL);
+
+    TStorage legacy(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    legacy.SetMaxMessageProcessingCount(100);
+    legacy.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
+    UNIT_ASSERT(legacy.AddMessage(0, true, group, now));
+    UNIT_ASSERT(legacy.AddMessage(1, true, group, now));
+    Y_UNUSED(legacy.ExtractBatch());
+    bool lockedTail = false;
+    for (int i = 0; i < 4 && !lockedTail; ++i) {
+        TStorage::TPosition position;
+        absl::flat_hash_set<ui32> skipMessageGroups;
+        auto messages = legacy.Read(now, now + TDuration::Seconds(30), position, skipMessageGroups, 1, attemptId);
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+        if (messages.front().Offset == 1) {
+            lockedTail = true;
+            break;
+        }
+        UNIT_ASSERT(legacy.Unlock(messages.front().Offset) == EOperationResult::Success);
+        legacy.ProccessDeadlines();
+    }
+    UNIT_ASSERT(lockedTail);
+    NKikimrPQ::TMLPStorageWAL legacyWAL;
+    legacy.ExtractBatch().SerializeTo(legacyWAL);
+
+    TStorage builder(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    builder.Initialize(snapshot);
+    builder.ApplyWAL(addWAL);
+    builder.ApplyWAL(legacyWAL);
+    builder.InitMetrics();
+    UNIT_ASSERT(builder.Commit(0) == EOperationResult::Success);
+    UNIT_ASSERT(builder.AddMessage(2, true, 8, now));
+    builder.Compact();
+    NKikimrPQ::TMLPStorageWAL promoteWAL;
+    builder.ExtractBatch().SerializeTo(promoteWAL);
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    loaded.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
+    loaded.Initialize(snapshot);
+    loaded.ApplyWAL(addWAL);
+    loaded.ApplyWAL(legacyWAL);
+    loaded.ApplyWAL(promoteWAL);
+    loaded.FinishInitialization();
+
+    TStorage::TPosition position;
+    absl::flat_hash_set<ui32> skipMessageGroups;
+    auto messages = loaded.Read(now, now + TDuration::Seconds(30), position, skipMessageGroups, 2, attemptId);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 1);
+    auto [other, unusedOther] = loaded.GetMessage(2);
+    UNIT_ASSERT(other != nullptr);
+    UNIT_ASSERT_VALUES_EQUAL(other->GetStatus(), TStorage::EMessageStatus::Unprocessed);
+}
+
+// A restored attempt that only names a committed offset and a FIFO tail must not stay on the replay
+// path. Once the predecessor is gone, a retry is an ordinary read of the new head.
+Y_UNIT_TEST(PrunedAttemptDropsCommittedOffset) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+    const TString attemptId = "retry";
+
+    TStorage legacy(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    legacy.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
+    UNIT_ASSERT(legacy.AddMessage(0, true, 7, now, TDuration::Seconds(30)));
+    UNIT_ASSERT(legacy.AddMessage(1, true, 7, now));
+    UNIT_ASSERT(legacy.AddMessage(2, true, 8, now));
+    Y_UNUSED(legacy.ExtractBatch());
+
+    TStorage::TPosition position;
+    absl::flat_hash_set<ui32> skipMessageGroups;
+    auto read = legacy.Read(now, now + TDuration::Seconds(30), position, skipMessageGroups, 2, attemptId);
+    UNIT_ASSERT_VALUES_EQUAL(read.size(), 2);
+    UNIT_ASSERT(legacy.Commit(2) == EOperationResult::Success);
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    legacy.SerializeTo(snapshot);
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    loaded.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
+    loaded.Initialize(snapshot);
+    loaded.FinishInitialization();
+
+    timeProvider->Tick(TDuration::Seconds(31));
+    loaded.ProccessDeadlines();
+    UNIT_ASSERT(loaded.Commit(0) == EOperationResult::Success);
+    TStorage::TPosition retryPosition;
+    auto retry = loaded.Read(timeProvider->Now(), timeProvider->Now() + TDuration::Seconds(30), retryPosition, skipMessageGroups, 2, attemptId);
+    UNIT_ASSERT_VALUES_EQUAL(retry.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(retry.front().Offset, 1);
 }
 
 // The dead letter policy deletes messages of the slow zone whose processing deadline expired. ProccessDeadlines()

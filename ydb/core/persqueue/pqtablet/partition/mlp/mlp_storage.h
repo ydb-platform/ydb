@@ -281,6 +281,7 @@ public:
     size_t GetLockedMessageGroupsIdSize() const; // from current partition only
     size_t GetEstimatedLockedMessageGroupsIdSizeFromSelfAndParents() const;
     void InitMetrics();
+    void FinishInitialization();
     bool HasRetentionExpiredMessages() const;
     bool GetKeepMessageOrder() const;
     bool HasUnlockedMessageGroupsId() const;
@@ -398,7 +399,8 @@ private:
 
     std::optional<TReadMessage> ReadForReplay(ui64 offset, TInstant deadline);
     void MarkReceiveAttemptOffsetInvalid(ui64 offset);
-    // A legacy attempt may name a FIFO tail whose lock was dropped. Forget it, or the retry locks the tail again.
+    // After every snapshot and WAL has been applied. An earlier pass would drop an attempt whose
+    // offset is still a tail, even when a later record makes that offset the head.
     void DropReceiveAttemptsBehindHead();
     void CleanupReceiveAttempts(TInstant now);
     void ClearReceiveAttempts();

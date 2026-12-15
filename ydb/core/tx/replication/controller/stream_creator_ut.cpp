@@ -973,6 +973,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         const auto stale = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(setup.Proxy);
         setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), Ydb::Topic::DescribeTopicResult()), 0, stale->Cookie));
+        UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
+        setup.Allow();
         const auto again = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
         UNIT_ASSERT_VALUES_EQUAL(TStreamSetup::Settings(again).AddConsumers_.size(), 1);
         setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(again->Cookie, NYdb::EStatus::ALREADY_EXISTS);

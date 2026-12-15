@@ -30,6 +30,7 @@
 #include <library/cpp/html/pcdata/pcdata.h>
 #include <library/cpp/monlib/service/pages/mon_page.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/queue.h>
 #include <util/generic/strbuf.h>
 #include <util/stream/file.h>
@@ -250,6 +251,10 @@ protected:
 
         bool IsTokenReady() const {
             return Token != nullptr;
+        }
+
+        bool CanDiscardCachedError() const {
+            return Error && !IsTokenReady() && ResponsesLeft == 0 && AuthorizeRequests.empty();
         }
 
         bool IsExternalAuthEnabled() const {
@@ -1766,6 +1771,22 @@ private:
         return IsAdministrator(AppData(), userToken);
     }
 
+    size_t ClearCachedErrors() {
+        auto& userTokens = GetDerived()->GetUserTokens();
+        const size_t sizeBefore = userTokens.size();
+        EraseNodesIf(userTokens, [](const auto& entry) {
+            return entry.second.CanDiscardCachedError();
+        });
+
+        auto& queue = RefreshQueue.Container();
+        EraseIf(queue, [&userTokens](const TTokenRefreshRecord& record) {
+            return !userTokens.contains(record.Key);
+        });
+        MakeHeap(queue.begin(), queue.end());
+
+        return sizeBefore - userTokens.size();
+    }
+
     void Handle(NMon::TEvHttpInfo::TPtr& ev) {
         const auto& request = ev->Get()->Request;
         const bool canClearTicketCache = CanClearTicketCache(ev->Get()->UserToken);
@@ -1775,9 +1796,10 @@ private:
                 return;
             }
 
+            const size_t removed = ClearCachedErrors();
             YDB_LOG_INFO_COMP(NKikimrServices::TICKET_PARSER, "Ticket cache clear requested",
-                {"remoteAddress", request.GetRemoteAddr()});
-            // TODO: Clear the ticket cache on this node.
+                {"remoteAddress", request.GetRemoteAddr()},
+                {"removed", removed});
             Send(ev->Sender, new NMon::TEvHttpInfoRes("HTTP/1.1 303 See Other\r\nLocation: ticket_parser\r\n\r\n",
                 0, NMon::TEvHttpInfoRes::Custom));
             return;
@@ -1855,7 +1877,7 @@ private:
             if (canClearTicketCache) {
                 html << R"html(<form method="post" onsubmit="this.elements.csrf_token.value = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || ''">
                     <input type="hidden" name="csrf_token">
-                    <button type="submit" name="action" value="clear_cache" class="btn btn-warning">Clear ticket cache on this node</button>
+                    <button type="submit" name="action" value="clear_cache" class="btn btn-warning">Clear cached ticket errors on this node</button>
                 </form>)html";
             }
             html << "</div>";

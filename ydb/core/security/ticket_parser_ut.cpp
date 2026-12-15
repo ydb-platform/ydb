@@ -226,6 +226,26 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_STRING_CONTAINS(valuesHtml, requestId);
     }
 
+    Y_UNIT_TEST(CanDiscardCachedError) {
+        TTicketParserWithCustomExpireTime::TTokenRecord record("ticket", PEER_NAME, REQUEST_ID);
+        UNIT_ASSERT(!record.CanDiscardCachedError());
+
+        record.Error = {.Message = "Authorization failed", .Retryable = false};
+        UNIT_ASSERT(record.CanDiscardCachedError());
+        record.Error.Retryable = true;
+        UNIT_ASSERT(record.CanDiscardCachedError());
+
+        record.ResponsesLeft = 1;
+        UNIT_ASSERT(!record.CanDiscardCachedError());
+        record.ResponsesLeft = 0;
+        record.AuthorizeRequests.emplace_back();
+        UNIT_ASSERT(!record.CanDiscardCachedError());
+        record.AuthorizeRequests.clear();
+
+        record.SetToken(new NACLib::TUserToken("user", {}));
+        UNIT_ASSERT(!record.CanDiscardCachedError());
+    }
+
     Y_UNIT_TEST(MonitoringClearTicketCache) {
         struct TRequest : NMonitoring::TMonService2HttpRequest {
             TRequest()
@@ -244,6 +264,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         TPortManager ports;
         Tests::TServerSettings settings(ports.GetPort());
+        settings.SetUseRealThreads(false);
         settings.AppConfig->MutableDomainsConfig()->MutableSecurityConfig()->AddAdministrationAllowedSIDs("admins");
         settings.CreateTicketParser = NKikimr::CreateTicketParser;
         Tests::TServer server(settings);
@@ -251,20 +272,58 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const auto sender = runtime->AllocateEdgeActor();
         const auto sendRequest = [&](const NACLib::TUserToken& user) {
             runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new NMon::TEvHttpInfo(request, user.SerializeAsString())), 0);
-            return runtime->GrabEdgeEvent<NMon::TEvHttpInfoRes>(sender)->Get()->Answer;
+            return runtime->GrabEdgeEvent<NMon::TEvHttpInfoRes>()->Answer;
         };
+        const auto authorize = [&](const TString& ticket) {
+            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvAuthorizeTicket({
+                .Ticket = ticket,
+                .TraceContext = {PEER_NAME, REQUEST_ID},
+            })), 0);
+            return runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>();
+        };
+
+        // The permanent error moves to the heap root, leaving the later ticket before the earlier one.
+        UNIT_ASSERT(!authorize("first@builtin")->HasError());
+        const auto firstRefresh = runtime->GetCurrentTime() + TDuration::Parse(settings.AuthConfig.GetExpireTime());
+        runtime->AdvanceCurrentTime(TDuration::Seconds(1));
+        UNIT_ASSERT(!authorize("second@builtin")->HasError());
+        const auto permanent = authorize("user@system");
+        UNIT_ASSERT(permanent->HasError() && !permanent->Error.Retryable);
+        const auto retryable = authorize("user@error");
+        UNIT_ASSERT(retryable->HasError() && retryable->Error.Retryable);
+        const auto counters = NSecurity::GetCountersForTicketParser(runtime->GetAppData().Counters);
+        const auto cacheMisses = counters->GetCounter("TicketsCacheMiss", true);
+        const auto missesBeforeClear = cacheMisses->Val();
 
         const NACLib::TUserToken admin("alice", {"admins"});
         const NACLib::TUserToken viewer("bob", {});
         request.Query.InsertUnescaped("action", "clear_cache");
-        UNIT_ASSERT_STRING_CONTAINS(sendRequest(admin), "method=\"post\"");
+        const auto page = sendRequest(admin);
+        UNIT_ASSERT_STRING_CONTAINS(page, "method=\"post\"");
+        UNIT_ASSERT_STRING_CONTAINS(page, "Clear cached ticket errors on this node");
         UNIT_ASSERT(!sendRequest(viewer).Contains("clear_cache"));
 
         request.Method = HTTP_METHOD_POST;
         UNIT_ASSERT_STRING_CONTAINS(sendRequest(viewer), "User Tokens"); // The action must come from the form.
         request.Form.InsertUnescaped("action", "clear_cache");
         UNIT_ASSERT_STRING_CONTAINS(sendRequest(viewer), "403 Forbidden");
+        UNIT_ASSERT(authorize("user@system")->HasError());
+        UNIT_ASSERT_VALUES_EQUAL(cacheMisses->Val(), missesBeforeClear);
         UNIT_ASSERT_STRING_CONTAINS(sendRequest(admin), "303 See Other");
+
+        request.Method = HTTP_METHOD_GET;
+        const auto afterClear = sendRequest(admin);
+        UNIT_ASSERT_STRING_CONTAINS(afterClear, "User Tokens</td><td>2</td>");
+        UNIT_ASSERT_STRING_CONTAINS(afterClear, "Refresh Queue</td><td>2</td>");
+        UNIT_ASSERT_STRING_CONTAINS(afterClear, TStringBuilder() << "Refresh Queue Time</td><td>" << firstRefresh);
+
+        UNIT_ASSERT(!authorize("first@builtin")->HasError());
+        UNIT_ASSERT(!authorize("second@builtin")->HasError());
+        UNIT_ASSERT_VALUES_EQUAL(cacheMisses->Val(), missesBeforeClear);
+        UNIT_ASSERT(authorize("user@system")->HasError());
+        UNIT_ASSERT_VALUES_EQUAL(cacheMisses->Val(), missesBeforeClear + 1);
+        UNIT_ASSERT(authorize("user@error")->HasError());
+        UNIT_ASSERT_VALUES_EQUAL(cacheMisses->Val(), missesBeforeClear + 2);
     }
 
     Y_UNIT_TEST(LoginGood) {

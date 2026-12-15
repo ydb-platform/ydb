@@ -35,14 +35,12 @@
 namespace NKikimr::NDataShard {
 
 static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tableInfo, const NKikimrIndexBuilder::TColumnBuildSettings& buildSettings) {
-    auto types = GetAllTypes(tableInfo);
-
     Y_ENSURE(buildSettings.columnSize() > 0);
     auto result = std::make_shared<NTxProxy::TUploadTypes>();
     result->reserve(tableInfo.KeyColumnIds.size() + buildSettings.columnSize());
 
     for (const auto& keyColId : tableInfo.KeyColumnIds) {
-        auto it = tableInfo.Columns.at(keyColId);
+        const auto& it = tableInfo.Columns.at(keyColId);
         Ydb::Type type;
         NScheme::ProtoFromTypeInfo(it.Type, type);
         result->emplace_back(it.Name, type);
@@ -542,6 +540,7 @@ public:
                          const TSerializedTableRange& range,
                          const NKikimrIndexBuilder::TColumnBuildSettings& columnBuildSettings,
                          const TUserTable& tableInfo,
+                         const TColumnsTags& tags,
                          const TIndexBuildScanSettings& scanSettings)
         : TBuildScanUpload(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, tableInfo, scanSettings, true)
         , ColumnBuild{buildIndexId, columnBuildSettings.column(0).GetColumnId()} {
@@ -551,7 +550,7 @@ public:
         const auto& firstColumn = columnBuildSettings.column(0);
         GeneratedConfig = AppData()->DataShardConfig.GetGeneratedColumnBuild();
         GeneratedWorker.Reset(CreateGeneratedColumnWorker(
-            tableInfo, firstColumn, GeneratedConfig, dataShardId, ScanSettings.GetMaxBatchBytes(), ScanTags));
+            tableInfo, firstColumn, GeneratedConfig, dataShardId, ScanSettings.GetMaxBatchBytes(), tags, ScanTags));
     }
 
     ~TGeneratedColumnScan() override {
@@ -688,9 +687,7 @@ private:
 
         GeneratedResult.Reset(ev->Release());
         GeneratedResultPos = 0;
-        for (const auto& row : GeneratedResult->Rows) {
-            QueuedResultBytes += row.Key.GetBuffer().size() + row.Value.size();
-        }
+        QueuedResultBytes = GeneratedResult->ResultBytes;
         *QueuedResultBytesCounter += QueuedResultBytes;
         DrainGeneratedResult();
     }
@@ -702,8 +699,9 @@ private:
             QueuedResultBytes -= bytes;
             *QueuedResultBytesCounter -= bytes;
             const auto key = row.Key.GetCells();
-            const TSerializedCellVec value(row.Value);
-            ReadBuf.AddRow(key, value.GetCells(), std::move(row.Value), key);
+            TVector<TCell> value;
+            Y_ENSURE(TSerializedCellVec::TryParseCells(row.Value, value));
+            ReadBuf.AddRow(key, value, std::move(row.Value), key);
             ReadBuf.AddReadBytes(row.ReadBytes);
             if (FlushIfNeeded() == EScan::Sleep) {
                 return;
@@ -989,12 +987,13 @@ TAutoPtr<NTable::IScan> CreateBuildIndexScan(
     TProtoColumnsCRef targetDataColumns,
     const NKikimrIndexBuilder::TColumnBuildSettings& columnsToBuild,
     const TUserTable& tableInfo,
+    const TColumnsTags& tags,
     const TIndexBuildScanSettings& scanSettings) {
     if (columnsToBuild.columnSize() > 0) {
         if (columnsToBuild.column(0).has_default_from_expression()) {
             return new TGeneratedColumnScan(
                 buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId,
-                range, columnsToBuild, tableInfo, scanSettings);
+                range, columnsToBuild, tableInfo, tags, scanSettings);
         }
         return new TBuildColumnsScan(
             buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, columnsToBuild, tableInfo, scanSettings);
@@ -1250,6 +1249,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             request.GetDataColumns(),
             request.GetColumnBuildSettings(),
             userTable,
+            tags,
             request.GetScanSettings());
 
         // The generated worker reserves CPU and memory before Ready; other scans use the normal scan broker.

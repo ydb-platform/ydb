@@ -35,31 +35,29 @@ class TGeneratedColumnWorker final : public TActorBootstrapped<TGeneratedColumnW
 public:
     TGeneratedColumnWorker(const TUserTable& table, const NKikimrIndexBuilder::TColumnBuildSetting& setting,
         const NKikimrConfig::TGeneratedColumnBuildConfig& config, ui64 tabletId, ui64 uploadBatchBytes,
-        TVector<ui32>& scanTags)
+        const TColumnsTags& tags, TVector<ui32>& scanTags)
         : Config(config)
         , TabletId(tabletId)
         , UploadBatchBytes(uploadBatchBytes)
     {
         const auto& expression = setting.default_from_expression();
         for (const auto& name : expression.GetDependencyColumnNames()) {
-            const auto column = FindIf(table.Columns, [&](const auto& entry) { return entry.second.Name == name; });
-            Y_ENSURE(column != table.Columns.end(), "Unknown generated dependency: " << name);
-            InputSchema.push_back(MakeColumnSchema(column->second));
+            const auto* columnId = tags.FindPtr(name);
+            Y_ENSURE(columnId, "Unknown generated dependency: " << name);
+            const auto& column = table.Columns.at(*columnId);
+            InputSchema.push_back(MakeColumnSchema(column));
 
-            const size_t keyPosition = FindIndex(table.KeyColumnIds, column->first);
+            const size_t keyPosition = FindIndex(table.KeyColumnIds, *columnId);
             if (keyPosition < table.KeyColumnIds.size()) {
                 InputColumns.push_back({keyPosition, true});
             } else {
                 InputColumns.push_back({scanTags.size(), false});
-                scanTags.push_back(column->first);
+                scanTags.push_back(*columnId);
             }
         }
         InputCells.reserve(InputColumns.size());
 
-        const auto& outputName = setting.GetColumnName();
-        const auto outputColumn = FindIf(table.Columns, [&](const auto& entry) { return entry.second.Name == outputName; });
-        Y_ENSURE(outputColumn != table.Columns.end(), "Unknown generated output column");
-        OutputSchema = MakeColumnSchema(outputColumn->second);
+        OutputSchema = MakeColumnSchema(table.Columns.at(setting.GetColumnId()));
         Bytecode = setting.GetGeneratedProgram();
     }
 
@@ -182,7 +180,6 @@ private:
     void StartResult() {
         Result = MakeHolder<TEvGeneratedColumn::TEvResultBatch>();
         Result->Reservation = Reservation;
-        ResultBytes = 0;
         EvaluateRows();
     }
 
@@ -205,11 +202,11 @@ private:
         }
         const auto rowBytes = row.Key.GetBuffer().size() + PendingValue.size();
         Y_ENSURE(rowBytes <= limit, "Generated column result exceeds the backfill result limit of " << limit << " bytes");
-        if (rowBytes > limit - ResultBytes) {
+        if (rowBytes > limit - Result->ResultBytes) {
             return false;
         }
 
-        ResultBytes += rowBytes;
+        Result->ResultBytes += rowBytes;
         Result->Rows.push_back({std::move(row.Key), std::exchange(PendingValue, {}), row.ReadBytes});
         ++NextRow;
         return true;
@@ -239,6 +236,7 @@ private:
 
         if (!Result->Issues.Empty()) {
             Result->Rows.clear();
+            Result->ResultBytes = 0;
         }
         Result->HasMore = Result->Issues.Empty() && NextRow < Batch->Rows.size();
         if (!Result->HasMore) {
@@ -254,7 +252,6 @@ private:
     NResourceBroker::TResourceReservation Reservation;
     THolder<TEvGeneratedColumn::TEvEvaluateBatch> Batch;
     THolder<TEvGeneratedColumn::TEvResultBatch> Result;
-    ui64 ResultBytes = 0;
     size_t NextRow = 0;
     TString PendingValue;
 
@@ -271,9 +268,9 @@ private:
 
 IActor* CreateGeneratedColumnWorker(const TUserTable& table,
     const NKikimrIndexBuilder::TColumnBuildSetting& column, const NKikimrConfig::TGeneratedColumnBuildConfig& config,
-    ui64 tabletId, ui64 uploadBatchBytes, TVector<ui32>& scanTags)
+    ui64 tabletId, ui64 uploadBatchBytes, const TColumnsTags& tags, TVector<ui32>& scanTags)
 {
-    return new TGeneratedColumnWorker(table, column, config, tabletId, uploadBatchBytes, scanTags);
+    return new TGeneratedColumnWorker(table, column, config, tabletId, uploadBatchBytes, tags, scanTags);
 }
 
 }

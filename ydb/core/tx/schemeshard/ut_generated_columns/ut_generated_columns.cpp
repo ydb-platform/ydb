@@ -692,6 +692,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return NGeneratedColumns::SerializeRowProgram(row, builder.Member(row, "a"), typeEnv);
         }();
 
+        const auto queuedBytes = GetServiceCounters(runtime.GetAppData().Counters, "tablets")
+            ->GetSubgroup("subsystem", "generated_column_backfill")->GetCounter("QueuedResultBytes");
+        const TAlignedPagePoolCounters worker(runtime.GetAppData().Counters, "generated_column_backfill");
         size_t errors = 0;
         size_t acknowledgements = 0;
         size_t uploads = 0;
@@ -707,6 +710,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             UNIT_ASSERT(!event->Get()->Issues.Empty());
             UNIT_ASSERT(!event->Get()->HasMore);
             UNIT_ASSERT(event->Get()->Rows.empty());
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->ResultBytes, 0);
             ++errors;
         });
         const auto buildId = ++txId;
@@ -720,6 +724,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED);
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        runtime.WaitFor("failed result released", [&] {
+            return queuedBytes->Val() == 0 && worker.TotalBytesAllocatedCntr->Val() == 0;
+        }, TDuration::Seconds(30));
     }
 
     Y_UNIT_TEST_TWIN(GeneratedWorkerSplitsResultsAndWaitsForWrite, Cancel) {
@@ -804,6 +811,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 UNIT_ASSERT_VALUES_EQUAL(cells.GetCells().front().AsBuf(), TString(96, 'a' + key));
                 results.emplace_back(row.Key.GetCells().front().template AsValue<ui32>(), result.HasMore);
             }
+            UNIT_ASSERT_VALUES_EQUAL(result.ResultBytes, bytes);
             UNIT_ASSERT_LE(bytes, config.GetMaxResultBatchBytes());
         });
         const auto schemeShard = ResolveTablet(runtime, TTestTxConfig::SchemeShard);
@@ -883,7 +891,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL(ackedKeys, (TVector<ui32>{2, 4, 6}));
         UNIT_ASSERT_VALUES_EQUAL(acknowledgedInputBytes, 6 * rowBytes);
         UNIT_ASSERT_VALUES_EQUAL(acknowledgedOutputBytes, 6 * rowBytes);
-        UNIT_ASSERT_VALUES_EQUAL(queuedBytes->Val(), 0);
+        runtime.WaitFor("completed result released", [&] {
+            return released && queuedBytes->Val() == 0 && worker.TotalBytesAllocatedCntr->Val() == 0;
+        }, TDuration::Seconds(30));
         const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
         const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
         const auto rows = NClient::TValue::Create(data)["Result"]["List"];
@@ -1240,6 +1250,87 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         }
         if (Expand) {
             UNIT_ASSERT_GT(resultChunks, 2);
+        }
+    }
+
+    Y_UNIT_TEST(GeneratedWideMixedProjection) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto steps = AdvanceFakeMediatorSteps(runtime);
+        EnableGeneratedColumns(runtime);
+        TStringBuilder schema;
+        schema << "Name: \"Table\" Columns { Name: \"key\" Type: \"Uint32\" } ";
+        TVector<TString> dependencies;
+        for (ui32 i = 0; i < 64; ++i) {
+            schema << "Columns { Name: \"c" << i << "\" Type: \"Uint32\" } ";
+        }
+        schema << "KeyColumnNames: [\"key\"]";
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", schema);
+        env.TestWaitNotification(runtime, txId);
+        const auto table = DescribePath(runtime, "/MyRoot/Table", true);
+        TVector<ui32> ids;
+        TVector<TCell> cells;
+        TVector<ui32> values;
+        values.reserve(64);
+        for (ui32 i = 0; i < 64; ++i) {
+            const TString name = TStringBuilder() << "c" << i;
+            ids.push_back(FindColumn(table, name)->GetId());
+            values.push_back(i + 1);
+            cells.push_back(TCell::Make(values.back()));
+            dependencies.push_back(TStringBuilder() << "c" << (63 - i));
+        }
+        dependencies.insert(dependencies.begin() + 17, "key");
+        for (ui32 key = 1; key <= 6; ++key) {
+            UploadRow(runtime, table, 0, {FindColumn(table, "key")->GetId()}, ids, {TCell::Make(key)}, cells);
+        }
+        const auto program = [&] {
+            NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+            NMiniKQL::TTypeEnvironment types(alloc);
+            NMiniKQL::TProgramBuilder builder(types, *runtime.GetAppData().FunctionRegistry);
+            NMiniKQL::TStructTypeBuilder rowType(types);
+            const auto type = builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32));
+            for (const auto& name : dependencies) {
+                rowType.Add(name, type);
+            }
+            const auto row = builder.Arg(rowType.Build());
+            auto value = builder.Member(row, dependencies.front());
+            for (size_t i = 1; i < dependencies.size(); ++i) {
+                value = builder.Add(value,
+                    builder.Mul(builder.Member(row, dependencies[i]), builder.NewDataLiteral<ui32>(i + 1)));
+            }
+            return NGeneratedColumns::SerializeRowProgram(row,
+                builder.Cast(value, builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Int32))), types);
+        }();
+        TStringBuilder sql;
+        sql << "CAST(";
+        for (size_t i = 0; i < dependencies.size(); ++i) {
+            sql << (i ? " + " : "") << dependencies[i] << " * " << i + 1 << "u";
+        }
+        sql << " AS Int32)";
+        auto request = MakeStoredGeneratedBuildRequest(++txId, sql, dependencies.front(), program);
+        auto* expression = request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0)
+            ->mutable_default_from_expression();
+        expression->ClearDependencyColumnNames();
+        for (const auto& name : dependencies) {
+            expression->AddDependencyColumnNames(name);
+        }
+        SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), std::move(request));
+        env.TestWaitNotification(runtime, txId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
+        const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 6);
+        for (ui32 key = 1; key <= 6; ++key) {
+            ui32 expected = 0;
+            for (size_t i = 0; i < dependencies.size(); ++i) {
+                const ui32 value = dependencies[i] == "key" ? key : 64 - (i < 17 ? i : i - 1);
+                expected += (i + 1) * value;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[key - 1]["key"]), key);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[key - 1]["g"]), expected);
         }
     }
 

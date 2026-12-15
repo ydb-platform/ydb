@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../scan_common.h"
+
 #include <ydb/core/base/events.h>
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
@@ -48,6 +50,7 @@ struct TEvGeneratedColumn {
     struct TEvResultBatch : TEventLocal<TEvResultBatch, EvResultBatch> {
         NResourceBroker::TResourceReservation Reservation;
         TVector<TOutputRow> Rows;
+        ui64 ResultBytes = 0;
         NYql::TIssues Issues;
         bool HasMore = false;
     };
@@ -58,6 +61,6 @@ struct TEvGeneratedColumn {
 
 IActor* CreateGeneratedColumnWorker(const TUserTable& table,
     const NKikimrIndexBuilder::TColumnBuildSetting& column, const NKikimrConfig::TGeneratedColumnBuildConfig& config,
-    ui64 tabletId, ui64 uploadBatchBytes, TVector<ui32>& scanTags);
+    ui64 tabletId, ui64 uploadBatchBytes, const TColumnsTags& tags, TVector<ui32>& scanTags);
 
 }

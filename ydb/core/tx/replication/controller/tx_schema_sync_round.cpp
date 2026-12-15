@@ -262,12 +262,22 @@ private:
         }
     }
 
+    // DONE and DROP retry a failed removal at once; rounds wait out its backoff.
+    bool IsRemovalBackingOff(const TSchemaObject& object) const {
+        return !IsBlockedRetryDue(object, Now) && AnyOf(Self->CollectSchemaObjectTargets(*Replication, object), [&](ui64 tid) {
+            const auto* target = Replication->FindTarget(tid);
+            return target && Self->IsFailedSchemaSyncRemoval(*Replication, *target);
+        });
+    }
+
     void StartDropPath(NIceDb::TNiceDb& db, ui64 objectId, const TString& reason, const TActorContext& ctx) {
         auto& object = Replication->GetSchemaSync().Objects.at(objectId);
         YDB_LOG_NOTICE_CTX(ctx, "Schema object drop path", {"rid", Replication->GetId()},
             {"srcPath", object.SrcPath}, {"reason", reason});
         object.State = ESchemaObjectState::Dropping;
         object.Issue = reason;
+        object.RetryDelay = {}; // a blocked join's backoff is not the removal's
+        object.RetryAfter = {};
         PersistSchemaObject(db, Replication->GetId(), object);
         Self->StartSchemaObjectRemoval(db, *Replication, objectId);
     }
@@ -294,6 +304,9 @@ private:
             }
         }
         for (const auto id : leaving) {
+            if (IsRemovalBackingOff(state.Objects.at(id))) {
+                continue;
+            }
             if (state.Objects.at(id).State == ESchemaObjectState::Dropping) {
                 Self->StartSchemaObjectRemoval(db, *Replication, id);
             } else {

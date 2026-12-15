@@ -74,11 +74,14 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        auto* object = Self->FindSchemaObject(*Replication, *target);
         // A replication DROP removes the target whatever happened to its destination, as without schema sync.
-        if (!Ev->Get()->IsSuccess() && Replication->GetState() != TReplication::EState::Removing
-            && Self->FindSchemaObject(*Replication, *target))
-        {
+        if (!Ev->Get()->IsSuccess() && Replication->GetState() != TReplication::EState::Removing && object) {
             // The destination may still be there: keep the target, and with it the path, for a later round to retry.
+            if (object->State != ESchemaObjectState::Active) {
+                DelaySchemaObjectRemoval(*object, ctx.Now());
+                PersistSchemaObject(db, rid, *object);
+            }
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(TStringBuilder() << "Drop dst error: "
                 << NKikimrScheme::EStatus_Name(Ev->Get()->Status) << ", " << Ev->Get()->Error);
@@ -106,6 +109,11 @@ public:
                 NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
                 NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
             return true;
+        }
+        if (object && object->State == ESchemaObjectState::Dropping && object->RetryDelay && Ev->Get()->IsSuccess()) {
+            object->RetryDelay = {};
+            object->RetryAfter = {};
+            PersistSchemaObject(db, rid, *object);
         }
         if (target->GetKind() == TReplication::ETargetKind::Topic
             && target->GetStreamState() != TReplication::EStreamState::Removed)

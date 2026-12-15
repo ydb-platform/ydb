@@ -1457,6 +1457,41 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             inflightInfo.GetState());
     }
 
+    Y_UNIT_TEST(ShouldKeepConfirmedFlushWhenHostDisabledAndEnabled)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+        inflightInfo.OnWritten(
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+
+        for (THostIndex host: MakeDDisks()) {
+            Y_UNUSED(inflightInfo.RequestFlush(host));
+        }
+        inflightInfo.ConfirmFlush(THostIndex{1});
+
+        // Host 1 is disabled and enabled again after it confirmed the flush.
+        const auto disabled = THostMask::MakeMask({THostIndex{1}});
+        inflightInfo.UpdateHosts(
+            THostMask::MakeEmpty(),
+            THostMask::MakeEmpty(),
+            disabled);
+        inflightInfo.UpdateHosts(
+            THostMask::MakeEmpty(),
+            THostMask::MakeEmpty(),
+            THostMask::MakeEmpty());
+        UNIT_ASSERT(!inflightInfo.NeedsFlushRequest());
+
+        // Its confirmation still counts.
+        inflightInfo.ConfirmFlush(THostIndex{0});
+        inflightInfo.ConfirmFlush(THostIndex{2});
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferFlushed,
+            inflightInfo.GetState());
+    }
+
     Y_UNIT_TEST(ShouldRemoveFlushRegistrationWhenFlushCompletesAfterFailure)
     {
         TTestReadyQueue readyQueue;

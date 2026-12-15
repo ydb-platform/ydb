@@ -4,6 +4,8 @@
 
 #include <ydb/core/persqueue/public/utils.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NPQ::NPartitionChooser {
 
 template<typename TPipeCreator>
@@ -51,6 +53,13 @@ public:
 
     TActorIdentity SelfId() const {
         return TActor<TSMPartitionChooserActor<TPipeCreator>>::SelfId();
+    }
+
+    bool IsDescendant(ui32 parentId, ui32 partitionId) const override {
+        const auto* parent = Graph->GetPartition(parentId);
+        return parent && AnyOf(parent->AllChildren, [partitionId](const auto* child) {
+            return child->Id == partitionId;
+        });
     }
 
     void OnSelected(const TActorContext &ctx) override {

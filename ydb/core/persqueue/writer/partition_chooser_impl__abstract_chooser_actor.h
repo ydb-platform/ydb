@@ -238,20 +238,10 @@ protected:
             return;
         }
 
-        if (MigrationEnabled) {
-            if (!TableHelper.PartitionId()) {
-                TThis::Become(&TThis::StateSharedCreateSession);
-                SharedTableHelper->SendCreateSessionRequest(ctx);
-                return;
-            }
-            // Preserve the local CreateTime when restoring a shared row deleted by TTL.
-            SharedTableHelper->ImportRow(TableHelper);
-        }
-
         OnTableSelected(ctx);
     }
 
-    void OnTableSelected(const TActorContext& ctx) {
+    void OnTableSelected(const TActorContext& ctx, bool sharedTableAlreadyRead = false) {
         LOG_T(
             "Selected from table",
             {"partitionId", TableHelper.PartitionId()},
@@ -259,6 +249,16 @@ protected:
         );
         if (TableHelper.PartitionId()) {
             Partition = Chooser->GetPartition(TableHelper.PartitionId().value());
+        }
+        if (MigrationEnabled && !sharedTableAlreadyRead) {
+            // A shared-only writer may have moved the producer to a child already.
+            // Read T0 before choosing a child, keeping both transactions open.
+            if (!Partition) {
+                TThis::Become(&TThis::StateSharedCreateSession);
+                SharedTableHelper->SendCreateSessionRequest(ctx);
+                return;
+            }
+            SharedTableHelper->ImportRow(TableHelper);
         }
         SeqNo = TableHelper.SeqNo();
 
@@ -296,8 +296,20 @@ protected:
             SharedTableHelper->SendLegacyKeySelectRequest(ctx);
             return;
         }
-        TableHelper.ImportRow(*SharedTableHelper);
-        OnTableSelected(ctx);
+        const auto localId = TableHelper.PartitionId();
+        const auto sharedId = SharedTableHelper->PartitionId();
+        if (localId && sharedId && *localId != *sharedId && !IsDescendant(*localId, *sharedId)) {
+            return ReplyError(ErrorCode::INITIALIZING,
+                TStringBuilder() << "Shared partition " << *sharedId
+                    << " is not a descendant of local partition " << *localId, ctx);
+        }
+        if (localId && !sharedId) {
+            // T0 expired. Keep the local parent for the graph and MaxSeqNo lookup.
+            SharedTableHelper->ImportRow(TableHelper);
+        } else {
+            TableHelper.ImportRow(*SharedTableHelper);
+        }
+        OnTableSelected(ctx, /*sharedTableAlreadyRead=*/true);
     }
 
     bool CheckSharedCommit(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
@@ -363,6 +375,10 @@ protected:
         }
     }
 
+    virtual bool IsDescendant(ui32, ui32) const {
+        return false;
+    }
+
     virtual void OnSelected(const NActors::TActorContext& ctx) =  0;
 
     STATEFN(StateSelect) {
@@ -382,7 +398,7 @@ protected:
             );
             if (MigrationEnabled) {
                 MigrationAccessTime = TAppData::TimeProvider->Now().MilliSeconds();
-                const auto mode = PartitionPersisted
+                const auto mode = PartitionPersisted || SharedTableHelper->CanUpdateAccessTimeOnly(Partition->PartitionId)
                     ? TTableHelper::EUpdateMode::AccessTimeOnly : TTableHelper::EUpdateMode::Upsert;
                 TThis::Become(&TThis::StateSharedUpdate);
                 auto ev = SharedTableHelper->MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime, mode);

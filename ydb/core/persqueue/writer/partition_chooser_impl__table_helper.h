@@ -180,6 +180,13 @@ public:
         return SelectPhase == ESelectPhase::Primary && LegacyKeySelectEnabled && !PartitionId_;
     }
 
+    // During migration, we can update only AccessTime in the shared table
+    // if the current transaction has already read the same partition binding
+    // under the primary key. Otherwise, an UPSERT is required.
+    bool CanUpdateAccessTimeOnly(ui32 partitionId) const {
+        return !TxId.empty() && SelectPhase == ESelectPhase::Primary && PartitionId_ == partitionId;
+    }
+
     void SendLegacyKeySelectRequest(const TActorContext& ctx) {
         auto ev = MakeLegacyKeySelectQueryRequest(ctx);
         ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());

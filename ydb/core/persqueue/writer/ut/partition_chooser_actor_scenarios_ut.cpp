@@ -218,7 +218,7 @@ struct TKqpSettings {
     std::optional<ui32> SharedNameKeyPartition;
     Ydb::StatusIds::StatusCode SharedStatus = Ydb::StatusIds::SUCCESS;
     std::optional<ui32> PartitionAfterAbort;
-
+    std::optional<ui32> SharedWinnerOnFirstCommit;
 };
 
 class TKqpMock: public TActor<TKqpMock> {
@@ -325,12 +325,20 @@ private:
         } else if (isUpdate) {
             ++UpdateRequests;
             auto status = Settings.UpdateStatus;
-            if (!shared && Settings.UpdateAbortsBeforeSuccess > 0) {
+            if (shared && Settings.SharedWinnerOnFirstCommit) {
+                Settings.SharedPartition = Settings.SharedWinnerOnFirstCommit;
+                Settings.SharedWinnerOnFirstCommit.reset();
+                status = Ydb::StatusIds::ABORTED;
+            } else if (!shared && Settings.UpdateAbortsBeforeSuccess > 0) {
                 --Settings.UpdateAbortsBeforeSuccess;
                 status = Ydb::StatusIds::ABORTED;
                 if (Settings.PartitionAfterAbort) {
                     Settings.SelectPartition = Settings.PartitionAfterAbort;
                 }
+            }
+            if (shared && status == Ydb::StatusIds::SUCCESS && request.GetQuery().Contains("UPSERT")) {
+                Settings.SharedPartition = Queries.back().Partition;
+                Settings.SharedSeqNo = Queries.back().SeqNo;
             }
             response->Record.SetYdbStatus(status);
         } else {
@@ -1311,7 +1319,7 @@ Y_UNIT_TEST(MigrationPhase1_CopiesSharedRowAndRefreshesBothAccessTimes) {
     const auto& queries = env.Kqp->Queries;
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 4);
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Database, "/Root/shared");
-    UNIT_ASSERT(queries[2].Query.Contains("UPSERT"));
+    UNIT_ASSERT(queries[2].Query.Contains("SET AccessTime"));
     UNIT_ASSERT(queries[3].Query.Contains("UPSERT"));
     UNIT_ASSERT_VALUES_EQUAL(queries[2].Partition, 1);
     UNIT_ASSERT_VALUES_EQUAL(queries[2].SeqNo, 23);
@@ -1375,33 +1383,50 @@ Y_UNIT_TEST(MigrationPhase1_SharedErrorDoesNotCreateLocalBinding) {
     }
 }
 
+void SetupSplitMigration(TEnv& env, bool secondSplit = false) {
+    SetupMigration(env, true);
+    auto config = env.Config;
+    config.ClearPartitions();
+    AddPartition(config, 0, {}, {}, {1, 2}, NKikimrPQ::ETopicPartitionStatus::Inactive);
+    if (secondSplit) {
+        AddPartition(config, 1, {}, "M", {3, 4}, NKikimrPQ::ETopicPartitionStatus::Inactive);
+        AddPartition(config, 3, {}, "F");
+        AddPartition(config, 4, "F", "M");
+        env.RegisterTablet(1, new TTabletMock(NKikimrPQ::ETopicPartitionStatus::Inactive, std::nullopt, 73));
+        env.RegisterTablet(3, new TTabletMock());
+        env.RegisterTablet(4, new TTabletMock());
+    } else {
+        AddPartition(config, 1, {}, "M");
+    }
+    AddPartition(config, 2, "M", {});
+    env.SetupSm(std::move(config));
+    env.RegisterTablet(0, new TTabletMock(NKikimrPQ::ETopicPartitionStatus::Inactive, std::nullopt, 42));
+    env.RegisterTablet(2, new TTabletMock());
+}
+
 Y_UNIT_TEST(MigrationPhase1_SplitPersistsSharedBindingBeforeLocal) {
-    for (bool localHit : {false, true}) {
+    for (auto [localHit, sharedHit] : {std::pair{false, true}, std::pair{true, true}, std::pair{true, false}}) {
         for (bool failSharedUpdate : {false, true}) {
             TKqpSettings settings;
             settings.Migration = true;
             if (localHit) {
                 settings.SelectPartition = 0;
             }
-            settings.SharedPartition = 0;
+            if (sharedHit) {
+                settings.SharedPartition = 0;
+            }
             // Fail only committed queries, so the shared SELECT still succeeds.
             if (failSharedUpdate) {
                 settings.UpdateStatus = Ydb::StatusIds::UNAVAILABLE;
             }
             TEnv env(false, true, settings);
-            SetupMigration(env, true);
-            auto config = env.Config;
-            config.ClearPartitions();
-            AddPartition(config, 0, {}, {}, {1, 2}, NKikimrPQ::ETopicPartitionStatus::Inactive);
-            AddPartition(config, 1, {}, "M");
-            AddPartition(config, 2, "M", {});
-            env.SetupSm(std::move(config));
-            env.RegisterTablet(0, new TTabletMock(NKikimrPQ::ETopicPartitionStatus::Inactive, std::nullopt, 42));
-            env.RegisterTablet(1, new TTabletMock());
-            env.RegisterTablet(2, new TTabletMock());
+            SetupSplitMigration(env);
             env.StartSm("source", 1);
             const auto& queries = env.Kqp->Queries;
-            const size_t sharedUpdate = localHit ? 1 : 2;
+            const size_t sharedUpdate = 2;
+            UNIT_ASSERT(queries.size() >= 2);
+            UNIT_ASSERT_VALUES_EQUAL(queries[1].Database, "/Root/shared");
+            UNIT_ASSERT(!queries[1].Commit);
             if (failSharedUpdate) {
                 UNIT_ASSERT(env.WaitError());
                 UNIT_ASSERT_VALUES_EQUAL(queries.size(), sharedUpdate + 1);
@@ -1425,9 +1450,102 @@ Y_UNIT_TEST(MigrationPhase1_SplitPersistsSharedBindingBeforeLocal) {
             UNIT_ASSERT_VALUES_EQUAL(shared.Partition, 1);
             UNIT_ASSERT_VALUES_EQUAL(shared.SeqNo, 42);
             UNIT_ASSERT_VALUES_EQUAL(shared.CreateTime, 1);
-            UNIT_ASSERT_VALUES_EQUAL(shared.Tx, localHit ? "" : "/Root/shared-tx");
+            UNIT_ASSERT_VALUES_EQUAL(shared.Tx, "/Root/shared-tx");
         }
     }
+}
+
+Y_UNIT_TEST(MigrationPhase1_SplitUsesActiveSharedDescendant) {
+    for (bool secondSplit : {false, true}) {
+        TKqpSettings settings;
+        settings.Migration = true;
+        settings.SelectPartition = 0;
+        settings.SharedPartition = secondSplit ? 3 : 1;
+        settings.SharedSeqNo = 87;
+        TEnv env(false, true, settings);
+        SetupSplitMigration(env, secondSplit);
+        env.StartSm("source");
+        auto result = env.WaitResult();
+        UNIT_ASSERT(result && result->SeqNo);
+        UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, *settings.SharedPartition);
+        UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 87);
+        const auto& queries = env.Kqp->Queries;
+        UNIT_ASSERT_VALUES_EQUAL(queries.size(), 4);
+        UNIT_ASSERT(queries[2].Query.Contains("SET AccessTime"));
+        UNIT_ASSERT_VALUES_EQUAL(queries[2].Tx, "/Root/shared-tx");
+        UNIT_ASSERT(queries[3].Query.Contains("UPSERT"));
+        UNIT_ASSERT_VALUES_EQUAL(queries[3].Tx, "/Root/local-tx");
+        UNIT_ASSERT_VALUES_EQUAL(queries[3].Partition, *settings.SharedPartition);
+        UNIT_ASSERT_VALUES_EQUAL(queries[3].SeqNo, 87);
+        UNIT_ASSERT_VALUES_EQUAL(queries[3].AccessTime, queries[2].AccessTime);
+    }
+}
+
+Y_UNIT_TEST(MigrationPhase1_SplitRejectsSiblingOfSharedWinner) {
+    for (bool concurrent : {false, true}) {
+        TKqpSettings settings;
+        settings.Migration = true;
+        settings.SelectPartition = 0;
+        settings.SharedPartition = concurrent ? 0 : 2;
+        if (concurrent) {
+            settings.SharedWinnerOnFirstCommit = 2;
+        }
+        TEnv env(false, true, settings);
+        SetupSplitMigration(env);
+        env.StartSm("source", 1);
+        auto error = env.WaitError();
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_EQUAL(error->Code, ErrorCode::BAD_REQUEST);
+        const auto& queries = env.Kqp->Queries;
+        UNIT_ASSERT_VALUES_EQUAL(queries.size(), concurrent ? 5 : 2);
+        if (concurrent) {
+            UNIT_ASSERT(queries[2].Query.Contains("UPSERT"));
+            UNIT_ASSERT_VALUES_EQUAL(queries[2].Tx, "/Root/shared-tx");
+            UNIT_ASSERT_VALUES_EQUAL(queries[2].Partition, 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(queries.back().Database, "/Root/shared");
+        UNIT_ASSERT(!queries.back().Commit);
+    }
+}
+
+Y_UNIT_TEST(MigrationPhase1_SplitRetriesFromSharedDescendantAfterLocalAbort) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SelectPartition = 0;
+    settings.SharedPartition = 1;
+    settings.UpdateAbortsBeforeSuccess = 1;
+    TEnv env(false, true, settings);
+    SetupSplitMigration(env, true);
+    env.StartSm("source", 3);
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result && result->SeqNo);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 3);
+    UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 73);
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 8);
+    UNIT_ASSERT(queries[2].Query.Contains("UPSERT"));
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Tx, "/Root/shared-tx");
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].SeqNo, 73);
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Tx, "/Root/local-tx");
+    UNIT_ASSERT(queries[6].Query.Contains("SET AccessTime"));
+    UNIT_ASSERT_VALUES_EQUAL(queries[7].Tx, "/Root/local-tx");
+    UNIT_ASSERT_VALUES_EQUAL(queries[7].Partition, 3);
+    UNIT_ASSERT_VALUES_EQUAL(queries[7].SeqNo, 73);
+}
+
+Y_UNIT_TEST(MigrationPhase1_SplitRejectsUnrelatedSharedPartition) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SelectPartition = 1;
+    settings.SharedPartition = 2;
+    TEnv env(false, true, settings);
+    SetupSplitMigration(env, true);
+    env.StartSm("source");
+    auto error = env.WaitError();
+    UNIT_ASSERT(error);
+    UNIT_ASSERT_EQUAL(error->Code, ErrorCode::INITIALIZING);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->UpdateRequests, 0);
 }
 
 Y_UNIT_TEST(MigrationPhase1_RejectsInactivePreferredParentBeforeReadingMapping) {
@@ -1439,13 +1557,7 @@ Y_UNIT_TEST(MigrationPhase1_RejectsInactivePreferredParentBeforeReadingMapping) 
             settings.SelectPartition = 0;
         }
         TEnv env(false, true, settings);
-        SetupMigration(env, true);
-        auto config = env.Config;
-        config.ClearPartitions();
-        AddPartition(config, 0, {}, {}, {1, 2}, NKikimrPQ::ETopicPartitionStatus::Inactive);
-        AddPartition(config, 1, {}, "M");
-        AddPartition(config, 2, "M", {});
-        env.SetupSm(std::move(config));
+        SetupSplitMigration(env);
 
         env.StartSm("source", 0);
         auto error = env.WaitError();

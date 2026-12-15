@@ -843,6 +843,31 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         UNIT_ASSERT_VALUES_EQUAL(schemaErrors, 1u);
     }
 
+    Y_UNIT_TEST(SamplingPreconditionFailureWithoutCheckpoint) {
+        auto server = MakeSamplingServer();
+        TTestSetup setup(ETestActorType::SorceRead, "/Root/Sampling", server.Get());
+        CreateSamplingTable(setup);
+        ui32 reads = 0;
+        auto requests = setup.Runtime->AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            UNIT_ASSERT(ev->Get()->Record.HasSampling());
+            ++reads;
+            UNIT_ASSERT_VALUES_EQUAL(reads, 1u);
+            // A rejected read has no sampling checkpoint to resume from.
+            auto error = MakeHolder<TEvDataShard::TEvReadResult>();
+            error->Record.SetReadId(ev->Get()->Record.GetReadId());
+            error->Record.SetSeqNo(1);
+            NDataShard::SetStatusError(error->Record, Ydb::StatusIds::PRECONDITION_FAILED, "Sampling lost snapshot");
+            setup.Runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), error.Release()));
+            ev.Reset();
+        });
+        setup.SendScanQuery(SamplingQuery());
+        auto reply = setup.Runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(setup.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(reads, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.DebugString(), "Sampling lost snapshot");
+        UNIT_ASSERT(setup.CollectedKeys.empty());
+    }
+
     Y_UNIT_TEST_TWIN(SamplingSelectedUnitSurvivesOverloadedRetry, inclusiveCursor) {
         auto server = MakeSamplingServer();
         TTestSetup setup(ETestActorType::SorceRead, "/Root/Sampling", server.Get());

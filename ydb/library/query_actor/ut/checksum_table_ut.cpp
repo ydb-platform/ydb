@@ -217,6 +217,7 @@ Y_UNIT_TEST_SUITE(QueryActorChecksumTable) {
         options.Sql = ReadSql;
         const auto response = env.Runtime().WaitFuture(env.Start(session, options));
         UNIT_ASSERT_VALUES_EQUAL(response.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Backup table read failed");
         UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Export checksum requires a private backup table");
     }
 

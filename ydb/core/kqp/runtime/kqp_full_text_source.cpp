@@ -3770,7 +3770,7 @@ public:
     // Handle error statuses in TEvReadResult.
     // OVERLOADED / INTERNAL_ERROR -> schedule retry with backoff.
     // NOT_FOUND (shard moved/split) -> reset pipe and retry.
-    // Other statuses -> abort with ABORTED status.
+    // Preserve PRECONDITION_FAILED and abort on other errors.
     void HandleReadResultError(ui64 readId, const TReadInfo& readInfo, const NKikimrTxDataShard::TEvReadResult& record) {
         ui64 shardId = readInfo.ShardId;
         auto statusCode = record.GetStatus().GetCode();
@@ -3809,7 +3809,9 @@ public:
                 RuntimeError(TStringBuilder() << "Read request aborted while reading table '" << tablePath
                     << "' (shard " << shardId << ", " << ReadKindName(static_cast<EReadKind>(readInfo.ReadKind))
                     << "), status: " << Ydb::StatusIds::StatusCode_Name(statusCode),
-                    NYql::NDqProto::StatusIds::ABORTED, shardIssues);
+                    statusCode == Ydb::StatusIds::PRECONDITION_FAILED
+                        ? NYql::NDqProto::StatusIds::PRECONDITION_FAILED
+                        : NYql::NDqProto::StatusIds::ABORTED, shardIssues);
                 return;
             }
         }

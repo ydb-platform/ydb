@@ -586,6 +586,12 @@ public:
                 }
                 return;
             }
+            case Ydb::StatusIds::PRECONDITION_FAILED:
+                return RuntimeError(
+                    NYql::NDqProto::StatusIds::PRECONDITION_FAILED,
+                    NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                    "Read precondition failed",
+                    getIssues());
             default: {
                 return RuntimeError(
                         NYql::NDqProto::StatusIds::ABORTED,

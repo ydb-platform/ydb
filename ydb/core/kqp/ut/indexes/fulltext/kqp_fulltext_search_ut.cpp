@@ -4952,7 +4952,7 @@ Y_UNIT_TEST_QUAD(FullTextReadResultStatusRetry, LimitRowsPerRequest, EnableIndex
     UNIT_ASSERT_C(exhausted.GetIssues().ToString().find("Max retries") != std::string::npos, exhausted.GetIssues().ToString());
 }
 
-Y_UNIT_TEST(FullTextReadResultStatusAbort) {
+void CheckFullTextReadResultError(Ydb::StatusIds::StatusCode errorCode, EStatus expectedStatus) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
 
@@ -4971,22 +4971,22 @@ Y_UNIT_TEST(FullTextReadResultStatusAbort) {
 
     bool errorInjected = false;
 
-    auto observer = [&](TAutoPtr<NActors::IEventHandle>& ev) -> TTestActorRuntimeBase::EEventAction {
-        if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvReadResult::EventType) {
-            auto* msg = ev->Get<NKikimr::TEvDataShard::TEvReadResult>();
-            if (!errorInjected && msg->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS) {
-                Cerr << "Injecting BAD_SESSION for ReadId=" << msg->Record.GetReadId() << Endl;
-                msg->Record.MutableStatus()->SetCode(Ydb::StatusIds::BAD_SESSION);
-                msg->Record.ClearArrowBatch();
-                msg->Record.ClearCellVec();
-                msg->Record.SetRowCount(0);
-                msg->Record.SetFinished(false);
-                errorInjected = true;
-            }
+    auto observer = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+        auto& record = ev->Get()->Record;
+        if (!errorInjected && record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS
+                && runtime.FindActorName(ev->GetRecipientRewrite()).Contains("TFullTextSource")) {
+            auto* status = record.MutableStatus();
+            status->SetCode(errorCode);
+            auto* issue = status->AddIssues();
+            issue->set_severity(NYql::TSeverityIds::S_ERROR);
+            issue->set_message("Full-text shard read failed");
+            record.ClearArrowBatch();
+            record.ClearCellVec();
+            record.SetRowCount(0);
+            record.SetFinished(false);
+            errorInjected = true;
         }
-        return TTestActorRuntimeBase::EEventAction::PROCESS;
-    };
-    runtime.SetObserverFunc(observer);
+    });
 
     auto result = kikimr.RunCall([&]() {
         TString query = R"sql(
@@ -5002,9 +5002,16 @@ Y_UNIT_TEST(FullTextReadResultStatusAbort) {
     });
 
     UNIT_ASSERT(errorInjected);
-    UNIT_ASSERT_VALUES_UNEQUAL(result.GetStatus(), EStatus::SUCCESS);
-    Cerr << "Non-retryable error correctly aborted the query, status: "
-         << result.GetStatus() << Endl;
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expectedStatus, result.GetIssues().ToString());
+    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Full-text shard read failed");
+}
+
+Y_UNIT_TEST(FullTextReadResultStatusAbort) {
+    CheckFullTextReadResultError(Ydb::StatusIds::BAD_SESSION, EStatus::ABORTED);
+}
+
+Y_UNIT_TEST(FullTextPreservesPreconditionFailure) {
+    CheckFullTextReadResultError(Ydb::StatusIds::PRECONDITION_FAILED, EStatus::PRECONDITION_FAILED);
 }
 
 Y_UNIT_TEST_TWIN(FullTextReadResultStatusRetryL2, LimitRowsPerRequest) {

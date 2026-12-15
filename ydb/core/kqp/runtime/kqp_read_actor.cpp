@@ -1132,11 +1132,17 @@ public:
         auto replyError = [&](auto message, auto status) {
             NYql::TIssues issues;
             NYql::IssuesFromMessage(record.GetStatus().GetIssues(), issues);
-            // Preserve the reason so explicit-snapshot queries can fail without retrying the same lost snapshot.
             const auto issueCode = record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED
                 ? NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED : 0;
             return RuntimeError(message, status, issues, issueCode);
         };
+
+        // Sampling and follower recovery must not turn a failed precondition into a retryable error.
+        if (record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED) {
+            const bool readBackup = Settings->GetReadHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
+            return replyError(readBackup ? "Backup table read failed" : "Read precondition failed",
+                NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
+        }
 
         // Preserve schema errors so the session can invalidate a stale query plan.
         if (Settings->HasSampling() && record.GetStatus().GetCode() != Ydb::StatusIds::SCHEME_ERROR) {
@@ -1217,11 +1223,6 @@ public:
                 // Let the session invalidate cached query plans before retrying a schema change.
                 return replyError("Read schema error", NYql::NDqProto::StatusIds::SCHEME_ERROR);
             }
-            case Ydb::StatusIds::PRECONDITION_FAILED:
-                if (Settings->GetReadHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY) {
-                    return replyError("Backup table read failed", NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
-                }
-                [[fallthrough]];
             default: {
                 return replyError("Read request aborted", NYql::NDqProto::StatusIds::ABORTED);
             }

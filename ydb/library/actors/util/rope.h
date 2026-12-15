@@ -225,9 +225,9 @@ private:
             return *this;
         }
 
-        TIteratorImpl operator ++(int) const {
+        TIteratorImpl operator ++(int) {
             auto it(*this);
-            it.AdvanceToNextContiguousBlock();
+            ++*this;
             return it;
         }
 

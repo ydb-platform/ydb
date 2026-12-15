@@ -288,10 +288,11 @@ TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
             const THostIndex source = val.RequestFlush(destination);
             if (source != InvalidHostIndex) {
                 result.AddHint(source, destination, item->Key, item->Range);
-                const bool added =
-                    InflightFlushTransports[destination].AddRange(
-                        item->Key,
-                        item->Range);
+                auto& transports = InflightFlushTransports[destination];
+                if (!transports) {
+                    transports = std::make_unique<TInflightFlushTransportMap>();
+                }
+                const bool added = transports->AddRange(item->Key, item->Range);
                 Y_ABORT_UNLESS(added);
             }
         }
@@ -415,7 +416,11 @@ void TBlocksDirtyMap::FlushFinished(
     TVector<TBlockRange16> finishedRanges;
     auto finish = [&](TPBufferKey pBufferKey) -> TInflightInfo*
     {
-        auto transport = transports.ExtractRange(pBufferKey);
+        if (!transports) {
+            // A duplicate or an unknown response.
+            return nullptr;
+        }
+        auto transport = transports->ExtractRange(pBufferKey);
         if (!transport) {
             // A duplicate or an unknown response.
             return nullptr;
@@ -448,6 +453,10 @@ void TBlocksDirtyMap::FlushFinished(
         if (auto* inflight = finish(pBufferKey)) {
             inflight->FlushFailed(destination);
         }
+    }
+
+    if (transports && transports->Empty()) {
+        transports.reset();
     }
 
     for (const auto range: finishedRanges) {
@@ -676,10 +685,12 @@ ILockableRanges::TLockRangeHandle TBlocksDirtyMap::LockDDiskRange(
     // Checking that no record flushes to the DDisks over the range in which
     // the reading is being done.
     for (THostIndex host: mask) {
-        if (host >= InflightFlushTransports.size()) {
+        if (host >= InflightFlushTransports.size() ||
+            !InflightFlushTransports[host])
+        {
             continue;
         }
-        InflightFlushTransports[host].EnumerateOverlapping(
+        InflightFlushTransports[host]->EnumerateOverlapping(
             range,
             [](TInflightFlushTransportMap::TFindItem& item)
             {
@@ -1241,7 +1252,9 @@ bool TBlocksDirtyMap::HasOlderOverlap(
 
 size_t TBlocksDirtyMap::GetFlushTransportRegistryCountDebugOnly() const
 {
-    return InflightFlushTransports.size();
+    return CountIf(
+        InflightFlushTransports,
+        [](const auto& transports) { return transports != nullptr; });
 }
 
 bool TBlocksDirtyMap::HasInflightFlush(
@@ -1249,16 +1262,19 @@ bool TBlocksDirtyMap::HasInflightFlush(
     TBlockRange16 range) const
 {
     return host < InflightFlushTransports.size() &&
-           InflightFlushTransports[host].HasOverlaps(range);
+           InflightFlushTransports[host] &&
+           InflightFlushTransports[host]->HasOverlaps(range);
 }
 
 void TBlocksDirtyMap::OrphanFlushTransports()
 {
     for (THostIndex host = 0; host < InflightFlushTransports.size(); ++host) {
-        if (DesiredDDisks.Get(host) && !DisabledHosts.Get(host)) {
+        if (!InflightFlushTransports[host] ||
+            (DesiredDDisks.Get(host) && !DisabledHosts.Get(host)))
+        {
             continue;
         }
-        InflightFlushTransports[host].Enumerate(
+        InflightFlushTransports[host]->Enumerate(
             [](TInflightFlushTransportMap::TFindItem& item)
             {
                 item.Value.Orphaned = true;

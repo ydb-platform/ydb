@@ -15,12 +15,12 @@
 #include <library/cpp/threading/future/core/future.h>
 
 #include <util/datetime/base.h>
-#include <util/generic/deque.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/set.h>
 #include <util/generic/vector.h>
 
 #include <functional>
+#include <memory>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
@@ -322,8 +322,10 @@ private:
     // its flush progress. A record drops its request when the DDisk gets
     // disabled, but the DDisk may still apply that Sync. No other Sync over
     // the range is sent to the DDisk, and no range sync of the DDisk starts,
-    // until it completes.
-    TDeque<TInflightFlushTransportMap> InflightFlushTransports;
+    // until it completes. A DDisk has a registry only while it has pending
+    // Syncs.
+    TVector<std::unique_ptr<TInflightFlushTransportMap>>
+        InflightFlushTransports;
 
     std::function<void()> WorkQueued;
 

@@ -76,6 +76,7 @@ private:
     struct TSchemaBarrier {
         ESchemaBarrierPhase Phase = ESchemaBarrierPhase::Collecting;
         NKikimrReplication::TSchemaChange Schema;
+        std::optional<NKikimrReplication::TSchemaChange> PreviousSchema;
         THashSet<TWorkerId> ExpectedWorkers;
         THashSet<TWorkerId> ReportedWorkers;
         THashSet<TWorkerId> IndexMetadataWorkers;

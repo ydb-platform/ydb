@@ -1009,9 +1009,18 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
 
+            const auto plan = result.GetStats()->GetPlan();
+            UNIT_ASSERT(plan);
+            NJson::TJsonValue planJson;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(*plan, &planJson, true), *plan);
+            const auto hashFunctions = FindPlanNodes(planJson.GetMapSafe().at("Plan"), "HashFunc");
+            UNIT_ASSERT_VALUES_EQUAL_C(hashFunctions.size(), 2, *plan);
+            for (const auto& hashFunction : hashFunctions) {
+                UNIT_ASSERT_VALUES_EQUAL_C(hashFunction.GetStringSafe(), "HashV1", *plan);
+            }
+
             const auto ast = result.GetStats()->GetAst();
             UNIT_ASSERT(ast);
-            UNIT_ASSERT_C(TStringBuf(*ast).Contains("HashV1"), *ast);
             UNIT_ASSERT_C(TStringBuf(*ast).Contains("BlockHashJoinCore"), *ast);
         }
     }

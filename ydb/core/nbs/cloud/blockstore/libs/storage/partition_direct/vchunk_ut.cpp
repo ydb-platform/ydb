@@ -12,6 +12,7 @@
 #include <util/string/builder.h>
 
 #include <algorithm>
+#include <optional>
 
 using namespace NKikimr;
 using namespace NThreading;
@@ -2297,6 +2298,164 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 ddisks.GetMaxActiveSyncs(host),
                 "DDisk " << static_cast<ui32>(host));
         }
+    }
+
+    // A record is postponed by a DDisk range lock, as a data copier takes
+    // it, while the cleanup runs. The lock is released by a copier that no
+    // longer exists, and nothing else happens in the vchunk. The record must
+    // still be flushed.
+    Y_UNIT_TEST_F(ShouldFlushAfterDDiskRangeLockIsReleased, TBaseFixture)
+    {
+        Init();
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            3,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        const auto executor = DirectBlockGroup->GetExecutor();
+        DrainExecutor(executor);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        std::optional<TRangeLock> lock;
+        RunOnExecutor(
+            executor,
+            [&]() -> bool
+            {
+                auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
+                const auto hosts = THostMask::MakeAll(3);
+                dirtyMap.RegisterInflightWrite(MakeKey(100), range);
+                dirtyMap.WriteFinished(
+                    MakeKey(100),
+                    range,
+                    MakeAnsweredHosts(hosts, hosts));
+
+                lock.emplace(
+                    vchunk->MakeDDiskRangeLock(range, THostMask::MakeOne(0)));
+                lock->Arm();
+                InvokeScheduleCleaningUp(*vchunk);
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+
+        // The cleanup finds the record postponed by the lock.
+        RunScheduledTasks().GetValue(TDuration::Seconds(10));
+        DrainExecutor(executor);
+        UNIT_ASSERT(!WaitFlushRequests(1, TDuration::MilliSeconds(100)));
+
+        RunOnExecutor(
+            executor,
+            [&]() -> bool
+            {
+                lock.reset();
+                UNIT_ASSERT(IsMaintenanceArmed(*vchunk));
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+
+        for (int i = 0; i < 4; ++i) {
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            DrainExecutor(executor);
+        }
+        UNIT_ASSERT(WaitFlushRequests(3, TDuration::Seconds(1)));
+        SetFlushResult(TDBGFlushResponse{.Errors = {MakeError(S_OK)}}, true);
+        DrainExecutor(executor);
+
+        // Erase requests of the flushed record must finish before teardown.
+        for (int i = 0; i < 10; ++i) {
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            DrainExecutor(executor);
+            {
+                auto guard = TGuard(PromisesGuard);
+                if (ErasePromises.empty()) {
+                    break;
+                }
+            }
+            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+            DrainExecutor(executor);
+        }
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+    }
+
+    // Fewer records than a batch are restored from the PBuffers, and nothing
+    // else happens in the vchunk. The records must still be flushed.
+    Y_UNIT_TEST_F(ShouldFlushRestoredRecordsWithoutClientIo, TBaseFixture)
+    {
+        Init();
+
+        const auto key = MakeKey(100);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        DirectBlockGroup->RestoreDBGPBuffersHandler = [&](const auto&...)
+        {
+            TDBGRestoreResponse response{.Error = MakeError(S_OK)};
+            for (THostIndex host = 0; host < 3; ++host) {
+                response.Meta.push_back(
+                    {.PBufferKey = key, .Range = range, .HostIndex = host});
+            }
+            return NThreading::MakeFuture(std::move(response));
+        };
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            3,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        const auto executor = DirectBlockGroup->GetExecutor();
+        DrainExecutor(executor);
+
+        RunOnExecutor(
+            executor,
+            [&]() -> bool
+            {
+                UNIT_ASSERT(IsDirtyMapReady(*vchunk));
+                UNIT_ASSERT_VALUES_EQUAL(
+                    1,
+                    AccessBlocksDirtyMap(*vchunk).GetInflightCount());
+                UNIT_ASSERT(IsMaintenanceArmed(*vchunk));
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+
+        for (int i = 0; i < 4; ++i) {
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            DrainExecutor(executor);
+        }
+        UNIT_ASSERT(WaitFlushRequests(3, TDuration::Seconds(1)));
+        SetFlushResult(TDBGFlushResponse{.Errors = {MakeError(S_OK)}}, true);
+        DrainExecutor(executor);
+
+        // Erase requests of the flushed record must finish before teardown.
+        for (int i = 0; i < 10; ++i) {
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            DrainExecutor(executor);
+            {
+                auto guard = TGuard(PromisesGuard);
+                if (ErasePromises.empty()) {
+                    break;
+                }
+            }
+            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+            DrainExecutor(executor);
+        }
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
 
     // The dirty map has a record queued for erase, fewer than a batch. A config

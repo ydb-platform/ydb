@@ -162,6 +162,25 @@ struct TBaseFixture: public NUnitTest::TBaseFixture
     }
 
     // Must be invoked on the vchunk's executor thread.
+    static void InvokeScheduleCleaningUp(TVChunk& vchunk)
+    {
+        vchunk.ScheduleCleaningUp();
+    }
+
+    // Must be invoked on the vchunk's executor thread. Queued flush or erase
+    // work must be picked up by a scheduled cleanup or by the completion of a
+    // request in flight.
+    static bool IsMaintenanceArmed(TVChunk& vchunk)
+    {
+        const auto& dirtyMap = *vchunk.BlocksDirtyMap;
+        if (!dirtyMap.NeedFlush() && !dirtyMap.NeedErase()) {
+            return true;
+        }
+        return vchunk.CleaningUpScheduled || vchunk.InflightFlushesCount ||
+               vchunk.InflightWritesCount;
+    }
+
+    // Must be invoked on the vchunk's executor thread.
     static void InvokeUpdateDirtyMap(
         TVChunk& vchunk,
         const TDBGRestoreResponse& response)

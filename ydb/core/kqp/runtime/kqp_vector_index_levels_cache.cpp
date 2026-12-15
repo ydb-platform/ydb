@@ -174,20 +174,11 @@ void TVectorIndexLevelsCache::Put(const TPathId& tableId, const TString& seriali
         lastClusterId = clusterId;
     }
     if (!sorted) {
-        // Sort them
-        TVector<size_t> indexes;
-        indexes.reserve(data->BatchRows.Size());
-        for (size_t i = 0; i < data->BatchRows.Size(); i++) {
-            indexes.push_back(i);
-        }
-        std::sort(indexes.begin(), indexes.end(), [&](size_t a, size_t b) -> bool {
-            return data->BatchRows[a][0].AsValue<ui64>() < data->BatchRows[b][0].AsValue<ui64>();
-        });
-        TOwnedCellVecBatch sorted;
-        for (size_t i: indexes) {
-            sorted.Append(data->BatchRows[i]);
-        }
-        data->BatchRows = std::move(sorted);
+        // Reorder only row references; cell data stays in the original pool.
+        std::sort(data->BatchRows.begin(), data->BatchRows.end(),
+            [](TConstArrayRef<TCell> a, TConstArrayRef<TCell> b) {
+                return a[0].AsValue<ui64>() < b[0].AsValue<ui64>();
+            });
     }
 
     TWriteGuard guard(Lock_);

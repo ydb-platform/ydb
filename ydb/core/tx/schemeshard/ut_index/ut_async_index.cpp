@@ -6,6 +6,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
+#include <ydb/public/lib/value/value.h>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -144,6 +145,46 @@ Y_UNIT_TEST_SUITE(TAsyncIndexTests) {
         }
 
         return writtenToMainTable;
+    }
+
+    // The main-table key values stored in an index impl table: the impl table
+    // mirrors the main table's columns, so the rows it received from a copy
+    // snapshot are identified by the main-table keys they carry.
+    TVector<ui32> ReadImplKeys(TTestActorRuntime& runtime, const TString& implPath) {
+        auto tableDesc = DescribePath(runtime, TTestTxConfig::SchemeShard, implPath, true, false, true);
+        const auto& pathDesc = tableDesc.GetPathDescription();
+        const auto& table = pathDesc.GetTable();
+        TVector<ui32> keys;
+        for (const auto& partition : pathDesc.GetTablePartitions()) {
+            auto result = ReadTable(runtime, partition.GetDatashardId(), table.GetName(),
+                {table.GetKeyColumnNames().begin(), table.GetKeyColumnNames().end()}, {"key"});
+            const auto rows = NKikimr::NClient::TValue::Create(result)["Result"]["List"];
+            for (size_t i = 0; i < rows.Size(); ++i) {
+                keys.push_back(static_cast<ui32>(rows[i]["key"]));
+            }
+        }
+        return keys;
+    }
+
+    bool ContainsKeys(const TVector<ui32>& keys, const TVector<ui32>& expected) {
+        THashSet<ui32> got(keys.begin(), keys.end());
+        for (ui32 key : expected) {
+            if (!got.contains(key)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    TString JoinKeys(const TVector<ui32>& keys) {
+        TStringBuilder sb;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i) {
+                sb << ",";
+            }
+            sb << keys[i];
+        }
+        return std::move(sb);
     }
 
     enum ESplitOp {
@@ -556,6 +597,20 @@ Y_UNIT_TEST_SUITE(TAsyncIndexTests) {
 
         Prepare(runtime, "/MyRoot/Table", {1, 10, 100});
 
+        // Wait for the source index to collect the writes: the copy's
+        // snapshot must carry them into the copy's impl table, and the
+        // snapshot is taken when the copy starts.
+        int retries = 0;
+        while (++retries < 10) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            if (ContainsKeys(ReadImplKeys(runtime, "/MyRoot/Table/UserDefinedIndex/indexImplTable"), {1, 10, 100})) {
+                break;
+            }
+        }
+        UNIT_ASSERT_C(retries < 10,
+            "the source index never collected the uploaded rows"
+                << ": keys=" << JoinKeys(ReadImplKeys(runtime, "/MyRoot/Table/UserDefinedIndex/indexImplTable")));
+
         // Capture the proposals sent to the datashards during the copy: the
         // copy's CreateTable must carry the child index, and the impl-table
         // copy's transaction must carry AsyncIndexInfo (the datashards apply
@@ -619,21 +674,21 @@ Y_UNIT_TEST_SUITE(TAsyncIndexTests) {
         Prepare(runtime, "/MyRoot/Copy", {2, 20, 200});
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/Copy"), 6);
 
-        // Snapshot parity: the copy's impl table receives the source impl
-        // table's rows (the backfill is asynchronous and appears kicked by
-        // the first write to the copy - poll for it). A copy-table regression
-        // that omits the enrichments leaves it empty even after polling
-        // (implRows=0).
-        int retries = 0;
+        // Snapshot parity, by key: the copy's impl table must carry the rows
+        // the source index collected before the copy - main-table keys
+        // {1, 10, 100}. Later writes ({2, 20, 200}) may arrive independently.
+        // A copy-table regression that omits the enrichments leaves the
+        // copied impl table empty even after polling.
+        retries = 0;
         while (++retries < 10) {
             runtime.SimulateSleep(TDuration::Seconds(1));
-            if (CountRows(runtime, "/MyRoot/Copy/UserDefinedIndex/indexImplTable") == 3) {
+            if (ContainsKeys(ReadImplKeys(runtime, "/MyRoot/Copy/UserDefinedIndex/indexImplTable"), {1, 10, 100})) {
                 break;
             }
         }
         UNIT_ASSERT_C(retries < 10,
             "the copied impl table never received the snapshot rows"
-            << ": implRows=" << CountRows(runtime, "/MyRoot/Copy/UserDefinedIndex/indexImplTable"));
+                << ": keys=" << JoinKeys(ReadImplKeys(runtime, "/MyRoot/Copy/UserDefinedIndex/indexImplTable")));
 
         // TODO: writes to the copy must reach the copied index. The collected
         // writes are never applied to the copied impl tablet (implRows stays

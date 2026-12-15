@@ -5,6 +5,7 @@
 #include <google/protobuf/descriptor.h>
 #include <ydb/library/actors/core/event_load.h> // for TEventSerializedData
 #include <ydb/library/actors/core/event_pb.h> // for TRopeStream
+#include <util/generic/yexception.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -12,6 +13,8 @@ namespace {
 
 using namespace NKikimr;
 using namespace NSchemeShard;
+
+namespace pb = google::protobuf;
 
 TVector<TTableShardInfo> MakeShards(ui32 n, ui64 ownerId = 1) {
     TVector<TTableShardInfo> v;
@@ -228,6 +231,83 @@ TString ChainFragments(const NCopyTable::TShardProposal& proposal) {
         wire.append(TStringBuf(fragment.GetData(), fragment.GetSize()));
     }
     return wire;
+}
+
+// Field-content comparison for the checklist: scalar values by reflection,
+// messages by serialization, repeated fields element-wise. Only fields the
+// checklist actually populates reach the unhandled-type branches; a new
+// populated kind must be added there explicitly.
+bool FieldContentEqual(const pb::Message& a, const pb::Message& b, const pb::FieldDescriptor* f) {
+    const auto* ra = a.GetReflection();
+    const auto* rb = b.GetReflection();
+
+    if (f->is_repeated()) {
+        const int na = ra->FieldSize(a, f);
+        if (na != rb->FieldSize(b, f)) {
+            return false;
+        }
+        for (int i = 0; i < na; ++i) {
+            switch (f->type()) {
+                case pb::FieldDescriptor::TYPE_MESSAGE:
+                    if (ra->GetRepeatedMessage(a, f, i).SerializeAsString()
+                            != rb->GetRepeatedMessage(b, f, i).SerializeAsString()) {
+                        return false;
+                    }
+                    break;
+                case pb::FieldDescriptor::TYPE_STRING:
+                case pb::FieldDescriptor::TYPE_BYTES:
+                    if (ra->GetRepeatedString(a, f, i) != rb->GetRepeatedString(b, f, i)) {
+                        return false;
+                    }
+                    break;
+                case pb::FieldDescriptor::TYPE_UINT32:
+                    if (ra->GetRepeatedUInt32(a, f, i) != rb->GetRepeatedUInt32(b, f, i)) {
+                        return false;
+                    }
+                    break;
+                case pb::FieldDescriptor::TYPE_UINT64:
+                    if (ra->GetRepeatedUInt64(a, f, i) != rb->GetRepeatedUInt64(b, f, i)) {
+                        return false;
+                    }
+                    break;
+                default:
+                    ythrow yexception() << "unsupported repeated field type: " << f->type_name();
+            }
+        }
+        return true;
+    }
+
+    switch (f->type()) {
+        case pb::FieldDescriptor::TYPE_MESSAGE:
+            return ra->GetMessage(a, f).SerializeAsString() == rb->GetMessage(b, f).SerializeAsString();
+        case pb::FieldDescriptor::TYPE_STRING:
+        case pb::FieldDescriptor::TYPE_BYTES:
+            return ra->GetString(a, f) == rb->GetString(b, f);
+        case pb::FieldDescriptor::TYPE_BOOL:
+            return ra->GetBool(a, f) == rb->GetBool(b, f);
+        case pb::FieldDescriptor::TYPE_UINT32:
+            return ra->GetUInt32(a, f) == rb->GetUInt32(b, f);
+        case pb::FieldDescriptor::TYPE_UINT64:
+            return ra->GetUInt64(a, f) == rb->GetUInt64(b, f);
+        case pb::FieldDescriptor::TYPE_ENUM:
+            return ra->GetEnum(a, f)->number() == rb->GetEnum(b, f)->number();
+        default:
+            ythrow yexception() << "unsupported field type: " << f->type_name();
+    }
+}
+
+TString FieldDebugString(const pb::Message& msg, const pb::FieldDescriptor* f) {
+    const auto* r = msg.GetReflection();
+    if (f->is_repeated()) {
+        if (r->FieldSize(msg, f) == 0) {
+            return "<empty>";
+        }
+        return r->GetRepeatedMessage(msg, f, 0).ShortDebugString();
+    }
+    if (f->type() == pb::FieldDescriptor::TYPE_MESSAGE) {
+        return r->GetMessage(msg, f).ShortDebugString();
+    }
+    return r->GetString(msg, f);
 }
 
 // Read the wire bytes back from a chunked event form, chunk by chunk.
@@ -629,6 +709,13 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
             UNIT_ASSERT_C(wireHas,
                 "the dst CreateTable silently dropped the field "
                     << f->name());
+            // The builders pass the field through unchanged: the wire value
+            // must equal the cached description's value element-wise.
+            UNIT_ASSERT_C(FieldContentEqual(desc, createTable, f),
+                "the dst CreateTable changed the field "
+                    << f->name()
+                    << ": src=" << FieldDebugString(desc, f)
+                    << " wire=" << FieldDebugString(createTable, f));
         }
     }
 

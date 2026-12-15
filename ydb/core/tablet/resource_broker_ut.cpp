@@ -457,6 +457,49 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 0, 0, 0);
     }
 
+    Y_UNIT_TEST(QueuedManagedReservationCancelsBeforeAllocation) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto sender = runtime.AllocateEdgeActor();
+        auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        const auto broker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), counters));
+        runtime.RegisterService(MakeResourceBrokerID(), broker);
+        WaitForBootstrap(runtime);
+        size_t finishes = 0, queuedGrants = 0;
+        auto finish = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+            if (event->Sender == sender && event->Get()->TaskId == 2) {
+                UNIT_ASSERT(event->Get()->Cancel);
+                ++finishes;
+            }
+        });
+        auto allocated = runtime.AddObserver<TEvResourceBroker::TEvResourceAllocated>([&](const auto& event) {
+            if (event->GetRecipientRewrite() == sender && event->Get()->TaskId == 2) ++queuedGrants;
+        });
+        SubmitTask(runtime, broker, sender, 1, 400, 100, "scan", 5);
+        WaitForResourceAllocation(runtime, 1);
+        auto event = MakeHolder<TEvResourceBroker::TEvSubmitTask>(2, "queued-managed", TResourceValues{{400, 100}}, "scan", 5, nullptr);
+        auto reservation = event->MakeReservation(*runtime.GetActorSystem(0), sender);
+        const auto lease = *event->Task.OwnerLease;
+        runtime.Send(new IEventHandle(broker, sender, event.Release()));
+        GetInstantResourceBroker(runtime, broker, sender);
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 1, 1);
+        UNIT_ASSERT(!lease.expired());
+        UNIT_ASSERT_VALUES_EQUAL(finishes, 0u);
+        reservation = {};
+        runtime.WaitFor("accepted queued task cancelled", [&] { return finishes == 1; }, TDuration::Seconds(10));
+        GetInstantResourceBroker(runtime, broker, sender);
+        UNIT_ASSERT(lease.expired());
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 0, 1);
+        FinishTask(runtime, broker, sender, 1);
+        SubmitTask(runtime, broker, sender, 3, 400, 100, "scan", 5);
+        WaitForResourceAllocation(runtime, 3);
+        UNIT_ASSERT_VALUES_EQUAL(queuedGrants, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(finishes, 1u);
+        FinishTask(runtime, broker, sender, 3);
+        GetInstantResourceBroker(runtime, broker, sender);
+        CheckCounters(counters, "queue", "queue_scan", 0, 0, 2, 0, 0);
+    }
+
     Y_UNIT_TEST(ManagedReservationSurvivesClientDeathAndQueuedCancel) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);

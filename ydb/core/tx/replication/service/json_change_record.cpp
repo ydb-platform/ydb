@@ -10,6 +10,7 @@
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
+#include <ydb/library/aclib/user_context.h>
 #include <ydb/library/table_digest/aggregate.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>

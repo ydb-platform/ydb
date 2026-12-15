@@ -1379,6 +1379,22 @@ TExprNode::TPtr SqueezeJoinInputToDict(TExprNode::TPtr&& input, size_t width, co
 
 using TModifyKeysList = std::vector<std::tuple<TCoAtom, TCoAtom, ui32, const TTypeAnnotationNode*>>;
 
+const TTypeAnnotationNode* GetBlockHashShuffleKeyType(
+    const TTypeAnnotationNode* leftType,
+    const TTypeAnnotationNode* rightType,
+    const TTypeAnnotationNode* commonType,
+    TExprContext& ctx)
+{
+    const auto kind = commonType->GetKind();
+    if (kind == ETypeAnnotationKind::Optional || kind == ETypeAnnotationKind::Pg) {
+        return commonType;
+    }
+
+    // Block HashV1 includes optionality in the hash. Match the result type of a fallible StrictCast on both sides.
+    const auto castOptions = CastResult<true>(leftType, commonType) | CastResult<true>(rightType, commonType);
+    return castOptions & NUdf::ECastOptions::MayFail ? ctx.MakeType<TOptionalExprType>(commonType) : commonType;
+}
+
 template<bool LeftOrRight>
 TCoLambda PrepareJoinSide(
     TPositionHandle pos,
@@ -1615,7 +1631,10 @@ TExprBase DqBuildHashJoin(
             }
 
             if (commonType) {
-                if (!useBlockHashJoin) {
+                if (!useBlockHashJoin || !IsSameAnnotation(*keyType1, *keyType2)) {
+                    if (useBlockHashJoin) {
+                        commonType = GetBlockHashShuffleKeyType(keyType1, keyType2, commonType, ctx);
+                    }
                     if (!IsSameAnnotation(*keyType1, *commonType)) {
                         TString rename = (TString("_yql_dq_key_left_") + ToString(i));
                         leftColumnRemap[leftJoinKeys[i].StringValue()] = rename;
@@ -1686,7 +1705,7 @@ TExprBase DqBuildHashJoin(
         bool canPushRightLambdaToStage = false;
 
         if (!remapLeft.empty()) {
-            auto lambda = PrepareJoinSide<true>(connLeft.Pos(), leftNames, leftJoinKeys, remapLeft, filter || rightKind, joinKeys, ctx);
+            auto lambda = PrepareJoinSide<true>(connLeft.Pos(), leftNames, leftJoinKeys, remapLeft, !useBlockHashJoin && (filter || rightKind), joinKeys, ctx);
             if (!IsDqDependsOnStageOutput(join.RightInput(), connLeft.Output().Stage(), FromString<ui32>(connLeft.Output().Index().Value()))) {
                 remaps.emplace_back(connLeft, std::move(lambda));
                 canPushLeftLambdaToStage = true;
@@ -1696,7 +1715,7 @@ TExprBase DqBuildHashJoin(
         }
 
         if (!remapRight.empty()) {
-            auto lambda = PrepareJoinSide<false>(connRight.Pos(), rightNames, rightJoinKeys, remapRight, filter || leftKind, joinKeys, ctx);
+            auto lambda = PrepareJoinSide<false>(connRight.Pos(), rightNames, rightJoinKeys, remapRight, !useBlockHashJoin && (filter || leftKind), joinKeys, ctx);
             if (!IsDqDependsOnStageOutput(join.RightInput(), connLeft.Output().Stage(), FromString<ui32>(connLeft.Output().Index().Value()))) {
                 remaps.emplace_back(connRight, std::move(lambda));
                 canPushRightLambdaToStage = true;

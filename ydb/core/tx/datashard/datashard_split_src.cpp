@@ -437,9 +437,13 @@ public:
 
         Y_ENSURE(Self->State == TShardState::SplitSrcMakeSnapshot, "Datashard in unexpected state " << DatashardStateName(Self->State));
 
-        txc.Env.ClearSnapshot(*SnapContext);
-
         NIceDb::TNiceDb db(txc.DB);
+        ui64 uploadGeneration = 0;
+        if (!Self->SysGetUi64(db, Schema::Sys_IndexBuildUploadGeneration, uploadGeneration)) {
+            return false;
+        }
+
+        txc.Env.ClearSnapshot(*SnapContext);
 
         ui64 sourceOffsetsBytes = 0;
         for (const auto& kv : Self->ReplicatedTables) {
@@ -458,6 +462,11 @@ public:
             TAutoPtr<NKikimrTxDataShard::TEvSplitTransferSnapshot> snapshot = new NKikimrTxDataShard::TEvSplitTransferSnapshot;
             snapshot->SetSrcTabletId(Self->TabletID());
             snapshot->SetOperationCookie(opId);
+            if (uploadGeneration) {
+                auto* fence = snapshot->MutableIndexBuildUploadFence();
+                fence->SetSchemeShardId(Self->GetCurrentSchemeShardId());
+                fence->SetGeneration(uploadGeneration);
+            }
 
             // Fill user table scheme
             Y_ENSURE(Self->TableInfos.size() == 1, "Support for more than 1 user table in a datashard is not implemented here");

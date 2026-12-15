@@ -50,7 +50,7 @@ public:
         const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
         const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
-            ? ToString(TopicId)
+            ? TopicName + "+" + ToString(TopicId)
             : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
@@ -361,7 +361,7 @@ private:
     const ui64 IdTxStep;
     const ui64 OwnerId;
 
-    // The key the mapping rows are written with: TopicId when set, TopicName otherwise.
+    // The key the mapping rows are written with: the composite topic ID or the legacy topic name.
     TString TopicKey;
     bool LegacyKeySelectEnabled = false;
     ESelectPhase SelectPhase = ESelectPhase::Primary;

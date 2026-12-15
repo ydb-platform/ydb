@@ -260,62 +260,6 @@ class TestColumnExpressionsBase(TestAsyncReplicationBase):
                 cluster.query(f"ALTER TABLE `{table}` DROP COLUMN value")
 
 
-class TestColumnExpressionBackups(TestColumnExpressionsBase):
-    @classmethod
-    def get_extra_feature_flags(cls):
-        return super().get_extra_feature_flags() + ["enable_fs_backups"]
-
-    def round_trip_s3_backup(self, cluster, source_path, restored_path):
-        bucket = f"expression-backup-{self.hash_short}"
-        s3 = boto3.client(
-            "s3", endpoint_url=os.environ["S3_ENDPOINT"],
-            aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1",
-        )
-        s3.create_bucket(Bucket=bucket)
-
-        self.run_s3_operation(cluster, "export", bucket, source_path, "table")
-        data = s3.get_object(Bucket=bucket, Key="table/data_00.csv")["Body"].read().decode()
-        self.run_s3_operation(cluster, "import", bucket, "table", restored_path)
-        return data
-
-    def round_trip_nfs_backup(self, cluster, source_path, restored_path, tmp_path):
-        for operation, item in [
-            ("export", f"source={source_path},destination=table"),
-            ("import", f"source=table,destination={restored_path}"),
-        ]:
-            result = json.loads(self.run_cli(
-                cluster, operation, "nfs", "--fs-path", str(tmp_path),
-                "--item", item, "--format", "proto-json-base64",
-            ))
-            self.wait_for_operation(cluster, result["id"])
-
-        return (tmp_path / "table" / "data_00.csv").read_text()
-
-    @pytest.mark.parametrize("expressions", ["d", "s", "v", "dvs"])
-    @pytest.mark.parametrize("backend", ["s3", "nfs"])
-    def test_backup_column_expressions(self, expressions, backend, tmp_path):
-        cluster = self.clusters[0]
-        database = self.get_database()
-        query = Query.create(database, self.get_endpoint(cluster))
-        table = f"expressions_{self.hash_short}"
-        restored = f"{table}_restored"
-        self.create_table_with_expressions(query, table, expressions)
-
-        source_path = f"{database}/{table}"
-        restored_path = f"{database}/{restored}"
-        if backend == "s3":
-            data = self.round_trip_s3_backup(cluster, source_path, restored_path)
-        else:
-            data = self.round_trip_nfs_backup(cluster, source_path, restored_path, tmp_path)
-
-        physical = [name for name in expressions if name != "v"]
-        assert [tuple(map(int, row.split(","))) for row in data.splitlines()] == self.select_rows(query, table, physical)
-        assert self.select_rows(query, restored, expressions) == self.select_rows(query, table, expressions)
-
-        query.query(f"INSERT INTO `{restored}` (key, value) VALUES (3, 9)")
-        self.check_new_row(query, restored, expressions)
-
-
 class TestAsyncReplicationSchemaChanges(TestAsyncReplicationBase):
     @classmethod
     def get_extra_feature_flags(cls):
@@ -459,6 +403,62 @@ class TestAsyncReplicationSerial(TestAsyncReplicationBase):
         assert len(new_ids) == 1, f"Unexpected number of inserted rows: {new_ids}"
         assert new_ids[0] > max(source_ids()), \
             f"The destination sequence was not advanced: {new_ids[0]} <= {max(source_ids())}"
+
+
+class TestColumnExpressionBackups(TestColumnExpressionsBase):
+    @classmethod
+    def get_extra_feature_flags(cls):
+        return super().get_extra_feature_flags() + ["enable_fs_backups"]
+
+    def round_trip_s3_backup(self, cluster, source_path, restored_path):
+        bucket = f"expression-backup-{self.hash_short}"
+        s3 = boto3.client(
+            "s3", endpoint_url=os.environ["S3_ENDPOINT"],
+            aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1",
+        )
+        s3.create_bucket(Bucket=bucket)
+
+        self.run_s3_operation(cluster, "export", bucket, source_path, "table")
+        data = s3.get_object(Bucket=bucket, Key="table/data_00.csv")["Body"].read().decode()
+        self.run_s3_operation(cluster, "import", bucket, "table", restored_path)
+        return data
+
+    def round_trip_nfs_backup(self, cluster, source_path, restored_path, tmp_path):
+        for operation, item in [
+            ("export", f"source={source_path},destination=table"),
+            ("import", f"source=table,destination={restored_path}"),
+        ]:
+            result = json.loads(self.run_cli(
+                cluster, operation, "nfs", "--fs-path", str(tmp_path),
+                "--item", item, "--format", "proto-json-base64",
+            ))
+            self.wait_for_operation(cluster, result["id"])
+
+        return (tmp_path / "table" / "data_00.csv").read_text()
+
+    @pytest.mark.parametrize("expressions", ["d", "s", "v", "dvs"])
+    @pytest.mark.parametrize("backend", ["s3", "nfs"])
+    def test_backup_column_expressions(self, expressions, backend, tmp_path):
+        cluster = self.clusters[0]
+        database = self.get_database()
+        query = Query.create(database, self.get_endpoint(cluster))
+        table = f"expressions_{self.hash_short}"
+        restored = f"{table}_restored"
+        self.create_table_with_expressions(query, table, expressions)
+
+        source_path = f"{database}/{table}"
+        restored_path = f"{database}/{restored}"
+        if backend == "s3":
+            data = self.round_trip_s3_backup(cluster, source_path, restored_path)
+        else:
+            data = self.round_trip_nfs_backup(cluster, source_path, restored_path, tmp_path)
+
+        physical = [name for name in expressions if name != "v"]
+        assert [tuple(map(int, row.split(","))) for row in data.splitlines()] == self.select_rows(query, table, physical)
+        assert self.select_rows(query, restored, expressions) == self.select_rows(query, table, expressions)
+
+        query.query(f"INSERT INTO `{restored}` (key, value) VALUES (3, 9)")
+        self.check_new_row(query, restored, expressions)
 
 
 class TestAsyncReplicationFulltextRowId(TestAsyncReplicationBase):

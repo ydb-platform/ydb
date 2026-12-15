@@ -4,6 +4,6 @@
 
 namespace NKikimr {
 
-    TIntrusivePtr<IServiceInitializer> CreateConveyorServiceInitializer(const TServiceInitializerContext& context);
+TIntrusivePtr<IServiceInitializer> CreateConveyorServiceInitializer(const TServiceInitializerContext& context);
 
 } // namespace NKikimr

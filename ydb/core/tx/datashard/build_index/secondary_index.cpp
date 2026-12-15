@@ -567,6 +567,9 @@ public:
         WriteBuf.TrackBufferBytes(bufferBytes);
         QueuedResultBytesCounter = counters->GetCounter("QueuedResultBytes");
 
+        // Counts evaluation, accepted result and ack messages; it is not an in-flight gauge.
+        // QueuedResultBytes covers only undrained serialized results held by this scan.
+        // UploadBufferBytes covers ReadBuf/WriteBuf payloads, excluding uploader/protobuf copies.
         GeneratedWorkerMessages = counters->GetCounter("WorkerMessages", true);
         this->Become(&TGeneratedColumnScan::StateGenerated);
         GeneratedWorkerId = this->Register(GeneratedWorker.Release(), TMailboxType::HTSwap, AppData()->BatchPoolId);
@@ -628,7 +631,7 @@ private:
             GeneratedInput = MakeHolder<TEvGeneratedColumn::TEvEvaluateBatch>();
             GeneratedInput->Reservation = UploadReservation;
         }
-        GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec(cells), bytes});
+        GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec::Serialize(cells), bytes});
         GeneratedInputBytes += bytes;
         if (!GeneratedBatchInFlight && (GeneratedInputBytes == limit
             || GeneratedInput->Rows.size() >= GeneratedConfig.GetMaxEvaluationBatchRows()))

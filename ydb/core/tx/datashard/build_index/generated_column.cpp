@@ -15,6 +15,37 @@
 #include <util/string/builder.h>
 
 namespace NKikimr::NDataShard {
+// Payload budget, excluding container/allocator metadata and actor/runtime overhead.
+// Keep every intermediate sum/product checked: configuration fields are uint64.
+bool TryCalculateGeneratedColumnReservation(ui64 bytecode, ui64 program, ui64 input,
+    ui64 result, ui64 upload, ui64& memory)
+{
+    const auto add = [](ui64 a, ui64 b, ui64& sum) {
+        if (b > Max<ui64>() - a) {
+            return false;
+        }
+        sum = a + b;
+        return true;
+    };
+    const auto multiply = [](ui64 bytes, ui64 count, ui64& product) {
+        if (bytes > Max<ui64>() / count) {
+            return false;
+        }
+        product = bytes * count;
+        return true;
+    };
+    ui64 inputAndLookahead, resultAndPending, uploadWithOvershoot, buffersAndRequest;
+    return multiply(input, 2, inputAndLookahead)
+        && multiply(result, 2, resultAndPending)
+        && add(upload, result, uploadWithOvershoot)
+        // Two upload buffers plus one serialized request, each including a full extra result row.
+        && multiply(uploadWithOvershoot, 3, buffersAndRequest)
+        && add(bytecode, program, memory)
+        && add(memory, inputAndLookahead, memory)
+        && add(memory, resultAndPending, memory)
+        && add(memory, buffersAndRequest, memory);
+}
+
 namespace {
 
 using NResourceBroker::MakeResourceBrokerID;
@@ -72,20 +103,11 @@ public:
             return FailReady("Generated column program exceeds the configured byte limit");
         }
 
-        const ui64 input = Config.GetMaxEvaluationBatchBytes();
-        const ui64 result = Config.GetMaxResultBatchBytes();
-        // The worker can hold an input batch while the scan retains a lookahead row.
-        // Reserve for a result chunk and a pending value, both upload buffers, and
-        // the uploader's serialized request. Each upload buffer can cross its
-        // byte limit by a full result row.
-        ui64 memory = Bytecode.size();
-        for (ui64 bytes : {Config.GetProgramMemoryLimitBytes(), input, input, result, result,
-                           UploadBatchBytes, result, UploadBatchBytes, result, UploadBatchBytes, result})
+        ui64 memory;
+        if (!TryCalculateGeneratedColumnReservation(Bytecode.size(), Config.GetProgramMemoryLimitBytes(),
+            Config.GetMaxEvaluationBatchBytes(), Config.GetMaxResultBatchBytes(), UploadBatchBytes, memory))
         {
-            if (bytes > Max<ui64>() - memory) {
-                return FailReady("Generated column memory reservation overflows");
-            }
-            memory += bytes;
+            return FailReady("Generated column memory reservation overflows");
         }
 
         auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(ReservationTaskId,
@@ -185,8 +207,9 @@ private:
 
     TString Evaluate(const TEvGeneratedColumn::TInputRow& input) {
         const auto key = input.Key.GetCells();
-        const auto row = input.Cells.GetCells();
-        Y_DEFER { InputCells.clear(); };
+        Y_DEFER { InputCells.clear(); RowCells.clear(); };
+        Y_ENSURE(TSerializedCellVec::TryParseCells(input.Cells, RowCells));
+        const TConstArrayRef<TCell> row = RowCells;
         for (const auto& column : InputColumns) {
             InputCells.push_back((column.Key ? key : row)[column.Position]);
         }
@@ -198,7 +221,7 @@ private:
         auto& row = Batch->Rows[NextRow];
         if (PendingValue.empty()) {
             PendingValue = Evaluate(row);
-            row.Cells = {};
+            TString().swap(row.Cells);
         }
         const auto rowBytes = row.Key.GetBuffer().size() + PendingValue.size();
         Y_ENSURE(rowBytes <= limit, "Generated column result exceeds the backfill result limit of " << limit << " bytes");
@@ -258,6 +281,7 @@ private:
     TActorId Owner;
     TVector<TInputColumn> InputColumns;
     TVector<TCell> InputCells;
+    TVector<TCell> RowCells;
     TVector<NGeneratedColumns::TRowColumn> InputSchema;
     NGeneratedColumns::TRowColumn OutputSchema;
     TString Bytecode;

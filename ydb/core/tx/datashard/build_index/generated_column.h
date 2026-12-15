@@ -15,6 +15,10 @@ namespace NKikimr::NDataShard {
 
 struct TUserTable;
 
+// Returns false if any reservation component or total overflows.
+bool TryCalculateGeneratedColumnReservation(ui64 bytecode, ui64 program, ui64 input,
+    ui64 result, ui64 upload, ui64& memory);
+
 struct TEvGeneratedColumn {
     enum EEv {
         EvReady = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 32,
@@ -32,7 +36,8 @@ struct TEvGeneratedColumn {
 
     struct TInputRow {
         TSerializedCellVec Key;
-        TSerializedCellVec Cells;
+        // Decode into one worker scratch vector, avoiding a TCell array per queued row.
+        TString Cells;
         ui64 ReadBytes = 0;
     };
 

@@ -793,7 +793,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         auto observeEvaluations = runtime.AddObserver<TGeneratedEvents::TEvEvaluateBatch>([&](const auto& event) {
             ui64 bytes = 0;
             for (const auto& row : event->Get()->Rows) {
-                bytes += row.Key.GetBuffer().size() + row.Cells.GetBuffer().size();
+                bytes += row.Key.GetBuffer().size() + row.Cells.size();
             }
             UNIT_ASSERT_LE(bytes, config.GetMaxEvaluationBatchBytes());
             evaluations.push_back(event->Get()->Rows.size());
@@ -965,6 +965,25 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(outputs, (TVector<size_t>{rowCount}));
+    }
+
+    Y_UNIT_TEST(GeneratedReservationArithmetic) {
+        ui64 memory = 0;
+        const NKikimrConfig::TGeneratedColumnBuildConfig config;
+        const auto calculate = [&](ui64 bytecode, ui64 program, ui64 input, ui64 result, ui64 upload) {
+            return NDataShard::TryCalculateGeneratedColumnReservation(bytecode, program, input, result, upload, memory);
+        };
+        UNIT_ASSERT(calculate(17, config.GetProgramMemoryLimitBytes(), config.GetMaxEvaluationBatchBytes(),
+            config.GetMaxResultBatchBytes(), 8ULL << 20));
+        UNIT_ASSERT_VALUES_EQUAL(memory, (280ULL << 20) + 17);
+        UNIT_ASSERT(calculate(Max<ui64>(), 0, 0, 0, 0));
+        UNIT_ASSERT_VALUES_EQUAL(memory, Max<ui64>());
+        UNIT_ASSERT(!calculate(Max<ui64>(), 1, 0, 0, 0));
+        UNIT_ASSERT(!calculate(0, 0, Max<ui64>() / 2 + 1, 0, 0));
+        UNIT_ASSERT(!calculate(0, 0, 0, Max<ui64>() / 2 + 1, 0));
+        UNIT_ASSERT(!calculate(0, 0, 0, 1, Max<ui64>()));
+        UNIT_ASSERT(!calculate(0, 0, 0, 0, Max<ui64>() / 3 + 1));
+        UNIT_ASSERT(!calculate(0, Max<ui64>(), 1, 0, 0));
     }
 
     Y_UNIT_TEST(GeneratedBuildFailsWhenReservationExceedsBrokerLimit) {
@@ -1281,8 +1300,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             dependencies.push_back(TStringBuilder() << "c" << (63 - i));
         }
         dependencies.insert(dependencies.begin() + 17, "key");
+        auto nullableCells = cells;
+        nullableCells[32] = TCell();
         for (ui32 key = 1; key <= 6; ++key) {
-            UploadRow(runtime, table, 0, {FindColumn(table, "key")->GetId()}, ids, {TCell::Make(key)}, cells);
+            UploadRow(runtime, table, 0, {FindColumn(table, "key")->GetId()}, ids, {TCell::Make(key)},
+                key % 2 ? cells : nullableCells);
         }
         const auto program = [&] {
             NMiniKQL::TScopedAlloc alloc(__LOCATION__);
@@ -1324,12 +1346,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto rows = NClient::TValue::Create(data)["Result"]["List"];
         UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 6);
         for (ui32 key = 1; key <= 6; ++key) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[key - 1]["key"]), key);
+            if (key % 2 == 0) {
+                UNIT_ASSERT(rows[key - 1]["g"].IsNull());
+                continue;
+            }
             ui32 expected = 0;
             for (size_t i = 0; i < dependencies.size(); ++i) {
                 const ui32 value = dependencies[i] == "key" ? key : 64 - (i < 17 ? i : i - 1);
                 expected += (i + 1) * value;
             }
-            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[key - 1]["key"]), key);
             UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[key - 1]["g"]), expected);
         }
     }
@@ -1385,10 +1411,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                         ui64 bytes = 0;
                         for (const auto& row : event->Get()->Rows) {
                             UNIT_ASSERT_VALUES_EQUAL(row.Key.GetBuffer().size(), 10);
-                            UNIT_ASSERT_VALUES_EQUAL(row.Cells.GetBuffer().size(), expectedBytes - 10);
+                            UNIT_ASSERT_VALUES_EQUAL(row.Cells.size(), expectedBytes - 10);
                             UNIT_ASSERT_VALUES_EQUAL(row.ReadBytes, expectedBytes);
                             keys.push_back(row.Key.GetCells().front().template AsValue<ui32>());
-                            bytes += row.Key.GetBuffer().size() + row.Cells.GetBuffer().size();
+                            bytes += row.Key.GetBuffer().size() + row.Cells.size();
                         }
                         UNIT_ASSERT_LE(bytes, limit);
                         batches.push_back(keys);

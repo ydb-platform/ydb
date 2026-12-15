@@ -166,6 +166,7 @@ public:
     }
 
     THolder<NKqp::TEvKqp::TEvQueryRequest> MakeSelectQueryRequest(const NActors::TActorContext& ctx) {
+        SelectedPartitionId.reset();
         PartitionId_.reset();
         SeqNo_.reset();
         CreateTime = 0;
@@ -184,7 +185,7 @@ public:
     // if the current transaction has already read the same partition binding
     // under the primary key. Otherwise, an UPSERT is required.
     bool CanUpdateAccessTimeOnly(ui32 partitionId) const {
-        return !TxId.empty() && SelectPhase == ESelectPhase::Primary && PartitionId_ == partitionId;
+        return !TxId.empty() && SelectPhase == ESelectPhase::Primary && SelectedPartitionId == partitionId;
     }
 
     void SendLegacyKeySelectRequest(const TActorContext& ctx) {
@@ -222,6 +223,7 @@ public:
             }
         }
 
+        SelectedPartitionId = PartitionId_;
         if (NeedLegacyKeySelect()) {
             // The final CreateTime is defined after the fallback select.
             return true;
@@ -379,6 +381,8 @@ private:
     ui64 AccessTime = 0;
 
     std::optional<ui32> PartitionId_;
+    // Keep the SELECT result separate from a row imported from another table.
+    std::optional<ui32> SelectedPartitionId;
     std::optional<ui64> SeqNo_;
 };
 

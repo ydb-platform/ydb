@@ -251,14 +251,11 @@ protected:
             Partition = Chooser->GetPartition(TableHelper.PartitionId().value());
         }
         if (MigrationEnabled && !sharedTableAlreadyRead) {
-            // A shared-only writer may have moved the producer to a child already.
-            // Read T0 before choosing a child, keeping both transactions open.
-            if (!Partition) {
-                TThis::Become(&TThis::StateSharedCreateSession);
-                SharedTableHelper->SendCreateSessionRequest(ctx);
-                return;
-            }
-            SharedTableHelper->ImportRow(TableHelper);
+            // Read T0 even for a local hit: restoring a missing shared row must
+            // conflict with a concurrent writer moving the binding after a split.
+            TThis::Become(&TThis::StateSharedCreateSession);
+            SharedTableHelper->SendCreateSessionRequest(ctx);
+            return;
         }
         SeqNo = TableHelper.SeqNo();
 

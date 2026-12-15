@@ -57,7 +57,7 @@ using TAsyncReplicationFeeds = std::optional<std::vector<TAsyncReplicationFeedMe
 struct TIndexMetadata {
     TString ExportPrefix;
     TString ImplTablePrefix;
-    TAsyncReplicationFeeds AsyncReplicationFeeds;
+    TAsyncReplicationFeeds AsyncReplicationFeeds = std::nullopt;
 };
 
 struct TRateLimiterResourceMetadata {

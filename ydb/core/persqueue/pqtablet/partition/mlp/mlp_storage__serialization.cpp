@@ -860,9 +860,18 @@ bool TStorage::TBatch::SerializeTo(NKikimrPQ::TMLPStorageWAL& wal) {
         }
         wal.SetAddedToDLQMessages(std::move(serializer.Buffer));
     }
+    // A message added, moved to the slow zone and deleted in this batch never existed in the previous
+    // snapshot. Replay would abort: the move is not in AddedMessages, and the deletion is not in the slow zone.
+    auto transientNewOffset = [&](ui64 offset) {
+        return FirstNewMessage && offset >= *FirstNewMessage && !Storage->GetMessage(offset).first;
+    };
+
     {
         ui64 lastOffset = 0;
         for (auto offset : MovedToSlowZone) {
+            if (transientNewOffset(offset)) {
+                continue;
+            }
             wal.AddMovedToSlowZone(offset - lastOffset);
             lastOffset = offset;
         }
@@ -872,6 +881,9 @@ bool TStorage::TBatch::SerializeTo(NKikimrPQ::TMLPStorageWAL& wal) {
         ui64 lastOffset = 0;
         std::sort(DeletedFromSlowZone.begin(), DeletedFromSlowZone.end());
         for (auto offset : DeletedFromSlowZone) {
+            if (transientNewOffset(offset)) {
+                continue;
+            }
             if (offset >= Storage->SlowMessages.begin()->first) {
                 wal.AddDeletedFromSlowZone(offset - lastOffset);
                 lastOffset = offset;

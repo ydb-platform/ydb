@@ -805,6 +805,14 @@ public:
             return;
         }
 
+        // A warming node takes no new client sessions, so the client creates one on another node. Only network
+        // clients (gRPC, viewer) set the client address; internal callers keep creating sessions here.
+        if (!WarmupGateOpen && !event.GetClientAddress().empty()) {
+            ReplyProcessError(Ydb::StatusIds::UNAVAILABLE,
+                "Node is warming up the compile cache, retry shortly", requestId);
+            return;
+        }
+
         auto responseEv = MakeHolder<TEvKqp::TEvCreateSessionResponse>();
         // If we create many sessions per second, it might be ok to check and close
         // several idle sessions
@@ -869,9 +877,12 @@ public:
         span.Attribute("db.operation.name", FallbackQueryTraceName(queryType, queryAction));
         ev->TraceId = span.GetTraceId();
         // Hold external client queries until warmup finishes; warmup's own traffic (PREPARE compilations, internal calls, the Metadata-system-user sysview fetch) must pass or it self-deadlocks.
+        // Only queries that would run here are held: a session missing from this node is either lost in a restart (BAD_SESSION below) or owned by another node (forwarded below).
         if (!WarmupGateOpen && !ev->Get()->GetIsWarmupCompilation() && !ev->Get()->IsInternalCall()) {
             const auto& userToken = ev->Get()->GetUserToken();
-            if (!userToken || !userToken->IsSystemUser()) {
+            const TString& sessionId = ev->Get()->GetSessionId();
+            const bool runsHere = sessionId.empty() || LocalSessions->FindPtr(sessionId);
+            if (runsHere && (!userToken || !userToken->IsSystemUser())) {
                 ReplyProcessError(Ydb::StatusIds::UNAVAILABLE,
                     "Node is warming up the compile cache, retry shortly", requestId);
                 return;

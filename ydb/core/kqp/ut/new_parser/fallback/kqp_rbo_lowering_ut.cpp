@@ -19,6 +19,7 @@ struct TFixture : NTests::TIdTestContext {
     TVector<NNewYql::TWriteIndexMetadata> WriteIndexes;
     bool ComplexWriteIndexes = false;
     bool NeedsWritePrecompute = false;
+    bool SequenceKey = false;
     NNewYql::TRboWriteSettings WriteSettings;
 
     TIntrusivePtr<TOpRoot> Run(const TString& sql, bool orderedColumns = false) {
@@ -29,6 +30,8 @@ struct TFixture : NTests::TIdTestContext {
         table->Path = "/Root/t";
         table->Columns = {{"id", 1, "Int64", true}, {"value", 2, "String", false}, {"a", 3, "Int32", true}};
         table->KeyColumns = {"id"};
+        table->Columns[0].HasDefault = SequenceKey;
+        table->Columns[0].HasSequenceDefault = SequenceKey;
         table->WriteIndexes = WriteIndexes;
         table->HasWriteIndexes = !WriteIndexes.empty();
         table->HasComplexWriteIndexes = ComplexWriteIndexes;
@@ -88,6 +91,37 @@ struct TFixture : NTests::TIdTestContext {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
+    Y_UNIT_TEST(SequenceDefaultsAreWriteOperators) {
+        TFixture f;
+        f.SequenceKey = true;
+        auto root = f.Run("INSERT INTO t (a) SELECT a FROM t WHERE a > 0 RETURNING id;");
+        auto* sequencer = static_cast<TOpSequencer*>(f.Find(*root, EOperator::Sequencer).at(0));
+        const auto& generated = sequencer->GetGeneratedColumns().Items();
+        UNIT_ASSERT_VALUES_EQUAL(generated.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(generated[0].second, "id");
+        UNIT_ASSERT(!sequencer->GetInputColumns().Unordered().Contains(generated[0].first));
+        auto* effect = static_cast<TOpTableEffect*>(f.Find(*root, EOperator::TableEffect).at(0));
+        UNIT_ASSERT(effect->GetInput() == sequencer);
+        UNIT_ASSERT(effect->GetColumns().Unordered().Contains(generated[0].first));
+        UNIT_ASSERT_VALUES_EQUAL(f.Find(*root, EOperator::Filter).size(), 1);
+        // Lowering the same annotation again must not consume its generated columns.
+        root = f.Lower();
+        UNIT_ASSERT_VALUES_EQUAL(f.Find(*root, EOperator::Sequencer).size(), 1);
+        root = f.Run("INSERT INTO t (id, a) VALUES (10, 2);");
+        UNIT_ASSERT(f.Find(*root, EOperator::Sequencer).empty());
+    }
+
+    Y_UNIT_TEST(SequenceDefaultsKeepUnsupportedWriteModesExplicit) {
+        TFixture f;
+        f.SequenceKey = true;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run("INSERT OR REVERT INTO t (a) VALUES (2);"),
+            TNewYqlParserFallback, "sequenced INSERT OR REVERT");
+        for (const TString mode : {"UPSERT", "REPLACE"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run(mode + " INTO t (a) VALUES (2);"),
+                TNewYqlParserFallback, "omitted default key expressions");
+        }
+    }
+
     Y_UNIT_TEST(EquivalentDerivedQueriesShareOnlyDeterministicProducers) {
         for (const auto& [right, expectedReads] : TVector<std::pair<TString, size_t>>{
                 {"SELECT SUM(id) AS s FROM t WHERE a > 0", 1},

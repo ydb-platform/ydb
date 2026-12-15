@@ -56,7 +56,8 @@ NNewYql::TTableMetadataPtr MakeNativeTableMetadata(
         }
         const bool hasDefault = column.DefaultKind != NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_UNSPECIFIED
             || bool(column.DefaultExpression);
-        snapshot->Columns.push_back({column.Name, column.Id, NYql::FormatType(type), column.NotNull, hasDefault});
+        snapshot->Columns.push_back({column.Name, column.Id, NYql::FormatType(type), column.NotNull, hasDefault,
+            false, column.IsDefaultFromSequence()});
         snapshot->HasDefaults |= hasDefault;
         snapshot->HasGeneratedColumns |= bool(column.DefaultExpression);
     };

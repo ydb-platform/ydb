@@ -237,6 +237,20 @@ public:
         const bool searched = !write.Input && write.Rows.empty();
         const auto input = LowerWriteInput(write, searched);
         auto values = BuildWriteValues(write, metadata, searched, input);
+        if (const auto* sequences = Annotations.WriteSequences.FindPtr(&write)) {
+            TOrderedIUs<TString> generated;
+            for (const auto& name : *sequences) {
+                generated.Append(Props.InfoUnitRegistry.Add(TInfoUnit("", name)), name);
+            }
+            // Allocate once per final input row, using the existing sequencing
+            // barrier and runtime connection. Explicit values bypass this step.
+            values.Op = MakeIntrusive<TOpSequencer>(values.Op, pos, table.Table, values.Columns, generated);
+            auto columns = std::move(values.Columns).Items();
+            for (const auto& [id, name] : generated.Items()) { columns.emplace_back(id, name); }
+            // The legacy importer takes effect columns from the sorted row schema.
+            std::sort(columns.begin(), columns.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+            values.Columns = TOrderedIUs<TString>(std::move(columns));
+        }
         auto effect = SelectWriteEffect(write, metadata, searched, settings);
         auto returning = BuildReturningColumns(write, settings);
         effect.Options.Columns = std::move(values.Columns);

@@ -267,6 +267,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     Result->NotReplicated.push_back(src);
                     break;
                 }
+                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))) {
+                    if (KnownKinds.contains(src)) {
+                        // The listing shows a new creation at a followed path: retire the old target, join nothing.
+                        ReplacedPaths.insert(src);
+                    }
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
                 if (MirrorError) {
                     YDB_LOG_INFO("Topic not replicated",
                         {"path", src},
@@ -316,8 +324,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
-        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath,
-            result.GetTableDescription());
+        const auto& description = result.GetTableDescription();
+        if (const auto index = FindBuildingIndex(description)) {
+            // Joined now, the destination index would be ready before its data: the join waits for a later round.
+            YDB_LOG_INFO("Table join deferred, source index is building",
+                {"path", req->SrcPath},
+                {"index", index});
+            Result->Objects[req->ObjectIdx].Issue = TStringBuilder() << "Waiting for source index build: " << index;
+            return MaybeDone();
+        }
+        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
         MaybeDone();
     }
 

@@ -850,13 +850,7 @@ namespace NKikimr {
             // set up SST id
             LevelSegment->AssignedSstId = SstId;
 
-            // fill in storage ratio
-            auto ratio = MakeIntrusive<NHullComp::TSstRatio>();
-            ratio->IndexItemsTotal = ratio->IndexItemsKeep = info.Items;
-            ratio->IndexBytesTotal = ratio->IndexBytesKeep = info.IdxTotalSize;
-            ratio->InplacedDataTotal = ratio->InplacedDataKeep = info.InplaceDataTotalSize;
-            ratio->HugeDataTotal = ratio->HugeDataKeep = info.HugeDataTotalSize;
-            LevelSegment->StorageRatio.Set(ratio, TInstant::Zero());
+            LevelSegment->ResetStorageRatio();
 
             // write out place holder
             TIdxDiskPlaceHolder placeHolder(SstId);

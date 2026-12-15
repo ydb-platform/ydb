@@ -9,7 +9,6 @@ class TClientCommandInternalRoot : public TClientCommandRootCommon
 {
 public:
     TClientCommandInternalRoot(const TString& name, const TClientSettings& settings);
-    void Config(TConfig& config) override;
 };
 
 int NewInternalClient(int argc, char** argv);

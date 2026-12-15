@@ -190,6 +190,16 @@ namespace NKikimr {
             return LoadedOutbound.data();
         }
 
+        // Count everything as live until the selector checks this SST against the current index.
+        void ResetStorageRatio() {
+            auto ratio = MakeIntrusive<NHullComp::TSstRatio>();
+            ratio->IndexItemsTotal = ratio->IndexItemsKeep = Info.Items;
+            ratio->IndexBytesTotal = ratio->IndexBytesKeep = Info.IdxTotalSize;
+            ratio->InplacedDataTotal = ratio->InplacedDataKeep = Info.InplaceDataTotalSize;
+            ratio->HugeDataTotal = ratio->HugeDataKeep = Info.HugeDataTotalSize;
+            StorageRatio.Set(ratio, TInstant::Zero());
+        }
+
         TString ChunksToString() const {
             TStringStream str;
             for (auto x : AllChunks) {

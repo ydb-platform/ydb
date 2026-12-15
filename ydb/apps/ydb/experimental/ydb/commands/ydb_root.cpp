@@ -12,13 +12,6 @@ TClientCommandInternalRoot::TClientCommandInternalRoot(const TString& name, cons
     AddCommand(std::make_unique<TCommandExperimental>());
 }
 
-void TClientCommandInternalRoot::Config(TConfig& config) {
-    TClientCommandRootCommon::Config(config);
-    config.Opts->AddLongOption("y-scope", "Scope in which the commands will be executed")
-        .RequiredArgument("SCOPE")
-        .StoreResult(&config.YScope);
-}
-
 int NewInternalClient(int argc, char** argv) {
     auto settings = MakeYdbClientSettings();
 

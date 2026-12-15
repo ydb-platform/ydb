@@ -1,9 +1,27 @@
 #include "blob_depot_tablet.h"
+#include "data.h"
+#include "s3.h"
 #include "schema.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT
 
 namespace NKikimr::NBlobDepot {
+
+    void TBlobDepot::ReplyToS3EmptyChecks() {
+        if (PendingS3EmptyChecks.empty() || !Data->IsLoaded()) {
+            return;
+        }
+        // The detached generation recovers staged and unfinished PUTs as watches or trash.
+        // After a watch retires, periodic scans still collect late PUTs at the original destination.
+        const bool empty = !Config.HasS3BackendSettings() && Data->RefCountS3.empty() &&
+            Data->PublishedRetriedS3Puts.empty() && Data->InFlightTrashS3.empty() &&
+            !S3Manager->GetTotalS3TrashObjects() && !S3Manager->NumPutWatches && !S3Manager->NextOrphanScan;
+        for (auto& response : PendingS3EmptyChecks) {
+            response->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record.SetS3Empty(empty);
+            TActivationContext::Send(response.release());
+        }
+        PendingS3EmptyChecks.clear();
+    }
 
     void TBlobDepot::Handle(TEvBlobDepot::TEvApplyConfig::TPtr ev) {
         YDB_LOG_DEBUG("TEvApplyConfig",
@@ -16,6 +34,7 @@ namespace NKikimr::NBlobDepot {
             std::unique_ptr<IEventHandle> Response;
             NKikimrBlobDepot::TBlobDepotConfig Next;
             TString ConfigProtobuf;
+            const bool CheckS3Empty;
             bool RestartRequired = false;
 
         public:
@@ -26,6 +45,7 @@ namespace NKikimr::NBlobDepot {
                 : TTransactionBase(self)
                 , Response(std::move(response))
                 , Next(ev.Record.GetConfig())
+                , CheckS3Empty(ev.Record.GetCheckS3Empty())
             {
                 if (interconnectSession) {
                     Response->Rewrite(TEvInterconnect::EvForward, interconnectSession);
@@ -84,10 +104,16 @@ namespace NKikimr::NBlobDepot {
                     }
                     Self->StartOperation();
                 }
-                TActivationContext::Send(Response.release());
+                if (!CheckS3Empty) {
+                    TActivationContext::Send(Response.release());
+                }
                 if (wasConfigured && RestartRequired) {
+                    // BSC resends the empty check on pipe disconnect, after the old S3 writers have stopped.
                     Self->RestartingForConfigChange = true;
                     Self->Send(Self->Tablet(), new TEvents::TEvPoison);
+                } else if (CheckS3Empty) {
+                    Self->PendingS3EmptyChecks.push_back(std::move(Response));
+                    Self->ReplyToS3EmptyChecks();
                 }
             }
         };

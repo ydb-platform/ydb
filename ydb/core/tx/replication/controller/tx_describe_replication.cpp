@@ -293,7 +293,15 @@ public:
     bool DescribeReplication(TReplication::TPtr replication, bool includeDetailedStats) {
         Result = MakeHolder<TEvController::TEvDescribeReplicationResult>();
         Result->Record.SetStatus(NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
-        Result->Record.MutableConnectionParams()->CopyFrom(replication->GetConfig().GetSrcConnectionParams());
+        auto& params = *Result->Record.MutableConnectionParams();
+        params.CopyFrom(replication->GetConfig().GetSrcConnectionParams());
+        if (params.HasIamCredentials() && params.GetIamCredentials().HasInitialToken()) {
+            params.MutableIamCredentials()->MutableInitialToken()->ClearToken();
+        } else if (params.HasOAuthToken()) {
+            params.MutableOAuthToken()->ClearToken();
+        } else if (params.HasStaticCredentials()) {
+            params.MutableStaticCredentials()->ClearPassword();
+        }
         Result->Record.MutableConsistencySettings()->CopyFrom(replication->GetConfig().GetConsistencySettings());
         if (replication->GetConfig().HasAvailabilityPeriod()) {
             Result->Record.MutableAvailabilityPeriod()->CopyFrom(replication->GetConfig().GetAvailabilityPeriod());

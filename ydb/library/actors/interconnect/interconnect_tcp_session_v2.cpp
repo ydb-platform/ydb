@@ -57,7 +57,7 @@ namespace NActors {
         // v2 does not support encryption
         Y_ABORT_UNLESS(!Params.Encryption);
         Proxy->Metrics->SetPeerScopeId(Params.PeerScopeId);
-        Proxy->Metrics->SetConnected(0);
+        Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V2);
         SetPrefix(YDB_LOG_CREATE_MESSAGE(
             {"selfActorKind", "SessionV2"},
             {"selfActorId", SelfId()},
@@ -87,7 +87,7 @@ namespace NActors {
         Socket = std::move(ev->Get()->Socket);
         XdcSocket = std::move(ev->Get()->XdcSocket);
 
-        Proxy->Metrics->SetConnected(1);
+        Proxy->Metrics->SetConnected(1, EInterconnectSessionVersion::V2);
 
         // Register the socket with the shared io_uring engine and start driving traffic.
         Y_ABORT_UNLESS(Proxy->Common->UringEngineV2);
@@ -124,7 +124,7 @@ namespace NActors {
 
         Proxy->UpdateErrorStateLog(TActivationContext::Now(), "close_socket", reason.ToString().data());
         Proxy->Metrics->IncDisconnections();
-        Proxy->Metrics->SetConnected(0);
+        Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V2);
         Proxy->RegisterDisconnect();
 
         IActor::InvokeOtherActor(*Proxy, &TInterconnectProxyTCP::UnregisterSession, this);

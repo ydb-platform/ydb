@@ -13,10 +13,13 @@ def clickbench_cluster():
 
     try:
         ClusterOwner.setup_cluster()
-        ClusterOwner.fill_tables(Dataset(
+        dataset = Dataset(
             'clickbench', 'olap_yatests/clickbench/hits',
             input_path=yatest.common.source_path("ydb/tests/functional/clickbench/data/hits.csv"),
-        ))
+        )
+        # The functional queries only need the imported rows. ANALYZE can
+        # exhaust the entire test timeout during setup.
+        ClusterOwner.fill_tables(dataset, compaction_timeout=0)
         yield ClusterOwner.cluster
     finally:
         if ClusterOwner.cluster is not None:

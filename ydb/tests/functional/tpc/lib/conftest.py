@@ -107,9 +107,9 @@ class FunctionalTestBase:
                 slot.stop()
 
     @classmethod
-    def fill_tables(cls, *datasets: Dataset):
+    def fill_tables(cls, *datasets: Dataset, compaction_timeout: float = 3600):
         with TableFiller(YdbCliHelper.get_cli_path(), attempts=1) as filler:
-            filler.fill(list(datasets))
+            filler.fill(list(datasets), compaction_timeout=compaction_timeout)
 
     @classmethod
     def run_cli(cls, argv: list[str]) -> yatest.common.process._Execution:

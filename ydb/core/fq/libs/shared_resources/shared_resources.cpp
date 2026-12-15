@@ -1,6 +1,5 @@
 #include "shared_resources.h"
 
-
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/db_pool/protos/config.pb.h>
 #include <ydb/library/logger/actor.h>

@@ -41,8 +41,8 @@ public:
         database.SetDatabase("YDB_DATABASE");
         database.SetToken("");
         config.SetRebalancingTimeoutSec(1);
-        Coordinator = Runtime.Register(
-            NewCoordinator(LocalRowDispatcherId, config, "Tenant", MakeIntrusive<NMonitoring::TDynamicCounters>()).release());
+        Coordinator =
+            Runtime.Register(NewCoordinator(LocalRowDispatcherId, config, "Tenant", MakeIntrusive<NMonitoring::TDynamicCounters>()).release());
 
         Runtime.EnableScheduleForActor(Coordinator);
 

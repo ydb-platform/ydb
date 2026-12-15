@@ -8,6 +8,8 @@ PY_SRCS(
 
 PEERDIR(
     contrib/python/requests
+    contrib/python/six
+    library/python/retry
 )
 
 END()

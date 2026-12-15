@@ -545,8 +545,7 @@ TRowDispatcher::TRowDispatcher(const TRowDispatcherSettings& config, const NKiki
     NYql::IStructuredTokenCredentialsFactory::TPtr credentialsFactory, const TString& tenant,
     const NFq::NRowDispatcher::IActorFactory::TPtr& actorFactory, const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
     const ::NMonitoring::TDynamicCounterPtr& counters, const ::NMonitoring::TDynamicCounterPtr& countersRoot,
-    const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver, NActors::TMon* monitoring,
-    bool enableStreamingQueriesCounters)
+    const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver, NActors::TMon* monitoring, bool enableStreamingQueriesCounters)
     : Config(config)
     , CredentialsProviderFactory(credentialsProviderFactory)
     , CredentialsFactory(credentialsFactory)

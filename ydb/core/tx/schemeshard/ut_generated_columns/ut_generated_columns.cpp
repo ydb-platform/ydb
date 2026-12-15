@@ -40,9 +40,55 @@ namespace {
 
 void EnableGeneratedColumns(TTestActorRuntime& runtime) {
     runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
-    runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
     runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
     runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedVirtual(true);
+}
+
+void EnableStoredGeneratedBackfill(TTestActorRuntime& runtime) {
+    EnableGeneratedColumns(runtime);
+    runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
+}
+
+auto GeneratedCounter(TTestActorRuntime& runtime, const TString& name) {
+    return GetServiceCounters(runtime.GetAppData().Counters, "tablets")
+        ->GetSubgroup("subsystem", "generated_column_backfill")->GetCounter(name);
+}
+
+bool IsGeneratedUpload(const TEvDataShard::TEvUploadRowsRequest::TPtr& event) {
+    return event->Get()->Record.HasFillIfUnset();
+}
+
+auto CreateGeneratedSourceTable(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId, TStringBuf sourceType) {
+    TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+        Name: "Table"
+        Columns { Name: "key" Type: "Uint32" }
+        Columns { Name: "a" Type: ")" << sourceType << R"(" }
+        KeyColumnNames: ["key"]
+    )");
+    env.TestWaitNotification(runtime, txId);
+    return DescribePath(runtime, "/MyRoot/Table", true);
+}
+
+void SeedGeneratedInt32Rows(TTestActorRuntime& runtime, ui64 shard, ui32 count = 1) {
+    TStringBuilder program;
+    program << "((let row '('('a (Int32 '41)))) (return (AsList ";
+    for (ui32 key = 1; key <= count; ++key) {
+        program << "(UpdateRow '__user__Table '('('key (Uint32 '" << key << "))) row)";
+    }
+    program << ")))";
+    NKikimrMiniKQL::TResult written;
+    TString error;
+    UNIT_ASSERT_VALUES_EQUAL_C(LocalMiniKQL(runtime, shard, program, written, error), NKikimrProto::OK, error);
+    UNIT_ASSERT_C(error.empty(), error);
+}
+
+void CheckGeneratedInt32Values(TTestActorRuntime& runtime, ui64 shard, i32 expected) {
+    const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
+    const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+    UNIT_ASSERT_VALUES_EQUAL_C(rows.Size(), 1u, data.DebugString());
+    for (size_t i = 0; i < rows.Size(); ++i) {
+        UNIT_ASSERT_VALUES_EQUAL_C(static_cast<i32>(rows[i]["g"]), expected, data.DebugString());
+    }
 }
 
 void CheckGeneratedBuildMetadata(TTestActorRuntime& runtime, ui64 buildId, const TString& text,
@@ -187,7 +233,7 @@ TString MakeStoredGeneratedTestProgram(TTestActorRuntime& runtime, TStringBuf de
     auto* dependencyType = builder.NewOptionalType(builder.NewDataType(sourceType));
     const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(env).Add(dependency, dependencyType).Build());
     auto value = builder.Member(row, dependency);
-    if (sourceType != NUdf::EDataSlot::Int32) {
+    if (sourceType != NUdf::EDataSlot::Int32 && sourceType != NUdf::EDataSlot::String) {
         value = builder.Cast(value, builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Int32)));
     }
     if (increment) {
@@ -250,14 +296,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "created", "a + 1", true, {"a"});
         const auto shard = DescribePath(runtime, "/MyRoot/Table", true)
             .GetPathDescription().GetTablePartitions(0).GetDatashardId();
-        NKikimrMiniKQL::TResult written;
-        TString error;
-        UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
-            (let key '('('key (Uint32 '1))))
-            (let row '('('a (Int32 '41))))
-            (return (AsList (UpdateRow '__user__Table key row)))
-        ))", written, error), NKikimrProto::OK);
-        UNIT_ASSERT_C(error.empty(), error);
+        SeedGeneratedInt32Rows(runtime, shard);
 
         const auto sender = runtime.AllocateEdgeActor();
         SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, ++txId),
@@ -283,7 +322,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto after = DescribePath(runtime, "/MyRoot/Table");
         CheckGeneratedColumn(after, "g", "a + 1", true, {"a"});
         UNIT_ASSERT(!FindColumn(after, "g")->GetIsBuildInProgress());
-        UNIT_ASSERT_STRING_CONTAINS(ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"}).DebugString(), "Int32: 42");
+        CheckGeneratedInt32Values(runtime, shard, 42);
     }
 
     Y_UNIT_TEST(AddStoredGeneratedRejectsInvalidBuildSettings) {
@@ -359,7 +398,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(EnableDefaults));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
 
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -371,14 +410,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, txId);
         const auto shard = DescribePath(runtime, "/MyRoot/Table", true)
             .GetPathDescription().GetTablePartitions(0).GetDatashardId();
-        NKikimrMiniKQL::TResult written;
-        TString error;
-        UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
-            (let key '('('key (Uint32 '1))))
-            (let row '('('a (Int32 '41))))
-            (return (AsList (UpdateRow '__user__Table key row)))
-        ))", written, error), NKikimrProto::OK);
-        UNIT_ASSERT_C(error.empty(), error);
+        SeedGeneratedInt32Rows(runtime, shard);
 
         const auto buildId = ++txId;
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> initiation(runtime, [](const auto& event) {
@@ -402,6 +434,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, buildId);
 
         NKikimrMiniKQL::TResult snapshots;
+        TString error;
         UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
             (let range '('IncFrom
                 '('Oid (Uint64 '0) (Void))
@@ -420,7 +453,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto after = DescribePath(runtime, "/MyRoot/Table");
         CheckGeneratedColumn(after, "g", "a + 1", true, {"a"});
         UNIT_ASSERT(!FindColumn(after, "g")->GetIsBuildInProgress());
-        UNIT_ASSERT_STRING_CONTAINS(ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"}).DebugString(), "Int32: 42");
+        CheckGeneratedInt32Values(runtime, shard, 42);
 
         TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", "by_a", {"a"});
         env.TestWaitNotification(runtime, txId);
@@ -431,7 +464,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST(RejectsSequenceDefaultAddedBeforeGeneratedBuildLocksTable) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
 
         ui64 txId = 100;
         TestCreateSequence(runtime, ++txId, "/MyRoot", R"(Name: "seq")");
@@ -476,7 +509,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchRows(4);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -522,7 +555,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchRows(2);
 
         ui64 txId = 100;
@@ -535,32 +568,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, txId);
         const auto shard = DescribePath(runtime, "/MyRoot/Table", true)
             .GetPathDescription().GetTablePartitions(0).GetDatashardId();
-        NKikimrMiniKQL::TResult written;
-        TString error;
-        UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
-            (let row '('('a (Int32 '41))))
-            (return (AsList
-                (UpdateRow '__user__Table '('('key (Uint32 '1))) row)
-                (UpdateRow '__user__Table '('('key (Uint32 '2))) row)
-                (UpdateRow '__user__Table '('('key (Uint32 '3))) row)
-                (UpdateRow '__user__Table '('('key (Uint32 '4))) row)
-                (UpdateRow '__user__Table '('('key (Uint32 '5))) row)))
-        ))", written, error), NKikimrProto::OK);
-        UNIT_ASSERT_C(error.empty(), error);
+        SeedGeneratedInt32Rows(runtime, shard, 5);
 
         auto counters = runtime.GetAppData().Counters;
         const TAlignedPagePoolCounters worker(counters, "generated_column_backfill");
-        const auto uploadBufferBytes = GetServiceCounters(counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill")
-            ->GetCounter("UploadBufferBytes");
+        const auto uploadBufferBytes = GeneratedCounter(runtime, "UploadBufferBytes");
         TVector<size_t> batchSizes;
         TBlockEvents<NDataShard::TEvGeneratedColumn::TEvEvaluateBatch> evaluations(runtime, [&](const auto& event) {
             batchSizes.push_back(event->Get()->Rows.size());
             const auto key = event->Get()->Rows.front().Key.GetCells().front().template AsValue<ui32>();
             return key == 1 || key == 3;
         });
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
-            return event->Get()->Record.HasFillIfUnset();
-        });
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, IsGeneratedUpload);
         TBlockEvents<TEvResourceBroker::TEvSubmitTask> submissions(runtime, [](const auto& event) {
             return event->Get()->Task.Name == "generated_column_backfill";
         });
@@ -657,19 +676,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         auto& config = *runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild();
         config.SetMaxEvaluationBatchBytes(4096);
 
         ui64 txId = 100;
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "a" Type: "String" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-        const auto table = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "String");
         const auto keyId = FindColumn(table, "key")->GetId();
         const auto valueId = FindColumn(table, "a")->GetId();
         const TString payload(96, 'x');
@@ -683,17 +695,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 {TCell(rowPayload.data(), rowPayload.size())});
         }
 
-        const auto program = [&] {
-            NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-            NMiniKQL::TTypeEnvironment typeEnv(alloc);
-            NMiniKQL::TProgramBuilder builder(typeEnv, *runtime.GetAppData().FunctionRegistry);
-            auto* type = builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::String));
-            const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(typeEnv).Add("a", type).Build());
-            return NGeneratedColumns::SerializeRowProgram(row, builder.Member(row, "a"), typeEnv);
-        }();
+        const auto program = MakeStoredGeneratedTestProgram(runtime, "a", NUdf::EDataSlot::String, Nothing());
 
-        const auto queuedBytes = GetServiceCounters(runtime.GetAppData().Counters, "tablets")
-            ->GetSubgroup("subsystem", "generated_column_backfill")->GetCounter("QueuedResultBytes");
+        const auto queuedBytes = GeneratedCounter(runtime, "QueuedResultBytes");
         const TAlignedPagePoolCounters worker(runtime.GetAppData().Counters, "generated_column_backfill");
         size_t errors = 0;
         size_t acknowledgements = 0;
@@ -702,7 +706,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             ++acknowledgements;
         });
         auto observeUploads = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& event) {
-            if (event->Get()->Record.HasFillIfUnset()) {
+            if (IsGeneratedUpload(event)) {
                 ++uploads;
             }
         });
@@ -734,26 +738,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         using NResourceBroker::TEvResourceBroker;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         auto& config = *runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild();
-        config.SetMaxEvaluationBatchBytes(600);
 
         ui64 txId = 100;
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "a" Type: "String" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-        const auto table = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "String");
         const auto keyId = FindColumn(table, "key")->GetId();
         const auto valueId = FindColumn(table, "a")->GetId();
         const TString payload(96, 'x');
         const TCell value(payload.data(), payload.size());
         const auto rowBytes = TSerializedCellVec::SerializedSize({TCell::Make<ui32>(1)})
             + TSerializedCellVec::SerializedSize({value});
+        config.SetMaxEvaluationBatchBytes(5 * rowBytes + 1);
         config.SetMaxResultBatchBytes(3 * rowBytes);
         for (ui32 key = 1; key <= 6; ++key) {
             const TString rowPayload(96, 'a' + key);
@@ -761,22 +757,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 {TCell(rowPayload.data(), rowPayload.size())});
         }
 
-        const auto program = [&] {
-            NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-            NMiniKQL::TTypeEnvironment typeEnv(alloc);
-            NMiniKQL::TProgramBuilder builder(typeEnv, *runtime.GetAppData().FunctionRegistry);
-            auto* type = builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::String));
-            const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(typeEnv).Add("a", type).Build());
-            return NGeneratedColumns::SerializeRowProgram(row, builder.Member(row, "a"), typeEnv);
-        }();
+        const auto program = MakeStoredGeneratedTestProgram(runtime, "a", NUdf::EDataSlot::String, Nothing());
 
+        const auto targetTablet = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        TBlockEvents<TEvMediatorTimecast::TEvRegisterTabletResult> pendingRegistrations(runtime, [&](const auto& event) {
+            return event->Get()->TabletId == targetTablet;
+        });
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
         TVector<size_t> evaluations;
         TVector<std::pair<ui32, bool>> results;
         TVector<ui32> ackedKeys;
         ui64 acknowledgedInputBytes = 0;
         ui64 acknowledgedOutputBytes = 0;
-        const auto queuedBytes = GetServiceCounters(runtime.GetAppData().Counters, "tablets")
-            ->GetSubgroup("subsystem", "generated_column_backfill")->GetCounter("QueuedResultBytes");
+        const auto queuedBytes = GeneratedCounter(runtime, "QueuedResultBytes");
         const TAlignedPagePoolCounters worker(runtime.GetAppData().Counters, "generated_column_backfill");
         TActorId workerId;
         auto observeSubmission = runtime.AddObserver<TEvResourceBroker::TEvSubmitTask>([&](const auto& event) {
@@ -831,12 +824,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             }
         });
         TBlockEvents<TGeneratedEvents::TEvResultAck> acks(runtime);
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
-            return event->Get()->Record.HasFillIfUnset();
-        });
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, IsGeneratedUpload);
 
         const auto buildId = ++txId;
         auto request = MakeStoredGeneratedBuildRequest(buildId, "a", "a", program, Ydb::Type::STRING);
+        // Upload buffers flush after the strict > check, so a limit of 1 admits two rows.
         request->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(1);
         const auto sender = runtime.AllocateEdgeActor();
         SendStoredGeneratedBuildRequest(runtime, sender, std::move(request));
@@ -855,6 +847,95 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(acks.empty());
         UNIT_ASSERT(ackedKeys.empty());
         UNIT_ASSERT_VALUES_EQUAL(acknowledgedInputBytes, 0);
+
+        // Exercise the fake helper at the coordinator's existing bound while upload is held.
+        const auto targetActor = ResolveTablet(runtime, targetTablet);
+        const auto targetStep = env.GetCoordinatorStep();
+        UNIT_ASSERT_GT(targetStep, 17u);
+        bool waitedTarget = false;
+        auto observeWait = runtime.AddObserver<TEvMediatorTimecast::TEvWaitPlanStep>([&](const auto& event) {
+            if (event->Sender == targetActor && event->Get()->TabletId == targetTablet
+                && event->Get()->PlanStep == targetStep) {
+                waitedTarget = true;
+            }
+        });
+        ui32 targetNode = 0;
+        while (runtime.GetNodeId(targetNode) != targetActor.NodeId()) {
+            ++targetNode;
+        }
+        TMediatorTimecastEntry::TCPtr registeredEntry;
+        auto observeRegistration = runtime.AddObserver<TEvMediatorTimecast::TEvRegisterTabletResult>([&](const auto& event) {
+            if (event->GetRecipientRewrite() == targetActor && event->Get()->TabletId == targetTablet) {
+                registeredEntry = event->Get()->Entry;
+            }
+        });
+        TBlockEvents<TEvMediatorTimecast::TEvNotifyPlanStep> notifications(runtime, [&](const auto& event) {
+            return event->Get()->TabletId == targetTablet;
+        });
+        const auto proxy = runtime.GetLocalServiceId(MakeMediatorTimecastProxyID(), targetNode);
+        runtime.Send(new IEventHandle(proxy, targetActor,
+            new TEvMediatorTimecast::TEvRegisterTablet(targetTablet, {})), targetNode, true);
+        runtime.WaitFor("held target registration", [&] { return !pendingRegistrations.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(!registeredEntry);
+        UNIT_ASSERT(notifications.empty());
+
+        // The shard can request its step before the registration result is delivered.
+        const auto pendingStep = targetStep - 1;
+        bool pendingWaitSeen = false;
+        auto observePendingWait = runtime.AddObserver<TEvMediatorTimecast::TEvWaitPlanStep>([&](const auto& event) {
+            pendingWaitSeen |= event->Sender == targetActor && event->Get()->TabletId == targetTablet
+                && event->Get()->PlanStep == pendingStep;
+        });
+        const auto notificationsWhilePending = runtime.GetCounter(TEvMediatorTimecast::TEvNotifyPlanStep::EventType);
+        runtime.Send(new IEventHandle(proxy, targetActor,
+            new TEvMediatorTimecast::TEvWaitPlanStep(targetTablet, pendingStep)), targetNode, true);
+        runtime.WaitFor("wait before registration", [&] { return pendingWaitSeen; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GetCounter(TEvMediatorTimecast::TEvNotifyPlanStep::EventType), notificationsWhilePending);
+        UNIT_ASSERT(notifications.empty());
+        UNIT_ASSERT(!registeredEntry);
+
+        pendingRegistrations.Stop().Unblock();
+        runtime.WaitFor("target registration delivered", [&] { return bool(registeredEntry); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(registeredEntry->Get(targetTablet), pendingStep);
+        runtime.WaitFor("replayed target notification", [&] { return !notifications.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(notifications.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(notifications.front()->GetRecipientRewrite(), targetActor);
+        UNIT_ASSERT_VALUES_EQUAL(notifications.front()->Get()->TabletId, targetTablet);
+        UNIT_ASSERT_VALUES_EQUAL(notifications.front()->Get()->PlanStep, pendingStep);
+        notifications.Stop().Unblock();
+
+        // An obsolete actor cannot advance the newly registered shard's entry.
+        const auto staleActor = runtime.AllocateEdgeActor();
+        bool staleWaitSeen = false;
+        auto observeStaleWait = runtime.AddObserver<TEvMediatorTimecast::TEvWaitPlanStep>([&](const auto& event) {
+            staleWaitSeen |= event->Sender == staleActor && event->Get()->TabletId == targetTablet;
+        });
+        runtime.Send(new IEventHandle(proxy, staleActor,
+            new TEvMediatorTimecast::TEvWaitPlanStep(targetTablet, targetStep + 100)), targetNode, true);
+        runtime.WaitFor("stale actor wait", [&] { return staleWaitSeen; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(registeredEntry->Get(targetTablet), pendingStep);
+
+        // A subsequent active wait still follows the normal direct-notify path.
+        const auto notificationsBefore = runtime.GetCounter(TEvMediatorTimecast::TEvNotifyPlanStep::EventType);
+        runtime.Send(new IEventHandle(proxy, targetActor,
+            new TEvMediatorTimecast::TEvWaitPlanStep(targetTablet, targetStep)), targetNode, true);
+        runtime.WaitFor("target fake timecast wait", [&] { return waitedTarget; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(registeredEntry->Get(targetTablet), targetStep);
+        UNIT_ASSERT_GT(runtime.GetCounter(TEvMediatorTimecast::TEvNotifyPlanStep::EventType), notificationsBefore);
+
+        // The target's observed step must not raise MinStep for an unrelated transaction.
+        const auto unrelatedSender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> unrelatedProposals(runtime, [&](const auto& event) {
+            return event->Sender == unrelatedSender && event->Get()->Record.GetTransaction().GetTxId() == buildId + 1000;
+        });
+        auto unrelated = MakeHolder<TEvTxProxy::TEvProposeTransaction>(0, buildId + 1000, 0, 17, Max<ui64>());
+        unrelated->Record.MutableTransaction()->AddAffectedSet()->SetTabletId(targetTablet);
+        runtime.Send(new IEventHandle(ResolveTablet(runtime, TTestTxConfig::Coordinator), unrelatedSender,
+            unrelated.Release()), 0, true);
+        runtime.WaitFor("unrelated coordinator proposal", [&] { return !unrelatedProposals.empty(); }, TDuration::Seconds(30));
+        const auto& unrelatedRecord = unrelatedProposals.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(unrelatedRecord.GetTransaction().GetMinStep(), 17u,
+            "targetStep=" << targetStep << " " << unrelatedRecord.DebugString());
 
         if (Cancel) {
             UNIT_ASSERT(workerId);
@@ -886,6 +967,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         const auto complete = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(complete.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, complete.DebugString());
+        // The sixth input row carries into a second evaluation batch.
         UNIT_ASSERT_VALUES_EQUAL(evaluations, (TVector<size_t>{5, 1}));
         UNIT_ASSERT_VALUES_EQUAL(results, (TVector<std::pair<ui32, bool>>{{1, true}, {2, true}, {3, true}, {4, false}, {5, false}, {6, false}}));
         UNIT_ASSERT_VALUES_EQUAL(ackedKeys, (TVector<ui32>{2, 4, 6}));
@@ -909,7 +991,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
 
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -989,7 +1071,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST(GeneratedBuildFailsWhenReservationExceedsBrokerLimit) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetProgramMemoryLimitBytes(1ULL << 40);
 
         ui64 txId = 100;
@@ -1017,7 +1099,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(64);
 
         ui64 txId = 100;
@@ -1071,7 +1153,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         auto& config = *runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild();
         config.SetMaxEvaluationBatchBytes(1200000);
         config.SetMaxResultBatchBytes(600000);
@@ -1276,7 +1358,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto steps = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         TStringBuilder schema;
         schema << "Name: \"Table\" Columns { Name: \"key\" Type: \"Uint32\" } ";
         TVector<TString> dependencies;
@@ -1369,7 +1451,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                     TTestBasicRuntime runtime;
                     TTestEnv env(runtime);
                     const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-                    EnableGeneratedColumns(runtime);
+                    EnableStoredGeneratedBackfill(runtime);
                     runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(limit);
                     ui64 txId = 100;
                     TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1456,7 +1538,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(65536);
 
         ui64 txId = 100;
@@ -1536,7 +1618,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(65536);
 
         ui64 txId = 100;
@@ -1643,7 +1725,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(65536);
 
         ui64 txId = 100;
@@ -1762,7 +1844,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(65536);
 
         ui64 txId = 100;
@@ -1861,7 +1943,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(65536);
 
         ui64 txId = 100;
@@ -1941,7 +2023,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(65536);
 
         ui64 txId = 100;
@@ -2029,7 +2111,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
 
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -2045,18 +2127,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, txId);
         const auto shard = DescribePath(runtime, "/MyRoot/Table", true)
             .GetPathDescription().GetTablePartitions(0).GetDatashardId();
-        NKikimrMiniKQL::TResult written;
-        TString error;
-        UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
-            (let key '('('key (Uint32 '1))))
-            (let row '('('a (Int32 '41))))
-            (return (AsList (UpdateRow '__user__Table key row)))
-        ))", written, error), NKikimrProto::OK);
-        UNIT_ASSERT_C(error.empty(), error);
+        SeedGeneratedInt32Rows(runtime, shard);
 
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
-            return event->Get()->Record.HasFillIfUnset();
-        });
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, IsGeneratedUpload);
         const auto buildId = ++txId;
         const auto sender = runtime.AllocateEdgeActor();
         SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
@@ -2087,14 +2160,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(readyColumn && !readyColumn->GetIsBuildInProgress());
         UNIT_ASSERT_VALUES_UNEQUAL(readyColumn->GetFamily(), buildingColumn->GetFamily());
         UNIT_ASSERT(!readyColumn->HasBuildIndexId());
-        UNIT_ASSERT_STRING_CONTAINS(ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"}).DebugString(), "Int32: 42");
+        CheckGeneratedInt32Values(runtime, shard, 42);
     }
 
     Y_UNIT_TEST(CancelledGeneratedColumnUploadCannotWriteIntoNextBuild) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2121,9 +2194,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return buildId;
         };
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
-            return event->Get()->Record.HasFillIfUnset();
-        });
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, IsGeneratedUpload);
         const auto firstBuild = startBuild(10);
         runtime.WaitFor("first generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
         const auto firstScanRequest = scans.front()->Get()->Record;
@@ -2167,9 +2238,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         types->emplace_back("key", keyType);
         types->emplace_back("g", valueType);
         const auto uploadSender = runtime.AllocateEdgeActor();
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> staleRequests(runtime, [](const auto& event) {
-            return event->Get()->Record.HasFillIfUnset();
-        });
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> staleRequests(runtime, IsGeneratedUpload);
         runtime.Register(NTxProxy::CreateUploadColumnBuild(uploadSender, "/MyRoot", "/MyRoot/Table", types, rows,
             NTxProxy::TColumnBuildTarget{firstBuild, firstColumnId}));
         const auto staleUpload = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(uploadSender);
@@ -2198,9 +2267,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         checkDirectUploadRejected(secondBuild, firstColumnId, secondVersion);
         checkDirectUploadRejected(0, secondColumnId, secondVersion);
 
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> secondUploads(runtime, [](const auto& event) {
-            return event->Get()->Record.HasFillIfUnset();
-        });
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> secondUploads(runtime, IsGeneratedUpload);
         scans.Stop().Unblock();
         runtime.WaitFor("second build has an active scan", [&] { return !secondUploads.empty(); }, TDuration::Seconds(30));
 
@@ -2221,8 +2288,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", secondBuild);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
         const auto checkSecondBuildValue = [&] {
-            const auto result = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
-            UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "Int32: 21");
+            CheckGeneratedInt32Values(runtime, shard, 21);
         };
         checkSecondBuildValue();
 
@@ -2236,7 +2302,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2247,14 +2313,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, txId);
         const auto describe = DescribePath(runtime, "/MyRoot/Table", true);
         const auto shard = describe.GetPathDescription().GetTablePartitions(0).GetDatashardId();
-        NKikimrMiniKQL::TResult written;
-        TString error;
-        UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
-            (let key '('('key (Uint32 '1))))
-            (let row '('('a (Int32 '41))))
-            (return (AsList (UpdateRow '__user__Table key row)))
-        ))", written, error), NKikimrProto::OK);
-        UNIT_ASSERT_C(error.empty(), error);
+        SeedGeneratedInt32Rows(runtime, shard);
 
         const auto buildId = ++txId;
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
@@ -2278,15 +2337,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedColumn(after, "g", "a + 1", true, {"a"});
         UNIT_ASSERT(!FindColumn(after, "g")->GetIsBuildInProgress());
         UNIT_ASSERT_VALUES_EQUAL(FindDataShardColumn(GetDataShardTableDescription(runtime, "/MyRoot/Table"), "g")->GetBuildIndexId(), 0u);
-        const auto rows = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
-        UNIT_ASSERT_STRING_CONTAINS(rows.DebugString(), "Int32: 42");
+        CheckGeneratedInt32Values(runtime, shard, 42);
     }
 
     Y_UNIT_TEST_TWIN(RejectedGeneratedApplyReleasesScan, RejectCancel) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2398,7 +2456,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2487,7 +2545,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2548,7 +2606,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true).RunFakeConfigDispatcher(true).SetupKqpProxy(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         runtime.GetAppData().TenantName = "/MyRoot";
         auto* limit = runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
         limit->SetType(COUNTER_IN_FLIGHT_OPS_TxDropLock);
@@ -2694,7 +2752,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2735,7 +2793,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2773,7 +2831,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2833,7 +2891,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2890,7 +2948,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2933,7 +2991,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2980,7 +3038,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST_TWIN(BuildStoredGeneratedColumnRollsBack, Cancel) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -3042,7 +3100,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST_TWIN(GeneratedRollbackUnlockPermanentRefusalRecovers, Cancel) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -3106,7 +3164,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -3166,7 +3224,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST_TWIN(GeneratedCleanupRetriesTransientRefusals, Cancel) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -3250,7 +3308,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST_TWIN(GeneratedCleanupPermanentRefusalIsObservable, Cancel) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -4754,7 +4812,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST(AlterCannotAddStoredGeneratedColumnWithoutBackfill) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
 
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -4784,7 +4842,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST(AlterAddStoredGeneratedColumnFeatureFlagDisabled) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
 
         ui64 txId = 100;
 
@@ -4819,7 +4877,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST(AlterAddStoredGeneratedColumnRequiresActiveBuild) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        EnableGeneratedColumns(runtime);
+        EnableStoredGeneratedBackfill(runtime);
 
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(

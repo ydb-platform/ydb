@@ -1,3 +1,4 @@
+#include <google/protobuf/util/message_differencer.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include "datashard_ut_common_kqp.h"
 #include "datashard_active_transaction.h"
@@ -165,6 +166,13 @@ namespace {
                 .GetUint64();
     }
 
+    void CheckSameSchema(const NKikimrSchemeOp::TTableDescription& actual,
+        const NKikimrSchemeOp::TTableDescription& expected)
+    {
+        UNIT_ASSERT_C(google::protobuf::util::MessageDifferencer::Equals(actual, expected),
+            "actual: " << actual.DebugString() << "expected: " << expected.DebugString());
+    }
+
     using TSchemeTx = NKikimrTxDataShard::TFlatSchemeTransaction;
     using TProposeResult = NKikimrTxDataShard::TEvProposeTransactionResult;
 
@@ -302,7 +310,7 @@ namespace {
             CheckColumnValue("value", Snapshot, "value = 10");
             const auto snapshots = GetSnapshotCount(Runtime, Shard);
             RebootTablet(Runtime, Shard, Sender);
-            UNIT_ASSERT_VALUES_EQUAL(ReadShardSchema().SerializeAsString(), ready.SerializeAsString());
+            CheckSameSchema(ReadShardSchema(), ready);
             UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(Runtime, Shard), snapshots);
             CheckColumnValue("g", TRowVersion::Max(), "g = 10");
             CheckColumnValue("value", Snapshot, "value = 10");
@@ -330,10 +338,12 @@ namespace {
         return tx;
     }
 
-    TSchemeTx MismatchGeneratedBuildIdentity(TSchemeTx tx, bool mismatchedColumn) {
+    TSchemeTx MismatchGeneratedBuildIdentity(TSchemeTx tx, bool mismatchedColumn, const NKikimrSchemeOp::TTableDescription& schema) {
         auto& finalize = *tx.MutableFinalizeBuildIndex();
         if (mismatchedColumn) {
-            finalize.SetBuildColumnId(2); // An ordinary column does not own this build.
+            const auto column = FindIf(schema.GetColumns(), [](const auto& column) { return column.GetName() == "value"; });
+            UNIT_ASSERT(column != schema.GetColumns().end());
+            finalize.SetBuildColumnId(column->GetId()); // An ordinary column does not own this build.
         } else {
             finalize.SetBuildIndexId(finalize.GetBuildIndexId() + 1);
         }
@@ -372,7 +382,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         UNIT_ASSERT(column.GetIsBuildInProgress());
         UNIT_ASSERT_VALUES_EQUAL(column.GetBuildIndexId(), finalize.GetBuildIndexId());
 
-        const auto wrongIdentity = MismatchGeneratedBuildIdentity(validTx, MismatchedColumn);
+        const auto wrongIdentity = MismatchGeneratedBuildIdentity(validTx, MismatchedColumn, before);
         finalization.front()->Get()->Record.SetTxBody(wrongIdentity.SerializeAsString());
         TVector<TProposeResult> results;
         ui32 planned = 0;
@@ -405,7 +415,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             }
             const auto after = test.ReadShardSchema();
             UNIT_ASSERT_VALUES_EQUAL(after.GetTableSchemaVersion(), before.GetTableSchemaVersion());
-            UNIT_ASSERT_VALUES_EQUAL(after.SerializeAsString(), before.SerializeAsString());
+            CheckSameSchema(after, before);
             UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(runtime, test.Shard), snapshotsBefore);
             test.CheckColumnValue("value", test.Snapshot, "value = 10");
             // Direct reads of hidden generated columns are tracked in https://github.com/ydb-platform/ydb/issues/59560.
@@ -447,7 +457,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         const auto snapshotsBefore = GetSnapshotCount(runtime, test.Shard);
         const auto validProposal = finalization.front()->Get()->Record;
         const auto validTx = ParseSchemeTx(validProposal);
-        const auto wrongIdentity = MismatchGeneratedBuildIdentity(validTx, MismatchedColumn);
+        const auto wrongIdentity = MismatchGeneratedBuildIdentity(validTx, MismatchedColumn, before);
         auto changedVersion = validTx;
         changedVersion.MutableFinalizeBuildIndex()->SetTableSchemaVersion(validTx.GetFinalizeBuildIndex().GetTableSchemaVersion() + 1);
         auto cleanup = validTx;
@@ -486,7 +496,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             CheckFinalizeSchemeChanged(retryFinalize(cleanupWithoutIdentity), "prepared generated column finalization");
             const auto identical = retryFinalize(validTx);
             UNIT_ASSERT_VALUES_EQUAL_C(identical.GetStatus(), TProposeResult::PREPARED, identical.DebugString());
-            UNIT_ASSERT_VALUES_EQUAL(test.ReadShardSchema().SerializeAsString(), before.SerializeAsString());
+            CheckSameSchema(test.ReadShardSchema(), before);
             UNIT_ASSERT_VALUES_EQUAL(notified, 0u);
         }
 

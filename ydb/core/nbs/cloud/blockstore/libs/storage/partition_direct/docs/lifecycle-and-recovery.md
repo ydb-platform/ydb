@@ -120,11 +120,13 @@ request completes; only this registry says whether a flush is in flight.
 The requested and confirmed bits of a record count its flush progress.
 Disabling a host drops its unconfirmed requested bits at once and marks
 its pending Syncs orphaned: their responses no longer change the
-records. A pending Sync, orphaned or not, postpones every other Sync of
-an overlapping range to its DDisk and the DDisk's range synchronization:
-DDisk allows only one active Sync per block set. A record that still
-needs that DDisk is flushed to the other DDisks and stays queued; the
-cleanup pass sends the rest after the pending Sync completes.
+records. Removing a DDisk from the config does the same and also drops
+its confirmed bits. A pending Sync, orphaned or not, postpones every
+other Sync of an overlapping range to its DDisk and the DDisk's range
+synchronization: DDisk allows only one active Sync per block set. A
+record that still needs that DDisk is flushed to the other DDisks and
+stays queued; the cleanup pass sends the rest after the pending Sync
+completes.
 
 Only completion of the transport request ends this wait. The flush
 request timeout ends only the caller's accounting of the request. The
@@ -146,6 +148,10 @@ the node of the DDisk stays connected. The effects:
   that contains the range, and the DDisk stays fresh. While the
   synchronization of that chunk waits to start, no record that overlaps
   the chunk is flushed to any DDisk (gate 4).
+- A record that cannot finish flushing stays in the dirty map. The
+  restore barrier of the vChunk cannot pass its key, and neither can PB
+  barrier cleanup, which is bounded by the smallest live PB key across
+  all vChunks.
 
 A tablet restart ends the wait: the new generation opens new DDisk
 sessions, and DDisk rejects the rest of a Sync of a replaced session.

@@ -668,6 +668,7 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
         auto settings = TKikimrSettings(GetAppConfig());
         settings.SetEnableTempTables(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableDataShardCreateTableAs(true);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetQueryClient();
         auto session = db.GetSession().GetValueSync().GetSession();
@@ -695,7 +696,9 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
     }
 
     Y_UNIT_TEST(CreateExternalTableWithCollectAffectedRows) {
-        TKikimrRunner kikimr(GetAppConfig());
+        auto settings = TKikimrSettings(GetAppConfig());
+        settings.SetEnableExternalDataSources(true);
+        TKikimrRunner kikimr(settings);
         auto db = kikimr.GetQueryClient();
         auto session = db.GetSession().GetValueSync().GetSession();
 
@@ -718,7 +721,6 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
     Y_UNIT_TEST_TWIN(TruncateRejectsCollectAffectedRows, IsColumnTable) {
         auto settings = TKikimrSettings(GetAppConfig());
         settings.FeatureFlags.SetEnableTruncateColumnTable(true);
-        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
         settings.AppConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetQueryClient();
@@ -739,15 +741,6 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
         auto result = session.ExecuteQuery(query, TTxControl::NoTx(), GetQuerySettingsBasic()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNSUPPORTED, result.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "TRUNCATE TABLE does not support affected rows statistics");
-
-        if (!IsColumnTable) {
-            auto unsafe = session.ExecuteQuery(R"(
-                PRAGMA kikimr.EnableUnsafeTruncateTable = "true";
-                TRUNCATE TABLE `/Root/AffectedRowsTruncate` WITH (unsafe = true);
-            )", TTxControl::NoTx(), GetQuerySettingsBasic()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(unsafe.GetStatus(), EStatus::UNSUPPORTED, unsafe.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(unsafe.GetIssues().ToString(), "TRUNCATE TABLE does not support affected rows statistics");
-        }
 
         auto read = session.ExecuteQuery("SELECT k, v FROM `/Root/AffectedRowsTruncate`",
             BeginSerializableRW()).ExtractValueSync();

@@ -4055,14 +4055,7 @@ public:
             if (!CheckSchemaVersion(actor, tableId, tablePath)) {
                 return nullptr;
             }
-<<<<<<< HEAD
-            actor->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows);
-=======
             actor->SetCollectAffectedRows(collectAffectedRows);
-            actor->SetParentTraceId(BufferWriteActorStateSpan.GetTraceId());
-            actor->SetCurrentQuerySpanId(settings.QuerySpanId);
-            WritersSinceLastFlush.insert(actor);
->>>>>>> 90b3a4a39ee (Fix CollectAffectedRows (#62936))
             return actor;
         }
 
@@ -4681,7 +4674,6 @@ public:
 
         auto& writeInfo = WriteInfos[settings.TableId.PathId];
 
-<<<<<<< HEAD
         // Ensure write actor for main table
         if (!writeInfo.Actors.contains(settings.TableId.PathId)) {
             AFL_ENSURE(writeInfo.Actors.empty());
@@ -4696,13 +4688,7 @@ public:
                 return std::nullopt;
             }
             writeInfo.Actors.at(settings.TableId.PathId).WriteActor
-                ->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows);
-=======
-        // The main table writer is always registered before its index writers.
-        YDB_LOG_ENSURE(writeInfo.Actors.empty() || writeInfo.Actors.contains(settings.TableId.PathId));
-        if (!EnsureWriteActor(settings, writeInfo, settings.TableId, settings.TablePath, settings.KeyColumns)) {
-            return std::nullopt;
->>>>>>> 90b3a4a39ee (Fix CollectAffectedRows (#62936))
+                ->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows && !settings.IsIndexImplTable);
         }
 
         // Ensure lock actor for main table (pessimistic_none only)

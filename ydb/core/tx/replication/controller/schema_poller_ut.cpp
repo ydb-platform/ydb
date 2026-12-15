@@ -1273,7 +1273,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(FindSeen(*result, "/Root/app/known"));
         UNIT_ASSERT(!FindSeen(*result, "/Root/app/fresh"));
-        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/fresh"}));
+        UNIT_ASSERT_VALUES_EQUAL(Paths(result->NotReplicated), (TVector<TString>{"/Root/app/fresh"}));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/fresh"), 0);
     }
 
@@ -1289,7 +1289,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(!FindSeen(*result, "/Root/app/topic"));
-        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/topic"}));
+        UNIT_ASSERT_VALUES_EQUAL(Paths(result->NotReplicated), (TVector<TString>{"/Root/app/topic"}));
         UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
     }

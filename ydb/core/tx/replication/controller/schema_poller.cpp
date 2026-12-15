@@ -292,7 +292,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                         // The listing shows a new creation at a followed path: retire the old target, join nothing.
                         ReplacedPaths.insert(src);
                     }
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicated.push_back({src, "Topic replication is not enabled", true});
                     break;
                 }
                 if (MirrorError) {

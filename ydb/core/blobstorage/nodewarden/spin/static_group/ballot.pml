@@ -22,6 +22,8 @@
 #define PARENT(v) ((v) <= EXPAND -> 0 : ((v) == MOVE_TWICE || (v) == MOVE_EXPAND -> MOVE : EXPAND))
 #define GROUP(v) ((v) == MOVE_TWICE -> CDE : ((v) == MOVE || (v) == EXPAND_MOVE || (v) == MOVE_EXPAND -> BCD : ABC))
 #define QUORUM(q,v) (((q) & GROUP(v)) == (q) && ((q) & ((q)-1)) != 0)
+#define STABLE(v) (GROUP(v) == GROUP(PARENT(v)))
+#define DIRECT(r) (r.phase == ACCEPT && STABLE(r.value))
 
 mtype = { PREPARE, ACCEPT, COMMIT, DONE };
 typedef Round {
@@ -56,8 +58,8 @@ bool partialTransfer;
 
 inline send_phase(r, op, body, disks) {
     if
-    :: op == PREPARE -> assert(QUORUM(disks, body)); r.number++; r.votes = 0
-    :: op == ACCEPT -> assert(QUORUM(disks, PARENT(body)))
+    :: op == PREPARE -> assert(QUORUM(disks, body)); r.number++
+    :: op == ACCEPT -> assert(QUORUM(disks, PARENT(body))); r.votes = 0
     :: op == COMMIT -> assert(QUORUM(disks, body))
     fi;
     r.phase = op;
@@ -95,12 +97,24 @@ inline io(r, d) {
             :: else -> skip
             fi;
             r.replies = r.replies | BIT(d)
-        :: r.phase == ACCEPT && installed[d] == PARENT(r.value) &&
+#ifndef REJECT_REPLAY
+        :: r.phase == ACCEPT && installed[d] == r.value && promise[d] <= r.number ->
+            assert(chosen[SLOT(r.value)] == r.value);
+            promise[d] = r.number;
+            r.replies = r.replies | BIT(d)
+#endif
+        :: r.phase == ACCEPT && (installed[d] == PARENT(r.value)
+#ifndef REQUIRE_CHECKPOINT
+           || (accepted[d] && accepted[d] == PARENT(r.value))
+#endif
+           ) &&
 #ifndef STALE_WRITE
            promise[d] <= r.number ->
 #else
            true ->
 #endif
+            assert(chosen[SLOT(PARENT(r.value))] == PARENT(r.value));
+            installed[d] = PARENT(r.value);
             promise[d] = r.number;
             accepted[d] = r.value;
             acceptedBallot[d] = r.number;
@@ -148,7 +162,7 @@ inline deliver(r, d, live) {
         :: live ->
             r.acks = r.acks | BIT(d);
             if
-            :: r.phase == COMMIT && QUORUM(r.acks, r.value) ->
+            :: (r.phase == COMMIT || DIRECT(r)) && QUORUM(r.acks, r.value) ->
                 confirmed = confirmed | BIT(r.value)
             :: else -> skip
             fi
@@ -164,6 +178,15 @@ inline publish(body) {
     lastOK = body
 }
 
+/* A published value can still exist only as an Accept on some disks. */
+inline checkpoint(d) {
+    atomic {
+        lastOK == EXPAND && accepted[d] == EXPAND ->
+        installed[d] = EXPAND;
+        accepted[d] = 0; acceptedBallot[d] = 0
+    }
+}
+
 inline advance_old() {
     if
     :: old.phase == PREPARE ->
@@ -174,7 +197,7 @@ inline advance_old() {
         :: old.value == MOVE -> send_phase(old, ACCEPT, MOVE_TWICE, BC)
         :: else -> send_phase(old, ACCEPT, EXPAND_MOVE, BC)
         fi
-    :: old.phase == ACCEPT ->
+    :: old.phase == ACCEPT && !STABLE(old.value) ->
 #ifdef EARLY_APPLY
         publish(old.value);
 #endif
@@ -183,10 +206,13 @@ inline advance_old() {
         :: old.value == MOVE_TWICE -> send_phase(old, COMMIT, old.value, DE)
         :: else -> send_phase(old, COMMIT, old.value, CD)
         fi
-    :: old.phase == COMMIT ->
+    :: old.phase == COMMIT || DIRECT(old) ->
         publish(old.value);
         if
-        :: SLOT(old.value) == 1 -> send_phase(old, PREPARE, old.value, BC)
+        :: old.value == MOVE -> send_phase(old, PREPARE, old.value, BC)
+        /* Reuse the ballot before any checkpoint write. */
+        :: old.value == EXPAND -> send_phase(old, ACCEPT, EXPAND_MOVE, old.targets)
+        :: old.value == EXPAND -> send_phase(old, ACCEPT, EXPAND_TWICE, old.targets)
         :: else -> old.phase = DONE
         fi
     fi
@@ -226,6 +252,11 @@ inline advance_new() {
         if
         :: latest != fresh.value -> send_phase(fresh, COMMIT, latest, BC)
         :: latest == fresh.value ->
+#ifdef CHECK_BASE_ONLY
+            assert(SLOT(latest) >= SLOT(lastOK));
+#else
+            assert(SLOT(latest) >= SLOT(lastOK) || inherited == lastOK);
+#endif
             if
             :: inherited -> send_phase(fresh, ACCEPT, inherited, BC)
             :: !inherited && !latest -> send_phase(fresh, ACCEPT, MOVE + EXPAND - first, BC)
@@ -234,12 +265,12 @@ inline advance_new() {
                 send_phase(fresh, ACCEPT, (latest == MOVE -> MOVE_EXPAND : EXPAND_TWICE), BC)
             fi
         fi
-    :: fresh.phase == ACCEPT ->
+    :: fresh.phase == ACCEPT && !STABLE(fresh.value) ->
         if
         :: fresh.value == MOVE_TWICE -> send_phase(fresh, COMMIT, fresh.value, CD)
         :: else -> send_phase(fresh, COMMIT, fresh.value, BC)
         fi
-    :: fresh.phase == COMMIT ->
+    :: fresh.phase == COMMIT || DIRECT(fresh) ->
         if
         :: SLOT(fresh.value) == 1 ->
 #ifdef BLIND_FRESH
@@ -280,6 +311,9 @@ init {
     :: deliver(old, 2, !crashed)
     :: deliver(old, 3, !crashed)
     :: deliver(old, 4, !crashed)
+    :: checkpoint(0)
+    :: checkpoint(1)
+    :: checkpoint(2)
     :: atomic { !crashed && old.phase != DONE && old.acks == old.targets -> advance_old() }
     :: atomic { !crashed -> restart() }
     :: io(fresh, 1)

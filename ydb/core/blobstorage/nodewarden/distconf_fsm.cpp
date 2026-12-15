@@ -986,7 +986,11 @@ namespace NKikimr::NStorage {
             successfulDisks = GetProposalAcks(*res, proposition.Committing);
         }
         const bool advancesConflict = IsConflictingGenerationAdvance(proposition);
-        const bool startCommit = !proposition.Committing && (proposition.Ballot || RequiresCommitBarrier(proposition.StorageConfig));
+        const bool sameVoters = proposition.Ballot && std::ranges::is_permutation(
+            GetConfigVoters(*proposition.Base).GetDisks(), GetConfigVoters(proposition.StorageConfig).GetDisks(), SameConfigVoter);
+        const bool startCommit = !proposition.Committing && (proposition.Ballot
+            ? !sameVoters || !HasCommitQuorum(proposition.StorageConfig, successfulDisks, *Cfg)
+            : RequiresCommitBarrier(proposition.StorageConfig));
         const auto hasQuorum = [&](TStringStream& err) {
             if (!proposition.Ballot) {
                 const auto *previous = !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr;
@@ -1035,9 +1039,8 @@ namespace NKikimr::NStorage {
                 ConfigRecoveryRequired = false;
             }
             ApplyCommittedStorageConfig(proposition.StorageConfig);
-            if (proposition.Ballot && UsesConfigBallot(proposition.StorageConfig)
-                    && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()
-                    && std::ranges::equal(GetConfigVoters(*proposition.Base).GetDisks(), VotingLayout.GetDisks(), SameConfigVoter)) {
+            if (sameVoters && UsesConfigBallot(proposition.StorageConfig)
+                    && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()) {
                 PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig)});
             }
 

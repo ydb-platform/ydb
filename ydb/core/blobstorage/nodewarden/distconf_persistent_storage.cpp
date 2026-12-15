@@ -300,11 +300,11 @@ namespace NKikimr::NStorage {
         const bool sameAccepted = record.HasAcceptedBallot() && TStorageConfigMeta(accepted) == TStorageConfigMeta(*config);
         const bool pending = !record.GetCommitPendingFingerprint().empty();
         const bool sameRound = record.HasAcceptedBallot() && requested == ConfigBallotOrder(record.GetAcceptedBallot());
+        if ((commit || votingCluster) && TStorageConfigMeta(base) == TStorageConfigMeta(*config)) {
+            record.MutablePromisedBallot()->CopyFrom(ballot);
+            return true;
+        }
         if (commit) {
-            if (TStorageConfigMeta(base) == TStorageConfigMeta(*config)) {
-                record.MutablePromisedBallot()->CopyFrom(ballot);
-                return true;
-            }
             if (!sameAccepted) {
                 if (!CanAdvanceCheckpoint(*config, pending ? accepted : base)
                         || (sameRound && TStorageConfigMeta(config->GetPrevConfig()) == TStorageConfigMeta(accepted.GetPrevConfig()))) {
@@ -318,12 +318,14 @@ namespace NKikimr::NStorage {
             return true;
         }
         if (!sameAccepted) {
-            const auto& parent = pending ? accepted : base;
-            if (config->GetGeneration() <= parent.GetGeneration() || TStorageConfigMeta(config->GetPrevConfig()) != TStorageConfigMeta(parent)
-                    || (!pending && sameRound)) {
+            const TStorageConfigMeta parent(config->GetPrevConfig());
+            const bool advance = pending || (votingCluster && record.HasAcceptedBallot() && parent == TStorageConfigMeta(accepted));
+            const auto& previous = advance ? accepted : base;
+            if (config->GetGeneration() <= previous.GetGeneration() || parent != TStorageConfigMeta(previous)
+                    || (!advance && sameRound)) {
                 return false;
             }
-            if (pending) {
+            if (advance) {
                 record.MutableCommittedStorageConfig()->Swap(record.MutableProposedStorageConfig());
                 record.ClearCommitPendingFingerprint();
             }

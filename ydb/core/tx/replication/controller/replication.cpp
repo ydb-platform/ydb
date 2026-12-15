@@ -225,15 +225,6 @@ class TReplication::TImpl: public TLagProvider {
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
-        if (Config.GetReplicateChangefeeds()) {
-            request.CdcOwner = PathId;
-            request.DiscoveryRevision = ++DiscoveryRevision;
-            request.HasCdcTargets = !CdcChildren.empty();
-            request.RegisteredCdc = std::exchange(SchemaSync.RegisteredCdc, std::nullopt);
-            if (request.RegisteredCdc != request.HasCdcTargets) {
-                request.WalkDue = true;
-            }
-        }
 
         SchemaRoundRequested = false;
         SchemaPollerRevision = CredentialsRevision;

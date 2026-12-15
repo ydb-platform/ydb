@@ -1,7 +1,6 @@
 #pragma once
 
 #include <ydb/core/base/defs.h>
-#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/string.h>
@@ -41,10 +40,6 @@ struct TSchemaRoundRequest {
     std::optional<ui64> KnownVersion;
     bool WalkDue = true;
     ui32 MaxInflight = 32;
-    TPathId CdcOwner;
-    ui64 DiscoveryRevision = 0;
-    bool HasCdcTargets = false;
-    std::optional<bool> RegisteredCdc;
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

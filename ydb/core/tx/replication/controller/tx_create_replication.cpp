@@ -50,6 +50,7 @@ public:
 
         auto& config = *record.MutableConfig();
         const auto& flags = AppData(ctx)->FeatureFlags;
+        const bool fixedTargets = config.HasSpecific() && !IsSchemaSync(config);
         const bool bootstrapCdc = config.GetInitialScan() || IsSwitchover(config);
         const bool cdcEnabled = flags.GetEnableCdcReplication()
             && flags.GetEnableTopicReplication()
@@ -57,7 +58,7 @@ public:
 
         const auto& source = config.GetSrcConnectionParams();
         const bool supportsMirroring = !source.HasStaticCredentials() && !source.HasIamCredentials() && !source.HasCaCert();
-        config.SetReplicateChangefeeds(config.HasSpecific() && bootstrapCdc && cdcEnabled && supportsMirroring);
+        config.SetReplicateChangefeeds(fixedTargets && bootstrapCdc && cdcEnabled && supportsMirroring);
 
         const auto initialState = InitialReplicationState(config);
 

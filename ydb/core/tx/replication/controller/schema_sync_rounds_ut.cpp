@@ -1,7 +1,6 @@
 #include "schema_sync_ut_env.h"
 
 #include <ydb/core/protos/replication.pb.h>
-#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -37,41 +36,6 @@ void AlterSourceEndpoint(TSchemaSyncEnv& env) {
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
-    Y_UNIT_TEST_TWIN(DiscoverTableWithChangefeed, Directory) {
-        auto flags = TSchemaSyncEnv::DefaultFlags();
-        flags.FeatureFlags.SetEnableCdcReplication(true);
-        flags.FeatureFlags.SetEnableCdcHandoff(true);
-        flags.FeatureFlags.SetEnableTopicReplication(true);
-        flags.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
-        const TString addFeed = "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');";
-        TSchemaSyncEnv env(true, flags, {CreateT1, addFeed}, Directory ? "/Root/src" : "/Root/src/t1");
-
-        const TString table = Directory ? "/Root/dst/t1" : "/Root/dst";
-        const auto mirrored = [&] {
-            const auto topic = env.Destination.GetDescription(table + "/feed/streamImpl").GetPathDescription();
-            return topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
-        };
-        env.WaitFor(mirrored, "changefeed mirror");
-        UNIT_ASSERT_VALUES_EQUAL(env.Describe().HasSchemaSync(), Directory);
-        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
-
-        if (Directory) {
-            env.RebootController();
-            env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
-            env.WaitFor([&] {
-                return !env.Describe().TargetsSize() && !env.Destination.GetDescription(TSchemaSyncEnv::ReplicationPath)
-                    .GetPathDescription().GetReplicationDescription().GetManagesChangefeeds();
-            }, "table and changefeed removal");
-
-            env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
-            env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
-            env.Exec(env.Source, CreateT1);
-            env.Exec(env.Source, addFeed);
-            env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
-            env.WaitFor(mirrored, "changefeed on a re-created table");
-        }
-    }
-
     Y_UNIT_TEST(InitialRoundIsTheDiscovery) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
 

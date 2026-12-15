@@ -1,8 +1,5 @@
 #include "controller_impl.h"
 #include "schema_sync.h"
-#include "target_cdc.h"
-
-#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <ydb/core/protos/replication.pb.h>
 
@@ -79,7 +76,6 @@ public:
             return true;
         }
 
-        state.RegisteredCdc = result.RegisteredCdc;
         if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
@@ -335,19 +331,13 @@ private:
 
 }; // TTxSchemaSyncRoundResult
 
-const TReplication::ITarget* TController::FindSchemaParent(const TReplication& replication, const TReplication::ITarget& target) {
-    if (const auto* cdc = TTargetCdcTopic::Cast(&target)) {
-        return replication.FindTarget(cdc->GetCdc().GetParentTargetId());
-    }
-    return replication.FindBaseTableTarget(target);
-}
-
 TSchemaObject* TController::FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const {
     if (!IsSchemaSync(replication.GetConfig())) {
         return nullptr;
     }
-    const auto* table = target.GetKind() == TReplication::ETargetKind::Table
-        ? &target : FindSchemaParent(replication, target);
+    const auto* table = target.GetKind() == TReplication::ETargetKind::IndexTable
+        ? replication.FindBaseTableTarget(target)
+        : &target;
     return table ? replication.GetSchemaSync().FindByTargetId(table->GetId()) : nullptr;
 }
 
@@ -358,7 +348,9 @@ TVector<ui64> TController::CollectSchemaObjectTargets(TReplication& replication,
         return targets;
     }
     for (auto* target : replication.GetTargets()) {
-        if (target == table || FindSchemaParent(replication, *target) == table) {
+        if (target == table || (target->GetKind() == TReplication::ETargetKind::IndexTable
+            && replication.FindBaseTableTarget(*target) == table))
+        {
             targets.push_back(target->GetId());
         }
     }
@@ -391,13 +383,7 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
 
         const auto stream = target->GetStreamState();
         const auto dst = target->GetDstState();
-        if (target->GetKind() == TReplication::ETargetKind::CdcTopic) {
-            // The parent DROP removes the destination feed. Only clean up its source consumer.
-            if (stream == TReplication::EStreamState::Creating || stream == TReplication::EStreamState::Removing) {
-                continue;
-            }
-            target->SetDstState(TReplication::EDstState::Done);
-        } else if (target->GetKind() == TReplication::ETargetKind::IndexTable && stream != TReplication::EStreamState::Creating
+        if (target->GetKind() == TReplication::ETargetKind::IndexTable && stream != TReplication::EStreamState::Creating
             && !target->GetDstPathId() && (dst == TReplication::EDstState::Creating || dst == TReplication::EDstState::Alter))
         {
             // An index creator never creates anything, it only waits for the table: stop it.
@@ -410,7 +396,7 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
         }
 
         const bool hasStream = target->GetStreamName() && stream != TReplication::EStreamState::Removed;
-        if (target->GetDstPathId() && target->GetKind() != TReplication::ETargetKind::CdcTopic) {
+        if (target->GetDstPathId()) {
             target->SetDstState(TReplication::EDstState::Removing);
             target->SetStreamState(hasStream ? TReplication::EStreamState::Removing : TReplication::EStreamState::Removed);
         } else if (hasStream) {
@@ -463,10 +449,7 @@ void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& re
     }
 }
 
-bool TController::HasSchemaChildren(const TReplication& replication, const TReplication::ITarget& table) {
-    if (!replication.GetCdcChildren(table.GetId()).empty()) {
-        return true;
-    }
+bool TController::HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table) {
     return AnyOf(replication.GetTargets(), [&](const auto* target) {
         return replication.FindBaseTableTarget(*target) == &table;
     });

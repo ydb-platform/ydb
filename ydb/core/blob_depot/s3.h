@@ -62,7 +62,10 @@ namespace NKikimr::NBlobDepot {
         ui32 CurrentMaxWritesInFlight = 32;
         ui32 ConsecutiveSuccessfulWriteBatches = 0;
         ui32 S3WritesInFlight = 0;
+        static constexpr size_t MaxPendingPrepareWrites = 1024;
+        static constexpr size_t MaxPendingPrepareBytes = 32'000'000;
         std::deque<TEvBlobDepot::TEvPrepareWriteS3::TPtr> PendingPrepareWrites;
+        size_t PendingPrepareBytes = 0;
 
         ui32 MaxWritesInFlight() const { return S3ControlLimit(Self->S3MaxWritesInFlight); }
 

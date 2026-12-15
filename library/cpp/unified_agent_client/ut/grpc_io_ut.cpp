@@ -296,6 +296,22 @@ protected:
         WaitUntilDrained();
     }
 
+    void CheckPendingAck(TClientMessage first, size_t maxCalls) {
+        Receiver.DeferFirstAck = true;
+        Receiver.Streams.assign(9, {1024, 256});
+        Receiver.Streams.push_back({1024, 1024});
+        ASSERT_NO_FATAL_FAILURE(Start(4096));
+        // The second record cannot fit after compaction. The third lets
+        // the server acknowledge the first without a separate ACK.
+        Session->Send(std::move(first));
+        Session->Send(MakeFixedEnvelope());
+        Session->Send(TClientMessage{"next"});
+        WaitUntilDrained();
+        EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 2);
+        EXPECT_EQ(Counters->DroppedMessages.Val(), 1);
+        EXPECT_LE(Counters->GrpcCalls.Val(), maxCalls);
+    }
+
     void TearDown() override {
         if (Session) {
             Session->Close(TDuration::Seconds(10));
@@ -440,17 +456,13 @@ TEST_F(TGrpcSessionTest, ReplacementWithoutAdvertisementGetsTheCompleteRecord) {
 }
 
 TEST_F(TGrpcSessionTest, PendingAckDoesNotRenewTheNextRecordsProbeBudget) {
-    Receiver.DeferFirstAck = true;
-    Receiver.Streams.assign(7, {1024, 256});
-    Receiver.Streams.push_back({1024, 1024});
-    ASSERT_NO_FATAL_FAILURE(Start(4096));
-    Session->Send(TClientMessage{"first"});
-    Session->Send(MakeFixedEnvelope());
-    Session->Send(TClientMessage{"next"});
-    WaitUntilDrained();
-    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 2);
-    EXPECT_EQ(Counters->DroppedMessages.Val(), 1);
-    EXPECT_LE(Counters->GrpcCalls.Val(), 5);
+    CheckPendingAck(TClientMessage{"first"}, 5);
+}
+
+TEST_F(TGrpcSessionTest, LaterProbeDoesNotResetAnUnacknowledgedRecordsBudget) {
+    TClientMessage first{};
+    first.DeferredPayload = Deferred(512, [](size_t available) { return TString(available, 'a'); });
+    CheckPendingAck(std::move(first), 6);
 }
 
 TEST_F(TGrpcSessionTest, StopRetryingWhenEvenTheEnvelopeDoesNotFit) {

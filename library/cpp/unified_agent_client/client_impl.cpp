@@ -876,7 +876,7 @@ namespace NUnifiedAgent::NPrivate {
         // Split a rejected batch immediately. After a second rejection use the
         // measured cap for all deferred records on this stream, including
         // pipelined writes. Ordinary records are always retried intact.
-        const bool useMeasuredLimit = !single || (deferred && ReceiveLimit.Rejections >= 2);
+        const bool useMeasuredLimit = !single || (deferred && ReceiveLimit.ShouldCompact(message));
         const auto advertised = single && deferred ? ReceiveLimit.Bytes : ReceiveLimit.BatchBytes;
         SerializedRequestLimit = useMeasuredLimit ? Min(advertised, ReceiveLimit.RetryBytes) : advertised;
         const bool exceedsWireLimit = newSerializedRequestSize > SerializedRequestLimit;
@@ -896,7 +896,7 @@ namespace NUnifiedAgent::NPrivate {
             try {
                 formatted = deferred.Format(message.Message.Payload, limit);
                 if (!formatted && exceedsWireLimit && SerializedRequestLimit < ReceiveLimit.Bytes
-                        && ReceiveLimit.CanProbe(seqNo)) {
+                        && ReceiveLimit.CanProbe(message)) {
                     // Even an identical advertisement can mask a change in
                     // the transport filter. Probe before skipping this record.
                     SerializedRequestLimit = ReceiveLimit.Bytes;
@@ -1086,9 +1086,9 @@ namespace NUnifiedAgent::NPrivate {
             protocolVersion.Defined() ? ToString(*protocolVersion) : TString("legacy"));
     }
 
-    void TClientSession::TReceiveLimit::ObserveRejection(const grpc::Status& status, ui64 firstSeqNo) {
+    bool TClientSession::TReceiveLimit::ObserveRejection(const grpc::Status& status, ui64 firstSeqNo) {
         if (status.error_code() != grpc::StatusCode::RESOURCE_EXHAUSTED) {
-            return;
+            return false;
         }
 
         // A legacy receiver may omit the header. gRPC's server message-size
@@ -1099,29 +1099,36 @@ namespace NUnifiedAgent::NPrivate {
         if (!detail.SkipPrefix("SERVER: Received message larger than max (")
                 && !detail.SkipPrefix("Received message larger than max (")
                 && !detail.SkipPrefix("grpc: received message larger than max (")) {
-            return;
+            return false;
         }
         TStringBuf actual, maximum;
         size_t sent, limit;
         if (detail.ChopSuffix(")") && detail.TrySplit(" vs. ", actual, maximum)
                 && TryFromString(actual, sent) && TryFromString(maximum, limit)
                 && limit && limit < sent && limit < Bytes) {
-            if (firstSeqNo > RetrySeqNo) {
-                StartProbe(firstSeqNo);
-            }
-            Rejections = Min(Rejections + 1, MaxAttempts);
-            if (Bytes != Max<size_t>()) {
-                LargestRejectedAdvertisement = Max(LargestRejectedAdvertisement, Bytes);
-            }
+            // The first rejection is a hint. A further size rejection while
+            // the affected batch is pending confirms the transport limit.
+            Confirmed = RetrySeqNo >= firstSeqNo;
+            RetrySeqNo = Max(firstSeqNo, RetrySeqNo);
             RetryBytes = limit;
+            return true;
         }
+        return false;
     }
 
     void TClientSession::OnGrpcCallFinished(const grpc::Status& finishStatus) {
         Y_ABORT_UNLESS(!Closed);
         Y_ABORT_UNLESS(ActiveGrpcCall);
-        if (ActiveGrpcCall->Initialized() && GrpcInflightMessages) {
-            ReceiveLimit.ObserveRejection(finishStatus, *AckSeqNo + 1);
+        if (ActiveGrpcCall->Initialized() && GrpcInflightMessages
+                && ReceiveLimit.ObserveRejection(finishStatus, *AckSeqNo + 1)) {
+            const auto index = ReceiveLimit.RetrySeqNo - *AckSeqNo - 1;
+            if (index < WriteQueue.size()) {
+                auto& message = WriteQueue[index];
+                message.Rejections = Min(message.Rejections + 1, TReceiveLimit::MaxAttempts);
+                if (ReceiveLimit.Bytes != Max<size_t>()) {
+                    message.LargestRejectedAdvertisement = Max(message.LargestRejectedAdvertisement, ReceiveLimit.Bytes);
+                }
+            }
         }
         ActiveGrpcCall = nullptr;
         if (!finishStatus.ok() && finishStatus.error_code() == grpc::StatusCode::ALREADY_EXISTS) {

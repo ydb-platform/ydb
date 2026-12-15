@@ -186,6 +186,9 @@ namespace NUnifiedAgent::NPrivate {
             TClientMessage Message;
             size_t Size;
             bool Skipped;
+            // Pipelined writes may fail before earlier records are acknowledged.
+            unsigned Rejections = 0;
+            size_t LargestRejectedAdvertisement = 0;
         };
 
         struct TReceiveLimit {
@@ -197,12 +200,19 @@ namespace NUnifiedAgent::NPrivate {
             size_t Bytes = Max<size_t>();
             size_t BatchBytes = Max<size_t>();
             size_t RetryBytes = Max<size_t>();
-            size_t LargestRejectedAdvertisement = 0;
             ui64 RetrySeqNo = 0;
-            unsigned Rejections = 0;
+            bool Confirmed = false;
+            bool Changed = false;
 
-            bool CanProbe(ui64 seqNo) const {
-                return seqNo != RetrySeqNo || Rejections < NormalAttempts;
+            bool CanProbe(const TPendingMessage& message) const {
+                const bool larger = Changed && Bytes != Max<size_t>() && Bytes > message.LargestRejectedAdvertisement;
+                return message.Rejections < (larger ? MaxAttempts : NormalAttempts);
+            }
+
+            bool ShouldCompact(const TPendingMessage& message) const {
+                // Revalidate rejected records once on a replacement stream.
+                // New arrivals share the confirmed limit on that stream.
+                return Confirmed && (!Changed || !message.Rejections || !CanProbe(message));
             }
 
             void Update(TFMaybe<size_t> value, ui64 firstSeqNo, bool newSession = false) {
@@ -214,27 +224,18 @@ namespace NUnifiedAgent::NPrivate {
                     *this = {.Bytes = advertised, .BatchBytes = BatchBytes};
                     return;
                 }
-                const bool larger = value.GetOrElse(0) > LargestRejectedAdvertisement;
-                if ((newSession || advertised != Bytes) && Rejections < (larger ? MaxAttempts : NormalAttempts)) {
-                    // A replacement session may have a different transport
-                    // filter even if its advertisement stayed the same.
-                    RetryBytes = Max<size_t>();
-                }
+                Changed = newSession || advertised != Bytes;
                 Bytes = advertised;
             }
 
             void StartProbe(ui64 seqNo) {
                 // Earlier writes may still be awaiting an ACK. Charge a
                 // rejection to the record we actually tried over the limit.
-                if (RetrySeqNo != seqNo) {
-                    RetrySeqNo = seqNo;
-                    Rejections = 0;
-                    LargestRejectedAdvertisement = 0;
-                }
+                RetrySeqNo = seqNo;
                 RetryBytes = Max<size_t>();
             }
 
-            void ObserveRejection(const grpc::Status& status, ui64 firstSeqNo);
+            bool ObserveRejection(const grpc::Status& status, ui64 firstSeqNo);
         };
 
         class TRequestBuilder {

@@ -141,7 +141,7 @@ static void WriteQuotedTxtValue(IOutputStream& out, TStringBuf value) {
 }
 
 static bool QuoteTxtLoginValue(TStringBuf key, TStringBuf value) {
-    return (key == "subject" || key == "subject_preview" || key == "login_user" || key == "reason")
+    return (key == "subject" || key == "subject_preview" || key == "login_user" || key == "login_user_preview" || key == "reason")
         && PlainTxtPrefix(value) != value.size();
 }
 
@@ -193,9 +193,6 @@ static size_t FieldBytes(const TAuditLogParts& fields) {
 }
 
 static void MarkTruncated(TAuditLogParts& fields, TStringBuf key) {
-    if (key == "subject_preview") {
-        key = "subject";
-    }
     if (fields.empty() || fields.back().first != "truncated_fields") {
         fields.emplace_back("truncated_fields", key);
     } else if (fields.back().second != "..." && !fields.back().second.Contains(key)) {
@@ -216,12 +213,31 @@ static size_t Utf8PrefixLength(TStringBuf value, size_t limit) {
     return limit;
 }
 
+// A shortened name or SID can be a different account. Only a complete
+// identity belongs in the canonical field, including after a second reduction.
+static TStringBuf PreviewKey(TStringBuf key) {
+    if (key == "subject") {
+        return "subject_preview";
+    }
+    if (key == "login_user") {
+        return "login_user_preview";
+    }
+    return key;
+}
+
+static auto FindLoginField(TAuditLogParts& fields, TStringBuf key) {
+    return FindIf(fields, [key, preview = PreviewKey(key)](const auto& field) {
+        return field.first == key || field.first == preview;
+    });
+}
+
 static bool Shorten(TAuditLogParts& fields, TStringBuf key, size_t length) {
-    auto it = FindIf(fields, [key](const auto& field) { return field.first == key; });
+    auto it = FindLoginField(fields, key);
     if (it == fields.end() || it->second.size() <= length || (length && it->second == "{none}")) {
         return false;
     }
     if (length) {
+        it->first = PreviewKey(key);
         it->second = it->second.substr(0, Utf8PrefixLength(it->second, length));
     } else {
         fields.erase(it);
@@ -396,17 +412,18 @@ struct TLoginSize {
     size_t FitPrefix(TAuditLogParts& parts, TStringBuf key) {
         auto fields = parts;
         MarkTruncated(fields, key);
-        auto it = FindIf(fields, [key](const auto& field) { return field.first == key; });
+        auto it = FindLoginField(fields, key);
         if (it == fields.end() || it->second == "{none}" || it->second.empty()) {
             return 0;
         }
-        // A prefix can be a different account's complete SID.
-        if (key == "subject") {
-            it->first = "subject_preview";
-        }
+        it->first = PreviewKey(key);
         const TString value = std::move(it->second);
         it->second.clear();
-        const auto base = Measure(fields);
+        auto base = Measure(fields);
+        if ((!base || base >= Limit) && key == "login_user") {
+            fields.back().second = "...";
+            base = Measure(fields);
+        }
         if (!base || base >= Limit) {
             return 0;
         }
@@ -435,9 +452,8 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
 
     // Without an authenticated SID the attempted name is the only account
     // identifier. A diagnostic may contain another copy of that name.
-    const bool preview = AnyOf(parts, [](const auto& field) { return field.first == "subject_preview"; });
-    const bool authenticated = preview || AnyOf(parts, [](const auto& field) {
-        return field.first == "subject" && field.second && field.second != "{none}";
+    const bool authenticated = AnyOf(parts, [](const auto& field) {
+        return field.first == "subject_preview" || (field.first == "subject" && field.second && field.second != "{none}");
     });
     if (target == ELoginLimit::Queue && !authenticated && AnyOf(parts, [](const auto& field) {
             return field.first == "status" && field.second == "ERROR";
@@ -448,9 +464,8 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
         constexpr size_t MaxFailurePreviewBytes = 8 * 1024;
         size.Limit = Min(limit, MaxFailurePreviewBytes + encode.Envelope.Overhead);
     }
-    const TStringBuf identity = preview ? "subject_preview" : authenticated ? "subject" : "login_user";
-    const bool partial = preview || (!parts.empty() && parts.back().first == "truncated_fields"
-        && parts.back().second.Contains(identity));
+    const TStringBuf identity = authenticated ? "subject" : "login_user";
+    const bool partial = AnyOf(parts, [preview = PreviewKey(identity)](const auto& field) { return field.first == preview; });
     if (partial || !authenticated) {
         if (const auto bytes = size.FitPrefix(parts, partial ? identity : "reason")) {
             return bytes;
@@ -470,16 +485,12 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
         {"reason", 4, true}, {"login_user_level", 0, true}, {"remote_address", 0, true},
         {"reason", 0, true}, {"detailed_status", 0, true},
     };
-    // Kafka may accept the connection anonymously. Keep the attempted name
-    // if possible, but never let it displace subject={none} on success.
-    const bool anonymousSuccess = !authenticated && AnyOf(parts, [](const auto& field) {
-        return field.first == "status" && field.second == "SUCCESS";
-    });
-    const TReduction byName[] = {
-        {"reason", 64, true}, {"reason", 4, true}, {"sanitized_token", 0},
-        {"database", 0}, {"login_user_level", 0}, {"reason", 0, true},
+    // Keep subject={none} on failed attempts and anonymous Kafka successes.
+    static constexpr TReduction byName[] = {
+        {"reason", 64, true}, {"reason", 4, true}, {"sanitized_token", 0, true},
+        {"database", 0, true}, {"login_user_level", 0}, {"reason", 0, true},
         {"remote_address", 0, true}, {"detailed_status", 0, true},
-        {anonymousSuccess ? "login_user" : "subject", 0, !anonymousSuccess},
+        {"login_user", 0},
     };
     using TReductions = std::span<const TReduction>;
     const auto reductions = authenticated ? TReductions(bySid) : TReductions(byName);
@@ -493,49 +504,63 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
     auto reduce = [&](TAuditLogParts& fields, TStringBuf key, size_t length) -> size_t {
         return Shorten(fields, key, length) ? keepIfFits(fields) : 0;
     };
-    auto keepAnonymous = [&](TAuditLogParts& fields) -> size_t {
-        // A successful anonymous login must remain distinguishable from
-        // a missing SID. Abbreviate the list of omitted fields first.
+    auto abbreviateMarker = [&](TAuditLogParts& fields) -> size_t {
+        // Prefer the actual event fields over the list of omitted keys.
         if (fields.empty() || fields.back().first != "truncated_fields") {
             return 0;
         }
         fields.back().second = "...";
         return keepIfFits(fields);
     };
-    for (bool allowPrefix : {false, true}) {
-        if (partial && !allowPrefix) {
+    // Keep the address with the identities before considering any previews.
+    // A verified SID takes precedence if both identities cannot fit together.
+    enum class EKeep { Both, Sid, Preview };
+    for (const auto keep : {EKeep::Both, EKeep::Sid, EKeep::Preview}) {
+        if ((partial && keep != EKeep::Preview) || (!authenticated && keep == EKeep::Sid)) {
             continue;
         }
         auto fields = parts;
         for (const auto& step : reductions) {
-            if (!authenticated && step.Key == "remote_address") {
-                if (!allowPrefix) {
-                    break;
-                }
-                // Prefer the peer over an unverified name. If the peer still
-                // cannot fit, keep the name available for the next attempt.
-                auto withoutName = fields;
-                if (const auto bytes = reduce(withoutName, "login_user", 0)) {
-                    return bytes;
-                }
-                if (anonymousSuccess) {
-                    if (const auto bytes = keepAnonymous(withoutName)) {
+            if (keep == EKeep::Both && step.Key == "login_user") {
+                continue;
+            }
+            if (step.Key == "remote_address") {
+                auto withPeer = fields;
+                if (!authenticated && keep == EKeep::Preview) {
+                    if (const auto bytes = reduce(withPeer, "login_user", 0)) {
                         return bytes;
                     }
+                }
+                if (const auto bytes = abbreviateMarker(withPeer)) {
+                    return bytes;
+                }
+                if (const auto bytes = reduce(withPeer, "reason", 0)) {
+                    return bytes;
+                }
+                if (const auto bytes = reduce(withPeer, "detailed_status", 0)) {
+                    return bytes;
+                }
+                if (keep == EKeep::Both) {
+                    break;
                 }
             }
             if (const auto bytes = reduce(fields, step.Key, step.Bytes)) {
                 return bytes;
             }
-            if (allowPrefix && step.TryPrefix) {
+            if (keep == EKeep::Preview && step.TryPrefix) {
                 if (const auto bytes = size.FitPrefix(fields, identity)) {
                     parts = std::move(fields);
                     return bytes;
                 }
             }
         }
-        if (allowPrefix) {
-            return anonymousSuccess ? keepAnonymous(fields) : reduce(fields, identity, 0);
+        if (keep == EKeep::Preview && authenticated) {
+            if (const auto bytes = reduce(fields, identity, 0)) {
+                return bytes;
+            }
+        }
+        if (const auto bytes = abbreviateMarker(fields)) {
+            return bytes;
         }
     }
     return 0;

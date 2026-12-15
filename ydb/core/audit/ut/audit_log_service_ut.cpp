@@ -267,7 +267,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         });
         UNIT_ASSERT_LT(result.size(), 1024 * 1024);
         UNIT_ASSERT_STRING_CONTAINS(result, "operation=LOGIN, status=ERROR,");
-        UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user="Doe\u002C )");
+        UNIT_ASSERT(!result.Contains("login_user="));
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user_preview="Doe\u002C )");
         UNIT_ASSERT_STRING_CONTAINS(result, R"(reason="Cannot find user 'Doe\u002C )");
         UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=reason login_user");
     }
@@ -360,7 +361,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_VALUES_EQUAL(json["subject"].GetStringSafe(), "{none}");
         UNIT_ASSERT_VALUES_EQUAL(json["remote_address"].GetStringSafe(), "127.0.0.1");
         UNIT_ASSERT_VALUES_EQUAL(json["detailed_status"].GetStringSafe(), "UNAUTHORIZED");
-        UNIT_ASSERT(json["login_user"].GetStringSafe().StartsWith(name.substr(0, 1024)));
+        UNIT_ASSERT(!json.Has("login_user"));
+        UNIT_ASSERT(json["login_user_preview"].GetStringSafe().StartsWith(name.substr(0, 1024)));
         UNIT_ASSERT(json["reason"].GetStringSafe().StartsWith("Cannot find user '"));
         UNIT_ASSERT_VALUES_EQUAL(json["truncated_fields"].GetStringSafe(), "reason login_user");
     }
@@ -394,7 +396,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         const auto line = FormatForReceiver(test, 235);
         UNIT_ASSERT_STRING_CONTAINS(line, "subject=ouruser,");
         UNIT_ASSERT_STRING_CONTAINS(line, "status=SUCCESS");
-        UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=sanitized_token login_user");
+        UNIT_ASSERT_STRING_CONTAINS(line, "remote_address=127.0.0.1,");
+        UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser, truncated_fields=...");
     }
 
     Y_UNIT_TEST(LoggingLoginKeepsSidWhenShorterPreviewsFit) {
@@ -471,7 +474,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         };
         for (const auto& [limit, name, peer, nameFits] : {
                 TCase{230, "myserviceaccount", "::1", true},
-                TCase{192, "bob", "::1", false},
+                TCase{192, "bob", "::1", true},
                 TCase{184, "ouruser", "127.0.0.1", false}}) {
             NKikimrConfig::TAppConfig config;
             auto* ua = config.MutableAuditConfig()->MutableUnifiedAgentBackend();
@@ -530,7 +533,29 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=");
     }
 
-    Y_UNIT_TEST(LoggingFailedLoginKeepsPeerBeforeAttemptedName) {
+    Y_UNIT_TEST_TWIN(LoggingFailedLoginPrefersIdentityAndPeerToTruncationMetadata, NameFits) {
+        const auto limit = NameFits ? 254u : 181u;
+        NKikimrConfig::TAppConfig config;
+        config.MutableLogConfig()->MutableUAClientConfig()->SetGrpcMaxMessageSize(limit);
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
+        const auto result = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "localhost"},
+            {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"detailed_status", "UNAUTHORIZED"}, {"reason", "Invalid password"},
+            {"database", "/Root"}, {"login_user", "aliceexampleaccount"},
+        });
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), limit);
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}, remote_address=localhost");
+        UNIT_ASSERT_STRING_CONTAINS(result, "operation=LOGIN, status=ERROR");
+        UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=...");
+        if (NameFits) {
+            UNIT_ASSERT_STRING_CONTAINS(result, "login_user=aliceexampleaccount,");
+        } else {
+            UNIT_ASSERT(!result.Contains("login_user="));
+        }
+    }
+
+    Y_UNIT_TEST(LoggingFailedLoginKeepsPeerAndNameWithAbbreviatedMarker) {
         NKikimrConfig::TAppConfig config;
         config.MutableLogConfig()->MutableUAClientConfig()->SetGrpcMaxMessageSize(238);
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
@@ -543,7 +568,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), 238);
         UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}, remote_address=192.0.2.1");
         UNIT_ASSERT_STRING_CONTAINS(result, "status=ERROR, detailed_status=UNAUTHORIZED");
-        UNIT_ASSERT(!result.Contains("login_user="));
+        UNIT_ASSERT_STRING_CONTAINS(result, "login_user=bob");
     }
 
     Y_UNIT_TEST(LoggingLoginKeepsFailureWhenTheAttemptedNameIsTooLong) {
@@ -560,8 +585,11 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             const auto compact = FormatForReceiver(test, 320);
             UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}");
             UNIT_ASSERT_STRING_CONTAINS(compact, "status=ERROR, detailed_status=" + status);
-            UNIT_ASSERT_STRING_CONTAINS(compact, "login_user=aaaa");
+            UNIT_ASSERT_STRING_CONTAINS(compact, "login_user=" + name + ",");
             UNIT_ASSERT_STRING_CONTAINS(compact, "truncated_fields=");
+            const auto smaller = FormatForReceiver(test, 280);
+            UNIT_ASSERT(!smaller.Contains("login_user="));
+            UNIT_ASSERT_STRING_CONTAINS(smaller, "login_user_preview=aaaa");
         }
     }
 
@@ -743,21 +771,22 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             UNIT_ASSERT_STRING_CONTAINS(result, "operation=LOGIN, status=ERROR, detailed_status=UNAUTHORIZED");
             UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}, remote_address=::1");
             UNIT_ASSERT_STRING_CONTAINS(result, "reason=bbbb");
-            UNIT_ASSERT_STRING_CONTAINS(result, "login_user=aaaa");
+            UNIT_ASSERT(!result.Contains("login_user="));
+            UNIT_ASSERT_STRING_CONTAINS(result, "login_user_preview=aaaa");
             UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=");
             if (limit == 265) {
                 const auto received = FormatForReceiver(test, limit);
                 UNIT_ASSERT_STRING_CONTAINS(received, "subject={none}, remote_address=::1");
-                UNIT_ASSERT_STRING_CONTAINS(received, "detailed_status=UNAUTHORIZED, login_user=aaaa");
-                UNIT_ASSERT(!received.Contains("reason="));
+                UNIT_ASSERT_STRING_CONTAINS(received, "detailed_status=UNAUTHORIZED, reason=bbbb");
+                UNIT_ASSERT_STRING_CONTAINS(received, "login_user_preview=aaaa");
                 // Maximum-width sequence and timestamp leave less payload space.
                 const auto overhead = AgentRequestSize(result) - (result.size() - 1);
                 const auto compact = test.FormatAgentPayload(limit - overhead);
-                UNIT_ASSERT_VALUES_EQUAL(AgentRequestSize(compact), limit);
+                UNIT_ASSERT_LE(AgentRequestSize(compact), limit);
                 UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}, remote_address=::1");
-                UNIT_ASSERT_STRING_CONTAINS(compact, "detailed_status=UNAUTHORIZED, login_user=a");
-                UNIT_ASSERT_STRING_CONTAINS(compact, "truncated_fields=reason login_user sanitized_token");
-                UNIT_ASSERT(!compact.Contains("reason="));
+                UNIT_ASSERT_STRING_CONTAINS(compact, "detailed_status=UNAUTHORIZED, reason=bbbb");
+                UNIT_ASSERT_STRING_CONTAINS(compact, "login_user_preview=aaaa");
+                UNIT_ASSERT_STRING_CONTAINS(compact, "truncated_fields=...");
             }
         }
     }

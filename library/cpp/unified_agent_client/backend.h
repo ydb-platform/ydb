@@ -15,6 +15,11 @@ namespace NUnifiedAgent {
 
     THolder<IRecordConverter> MakeDefaultRecordConverter(bool stripTrailingNewLine = true);
 
+    class ILogBackendWithFallback : public TLogBackend {
+    public:
+        virtual void WriteDataWithFallback(const TLogRecord& record, const TLogRecord& fallback) = 0;
+    };
+
     THolder<TLogBackend> AsLogBackend(const TClientSessionPtr& session, bool stripTrailingNewLine = true);
 
     THolder<TLogBackend> MakeLogBackend(const TClientParameters& parameters,

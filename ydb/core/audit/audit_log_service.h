@@ -8,7 +8,6 @@
 #include <memory>
 
 class TLogBackend;
-struct TLogRecord;
 
 namespace NActors {
     class IActor;
@@ -22,14 +21,15 @@ inline NActors::TActorId MakeAuditServiceID() {
 
 using TAuditLogBackends = TMap<NKikimrConfig::TAuditConfig::EFormat, TVector<THolder<TLogBackend>>>;
 
-// Only the bounded destination needs a shorter copy. Keep the smallest payload
-// the sender accepts if no variant fits the estimated transport budget.
+// Only bounded destinations need a compact alternative. The transport decides
+// whether the primary record fits after the receiver advertises its limit.
 class ILimitedAuditLogBackend {
 public:
     virtual ~ILimitedAuditLogBackend() = default;
     virtual size_t MaxRecordBytes() const = 0;
-    virtual bool TryWriteData(const TLogRecord& record, TString& fallback) = 0;
-    virtual void WritePrepared(const TLogRecord& record) = 0;
+    virtual size_t FallbackRecordBytes() const = 0;
+    virtual TString Prepare(TString line) const = 0;
+    virtual void WritePrepared(TStringBuf primary, TStringBuf fallback) = 0;
 };
 
 std::unique_ptr<NActors::IActor> CreateAuditWriter(TAuditLogBackends&& logBackends);

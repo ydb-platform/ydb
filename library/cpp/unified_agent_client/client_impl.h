@@ -218,6 +218,8 @@ namespace NUnifiedAgent::NPrivate {
             };
 
         private:
+            TAddResult TryAddPayload(const TPendingMessage& message, size_t seqNo, const TString& payload);
+
             struct TMetaItemBuilder {
                 size_t ItemIndex;
                 size_t ValueIndex{0};

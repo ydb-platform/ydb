@@ -19,6 +19,7 @@
 #include "audit_log_service.h"
 #include "audit_log.h"
 
+#include <initializer_list>
 #include <optional>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::AUDIT_LOG_WRITER
@@ -107,9 +108,9 @@ static bool IsLoginOrLogout(const TAuditLogParts& parts) {
 }
 
 static bool NeedsTxtQuotes(TStringBuf value) {
-    // Keep literal backslashes in ordinary SIDs. Quoted values are JSON strings,
-    // so a literal that already looks quoted must itself be quoted.
-    return value.Contains(", ") || (value.StartsWith('"') && value.EndsWith('"')) || AnyOf(value, NEscJ::IsControl);
+    // Keep literal backslashes in ordinary SIDs. A leading quote always starts
+    // a JSON string, so extending a SID prefix never switches it back to plain text.
+    return value.StartsWith('"') || value.Contains(", ") || AnyOf(value, NEscJ::IsControl);
 }
 
 static void WriteQuotedTxtValue(IOutputStream& out, TStringBuf value) {
@@ -168,73 +169,139 @@ void RegisterAuditLogItemBuilder(NKikimrConfig::TAuditConfig::EFormat format, TA
     }
 }
 
-static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
-        TInstant time, const TAuditLogParts& parts) {
-    TString fallback;
-    const auto tryWrite = [&](const TAuditLogParts& fields) {
+// The default Unified Agent converter removes one trailing newline.
+static size_t PayloadBytes(TStringBuf line) {
+    return line.size() - line.EndsWith('\n');
+}
+
+static TString FormatLimitedLogin(const ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
+        TInstant time, const TAuditLogParts& parts, size_t limit) {
+    TString smallest;
+    const auto tryFormat = [&](const TAuditLogParts& fields, bool keepAlternative = true) -> TString {
         // Avoid expanding an unbounded submitted name that cannot fit even before escaping.
         size_t remaining = backend.MaxRecordBytes();
         for (const auto& [key, value] : fields) {
             if (value.size() > remaining) {
-                return false;
+                return {};
             }
             remaining -= value.size();
         }
-        const auto line = build(time, fields);
-        return line.empty() || backend.TryWriteData(TLogRecord(ELogPriority::TLOG_INFO, line.data(), line.size()), fallback);
+        auto line = backend.Prepare(build(time, fields));
+        const auto size = PayloadBytes(line);
+        if (size <= limit) {
+            return line;
+        }
+        // If even the smallest alternative exceeds the framing estimate, the
+        // actual sequence number and timestamp may still allow the receiver to accept it.
+        if (keepAlternative && size <= backend.MaxRecordBytes() && (!smallest || size < PayloadBytes(smallest))) {
+            smallest = std::move(line);
+        }
+        return {};
     };
-    if (tryWrite(parts)) {
-        return true;
+    if (auto line = tryFormat(parts)) {
+        return line;
     }
 
-    const auto tryPreviews = [&](size_t preview, bool shortenSubject) {
+    const auto fitSubject = [&](TAuditLogParts fields, const TString& truncated) -> TString {
+        fields.emplace_back("truncated_fields", truncated ? truncated + " subject" : "subject");
+        auto it = FindIf(fields, [](const auto& field) { return field.first == "subject"; });
+        if (it == fields.end() || it->second == "{none}" || it->second.empty()) {
+            return {};
+        }
+        const TString sid = std::move(it->second);
+        it->second.clear();
+        // An unescaped prefix can use all remaining bytes. For quoted or
+        // enveloped values measure the actual encoded size at UTF-8 boundaries.
+        const auto base = tryFormat(fields, false);
+        if (!base || PayloadBytes(base) >= limit) {
+            return {};
+        }
+        size_t lo = 1;
+        size_t hi = Min(sid.size() - 1, limit - PayloadBytes(base));
+        TString best;
+        size_t n = hi;
+        while (lo <= hi) {
+            it->second = TString(Utf8TruncateRobust(sid, n));
+            if (it->second.empty()) {
+                lo = n + 1;
+            } else if (auto line = tryFormat(fields)) {
+                best = std::move(line);
+                lo = n + 1;
+            } else {
+                hi = n - 1;
+            }
+            n = (lo + hi) / 2;
+        }
+        return best;
+    };
+
+    // Preserve the full SID first. Both login_user and the token may repeat
+    // it. Four bytes fit any UTF-8 character, zero means omit a marked field.
+    for (const size_t preview : {64, 4, 0}) {
         TAuditLogParts shortened = parts;
         TString truncated;
-        for (const TStringBuf key : {"sanitized_token", "login_user", "database", "reason", "remote_address", "subject"}) {
-            if (key == "subject" && !shortenSubject) {
-                break;
+        const auto reduce = [&](std::initializer_list<TStringBuf> keys) -> TString {
+            for (const auto key : keys) {
+                auto it = FindIf(shortened, [key](const auto& field) { return field.first == key; });
+                if (it == shortened.end() || it->second.size() <= preview
+                    || (preview && (it->second == "{none}" || key == "remote_address"))) {
+                    continue;
+                }
+                if (preview) {
+                    it->second = TString(Utf8TruncateRobust(it->second, preview));
+                } else {
+                    shortened.erase(it);
+                }
+                if (truncated) {
+                    truncated += ' ';
+                }
+                truncated += key;
+                shortened.emplace_back("truncated_fields", truncated);
+                auto line = tryFormat(shortened);
+                shortened.pop_back();
+                if (line) {
+                    return line;
+                }
             }
-            const auto part = FindIf(shortened, [key](const auto& field) { return field.first == key; });
-            if (part == shortened.end() || part->second.size() <= preview
-                || (preview && (part->second == "{none}" || key == "remote_address"))) {
-                continue;
-            }
-
-            if (preview) {
-                part->second = TString(Utf8TruncateRobust(part->second, preview));
-            } else {
-                shortened.erase(part);
-            }
-            if (truncated) {
-                truncated += ' ';
-            }
-            truncated += key;
-            // The first pass already tried these combinations with the original SID.
-            if (shortenSubject && key != "subject") {
-                continue;
-            }
-            shortened.emplace_back("truncated_fields", truncated);
-            if (tryWrite(shortened)) {
-                return true;
-            }
-            shortened.pop_back();
+            return {};
+        };
+        if (auto line = reduce({"sanitized_token", "login_user"})) {
+            return line;
         }
-        return false;
-    };
-
-    // Both login_user and the token can repeat the SID. Omit them before
-    // shortening the authenticated identity. Four bytes fit any UTF-8 character.
-    for (const bool shortenSubject : {false, true}) {
-        for (const size_t preview : {64, 4, 0}) {
-            if (tryPreviews(preview, shortenSubject)) {
-                return true;
+        auto withoutDuplicates = preview ? TAuditLogParts{} : shortened;
+        const auto duplicates = truncated;
+        if (auto line = reduce({"database", "reason", "remote_address"})) {
+            return line;
+        }
+        if (!preview) {
+            if (auto line = fitSubject(std::move(withoutDuplicates), duplicates)) {
+                return line;
+            }
+            if (auto line = fitSubject(shortened, truncated)) {
+                return line;
+            }
+            if (auto line = reduce({"subject"})) {
+                return line;
             }
         }
     }
-    if (fallback.empty()) {
+    return smallest;
+}
+
+static bool WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
+        TInstant time, const TAuditLogParts& parts) {
+    const auto primary = FormatLimitedLogin(backend, build, time, parts, backend.MaxRecordBytes());
+    if (!primary) {
         return false;
     }
-    backend.WritePrepared(TLogRecord(ELogPriority::TLOG_INFO, fallback.data(), fallback.size()));
+    TString fallback;
+    if (PayloadBytes(primary) > backend.FallbackRecordBytes()) {
+        fallback = FormatLimitedLogin(backend, build, time, parts, backend.FallbackRecordBytes());
+        if (PayloadBytes(fallback) >= PayloadBytes(primary)) {
+            fallback.clear();
+        }
+    }
+    backend.WritePrepared(primary, fallback);
     return true;
 }
 

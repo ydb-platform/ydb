@@ -224,6 +224,11 @@ namespace NUnifiedAgent {
         //
         // Default: time the client library has received this instance of TClientMessage.
         TMaybe<TInstant> Timestamp{};
+
+        // Optional shorter representation of the same record. Used only if the
+        // negotiated receive limit would drop this message even in an empty batch.
+        // The sender's byte limits and counters still account for the original payload.
+        TString FallbackPayload{};
     };
 
     // Message size as it is accounted in byte-related metrics (ReceivedBytes, InflightBytes, etc).

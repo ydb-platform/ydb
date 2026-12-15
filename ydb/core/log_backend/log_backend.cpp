@@ -33,57 +33,40 @@ public:
         return Limits.Raw;
     }
 
-    bool TryWriteData(const TLogRecord& rec, TString& fallback) override {
-        return Write(rec, &fallback);
+    size_t FallbackRecordBytes() const override {
+        return Limits.WithFraming;
     }
 
-    void WritePrepared(const TLogRecord& rec) override {
-        LogBackend->WriteData(rec);
+    TString Prepare(TString line) const override {
+        if (JsonEnvelope) {
+            return JsonEnvelope->ApplyJsonEnvelope(line);
+        }
+        return line;
+    }
+
+    void WritePrepared(TStringBuf primary, TStringBuf fallback) override {
+        const TLogRecord record(ELogPriority::TLOG_INFO, primary.data(), primary.size());
+        if (fallback) {
+            if (auto* agent = dynamic_cast<NUnifiedAgent::ILogBackendWithFallback*>(LogBackend.Get())) {
+                agent->WriteDataWithFallback(record, TLogRecord(record.Priority, fallback.data(), fallback.size()));
+                return;
+            }
+        }
+        LogBackend->WriteData(record);
     }
 
     void WriteData(const TLogRecord& rec) override {
-        Write(rec, nullptr);
-    }
-
-private:
-    bool Write(const TLogRecord& rec, TString* fallback) {
-        const auto fits = [&](TStringBuf data) {
-            if (!fallback) {
-                return true;
-            }
-            // The default Unified Agent converter strips a single trailing newline.
-            const size_t size = data.size() - data.EndsWith('\n');
-            if (size > Limits.Raw) {
-                return false;
-            }
-            if (size <= Limits.WithFraming) {
-                return true;
-            }
-            // Only the UA session knows the receiver's advertised protobuf limit.
-            // Keep the smallest eligible payload for it to check, including the envelope.
-            if (fallback->empty() || data.size() < fallback->size()) {
-                fallback->assign(data);
-            }
-            return false;
-        };
         if (!JsonEnvelope) {
-            if (!fits(TStringBuf(rec.Data, rec.Len))) {
-                return false;
-            }
             LogBackend->WriteData(rec);
-            return true;
+            return;
         }
 
         try {
             TLogRecord record = rec;
             TString data = JsonEnvelope->ApplyJsonEnvelope(TStringBuf(record.Data, record.Len));
-            if (!fits(data)) {
-                return false;
-            }
             record.Data = data.data();
             record.Len = data.size();
             LogBackend->WriteData(record);
-            return true;
         } catch (const std::exception& ex) {
             try {
                 TStringBuilder error;
@@ -229,8 +212,8 @@ static TAuditPayloadLimits AuditPayloadLimits(const NKikimrConfig::TUAClientConf
         ? config.GetGrpcMaxMessageSize() : NUnifiedAgent::TClientParameters::DefaultGrpcMaxMessageSize;
     const auto empty = NUnifiedAgent::MakeDefaultRecordConverter()->Convert(TLogRecord(ELogPriority::TLOG_INFO, "", 0));
 
-    // The session handshakes asynchronously. Prefer a single protobuf that fits
-    // even if the receiver's limit is only just above the sender's raw limit.
+    // The raw limit selects the primary record. Reserve worst-case protobuf
+    // framing only for a fallback, which the UA client may need after handshake.
     NUnifiedAgentProto::Request request;
     auto* batch = request.MutableDataBatch();
     batch->AddSeqNo(Max<ui64>());

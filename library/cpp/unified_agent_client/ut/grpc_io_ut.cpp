@@ -1,3 +1,4 @@
+#include <library/cpp/unified_agent_client/client_impl.h>
 #include <library/cpp/unified_agent_client/grpc_io.h>
 
 #include <library/cpp/testing/gtest/gtest.h>
@@ -21,6 +22,41 @@ namespace {
             Completed = true;
         }
     };
+}
+
+TEST(TGrpcBatch, UseFallbackOnlyWhenASingleMessageCannotFit) {
+    using TSession = NUnifiedAgent::NPrivate::TClientSession;
+    TSession::TPendingMessage pending{};
+    auto& message = pending.Message;
+    message.Payload = TString(200, 'a');
+    message.Timestamp = TInstant::MicroSeconds(123);
+    message.Meta = THashMap<TString, TString>{{"key", "value"}};
+    message.FallbackPayload = "short";
+    pending.Size = SizeOf(message);
+
+    NUnifiedAgentProto::Request batch;
+    TSession::TRequestBuilder large(batch, 1024, 300);
+    ASSERT_FALSE(large.TryAddMessage(pending, 1).LimitExceeded);
+    EXPECT_EQ(batch.GetDataBatch().GetPayload(0), message.Payload);
+    EXPECT_TRUE(large.TryAddMessage(pending, 2).LimitExceeded);
+    EXPECT_EQ(batch.GetDataBatch().PayloadSize(), 1);
+
+    NUnifiedAgentProto::Request single;
+    TSession::TRequestBuilder small(single, 1024, 128);
+    ASSERT_FALSE(small.TryAddMessage(pending, 2).LimitExceeded);
+    const auto& data = single.GetDataBatch();
+    EXPECT_EQ(data.GetPayload(0), "short");
+    EXPECT_EQ(data.GetSeqNo(0), 2u);
+    EXPECT_EQ(data.GetTimestamp(0), 123u);
+    EXPECT_EQ(data.GetMeta(0).GetValue(0), "value");
+    EXPECT_EQ(small.GetSerializedRequestSize(), single.ByteSizeLong());
+    EXPECT_EQ(small.GetRequestPayloadSize(), pending.Size);
+
+    message.FallbackPayload.clear();
+    NUnifiedAgentProto::Request noFallback;
+    TSession::TRequestBuilder plain(noFallback, 1024, 128);
+    EXPECT_TRUE(plain.TryAddMessage(pending, 3).LimitExceeded);
+    EXPECT_EQ(noFallback.GetDataBatch().PayloadSize(), 0);
 }
 
 class TGrpcTimerTest : public ::testing::Test {

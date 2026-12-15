@@ -809,12 +809,27 @@ namespace NUnifiedAgent::NPrivate {
 
     TClientSession::TRequestBuilder::TAddResult TClientSession::TRequestBuilder::TryAddMessage(
             const TPendingMessage& message, size_t seqNo) {
+        const auto& original = message.Message.Payload;
+        const auto& fallback = message.Message.FallbackPayload;
+        auto result = TryAddPayload(message, seqNo, original);
+        // A full batch can be flushed and retried. Only use the shorter payload
+        // when a single record exceeds the receiver's serialized request limit.
+        if (result.LimitExceeded && !Target.GetDataBatch().SeqNoSize()
+                && !fallback.empty() && fallback.size() < original.size()) {
+            ResetCounters();
+            return TryAddPayload(message, seqNo, fallback);
+        }
+        return result;
+    }
+
+    TClientSession::TRequestBuilder::TAddResult TClientSession::TRequestBuilder::TryAddPayload(
+            const TPendingMessage& message, size_t seqNo, const TString& payload) {
         Y_ABORT_UNLESS(!CountersInvalid);
         {
             // add item to pwRequest to increase calculated size
             PwTarget->DataBatch.SeqNo.Add(seqNo);
             PwTarget->DataBatch.Timestamp.Add(message.Message.Timestamp->MicroSeconds());
-            PwTarget->DataBatch.Payload.Add().SetValue(message.Message.Payload);
+            PwTarget->DataBatch.Payload.Add().SetValue(payload);
             if (message.Message.Meta.Defined()) {
                 for (const auto &m: *message.Message.Meta) {
                     TMetaItemBuilder *metaItemBuilder = nullptr;
@@ -853,7 +868,7 @@ namespace NUnifiedAgent::NPrivate {
             auto& batch = *Target.MutableDataBatch();
             batch.AddSeqNo(seqNo);
             batch.AddTimestamp(message.Message.Timestamp->MicroSeconds());
-            batch.AddPayload(message.Message.Payload);
+            batch.AddPayload(payload);
             if (message.Message.Meta.Defined()) {
                 for (const auto &m: *message.Message.Meta) {
                     TMetaItemBuilder *metaItemBuilder;

@@ -329,12 +329,12 @@ struct TEvPrivate {
         const ui64 ReplicationId;
         // Source connection revision the describer started with.
         const ui64 Revision;
-        // First target the describer did not send a request to.
-        const std::optional<ui64> Unsent;
+        // Target the next round starts from, if it should move.
+        const std::optional<ui64> Cursor;
         TResult Result;
 
         explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
-            std::optional<ui64> unsent, TResult&& result);
+            std::optional<ui64> cursor, TResult&& result);
         TString ToString() const override;
     };
 

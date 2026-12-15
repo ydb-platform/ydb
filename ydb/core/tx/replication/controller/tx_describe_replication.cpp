@@ -43,11 +43,19 @@ using TTargetToDescribe = std::variant<TTableToDescribe, TTopicToDescribe>;
 
 class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Reply() {
-        std::optional<ui64> unsent;
-        if (Sent < Targets.size()) {
-            unsent = (Next == Targets.end() ? Targets.begin() : Next)->first;
+        // The next round starts at the first target sent after the first batch (or never sent) that did not answer.
+        std::optional<ui64> cursor;
+        auto it = Targets.lower_bound(Cursor);
+        for (ui32 i = 0; Sent && i < Targets.size(); ++i, ++it) {
+            if (it == Targets.end()) {
+                it = Targets.begin();
+            }
+            if (i >= MaxInflight && !Result.contains(it->first)) {
+                cursor = it->first;
+                break;
+            }
         }
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, unsent, std::move(Result)));
+        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, cursor, std::move(Result)));
         PassAway();
     }
 
@@ -365,8 +373,8 @@ public:
         }
 
         Replication->RemoveTargetDescriber(PrivEv->Sender);
-        if (const auto unsent = PrivEv->Get()->Unsent) {
-            Replication->SetTargetDescriberCursor(*unsent);
+        if (const auto cursor = PrivEv->Get()->Cursor) {
+            Replication->SetTargetDescriberCursor(*cursor);
         }
         return DescribeReplication(Replication, false, true);
     }
@@ -557,6 +565,7 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
         if (Result) {
+            TVector<TEvController::TEvDescribeReplication::TPtr> queued;
             if (PrivEv) {
                 if (auto it = Self->TargetDescriberInfos.find(PrivEv->Sender); it != Self->TargetDescriberInfos.end()) {
                     for (const auto& waiter : it->second.Waiters) {
@@ -564,10 +573,14 @@ public:
                         result->Record.CopyFrom(Result->Record);
                         ctx.Send(waiter, result.Release());
                     }
+                    queued = std::move(it->second.Queued);
                     Self->TargetDescriberInfos.erase(it);
                 }
             }
             ctx.Send(Sender, Result.Release());
+            for (auto& ev : queued) {
+                Self->RunTxDescribeReplication(ev, ctx);
+            }
         } else if (TargetsToDescribe) {
             Y_ABORT_UNLESS(Replication);
             // Concurrent stats requests share a running describer that covers their targets.
@@ -577,6 +590,13 @@ public:
                     && AllOf(TargetsToDescribe, [info](const auto& x) { return info->Targets.contains(x.first); }))
                 {
                     info->Waiters.push_back(Sender);
+                    return;
+                }
+            }
+            // One describer per replication bounds its source requests: retry once the running one finishes.
+            for (const auto& describer : Replication->GetTargetDescribers()) {
+                if (auto* info = Self->TargetDescriberInfos.FindPtr(describer)) {
+                    info->Queued.push_back(std::move(PubEv));
                     return;
                 }
             }

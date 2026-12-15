@@ -421,6 +421,8 @@ private:
         THashSet<ui64> Targets;
         // Stats requesters attached to the describer, besides its own sender.
         TVector<TActorId> Waiters;
+        // Stats requests replayed when the describer finishes.
+        TVector<TEvController::TEvDescribeReplication::TPtr> Queued;
     };
     THashMap<TActorId, TTargetDescriberInfo> TargetDescriberInfos;
 

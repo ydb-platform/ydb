@@ -140,6 +140,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         strategy->SetMinPartitionCount(2);
         strategy->SetMaxPartitionCount(8);
         UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+        topic->SetName("Unsplit");
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
 
         const auto schemeShard = env.GetSchemeshardId("/Root/Dst");
         const auto beforeSplit = env.GetDescription("/Root/Dst");
@@ -165,6 +167,30 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             splitResult->Get()->Record.GetReason());
         env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShard,
             new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId));
+
+        // Only /Root/Dst has split partition 0 into 2 and 3. The unsplit topic can
+        // catch up by replaying the split, but the reverse would require undoing it.
+        const auto checkSwitchover = [&](const TString& src, const TString& dst) {
+            TTopicMirrorSettings mirror;
+            mirror.Config->SetConsumer("replicator");
+            runtime.Register(CreateDstTopicCreator(env.GetSender(), schemeShard, env.GetYdbProxy(),
+                "/Root", env.GetPathId("/Root"), 1, 1, src, dst, std::move(mirror), true));
+            return runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        };
+        const auto behind = checkSwitchover("/Root/Dst", "/Root/Unsplit");
+        UNIT_ASSERT_C(behind->Get()->IsSuccess(), behind->Get()->Error);
+        const auto ahead = checkSwitchover("/Root/Unsplit", "/Root/Dst");
+        UNIT_ASSERT(!ahead->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(ahead->Get()->Error, "unexpected destination partition");
+
+        auto fixed = MakeTopicDescription({.Name = "FixedDst"});
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *fixed), NMsgBusProxy::MSTATUS_OK);
+        fixed->SetName("FixedSrc");
+        fixed->SetTotalGroupCount(2);
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *fixed), NMsgBusProxy::MSTATUS_OK);
+        const auto missingRoot = checkSwitchover("/Root/FixedSrc", "/Root/FixedDst");
+        UNIT_ASSERT(!missingRoot->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(missingRoot->Get()->Error, "missing root partition 1");
 
         // Discovery must let a switchover graph reach the creator's compatibility check.
         for (const bool switchover : {false, true}) {
@@ -214,7 +240,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 source.mutable_partitioning_settings()->mutable_auto_partitioning_settings()->set_strategy(
                     Ydb::Topic::AUTO_PARTITIONING_STRATEGY_PAUSED);
             }, "matching auto-partitioning strategies"},
-            {"count", [](auto& source) { source.mutable_partitions()->RemoveLast(); }, "different partition counts"},
             {"id", [&](auto& source) { partition(source, 3)->set_partition_id(17); }, "unexpected destination partition"},
             {"parents", [&](auto& source) {
                 partition(source, 0)->clear_child_partition_ids();
@@ -223,11 +248,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 partition(source, 2)->set_parent_partition_ids(0, 1);
                 partition(source, 3)->set_parent_partition_ids(0, 1);
             }, "partition graph mismatch"},
-            {"children", [&](auto& source) { partition(source, 0)->clear_child_partition_ids(); }, "partition graph mismatch"},
-            {"active", [&](auto& source) { partition(source, 0)->set_active(true); }, "partition graph mismatch"},
-            {"boundary", [&](auto& source) {
+            {"different split boundary", [&](auto& source) {
                 partition(source, 2)->mutable_key_range()->set_to_bound("different");
-            }, "partition graph mismatch"},
+                partition(source, 3)->mutable_key_range()->set_from_bound("different");
+            }, {}},
             {"duplicate", [&](auto& source) { partition(source, 1)->set_partition_id(0); }, "duplicate source partition ID"},
         };
         for (const auto& test : cases) {

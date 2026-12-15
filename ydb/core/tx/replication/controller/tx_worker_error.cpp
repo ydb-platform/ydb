@@ -24,7 +24,7 @@ std::optional<std::pair<TString, TString>> ResolveTablePaths(const TReplication:
 TVector<TWorkerId> CollectIndexedTableWorkers(const TReplication& replication, const TReplication::ITarget& failed) {
     TVector<TWorkerId> workers;
     const auto table = ResolveTablePaths(failed);
-    if (!table) {
+    if (!table || !replication.HasIndexTableTargets()) {
         return workers;
     }
 

@@ -249,6 +249,9 @@ public:
         const auto previousLag = GetLag();
         const auto res = Targets.emplace(id, CreateTarget(self, id, kind, std::forward<Args>(args)...));
         Y_VERIFY_S(res.second, "Duplicate target: " << id);
+        if (kind == ETargetKind::IndexTable) {
+            ++IndexTableTargetCount;
+        }
         TLagProvider::AddPendingLag(id);
         NotifyLagChanged(previousLag);
         return id;
@@ -273,6 +276,9 @@ public:
             TLagProvider::RemoveLag(it->second, id);
             LateTargets.erase(id);
             HeldTargets.erase(id);
+            if (it->second->GetKind() == ETargetKind::IndexTable) {
+                --IndexTableTargetCount;
+            }
             Targets.erase(it);
             NotifyLagChanged(previousLag);
         }
@@ -524,6 +530,7 @@ private:
     EState DesiredState = EState::Ready;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
+    ui64 IndexTableTargetCount = 0;
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
     std::optional<bool> VersionCoversScope; // known after a walk
@@ -616,6 +623,10 @@ const TReplication::ITarget* TReplication::FindBaseTableTarget(const ITarget& in
 
 TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
+}
+
+bool TReplication::HasIndexTableTargets() const {
+    return Impl->IndexTableTargetCount > 0;
 }
 
 TVector<TString> TReplication::GetTargetTablePaths() const {

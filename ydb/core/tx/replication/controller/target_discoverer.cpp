@@ -17,6 +17,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 
 #include <util/generic/algorithm.h>
@@ -98,6 +99,27 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
     }
 
     return result;
+}
+
+TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc) {
+    THashSet<TString> building;
+    for (const auto& index : NYdb::TProtoAccessor::GetProto(desc).indexes()) {
+        if (index.status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING) {
+            building.insert(TString{index.name()});
+        }
+    }
+    for (const auto& index : desc.GetIndexDescriptions()) {
+        const TString name{index.GetIndexName()};
+        if (!building.contains(name) || index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+            continue;
+        }
+        const auto indexType = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+            AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+        if (indexType && NTableIndex::HasReplicatedImplTables(*indexType)) {
+            return name;
+        }
+    }
+    return {};
 }
 
 TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover) {

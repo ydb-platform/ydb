@@ -387,7 +387,7 @@ struct TEvPrivate {
             bool Finished = false;
             TVector<TAddEntry> Targets; // filled only when described
             ui32 PartitionCount = 0; // topics only
-            TString Issue; // a known topic that can no longer be followed
+            TString Issue; // a known topic that can no longer be followed, or why a new table waits
         };
 
         struct TGoneCheck {

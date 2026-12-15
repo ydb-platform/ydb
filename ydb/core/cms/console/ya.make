@@ -89,7 +89,6 @@ PEERDIR(
     ydb/library/actors/core
     ydb/library/actors/http
     ydb/library/actors/interconnect
-    ydb/library/actors/struct_log/otel
     ydb/core/actorlib_impl
     ydb/core/base
     ydb/core/blobstorage/base
@@ -98,7 +97,6 @@ PEERDIR(
     ydb/core/config/init
     ydb/core/control/lib
     ydb/core/engine/minikql
-    ydb/core/kqp/event_log
     ydb/core/mind
     ydb/core/node_whiteboard
     ydb/core/path_aliasing

@@ -133,51 +133,21 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         if (join->JoinKind == "Cross" || join->Props.JoinAlgo == EJoinAlgoType::MapJoin) {
             props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TMapConnection>(leftOutput)));
             props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TBroadcastConnection>(rightOutput)));
-        }
-        else {
-            TOrderedIUs<> leftShuffleKeys;
-            TOrderedIUs<> rightShuffleKeys;
-            for (const auto& [left, right, equalNulls] : join->JoinKeys.Items()) {
-                leftShuffleKeys.Append(left);
-                rightShuffleKeys.Append(right);
-            }
-            const auto& effectiveLeftShuffleKeys =
-                join->Props.LeftShuffleBy ? *join->Props.LeftShuffleBy : leftShuffleKeys;
-            const auto& effectiveRightShuffleKeys =
-                join->Props.RightShuffleBy ? *join->Props.RightShuffleBy : rightShuffleKeys;
-            const bool leftShuffleEliminated = join->Props.LeftShuffleBy && join->Props.LeftShuffleBy->Items().empty();
-            const bool rightShuffleEliminated = join->Props.RightShuffleBy && join->Props.RightShuffleBy->Items().empty();
-
-            // Channel spilling (UseSpilling) is opt-in: without a specific need, backpressure
-            // is preferred. There are two exceptions to this:
-            //
-            // 1. GraceJoins. Because of the way GraceJoin algorithm is implemented, it tries to
-            //    align left and right inputs. This may lead to a deadlock if two separate tasks
-            //    wait for two different inputs. We explicitly set UseSpilling = true for those
-            //
-            // 2. MultiOutput. This is handled in tasks graph.
-            //
-            // All other things set UseSpilling = false instead (the default in TShuffleConnection)
-
-            if (leftShuffleEliminated) {
-                props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TMapConnection>(leftOutput)));
-            } else {
-                auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
-                    effectiveLeftShuffleKeys, leftOutput,
-                    /*useSpilling=*/true
-                );
-                props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, std::move(shuffleConnection)));
-            }
-
-            if (rightShuffleEliminated) {
-                props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TMapConnection>(rightOutput)));
-            } else {
-                auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
-                    effectiveRightShuffleKeys, rightOutput,
-                    /*useSpilling=*/true
-                );
-                props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, std::move(shuffleConnection)));
-            }
+        } else {
+            // GraceJoin aligns its inputs. Allow spilling to avoid deadlocks
+            // when two tasks are waiting for different inputs.
+            auto connect = [&](ui32 index, const IOperator& producer, ui32 output) {
+                auto keys = join->GetInputShuffle(index);
+                TIntrusivePtr<TConnection> connection;
+                if (keys.Items().empty()) {
+                    connection = MakeIntrusive<TMapConnection>(output);
+                } else {
+                    connection = MakeIntrusive<TShuffleConnection>(std::move(keys), output, /*useSpilling=*/true);
+                }
+                props.BindStageInput(*input, index, props.StageGraph.Connect(props.GetStage(producer), newStage, std::move(connection)));
+            };
+            connect(0, *join->GetLeftInput(), leftOutput);
+            connect(1, *join->GetRightInput(), rightOutput);
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages join";
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {

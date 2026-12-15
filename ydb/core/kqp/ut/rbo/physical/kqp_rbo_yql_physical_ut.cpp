@@ -640,7 +640,7 @@ TPreparedQueryHolder::TConstPtr CompilePreparedQuery(TKikimrRunner& kikimr, cons
     return response->Get()->CompileResult->PreparedQuery;
 }
 
-std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<TString>& tables, const TString& query, bool blockChannelsAuto = false) {
+TKikimrSettings MakeHashCompatibilitySettings(const TVector<TString>& tables, bool blockChannelsAuto = false) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
@@ -658,7 +658,11 @@ std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<T
 
     auto settings = NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false);
     settings.SetKqpSettings({MakeHashCompatibilityStatsSetting(tables)});
-    TKikimrRunner kikimr(settings);
+    return settings;
+}
+
+std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<TString>& tables, const TString& query, bool blockChannelsAuto = false) {
+    TKikimrRunner kikimr(MakeHashCompatibilitySettings(tables, blockChannelsAuto));
 
     auto tableClient = kikimr.GetTableClient();
     auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
@@ -2504,7 +2508,9 @@ PRAGMA ydb.OptimizerHints = '
         queryPlanPrinter.Print(plan);
 
         const auto simplifiedPlan = GetSimplifiedPlan(plan);
-        UNIT_ASSERT_C(FindOperatorByStringField(simplifiedPlan, "JoinAlgo", "BlockHash"), plan);
+        const auto* join = FindOperatorByStringField(simplifiedPlan, "JoinAlgo", "BlockHash");
+        UNIT_ASSERT_C(join, plan);
+        const auto& condition = join->GetMapSafe().at("Condition").GetStringSafe();
 
         const auto hashShuffles = CollectHashShuffleDescriptions(plan);
 
@@ -2514,8 +2520,10 @@ PRAGMA ydb.OptimizerHints = '
         const bool hasCustomerShuffle = std::any_of(
             hashShuffles.begin(),
             hashShuffles.end(),
-            [](const TString& desc) {
-                return desc.Contains("(c.c_nationkey)");
+            [&](const TString& desc) {
+                // The shuffle and the join must use the same Int64 conversion of c.c_nationkey.
+                const auto key = TStringBuf(desc).After('(').Before(')');
+                return key.StartsWith("join_key_cast") && condition.Contains(key);
             });
         const bool hasOrdersShuffle = std::any_of(
             hashShuffles.begin(),
@@ -2616,6 +2624,72 @@ PRAGMA ydb.OptimizerHints = '
             0,
             TStringBuilder() << "Hash shuffles use incompatible functions: "
                              << JoinSeq(", ", hashFuncs) << "\n" << plan);
+    }
+
+    Y_UNIT_TEST_TWIN(ShuffleJoinCastsBeforePartitioning, BlockHash) {
+        const TVector<TString> tables = {"a", "b", "c"};
+        auto settings = MakeHashCompatibilitySettings(tables);
+        settings.FeatureFlags.SetEnableSeparationComputeActorsFromRead(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetTableClient();
+        auto tableSession = client.CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, tables);
+        for (const auto& table : tables) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i32 id = 1; id <= 256; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int32(id)
+                    .AddMember("k").OptionalInt32(id)
+                    .AddMember("payload").OptionalInt32(id)
+                    .EndStruct();
+            }
+            const auto inserted = client.BulkUpsert("/Root/" + table, rows.EndList().Build()).GetValueSync();
+            UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+        }
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto check = [&](TStringBuf type, bool eliminate, const TVector<TString>& expected,
+                         TStringBuf suffix = {}, TStringBuf firstJoin = "Shuffle") {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.UseBlockHashJoin = '" << (BlockHash ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.OptShuffleElimination = '" << (eliminate ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.OptimizerHints = 'JoinType(a b " << firstJoin << ") "
+                << (suffix.StartsWith("JOIN") ? "JoinType(a b c Shuffle) JoinOrder((a b) c)" : "JoinOrder(a b)") << "';\n"
+                << "SELECT COUNT(*) FROM `/Root/a` AS a\n"
+                << "JOIN (SELECT id, CAST(k AS " << type << ") AS v FROM `/Root/b` AS b) AS bb ON a.id = bb.v\n"
+                << suffix;
+            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[256u]]", query);
+            const auto plan = TString{*result.GetStats()->GetPlan()};
+            const auto simplified = GetSimplifiedPlan(plan);
+            UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", BlockHash ? "BlockHash" : "Grace"), plan);
+            UNIT_ASSERT_C(CollectHashShuffleFuncs(plan) == expected, query << "\n" << plan);
+            return plan;
+        };
+
+        // Converting a.id to Decimal invalidates its source partitioning.
+        check("Decimal(12,2)", false, {"HashV2", "HashV2"});
+        check("Decimal(12,2)", true, {"HashV2", "HashV2"});
+        // A generated column sorts after a.k in JoinKeys. Keep CBO's shuffle order.
+        const auto plan = check("Decimal(12,2)", false, {"HashV2", "HashV2"}, "AND a.k = bb.id");
+        const auto shuffles = CollectHashShuffleDescriptions(plan);
+        UNIT_ASSERT_C(std::any_of(shuffles.begin(), shuffles.end(), [](const TString& desc) {
+            return desc.StartsWith("HashV2(join_key_cast") && desc.EndsWith(", a.k)");
+        }), plan);
+        // The next join needs the original Int32 key.
+        check("Decimal(12,2)", true, {"HashV2", "HashV2", "HashV2", "HashV2"},
+            "JOIN `/Root/c` AS c ON a.id = c.k");
+        // The result is already partitioned by the Decimal key equal to bb.v.
+        const TStringBuf onDecimal = "JOIN (SELECT CAST(k AS Decimal(12,2)) AS v FROM `/Root/c` AS c) AS cc ON bb.v = cc.v";
+        check("Decimal(12,2)", true, {"HashV2", "HashV2", "HashV2"}, onDecimal);
+        // A broadcast join keeps the original Int32 partitioning, even when bb.v is Decimal.
+        check("Decimal(12,2)", true, {"HashV2", "HashV2"}, onDecimal, "Broadcast");
+        // Widening only the right key allows reuse of a.id when elimination is enabled.
+        check("Int16", false, {"HashV2", "HashV2"});
+        check("Int16", true, {"ColumnShardHashV1"});
     }
 
     // Minimal ColumnShardHashV1 preserved-partitioning case.

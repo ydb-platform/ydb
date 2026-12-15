@@ -6,6 +6,8 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
 
+#include <library/cpp/disjoint_sets/disjoint_sets.h>
+
 #include <algorithm>
 #include <optional>
 #include <memory>
@@ -204,6 +206,8 @@ struct TPlanProps {
     TStageGraph StageGraph;
     TSubplans Subplans;
     TColumnLineage ColumnLineage;
+    // Rebuilt alongside metadata from direct copies and inner join predicates.
+    TDisjointSets ShuffleEquivalences{0};
     bool PgSyntax = false;
     // Logical query-block phase and write order, preserved through RBO rules.
     ui64 PhysicalTxGroup = 0;

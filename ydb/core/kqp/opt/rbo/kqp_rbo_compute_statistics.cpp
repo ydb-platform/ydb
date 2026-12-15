@@ -681,6 +681,10 @@ void TOpMap::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     for (const auto& [id, element] : MapElements.Items()) {
         if (element.IsColumnAccess()) {
             const auto input = element.GetColumnAccess();
+            if (!inputMetadata.ShuffledByColumns.Items().empty()) {
+                planProps.ShuffleEquivalences.Expand(planProps.InfoUnitRegistry.Size());
+                planProps.ShuffleEquivalences.UnionSets(id, input);
+            }
             if (inputMetadata.SourceStatsColumns.Contains(input)) {
                 Props.Metadata->SourceStatsColumns.Add(id);
             }
@@ -882,12 +886,58 @@ void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Statistics->EBytes = outputRowSize * Props.Statistics->ERows;
 }
 
-/**
- * Compute metadata for join operator
- * Currently we make use of current CBO method that computes statistics for joins
- */
+namespace {
+
+// An eliminated side has no requested keys. Its actual hash must match the
+// opposite request, in order, through equalities of this join.
+bool CanUseCboShuffle(const TOpJoin& join, const TDisjointSets& equal) {
+    const auto& left = join.Props.LeftShuffleBy;
+    const auto& right = join.Props.RightShuffleBy;
+    if (!left || !right) {
+        return false;
+    }
+    const bool reuseLeft = left->Items().empty();
+    const bool reuseRight = right->Items().empty();
+    if (!reuseLeft && !reuseRight) {
+        // Both sides hash the pairs chosen by CBO, rebound to any new cast IDs.
+        return left->Items().size() == right->Items().size();
+    }
+    if (reuseLeft && reuseRight) {
+        // The runtime requires at least one shuffle.
+        return false;
+    }
+
+    const auto& lhs = (reuseLeft ? join.GetLeftInput()->Props.Metadata->ShuffledByColumns : *left).Items();
+    const auto& rhs = (reuseRight ? join.GetRightInput()->Props.Metadata->ShuffledByColumns : *right).Items();
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        if (!std::ranges::any_of(join.JoinKeys.Items(), [&](const TJoinKey& key) {
+            return equal.CanonicSetElement(lhs[i]) == equal.CanonicSetElement(key.first) &&
+                   equal.CanonicSetElement(rhs[i]) == equal.CanonicSetElement(key.second);
+        })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // anonymous namespace
+
+TOrderedIUs<> TOpJoin::GetInputShuffle(ui32 inputIndex) const {
+    if (UseCboShuffle) {
+        return inputIndex == 0 ? *Props.LeftShuffleBy : *Props.RightShuffleBy;
+    }
+    TOrderedIUs<> keys;
+    for (const auto& key : JoinKeys.Items()) {
+        keys.Append(inputIndex == 0 ? key.first : key.second);
+    }
+    return keys;
+}
+
 void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
-    Y_UNUSED(ctx);
+    UseCboShuffle = false;
     if (!GetLeftInput()->Props.Metadata.has_value() || !GetRightInput()->Props.Metadata.has_value()) {
         return;
     }
@@ -946,47 +996,37 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     }
     Props.Metadata->SourceStatsColumns.IntersectWith(outputs);
 
-    NKqp::EJoinAlgoType algo = Props.JoinAlgo.has_value() ? *Props.JoinAlgo : NKqp::EJoinAlgoType::Undefined;
-    if (algo == NKqp::EJoinAlgoType::MapJoin) {
-        // Build side is always right (broadcast), so left-family output keeps the left distribution.
-        // For right-family joins be conservative: output rows are right-side rows, so left-side
-        // shuffling is not a valid distribution claim for the result.
-        const bool rightSided = (JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly");
-        if (!rightSided) {
+    // A distribution can only be described by a side present in every output row.
+    const bool rightSided = JoinKind.StartsWith("Right");
+    if (joinAlgo == EJoinAlgoType::MapJoin) {
+        if (!rightSided && JoinKind != "Full" && JoinKind != "Exclusion") {
             Props.Metadata->ShuffledByColumns = GetLeftInput()->Props.Metadata->ShuffledByColumns;
         }
-    } else if (algo == NKqp::EJoinAlgoType::GraceJoin) {
-        // Both sides will be partitioned by their respective join keys,
-        // but the columns by which they are shuffled may not survive after the join.
+        return;
+    }
+    if (JoinKeys.Items().empty() || (joinAlgo != EJoinAlgoType::GraceJoin && joinAlgo != EJoinAlgoType::ReverseBlockJoin)) {
+        return;
+    }
 
-        // For example, if you do a right semi join, the columns from the right
-        // table won't be available.
+    auto& equal = planProps.ShuffleEquivalences;
+    equal.Expand(planProps.InfoUnitRegistry.Size());
+    UseCboShuffle = CanUseCboShuffle(*this, equal);
+    if (JoinKind == "Full" || JoinKind == "Exclusion") {
+        return;
+    }
+    auto& distribution = Props.Metadata->ShuffledByColumns;
+    distribution = GetInputShuffle(rightSided ? 1 : 0);
+    if (distribution.Items().empty()) {
+        distribution = (rightSided ? GetRightInput() : GetLeftInput())->Props.Metadata->ShuffledByColumns;
+    }
 
-        // For consistency, we'll take join keys from the right table for the "right"
-        // family of joins (including ones like a simple right join in which
-        // we can probably take either) and columns from the left keys otherwise.
-
-        // TODO: Later down the line, we should store ordering id instead of a column
-        // list. This will allow us to not discard compatible joins, when one of
-        // the equal columns is dropped by a projection later.
-
-        bool rightSided = (JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly");
-        // Describe the shuffle stage assignment performs: CBO's key order when it
-        // chose one (join key pairs have no order), the input's own distribution
-        // when that side's shuffle was eliminated.
-        const auto& shuffleBy = rightSided ? Props.RightShuffleBy : Props.LeftShuffleBy;
-        if (shuffleBy && shuffleBy->Items().empty()) {
-            Props.Metadata->ShuffledByColumns = (rightSided ? (*GetRightInput()) : (*GetLeftInput())).Props.Metadata->ShuffledByColumns;
-        } else if (shuffleBy) {
-            Props.Metadata->ShuffledByColumns = *shuffleBy;
-        } else {
-            for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
-                Props.Metadata->ShuffledByColumns.Append(rightSided ? rightKey : leftKey);
-            }
+    // Only matched rows establish equality. Use the actual comparison IDs,
+    // so the input of a cast never becomes equivalent to the cast result.
+    if (JoinKind == "Inner") {
+        for (const auto& key : JoinKeys.Items()) {
+            equal.UnionSets(key.first, key.second);
         }
     }
-    // Currently there are no other algos.
-    // If any other are added, leave ShuffledByColumns empty (unknown distribution) - the safest default.
 }
 
 void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
@@ -1154,6 +1194,7 @@ void TOpCBOTree::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 
 void TOpRoot::ComputePlanMetadata(TRBOContext& ctx) {
     PlanProps.ColumnLineage.Clear();
+    PlanProps.ShuffleEquivalences = TDisjointSets(0);
     for (const auto& it : *this) {
         it.Current->ComputeMetadata(ctx, PlanProps);
         if (const auto& metadata = it.Current->Props.Metadata) {

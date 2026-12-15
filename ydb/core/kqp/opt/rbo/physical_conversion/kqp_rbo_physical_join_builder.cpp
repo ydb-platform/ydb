@@ -245,9 +245,8 @@ TExprNode::TPtr TPhysicalJoinBuilder::PrepareJoinSide(TExprNode::TPtr input, con
 }
 
 void TPhysicalJoinBuilder::PrepareJoinKeys(TVector<TString>& leftJoinKeys, TVector<TString>& rightJoinKeys, TModifyKeysList& remapLeft,
-                                           TModifyKeysList& remapRight, THashMap<TString, TString>& leftColumnRemap,
-                                           THashMap<TString, TString>& rightColumnRemap, TVector<TString>& leftJoinKeyRenames,
-                                           TVector<TString>& rightJoinKeyRenames, const bool outer, const EJoinSide joinSide, const TTypeAnnotationContext& typesCtx) {
+                                           TModifyKeysList& remapRight, TVector<TString>& leftJoinKeyRenames,
+                                           TVector<TString>& rightJoinKeyRenames, const TTypeAnnotationContext& typesCtx) {
     THashSet<TString> seenLeftKeys;
     THashSet<TString> seenRightKeys;
 
@@ -261,41 +260,20 @@ void TPhysicalJoinBuilder::PrepareJoinKeys(TVector<TString>& leftJoinKeys, TVect
         const bool duplicateLeftKey = !seenLeftKeys.insert(leftKey).second;
         const bool duplicateRightKey = !seenRightKeys.insert(rightKey).second;
 
-        const auto leftKeyType = Join.GetLeftInput()->GetIUType(joinKeyPair.first, Ctx);
-        const auto rightKeyType = Join.GetRightInput()->GetIUType(joinKeyPair.second, Ctx);
-        Y_ENSURE(leftKeyType && rightKeyType, "No types for join keys");
-
-        const bool keepOptional = outer || joinKeyPair.EqualNulls;
-
-        const TTypeAnnotationNode* commonType = nullptr;
-        if (joinSide == EJoinSide::Left) {
-            commonType = JoinDryKeyType(keepOptional, leftKeyType, rightKeyType, Ctx);
-        } else if (joinSide == EJoinSide::Right) {
-            commonType = JoinDryKeyType(keepOptional, rightKeyType, leftKeyType, Ctx);
-        } else {
-            commonType = JoinCommonDryKeyType(Pos, keepOptional, leftKeyType, rightKeyType, Ctx, typesCtx);
+        const auto [leftKeyType, rightKeyType, commonType] = GetJoinKeyTypes(Join, joinKeyPair, Ctx, typesCtx);
+        if (!IsSameAnnotation(*leftKeyType, *commonType) || duplicateLeftKey) {
+            const TString rename = Names.GetTemporaryName(TString("_rbo_join_key_left_") + ToString(i) + "_");
+            const auto joinKey = Ctx.NewAtom(Pos, leftKey);
+            const auto renameKey = Ctx.NewAtom(Pos, rename);
+            remapLeft.emplace_back(joinKey, renameKey, i, commonType);
+            leftJoinKeyRenames.emplace_back(rename);
         }
-
-        if (commonType) {
-            if (!IsSameAnnotation(*leftKeyType, *commonType) || duplicateLeftKey) {
-                const TString rename = Names.GetTemporaryName(TString("_rbo_join_key_left_") + ToString(i) + "_");
-                leftColumnRemap[leftKey] = rename;
-                const auto joinKey = Ctx.NewAtom(Pos, leftKey);
-                const auto renameKey = Ctx.NewAtom(Pos, rename);
-                remapLeft.emplace_back(joinKey, renameKey, i, commonType);
-                leftJoinKeyRenames.emplace_back(rename);
-            }
-            if (!IsSameAnnotation(*rightKeyType, *commonType) || duplicateRightKey) {
-                const TString rename = Names.GetTemporaryName(TString("_rbo_join_key_right_") + ToString(i) + "_");
-                rightColumnRemap[rightKey] = rename;
-                const auto joinKey = Ctx.NewAtom(Pos, rightKey);
-                const auto renameKey = Ctx.NewAtom(Pos, rename);
-                remapRight.emplace_back(joinKey, renameKey, i, commonType);
-                rightJoinKeyRenames.emplace_back(rename);
-            }
-        } else {
-            // FIXME: Add support for keys with diff types.
-            Y_ENSURE(false, "No common types for join keys.");
+        if (!IsSameAnnotation(*rightKeyType, *commonType) || duplicateRightKey) {
+            const TString rename = Names.GetTemporaryName(TString("_rbo_join_key_right_") + ToString(i) + "_");
+            const auto joinKey = Ctx.NewAtom(Pos, rightKey);
+            const auto renameKey = Ctx.NewAtom(Pos, rename);
+            remapRight.emplace_back(joinKey, renameKey, i, commonType);
+            rightJoinKeyRenames.emplace_back(rename);
         }
     }
 }
@@ -583,8 +561,6 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TEx
 
     TModifyKeysList remapLeft;
     TModifyKeysList remapRight;
-    THashMap<TString, TString> leftColumnRemap;
-    THashMap<TString, TString> rightColumnRemap;
     TVector<TString> leftJoinKeys;
     TVector<TString> rightJoinKeys;
     TVector<TString> leftJoinKeyRenames;
@@ -592,8 +568,7 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TEx
     TVector<TCoAtom> leftKeyColumnNames;
     TVector<TCoAtom> rightKeyColumnNames;
 
-    PrepareJoinKeys(leftJoinKeys, rightJoinKeys, remapLeft, remapRight, leftColumnRemap, rightColumnRemap, leftJoinKeyRenames, rightJoinKeyRenames,
-                    outer, joinSide, typesCtx);
+    PrepareJoinKeys(leftJoinKeys, rightJoinKeys, remapLeft, remapRight, leftJoinKeyRenames, rightJoinKeyRenames, typesCtx);
     if (!remapLeft.empty()) {
         leftInput = PrepareJoinSide(leftInput, leftIUs, leftJoinKeys, remapLeft, !useBlockHashJoin && (!outer || joinSide == EJoinSide::Right));
     }

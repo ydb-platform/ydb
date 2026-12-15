@@ -564,6 +564,34 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
     }
 
+    Y_UNIT_TEST(JoinShuffleReuseChecksOrderedIdsWithoutTypes) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), alias = f.Id(), x = f.Id(), y = f.Id();
+        auto source = f.Read({a, b});
+        source->Props.Metadata.emplace();
+        auto left = f.Copies(source, {{alias, a}});
+        auto right = f.Read({x, y});
+        right->Props.Metadata.emplace();
+        TOpJoin join(left, right, f.Pos, "Left", TJoinIUs{{alias, x}, {b, y}});
+        join.Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        join.Props.LeftShuffleBy.emplace();
+        join.Props.RightShuffleBy = TOrderedIUs<>{x, y};
+
+        auto check = [&](TOrderedIUs<> inputKeys, bool reuse) {
+            source->Props.Metadata->ShuffledByColumns = inputKeys;
+            left->ComputeMetadata(f.RboCtx, f.Props);
+            join.ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT_VALUES_EQUAL(join.GetInputShuffle(0).Items().empty(), reuse);
+            UNIT_ASSERT(join.Props.Metadata->ShuffledByColumns == (reuse ? inputKeys : join.GetInputShuffle(0)));
+        };
+        check({a, b}, true);
+        check({b, a}, false);
+        check({a}, false);
+        check({}, false);
+        // A failed check must leave the original CBO request available.
+        check({a, b}, true);
+    }
+
     Y_UNIT_TEST(LimitZeroInputTypeAnnotation) {
         NTests::TIdTestContext f;
         auto annotator = NYql::CreateTypeAnnotationTransformer(

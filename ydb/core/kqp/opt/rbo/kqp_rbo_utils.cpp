@@ -1,6 +1,8 @@
 #include "kqp_rbo_utils.h"
 #include "kqp_operator.h"
 
+#include <yql/essentials/core/yql_expr_type_annotation.h>
+
 namespace NKikimr {
 namespace NKqp {
 
@@ -47,6 +49,25 @@ TString GetValidJoinKind(const TString& joinKind) {
         return "Cross";
     }
     return joinKind;
+}
+
+TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx) {
+    const auto* left = join.GetLeftInput()->GetIUType(key.first, ctx);
+    const auto* right = join.GetRightInput()->GetIUType(key.second, ctx);
+    Y_ENSURE(left && right, "No types for join keys");
+
+    const auto kind = GetValidJoinKind(join.JoinKind);
+    const bool keepOptional = key.EqualNulls || !(kind == "Inner" || kind.EndsWith("Semi"));
+    const TTypeAnnotationNode* common;
+    if (kind.StartsWith("Left")) {
+        common = JoinDryKeyType(keepOptional, left, right, ctx);
+    } else if (kind.StartsWith("Right")) {
+        common = JoinDryKeyType(keepOptional, right, left, ctx);
+    } else {
+        common = JoinCommonDryKeyType(join.Pos, keepOptional, left, right, ctx, typesCtx);
+    }
+    Y_ENSURE(common, "No common type for join keys");
+    return {left, right, common};
 }
 
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate) {

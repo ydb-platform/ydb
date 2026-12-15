@@ -28,6 +28,9 @@ TTxReassignTablets::TTxReassignTablets(TEvReassignTablets::TEvCreateRequest::TPt
 }
 
 bool TTxReassignTablets::TTabletFilter::operator()(const TLeaderTabletInfo* tablet) const {
+    if (tablet->IsDeleting()) {
+        return false;
+    }
     if (auto* tabletId = std::get_if<TTabletId>(&TabletId); tabletId && *tabletId != tablet->Id) {
         return false;
     }
@@ -63,6 +66,58 @@ TInstant TTxReassignTablets::GetMaxTimestamp(const TReassignOperation& operation
     return max;
 }
 
+std::vector<TReassignOperation> TTxReassignTablets::SelectOperations() const {
+    auto tablets = Self->Tablets
+        | std::views::transform([](auto&& p) -> TLeaderTabletInfo* { return &p.second; })
+        | std::views::filter(TabletFilter);
+
+    std::vector<TReassignOperation> operations;
+    for (TLeaderTabletInfo* tablet : tablets) {
+        TVector<ui32> channels;
+        TVector<ui32> forcedGroupIds;
+        for (const auto& channel : tablet->TabletStorageInfo->Channels) {
+            if (StoragePool && channel.StoragePool != StoragePool) {
+                continue;
+            }
+            auto requested = Find(TabletChannels, channel.Channel);
+            if (!TabletChannels.empty() && requested == TabletChannels.end()) {
+                continue;
+            }
+            const auto* latest = channel.LatestEntry();
+            if ((GroupId || StoragePool) && (!latest || (GroupId && latest->GroupID != GroupId))) {
+                continue;
+            }
+            channels.push_back(channel.Channel);
+            if (!ForcedGroupIds.empty()) {
+                forcedGroupIds.push_back(ForcedGroupIds[std::distance(TabletChannels.begin(), requested)]);
+            }
+        }
+        if (channels.empty()) {
+            continue;
+        }
+        if (!ForcedGroupIds.empty() && !GroupId && !StoragePool) {
+            // Checked assignment preserves the legacy forced-group ordering for unfiltered requests.
+            operations.emplace_back(tablet->Id, TabletChannels, ForcedGroupIds, Async);
+        } else {
+            operations.emplace_back(tablet->Id, channels, forcedGroupIds, Async);
+        }
+    }
+
+    if (TabletPercent != 100) {
+        THashMap<TTabletId, TInstant> timestamps;
+        timestamps.reserve(operations.size());
+        for (const auto& operation : operations) {
+            timestamps.emplace(operation.TabletId, GetMaxTimestamp(operation));
+        }
+        std::sort(operations.begin(), operations.end(), [&](const auto& lhs, const auto& rhs) {
+            return std::make_tuple(timestamps.at(lhs.TabletId), lhs.TabletId)
+                < std::make_tuple(timestamps.at(rhs.TabletId), rhs.TabletId);
+        });
+        operations.erase(operations.begin() + operations.size() * TabletPercent / 100, operations.end());
+    }
+    return operations;
+}
+
 bool TTxReassignTablets::Execute(TTransactionContext& txc, const TActorContext&) {
     if (Error) {
         return true;
@@ -78,41 +133,20 @@ bool TTxReassignTablets::Execute(TTransactionContext& txc, const TActorContext&)
     if (!TabletFilter.IsValidFilter(Error)) {
         return true;
     }
-    auto tablets = Self->Tablets
-        | std::views::transform([](auto&& p) -> TLeaderTabletInfo* { return &p.second; })
-        | std::views::filter(TabletFilter);
-
-    std::vector<TReassignOperation> operations;
-    for (TLeaderTabletInfo* tablet : tablets) {
-        TVector<ui32> channels;
-        TVector<ui32> forcedGroupIds;
-        bool skip = false;
-        if (GroupId != 0 || StoragePool != "") {
-            skip = true;
-            for (const auto& channel : tablet->TabletStorageInfo->Channels) {
-                if (StoragePool && channel.StoragePool != StoragePool) {
-                    continue;
-                }
-                if (TabletChannels.empty() || Find(TabletChannels, channel.Channel) != TabletChannels.end()) {
-                    const auto* latest = channel.LatestEntry();
-                    if (latest != nullptr && (GroupId == 0 || latest->GroupID == GroupId)) {
-                        skip = false;
-                        channels.push_back(channel.Channel);
-                        if (!ForcedGroupIds.empty()) {
-                            auto itTabletChannel = Find(TabletChannels, channel.Channel);
-                            forcedGroupIds.push_back(ForcedGroupIds[std::distance(TabletChannels.begin(), itTabletChannel)]);
-                        }
-                    }
+    auto operations = SelectOperations();
+    if (!ForcedGroupIds.empty()) {
+        for (const auto& operation : operations) {
+            const auto* tablet = Self->FindTablet(operation.TabletId);
+            for (ui32 requested : TabletChannels) {
+                const auto& channels = tablet->TabletStorageInfo->Channels;
+                if (std::none_of(channels.begin(), channels.end(), [&](const auto& channel) {
+                    return channel.Channel == requested;
+                })) {
+                    Error = "forced reassign channel does not exist";
+                    return true;
                 }
             }
-        } else {
-            channels = TabletChannels;
-            forcedGroupIds = ForcedGroupIds;
         }
-        if (skip) {
-            continue;
-        }
-        operations.emplace_back(tablet->Id, channels, forcedGroupIds, Async);
     }
 
     TStringBuilder description;
@@ -124,14 +158,6 @@ bool TTxReassignTablets::Execute(TTransactionContext& txc, const TActorContext&)
         description << StoragePool << ", ";
     }
     description << (GroupId ? ToString(GroupId) : "all groups");
-    if (TabletPercent != 100) {
-        std::sort(operations.begin(), operations.end(), [this](const auto& lhs, const auto& rhs) -> bool {
-            return GetMaxTimestamp(lhs) < GetMaxTimestamp(rhs);
-        });
-        auto it = operations.begin() + operations.size() * TabletPercent / 100;
-        operations.erase(it, operations.end());
-    }
-
     if (!CheckTabletsCount(operations.size())) {
         return true;
     }

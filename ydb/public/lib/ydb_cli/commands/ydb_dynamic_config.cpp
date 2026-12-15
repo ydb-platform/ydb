@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <variant>
 
 using namespace NKikimr;
 
@@ -559,6 +560,13 @@ void TCommandConfigReplace::Parse(TConfig& config) {
 
         NYamlConfig::ValidateResolve(tree);
     }
+}
+
+bool TCommandConfigReplace::Prompt(TConfig& config) {
+    if (DryRun && std::holds_alternative<NYamlConfig::TMainMetadata>(NYamlConfig::GetGenericMetadata(DynamicConfig))) {
+        return true;
+    }
+    return TYdbCommand::Prompt(config);
 }
 
 int TCommandConfigReplace::Run(TConfig& config) {

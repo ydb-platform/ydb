@@ -13,6 +13,7 @@ class TController::TTxSchemaSyncRoundResult: public TTxBase {
     TEvPrivate::TEvSchemaRoundResult::TPtr Ev;
     TReplication::TPtr Replication;
     TInstant Now;
+    bool WalkAgain = false;
     bool FellBack = false;
 
 public:
@@ -87,7 +88,7 @@ public:
         if (result.Walked) {
             state.LastWalkTime = now;
         }
-        if (result.Version) {
+        if (result.Version && !WalkAgain) {
             state.Version = result.Version;
         }
         state.InitialRoundDone = true;
@@ -110,7 +111,7 @@ public:
     }
 
 private:
-    using TSeenTable = TEvPrivate::TEvSchemaRoundResult::TSeenTable;
+    using TSeenObject = TEvPrivate::TEvSchemaRoundResult::TSeenObject;
 
     // Rows by source path that are not being dropped, and rows holding a destination path: counted once a round.
     THashMap<TString, ui32> LiveSrcRows;
@@ -143,25 +144,27 @@ private:
         return Replication->GetDesiredState() != TReplication::EState::Done;
     }
 
-    void Join(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenTable& seen, const TActorContext& ctx) {
+    void Join(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
         const auto rid = Replication->GetId();
-        ui64 tableTid = 0;
+        ui64 objectTid = 0;
         const bool late = Replication->GetSchemaSync().InitialRoundDone;
         for (const auto& entry : seen.Targets) {
             const auto tid = Self->PersistNewTarget(db, *Replication, entry);
-            if (late) {
+            // A topic has no workers and never reports a lag.
+            if (late || entry.Kind == TReplication::ETargetKind::Topic) {
                 Replication->MarkLateTarget(tid);
             }
-            if (entry.Kind == TReplication::ETargetKind::Table) {
-                tableTid = tid;
+            if (entry.Kind == object.Kind) {
+                objectTid = tid;
             }
         }
-        Y_ABORT_UNLESS(tableTid);
-        object.TargetId = tableTid;
+        Y_ABORT_UNLESS(objectTid);
+        object.TargetId = objectTid;
         ++DstHolders[object.DstPath];
+        object.PartitionCount = seen.PartitionCount;
         object.State = ESchemaObjectState::Active;
         object.Issue.clear();
-        YDB_LOG_NOTICE_CTX(ctx, "Schema object joined", {"rid", rid}, {"srcPath", object.SrcPath}, {"tid", tableTid});
+        YDB_LOG_NOTICE_CTX(ctx, "Schema object joined", {"rid", rid}, {"srcPath", object.SrcPath}, {"tid", objectTid});
     }
 
     // The table is still the one we replicate: the held worker error was real.
@@ -193,16 +196,69 @@ private:
         }
     }
 
+    // Never Block: that would remove the target and drop the destination topic.
+    void FailTopicTarget(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
+        auto* target = Replication->FindTarget(object.TargetId);
+        if (!target || target->GetDstState() == TReplication::EDstState::Error
+            || target->GetDstState() == TReplication::EDstState::Removing)
+        {
+            return;
+        }
+        const auto rid = Replication->GetId();
+        target->SetDstState(TReplication::EDstState::Error);
+        target->SetIssue(TStringBuilder() << "Source topic cannot be followed: " << reason);
+        Self->SetReplicationError(*Replication, *target);
+        object.Issue = target->GetIssue();
+        PersistSchemaObject(db, rid, object);
+        db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+            NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+        db.Table<Schema::Replications>().Key(rid).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+        YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", rid}, {"tid", target->GetId()},
+            {"srcPath", object.SrcPath}, {"reason", reason});
+    }
 
-    void TryJoin(NIceDb::TNiceDb& db, const TSchemaSyncState& state, TSchemaObject& row, const TSeenTable& table,
+    // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
+    void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
+        if (object.Kind != TReplication::ETargetKind::Topic || seen.PartitionCount <= object.PartitionCount
+            || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
+        {
+            return;
+        }
+        auto* target = Replication->FindTarget(object.TargetId);
+        if (!target || target->GetDstState() != TReplication::EDstState::Ready
+            || Replication->GetState() != TReplication::EState::Ready
+            || Replication->GetDesiredState() != TReplication::EState::Ready)
+        {
+            WalkAgain = true;
+            return;
+        }
+        const auto rid = Replication->GetId();
+        YDB_LOG_NOTICE_CTX(ctx, "Follow source topic partitions", {"rid", rid}, {"tid", target->GetId()},
+            {"srcPath", object.SrcPath}, {"from", object.PartitionCount}, {"to", seen.PartitionCount});
+        target->SetDstState(TReplication::EDstState::Alter);
+        object.PartitionCount = seen.PartitionCount;
+        PersistSchemaObject(db, rid, object);
+        db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+    }
+
+    static TStringBuf ObjectNoun(const TSchemaObject& object) {
+        return object.Kind == TReplication::ETargetKind::Topic ? "topic" : "table";
+    }
+
+
+    void TryJoin(NIceDb::TNiceDb& db, const TSchemaSyncState& state, TSchemaObject& row, const TSeenObject& seen,
             const TActorContext& ctx)
     {
         if (IsDstPathHeld(row)) {
             row.Issue = "Destination path is held by an earlier object";
         } else if (row.State == ESchemaObjectState::Blocked && Now < row.RetryAfter) {
             return;
-        } else if (CanJoin(state) && table.Targets) {
-            Join(db, row, table, ctx);
+        } else if (CanJoin(state) && seen.Targets) {
+            Join(db, row, seen, ctx);
         }
     }
 
@@ -221,8 +277,8 @@ private:
     {
         const auto rid = Replication->GetId();
 
-        THashMap<TString, const TSeenTable*> seenByPath;
-        for (const auto& table : result.Tables) {
+        THashMap<TString, const TSeenObject*> seenByPath;
+        for (const auto& table : result.Objects) {
             seenByPath[table.SrcPath] = &table;
         }
         THashMap<TString, bool> gone;
@@ -265,6 +321,10 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
+                } else if (seen->Issue) {
+                    FailTopicTarget(db, object, seen->Issue, ctx);
+                } else {
+                    FollowPartitions(db, object, *seen, ctx);
                 }
                 continue;
             }
@@ -279,14 +339,14 @@ private:
                 if (!seen->Finished) {
                     continue;
                 }
-                toDrop.emplace_back(id, "Source table was re-created");
+                toDrop.emplace_back(id, TStringBuilder() << "Source " << ObjectNoun(object) << " was re-created");
                 continue;
             }
 
             ++object.MissingCount;
             PersistSchemaObject(db, rid, object);
             if (object.MissingCount >= 2 && gone.Value(object.SrcPath, false)) {
-                toDrop.emplace_back(id, "Source table was dropped");
+                toDrop.emplace_back(id, TStringBuilder() << "Source " << ObjectNoun(object) << " was dropped");
             }
         }
 
@@ -310,21 +370,23 @@ private:
             PersistSchemaObject(db, rid, row);
         }
 
-        for (const auto& table : result.Tables) {
-            if (!table.Finished || matched.contains(table.SrcPath) || LiveSrcRows.Value(table.SrcPath, 0)) {
+        for (const auto& seen : result.Objects) {
+            if (!seen.Finished || matched.contains(seen.SrcPath) || LiveSrcRows.Value(seen.SrcPath, 0)) {
                 continue;
             }
 
             TSchemaObject fresh;
             fresh.Id = state.NextObjectId++;
-            fresh.SrcPath = table.SrcPath;
-            fresh.DstPath = table.DstPath;
-            fresh.SrcIdentity = table.Identity;
+            fresh.SrcPath = seen.SrcPath;
+            fresh.DstPath = seen.DstPath;
+            fresh.SrcIdentity = seen.Identity;
             fresh.State = ESchemaObjectState::Pending;
+            fresh.Kind = seen.Kind;
+            fresh.PartitionCount = seen.PartitionCount;
             auto& row = state.Objects.emplace(fresh.Id, std::move(fresh)).first->second;
             ++LiveSrcRows[row.SrcPath];
 
-            TryJoin(db, state, row, table, ctx);
+            TryJoin(db, state, row, seen, ctx);
             PersistSchemaObject(db, rid, row);
         }
     }

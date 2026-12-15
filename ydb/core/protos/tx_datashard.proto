@@ -1,5 +1,6 @@
 option cc_enable_arenas = true;
 
+import "ydb/core/protos/change_exchange.proto";
 import "ydb/library/actors/protos/actors.proto";
 import "ydb/core/protos/base.proto";
 import "ydb/core/scheme/protos/type_info.proto";
@@ -518,6 +519,7 @@ message TDropVolatileSnapshot {
 message TSnapshotTransaction {
     optional TCreateVolatileSnapshot CreateVolatileSnapshot = 1;
     optional TDropVolatileSnapshot DropVolatileSnapshot = 2;
+    optional NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 3;
 }
 
 message TMvccRemovedRowVersions {
@@ -1229,6 +1231,11 @@ message TSerializedRowToLoad {
 }
 
 message TEvUploadRowsRequest {
+    message TFillIfUnset {
+        optional uint64 BuildIndexId = 1;
+        optional uint32 ColumnId = 2;
+    }
+
     optional uint64 TableId = 1;
     optional TSerializedRowColumnsScheme RowScheme = 2;
     repeated TSerializedRowToLoad Rows = 3;
@@ -1239,6 +1246,7 @@ message TEvUploadRowsRequest {
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
     optional bool DisableChangeCollection = 11 [ default = false ];
+    optional TFillIfUnset FillIfUnset = 12;
     optional string DatabaseId = 13;
     optional string PoolId = 14;
 }
@@ -1608,6 +1616,15 @@ message TEvGetDataHistogramResponse {
 
     optional TStatus Status = 1;
     repeated TTableHistograms TableHistograms = 2;
+}
+
+message TEvPublishChecksumResult {
+    optional NKikimrChangeExchange.TCdcChecksumResult Result = 1;
+    optional bool KeyRangeFeedsOnly = 2;
+}
+
+message TEvPublishChecksumResultResponse {
+    optional Ydb.StatusIds.StatusCode Status = 1;
 }
 
 message TEvRefreshVolatileSnapshotRequest {

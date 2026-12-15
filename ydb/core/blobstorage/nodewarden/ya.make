@@ -21,6 +21,7 @@ SRCS(
     distconf_invoke_state_storage.cpp
     distconf_invoke_static_group.cpp
     distconf_invoke_storage_config.cpp
+    distconf_lease.cpp
     distconf_mon.cpp
     distconf_persistent_storage.cpp
     distconf_quorum.cpp

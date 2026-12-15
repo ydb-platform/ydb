@@ -169,6 +169,7 @@ namespace {
 
         ~TInterconnectCounters() override {
             UnregisterMetricsAggregation();
+            UpdateConnectedPeers(EInterconnectSessionVersion::None);
         }
 
         void AddInflightDataAmount(ui64 value) override {
@@ -213,7 +214,8 @@ namespace {
             ++*HandshakeFails;
         }
 
-        void SetConnected(ui32 value) override {
+        void SetConnected(ui32 value, EInterconnectSessionVersion version) override {
+            UpdateConnectedPeers(value ? version : EInterconnectSessionVersion::None);
             if (UseMetricsAggregation) {
                 if (ConnectedValue != value) {
                     ConnectedValue = value;
@@ -511,6 +513,29 @@ namespace {
             MetricsAggregationRegistered = false;
         }
 
+        // Node-wide number of connected peers per session version; each proxy contributes at most one.
+        void UpdateConnectedPeers(EInterconnectSessionVersion version) {
+            if (version == ConnectedPeersVersion) {
+                return;
+            }
+            if (ConnectedPeersVersion != EInterconnectSessionVersion::None) {
+                --*GetConnectedPeersCounter(ConnectedPeersVersion);
+            }
+            if (version != EInterconnectSessionVersion::None) {
+                ++*GetConnectedPeersCounter(version);
+            }
+            ConnectedPeersVersion = version;
+        }
+
+        NMonitoring::TDynamicCounters::TCounterPtr& GetConnectedPeersCounter(EInterconnectSessionVersion version) {
+            Y_ABORT_UNLESS(version != EInterconnectSessionVersion::None);
+            auto& counter = version == EInterconnectSessionVersion::V1 ? ConnectedPeersV1 : ConnectedPeersV2;
+            if (!counter) {
+                counter = Counters->GetSubgroup("sessionVersion", TString(ToStringBuf(version)))->GetCounter("ConnectedPeers");
+            }
+            return counter;
+        }
+
         void RebindMetricsAggregation() {
             if (!UseMetricsAggregation || MetricPeerLabel.empty() || !HumanFriendlyPeerHostName) {
                 return;
@@ -534,6 +559,9 @@ namespace {
         NMonitoring::TDynamicCounters::TCounterPtr SessionDeaths;
         NMonitoring::TDynamicCounters::TCounterPtr HandshakeFails;
         NMonitoring::TDynamicCounters::TCounterPtr Connected;
+        NMonitoring::TDynamicCounters::TCounterPtr ConnectedPeersV1;
+        NMonitoring::TDynamicCounters::TCounterPtr ConnectedPeersV2;
+        EInterconnectSessionVersion ConnectedPeersVersion = EInterconnectSessionVersion::None;
         NMonitoring::TDynamicCounters::TCounterPtr RdmaRetryWatchdogPending;
         NMonitoring::TDynamicCounters::TCounterPtr Disconnections;
         NMonitoring::TDynamicCounters::TCounterPtr InflightDataAmount;
@@ -661,6 +689,7 @@ namespace {
 
         ~TInterconnectMetrics() override {
             UnregisterMetricsAggregation();
+            UpdateConnectedPeers(EInterconnectSessionVersion::None);
         }
 
         void AddInflightDataAmount(ui64 value) override {
@@ -705,7 +734,8 @@ namespace {
             HandshakeFails_->Inc();
         }
 
-        void SetConnected(ui32 value) override {
+        void SetConnected(ui32 value, EInterconnectSessionVersion version) override {
+            UpdateConnectedPeers(value ? version : EInterconnectSessionVersion::None);
             if (UseMetricsAggregation_) {
                 if (ConnectedValue_ != value) {
                     ConnectedValue_ = value;
@@ -1036,6 +1066,32 @@ namespace {
             MetricsAggregationRegistered_ = false;
         }
 
+        // Node-wide number of connected peers per session version; each proxy contributes at most one.
+        void UpdateConnectedPeers(EInterconnectSessionVersion version) {
+            if (version == ConnectedPeersVersion_) {
+                return;
+            }
+            if (ConnectedPeersVersion_ != EInterconnectSessionVersion::None) {
+                GetConnectedPeersGauge(ConnectedPeersVersion_)->Dec();
+            }
+            if (version != EInterconnectSessionVersion::None) {
+                GetConnectedPeersGauge(version)->Inc();
+            }
+            ConnectedPeersVersion_ = version;
+        }
+
+        NMonitoring::IIntGauge* GetConnectedPeersGauge(EInterconnectSessionVersion version) {
+            Y_ABORT_UNLESS(version != EInterconnectSessionVersion::None);
+            auto& gauge = version == EInterconnectSessionVersion::V1 ? ConnectedPeersV1_ : ConnectedPeersV2_;
+            if (!gauge) {
+                gauge = Metrics_->IntGauge(NMonitoring::MakeLabels({
+                    {"sensor", "interconnect.connected_peers"},
+                    {"session_version", TString(ToStringBuf(version))},
+                }));
+            }
+            return gauge;
+        }
+
         void RebindMetricsAggregation() {
             if (!UseMetricsAggregation_ || MetricPeerLabel_.empty() || !HumanFriendlyPeerHostName) {
                 return;
@@ -1083,6 +1139,9 @@ namespace {
         NMonitoring::IRate* ScopeErrors_ = nullptr;
         NMonitoring::IRate* Disconnections_ = nullptr;
         NMonitoring::IIntGauge* Connected_ = nullptr;
+        NMonitoring::IIntGauge* ConnectedPeersV1_ = nullptr;
+        NMonitoring::IIntGauge* ConnectedPeersV2_ = nullptr;
+        EInterconnectSessionVersion ConnectedPeersVersion_ = EInterconnectSessionVersion::None;
         NMonitoring::IIntGauge* RdmaRetryWatchdogPending_ = nullptr;
 
         NMonitoring::IRate* SessionDeaths_;

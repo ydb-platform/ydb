@@ -6653,7 +6653,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
     }
 
-    Y_UNIT_TEST(RowSyncIndexRecoversJoinFromOlderController) {
+    void CheckRowSyncIndexJoinFromOlderController(bool done) {
         TIndexBuildTestEnv env(MakeIndexReplicationFlags(), false);
         const auto& info = env.Info;
         const auto worker = env.StartIndexBuild();
@@ -6691,6 +6691,17 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         env.AssertIndexWriteOnly();
         UNIT_ASSERT(hasTxId(300) && hasTxId(400));
 
+        if (done) {
+            env.AlterReplication(MakeDoneRequest(info, 1007));
+            UNIT_ASSERT(WaitFor([&] {
+                return ReadIndexBuild(env, info.ControllerId, worker).GetPhase() == NKikimrReplication::TIndexBuildState::CANCELLING;
+            }, 600));
+            UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+            RestartController(env, info.ControllerId);
+            UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+            return;
+        }
+
         env.ReportProgress(worker, 1, TRowVersion(200, 8));
         UNIT_ASSERT_C(WaitFor([&] {
             return ReadIndexBuild(env, info.ControllerId, worker).GetPhase() == NKikimrReplication::TIndexBuildState::READY;
@@ -6702,6 +6713,14 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
         RestartController(env, info.ControllerId);
         UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+    }
+
+    Y_UNIT_TEST(RowSyncIndexRecoversJoinFromOlderController) {
+        CheckRowSyncIndexJoinFromOlderController(false);
+    }
+
+    Y_UNIT_TEST(RowSyncIndexCancelsJoinFromOlderController) {
+        CheckRowSyncIndexJoinFromOlderController(true);
     }
 
     Y_UNIT_TEST(RowSyncIndexFillSurvivesControllerRestart) {
@@ -7303,6 +7322,10 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             return new TIndexBuildProgressGate(std::move(actor));
         });
         execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'old'), (2, 'deleted');");
+        // The index must be added after the changefeed exists, so that it arrives as a schema change.
+        UNIT_ASSERT(WaitFor([&] {
+            return execute("SELECT key FROM `/Root/replica1`;").GetResultSet(0).RowsCount() == 2;
+        }, 600));
         AddSyncIndex(session, "/Root/table1", "by_value");
         execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'new'), (3, 'inserted');");
         execute("DELETE FROM `/Root/table1` WHERE key = 2;");

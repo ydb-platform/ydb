@@ -29,8 +29,10 @@
 #include <ydb/core/protos/query_stats.pb.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <util/generic/scope.h>
+#include <util/system/cpu_id.h>
 #include <thread>
 
 #include <algorithm>
@@ -4119,6 +4121,18 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
 
         const auto& table = helper.Tables.at("table-1");
         const ui64 tabletId = table.TabletId;
+        constexpr ui64 QueuedReadId = 1;
+        constexpr ui64 IncomingReadId = 2;
+
+        const auto checkDropRejection = [&](ui64 readId) {
+            auto result = helper.WaitReadResult(TDuration::Seconds(5));
+            UNIT_ASSERT_C(result, "Read " << readId << " should be rejected while the drop is pending");
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetReadId(), readId);
+            const auto& status = result->Record.GetStatus();
+            UNIT_ASSERT_VALUES_EQUAL(status.GetCode(), Ydb::StatusIds::INTERNAL_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(status.IssuesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(status.GetIssues(0).issue_code(), ui32(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED));
+        };
 
         // Block immediate writes at BlockFailPoint
         TBlockOperationsFailPoint::TGuard blockGuard;
@@ -4140,7 +4154,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
         // Send a read without a snapshot — it is enqueued as a low-priority local tx and will
         // not execute until TEvActivateLowExecution is delivered to the tablet executor.
         auto request = GetBaseReadRequest(
-            table.TableId, table.UserTable.GetDescription(), 1, NKikimrDataEvents::FORMAT_CELLVEC);
+            table.TableId, table.UserTable.GetDescription(), QueuedReadId, NKikimrDataEvents::FORMAT_CELLVEC);
         AddRangeQuery<ui64>(*request, {Min<ui64>(),}, true, {Max<ui64>(),}, true);
         // Key point: this causes the read op to get upgraded to a repeatable read, and subsequently
         // get blocked on the DropTable in the ExecuteRead unit.
@@ -4156,16 +4170,21 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
         AsyncDropTable(helper.Server, helper.Sender, "/Root", "table-1");
 
         runtime.SimulateSleep(TDuration::Seconds(1));
+
+        // A read arriving during the drop must be rejected before it reaches the blocked executor queue.
+        auto incoming = GetBaseReadRequest(
+            table.TableId, table.UserTable.GetDescription(), IncomingReadId, NKikimrDataEvents::FORMAT_CELLVEC);
+        AddRangeQuery<ui64>(*incoming, {Min<ui64>(),}, true, {Max<ui64>(),}, true);
+        helper.SendReadAsync("table-1", incoming.release());
+        checkDropRejection(IncomingReadId);
+
         // Unblock execution of the read. It will now get added to the pipeline and
         // would start executing if there were no additional checks on the presence of DropTable.
         blockedActivations.Stop().Unblock();
+        checkDropRejection(QueuedReadId);
 
-        runtime.SimulateSleep(TDuration::Seconds(1));
         // Unblock the DropTable execution.
         blockGuard.Unblock();
-
-        auto readResult = helper.WaitReadResult(TDuration::Seconds(5));
-        UNIT_ASSERT_C(readResult, "The read should not deadlock with the drop table op");
     }
 }
 
@@ -7863,6 +7882,58 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto result = fixture.Helper.SendRead("hnsw-lifecycle", mismatch.release());
         fixture.Check(*result, 1);
         UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2u);
+    }
+
+    Y_UNIT_TEST(HnswRebuildReclaimsOptionalByteL2AtFixedGrant) {
+        if (!NX86::HaveAVX2()) {
+            return;
+        }
+        THnswIndexFixture fixture;
+        fixture.Metrics[0] = Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN;
+        fixture.Thresholds[0] = 0;
+        fixture.Alter(0, true);
+        fixture.WarmAll();
+        auto original = fixture.Graph(0);
+        const auto floatBytes = original->EstimatedMemoryBytes(false);
+        const ui64 byteL2Bytes = original->EstimatedMemoryBytes() - floatBytes;
+        UNIT_ASSERT_VALUES_EQUAL(byteL2Bytes, 4u);
+
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto client = runtime.AllocateEdgeActor();
+        const auto service = MakeHnswCacheId();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+
+        const TVector<TCell> keyCells{TCell::Make<ui32>(1)};
+        const auto key = TSerializedCellVec::Serialize(keyCells);
+        constexpr ui64 vectorBytes = 2 * sizeof(float) + 1;
+        const auto journalBytes = THnswIndexChanges::EstimateBytes(key, vectorBytes);
+        // The scan holds both copies of each key and the original embedding.
+        const auto scanBytes = THnswIndex::EstimateMemoryBytes(2, 2, 16, 4 * key.size()) + 2 * vectorBytes;
+        const ui64 limit = tracker->GetUsed() + journalBytes + scanBytes - 1;
+        const auto cacheActor = runtime.GetLocalServiceId(service);
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == cacheActor && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = limit;
+            }
+        });
+        tracker->SetLimit(limit);
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (1, "\x00\x00\x40\x40\x00\x00\x00\x00\x01");
+        )");
+        runtime.WaitFor("optional byte layout released", [&] {
+            return original->EstimatedMemoryBytes() == floatBytes;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(original->CanRead(TRowVersion::Max()));
+        runtime.WaitFor("graph rebuilt under the same grant", [&] {
+            const auto graph = fixture.Graph(0);
+            return graph && graph->GetBaseVersion() > original->GetBaseVersion();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetLimit(), limit);
+        UNIT_ASSERT_LE(tracker->GetUsed(), limit);
+        fixture.Check(*fixture.ReadAt(0), 2);
     }
 
     Y_UNIT_TEST(HnswIndexKeepsHistoricalAndProjectedOnlyWrites) {

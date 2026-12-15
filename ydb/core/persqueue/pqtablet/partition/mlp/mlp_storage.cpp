@@ -87,7 +87,8 @@ NKikimrPQ::EReadWithKeepOrder TStorage::ReadWithKeepOrder() const {
                 result = std::min(result, parentPartitionExternalLockInfo.ReadWithKeepOrder);
                 break;
             case READ_WITH_KEEP_ORDER_UNSPECIFIED:
-                AFL_ENSURE(false)("ReadWithKeepOrder", NKikimrPQ::EReadWithKeepOrder_Name(parentPartitionExternalLockInfo.ReadWithKeepOrder));
+                YDB_LOG_ENSURE(false,
+                    {"readWithKeepOrder", NKikimrPQ::EReadWithKeepOrder_Name(parentPartitionExternalLockInfo.ReadWithKeepOrder)});
                 break;
             }
     }
@@ -143,7 +144,8 @@ bool TStorage::CanReadMessageGroupIdHashFromParentPartition(const ui32 messageGr
             case READ_WITH_KEEP_ORDER_ALLOW_ALL:
                 break;
             case READ_WITH_KEEP_ORDER_UNSPECIFIED:
-                AFL_ENSURE(false)("ReadWithKeepOrder", NKikimrPQ::EReadWithKeepOrder_Name(parentPartitionExternalLockInfo.ReadWithKeepOrder));
+                YDB_LOG_ENSURE(false,
+                    {"readWithKeepOrder", NKikimrPQ::EReadWithKeepOrder_Name(parentPartitionExternalLockInfo.ReadWithKeepOrder)});
                 break;
         }
     }
@@ -179,10 +181,15 @@ TStorage::TTryGetMessageResult TStorage::TryGetMessage(ui64 offset, const std::o
     };
     // checks if message is eligible for return: it is not expired & not skipped
     const auto& [message, _] = GetMessageInt(offset);
-    AFL_ENSURE(message != nullptr)("offset", offset)("case", caseDescription);
+    YDB_LOG_ENSURE(message != nullptr,
+        {"offset", offset},
+        {"case", caseDescription});
     if (message->GetStatus() != EMessageStatus::Unprocessed) {
         // in FIFO mode the first message in the group always Unprocessed
-        AFL_ENSURE(!KeepMessageOrder)("status", message->GetStatus())("offset", offset)("case", caseDescription);
+        YDB_LOG_ENSURE(!KeepMessageOrder,
+            {"status", message->GetStatus()},
+            {"offset", offset},
+            {"case", caseDescription});
         return TTryGetMessageResult{
             .Message = message,
             .TryNextInGroup = true,
@@ -214,7 +221,8 @@ TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optio
     for (auto firstIt = unlockedList.begin(); firstIt != unlockedList.end(); ++firstIt) {
         const ui32 groupId{*firstIt};
         auto* group = MapFindPtr(MessageGroups.Groups, groupId);
-        AFL_ENSURE(group != nullptr)("groupId", groupId);
+        YDB_LOG_ENSURE(group != nullptr,
+            {"groupId", groupId});
         ui64 offset = group->FirstOffset;
 
         while (true) {
@@ -227,6 +235,11 @@ TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optio
                 };
             }
             if (!result.TryNextInGroup) {
+                break;
+            }
+            if (KeepMessageOrder) {
+                // ProccessDeadlines() retires an expired head, but it runs at most once a second.
+                // Until then only the head may be locked, so the group stays unreadable.
                 break;
             }
             // The head of the group contains expired messages. Try to look in the tail of the same group.
@@ -483,6 +496,9 @@ std::deque<TReadMessage> TStorage::Read(
 }
 
 EOperationResult TStorage::Commit(ui64 messageId) {
+    if (auto [message, _] = GetMessageInt(messageId); message && IsNeverDelivered(messageId, *message)) {
+        return EOperationResult::NotInFlight;
+    }
     auto result = DoCommit(messageId, Metrics.TotalCommittedMessageCount);
     if (result == EOperationResult::Success) {
         MarkReceiveAttemptOffsetInvalid(messageId);
@@ -517,8 +533,7 @@ EOperationResult TStorage::ChangeMessageDeadline(ui64 messageId, TInstant deadli
     }
 
     switch (message->GetStatus()) {
-        case EMessageStatus::Locked:
-        case EMessageStatus::Delayed: {
+        case EMessageStatus::Locked: {
             Batch.AddChange(messageId);
 
             auto newDeadlineDelta = NormalizeDeadline(deadline);
@@ -528,6 +543,7 @@ EOperationResult TStorage::ChangeMessageDeadline(ui64 messageId, TInstant deadli
             return EOperationResult::Success;
         }
         case EMessageStatus::Unprocessed:
+        case EMessageStatus::Delayed:
             return EOperationResult::NotInFlight;
         case EMessageStatus::Committed:
             return EOperationResult::NotFound;
@@ -676,34 +692,89 @@ size_t TStorage::ProccessDeadlines() {
     NextVacuumRun = TrimToSeconds(now, false) + VACUUM_INTERVAL;
 
     auto deadlineDelta = (now - BaseDeadline).Seconds();
-    size_t count = 0;
 
-    auto unlockIfNeed = [&](auto offset, auto& message) {
-        if (message.DeadlineDelta < deadlineDelta) {
-            switch (message.GetStatus()) {
-                case EMessageStatus::Locked:
-                    ++Metrics.DeadlineExpiredMessageCount;
-                    ++count;
-                    DoUnlock(offset, message);
-                    break;
-                case EMessageStatus::Delayed:
-                    ++count;
-                    DoUndelay(offset);
-                    break;
-                default:
-                    break;
-            }
+    // The dead letter policy may delete a message of the slow zone, so the messages are not changed while iterating.
+    std::vector<ui64> expired;
+    IterateAllMessagesInOrder([&](ui64 offset, const TMessage& message) {
+        if (message.DeadlineDelta < deadlineDelta && EqualToOneOf(message.GetStatus(), EMessageStatus::Locked, EMessageStatus::Delayed)) {
+            expired.push_back(offset);
         }
-    };
-    IterateAllMessagesInOrder(unlockIfNeed);
+    });
+
+    size_t count = 0;
+    for (ui64 offset : expired) {
+        auto [message, _] = GetMessageInt(offset);
+        if (!message) {
+            continue;
+        }
+        switch (message->GetStatus()) {
+            case EMessageStatus::Locked:
+                ++Metrics.DeadlineExpiredMessageCount;
+                ++count;
+                DoUnlock(offset, *message);
+                break;
+            case EMessageStatus::Delayed:
+                ++count;
+                DoUndelay(offset);
+                break;
+            default:
+                break;
+        }
+    }
+
+    RetireExpiredOrderedGroupHeads();
 
     return count;
 }
 
+// Compact() removes only an expired prefix of each zone. Write timestamps can go out of offset order (e.g. mirroring),
+// so the expired head of an ordered group can stay behind a live earlier offset and block its group.
+// Such a head is deleted by retention here, and the next message of the group becomes the head.
+void TStorage::RetireExpiredOrderedGroupHeads() {
+    if (!KeepMessageOrder) {
+        return;
+    }
+    const auto retentionDeadlineDelta = GetRetentionDeadlineDelta();
+    if (!retentionDeadlineDelta) {
+        return;
+    }
+
+    std::vector<ui64> heads;
+    heads.reserve(MessageGroups.Groups.size());
+    for (const auto& [_, group] : MessageGroups.Groups) {
+        heads.push_back(group.FirstOffset);
+    }
+
+    for (ui64 offset : heads) {
+        while (true) {
+            auto [message, _] = GetMessageInt(offset);
+            // a locked head is removed by Compact() after its processing grace, a DLQ head is taken by the mover
+            if (!message
+                || !EqualToOneOf(message->GetStatus(), EMessageStatus::Unprocessed, EMessageStatus::Delayed)
+                || !RetentionExpired(*message, retentionDeadlineDelta)) {
+                break;
+            }
+            const auto nextOffset = message->NextMessageGroupIdOffset();
+            DoCommit(offset, Metrics.TotalDeletedByRetentionMessageCount);
+            MarkReceiveAttemptOffsetInvalid(offset);
+            if (nextOffset.Empty()) {
+                break;
+            }
+            offset = *nextOffset;
+        }
+    }
+}
+
 size_t TStorage::Compact() {
-    AFL_ENSURE(FirstOffset <= FirstUncommittedOffset)("l", FirstOffset)("r", FirstUncommittedOffset);
-    AFL_ENSURE(FirstOffset <= FirstUnlockedOffset)("l", FirstOffset)("r", FirstUnlockedOffset);
-    AFL_ENSURE(FirstUncommittedOffset <= FirstUnlockedOffset)("l", FirstUncommittedOffset)("r", FirstUnlockedOffset);
+    YDB_LOG_ENSURE(FirstOffset <= FirstUncommittedOffset,
+        {"l", FirstOffset},
+        {"r", FirstUncommittedOffset});
+    YDB_LOG_ENSURE(FirstOffset <= FirstUnlockedOffset,
+        {"l", FirstOffset},
+        {"r", FirstUnlockedOffset});
+    YDB_LOG_ENSURE(FirstUncommittedOffset <= FirstUnlockedOffset,
+        {"l", FirstUncommittedOffset},
+        {"r", FirstUnlockedOffset});
 
     size_t removed = 0;
 
@@ -846,27 +917,102 @@ void TStorage::UpdateMessageGroupsParentLocks(const absl::flat_hash_set<ui32>& c
 
 void TStorage::UpdateMessageGroupToNextMessage(ui64 offset, const TMessage& message) {
     auto messageGroupIterator = MessageGroups.Groups.find(message.MessageGroupIdHash);
-    AFL_ENSURE(messageGroupIterator != MessageGroups.Groups.end());
+    YDB_LOG_ENSURE(messageGroupIterator != MessageGroups.Groups.end());
     TSingleMessageGroupIdInfo* ptr = &messageGroupIterator->second;
-    AFL_ENSURE(ptr->Size > 0);
+    YDB_LOG_ENSURE(ptr->Size > 0);
     ptr->Size -= 1;
-    AFL_ENSURE((ptr->Size == 0) == message.NextMessageGroupIdOffset().Empty())("size", ptr->Size)("next", message.NextMessageGroupIdOffset());
-    AFL_ENSURE(ptr->FirstOffset <= offset)("first", ptr->FirstOffset)("offset", offset);
+    YDB_LOG_ENSURE((ptr->Size == 0) == message.NextMessageGroupIdOffset().Empty(),
+        {"size", ptr->Size},
+        {"next", message.NextMessageGroupIdOffset()});
+    YDB_LOG_ENSURE(ptr->FirstOffset <= offset,
+        {"first", ptr->FirstOffset},
+        {"offset", offset});
 
     auto nextOffset = message.NextMessageGroupIdOffset();
     if (nextOffset.Empty()) {
         MessageGroups.Groups.erase(messageGroupIterator);
         MessageGroups.LockedMessageGroupsId.erase(message.MessageGroupIdHash);
         MessageGroups.UnlockedMessageGroupsIdErase(message.MessageGroupIdHash);
-        AFL_ENSURE(Metrics.InflightMessageGroupCount > 0);
+        YDB_LOG_ENSURE(Metrics.InflightMessageGroupCount > 0);
         --Metrics.InflightMessageGroupCount;
         return;
     }
     ptr->FirstOffset = *nextOffset;
     auto [nextMessage, _] = GetMessageInt(*nextOffset);
-    AFL_ENSURE(nextMessage != nullptr);
+    YDB_LOG_ENSURE(nextMessage != nullptr);
     ptr->Locked.FillFromStatus(nextMessage->GetStatus());
     MessageGroups.UpdateLockedMaps(ptr->Locked, message.MessageGroupIdHash);
+}
+
+bool TStorage::IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const {
+    if (!KeepMessageOrder || !message.HasMessageGroupId || !TrackMessageStatusInLockedGroups(message)) {
+        return false;
+    }
+    const auto* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
+    YDB_LOG_ENSURE(group != nullptr,
+        {"offset", offset},
+        {"messageGroupIdHash", message.MessageGroupIdHash});
+    return group->FirstOffset != offset;
+}
+
+// A delayed message and a message that is not the head of its ordered group are never delivered,
+// so a client cannot have a valid receipt to commit them or to change their deadline.
+bool TStorage::IsNeverDelivered(ui64 offset, const TMessage& message) const {
+    return message.GetStatus() == EMessageStatus::Delayed || IsBehindHeadOfOrderedGroup(offset, message);
+}
+
+// An older version could deliver a message behind the head of its ordered group. Only the head may be in flight,
+// so the lock (or the pending move to the DLQ) of such a message is dropped on restore: the message is delivered
+// again after the head, and a commit by its old receipt is rejected.
+void TStorage::DropLegacyLockBehindHead(ui64 offset, TMessage& message) {
+    if (message.GetStatus() == EMessageStatus::DLQ) {
+        DLQMessages.erase(offset);
+    }
+    message.SetStatus(EMessageStatus::Unprocessed);
+    message.DeadlineDelta = 0;
+    message.LockingTimestampMilliSecondsDelta = 0;
+    message.LockingTimestampSign = 0;
+}
+
+// Removes a message that is not the head from its ordered group; the head keeps the group state.
+void TStorage::UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& message) {
+    auto* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
+    YDB_LOG_ENSURE(group != nullptr,
+        {"offset", offset});
+    YDB_LOG_ENSURE(group->FirstOffset < offset,
+        {"first", group->FirstOffset},
+        {"offset", offset});
+
+    // An ordered group is linked through the next offsets only, so the previous message is found from the head.
+    ui64 prevOffset = group->FirstOffset;
+    TMessage* prev = nullptr;
+    while (true) {
+        prev = GetMessageInt(prevOffset).first;
+        YDB_LOG_ENSURE(prev != nullptr,
+            {"offset", offset},
+            {"prev", prevOffset});
+        const auto nextOffset = prev->NextMessageGroupIdOffset();
+        YDB_LOG_ENSURE(nextOffset.Defined(),
+            {"offset", offset},
+            {"last", prevOffset});
+        if (*nextOffset == offset) {
+            break;
+        }
+        prevOffset = *nextOffset;
+    }
+
+    prev->RelinkNextMessageGroupIdOffset(message.NextMessageGroupIdOffset());
+    if (group->LastOffset == offset) {
+        group->LastOffset = prevOffset;
+    }
+    YDB_LOG_ENSURE(group->Size > 1,
+        {"offset", offset});
+    --group->Size;
+    if (message.GetStatus() == EMessageStatus::Unprocessed) {
+        YDB_LOG_ENSURE(group->UnprocessedCount > 0,
+            {"offset", offset});
+        --group->UnprocessedCount;
+    }
 }
 
 void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessage& message, EMessageStatus newStatus) {
@@ -886,11 +1032,14 @@ void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessa
     }
 
     TSingleMessageGroupIdInfo* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
-    AFL_ENSURE(group != nullptr)("offset", offset)("messageGroupIdHash", message.MessageGroupIdHash);
+    YDB_LOG_ENSURE(group != nullptr,
+        {"offset", offset},
+        {"messageGroupIdHash", message.MessageGroupIdHash});
     const bool wasUnprocessed = message.GetStatus() == EMessageStatus::Unprocessed;
     const bool willBeUnprocessed = newStatus == EMessageStatus::Unprocessed;
     if (wasUnprocessed && !willBeUnprocessed) {
-        AFL_ENSURE(group->UnprocessedCount > 0)("offset", offset);
+        YDB_LOG_ENSURE(group->UnprocessedCount > 0,
+            {"offset", offset});
         --group->UnprocessedCount;
     } else if (!wasUnprocessed && willBeUnprocessed) {
         ++group->UnprocessedCount;
@@ -901,7 +1050,17 @@ void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessa
         return;
     }
     if (!TrackMessageStatusInLockedGroups(newStatus)) {
+        YDB_LOG_ENSURE(offset == group->FirstOffset,
+            {"first", group->FirstOffset},
+            {"offset", offset},
+            {"status", message.GetStatus()});
         UpdateMessageGroupToNextMessage(offset, message);
+        return;
+    }
+    if (offset != group->FirstOffset
+        && (message.GetStatus() == EMessageStatus::Delayed || newStatus == EMessageStatus::Delayed)) {
+        // the delay of a message in the middle of the group starts or ends (also on WAL replay);
+        // the group state is defined by previous messages
         return;
     }
     group->Locked.FillFromStatus(newStatus);
@@ -913,7 +1072,9 @@ void TStorage::PushBackToMessageGroupList(ui64 offset, TMessage& message, TSingl
         message.RelinkPrevMessageGroupIdOffset(Nothing());
     } else {
         auto [prev, _] = GetMessageInt(group.LastOffset);
-        AFL_ENSURE(prev != nullptr)("offset", offset)("last", group.LastOffset);
+        YDB_LOG_ENSURE(prev != nullptr,
+            {"offset", offset},
+            {"last", group.LastOffset});
         prev->RelinkNextMessageGroupIdOffset(offset);
         message.RelinkPrevMessageGroupIdOffset(group.LastOffset);
     }
@@ -927,13 +1088,20 @@ void TStorage::RotateStdMessageGroupPastReturned(ui64 offset, TMessage& returned
         return;
     }
     auto* group = MapFindPtr(MessageGroups.Groups, returned.MessageGroupIdHash);
-    AFL_ENSURE(group != nullptr)("offset", offset);
+    YDB_LOG_ENSURE(group != nullptr,
+        {"offset", offset});
     TMessage* next = GetMessageInt(*nextOffset).first;
-    AFL_ENSURE(next != nullptr)("offset", offset)("next", *nextOffset);
+    YDB_LOG_ENSURE(next != nullptr,
+        {"offset", offset},
+        {"next", *nextOffset});
     TMessage* head = GetMessageInt(group->FirstOffset).first;
-    AFL_ENSURE(head != nullptr)("offset", offset)("first", group->FirstOffset);
+    YDB_LOG_ENSURE(head != nullptr,
+        {"offset", offset},
+        {"first", group->FirstOffset});
     TMessage* tail = GetMessageInt(group->LastOffset).first;
-    AFL_ENSURE(tail != nullptr)("offset", offset)("last", group->LastOffset);
+    YDB_LOG_ENSURE(tail != nullptr,
+        {"offset", offset},
+        {"last", group->LastOffset});
 
     const ui64 oldFirst = group->FirstOffset;
     const ui64 oldLast = group->LastOffset;
@@ -950,14 +1118,18 @@ void TStorage::UnlinkFromMessageGroupList(ui64 offset, const TMessage& message, 
     const auto nextOffset = message.NextMessageGroupIdOffset();
     if (prevOffset.Defined()) {
         auto [prev, _] = GetMessageInt(*prevOffset);
-        AFL_ENSURE(prev != nullptr)("offset", offset)("prev", *prevOffset);
+        YDB_LOG_ENSURE(prev != nullptr,
+            {"offset", offset},
+            {"prev", *prevOffset});
         prev->RelinkNextMessageGroupIdOffset(nextOffset);
     } else {
         group.FirstOffset = nextOffset.GetOrElse(Max<ui64>());
     }
     if (nextOffset.Defined()) {
         auto [next, _] = GetMessageInt(*nextOffset);
-        AFL_ENSURE(next != nullptr)("offset", offset)("next", *nextOffset);
+        YDB_LOG_ENSURE(next != nullptr,
+            {"offset", offset},
+            {"next", *nextOffset});
         next->RelinkPrevMessageGroupIdOffset(prevOffset);
     } else {
         group.LastOffset = prevOffset.GetOrElse(Max<ui64>());
@@ -974,16 +1146,23 @@ void TStorage::UpdateMessageGroupForRemovedMessage(ui64 offset, const TMessage& 
     }
 
     auto groupIt = MessageGroups.Groups.find(message.MessageGroupIdHash);
-    AFL_ENSURE(groupIt != MessageGroups.Groups.end())("offset", offset)("messageGroupIdHash", message.MessageGroupIdHash);
+    YDB_LOG_ENSURE(groupIt != MessageGroups.Groups.end(),
+        {"offset", offset},
+        {"messageGroupIdHash", message.MessageGroupIdHash});
     TSingleMessageGroupIdInfo& group = groupIt->second;
     if (message.GetStatus() == EMessageStatus::Unprocessed) {
-        AFL_ENSURE(group.UnprocessedCount > 0)("offset", offset);
+        YDB_LOG_ENSURE(group.UnprocessedCount > 0,
+            {"offset", offset});
         --group.UnprocessedCount;
     }
 
     if (KeepMessageOrder) {
+        YDB_LOG_ENSURE(offset == group.FirstOffset,
+            {"first", group.FirstOffset},
+            {"offset", offset},
+            {"status", message.GetStatus()});
         if (message.GetStatus() == EMessageStatus::Locked) {
-            AFL_ENSURE(group.Locked.LockedSelf);
+            YDB_LOG_ENSURE(group.Locked.LockedSelf);
             group.Locked.LockedSelf = false;
         }
         if (message.GetStatus() == EMessageStatus::Delayed) {
@@ -995,12 +1174,13 @@ void TStorage::UpdateMessageGroupForRemovedMessage(ui64 offset, const TMessage& 
 
     UnlinkFromMessageGroupList(offset, message, group);
 
-    AFL_ENSURE(group.Size > 0)("offset", offset);
+    YDB_LOG_ENSURE(group.Size > 0,
+        {"offset", offset});
     --group.Size;
     if (group.Size == 0) {
         MessageGroups.UnlockedMessageGroupsIdErase(message.MessageGroupIdHash);
         MessageGroups.Groups.erase(groupIt);
-        AFL_ENSURE(Metrics.InflightMessageGroupCount > 0);
+        YDB_LOG_ENSURE(Metrics.InflightMessageGroupCount > 0);
         --Metrics.InflightMessageGroupCount;
         return;
     }
@@ -1034,7 +1214,9 @@ void TStorage::UpdateMessageGroupForNewMessage(ui64 offset, TMessage& message) {
     } else {
         if (KeepMessageOrder) {
             auto [prev, _] = GetMessageInt(group.LastOffset);
-            AFL_ENSURE(prev != nullptr)("offset", offset)("last", group.LastOffset);
+            YDB_LOG_ENSURE(prev != nullptr,
+                {"offset", offset},
+                {"last", group.LastOffset});
             prev->SetNextMessageGroupIdOffset(offset);
             firstReadableMessageInGroup = !TrackMessageStatusInLockedGroups(*prev);
         } else {
@@ -1047,7 +1229,9 @@ void TStorage::UpdateMessageGroupForNewMessage(ui64 offset, TMessage& message) {
     if (KeepMessageOrder) {
         group.LastOffset = offset;
         if (message.GetStatus() == EMessageStatus::Locked) {
-            AFL_ENSURE(firstReadableMessageInGroup)("offset", offset)("groupSize", group.Size);
+            YDB_LOG_ENSURE(firstReadableMessageInGroup,
+                {"offset", offset},
+                {"groupSize", group.Size});
         }
         if (firstReadableMessageInGroup) {
             group.FirstOffset = offset;
@@ -1062,43 +1246,43 @@ void TStorage::UpdateMessageGroupForNewMessage(ui64 offset, TMessage& message) {
 }
 
 void TStorage::RemoveMessage(ui64 offset, const TMessage& message) {
-    AFL_ENSURE(Metrics.InflightMessageCount > 0);
+    YDB_LOG_ENSURE(Metrics.InflightMessageCount > 0);
     --Metrics.InflightMessageCount;
 
     UpdateMessageGroupForRemovedMessage(offset, message);
 
     switch(message.GetStatus()) {
         case EMessageStatus::Unprocessed:
-            AFL_ENSURE(Metrics.UnprocessedMessageCount > 0);
+            YDB_LOG_ENSURE(Metrics.UnprocessedMessageCount > 0);
             --Metrics.UnprocessedMessageCount;
             break;
         case EMessageStatus::Locked:
-            AFL_ENSURE(Metrics.LockedMessageCount > 0);
+            YDB_LOG_ENSURE(Metrics.LockedMessageCount > 0);
             --Metrics.LockedMessageCount;
             if (KeepMessageOrder && message.HasMessageGroupId) {
-                AFL_ENSURE(Metrics.LockedMessageGroupCount > 0);
+                YDB_LOG_ENSURE(Metrics.LockedMessageGroupCount > 0);
                 --Metrics.LockedMessageGroupCount;
             }
             break;
         case EMessageStatus::Delayed:
-            AFL_ENSURE(Metrics.DelayedMessageCount > 0);
+            YDB_LOG_ENSURE(Metrics.DelayedMessageCount > 0);
             --Metrics.DelayedMessageCount;
             break;
         case EMessageStatus::Committed:
-            AFL_ENSURE(Metrics.CommittedMessageCount > 0);
+            YDB_LOG_ENSURE(Metrics.CommittedMessageCount > 0);
             --Metrics.CommittedMessageCount;
             break;
         case EMessageStatus::DLQ:
             DLQMessages.erase(offset);
 
-            AFL_ENSURE(Metrics.DLQMessageCount > 0);
+            YDB_LOG_ENSURE(Metrics.DLQMessageCount > 0);
             --Metrics.DLQMessageCount;
             break;
     }
 }
 
 void TStorage::RemoveFirstMessageFromFastZone() {
-    AFL_ENSURE(!Messages.empty());
+    YDB_LOG_ENSURE(!Messages.empty());
     auto& message = Messages.front();
     RemoveMessage(FirstOffset, message);
     Messages.pop_front();
@@ -1106,7 +1290,7 @@ void TStorage::RemoveFirstMessageFromFastZone() {
 }
 
 void TStorage::MoveFirstMessageFromFastZoneToSlowZone() {
-    AFL_ENSURE(!Messages.empty());
+    YDB_LOG_ENSURE(!Messages.empty());
     auto& message = Messages.front();
     switch (message.GetStatus()) {
         case EMessageStatus::Unprocessed:
@@ -1131,12 +1315,15 @@ TStorage::TSlowMessagesMap::iterator TStorage::RemoveMessageFromSlowZone(TSlowMe
 
 void TStorage::RemoveMessageFromSlowZone(ui64 offset) {
     auto it = SlowMessages.find(offset);
-    AFL_ENSURE(it != SlowMessages.end())("offset", offset);
+    YDB_LOG_ENSURE(it != SlowMessages.end(),
+        {"offset", offset});
     RemoveMessageFromSlowZone(it);
 }
 
 bool TStorage::AddMessage(ui64 offset, bool hasMessagegroup, ui32 messageGroupIdHash, TInstant writeTimestamp, TDuration delay, ui64 logicalMessageCount) {
-    AFL_ENSURE(offset >= GetLastOffset())("l", offset)("r", GetLastOffset());
+    YDB_LOG_ENSURE(offset >= GetLastOffset(),
+        {"l", offset},
+        {"r", GetLastOffset()});
 
     // Gap in offsets: move messages to the slow zone, since the fast zone has to be a contiguous region
     while (!Messages.empty() && offset > GetLastOffset()) {
@@ -1448,7 +1635,8 @@ ui64 TStorage::NormalizeDeadline(TInstant deadline) {
 ui64 TStorage::DoLock(ui64 offset, TMessage& message, const TInstant deadline) {
     auto now = TimeProvider->Now();
 
-    AFL_VERIFY(message.GetStatus() == EMessageStatus::Unprocessed)("status", message.GetStatus());
+    YDB_LOG_VERIFY(message.GetStatus() == EMessageStatus::Unprocessed,
+        {"status", message.GetStatus()});
     UpdateMessageGroupOnMessageStatusChange(offset, message, EMessageStatus::Locked);
     message.SetStatus(EMessageStatus::Locked);
     message.DeadlineDelta = NormalizeDeadline(deadline);
@@ -1464,7 +1652,8 @@ ui64 TStorage::DoLock(ui64 offset, TMessage& message, const TInstant deadline) {
         ++Metrics.LockedMessageGroupCount;
     }
     ++Metrics.LockedMessageCount;
-    AFL_ENSURE(Metrics.UnprocessedMessageCount > 0)("o", offset);
+    YDB_LOG_ENSURE(Metrics.UnprocessedMessageCount > 0,
+        {"o", offset});
     --Metrics.UnprocessedMessageCount;
 
     auto writeTimestamp = BaseWriteTimestamp + TDuration::Seconds(message.WriteTimestampDelta);
@@ -1514,16 +1703,19 @@ EOperationResult TStorage::DoCommit(ui64 offset, size_t& totalMetrics) {
     switch(message->GetStatus()) {
         case EMessageStatus::Unprocessed:
             ++Metrics.CommittedMessageCount;
-            AFL_ENSURE(Metrics.UnprocessedMessageCount > 0)("o", offset);
+            YDB_LOG_ENSURE(Metrics.UnprocessedMessageCount > 0,
+                {"o", offset});
             --Metrics.UnprocessedMessageCount;
             ++totalMetrics;
             break;
         case EMessageStatus::Locked: {
             ++Metrics.CommittedMessageCount;
-            AFL_ENSURE(Metrics.LockedMessageCount > 0)("o", offset);
+            YDB_LOG_ENSURE(Metrics.LockedMessageCount > 0,
+                {"o", offset});
             --Metrics.LockedMessageCount;
             if (KeepMessageOrder && message->HasMessageGroupId) {
-                AFL_ENSURE(Metrics.LockedMessageGroupCount > 0)("o", offset);
+                YDB_LOG_ENSURE(Metrics.LockedMessageGroupCount > 0,
+                    {"o", offset});
                 --Metrics.LockedMessageGroupCount;
             }
 
@@ -1537,7 +1729,8 @@ EOperationResult TStorage::DoCommit(ui64 offset, size_t& totalMetrics) {
         }
         case EMessageStatus::Delayed:
             ++Metrics.CommittedMessageCount;
-            AFL_ENSURE(Metrics.DelayedMessageCount > 0)("o", offset);
+            YDB_LOG_ENSURE(Metrics.DelayedMessageCount > 0,
+                {"o", offset});
             --Metrics.DelayedMessageCount;
             ++totalMetrics;
             break;
@@ -1546,7 +1739,8 @@ EOperationResult TStorage::DoCommit(ui64 offset, size_t& totalMetrics) {
         case EMessageStatus::DLQ:
             ++Metrics.CommittedMessageCount;
             DLQMessages.erase(offset);
-            AFL_ENSURE(Metrics.DLQMessageCount > 0)("o", offset);
+            YDB_LOG_ENSURE(Metrics.DLQMessageCount > 0,
+                {"o", offset});
             --Metrics.DLQMessageCount;
             break;
     }
@@ -1590,11 +1784,13 @@ void TStorage::DoUnlock(ui64 offset, TMessage& message) {
     ++Metrics.UnprocessedMessageCount;
 
     if (KeepMessageOrder && message.HasMessageGroupId) {
-        AFL_ENSURE(Metrics.LockedMessageGroupCount > 0)("o", offset);
+        YDB_LOG_ENSURE(Metrics.LockedMessageGroupCount > 0,
+            {"o", offset});
         --Metrics.LockedMessageGroupCount;
     }
 
-    AFL_ENSURE(Metrics.LockedMessageCount > 0)("o", offset);
+    YDB_LOG_ENSURE(Metrics.LockedMessageCount > 0,
+        {"o", offset});
     --Metrics.LockedMessageCount;
 
     if (message.ProcessingCount >= MaxMessageProcessingCount && DeadLetterPolicy) {
@@ -1611,7 +1807,8 @@ void TStorage::DoUnlock(ui64 offset, TMessage& message) {
                 });
                 Batch.AddToDLQ(offset, seqNo);
 
-                AFL_ENSURE(Metrics.UnprocessedMessageCount > 0)("o", offset);
+                YDB_LOG_ENSURE(Metrics.UnprocessedMessageCount > 0,
+                    {"o", offset});
                 --Metrics.UnprocessedMessageCount;
                 ++Metrics.DLQMessageCount;
                 return;
@@ -1642,7 +1839,8 @@ bool TStorage::DoUndelay(ui64 offset) {
     Batch.AddChange(offset);
 
     ++Metrics.UnprocessedMessageCount;
-    AFL_ENSURE(Metrics.DelayedMessageCount > 0)("o", offset);
+    YDB_LOG_ENSURE(Metrics.DelayedMessageCount > 0,
+        {"o", offset});
     --Metrics.DelayedMessageCount;
 
     if (offset >= FirstOffset) {

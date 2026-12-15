@@ -223,6 +223,8 @@ public:
             TEvHive::TEvCreateTabletReply::EventType,
             TEvDataShard::TEvProposeTransactionResult::EventType,
             TEvColumnShard::TEvProposeTransactionResult::EventType,
+            // A completion request resent after a ColumnShard restart is answered after the parts were collected.
+            TEvColumnShard::TEvNotifyTxCompletionResult::EventType,
             TEvPrivate::TEvOperationPlan::EventType,
             TEvPrivate::TEvCompletePublication::EventType,
         });

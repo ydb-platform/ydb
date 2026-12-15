@@ -8782,17 +8782,22 @@ IGraphTransformer::TStatus LazyBindWrapper(const TExprNode::TPtr& input, TExprNo
     }
     if (!ctx.Types.Modules) {
         output = ctx.Expr.NewCallable(input->Pos(), "InstanceOf",
-            {ctx.Expr.NewCallable(input->Pos(), "UniversalType", {})});
+                                      {ctx.Expr.NewCallable(input->Pos(), "UniversalType", {})});
         return IGraphTransformer::TStatus::Repeat;
     }
 
     output = ImportCached(ctx.Expr.GetPosition(input->Pos()), TString(input->Child(0)->Content()),
-        TString(input->Child(1)->Content()), ctx.Expr, ctx.Types);
+                          TString(input->Child(1)->Content()), ctx.Expr, ctx.Types);
     if (!output) {
         return IGraphTransformer::TStatus::Error;
     }
 
-    return IGraphTransformer::TStatus::Repeat;
+    const bool restart = input->Content().EndsWith('!');
+    if (restart) {
+        // Imported actions and subquery templates can introduce unprocessed I/O and pragmas.
+        ctx.Expr.Step.Reset();
+    }
+    return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Repeat, restart);
 }
 
 IGraphTransformer::TStatus MatchTypeWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
@@ -16336,8 +16341,8 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     Functions["ToBytes"] = &ToBytesWrapper;
     Functions["GroupByKey"] = &GroupByKeyWrapper;
     Functions["PartitionByKey"] = &PartitionByKeyWrapper;
-    Functions["PartitionsByKeys"] = &PartitionsByKeysWrapper<false>;
-    Functions["LPartitionsByKeys"] = &PartitionsByKeysWrapper<true>;
+    ExtFunctions["PartitionsByKeys"] = &PartitionsByKeysWrapper<false>;
+    ExtFunctions["LPartitionsByKeys"] = &PartitionsByKeysWrapper<true>;
     Functions["Reverse"] = &ReverseWrapper;
     ExtFunctions["Skip"] = &TakeWrapperEx;
     ExtFunctions["Take"] = &TakeWrapperEx;
@@ -16439,6 +16444,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     Functions["SourceOf"] = &SourceOfWrapper;
     Functions["MatchType"] = &MatchTypeWrapper;
     ExtFunctions["LazyBind"] = &LazyBindWrapper;
+    ExtFunctions["LazyBind!"] = &LazyBindWrapper;
     Functions["IfType"] = &IfTypeWrapper;
     ExtFunctions["EnsureType"] = &TypeAssertWrapper<true>;
     Functions["EnsurePersistable"] = &PersistableAssertWrapper;

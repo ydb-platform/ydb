@@ -89,6 +89,7 @@ namespace NKikimr::NPDisk::NMeta {
         std::deque<TSlotKey> ReadPending; // slots in READ_PENDING state
         ui32 NumReadsInFlight = 0;
         std::deque<TPart> Parts;
+        ui64 MinimumReliableSequence = 0;
     };
 
     // TUnformatted -- state record for unformatted version of PDisk metadata storage
@@ -105,6 +106,10 @@ namespace NKikimr::NPDisk::NMeta {
         bool ScanHasUnknownSequence = false;
         std::optional<ui64> UnconfirmedSequence;
         ui64 NextSequenceNumber = 1;
+
+        bool IsUncertain() const {
+            return ScanHasUnknownSequence || UnconfirmedSequence.has_value();
+        }
     };
 
 } // NKikimr::NPDisk::NMeta

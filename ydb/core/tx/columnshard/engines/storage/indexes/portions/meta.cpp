@@ -22,6 +22,7 @@ TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> TIndexByC
                 {"columnId", i},
                 {"indexName", GetIndexName()},
                 {"indexId", GetIndexId()});
+            // The column was added to the table after these rows were written (compaction of old portions).
             const auto fill = indexInfo.GetColumnExternalDefaultValueVerified(i);
             if (fill) {
                 auto constChunks = ISnapshotSchema::BuildAbsentColumnPortionChunks(indexInfo, i, fill, recordsCount);
@@ -31,7 +32,7 @@ TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> TIndexByC
                 columnReaders.emplace_back(constChunks.DetachResult(), indexInfo.GetColumnLoaderVerified(i));
                 continue;
             }
-            TString indexData(1, '\0');
+            const TString indexData = DoBuildAbsentColumnIndexData(i, indexInfo);
             return std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>(
                 { std::make_shared<NChunks::TPortionIndexChunk>(TChunkAddress(GetIndexId(), 0), recordsCount, indexData.size(), indexData) });
         }

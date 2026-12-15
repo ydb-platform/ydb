@@ -455,7 +455,8 @@ namespace NTable {
             } else {
                 const auto ref = up.Value.AsValue<ui64>();
 
-                if (auto blob = Env->Locate(MemTable, ref, up.Tag)) {
+                const auto blob = row.LoadBlobPayloads() ? Env->Locate(MemTable, ref, up.Tag) : IPages::TResult{false, nullptr};
+                if (blob) {
                     const auto got = NPage::TLabelWrapper().Read(**blob);
 
                     Y_ENSURE(got == NPage::ECodec::Plain && got.Version == 0);

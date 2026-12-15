@@ -12,8 +12,10 @@
 #include <ydb/core/mind/bscontroller/storage_stats_calculator.h>
 #include <ydb/core/mind/bscontroller/types.h>
 #include <ydb/core/mind/bscontroller/ut_helpers.h>
+#include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/blobstorage_distributed_config.pb.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/testlib/basics/helpers.h>
 #include <ydb/core/testlib/basics/runtime.h>
@@ -32,7 +34,9 @@
 #include <google/protobuf/text_format.h>
 
 #include <algorithm>
+#include <map>
 #include <optional>
+#include <set>
 
 using namespace NActors;
 using namespace NKikimr;
@@ -133,6 +137,17 @@ struct TEnvironmentSetup {
                 auto response = Runtime->GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(self);
             }
         }
+    }
+
+    NKikimrBlobStorage::TDefineStoragePool ReadPool(ui64 poolId = 1) {
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* command = request.AddCommand()->MutableReadStoragePool();
+        command->SetBoxId(1);
+        command->AddStoragePoolId(poolId);
+        const auto response = Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(0).StoragePoolSize(), 1);
+        return response.GetStatus(0).GetStoragePool(0);
     }
 
 
@@ -454,16 +469,6 @@ namespace {
             for (const auto& node : config.GetNode()) {
                 NodeDataCenters[node.GetNodeId()] = node.GetLocation().GetDataCenter();
             }
-        }
-
-        NKikimrBlobStorage::TDefineStoragePool ReadPool(ui64 poolId = 1) {
-            NKikimrBlobStorage::TConfigRequest request;
-            auto* command = request.AddCommand()->MutableReadStoragePool();
-            command->SetBoxId(1);
-            command->AddStoragePoolId(poolId);
-            const auto response = Invoke(request);
-            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
-            return response.GetStatus(0).GetStoragePool(0);
         }
 
         NKikimrBlobStorage::TConfigRequest Define(std::initializer_list<std::pair<TString, TDataCenter::EState>> states) {
@@ -1690,6 +1695,263 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         for (const auto& [id, group] : env.ReadGroups()) {
             UNIT_ASSERT_VALUES_EQUAL(group.SerializeAsString(), forced.at(id).SerializeAsString());
         }
+    }
+
+    Y_UNIT_TEST(StoragePoolAdditionalPDiskFiltersNewLayoutsAndRepair) {
+        TEnvironmentSetup env(24, 4);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+        const TBaseConfig inventory = FetchBaseConfig(&env);
+        std::map<ui32, TString> nodeDataCenters;
+        for (const auto& node : inventory.GetNode()) {
+            nodeDataCenters.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
+        }
+        const TVector<TEnvironmentSetup::TNodeRecord> allNodes = env.GetNodes();
+        TVector<TEnvironmentSetup::TNodeRecord> initialNodes;
+        for (const TEnvironmentSetup::TNodeRecord& node : allNodes) {
+            if (nodeDataCenters.at(std::get<2>(node)) != "4") {
+                initialNodes.push_back(node);
+            }
+        }
+        auto invoke = [&](const NKikimrBlobStorage::TConfigRequest& request) {
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        };
+        const TVector<TEnvironmentSetup::TPDiskDefinition> drives{{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}};
+        NKikimrBlobStorage::TConfigRequest request;
+        env.DefineBox(1, "box", drives, initialNodes, request);
+        env.DefineStoragePool(1, 1, "pool", 1, NKikimrBlobStorage::ROT, false, request, "mirror-3-dc");
+        auto* targets = request.MutableCommand(request.CommandSize() - 1)->MutableDefineStoragePool()->AddAdditionalPDiskFilters();
+        for (const char* name : {"1", "2", "3"}) {
+            targets->AddFilters()->AddProperty()->MutableLocation()->SetDataCenter(name);
+        }
+        invoke(request);
+        const TBaseConfig before = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(before.GroupSize(), 1);
+        const auto& original = before.GetGroup(0);
+        const auto source = std::find_if(original.GetVSlotId().begin(), original.GetVSlotId().end(), [&](const auto& slot) {
+            return nodeDataCenters.at(slot.GetNodeId()) == "1";
+        });
+        UNIT_ASSERT(source != original.GetVSlotId().end());
+
+        request.Clear();
+        auto* change = request.AddCommand()->MutableUpdateStoragePoolPDiskFilters();
+        auto* locations = change->AddAdditionalPDiskFilters();
+        locations->SetPurpose(NKikimrBlobStorage::TPDiskFilterList::TargetLocations);
+        change->SetBoxId(1);
+        change->SetStoragePoolId(1);
+        change->SetItemConfigGeneration(env.ReadPool().GetItemConfigGeneration());
+        for (const char* name : {"2", "3", "4"}) {
+            locations->AddFilters()->AddProperty()->MutableLocation()->SetDataCenter(name);
+        }
+        invoke(request);
+        NKikimrBlobStorage::TConfigRequest grow;
+        auto* pool = grow.AddCommand()->MutableDefineStoragePool();
+        *pool = env.ReadPool();
+        // A resize can replay an obsolete policy from its creation template.
+        pool->MutableAdditionalPDiskFilters(0)->ClearFilters();
+        pool->SetNumGroups(2);
+        UNIT_ASSERT(!env.Invoke(grow).GetSuccess());
+        const TBaseConfig failed = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(failed.GroupSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(failed.GetGroup(0).SerializeAsString(), original.SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool().GetNumGroups(), 1);
+
+        request.Clear();
+        env.DefineBox(1, "box", drives, allNodes, request, 1);
+        invoke(request);
+        invoke(grow);
+        const TBaseConfig after = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(after.GroupSize(), 2);
+        for (const auto& group : after.GetGroup()) {
+            if (group.GetGroupId() == original.GetGroupId()) {
+                UNIT_ASSERT_VALUES_EQUAL(group.SerializeAsString(), original.SerializeAsString());
+                continue;
+            }
+            std::set<TString> actual;
+            for (const auto& slot : group.GetVSlotId()) {
+                actual.insert(nodeDataCenters.at(slot.GetNodeId()));
+            }
+            const std::set<TString> expected{"2", "3", "4"};
+            UNIT_ASSERT(actual == expected);
+
+            const TVSlot slot = FindVSlot(after, group.GetVSlotId(0));
+            request = MakeReassignRequest(slot, group.GetGroupGeneration());
+            request.SetIgnoreGroupFailModelChecks(true); // This fixture does not run VDisks.
+            invoke(request);
+            const TVSlot moved = FindActiveVSlot(FetchBaseConfig(&env), slot);
+            UNIT_ASSERT(!SameVSlotId(slot.GetVSlotId(), moved.GetVSlotId()));
+            UNIT_ASSERT(expected.contains(nodeDataCenters.at(moved.GetVSlotId().GetNodeId())));
+        }
+
+        const TVSlot oldSlot = FindVSlot(before, *source);
+        request = MakeReassignRequest(oldSlot, original.GetGroupGeneration());
+        request.SetIgnoreGroupFailModelChecks(true); // This fixture does not run VDisks.
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        UNIT_ASSERT(SameVSlotId(oldSlot.GetVSlotId(), FindActiveVSlot(FetchBaseConfig(&env), oldSlot).GetVSlotId()));
+
+        NKikimrBlobStorage::TConfigRequest reset;
+        auto* resetTargets = reset.AddCommand()->MutableUpdateStoragePoolPDiskFilters();
+        resetTargets->SetBoxId(1);
+        resetTargets->SetStoragePoolId(1);
+        resetTargets->SetItemConfigGeneration(env.ReadPool().GetItemConfigGeneration());
+        resetTargets->AddResetPurposes(NKikimrBlobStorage::TPDiskFilterList::TargetLocations);
+        invoke(reset);
+        invoke(request);
+        const TVSlot replacement = FindActiveVSlot(FetchBaseConfig(&env), oldSlot);
+        UNIT_ASSERT(!SameVSlotId(oldSlot.GetVSlotId(), replacement.GetVSlotId()));
+        UNIT_ASSERT_VALUES_EQUAL(nodeDataCenters.at(replacement.GetVSlotId().GetNodeId()), "1");
+    }
+
+    Y_UNIT_TEST(StoragePoolAdditionalPDiskFiltersMatchEveryList) {
+        using TPool = TBlobStorageController::TStoragePoolInfo;
+        NKikimrBlobStorage::TDefineStoragePool pool;
+        pool.AddPDiskFilter()->AddProperty()->SetType(NKikimrBlobStorage::ROT);
+        pool.AddPDiskFilter()->AddProperty()->SetType(NKikimrBlobStorage::SSD);
+        auto* locations = pool.AddAdditionalPDiskFilters();
+        for (const char* dc : {"dc1", "dc2"}) {
+            locations->AddFilters()->AddProperty()->MutableLocation()->SetDataCenter(dc);
+        }
+        auto* properties = pool.AddAdditionalPDiskFilters();
+        properties->SetPurpose(static_cast<NKikimrBlobStorage::TPDiskFilterList::EPurpose>(42));
+        properties->AddFilters()->AddProperty()->SetKind(7);
+        properties->AddFilters()->AddProperty()->SetSharedWithOs(false);
+        const TPool::TPlacementFilters filters = TPool::GetPlacementFilters(pool);
+        const TPool::TPlacementFilters decoded = TPool::TPlacementFilters::Deserialize(filters.Serialize());
+        for (const TPool::TPlacementFilters* matcher : {&filters, &decoded}) {
+            UNIT_ASSERT(matcher->Matches(NKikimrBlobStorage::ROT, 7, {}, {}, TNodeLocation("dc1")));
+            UNIT_ASSERT(matcher->Matches(NKikimrBlobStorage::SSD, 8, false, {}, TNodeLocation("dc2")));
+            UNIT_ASSERT(!matcher->Matches(NKikimrBlobStorage::NVME, 7, {}, {}, TNodeLocation("dc1")));
+            UNIT_ASSERT(!matcher->Matches(NKikimrBlobStorage::ROT, 7, {}, {}, TNodeLocation("dc3")));
+            UNIT_ASSERT(!matcher->Matches(NKikimrBlobStorage::ROT, 8, {}, {}, TNodeLocation("dc1")));
+        }
+        properties->ClearFilters();
+        UNIT_ASSERT(!TPool::GetPlacementFilters(pool).Matches(NKikimrBlobStorage::ROT, 7, {}, {}, TNodeLocation("dc1")));
+        pool.ClearAdditionalPDiskFilters();
+        UNIT_ASSERT(TPool::GetPlacementFilters(pool).Matches(NKikimrBlobStorage::ROT, 7, {}, {}, TNodeLocation()));
+        pool.ClearPDiskFilter();
+        UNIT_ASSERT(!TPool::GetPlacementFilters(pool).Matches(NKikimrBlobStorage::ROT, 7, {}, {}, TNodeLocation()));
+    }
+
+    Y_UNIT_TEST(StoragePoolAdditionalPDiskFiltersPurposeUpdateAndRestart) {
+        TDataCenterStatesEnv env;
+        using TList = NKikimrBlobStorage::TPDiskFilterList;
+        // A newer writer can supply a purpose this controller has no name for yet.
+        constexpr TList::EPurpose futurePurpose = static_cast<TList::EPurpose>(42);
+        NKikimrBlobStorage::TConfigRequest create;
+        env.DefineStoragePool(1, 4, "managed-filters", 0, NKikimrBlobStorage::ROT, {}, create, "none");
+        auto* definition = create.MutableCommand(0)->MutableDefineStoragePool();
+        auto* future = definition->AddAdditionalPDiskFilters();
+        future->SetPurpose(futurePurpose);
+        future->AddFilters()->AddProperty()->SetType(NKikimrBlobStorage::ROT);
+        definition->AddAdditionalPDiskFilters()->SetPurpose(futurePurpose);
+        UNIT_ASSERT(!env.Invoke(create).GetSuccess());
+        definition->MutableAdditionalPDiskFilters()->RemoveLast();
+        UNIT_ASSERT(env.Invoke(create).GetSuccess());
+        const auto original = env.ReadPool(4);
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* update = request.AddCommand()->MutableUpdateStoragePoolPDiskFilters();
+        update->SetBoxId(1);
+        update->SetStoragePoolId(4);
+        update->SetItemConfigGeneration(original.GetItemConfigGeneration());
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool(4).SerializeAsString(), original.SerializeAsString());
+        auto* targets = update->AddAdditionalPDiskFilters();
+        targets->SetPurpose(TList::TargetLocations);
+        targets->AddFilters()->AddProperty()->SetKind(7);
+        targets->AddFilters()->AddProperty()->SetKind(8);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        const auto stored = env.ReadPool(4);
+        UNIT_ASSERT_VALUES_EQUAL(stored.AdditionalPDiskFiltersSize(), 2);
+        UNIT_ASSERT(stored.GetAdditionalPDiskFilters(0).GetPurpose() == TList::TargetLocations);
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetAdditionalPDiskFilters(0).FiltersSize(), 2);
+        const auto& originalFuture = original.GetAdditionalPDiskFilters(0);
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetAdditionalPDiskFilters(1).SerializeAsString(), originalFuture.SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetItemConfigGeneration(), original.GetItemConfigGeneration() + 1);
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        update->SetItemConfigGeneration(stored.GetItemConfigGeneration());
+        targets->MutableFilters()->SwapElements(0, 1);
+        *update->AddAdditionalPDiskFilters() = originalFuture;
+        update->MutableAdditionalPDiskFilters()->SwapElements(0, 1);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        RebootTablet(*env.Runtime, env.TabletId, env.Runtime->AllocateEdgeActor());
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool(4).SerializeAsString(), stored.SerializeAsString());
+
+        update->ClearAdditionalPDiskFilters();
+        update->AddAdditionalPDiskFilters()->SetPurpose(TList::TargetLocations);
+        update->AddAdditionalPDiskFilters()->AddFilters()->AddProperty()->SetKind(9);
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        update->MutableAdditionalPDiskFilters()->RemoveLast();
+        update->AddResetPurposes(TList::TargetLocations);
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        update->ClearResetPurposes();
+        auto* other = update->AddAdditionalPDiskFilters();
+        other->SetPurpose(futurePurpose);
+        auto* invalid = other->AddFilters();
+        invalid->AddProperty()->SetKind(8);
+        invalid->AddProperty()->SetKind(9);
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool(4).SerializeAsString(), stored.SerializeAsString());
+
+        update->MutableAdditionalPDiskFilters()->RemoveLast();
+        request.SetRollback(true);
+        UNIT_ASSERT(env.Invoke(request).GetRollbackSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool(4).SerializeAsString(), stored.SerializeAsString());
+        request.SetRollback(false);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        auto empty = stored;
+        empty.MutableAdditionalPDiskFilters(0)->ClearFilters();
+        empty.SetItemConfigGeneration(stored.GetItemConfigGeneration() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool(4).SerializeAsString(), empty.SerializeAsString());
+
+        update->SetItemConfigGeneration(empty.GetItemConfigGeneration());
+        update->ClearAdditionalPDiskFilters();
+        update->AddResetPurposes(TList::TargetLocations);
+        update->AddResetPurposes(TList::TargetLocations);
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        update->MutableResetPurposes()->RemoveLast();
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        auto expected = original;
+        expected.SetItemConfigGeneration(empty.GetItemConfigGeneration() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool(4).SerializeAsString(), expected.SerializeAsString());
+        update->SetItemConfigGeneration(expected.GetItemConfigGeneration());
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool(4).SerializeAsString(), expected.SerializeAsString());
+
+        update->ClearResetPurposes();
+        update->AddResetPurposes(futurePurpose);
+        *update->AddAdditionalPDiskFilters() = stored.GetAdditionalPDiskFilters(0);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        expected.MutableAdditionalPDiskFilters(0)->CopyFrom(stored.GetAdditionalPDiskFilters(0));
+        expected.SetItemConfigGeneration(expected.GetItemConfigGeneration() + 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadPool(4).SerializeAsString(), expected.SerializeAsString());
+    }
+
+    Y_UNIT_TEST(StoragePoolAdditionalPDiskFiltersReserve) {
+        TEnvironmentSetup env(2, 2);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+        NKikimrBlobStorage::TConfigRequest request;
+        env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, env.GetNodes(), request);
+        request.MutableCommand(0)->MutableDefineHostConfig()->MutableDrive(0)->MutablePDiskConfig()->SetExpectedSlotCount(1);
+        const auto box = env.Invoke(request);
+        UNIT_ASSERT_C(box.GetSuccess(), box.DebugString());
+        request.Clear();
+        request.AddCommand()->MutableUpdateSettings()->AddGroupReserveMin(1);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        request.Clear();
+        env.DefineStoragePool(1, 1, "pool", 1, NKikimrBlobStorage::ROT, false, request, "none");
+        auto* pool = request.MutableCommand(0)->MutableDefineStoragePool();
+        auto* locations = pool->AddAdditionalPDiskFilters();
+        locations->AddFilters()->AddProperty()->MutableLocation()->SetDataCenter("1");
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(FetchBaseConfig(&env).GroupSize(), 0);
+        locations->AddFilters()->AddProperty()->MutableLocation()->SetDataCenter("2");
+        const auto created = env.Invoke(request);
+        UNIT_ASSERT_C(created.GetSuccess(), created.DebugString());
     }
 
     Y_UNIT_TEST(PDiskLocationFilterMatchesSuppliedFields) {
@@ -3425,6 +3687,208 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         env.Runtime->SendToPipe(env.TabletId, edge, request.Release(), env.NodeId, GetPipeConfigWithRetries());
         auto response = env.Runtime->GrabEdgeEventRethrow<TEvSysView::TEvGetGroupsResponse>(edge);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.EntriesSize(), 0);
+    }
+
+    Y_UNIT_TEST(BackupPoolCommandsRespectPileLifecycle) {
+        TEnvironmentSetup env(2, 1);
+        TFinalizer finalizer(env);
+        env.SetupRuntime(env.NodeCount, env.DataCenterCount);
+        env.Runtime->GetAppData().DomainsInfo->AddHive(MakeDefaultHiveID());
+        env.SetupStorage();
+
+        auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
+        auto bridge = std::make_shared<TBridgeInfo>();
+        const auto nodes = env.GetNodes();
+        bridge->Piles.resize(2);
+        for (size_t i = 0; i < bridge->Piles.size(); ++i) {
+            auto& pile = bridge->Piles[i];
+            pile.BridgePileId = TBridgePileId::FromPileIndex(i);
+            pile.Name = i ? "backup" : "regular";
+            pile.State = NKikimrBridge::TClusterState::SYNCHRONIZED;
+            config->MutableClusterState()->AddPerPileState(pile.State);
+            const auto& [host, port, nodeId] = nodes.at(i);
+            auto* node = config->AddAllNodes();
+            node->SetHost(host);
+            node->SetPort(port);
+            node->SetNodeId(nodeId);
+            node->MutableLocation()->SetRack(host);
+            node->MutableLocation()->SetBridgePileName(pile.Name);
+            pile.StaticNodeIds.push_back(nodeId);
+            bridge->StaticNodeIdToPile.emplace(nodeId, &pile);
+        }
+        bridge->PrimaryPile = bridge->SelfNodePile = &bridge->Piles[0];
+        bridge->Piles[1].Type = NKikimrBridge::BACKUP;
+        bridge->Piles[1].BackupDefinitionGeneration = 1;
+        bridge->Piles[1].Backup.MutableS3()->MutableSettings()->SetBucket("backup");
+        bridge->Piles[1].Backup.AddChannelProfiles()->SetStoragePoolName("channels");
+
+        TTestActorRuntimeBase::TEventFilter previous;
+        previous = env.Runtime->SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvNodeWardenStorageConfig::EventType) {
+                auto* update = event->Get<TEvNodeWardenStorageConfig>();
+                update->Config = config;
+                update->BridgeInfo = bridge;
+                update->SelfManagementEnabled = true;
+            }
+            return previous(runtime, event);
+        });
+        env.SetupTablet();
+
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupReserve(true);
+        env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, nodes, request);
+        auto defineBackupPool = [&](ui64 id, const TString& name, ui32 groups,
+                NKikimrBlobStorage::EPDiskType type = NKikimrBlobStorage::ROT) {
+            env.DefineStoragePool(1, id, name, groups, type, {}, request, "none");
+            request.MutableCommand()->rbegin()->MutableDefineStoragePool()->SetBackupPileName("backup");
+        };
+        defineBackupPool(1, "channels", 1);
+        request.MutableCommand()->rbegin()->MutableDefineStoragePool()->MutablePDiskFilter(0)
+            ->AddProperty()->MutableLocation()->SetBridgePileName("backup");
+        defineBackupPool(2, "unused", 0);
+        auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        env.Runtime->SetEventFilter(previous);
+
+        for (const char* pileName : {"regular", ""}) {
+            request.Clear();
+            defineBackupPool(3, "misplaced", 0);
+            request.MutableCommand()->rbegin()->MutableDefineStoragePool()->MutablePDiskFilter(0)
+                ->AddProperty()->MutableLocation()->SetBridgePileName(pileName);
+            const auto result = env.Invoke(request);
+            UNIT_ASSERT_C(!result.GetSuccess(), result.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorDescription(), "PDisk location selects a different pile");
+        }
+
+        request.Clear();
+        auto* remove = request.AddCommand()->MutableDeleteStoragePool();
+        remove->SetBoxId(1);
+        remove->SetStoragePoolId(1);
+        remove->SetItemConfigGeneration(1);
+        response = env.Invoke(request);
+        UNIT_ASSERT(!response.GetSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "still in use");
+        remove->SetStoragePoolId(2);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+        const auto before = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(before.GroupSize(), 1);
+        const auto slot = FindVSlot(before, before.GetGroup(0).GetVSlotId(0));
+        auto checkRefused = [&](NKikimrBlobStorage::TConfigRequest change) {
+            change.SetIgnoreGroupFailModelChecks(true);
+            const auto result = env.Invoke(change);
+            UNIT_ASSERT_C(!result.GetSuccess(), result.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorDescription(), "unable to restore its data");
+        };
+        NKikimrBlobStorage::TConfigRequest wipe;
+        auto* cmd = wipe.AddCommand()->MutableWipeVDisk();
+        cmd->MutableVSlotId()->CopyFrom(slot.GetVSlotId());
+        VDiskIDFromVDiskID(TVDiskID(slot.GetGroupId(), slot.GetGroupGeneration(), slot.GetFailRealmIdx(),
+            slot.GetFailDomainIdx(), slot.GetVDiskIdx()), cmd->MutableVDiskId());
+        checkRefused(std::move(wipe));
+        checkRefused(MakeReassignRequest(slot, slot.GetGroupGeneration()));
+
+        request.Clear();
+        request.SetRollback(true);
+        auto proposed = *config;
+        proposed.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::INACTIVE);
+        request.MutableStorageConfig()->PackFrom(proposed);
+        auto* resize = request.AddCommand()->MutableChangeGroupSizeInUnits();
+        resize->SetBoxId(1);
+        resize->SetStoragePoolId(1);
+        resize->SetItemConfigGeneration(1);
+        resize->AddGroupId(before.GetGroup(0).GetGroupId());
+        resize->SetSizeInUnits(2);
+        response = env.Invoke(request);
+        UNIT_ASSERT(!response.GetRollbackSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "cannot fit individual groups");
+
+        request.Clear();
+        env.DefineStoragePool(1, 2, "unused", 0, NKikimrBlobStorage::ROT, {}, request, "none");
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(FetchBaseConfig(&env).GetGroup(0).GetGroupSizeInUnits(), before.GetGroup(0).GetGroupSizeInUnits());
+
+        request.Clear();
+        request.SetIgnoreGroupReserve(true);
+        defineBackupPool(3, "unreferenced", 1);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(FetchBaseConfig(&env).GroupSize(), 1);
+        request.Clear();
+        remove = request.AddCommand()->MutableDeleteStoragePool();
+        remove->SetBoxId(1);
+        remove->SetStoragePoolId(3);
+        remove->SetItemConfigGeneration(1);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+#if !defined(_win_) && !defined(KIKIMR_DISABLE_S3_OPS)
+        request.Clear();
+        auto* update = request.AddCommand()->MutableUpdateBlobDepotS3();
+        update->SetBackupPileName("backup");
+        update->MutableUpdate()->MutableCredentials()->SetAccessKey("access");
+        update->MutableUpdate()->MutableCredentials()->SetSecretKey("secret");
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        // A pool staged while inactive must not prevent provisioning if no channel uses it and no disk matches it.
+        request.Clear();
+        request.MutableStorageConfig()->PackFrom(proposed);
+        defineBackupPool(4, "staged", 1, NKikimrBlobStorage::SSD);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+        auto validate = MakeHolder<TEvBlobStorage::TEvControllerDistconfRequest>();
+        validate->Record.SetOperation(NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateAddBridgePile);
+        bridge->Piles[1].BridgePileId.CopyToProto(&validate->Record,
+            &NKikimrBlobStorage::TEvControllerDistconfRequest::SetBridgePileId);
+        proposed.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
+        validate->Record.MutableStorageConfig()->PackFrom(proposed);
+        const auto edge = env.Runtime->AllocateEdgeActor();
+        env.Runtime->SendToPipe(env.TabletId, edge, validate.Release(), env.NodeId, GetPipeConfigWithRetries());
+        const auto validated = env.Runtime->GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerDistconfResponse>(edge);
+        const auto& result = validated->Get()->Record;
+        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvControllerDistconfResponse::OK, result.DebugString());
+#endif
+    }
+
+    Y_UNIT_TEST(BackupMemberReportsSizeInUnitsWithoutAConnectedPhysicalMember) {
+        const auto id = TGroupId::FromValue(TGroupID(EGroupConfigurationType::Virtual, 1, 1).GetRaw());
+        TBlobStorageController::TGroupInfo member(id, 1, 0, TBlobStorageGroupType::ErasureNone,
+            0, NKikimrBlobStorage::TVDiskKind::Default, 0, 0, TString(), TString(), 0, 0, false, false,
+            2, TBridgePileId::FromPileIndex(1), TBoxStoragePoolId(1, 1), 0, 0, 0, false);
+        member.BridgeProxyGroupId = TGroupId::FromValue(0x8200000f);
+        member.VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::WORKING;
+
+        NKikimrBlobStorage::TGroupMetrics::TGroupParameters params;
+        UNIT_ASSERT(!member.FillInGroupParameters(&params, nullptr));
+        UNIT_ASSERT_VALUES_EQUAL(params.GetGroupSizeInUnits(), 2);
+
+        auto* depot = member.GroupMetrics.emplace().MutableGroupParameters();
+        depot->SetSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::GREEN);
+        depot->SetAvailableSize(0);
+        depot->SetAllocatedSize(12);
+        depot->MutableAssuredResources()->SetSpace(100);
+        params.Clear();
+        UNIT_ASSERT(member.FillInGroupParameters(&params, nullptr));
+        UNIT_ASSERT_VALUES_EQUAL(params.GetGroupSizeInUnits(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAllocatedSize(), 12);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAssuredResources().GetSpace(), 100);
+
+        // A connected physical member already contributed these values.
+        params.SetGroupSizeInUnits(3);
+        params.SetSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::YELLOW);
+        params.SetAvailableSize(50);
+        params.SetAllocatedSize(30);
+        params.MutableAssuredResources()->SetSpace(80);
+        params.MutableCurrentResources()->SetIOPS(2);
+        UNIT_ASSERT(member.FillInGroupParameters(&params, nullptr));
+        UNIT_ASSERT_VALUES_EQUAL(params.GetGroupSizeInUnits(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetSpaceColor(), NKikimrBlobStorage::TPDiskSpaceColor::YELLOW);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAvailableSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAllocatedSize(), 30);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAssuredResources().GetSpace(), 80);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetCurrentResources().GetIOPS(), 2);
     }
 
     Y_UNIT_TEST(EmptyPhysicalGroupIsNotListableAndDoesNotCrashResourceCalculation) {

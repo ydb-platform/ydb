@@ -1,0 +1,16 @@
+#pragma once
+
+#include <yql/essentials/ast/yql_expr.h>
+#include <yql/essentials/sql/settings/translation_settings.h>
+
+namespace NYql {
+
+// The caller supplies its SQL dialect and module bindings. Each stored expression
+// is translated in LIMITED_VIEW mode with ANSI IN semantics.
+struct TColumnExpressionSql {
+    NSQLTranslation::TTranslationSettings Settings;
+    bool IsAmbiguityError = false;
+    IModuleResolver::TPtr Modules;
+};
+
+} // namespace NYql

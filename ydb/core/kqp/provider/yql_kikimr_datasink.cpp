@@ -8,6 +8,7 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/issue/yql_issue.h>
 #include <yql/essentials/providers/common/provider/yql_data_provider_impl.h>
+#include <yql/essentials/providers/common/transform/yql_lazy_init.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 #include <yql/essentials/providers/common/transform/yql_visit.h>
@@ -563,14 +564,37 @@ public:
         , Gateway(gateway)
         , SessionCtx(sessionCtx)
         , ExternalSourceFactory(externalSourceFactory)
-        , IntentDeterminationTransformer(CreateKiSinkIntentDeterminationTransformer(sessionCtx))
-        , TypeAnnotationTransformer(CreateKiSinkTypeAnnotationTransformer(gateway, sessionCtx, types))
-        , LogicalOptProposalTransformer(CreateKiLogicalOptProposalTransformer(sessionCtx, types))
-        , PhysicalOptProposalTransformer(CreateKiPhysicalOptProposalTransformer(sessionCtx))
-        , CallableExecutionTransformer(CreateKiSinkCallableExecutionTransformer(gateway, sessionCtx, queryExecutor))
-        , DqTypeAnnTransformer(NDq::CreateDqTypeAnnotationTransformer())
-        , ConstraintsTransformer(CreateKiSinkConstraintsTransformer(sessionCtx))
+        , IntentDeterminationTransformer([sessionCtx] {
+            return THolder<IGraphTransformer>(CreateKiSinkIntentDeterminationTransformer(sessionCtx).Release());
+        })
+        , TypeAnnotationTransformer([gateway, sessionCtx, &types] {
+            return THolder<IGraphTransformer>(CreateKiSinkTypeAnnotationTransformer(gateway, sessionCtx, types).Release());
+        })
+        , LogicalOptProposalTransformer([sessionCtx, &types] {
+            return THolder<IGraphTransformer>(CreateKiLogicalOptProposalTransformer(sessionCtx, types).Release());
+        })
+        , PhysicalOptProposalTransformer([sessionCtx] {
+            return THolder<IGraphTransformer>(CreateKiPhysicalOptProposalTransformer(sessionCtx).Release());
+        })
+        , CallableExecutionTransformer([gateway, sessionCtx, queryExecutor] {
+            return THolder<IGraphTransformer>(CreateKiSinkCallableExecutionTransformer(gateway, sessionCtx, queryExecutor).Release());
+        })
+        , DqTypeAnnTransformer([] {
+            return NDq::CreateDqTypeAnnotationTransformer();
+        })
+        , ConstraintsTransformer([sessionCtx] {
+            return THolder<IGraphTransformer>(CreateKiSinkConstraintsTransformer(sessionCtx).Release());
+        })
     {
+        if (!sessionCtx->Config().GetEnableCompilerOptimizations()) {
+            IntentDeterminationTransformer.Get();
+            TypeAnnotationTransformer.Get();
+            LogicalOptProposalTransformer.Get();
+            PhysicalOptProposalTransformer.Get();
+            CallableExecutionTransformer.Get();
+            DqTypeAnnTransformer.Get();
+            ConstraintsTransformer.Get();
+        }
         Y_UNUSED(FunctionRegistry);
         Y_UNUSED(Types);
 
@@ -837,36 +861,36 @@ public:
         return false;
     }
 
-    bool ShouldEvaluateDefaultValue(TExprNode::TPtr input) {
-        if (IsEvaluatedDefaultNode(input)) {
-            return false;
-        }
-
-        return CanEvaluateDefaultValue(input);
-    }
-
-    bool EvaluateDefaultValuesIfNeeded(TExprContext& ctx, TExprList columns) {
+    bool EvaluateDefaultValuesIfNeeded(TExprContext& ctx, TExprList columns, bool createTable = false) {
         bool exprEvalNeeded = false;
-        for(auto item: columns) {
-            auto columnTuple = item.Cast<TExprList>();
-            if (columnTuple.Size() > 2) {
-                const auto& columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
-                for(const auto& constraint: columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
-                if (constraint.Name().Value() != "default")
+        for (auto item : columns) {
+            auto column = item.Cast<TExprList>();
+            if (column.Size() <= 2) {
+                continue;
+            }
+            auto constraints = column.Item(2).Cast<TCoNameValueTuple>().Value().Cast<TCoNameValueTupleList>();
+            for (const auto& constraint : constraints) {
+                if (constraint.Name().Value() != "default") {
                     continue;
+                }
 
-                YQL_ENSURE(constraint.Value().IsValid());
-
-                if (ShouldEvaluateDefaultValue(constraint.Value().Cast().Ptr())) {
-                    auto evaluatedExpr = ctx.Builder(constraint.Value().Cast().Ptr()->Pos())
-                        .Callable("EvaluateExpr")
-                        .Add(0, constraint.Value().Cast().Ptr())
-                        .Seal()
-                        .Build();
-
-                        constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value) = evaluatedExpr;
-                        exprEvalNeeded = true;
-                    }
+                auto& value = constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value);
+                if (IsEvaluatedDefaultNode(value)) {
+                    continue;
+                }
+                const bool evaluate = CanEvaluateDefaultValue(value);
+                if (createTable) {
+                    // The initial DDL type annotation can fail before the per-column compiler runs.
+                    // WithIssue adds context to that diagnostic and disappears during type annotation.
+                    const auto pos = value->Pos();
+                    const auto& location = ctx.GetPosition(pos);
+                    value = ctx.NewCallable(pos, "WithIssue", {value, ctx.NewAtom(pos, location.File),
+                        ctx.NewAtom(pos, ToString(location.Row)), ctx.NewAtom(pos, ToString(location.Column)),
+                        ctx.NewAtom(pos, TStringBuilder() << "DEFAULT expression of column " << column.Item(0).Ref().Content())});
+                }
+                if (evaluate) {
+                    value = ctx.NewCallable(value->Pos(), "EvaluateExpr", {value});
+                    exprEvalNeeded = true;
                 }
             }
         }
@@ -1417,7 +1441,7 @@ public:
                             .Build()
                         .Done();
 
-                    bool exprEvalNeeded = EvaluateDefaultValuesIfNeeded(ctx, createTable.Cast<TKiCreateTable>().Columns());
+                    bool exprEvalNeeded = EvaluateDefaultValuesIfNeeded(ctx, createTable.Cast<TKiCreateTable>().Columns(), /*createTable=*/true);
                     if (exprEvalNeeded) {
                         ctx.Step.Repeat(TExprStep::ExprEval);
                     }
@@ -1971,13 +1995,13 @@ private:
     // external object are not supported).
     THashSet<TString> ExternalWritePaths;
 
-    TAutoPtr<IGraphTransformer> IntentDeterminationTransformer;
-    TAutoPtr<IGraphTransformer> TypeAnnotationTransformer;
-    TAutoPtr<IGraphTransformer> LogicalOptProposalTransformer;
-    TAutoPtr<IGraphTransformer> PhysicalOptProposalTransformer;
-    TAutoPtr<IGraphTransformer> CallableExecutionTransformer;
-    const THolder<TVisitorTransformerBase> DqTypeAnnTransformer;
-    const TAutoPtr<IGraphTransformer> ConstraintsTransformer;
+    TLazyInitHolder<IGraphTransformer> IntentDeterminationTransformer;
+    TLazyInitHolder<IGraphTransformer> TypeAnnotationTransformer;
+    TLazyInitHolder<IGraphTransformer> LogicalOptProposalTransformer;
+    TLazyInitHolder<IGraphTransformer> PhysicalOptProposalTransformer;
+    TLazyInitHolder<IGraphTransformer> CallableExecutionTransformer;
+    const TLazyInitHolder<TVisitorTransformerBase> DqTypeAnnTransformer;
+    const TLazyInitHolder<IGraphTransformer> ConstraintsTransformer;
 };
 
 } // anonymous namespace

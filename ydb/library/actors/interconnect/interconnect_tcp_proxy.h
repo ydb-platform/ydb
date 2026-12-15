@@ -54,6 +54,8 @@ namespace NActors {
             TDuration Ping;
             i64 ClockSkew = 0;
             TString Encryption;
+            TString Compression;
+            EInterconnectSessionVersion SessionVersion = EInterconnectSessionVersion::None;
             enum XDCFlags {
                 NONE = 0,
                 MSG_ZERO_COPY_SEND = 1,
@@ -664,6 +666,8 @@ namespace NActors {
         void ShiftDisconnectWindow(TMonotonic now);
 
         std::optional<TString> PeerBridgePileName;
+        // data_center label of the peer location, used by the outgoing handshake for CompressionCrossDataCenterOnly
+        std::optional<TString> PeerDataCenter;
     };
 
 }

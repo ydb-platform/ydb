@@ -251,14 +251,15 @@ namespace NKikimr::NStorage {
             }
             if (result) {
                 TIntrusivePtr<TBlobStorageGroupInfo> info = TBlobStorageGroupInfo::Parse(*result, nullptr, nullptr);
-                TBlobStorageGroupInfo::TGroupVDisks received(&info->GetTopology());
+                const auto& topology = info->GetTopology();
+                TBlobStorageGroupInfo::TGroupVDisks received(&topology);
                 for (ui32 i = 0; i < info->GetTotalVDisksNum(); ++i) {
                     const TActorId& actorId = info->GetActorId(i);
                     if (GroupInfoReceived.count(actorId.NodeId())) {
-                        received |= {&info->GetTopology(), info->GetVDiskId(i)};
+                        received |= {&topology, info->GetVDiskId(i)};
                     }
                 }
-                if (!info->GetQuorumChecker().CheckQuorumForGroup(received)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(received)) {
                     result = nullptr;
                 }
             }

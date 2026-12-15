@@ -5,3 +5,4 @@ UnsafeTimestampCastWrapper
 TakeWrapper
 WatermarkGeneratorWrapper
 HybridRankBuiltinWrapper
+SqlRegexStarWrapper

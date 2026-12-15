@@ -56,6 +56,9 @@ public:
             NIceDb::TUpdate<Schema::Replications::State>(initialState),
             NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState)
         );
+        if (IsSchemaSync(record.GetConfig())) {
+            PersistSchemaSyncState(db, rid, TSchemaSyncState());
+        }
         if (record.HasLocation()) {
             record.MutableConfig()->MutableLocation()->CopyFrom(record.GetLocation());
         }

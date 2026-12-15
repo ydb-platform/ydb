@@ -177,6 +177,9 @@ protected:
     ui64 ProtoMetricsRevision = 0;
     ui64 PersistedProtoMetricsRevision = 0;
     void MarkProtoMetricsDirty();
+    // Zero after commit, otherwise a revision unique across tablet incarnations in this Hive.
+    ui64 AggregatesRevision;
+    void MarkAggregatesDirty();
     TTabletMetricsAggregates ResourceMetricsAggregates;
     TResourceNormalizedValues ResourceNormalizedValues;
     // Estimated share of the node's total usage caused by this tablet, including load it causes
@@ -358,7 +361,18 @@ public:
         return ResourceMetricsAggregates;
     }
 
+    ui64 GetAggregatesRevision() const {
+        return AggregatesRevision;
+    }
+
+    void ConfirmAggregatesPersistence(ui64 revision) {
+        if (AggregatesRevision == revision) {
+            AggregatesRevision = 0;
+        }
+    }
+
     TTabletMetricsAggregates& MutableResourceMetricsAggregates() {
+        MarkAggregatesDirty();
         return ResourceMetricsAggregates;
     }
 

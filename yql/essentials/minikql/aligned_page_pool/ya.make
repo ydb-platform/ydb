@@ -23,6 +23,7 @@ SRCS(
 
 PEERDIR(
     library/cpp/monlib/dynamic_counters
+    yql/essentials/public/exception_utils
     yql/essentials/public/udf/sanitizer_utils
     yql/essentials/utils
 )

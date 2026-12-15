@@ -59,10 +59,20 @@ namespace NKikimr {
             }                                                                               \
         }
 
-        BLOBDEPOT_EVENT_PB(EvApplyConfig, TxId);
+        struct TEvApplyConfig : TEventPB<TEvApplyConfig, NKikimrBlobDepot::TEvApplyConfig, EvApplyConfig> {
+            TEvApplyConfig() = default;
+            explicit TEvApplyConfig(ui64 value) { Record.SetTxId(value); }
+
+            TString ToString() const override { return ToStringHeader(); }
+        };
         BLOBDEPOT_EVENT_PB(EvApplyConfigResult, TabletId, TxId);
         BLOBDEPOT_EVENT_PB(EvRegisterAgent, VirtualGroupId, AgentInstanceId);
-        BLOBDEPOT_EVENT_PB(EvRegisterAgentResult, Generation);
+        struct TEvRegisterAgentResult : TEventPB<TEvRegisterAgentResult, NKikimrBlobDepot::TEvRegisterAgentResult, EvRegisterAgentResult> {
+            TEvRegisterAgentResult() = default;
+            explicit TEvRegisterAgentResult(ui32 value) { Record.SetGeneration(value); }
+
+            TString ToString() const override { return ToStringHeader(); }
+        };
         BLOBDEPOT_EVENT_PB(EvAllocateIds, ChannelKind, Count);
         BLOBDEPOT_EVENT_PB(EvAllocateIdsResult, ChannelKind, Generation);
         BLOBDEPOT_EVENT_PB_NO_ARGS(EvPushNotify);

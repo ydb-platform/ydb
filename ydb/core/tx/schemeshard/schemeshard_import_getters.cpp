@@ -1033,8 +1033,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         while (size--) repeatedField->Add();
     }
 
-    // Backups made before export learned to skip them may still carry the
-    // changefeed that async replication installed on the source table.
+    // Older backups may contain streams created by async replication or incremental backup.
     void DropOmittedChangefeeds() {
         Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
         auto& changefeeds = *ImportInfo->Items.at(ItemIdx).Changefeeds.MutableChangefeeds();

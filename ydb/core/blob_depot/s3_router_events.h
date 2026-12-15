@@ -19,7 +19,13 @@ namespace NKikimr::NBlobDepot {
     };
 
     struct TS3GetContext : TS3RequestDeadline {
-        using TS3RequestDeadline::TS3RequestDeadline;
+        enum class ESource { Agent, Cooling };
+        const ESource Source;
+
+        TS3GetContext(TMonotonic deadline, ESource source)
+            : TS3RequestDeadline(deadline)
+            , Source(source)
+        {}
     };
 
     struct TS3DeleteContext : TS3RequestDeadline {

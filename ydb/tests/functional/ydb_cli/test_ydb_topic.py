@@ -4,9 +4,19 @@ import json
 from datetime import timedelta
 
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import BaseCliTestWithDatabase
+from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 
 
 class TestTopicArchive(BaseCliTestWithDatabase):
+    @staticmethod
+    def partition_stats(output):
+        rows = [
+            [cell.strip() for cell in line.split("│")[1:-1]]
+            for line in output.splitlines() if line.startswith("│")
+        ]
+        partition, = [dict(zip(header, row)) for header, row in zip(rows, rows[1:]) if "End offset" in header]
+        return partition
+
     def test_export_resumes_from_committed_offset(self, tmp_path):
         topic = "orders"
         topic_path = f"{self.root_dir}/{topic}"
@@ -32,6 +42,10 @@ class TestTopicArchive(BaseCliTestWithDatabase):
         description = self.driver.topic_client.describe_topic(topic_path)
         assert description.retention_period == timedelta(hours=24)
         assert description.partition_write_speed_bytes_per_second == 512 * 1024
+        topic_stats = cli(["scheme", "describe", topic, "--stats", "--partition-stats"]).stdout
+        assert "PartitionWriteSpeed: 512 KB" in topic_stats and "Topic stats:" in topic_stats, topic_stats
+        partition = self.partition_stats(topic_stats)
+        assert (partition["#"], partition["Start offset"], partition["End offset"]) == ("0", "0", "4")
 
         read = ["topic", "read", topic, "--consumer", consumer, "--limit", "2"]
         fields = "body,offset,partition_id,producer_id,seq_no"
@@ -58,15 +72,7 @@ class TestTopicArchive(BaseCliTestWithDatabase):
 
         stats = cli(["topic", "consumer", "describe", topic, "--consumer", consumer, "--partition-stats"])
         assert f"Consumer {consumer}:" in stats.stdout
-        rows = [
-            [cell.strip() for cell in line.split("│")[1:-1]]
-            for line in stats.stdout.splitlines() if line.startswith("│")
-        ]
-        stats_columns = {"#", "End offset", "Committed offset"}
-        stats_header = next((i for i, row in enumerate(rows) if stats_columns.issubset(row)), None)
-        assert stats_header is not None and stats_header + 1 < len(rows), stats.stdout
-        header, partition = rows[stats_header:stats_header + 2]
-        offsets = dict(zip(header, partition))
+        offsets = self.partition_stats(stats.stdout)
         assert offsets["#"] == "0"
         assert offsets["End offset"] == "4"
         assert offsets["Committed offset"] == "2"
@@ -93,4 +99,40 @@ class TestTopicArchive(BaseCliTestWithDatabase):
         cli(["topic", "consumer", "drop", topic, "--consumer", consumer])
         assert not self.driver.topic_client.describe_topic(topic_path).consumers
         cli(["topic", "drop", topic])
+        assert topic not in {entry.name for entry in self.driver.scheme_client.list_directory(self.root_dir).children}
+
+
+class TestSqsWorkload(BaseCliTestWithDatabase):
+    @classmethod
+    def get_cluster_configurator(cls):
+        return KikimrConfigGenerator(
+            extra_feature_flags=["enable_topic_message_level_parallelism"],
+            http_proxy_config={
+                "enabled": True, "sqs_topic_enabled": True, "yandex_cloud_service_region": ["ru-central1"],
+            },
+        )
+
+    def test_write_and_consume_batches(self):
+        cli = self.execute_ydb_cli_command
+        topic = "shipments"
+        topic_path = f"{self.root_dir}/{topic}"
+        consumer = "dispatch"
+        cli(["workload", "sqs", "init", "--topic-path", topic_path, "--consumer", consumer,
+             "--keep-messages-order", "--default-processing-timeout", "30s"])
+        endpoint = f"http://localhost:{self.cluster.nodes[1].http_proxy_port}{self.root_dir}"
+        queue = ["--sqs-endpoint", endpoint, "--topic", topic, "--consumer", consumer, "--aws-region", "ru-central1",
+                 "--batch-size", "2", "--seconds", "3", "--warmup", "0"]
+
+        written = cli(["workload", "sqs", "run", "write", *queue, "--message-groups-amount", "2",
+                       "--with-messages-order"])
+        assert "Send ok" in written.stdout, written.stdout
+        partition, = self.driver.topic_client.describe_topic(topic_path, include_stats=True).partitions
+        assert partition.partition_stats.partition_end >= 2
+
+        received = cli(["workload", "sqs", "run", "read", *queue, "--validate-messages-order"])
+        assert "Del ok" in received.stdout, received.stdout
+        partition, = self.driver.topic_client.describe_consumer(topic_path, consumer, include_stats=True).partitions
+        assert partition.partition_consumer_stats.committed_offset > 0
+
+        cli(["workload", "sqs", "clean", "--topic-path", topic_path])
         assert topic not in {entry.name for entry in self.driver.scheme_client.list_directory(self.root_dir).children}

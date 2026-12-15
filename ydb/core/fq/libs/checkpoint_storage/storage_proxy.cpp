@@ -18,6 +18,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/table_creator/acl.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 
 #include <library/cpp/retry/retry_policy.h>
@@ -246,12 +247,12 @@ void TStorageProxy::Bootstrap() {
 }
 
 void TStorageProxy::StartInitialization() {
+    InitStatus = EInitStatus::Pending;
     YDB_LOG_INFO("StartInitialization,",
         {"enableSecureScriptExecutions", FeatureFlags.GetEnableSecureScriptExecutions()});
 
-    NACLib::TDiffACL acl;
-    acl.ClearAccess();
-    acl.SetInterruptInheritance(FeatureFlags.GetEnableSecureScriptExecutions());
+    const auto acl =
+        NKikimr::NTableCreator::MakeTableUseACL(FeatureFlags.GetEnableSecureScriptExecutions(), NKikimr::AppData()->AdministrationAllowedSIDs);
 
     auto storageInitFuture = CheckpointStorage->Init(acl);
     auto stateInitFuture = StateStorage->Init(acl);
@@ -581,9 +582,7 @@ void TStorageProxy::Handle(NYql::NDq::TEvDqCompute::TEvGetTaskState::TPtr& ev) {
 
 void TStorageProxy::Handle(TEvPrivate::TEvInitResult::TPtr& ev) {
     if (ev->Cookie != InitializationGeneration) {
-        if (InitStatus == EInitStatus::NotStarted) {
-            StartInitialization();
-        }
+        StartInitialization();
         return;
     }
 
@@ -605,8 +604,12 @@ void TStorageProxy::Handle(TEvPrivate::TEvInitResult::TPtr& ev) {
             YDB_LOG_INFO("Schedule init retry",
                 {"delay", delay});
             Schedule(*delay, new TEvPrivate::TEvInitialize());
+        } else {
+            InitStatus = EInitStatus::NotStarted;
+            RetryState.reset();
         }
     } else {
+        RetryState.reset();
         YDB_LOG_INFO("Checkpoint storage and state storage were successfully initted");
         InitStatus = EInitStatus::Finished;
     }
@@ -631,7 +634,6 @@ bool TStorageProxy::CheckStatus(TEvent& ev) {
     switch (InitStatus) {
         case EInitStatus::NotStarted:
             StartInitialization();
-            InitStatus = EInitStatus::Pending;
             [[fallthrough]];
         case EInitStatus::Pending:
             if (DelayedEventsQueue.size() < DELAYED_EVENTS_QUEUE_LIMIT) {
@@ -751,10 +753,13 @@ void TStorageProxy::Handle(NKikimr::NConsole::TEvConsole::TEvConfigNotificationR
     bool changed = newFeatureFlags->GetEnableSecureScriptExecutions() != FeatureFlags.GetEnableSecureScriptExecutions();
     FeatureFlags.Swap(newFeatureFlags);
 
-    if (changed && InitStatus != EInitStatus::NotStarted) {
-        InitializationGeneration++;
-        StartInitialization();
-        InitStatus = EInitStatus::Pending;
+    if (changed) {
+        ++InitializationGeneration;
+        RetryState.reset();
+
+        if (InitStatus == EInitStatus::Finished) {
+            StartInitialization();
+        }
     }
 }
 

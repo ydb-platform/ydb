@@ -822,6 +822,28 @@ Getting the entire table row as a structure. No arguments. `JoinTableRow` in cas
 SELECT TableRow() FROM my_table;
 ```
 
+## DynamicImport {#dynamicimport}
+
+The `DynamicImport("moduleName", "symbol")` function returns a symbol exported by a library registered with [PRAGMA DynamicLibrary](../syntax/pragma/file.md#dynamiclibrary).
+
+Binding is deferred until the imported expression is processed. Calls to `DynamicImport` inside a library are not resolved when the library is registered. This also applies to imports generated with `EvaluateCode` and `FuncCode`: the referenced module and symbol must exist when the generated import is resolved, or the query fails.
+
+Both arguments must be nonempty string literals. Specify the module name without the `/dynlib/` prefix; it must not contain `/`. The symbol name must match the exported name exactly, including `$` for SQL exports.
+
+You can assign the function's result to a named expression. Invoke imported lambdas with `$function(...)`, actions with `DO $action(...)`, and subquery templates with `SELECT ... FROM $query(...)`.
+
+#### Example
+
+```yql
+$content = @@
+    $twice = ($x) -> { RETURN $x * 2; };
+    EXPORT $twice;
+@@;
+PRAGMA DynamicLibrary("example", $content);
+$twice = DynamicImport("example", "$twice");
+SELECT $twice(21);
+```
+
 ## FileContent and FilePath {#file-content-path}
 
 The `FileContent` and `FilePath` argument is a string with an alias.

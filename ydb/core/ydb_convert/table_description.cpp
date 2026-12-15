@@ -688,10 +688,24 @@ static void FillColumnDefaultLiteral(const Ydb::TypedValue& literal,
     }
 }
 
+static bool CheckColumnExpressionSupport(const Ydb::Table::ColumnMeta& column,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    if (column.has_default_from_expression() || column.has_generated_from_expression()) {
+        status = Ydb::StatusIds::UNSUPPORTED;
+        error = "Column expressions are not supported for column: " + column.name();
+        return false;
+    }
+    return true;
+}
+
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
+    if (!CheckColumnExpressionSupport(alter, code, error)) {
+        return false;
+    }
     column->SetName(alter.name());
 
     if (alter.Hasnot_null()) {
@@ -1158,6 +1172,17 @@ void FillColumnDescription(Ydb::Table::ColumnMeta& out, const NKikimrSchemeOp::T
     AddColumn(&out, in);
 }
 
+bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config,
+        const NKikimrSchemeOp::TTTLSettings& ttl) 
+{
+    return config.TiersSize() || config.HasTieringPolicy()
+        || AnyOf(ttl.GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); });
+}
+
+bool HasDataTieringSettings(const NKikimrSchemeOp::TTableDescription& table) {
+    return HasDataTieringSettings(table.GetPartitionConfig(), table.GetTTLSettings());
+}
+
 template <typename TYdbProto>
 void FillColumnDescriptionImpl(TYdbProto& out,
         NKikimrMiniKQL::TType& splitKeyType, const NKikimrSchemeOp::TTableDescription& in) {
@@ -1197,9 +1222,28 @@ void FillColumnDescriptionImpl(TYdbProto& out,
     if constexpr (!std::is_same_v<TYdbProto, Ydb::Table::DescribeSystemViewResult>) {
         if (in.HasTTLSettings()) {
             if (in.GetTTLSettings().HasEnabled()) {
+                const auto* ttl = &in.GetTTLSettings().GetEnabled();
+                NKikimrSchemeOp::TTTLSettings::TEnabled publicTtl;
+                if constexpr (std::is_same_v<TYdbProto, Ydb::Table::DescribeTableResult>) {
+                    if (AnyOf(ttl->GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); })) {
+                        // Describe the supported TTL settings until the public API exposes tiers.
+                        // Schema export must continue using the strict conversion below.
+                        publicTtl.CopyFrom(*ttl);
+                        publicTtl.ClearTiers();
+                        for (const auto& tier : ttl->GetTiers()) {
+                            if (!tier.HasMoveToTier()) {
+                                publicTtl.AddTiers()->CopyFrom(tier);
+                            }
+                        }
+                        if (!publicTtl.TiersSize()) {
+                            return;
+                        }
+                        ttl = &publicTtl;
+                    }
+                }
                 Ydb::StatusIds::StatusCode code;
                 TString error;
-                if (!FillTtlSettings(*out.mutable_ttl_settings(), in.GetTTLSettings().GetEnabled(), code, error)) {
+                if (!FillTtlSettings(*out.mutable_ttl_settings(), *ttl, code, error)) {
                     ythrow yexception() << "invalid TTL settings: " << error;
                 }
             }
@@ -1561,6 +1605,9 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error) {
 
     for (const auto& column : in) {
+        if (!CheckColumnExpressionSupport(column, status, error)) {
+            return false;
+        }
         NKikimrSchemeOp::TColumnDescription* cd = out.AddColumns();
         cd->SetName(column.name());
         bool notOptional = !column.type().has_optional_type();
@@ -1709,6 +1756,9 @@ template <typename TColumnTable>
 bool FillColumnDescriptionImpl(TColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error) {
     for (const auto& column : in) {
+        if (!CheckColumnExpressionSupport(column, status, error)) {
+            return false;
+        }
         if (column.type().has_pg_type()) {
             status = Ydb::StatusIds::BAD_REQUEST;
             error = "Unsupported column type for column: " + column.name();
@@ -1861,6 +1911,9 @@ template <typename TColumnDesc>
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     TColumnDesc* alterColumn, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (!CheckColumnExpressionSupport(alter, status, error)) {
+        return false;
+    }
     if (alter.default_value_case() != Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET) {
         status = Ydb::StatusIds::BAD_REQUEST;
         error = "Default values are not supported in column tables";

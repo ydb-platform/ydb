@@ -551,11 +551,24 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
         info->SetPathId(*poolInfo.PathItemId);
     }
 
-    info->SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(poolInfo.PDiskFilters));
-
-    TStringStream pdiskFilterData;
-    Save(&pdiskFilterData, poolInfo.PDiskFilters);
-    info->SetPDiskFilterData(pdiskFilterData.Str());
+    // StorageStats groups pools by the effective disk filter, including a dedicated pool's ownership constraint.
+    using TPool = TBlobStorageController::TStoragePoolInfo;
+    TPool::TPlacementFilters filters = poolInfo.GetPlacementFilters();
+    if (poolInfo.BackupPileName) {
+        TPool::TPDiskFilters dedicatedFilters;
+        for (TPool::TPDiskFilter filter : filters.Configured) {
+            NActorsInterconnect::TNodeLocation location;
+            if (filter.RequiredLocation) {
+                filter.RequiredLocation->Serialize(&location, false);
+            }
+            location.SetBridgePileName(*poolInfo.BackupPileName);
+            filter.SetLocation(TNodeLocation(location).GetSerializedLocation());
+            dedicatedFilters.insert(std::move(filter));
+        }
+        filters.Configured.swap(dedicatedFilters);
+    }
+    info->SetPDiskFilter(filters.ToString());
+    info->SetPDiskFilterData(filters.Serialize());
     info->SetDefaultGroupSizeInUnits(poolInfo.DefaultGroupSizeInUnits);
 }
 
@@ -818,8 +831,8 @@ void TBlobStorageController::UpdateSystemViews() {
                 g.SetBridgeSyncCopyBytesPerSecond(syncerState.CopyRate);
                 for (const auto& perNodeInfo : syncerState.NodeIds | std::views::values) {
                     if (perNodeInfo.Progress.BytesTotal) {
-                        const double progress = intmax_t(perNodeInfo.Progress.BytesDone) * 1'000'000 /
-                            perNodeInfo.Progress.BytesTotal * 1e-6;
+                        const auto bytesDone = Min(perNodeInfo.Progress.BytesDone, perNodeInfo.Progress.BytesTotal);
+                        const double progress = static_cast<double>(bytesDone) / perNodeInfo.Progress.BytesTotal;
                         if (!g.HasBridgeDataSyncProgress() || g.GetBridgeDataSyncProgress() < progress) {
                             g.SetBridgeDataSyncProgress(progress);
                         }

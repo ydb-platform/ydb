@@ -116,7 +116,8 @@ namespace NKikimr::NDataShard {
             const std::vector<std::pair<TString, TString>>& keysAndVectors,
             ui64 maxMemoryBytes,
             TString& error, bool allowEmpty = false,
-            const std::atomic<bool>* cancelled = nullptr);
+            const std::atomic<bool>* cancelled = nullptr,
+            std::shared_ptr<void> byteL2Reservation = {});
 
         // MVCC state is private to each tablet view; immutable graph storage
         // and its memory reservation live until the last view is released.
@@ -127,6 +128,7 @@ namespace NKikimr::NDataShard {
         bool HasGraphReservation() const;
         size_t GraphUseCount() const;
         void SetGraphReservation(std::shared_ptr<void> reservation, bool deferDeletion = false);
+        void ReleaseLosslessL2Bytes();
 
         // Portable graph-only snapshot. Journals and transaction-local changes
         // are separate. Loading restores topology without running construction.
@@ -168,13 +170,14 @@ namespace NKikimr::NDataShard {
 
         // Estimated resident memory of this index, in bytes, using the same
         // formula as the build-time budget check.
-        size_t EstimatedMemoryBytes() const;
+        size_t EstimatedMemoryBytes(bool includeLosslessL2 = true) const;
 
         // Estimates the memory required to hold an HNSW index over `rowCount`
         // vectors of `dimension` float elements, without building anything.
         // Used to decide up front whether a build should even be attempted.
+        // losslessL2 includes an optional byte copy for supported dimensions.
         static size_t EstimateMemoryBytes(size_t rowCount, size_t dimension, ui32 connectivity = DefaultHnswM,
-                                          size_t serializedKeyBytes = 0);
+                                          size_t serializedKeyBytes = 0, bool losslessL2 = false);
 
     private:
         class TGraph;

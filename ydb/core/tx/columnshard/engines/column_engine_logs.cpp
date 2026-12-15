@@ -734,7 +734,9 @@ std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::Star
     }
 
     if (ActualizationStarted) {
-        NActors::TLogContextGuard logGuard = TLogContextBuilder::Build()("queue", "ttl")("external_count", pathEviction.size());
+        YDB_LOG_CREATE_CONTEXT(
+            {"queue", "ttl"},
+            {"externalCount", pathEviction.size()});
         for (auto&& i : GranulesStorage->GetTables()) {
             if (pathEviction.contains(i.first)) {
                 continue;
@@ -763,19 +765,15 @@ std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::Star
     return result;
 }
 
-bool TColumnEngineForLogs::ApplyChangesOnTxCreate(std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept {
-    TFinalizationContext context(LastGranule, LastPortion, snapshot);
+bool TColumnEngineForLogs::ApplyChangesOnExecute(IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges,
+    const TSnapshot& commitSnapshot, const TSnapshot& lastPlannedSnapshot) noexcept {
+    TFinalizationContext context(LastGranule, LastPortion, commitSnapshot);
     indexChanges->Compile(context);
-    return true;
-}
-
-bool TColumnEngineForLogs::ApplyChangesOnExecute(
-    IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> /*indexChanges*/, const TSnapshot& snapshot) noexcept {
     db.WriteCounter(LAST_PORTION, LastPortion);
     db.WriteCounter(LAST_GRANULE, LastGranule);
 
-    if (LastSnapshot < snapshot) {
-        LastSnapshot = snapshot;
+    if (LastSnapshot < lastPlannedSnapshot) {
+        LastSnapshot = lastPlannedSnapshot;
         db.WriteCounter(LAST_PLAN_STEP, LastSnapshot.GetPlanStep());
         db.WriteCounter(LAST_TX_ID, LastSnapshot.GetTxId());
     }

@@ -21,7 +21,7 @@ We use the following symbols as abbreviations:
     * ✅ basic unique indexes released
     * 🚧 online index building (by default starting from 26.4)
 1. ✅ ㉔ Apply **indexes automatically** to optimize data fetching (enabled by default in 24.4)
-1. ✅ ㉔ **Default values** for table columns (constant defaults released in 24.3; arbitrary default expressions remain a separate task)
+1. ✅ ㉔ **Default values** for row table columns (constant defaults released in 24.3; arbitrary default expressions remain a separate task)
 1. ✅ ㉔ **Asynchronous LLVM JIT** query compilation
 1. ✅ ㉔ **Parameters in DECLARE clause are becoming optional**, better SQL compatibility (25.1)
 1. 🚧 ㉔ **``INSERT INTO table FROM SELECT``** for large datasets (supported operations exist; removing large-write limits remains in progress) for column-oriented tables
@@ -30,14 +30,29 @@ We use the following symbols as abbreviations:
 1. ❌ ㉔ Support for **temporary tables** (general YQL availability not established ❓)
 1. ✅ ㉔ Support for **VIEW** SQL clause (enabled by default in 24.4)
 1. ✅ ㉔ **Data Spilling** in case there is issufient amount of RAM (disk spilling released in 25.2; operator coverage and resource management continue to evolve)
+1. ✅ ㉖ **Spilling monitoring**
+    * ✅ Separate metrics for compute and channel spilling
+    * ✅ Disk usage, read/write operations, open file descriptors and I/O queue size
+    * ✅ Error counters for disk limits, I/O failures, queue overflow and service startup
 1. 🚧 ㉔ **TPC-H, TPC-DS for 100TB** dataset
 1. ✅ ㉓ Support for **Snapshot Readonly** transactions mode
 1. 🚧 ㉓ **Better resource management** for KQP Resource Manager (share information about nodes resources, avoid OOMs)
     * ㉖ Reject YQL execution when there is a risk of an OOM failure
+    * ✅ ㉖ **Memory limit diagnostics**: allocation backtraces and heap statistics help identify why a query or a node ran out of memory (25.1)
 1. ✅ ㉓ Switch to **New Engine** for OLTP queries (QueryService is enabled by default)
 1. ✅ ㉓ Support **`not null` for PK (primary key) table columns**
 1. ✅ ㉓ **Aggregates and predicates push down to column-oriented tables**
+    * ✅ ㉖ **LIMIT** pushdown (from 25.4)
+    * 🚧 ㉖ **DISTINCT** pushdown (from 26.3)
+    * 🚧 ㉖ **JSON_VALUE** pushdown (from 25.4)
 1. ✅ ㉓ **Optimize data formats** for data transition between query phases
+    * ✅ ㉖ **Block-mode data exchange**: compatible query stages pass data in blocks by default, without converting them back to rows
+    * ✅ ㉖ Lower **memory allocation overhead** for block processing: small Arrow buffers share memory pages
+    * ✅ ㉖ Improved **hash partitioning** distributes rows across tasks in both row and block modes
+1. 🚧 ㉖ **Resource-aware parallelism for distributed queries**: the planner sizes stages to fit node capacity and channel limits (available with `UseKqpTasksGraphV2` in 26.3)
+    * 🚧 ㉖ **Task placement** keeps directly connected one-to-one tasks on the same node when possible and checks current local capacity before placing tasks
+    * ㉖ **Stage parallelism controls**: `MaxTasksPerStage` limits scan and hash-shuffle stages, `OverridePlanner` can set scan parallelism, and hash-shuffle stages avoid creating more tasks than their inputs can feed
+1. ✅ ㉖ **Query plan diagnostics**: `EXPLAIN` returns the final optimized expression tree; execution statistics include completed tasks and explain how many tasks each stage runs and why
 1. ✅ ㉓ **Index Rename/Rebuild**
 1. ✅ ㉓ **KQP Session Actor** as a replacement for KQP Worker Actor (optimize to reduce CPU usage)
 1. ㉓ Support a single **Database connection string** instead of multiple parameters ❓
@@ -53,11 +68,37 @@ We use the following symbols as abbreviations:
     * ㉔ ✅ **Join order and join algorithm selection** for column tables
     * ㉖ 🚧 Universal **Rule based optimizer v2** for row and column tables
     * ㉖ 🚧 Universal **Cost based optimizer v2** for row and column tables
+    * ✅ ㉖ **Base-table statistics hints**: `Rows` and `Bytes` in `PRAGMA OptimizerHints` let users correct row count and size estimates for a table (26.3)
+1. 🚧 ㉖ **Join redesign for faster execution of large analytical queries**
+    * 🚧 Disk spilling when intermediate data exceeds available RAM
+    * 🚧 Support for `INNER JOIN`, `LEFT JOIN`, `LEFT SEMI JOIN` and `LEFT ONLY JOIN`
+    * 🚧 Join filters, including non-equality conditions
+    * 🚧 Non-equi joins without equality keys and `CROSS JOIN`
+    * 🚧 Support for decorrelated subqueries, including NULL-safe join keys
+    * 🚧 ㉗ Mark joins for efficient `IN` / `NOT IN` subqueries
+    * 🚧 ㉗ Support for the `ANY` join modifier
+1. 🚧 ㉖ **Scalable window function execution**
+    * 🚧 Disk spilling for window partitioning and sorting when data exceeds available RAM
+    * 🚧 Optimize full-partition window aggregates using aggregation and joins
 1. 🚧 ㉖ **Read-committed transaction isolation level**
 1. 🚧 ㉕ **Workload Manager**
+    * ✅ ㉖ **Fair CPU sharing** between workloads: running queries can use CPU left idle by other resource pools (25.3, with resource pools enabled)
+    * ✅ ㉖ **Per-pool CPU guarantees** protect a pool's share under contention while allowing other pools to use its idle CPU (26.4)
+    * ㉖ CPU limits and guarantees **adjust to changes in CPU capacity** available to queries on a node
+    * ✅ ㉖ CPU limits for **reading from row tables** in user-defined resource pools (26.3)
+    * ㉖ CPU limits for the **background compaction** of column tables
+    * 🚧 ㉖ CPU limits for **reading** from column tables (from 26.4)
+    * 🚧 ㉖ **Shared memory budget** for concurrent queries in a pool on each node (requires `EnableComputeSchedulerMemory` in 26.4.1.4)
+    * ✅ ㉖ **Per-pool monitoring** shows the number of running queries and how much of its CPU share each pool receives
 1. ✅ **Allow administrators to stop another user’s query**.
 1. ✅ ㉖ **TRUNCATE TABLE**
 1. ✅ ㉖ **`SET NOT NULL` for existing table columns**
+1. ✅ ㉖ **`DISCARD SELECT`** (execute a statement without returning results, 26.2)
+1. ㉖ **Compilation cache warmup** on node startup (opt-in since 26.1; enabled by default in 26.4)
+1. 🚧 ㉕ **Graceful node shutdown** (finish in-flight queries, enabled by default in 26.2; notify SDKs before shutdown in 26.4)
+1. ㉔ **Query tracing** with configurable detail levels (compilation and execution spans, 26.4)
+1. ㉖ **Hourly query metrics** in `.sys/query_metrics_one_hour` (enabled by default in main; disabled by default in 26.4)
+1. ㉖ **Progress of running queries** in `.sys/query_sessions` (enabled by default in main; disabled by default in 26.4)
 1. ㉗ **SnapshotRW isolation level** (stronger than read-committed; snapshot reads and writes use a consistent snapshot)
 1. ㉗ **CHECKSUM TABLE** (verify data integrity)
 1. ㉗ **Functional (expression-based) secondary indexes** for row tables
@@ -68,6 +109,7 @@ We use the following symbols as abbreviations:
 1. 🚧 ㉖ **CollectAffectedRows** (Postgres-like count of modified rows)
 1. ㉗ **Don't fail transactions in case of splits/merges**
 1. ㉗ **Delete OnlineRO isolation level**
+1. ㉗ **Query plan cache v2** (query re-optimization without full recompilation)
 
 ## Database Core (Tablets, etc)
 1. ✅ ㉔ **Exact Nearest Neighbor Vector Search**
@@ -125,7 +167,7 @@ storage
 1. ㉗ **BigString support in DataShard** and large BLOB/CLOB/UTF8 (>8MB)
 
 ### Hardcore or system wide
-1. ✅ ㉔ **Tracing** capabilities (basic request tracing released in 24.3; user-facing KQP spans are a separate code-ready increment)
+1. ✅ ㉔ **Tracing** capabilities (basic request tracing released in 24.3)
 1. ㉔ Automatically **balance tablet channels** via BlobStorage groups
 1. ✅ ㉓ **Datashard iterator reads via MVCC**
 1. 🚧 ㉓ **Avoid Node Broker as SPF** (72-hour Data Plane operation without NodeBroker is confirmed; the broader emergency-mode project and the NBS-specific guarantee are not established as complete)
@@ -169,7 +211,33 @@ storage
 1. ㉔ Column tables **autosharding**
 1. ㉓ 🚧 **Log Store** (log friendly column-oriented storage which allows to create 1+ million tables for logs storing)
 1. ✅ ㉓ **Column-oriented Tables** (basic analytical capabilities released in 25.2; further operational and scale improvements continue)
+    * ✅ ㉖ **Bool** type (from 25.4)
+    * ✅ ㉖ **Column compression** (from 26.2)
+    * ✅ ㉖ **Dictionary encoding** (from 26.3)
+    * 🚧 ㉖ **JSON subcolumns** (from 25.4)
+    * ✅ ㉖ **Type parity with row tables** (`Interval`, `Uuid`, `DyNumber`) (from 26.4)
+    * 🚧 ㉖ **NULL values in the primary key**
+    * 🚧 ㉖ **`NOT NULL` for existing columns**
+    * 🚧 ㉖ **Default values**
+1. ✅ ㉖ **Skip indexes** for column tables
+    * ✅ Bloom and Bloom n-gram (from 26.2)
+    * ✅ min_max (from 26.3)
+1. ✅ ㉖ **Faster reads of large column tables**
+    * ✅ Faster **primary-key filtering** on large data volumes (from 26.2)
+    * ✅ Faster **deduplication during reads** (from 26.3)
+1. ✅ ㉖ **Compaction** lays column-table data out so later scans read less (from 26.3)
+    * ✅ Overlapping fragments are deduplicated with less overhead (from 25.4)
+1. ✅ ㉖ **Small-blob quota** for column tables: a write is rejected when the database already holds too many tiny blobs (from 26.3)
+1. ㉖ Faster **column-tablet restart**: portion metadata is loaded lazily, so the tablet starts serving the table before the full metadata is in memory
+1. ㉖ **Storage group decommission** for column tables: a column tablet moves its blobs off groups that are being removed and drops history that no longer references any data
+1. ㉖ Automatic **dictionary encoding** of low-cardinality data fragments, without setting `ENCODING(DICT)` on the column
+1. ㉖ **Snapshot isolation** for column tables (from 26.4)
+1. 🚧 ㉖ **`ALTER TABLE ... COMPACT`** for column tables (from 26.3)
+1. ㉖ **Parquet export/import** for row and column tables (from 26.4)
 1. 🚧 ㉓ **Tiered Storage for Column-oriented Tables** in S3 (internal use exists; public API and broader product readiness remain in progress)
+    * 🚧 ㉖ **Index eviction** together with data portions (from 25.4)
+    * ㉖ Eviction into a **specified S3 prefix** (from 26.4)
+    * ㉖ **HIndexes** for long ranges stored in S3
 
 ## Federated Query
 1. ✅ ㉓ **Deliver the first version**

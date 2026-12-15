@@ -5,6 +5,7 @@ SRCS(
 )
 
 PEERDIR(
+    yql/essentials/minikql/codegen/unwind
     yql/essentials/public/udf
 )
 

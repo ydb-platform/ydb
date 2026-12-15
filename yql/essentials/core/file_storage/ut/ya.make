@@ -9,6 +9,7 @@ SRCS(
 )
 
 PEERDIR(
+    yql/essentials/core/file_storage/impl
     library/cpp/http/server
     library/cpp/threading/future
     library/cpp/deprecated/atomic
@@ -19,8 +20,8 @@ PEERDIR(
 
 BUILD_ONLY_IF(OS_LINUX)
 
-DATA(
-    sbr://12747367284  # pv utility for bandwidth limiting in strip operations
+DEPENDS(
+    yql/essentials/core/file_storage/external_utils
 )
 
 END()

@@ -1,7 +1,5 @@
 #include "propagating_storage.h"
 
-#include <library/cpp/yt/compact_containers/compact_flat_map.h>
-
 #include <library/cpp/yt/containers/static_ring_queue.h>
 
 #include <library/cpp/yt/system/fork_aware_spin_lock.h>
@@ -13,28 +11,6 @@ namespace NYT::NConcurrency {
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace NDetail {
-
-std::optional<std::any> TPropagatingStorageImpl::ExchangeRaw(std::any value)
-{
-    std::type_index key(value.type());
-    auto iter = Data_.find(key);
-    if (iter == Data_.end()) {
-        Data_.emplace(key, std::move(value));
-        return std::nullopt;
-    }
-    return std::exchange(iter->second, std::move(value));
-}
-
-std::optional<std::any> TPropagatingStorageImpl::RemoveRaw(const std::type_info& typeInfo)
-{
-    auto iter = Data_.find(std::type_index(typeInfo));
-    if (iter == Data_.end()) {
-        return std::nullopt;
-    }
-    auto result = std::make_optional<std::any>(std::move(iter->second));
-    Data_.erase(iter);
-    return result;
-}
 
 TIntrusivePtr<TPropagatingStorageImpl> TPropagatingStorageImpl::Clone() const
 {
@@ -48,18 +24,6 @@ TIntrusivePtr<TPropagatingStorageImpl> TPropagatingStorageImpl::Clone() const
 TPropagatingStorage::TPropagatingStorage(TIntrusivePtr<NDetail::TPropagatingStorageImpl> impl)
     : Impl_(std::move(impl))
 { }
-
-std::optional<std::any> TPropagatingStorage::ExchangeRaw(std::any value)
-{
-    EnsureUnique();
-    return Impl_->ExchangeRaw(std::move(value));
-}
-
-std::optional<std::any> TPropagatingStorage::RemoveRaw(const std::type_info& typeInfo)
-{
-    EnsureUnique();
-    return Impl_->RemoveRaw(typeInfo);
-}
 
 void TPropagatingStorage::SubscribeOnAfterInstall(const TCallback<void()>& callback)
 {

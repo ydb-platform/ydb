@@ -934,7 +934,6 @@ private:
 
 protected:
     const IFunctionRegistry& FunctionRegistry_;
-    const bool VoidWithEffects_;
     const NYql::TLangVersion LangVer_;
     const NYql::TRuntimeSettings::TConstPtr RuntimeSettings_;
     NUdf::ITypeInfoHelper::TPtr TypeInfoHelper_;

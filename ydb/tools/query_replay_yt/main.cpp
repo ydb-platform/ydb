@@ -18,8 +18,11 @@
 #include <ydb/library/yql/utils/actor_log/log.h>
 
 #include <util/string/split.h>
+#include <util/string/strip.h>
 #include <util/system/fs.h>
 #include <util/datetime/base.h>
+#include <util/generic/yexception.h>
+#include <cctype>
 #include <exception>
 
 using namespace NActors;
@@ -28,6 +31,48 @@ namespace {
 
 constexpr size_t MaxOutputFieldBytes = 1024 * 1024; // 1 MiB per heavy text field
 constexpr TStringBuf TruncatedSuffix = "...[truncated]";
+constexpr TStringBuf FailedToFindUdfPrefix = "Failed to find UDF function: ";
+
+// Best-effort module name from --udf-file path (libunicode_udf.so → Unicode).
+TString GuessUdfModuleFromPath(const TString& path) {
+    TString name = path;
+    const size_t slash = name.rfind('/');
+    if (slash != TString::npos) {
+        name = name.substr(slash + 1);
+    }
+    if (name.StartsWith("lib")) {
+        name = name.substr(3);
+    }
+    if (name.EndsWith(".so")) {
+        name.resize(name.size() - 3);
+    }
+    if (name.EndsWith("_udf")) {
+        name.resize(name.size() - 4);
+    }
+    name = StripString(name);
+    if (name.empty()) {
+        return {};
+    }
+    name.to_lower();
+    name[0] = toupper(name[0]);
+    return name;
+}
+
+// "Failed to find UDF function: Unicode.IsUtf" → "Unicode"
+TString ExtractMissingUdfModule(const TString& message) {
+    const size_t pos = message.find(FailedToFindUdfPrefix);
+    if (pos == TString::npos) {
+        return {};
+    }
+    TStringBuf rest = TStringBuf(message).SubString(
+        pos + FailedToFindUdfPrefix.size(),
+        message.size() - (pos + FailedToFindUdfPrefix.size()));
+    const size_t dot = rest.find('.');
+    if (dot == TStringBuf::npos || dot == 0) {
+        return {};
+    }
+    return TString(rest.SubString(0, dot));
+}
 
 TString TruncateOutputField(TString value, TStringBuf fieldName, TStringBuf queryId) {
     if (value.size() <= MaxOutputFieldBytes) {
@@ -87,6 +132,8 @@ class TQueryReplayMapper
     ui32 ActorSystemThreadsCount = 5;
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
+    bool UdfLoadFailed = false;
+    THashSet<TString> FailedUdfModules;
 
 public:
     static TString GetFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) {
@@ -124,7 +171,18 @@ public:
         }
     }
 
-public:
+    // udf_load_failed only when the missing module is from a failed --udf-file.
+    TString ResolveFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status,
+        const TString& message) const {
+        if (status == TQueryReplayEvents::CompileError && !FailedUdfModules.empty()) {
+            const TString module = ExtractMissingUdfModule(message);
+            if (!module.empty() && FailedUdfModules.contains(module)) {
+                return "udf_load_failed";
+            }
+        }
+        return GetFailReason(status);
+    }
+
     TQueryReplayMapper() = default;
 
     Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError);
@@ -147,17 +205,37 @@ public:
         NKikimr::NMiniKQL::TUdfModuleRemappings remappings;
         THashSet<TString> usedUdfPaths;
 
-        for(const auto& [realPath, udfPath]: GetJobFiles(UdfFiles)) {
-            if (usedUdfPaths.insert(udfPath).second) {
-                if (NFs::Exists(udfPath)) {
-                    FunctionRegistry->LoadUdfs(udfPath, remappings, 0);
-                    continue;
-                }
+        auto noteFailedUdf = [&](const TString& path) {
+            UdfLoadFailed = true;
+            const TString module = GuessUdfModuleFromPath(path);
+            if (!module.empty()) {
+                FailedUdfModules.insert(module);
+            }
+        };
 
-                if (NFs::Exists(realPath)) {
-                    FunctionRegistry->LoadUdfs(realPath, remappings, 0);
-                    continue;
-                }
+        auto tryLoadUdf = [&](const TString& path) -> bool {
+            try {
+                FunctionRegistry->LoadUdfs(path, remappings, 0);
+                return true;
+            } catch (const yexception& e) {
+                Cerr << "Failed to load UDF '" << path << "': " << e.what() << Endl;
+                noteFailedUdf(path);
+                return false;
+            }
+        };
+
+        for (const auto& [realPath, udfPath] : GetJobFiles(UdfFiles)) {
+            if (!usedUdfPaths.insert(udfPath).second) {
+                continue;
+            }
+            if (NFs::Exists(udfPath)) {
+                tryLoadUdf(udfPath);
+            } else if (NFs::Exists(realPath)) {
+                tryLoadUdf(realPath);
+            } else {
+                Cerr << "Failed to load UDF '" << realPath << "': file not found"
+                    << " (also missing as '" << udfPath << "' in job cwd)" << Endl;
+                noteFailedUdf(realPath);
             }
         }
 
@@ -217,7 +295,7 @@ public:
 
             auto status = response.Get()->Status;
 
-            TString failReason = GetFailReason(status);
+            TString failReason = ResolveFailReason(status, response.Get()->Message);
 
             if (failReason == "unspecified" || status == TQueryReplayEvents::MissingTableMetadata) {
                 continue;
@@ -254,6 +332,10 @@ public:
 
     void Finish(NYT::TTableWriter<NYT::TNode>*) override {
         ActorSystem->Stop();
+    }
+
+    bool HasUdfLoadFailed() const {
+        return UdfLoadFailed;
     }
 };
 
@@ -328,9 +410,13 @@ int main(int argc, const char** argv) {
         auto result = fakeMapper.RunReplay(std::move(queryJson));
 
         auto status = result.Get()->Status;
-        TString failReason = TQueryReplayMapper::GetFailReason(status);
+        TString failReason = fakeMapper.ResolveFailReason(status, result.Get()->Message);
         Cerr << failReason << Endl;
         Cerr << result.Get()->Message << Endl;
+        if (fakeMapper.HasUdfLoadFailed()) {
+            Cerr << "One or more --udf-file failed to load" << Endl;
+            return EXIT_FAILURE;
+        }
         return 0;
     }
 

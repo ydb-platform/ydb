@@ -9,9 +9,15 @@
 #include <ydb/library/actors/core/event.h>
 #include <ydb/library/actors/http/http_proxy.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
+#include <util/generic/hash_set.h>
 #include <util/string/strip.h>
 
+#include <vector>
+
 namespace NKikimr::NViewer {
+
+TCgiParameters NormalizePathParameters(TCgiParameters params, const std::shared_ptr<const std::function<TString(TStringBuf)>>& normalizer, bool pathList = false);
+void NormalizePathParameters(NJson::TJsonValue& params, const std::shared_ptr<const std::function<TString(TStringBuf)>>& normalizer, bool pathList = false);
 
 using TTabletId = ui64;
 
@@ -27,6 +33,12 @@ struct TEvViewer {
         EvViewerResponse,
         EvUpdateSharedCacheTabletRequest,
         EvUpdateSharedCacheTabletResponse,
+        EvGetDatabaseBridgeMode,
+        EvDatabaseBridgeMode,
+        EvQueueStorageStats,
+        EvStartStorageStatsVDisk,
+        EvStorageStatsVDiskFinished,
+        EvCancelStorageStats,
         EvEnd
     };
 
@@ -39,6 +51,37 @@ struct TEvViewer {
     struct TEvViewerResponse : TEventPB<TEvViewerResponse, NKikimrViewer::TEvViewerResponse, EvViewerResponse> {
         TEvViewerResponse() = default;
     };
+
+    struct TEvGetDatabaseBridgeMode : TEventLocal<TEvGetDatabaseBridgeMode, EvGetDatabaseBridgeMode> {
+        THashSet<TString> PoolNames;
+        static constexpr TDuration MaxWait = TDuration::MilliSeconds(250);
+
+        explicit TEvGetDatabaseBridgeMode(THashSet<TString> poolNames)
+            : PoolNames(std::move(poolNames))
+        {}
+    };
+
+    struct TEvDatabaseBridgeMode : TEventLocal<TEvDatabaseBridgeMode, EvDatabaseBridgeMode> {
+        std::optional<bool> BridgeMode;
+
+        explicit TEvDatabaseBridgeMode(std::optional<bool> bridgeMode)
+            : BridgeMode(bridgeMode)
+        {}
+    };
+
+    struct TEvQueueStorageStats : TEventLocal<TEvQueueStorageStats, EvQueueStorageStats> {
+        std::vector<TActorId> VDisks;
+    };
+
+    struct TEvStartStorageStatsVDisk : TEventLocal<TEvStartStorageStatsVDisk, EvStartStorageStatsVDisk> {
+        TActorId VDisk;
+        bool LastForRequester;
+        TEvStartStorageStatsVDisk(TActorId vdisk, bool lastForRequester);
+    };
+
+    // The queue request, grant and completion carry the storage group ID in the cookie.
+    struct TEvStorageStatsVDiskFinished : TEventLocal<TEvStorageStatsVDiskFinished, EvStorageStatsVDiskFinished> {};
+    struct TEvCancelStorageStats : TEventLocal<TEvCancelStorageStats, EvCancelStorageStats> {};
 
     struct TEvUpdateSharedCacheTabletRequest : TEventLocal<TEvUpdateSharedCacheTabletRequest, EvUpdateSharedCacheTabletRequest> {
         TTabletId TabletId;
@@ -333,10 +376,14 @@ public:
     virtual int GetCapabilityVersion(const TString& name) = 0;
 
     void UpdateSharedCacheData(std::unique_ptr<TEvViewer::TEvUpdateSharedCacheTabletResponse> ev);
+    std::shared_ptr<NSysView::TEvSysView::TEvGetStoragePoolsResponse> GetCachedStoragePools(bool& needUpdate);
     void DeleteOldSharedCacheData();
     std::shared_ptr<TViewerSharedCacheState> CreateSharedCacheState();
     std::shared_ptr<TViewerSharedCacheState> SharedCacheState = CreateSharedCacheState();
+    TActorId StorageStatsScheduler;
 };
+
+IActor* CreateStorageStatsScheduler();
 
 void SetupPQVirtualHandlers(IViewer* viewer);
 void SetupDBVirtualHandlers(IViewer* viewer);

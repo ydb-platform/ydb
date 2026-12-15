@@ -44,6 +44,19 @@ BELONGS ya.make
         include/simdjson/internal/instruction_set.h [5:14]
         src/internal/isadetection.h [5:14]
 
+KEEP     COPYRIGHT_SERVICE_LABEL 1743b87a3b1fbe8e3eeb6f92af0844bf
+BELONGS ya.make
+    License text:
+        Copyright (c) 2025 - present, Victor Zverovich
+        Distributed under the MIT license or, alternatively, the Boost Software
+        License, Version 1.0 (https://www.boost.org/LICENSE_1_0.txt).
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        src/to_chars.cpp [31:33]
+
 KEEP     COPYRIGHT_SERVICE_LABEL 2067bdaf1585921cf47dfb0b810c88f7
 BELONGS ya.make
     Note: matched license text is too long. Read it in the source files.
@@ -65,6 +78,19 @@ BELONGS ya.make
     Files with this license:
         include/simdjson/internal/instruction_set.h [5:14]
         src/internal/isadetection.h [5:14]
+
+SKIP     COPYRIGHT_SERVICE_LABEL 3f8e6ecc96f8543539ce4b548cdc9afb
+BELONGS ya.make
+    License text:
+        //    Copyright 2021 The simdjson_fast_float authors
+        //    Licensed under the Apache License, Version 2.0 (the "License");
+        //    you may not use this file except in compliance with the License.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/simdjson/internal/fast_float.h [74:76]
 
 KEEP     COPYRIGHT_SERVICE_LABEL 41b5314d4933d0efce14f33661eb953a
 BELONGS ya.make
@@ -100,6 +126,17 @@ BELONGS ya.make
         LICENSE [189:189]
         LICENSE-MIT [1:1]
 
+KEEP     COPYRIGHT_SERVICE_LABEL 82ebfb92cb87bd05a6fa255f5b15c9c8
+BELONGS ya.make
+    License text:
+        //    Copyright (c) 2021 The simdjson_fast_float authors
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/simdjson/internal/fast_float.h [46:46]
+
 KEEP     COPYRIGHT_SERVICE_LABEL abfbab3d484099905de04f84551ac607
 BELONGS ya.make
     Note: matched license text is too long. Read it in the source files.
@@ -132,16 +169,6 @@ BELONGS ya.make
     Files with this license:
         include/simdjson/internal/instruction_set.h [5:14]
         src/internal/isadetection.h [5:14]
-
-KEEP     COPYRIGHT_SERVICE_LABEL ce7525b41b9b057bb4906c82b576055d
-BELONGS ya.make
-    Note: matched license text is too long. Read it in the source files.
-    Scancode info:
-        Original SPDX id: COPYRIGHT_SERVICE_LABEL
-        Score           : 100.00
-        Match type      : COPYRIGHT
-    Files with this license:
-        src/to_chars.cpp [21:27]
 
 KEEP     COPYRIGHT_SERVICE_LABEL e79b33a1cc4840182edc20a4b9b36924
 BELONGS ya.make

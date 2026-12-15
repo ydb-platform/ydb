@@ -8,8 +8,13 @@ namespace NYT::NYson {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! A canonical implementation of YSON data stream writer.
-class TYsonWriter
+//! A YSON writer supporting all formats that buffers its output.
+/*!
+ *  Output reaches the underlying stream only when the buffer fills up or on #Flush().
+ *  Call #Flush() before observing or bypassing the underlying stream, and to observe errors.
+ *  Destruction performs a best-effort flush.
+ */
+class TBufferedYsonWriter
     : public TYsonConsumerBase
     , public virtual IFlushableYsonConsumer
     , private TNonCopyable
@@ -17,13 +22,12 @@ class TYsonWriter
 public:
     static constexpr int DefaultIndent = 4;
 
-    //! Initializes an instance.
     /*!
      *  \param stream A stream for writing the YSON data to.
      *  \param format A format used for encoding the data.
      *  \param enableRaw Enables inserting raw portions of YSON as-is, without reparse.
      */
-    TYsonWriter(
+    TBufferedYsonWriter(
         IOutputStream* stream,
         EYsonFormat format = EYsonFormat::Binary,
         EYsonType type = EYsonType::Node,
@@ -31,7 +35,14 @@ public:
         int indent = DefaultIndent,
         bool passThroughUtf8Characters = false);
 
-    // IYsonConsumer overrides.
+    ~TBufferedYsonWriter() override;
+
+    //! Returns the number of serialized bytes pending in the writer's buffer.
+    size_t GetBufferedSize() const
+    {
+        return Buffer_.GetSize();
+    }
+
     void OnStringScalar(TStringBuf value) override;
     void OnInt64Scalar(i64 value) override;
     void OnUint64Scalar(ui64 value) override;
@@ -57,8 +68,43 @@ public:
 
     int GetDepth() const;
 
-protected:
-    IOutputStream* const Stream_;
+private:
+    class TInlineBuffer
+    {
+    public:
+        // #GetDirectWriteBuffer() exposes at least this many writable bytes.
+        static constexpr size_t MaxDirectWriteSize = 64;
+
+        explicit TInlineBuffer(IOutputStream* underlyingStream);
+
+        size_t GetSize() const
+        {
+            return Size_;
+        }
+
+        Y_FORCE_INLINE void Write(const void* data, size_t length);
+        Y_FORCE_INLINE void Write(TStringBuf value);
+        Y_FORCE_INLINE void Write(char value);
+
+        Y_FORCE_INLINE char* GetDirectWriteBuffer();
+        Y_FORCE_INLINE void AdvanceDirectWrite(size_t length);
+
+        Y_FORCE_INLINE void WriteRepeated(char value, size_t length);
+        Y_FORCE_INLINE void Flush();
+
+    private:
+        static constexpr size_t FlushThreshold = 64;
+        static constexpr size_t BufferCapacity = FlushThreshold + MaxDirectWriteSize;
+
+        IOutputStream* const UnderlyingStream_;
+        size_t Size_ = 0;
+        alignas(16) char Buffer_[BufferCapacity];
+
+        Y_NO_INLINE void WriteSlow(const void* data, size_t length);
+    };
+
+    static constexpr size_t MaxDirectWriteSize = TInlineBuffer::MaxDirectWriteSize;
+
     const EYsonFormat Format_;
     const EYsonType Type_;
     const bool EnableRaw_;
@@ -66,17 +112,24 @@ protected:
     const bool PassThroughUtf8Characters_;
 
     int Depth_ = 0;
-    bool EmptyCollection_ = true;
-
+    bool EmptyPrettyCollection_ = true;
+    TInlineBuffer Buffer_;
 
     void WriteIndent();
     void WriteStringScalar(TStringBuf value);
+    void WriteTextStringScalarSlow(TStringBuf value);
 
     void BeginCollection(char ch);
     void CollectionItem();
     void EndCollection(char ch);
 
-    void EndNode();
+    Y_FORCE_INLINE void EndNode();
+
+    void DoOnInt64Scalar(i64 value);
+    void DoOnUint64Scalar(ui64 value);
+    void DoOnDoubleScalar(double value);
+    void DoOnBooleanScalar(bool value);
+    void DoOnEntity();
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -149,13 +202,13 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Creates either TYsonWriter or TBufferedBinaryYsonWriter, depending on #format.
+//! Creates either TBufferedYsonWriter or TBufferedBinaryYsonWriter, depending on #format.
 std::unique_ptr<IFlushableYsonConsumer> CreateYsonWriter(
     IZeroCopyOutput* output,
     EYsonFormat format,
     EYsonType type,
     bool enableRaw,
-    int indent = TYsonWriter::DefaultIndent,
+    int indent = TBufferedYsonWriter::DefaultIndent,
     bool passThroughUtf8Characters = false);
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -66,6 +66,12 @@ public:
             return Error(Ydb::StatusIds::NOT_FOUND,
                          Sprintf("Database '%s' doesn't exist", path.data()), ctx);
 
+        if (Self->ReadOnlyOperations.IsPending(Tenant->DataReadOnlyEpoch)) {
+            return Error(Ydb::StatusIds::UNAVAILABLE, "Database data_read_only operation is in progress", ctx);
+        }
+        if (Self->ReadOnlyOperations.BlocksModifications(Tenant->DataReadOnlyEpoch)) {
+            return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Disable data_read_only before removing the database", ctx);
+        }
         if (Tenant->IsRemoving()) {
             FillTenantResponse();
             // Set null to avoid removal actions trigger.

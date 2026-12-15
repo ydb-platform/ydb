@@ -64,7 +64,8 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
     }
 
     size_t plannedCount = 0;
-    if (step > Self->LastPlannedStep) {
+    const ui64 lastPlannedStep = Self->SnapshotOrdering.GetLastPlannedSnapshot().GetPlanStep();
+    if (step > lastPlannedStep) {
         ui64 lastTxId = 0;
         for (ui64 txId : txIds) {
             Y_ABORT_UNLESS(lastTxId < txId, "Transactions must be sorted and unique");
@@ -95,10 +96,9 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
             }
             lastTxId = txId;
         }
-        Self->LastPlannedStep = step;
-        Self->LastPlannedTxId = lastTxId;
-        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedStep, Self->LastPlannedStep);
-        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedTxId, Self->LastPlannedTxId);
+        Self->SnapshotOrdering.SetLastPlannedSnapshot({ step, lastTxId });
+        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedStep, step);
+        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedTxId, lastTxId);
         Self->RescheduleWaitingReads();
     } else {
         YDB_LOG_ERROR("Ignore old txIds for step with known last planned step",
@@ -106,7 +106,7 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
             {"tabletTxNo", TabletTxNo},
             {"txIds", JoinStrings(txIds.begin(), txIds.end(), ", ")},
             {"step", step},
-            {"lastPlannedStep", Self->LastPlannedStep},
+            {"lastPlannedStep", lastPlannedStep},
             {"tabletId", Self->TabletID()});
     }
 

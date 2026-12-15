@@ -1,6 +1,7 @@
 #pragma once
 
 #include "replication.h"
+#include "schema_sync.h"
 
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 
@@ -34,6 +35,8 @@ struct TControllerSchema: NIceDb::Schema {
         struct CommittedStep: Column<11, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
         struct CommittedTxId: Column<12, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
+        struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
             Id,
@@ -47,7 +50,8 @@ struct TControllerSchema: NIceDb::Schema {
             Database,
             DeferredAlter,
             CommittedStep,
-            CommittedTxId
+            CommittedTxId,
+            SourceOffsetMismatch
         >;
     };
 
@@ -85,19 +89,21 @@ struct TControllerSchema: NIceDb::Schema {
         struct DstAlterTxId: Column<16, NScheme::NTypeIds::Uint64> {
             static constexpr ui64 Default = 0;
         };
-        // Ordered target-only flush snapshot; retain it until ordinary global
-        // commits retire the captured write transaction IDs.
+        // Write transaction IDs open before a column or family DDL;
+        // retain them until ordinary global commits retire them.
         struct SchemaBarrierFlushTxIds: Column<17, NScheme::NTypeIds::String> {};
-        struct PendingDstPathOwnerId: Column<18, NScheme::NTypeIds::Uint64> {
+        struct PendingDstPathOwnerId: Column<18, NScheme::NTypeIds::Uint64> { // Deprecated.
             using Type = TOwnerId;
             static constexpr Type Default = InvalidOwnerId;
         };
-        struct PendingDstPathLocalId: Column<19, NScheme::NTypeIds::Uint64> {
+        struct PendingDstPathLocalId: Column<19, NScheme::NTypeIds::Uint64> { // Deprecated.
             using Type = TLocalPathId;
             static constexpr Type Default = InvalidLocalPathId;
         };
-
         struct IndexBuild: Column<20, NScheme::NTypeIds::String> {};
+        struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
+        // Set while a schema-sync round has to decide on this worker error.
+        struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -120,7 +126,9 @@ struct TControllerSchema: NIceDb::Schema {
             SchemaBarrierFlushTxIds,
             PendingDstPathOwnerId,
             PendingDstPathLocalId,
-            IndexBuild
+            IndexBuild,
+            SrcIsImpl,
+            HeldError
         >;
     };
 
@@ -140,9 +148,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct VersionStep: Column<1, NScheme::NTypeIds::Uint64> {};
         struct VersionTxId: Column<2, NScheme::NTypeIds::Uint64> {};
         struct WriteTxId: Column<3, NScheme::NTypeIds::Uint64> {};
+        struct FromVersionStep: Column<4, NScheme::NTypeIds::Uint64> {};
+        struct FromVersionTxId: Column<5, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<VersionStep, VersionTxId>;
-        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId>;
+        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId>;
     };
 
     struct Workers: Table<6> {
@@ -156,8 +166,9 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId, HeartbeatVersionStep, HeartbeatVersionTxId>;
     };
 
-    // Freeze membership at the first schema report until every partition has
-    // crossed the same record. These rows outlive the live Workers rows.
+    // Take membership at the first schema report and follow partition splits
+    // until every partition has crossed the same record. These rows outlive
+    // the live Workers rows.
     struct SchemaBarrierWorkers: Table<8> {
         struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
         struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
@@ -183,6 +194,73 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId, Progress>;
     };
 
+    // Unlike Workers, these positions survive pause/resume.
+    // An absent row means progress is unknown.
+    struct ProcessedSourceOffsets: Table<10> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct WorkerId: Column<3, NScheme::NTypeIds::Uint64> {};
+        struct NextOffset: Column<4, NScheme::NTypeIds::Uint64> {};
+        using TKey = TableKey<ReplicationId, TargetId, WorkerId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, WorkerId, NextOffset>;
+    };
+
+    struct CompletedSplitMergeWorkers: Table<11> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct WorkerId: Column<3, NScheme::NTypeIds::Uint64> {};
+        using TKey = TableKey<ReplicationId, TargetId, WorkerId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, WorkerId>;
+    };
+
+    struct SchemaObjects: Table<12> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Id: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct SrcPath: Column<3, NScheme::NTypeIds::Utf8> {};
+        struct DstPath: Column<4, NScheme::NTypeIds::Utf8> {};
+        struct SrcIdentity: Column<5, NScheme::NTypeIds::String> {};
+        struct State: Column<6, NScheme::NTypeIds::Uint8> { using Type = ESchemaObjectState; };
+        struct TargetId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct MissingCount: Column<8, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
+        struct Issue: Column<9, NScheme::NTypeIds::Utf8> {};
+        struct NotReplicatedIndexes: Column<10, NScheme::NTypeIds::Utf8> {}; // index names joined by '/'
+        struct Kind: Column<11, NScheme::NTypeIds::Uint8> {
+            using Type = TReplication::ETargetKind;
+            static constexpr Type Default = TReplication::ETargetKind::Table;
+        };
+        struct PartitionCount: Column<12, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
+
+        using TKey = TableKey<ReplicationId, Id>;
+        using TColumns = TableColumns<ReplicationId, Id, SrcPath, DstPath, SrcIdentity, State, TargetId, MissingCount, Issue,
+            NotReplicatedIndexes, Kind, PartitionCount>;
+    };
+
+    struct SchemaSync: Table<13> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Version: Column<2, NScheme::NTypeIds::Uint64> {}; // absent = unknown
+        struct LastRoundTime: Column<3, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct LastWalkTime: Column<4, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+        struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
+        struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+
+        using TKey = TableKey<ReplicationId>;
+        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId>;
+    };
+
+    struct ChecksumResults: Table<14> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct SourceStep: Column<3, NScheme::NTypeIds::Uint64> {};
+        struct SourceTxId: Column<4, NScheme::NTypeIds::Uint64> {};
+        // The attempt and the retained result expire independently.
+        struct Result: Column<5, NScheme::NTypeIds::String> {};
+        struct ReplicaChecksumTable: Column<6, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<ReplicationId, TargetId, SourceStep, SourceTxId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, SourceStep, SourceTxId, Result, ReplicaChecksumTable>;
+    };
+
     using TTables = SchemaTables<
         SysParams,
         Replications,
@@ -191,7 +269,12 @@ struct TControllerSchema: NIceDb::Schema {
         TxIds,
         Workers,
         SchemaBarrierWorkers,
-        IndexBuildWorkers
+        IndexBuildWorkers,
+        ProcessedSourceOffsets,
+        CompletedSplitMergeWorkers,
+        SchemaObjects,
+        SchemaSync,
+        ChecksumResults
     >;
 
 }; // TControllerSchema

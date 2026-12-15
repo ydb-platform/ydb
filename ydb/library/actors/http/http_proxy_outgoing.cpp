@@ -2,6 +2,8 @@
 #include "http_proxy_sock_impl.h"
 #include "http2.h"
 
+#include <ydb/library/actors/core/scheduler_cookie.h>
+
 #include <type_traits>
 
 #define YDB_LOG_THIS_FILE_COMPONENT HttpLog
@@ -22,10 +24,13 @@ public:
     SocketAddressType Address;
     TString Destination;
     TActorId RequestOwner;
+    ui64 RequestCookie = 0;
     THttpOutgoingRequestPtr Request;
     THttpIncomingResponsePtr Response;
     TInstant LastActivity;
     TDuration ConnectionTimeout = CONNECTION_TIMEOUT;
+    NActors::TSchedulerCookieHolder TimeoutCookie;
+    ui64 TimeoutGeneration = 0;
     bool AllowConnectionReuse = false;
     bool UseHttp2 = false;
     NActors::TPollerToken::TPtr PollerToken;
@@ -44,6 +49,7 @@ public:
         struct TPendingRequest {
             THttpOutgoingRequestPtr Request;
             TActorId RequestOwner;
+            ui64 RequestCookie = 0;
             uint32_t StreamId;
         };
         THashMap<uint32_t, TPendingRequest> PendingRequests;
@@ -75,17 +81,18 @@ public:
 
     void PassAway() override {
         if (IsAlive()) {
+            TimeoutCookie.Detach();
             if (H2) {
                 if (H2->Session && !H2->Error) {
                     H2->Session->SendGoaway();
                     FlushH2Output(); // best-effort, may fail silently
                 }
                 for (auto& [streamId, pending] : H2->PendingRequests) {
-                    Send(pending.RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(pending.Request, nullptr, "Connection closed"));
+                    Send(pending.RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(pending.Request, nullptr, "Connection closed"), 0, pending.RequestCookie);
                 }
                 H2->PendingRequests.clear();
                 for (auto& event : H2->RequestQueue) {
-                    Send(event->Sender, new TEvHttpProxy::TEvHttpIncomingResponse(event->Get()->Request, nullptr, "Connection closed"));
+                    Send(event->Sender, new TEvHttpProxy::TEvHttpIncomingResponse(event->Get()->Request, nullptr, "Connection closed"), 0, event->Cookie);
                 }
                 H2->RequestQueue.clear();
             }
@@ -137,7 +144,7 @@ public:
                     {"socketName", GetSocketName()});
                 auto dataChunk = std::make_unique<TEvHttpProxy::TEvHttpIncomingDataChunk>(Response);
                 dataChunk->SetEndOfData();
-                Send(RequestOwner, dataChunk.release());
+                Send(RequestOwner, dataChunk.release(), 0, RequestCookie);
             } else {
                 YDB_LOG_DEBUG("->",
                     {"socketName", GetSocketName()},
@@ -145,7 +152,7 @@ public:
                 YDB_LOG_TRACE("Response:\n",
                     {"socketName", GetSocketName()},
                     {"obfuscatedData", Response->GetObfuscatedData()});
-                Send(RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(Request, Response));
+                Send(RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(Request, Response), 0, RequestCookie);
                 RequestOwner = TActorId();
             }
             THolder<TEvHttpProxy::TEvReportSensors> sensors(BuildOutgoingRequestSensors(Request, Response));
@@ -161,6 +168,8 @@ public:
                 YDB_LOG_DEBUG("Connection available for reuse",
                     {"socketName", GetSocketName()});
                 ConnectionTimeout = CONNECTION_TIMEOUT;
+                LastActivity = NActors::TActivationContext::Now();
+                ScheduleTimeout(ConnectionTimeout);
                 Send(Owner, new TEvHttpProxy::TEvHttpOutgoingConnectionAvailable(SelfId(), Destination));
             }
         }
@@ -180,12 +189,12 @@ public:
             if (StreamState == EStreamState::Approved) {
                 auto dataChunk = std::make_unique<TEvHttpProxy::TEvHttpIncomingDataChunk>(Response);
                 dataChunk->Error = error ? error : "ConnectionClosed";
-                Send(RequestOwner, dataChunk.release());
+                Send(RequestOwner, dataChunk.release(), 0, RequestCookie);
             } else {
                 if (!error && Response && !Response->IsReady()) {
-                    Send(RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(Request, Response, "ConnectionClosed")); // connection closed prematurely
+                    Send(RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(Request, Response, "ConnectionClosed"), 0, RequestCookie); // connection closed prematurely
                 } else {
-                    Send(RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(Request, Response, error));
+                    Send(RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(Request, Response, error), 0, RequestCookie);
                 }
             }
             RequestOwner = TActorId();
@@ -216,6 +225,7 @@ protected:
         Destination = Request->GetDestination();
         Response = nullptr;
         RequestOwner = event->Sender;
+        RequestCookie = event->Cookie;
         if (event->Get()->Timeout) {
             ConnectionTimeout = event->Get()->Timeout;
         }
@@ -225,6 +235,11 @@ protected:
         StreamState = EStreamState::Unknown;
     }
 
+    void ScheduleTimeout(TDuration delay) {
+        TimeoutCookie.Reset(NActors::ISchedulerCookie::Make2Way());
+        Schedule(delay, new NActors::TEvents::TEvWakeup(++TimeoutGeneration), TimeoutCookie.Get());
+    }
+
     void PerformRequest() {
         TSocketImpl::SetHost(TString(Request->Host));
         Request->Timer.Reset();
@@ -232,7 +247,7 @@ protected:
             {"socketName", GetSocketName()},
             {"host", TSocketImpl::Host});
         Send(Owner, new TEvHttpProxy::TEvResolveHostRequest(TSocketImpl::Host));
-        Schedule(ConnectionTimeout, new NActors::TEvents::TEvWakeup());
+        ScheduleTimeout(ConnectionTimeout);
         LastActivity = NActors::TActivationContext::Now();
         TBase::Become(&TOutgoingConnectionActor::StateResolving);
     }
@@ -311,7 +326,7 @@ protected:
                             YDB_LOG_DEBUG("-> (incomplete)",
                                 {"socketName", GetSocketName()},
                                 {"responseDebugText", GetResponseDebugText()});
-                            Send(RequestOwner, new TEvHttpProxy::TEvHttpIncompleteIncomingResponse(Request, Response));
+                            Send(RequestOwner, new TEvHttpProxy::TEvHttpIncompleteIncomingResponse(Request, Response), 0, RequestCookie);
                             StreamState = EStreamState::Approved;
                             Response->SwitchToStreaming();
                         } else {
@@ -326,7 +341,7 @@ protected:
                             {"chunkLength", Response->ChunkLength});
                         auto dataChunk = std::make_unique<TEvHttpProxy::TEvHttpIncomingDataChunk>(Response);
                         dataChunk->SetData(Response->ExtractDataChunk());
-                        Send(RequestOwner, dataChunk.release());
+                        Send(RequestOwner, dataChunk.release(), 0, RequestCookie);
                         if (res == 0) {
                             // when we finish reading at the end of a chunk we could remove processed chunks to save memory and allocations very easily
                             Response->TruncateToHeaders();
@@ -427,7 +442,7 @@ protected:
 
         // Move the initial request to HTTP/2 flow
         if (Request) {
-            SendH2Request(std::move(Request), RequestOwner);
+            SendH2Request(std::move(Request), RequestOwner, RequestCookie);
             Request = nullptr;
             RequestOwner = {};
         }
@@ -479,7 +494,7 @@ protected:
             {"streamId", streamId},
             {"status", response->Status},
             {"message", response->Message});
-        Send(pending.RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(pending.Request, response));
+        Send(pending.RequestOwner, new TEvHttpProxy::TEvHttpIncomingResponse(pending.Request, response), 0, pending.RequestCookie);
 
         THolder<TEvHttpProxy::TEvReportSensors> sensors(BuildOutgoingRequestSensors(pending.Request, response));
         Send(Owner, sensors.Release());
@@ -487,7 +502,7 @@ protected:
         H2->PendingRequests.erase(it);
     }
 
-    void SendH2Request(THttpOutgoingRequestPtr request, TActorId requestOwner) {
+    void SendH2Request(THttpOutgoingRequestPtr request, TActorId requestOwner, ui64 requestCookie) {
         TString method, path, authority, scheme;
         TVector<std::pair<TString, TString>> headers;
         TString body;
@@ -504,6 +519,7 @@ protected:
         typename THttp2State::TPendingRequest pending;
         pending.Request = request;
         pending.RequestOwner = requestOwner;
+        pending.RequestCookie = requestCookie;
         pending.StreamId = streamId;
         H2->PendingRequests[streamId] = std::move(pending);
     }
@@ -662,7 +678,7 @@ protected:
 
     void HandleConnected(TEvHttpProxy::TEvHttpOutgoingRequest::TPtr& event) {
         InitiateRequest(event);
-        Schedule(ConnectionTimeout, new NActors::TEvents::TEvWakeup());
+        ScheduleTimeout(ConnectionTimeout);
         LastActivity = NActors::TActivationContext::Now();
         YDB_LOG_DEBUG("<-",
             {"socketName", GetSocketName()},
@@ -691,10 +707,17 @@ protected:
     void HandleFailed(TEvHttpProxy::TEvHttpOutgoingRequest::TPtr& event) {
         Request = std::move(event->Get()->Request);
         RequestOwner = event->Sender;
+        RequestCookie = event->Cookie;
         ReplyErrorAndPassAway("Failed");
     }
 
-    void HandleTimeout() {
+    void HandleTimeout(NActors::TEvents::TEvWakeup::TPtr& event) {
+        // Cancellation cannot retract a wakeup that has already reached the mailbox.
+        if (event->Get()->Tag != TimeoutGeneration || !IsAlive()) {
+            return;
+        }
+        TimeoutCookie.Detach();
+
         TDuration inactivityTime = NActors::TActivationContext::Now() - LastActivity;
         if (inactivityTime >= ConnectionTimeout) {
             if (H2) {
@@ -714,21 +737,21 @@ protected:
                 PassAway();
             }
         } else {
-            Schedule(Min(ConnectionTimeout - inactivityTime, TDuration::MilliSeconds(100)), new NActors::TEvents::TEvWakeup());
+            ScheduleTimeout(Min(ConnectionTimeout - inactivityTime, TDuration::MilliSeconds(100)));
         }
     }
 
     STATEFN(StateResolving) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvHttpProxy::TEvResolveHostResponse, HandleResolving);
-            cFunc(NActors::TEvents::TEvWakeup::EventType, HandleTimeout);
+            hFunc(NActors::TEvents::TEvWakeup, HandleTimeout);
         }
     }
 
     STATEFN(StateConnecting) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NActors::TEvPollerReady, HandleConnecting);
-            cFunc(NActors::TEvents::TEvWakeup::EventType, HandleTimeout);
+            hFunc(NActors::TEvents::TEvWakeup, HandleTimeout);
             hFunc(NActors::TEvPollerRegisterResult, HandleConnecting);
         }
     }
@@ -736,7 +759,7 @@ protected:
     STATEFN(StateConnected) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NActors::TEvPollerReady, HandleConnected);
-            cFunc(NActors::TEvents::TEvWakeup::EventType, HandleTimeout);
+            hFunc(NActors::TEvents::TEvWakeup, HandleTimeout);
             hFunc(TEvHttpProxy::TEvHttpOutgoingRequest, HandleConnected);
             cFunc(NActors::TEvents::TEvPoison::EventType, PassAway);
         }
@@ -763,7 +786,7 @@ protected:
 
     void HandleConnectedHttp2(TEvHttpProxy::TEvHttpOutgoingRequest::TPtr& event) {
         LastActivity = NActors::TActivationContext::Now();
-        SendH2Request(std::move(event->Get()->Request), event->Sender);
+        SendH2Request(std::move(event->Get()->Request), event->Sender, event->Cookie);
         if (!FlushH2Output()) {
             PassAway();
         }
@@ -772,7 +795,7 @@ protected:
     STATEFN(StateConnectedHttp2) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NActors::TEvPollerReady, HandleConnectedHttp2);
-            cFunc(NActors::TEvents::TEvWakeup::EventType, HandleTimeout);
+            hFunc(NActors::TEvents::TEvWakeup, HandleTimeout);
             hFunc(TEvHttpProxy::TEvHttpOutgoingRequest, HandleConnectedHttp2);
             cFunc(NActors::TEvents::TEvPoison::EventType, PassAway);
         }

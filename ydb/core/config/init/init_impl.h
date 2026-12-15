@@ -446,6 +446,20 @@ struct TCommonAppOptions {
             .RequiredArgument("ADDR").StoreResult(&NodeAddress);
         opts.AddLongOption("bridge-pile-name", "pile name for bridged mode")
             .RequiredArgument("PILE").StoreResult(&BridgePileName);
+        // The configs dispatcher replays the startup arguments when rebuilding its candidate configuration.
+        // Only the server command acts on these options.
+        opts.AddLongOption("bridge-failover-pile", "Disconnect this primary pile once at startup after it has been stopped or fenced")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-new-primary", "Make this synchronized pile the new primary by starting a node in it")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-expected-generation",
+            "Latest committed bridge cluster-state generation. Independently verify the generation and that the new "
+            "primary was SYNCHRONIZED in that state before attempting failover. The starting pile's local state can be stale")
+            .RequiredArgument("GENERATION");
+        opts.AddLongOption("bridge-failover-attempt-file",
+            "Unused absolute path in a trusted directory on persistent local storage. The server creates this file "
+            "before attempting startup failover. Keep the file and remove the startup failover options after the attempt")
+            .RequiredArgument("PATH");
         opts.AddLongOption("node-host", "hostname for dynamic node")
             .RequiredArgument("NAME").StoreResult(&NodeHost);
         opts.AddLongOption("node-resolve-host", "resolve hostname for dynamic node")
@@ -1167,9 +1181,9 @@ ui32 NextValidKind(ui32 kind);
 bool HasCorrespondingManagedKind(ui32 kind, const NKikimrConfig::TAppConfig& appConfig);
 NClient::TKikimr GetKikimr(const TGrpcSslSettings& cf, const TString& addr, const IEnv& env);
 NKikimrConfig::TAppConfig GetYamlConfigFromResult(const IConfigurationResult& result, const TMap<TString, TString>& labels);
-TMaybe<NKikimrConfig::TAppConfig> GetActualDynConfig(
+NKikimrConfig::TAppConfig GetActualDynConfig(
     const NKikimrConfig::TAppConfig& yamlConfig,
-    const TMaybe<NKikimrConfig::TAppConfig>& regularConfig,
+    const NKikimrConfig::TAppConfig& regularConfig,
     IConfigUpdateTracer& ConfigUpdateTracer);
 void UpdateConfigUpdateTracer(
     IConfigUpdateTracer& ConfigUpdateTracer);
@@ -1213,6 +1227,9 @@ public:
 
     void ValidateOptions(const NLastGetopt::TOpts& opts, const NLastGetopt::TOptsParseResult& parseResult) override {
         MbusAppOptions.ValidateCliOptions(opts, parseResult);
+        if (parseResult.Has("bridge-failover-pile") && !CommonAppOptions.IsStaticNode()) {
+            throw TMisuseException() << "Startup bridge failover requires a static storage node";
+        }
     }
 
     void Parse(const TVector<TString>& freeArgs, NYamlConfig::IConfigSwissKnife* csk) override {
@@ -1620,10 +1637,21 @@ public:
         }
 
         NKikimrConfig::TAppConfig yamlConfig = GetYamlConfigFromResult(*result, Labels);
-        NYamlConfig::ReplaceUnmanagedKinds(result->GetConfig(), yamlConfig);
+        const auto nodesOverride = NYamlConfig::ReplaceUnmanagedKinds(result->GetConfig(), yamlConfig, AppConfig);
 
         InitDebug.OldConfig.CopyFrom(result->GetConfig());
         ApplyActualDynConfigFromYaml(yamlConfig, result->GetConfig());
+        using EUpdateKind = TConfigItemInfo::EUpdateKind;
+        switch (nodesOverride) {
+            case NYamlConfig::ENameserviceNodesOverride::Yaml:
+                ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::NameserviceConfigItem, EUpdateKind::NameserviceNodesFromConsoleYaml);
+                break;
+            case NYamlConfig::ENameserviceNodesOverride::NodeRegistration:
+                ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::NameserviceConfigItem, EUpdateKind::NameserviceNodesFromNodeRegistration);
+                break;
+            case NYamlConfig::ENameserviceNodesOverride::None:
+                break;
+        }
     }
 
     void RegisterCliOptions(NLastGetopt::TOpts& opts) override {
@@ -1783,15 +1811,12 @@ public:
         }
     }
 
-    bool ApplyActualDynConfigFromYaml(const NKikimrConfig::TAppConfig& yamlConfig, const TMaybe<NKikimrConfig::TAppConfig>& regularConfigOpt) {
+    void ApplyActualDynConfigFromYaml(const NKikimrConfig::TAppConfig& yamlConfig, const NKikimrConfig::TAppConfig& regularConfig) {
         InitDebug.YamlConfig.CopyFrom(yamlConfig);
-        auto appConfig = GetActualDynConfig(yamlConfig, regularConfigOpt, ConfigUpdateTracer);
-        if (!appConfig) {
-            return false;
-        }
-        Logger.Out() << "Successfully applied dynamic config from YAML" << Endl;
-        ApplyConfigForNode(*appConfig);
-        return true;
+        auto appConfig = GetActualDynConfig(yamlConfig, regularConfig, ConfigUpdateTracer);
+        Logger.Out() << "Successfully applied dynamic config from "
+            << (yamlConfig.GetYamlConfigEnabled() ? "YAML" : "Console protobuf") << Endl;
+        ApplyConfigForNode(appConfig);
     }
 
     void InitConfigFromSeedNodesDynamic() {

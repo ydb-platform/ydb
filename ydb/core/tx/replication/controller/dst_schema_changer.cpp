@@ -29,10 +29,15 @@ namespace {
 
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
+bool IsSupportedCodec(NKikimrSchemeOp::EColumnCodec codec) {
+    return codec == NKikimrSchemeOp::ColumnCodecPlain
+        || codec == NKikimrSchemeOp::ColumnCodecLZ4
+        || codec == NKikimrSchemeOp::ColumnCodecZSTD;
+}
+
 bool HasSupportedFamilySettings(const NKikimrSchemeOp::TFamilyDescription& family) {
     if (family.HasColumnCodec()) {
-        const auto codec = family.GetColumnCodec();
-        if (codec != NKikimrSchemeOp::ColumnCodecPlain && codec != NKikimrSchemeOp::ColumnCodecLZ4) {
+        if (!IsSupportedCodec(family.GetColumnCodec())) {
             return false;
         }
     } else if (family.GetCodec() > 1) {
@@ -155,6 +160,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             .Media = desired.GetMedia(),
             .Compression = desired.GetCompression(),
             .CacheMode = desired.GetCacheMode(),
+            .CompressionLevel = desired.GetCompression() == TFamily::COMPRESSION_ZSTD
+                ? std::make_optional(desired.GetCompressionLevel())
+                : std::nullopt,
         };
         const auto actualSettings = TFamilySettings::FromProto(actual);
         if (actual && expectedSettings == actualSettings) {
@@ -172,8 +180,25 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         if (!actual || actualSettings.Compression != expectedSettings.Compression) {
-            changed->SetColumnCodec(desired.GetCompression() == TFamily::COMPRESSION_LZ4
-                ? NKikimrSchemeOp::ColumnCodecLZ4 : NKikimrSchemeOp::ColumnCodecPlain);
+            switch (desired.GetCompression()) {
+                case TFamily::COMPRESSION_OFF:
+                    changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
+                    break;
+                case TFamily::COMPRESSION_LZ4:
+                    changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+                    break;
+                case TFamily::COMPRESSION_ZSTD:
+                    changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
+                    break;
+                default:
+                    error = TStringBuilder() << "unsupported compression for column family '"
+                        << desired.GetName() << "'";
+                    return false;
+            }
+        }
+
+        if (const auto level = expectedSettings.CompressionLevel; level && level != actualSettings.CompressionLevel) {
+            changed->SetColumnCodecLevel(*level);
         }
 
         if (!actual || actualSettings.CacheMode != expectedSettings.CacheMode) {
@@ -333,6 +358,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     bool CheckAndBuildIndexes(const NKikimrSchemeOp::TTableDescription& current,
             const TString& path, TString& error)
     {
+        NotReplicatedIndexes.clear();
         THashMap<TString, const NKikimrReplication::TSchemaChange::TIndex*> desired;
         for (const auto& index : DesiredSchema.GetIndexes().GetItems()) {
             if (!desired.emplace(index.GetName(), &index).second) {
@@ -390,6 +416,8 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
                 return false;
             }
+
+            NotReplicatedIndexes.push_back(name);
         }
 
         if (added) {
@@ -541,9 +569,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 TStringBuilder() << "destination schema differs after the DDL transaction completed: " << error);
         }
 
-        if (RequireTargetFlush && HasTableChanges()) {
+        if (StopBeforeTableChange && HasTableChanges()) {
             auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
-            result->RequiresTargetFlush = true;
+            result->StoppedBeforeTableChange = true;
             Send(Parent, result.Release());
             return PassAway();
         }
@@ -651,7 +679,10 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void Success() {
-        Send(Parent, new TEvPrivate::TEvSchemaChangeDstAlterResult(ReplicationId, TargetId, TxId));
+        auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
+        result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
+        Sort(result->NotReplicatedIndexes);
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -695,7 +726,7 @@ public:
         , DesiredSchema(desiredSchema)
         , LogPrefix(CreateActorLogPrefix("SchemaChangeDstAlterer", ReplicationId, TargetId))
         , TxId(settings.TxId)
-        , RequireTargetFlush(settings.RequireTargetFlush)
+        , StopBeforeTableChange(settings.StopBeforeTableChange)
         , GlobalConsistency(settings.GlobalConsistency)
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
@@ -731,7 +762,7 @@ private:
 
     ui64 TxId = 0;
     ui64 AllocatedTxId = 0;
-    const bool RequireTargetFlush;
+    const bool StopBeforeTableChange;
     const bool GlobalConsistency;
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
@@ -739,6 +770,7 @@ private:
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;
+    TVector<TString> NotReplicatedIndexes;
     TActorId PipeCache;
     NKikimrSchemeOp::TModifyScheme Alter;
     static constexpr auto RetryInterval = TDuration::Seconds(10);

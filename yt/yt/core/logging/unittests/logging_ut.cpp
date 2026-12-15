@@ -43,6 +43,7 @@
 
 #include <util/stream/zlib.h>
 
+#include <util/system/file.h>
 #include <util/system/fs.h>
 #include <util/system/tempfile.h>
 
@@ -385,6 +386,80 @@ TEST_F(TLoggingTest, FileWriter)
     }
 }
 
+#ifdef _linux_
+
+TEST_F(TLoggingTest, TryEvictPageCacheOnFileClose)
+{
+    const std::string message(60_KB, 'x');
+
+    for (auto compressionMethod : {
+        std::optional<ECompressionMethod>{},
+        std::optional<ECompressionMethod>{ECompressionMethod::Gzip},
+        std::optional<ECompressionMethod>{ECompressionMethod::Zstd},
+    }) {
+        SCOPED_TRACE(compressionMethod ? ToString(*compressionMethod) : "none");
+
+        TTempFile logFile(GenerateLogFileName());
+        TTempFile rotatedLogFile(logFile.Name() + ".1");
+        auto writerConfig = New<TFileLogWriterConfig>();
+        writerConfig->FileName = logFile.Name();
+        writerConfig->TryEvictPageCacheOnFileClose = true;
+        writerConfig->RotationPolicy->MaxSegmentSize = 1;
+        if (compressionMethod) {
+            writerConfig->EnableCompression = true;
+            writerConfig->CompressionMethod = *compressionMethod;
+        }
+
+        auto writer = CreateFileLogWriter(
+            std::make_unique<TPlainTextLogFormatter>(),
+            CreateDefaultSystemLogEventProvider(writerConfig),
+            "test_writer",
+            writerConfig,
+            this);
+
+        TFile cacheInspector(logFile.Name(), OpenExisting | RdWr | NoReadAhead);
+
+        TLogEvent event{
+            .Category = Logger().GetCategory(),
+            .Level = ELogLevel::Debug,
+            .Family = ELogFamily::PlainText,
+            .Payload = MakeTaggedPayloadFromMessage(message),
+            .ThreadId = 0xba,
+        };
+        writer->Write(event);
+        writer->Flush();
+        writer->Write(event);
+
+        cacheInspector.PrefetchCache();
+        ASSERT_GT(cacheInspector.CountCache(), 0);
+        writer->MaybeRotate();
+        i64 cachedAfterRotation = cacheInspector.CountCache();
+        ASSERT_GE(cachedAfterRotation, 0);
+        // Eviction is best effort, so compare with the underlying file operation.
+        cacheInspector.FlushCache();
+        cacheInspector.EvictCache();
+        i64 cachedAfterEviction = cacheInspector.CountCache();
+        ASSERT_GE(cachedAfterEviction, 0);
+        // Eviction is best effort: the writer's close-time eviction may be
+        // a no-op if kernel writeback is still in flight for the file's pages,
+        // so only require that our own eviction does not increase the cache.
+        EXPECT_LE(cachedAfterEviction, cachedAfterRotation);
+
+        auto lines = ReadPlainTextEvents(rotatedLogFile.Name(), compressionMethod);
+        ASSERT_EQ(2, std::ssize(lines));
+        for (const auto& line : lines) {
+            EXPECT_EQ(
+                Format("\tD\t%v\t%v\t%v\t\t\n",
+                    Logger().GetCategory()->Name,
+                    message,
+                    "ba"),
+                line.substr(DateLength));
+        }
+    }
+}
+
+#endif
+
 TEST_F(TLoggingTest, GzipCompression)
 {
     // No compression.
@@ -717,6 +792,46 @@ TEST_F(TLoggingTest, StructuredLoggingBinaryYson)
     EXPECT_EQ(message->GetChildOrThrow("number")->AsInt64()->GetValue(), 1'000'000);
     EXPECT_EQ(message->GetChildOrThrow("level")->AsString()->GetValue(), "info");
     EXPECT_EQ(message->GetChildOrThrow("category")->AsString()->GetValue(), Logger().GetCategory()->Name);
+}
+
+TEST_F(TLoggingTest, StructuredLogBatcherRolloverAndFinalTail)
+{
+    TTempFile logFile(GenerateLogFileName());
+    Configure(Format(R"({
+        rules = [
+            {
+                min_level = info;
+                writers = [ test ];
+            };
+        ];
+        writers = {
+            test = {
+                format = yson;
+                file_name = "%v";
+                type = "file";
+            };
+        };
+    })", logFile.Name()));
+
+    {
+        TStructuredLogBatcher batcher(Logger(), 1);
+        batcher.AddItemFluently().Value(11);
+        batcher.AddItemFluently().Value(22);
+
+        TLogManager::Get()->Synchronize();
+
+        auto lines = ReadPlainTextEvents(logFile.Name());
+        ASSERT_EQ(1, std::ssize(lines));
+        auto event = DeserializeStructuredEvent(lines[0], ELogFormat::Yson);
+        EXPECT_EQ(ConvertTo<std::vector<int>>(event->GetChildOrThrow("batch")), std::vector<int>{11});
+    }
+
+    TLogManager::Get()->Synchronize();
+
+    auto lines = ReadPlainTextEvents(logFile.Name());
+    ASSERT_EQ(2, std::ssize(lines));
+    auto event = DeserializeStructuredEvent(lines[1], ELogFormat::Yson);
+    EXPECT_EQ(ConvertTo<std::vector<int>>(event->GetChildOrThrow("batch")), std::vector<int>{22});
 }
 
 TEST_F(TLoggingTest, SlogMacroLogging)

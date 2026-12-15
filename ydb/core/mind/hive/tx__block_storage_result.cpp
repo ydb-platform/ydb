@@ -42,7 +42,7 @@ public:
                             {"tabletId", tablet->Id});
                     }
                     for (TFollowerTabletInfo& follower : tablet->Followers) {
-                        follower.InitiateStop(SideEffects);
+                        follower.InitiateStop(SideEffects, EHiveEventReason::Deleting);
                     }
                     SideEffects.Send(Self->SelfId(), new TEvHive::TEvInitiateDeleteStorage(tablet->Id));
                 } else {
@@ -64,6 +64,10 @@ public:
                     } else if (tablet->IsBootingSuppressed()) {
                         // Use best effort to kill currently running tablet
                         SideEffects.Register(CreateTabletKiller(TabletId, /* nodeId */ 0, tablet->KnownGeneration));
+                        // Externally booted tablets might not be sending restart notifications, so the best way to do it is here
+                        // just like we do in TTxReassignGroups for Async requests.
+                        // BlockStorage result at least tells us that the older tablet can't write anymore and should be restarted shortly (unless it's stopped).
+                        tablet->NotifyOnRestart("external restart", SideEffects);
                     } else {
                         Self->Execute(Self->CreateForceRestartTablet(tablet->GetFullTabletId()));
                     }

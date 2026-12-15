@@ -338,7 +338,7 @@ size_t WriteYson(char* buffer, const TUnversionedValue& unversionedValue)
 {
     // TODO(psushin): get rid of output stream.
     TMemoryOutput output(buffer, GetYsonSize(unversionedValue));
-    TYsonWriter writer(&output, EYsonFormat::Binary);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
     switch (unversionedValue.Type) {
         case EValueType::Int64:
             writer.OnInt64Scalar(unversionedValue.Data.Int64);
@@ -366,6 +366,7 @@ size_t WriteYson(char* buffer, const TUnversionedValue& unversionedValue)
         default:
             YT_ABORT();
     }
+    writer.Flush();
     return output.Buf() - buffer;
 }
 

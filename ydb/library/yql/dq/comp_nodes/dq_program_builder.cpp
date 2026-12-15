@@ -139,17 +139,6 @@ TRuntimeNode TDqProgramBuilder::AsTuple(TArrayRef<const ui32> nums) {
     return NewTuple(tupleNodes);
 }
 
-TRuntimeNode TDqProgramBuilder::HashJoinSettingsTuple(const TBlockHashJoinSettings& settings) {
-    TRuntimeNode::TList nodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
-    if (!settings.EqualNullsKeys.empty() || settings.Any != EAnyJoinSettings::None) {
-        nodes.push_back(AsTuple(settings.EqualNullsKeys));
-    }
-    if (settings.Any != EAnyJoinSettings::None) {
-        nodes.push_back(NewDataLiteral(static_cast<ui32>(settings.Any)));
-    }
-    return NewTuple(nodes);
-}
-
 TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forceOptional) {
     std::vector<TType*> columns;
     if (UnwrapBlockTypes(GetWideComponents(input.GetStaticType()), columns)) {
@@ -160,9 +149,25 @@ TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forc
     TRuntimeNode::TList args;
     args.reserve(columns.size());
     for (TType* column : columns) {
-        args.push_back(Arg(forceOptional && !column->IsOptional() ? NewOptionalType(column) : column));
+        args.push_back(Arg(forceOptional && !column->IsOptional() && !column->IsNull() ? NewOptionalType(column) : column));
     }
     return args;
+}
+
+TRuntimeNode TDqProgramBuilder::MakeHashJoinSettings(const TBlockHashJoinSettings& settings) {
+    TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
+    const bool hasAny = settings.Any != EAnyJoinSettings::None;
+    if (!settings.EqualNullsKeys.empty() || settings.Mark || hasAny) {
+        settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
+    }
+    if (settings.Mark || hasAny) {
+        settingsNodes.push_back(NewDataLiteral<bool>(settings.Mark));
+        settingsNodes.push_back(AsTuple(settings.MarkKeys));
+    }
+    if (hasAny) {
+        settingsNodes.push_back(NewDataLiteral(static_cast<ui32>(settings.Any)));
+    }
+    return NewTuple(settingsNodes);
 }
 
 void TDqProgramBuilder::AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput,
@@ -217,7 +222,7 @@ TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntim
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
-    callableBuilder.Add(HashJoinSettingsTuple(settings));
+    callableBuilder.Add(MakeHashJoinSettings(settings));
     AddJoinFilters(callableBuilder, leftStream, rightStream, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);
@@ -243,7 +248,7 @@ TRuntimeNode TDqProgramBuilder::DqScalarHashJoin(TRuntimeNode leftFlow, TRuntime
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
-    callableBuilder.Add(HashJoinSettingsTuple(settings));
+    callableBuilder.Add(MakeHashJoinSettings(settings));
     AddJoinFilters(callableBuilder, leftFlow, rightFlow, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);

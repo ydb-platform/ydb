@@ -5,6 +5,8 @@
 #include "blobstorage_synclogdata.h"
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 
+#include <optional>
+
 namespace NKikimr {
     namespace NSyncLog {
 
@@ -50,7 +52,8 @@ namespace NKikimr {
                                     ui64 syncedLsn, // lsn our peer VDisk synced to
                                     ui64 dbBirthLsn,// our db birth lsn
                                     const NSyncLog::TLogEssence *e,
-                                    std::function<TString()> reportInternals);
+                                    std::function<TString()> reportInternals,
+                                    std::optional<ui64> confirmedLsnForReadAfter = std::nullopt);
 
         ////////////////////////////////////////////////////////////////////////////
         // CreateSyncLogReaderActor

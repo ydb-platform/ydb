@@ -138,6 +138,7 @@ message TPersQueuePartitionRequest {
         optional string Owner = 1 [default = "default"];
         optional bool Force = 2 [ default = true];
         optional bool RegisterIfNotExists = 3 [default = true];
+        optional int64 QuotaWaitTimeMs = 4;
     }
 
     message TCmdReserveBytes {
@@ -515,6 +516,8 @@ message TPersQueuePartitionResponse {
         // Proxies use it for first-commit distributed commits when the partition has parents (split).
         optional bool ClientHasAnyCommits = 9;
         optional string CommittedMetadata = 10;
+        // Earliest offset retained by the partition.
+        optional uint64 StartOffset = 11;
     }
 
     message TCmdGetOwnershipResult {
@@ -560,4 +563,6 @@ message TPersQueuePartitionResponse {
     optional TCmdAbortDeferredStagingResult CmdAbortDeferredStagingResult = 11;
 
     optional uint64 Cookie = 6;
+    // Close the client session on this error instead of retrying inside the proxy.
+    optional bool CloseSession = 13 [default = false];
 }

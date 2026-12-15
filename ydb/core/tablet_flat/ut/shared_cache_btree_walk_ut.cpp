@@ -53,6 +53,10 @@ namespace {
             return 0;
         }
 
+        ui64 GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(TPageCollectionStub);
+        }
+
         TPageLocation GetLocation(ui32) const override {
             return {};
         }

@@ -265,6 +265,17 @@ TDataReceivedEvent::TDataReceivedEvent(std::vector<TMessage> messages, std::vect
     }
 }
 
+uint64_t TDataReceivedEvent::GetLogicalMessagesCount() const {
+    if (CompressedMessages.empty()) {
+        return Messages.size();
+    }
+    uint64_t count = 0;
+    for (const auto& [from, to] : OffsetRanges) { // every message added its count to exactly one range
+        count += to - from;
+    }
+    return count;
+}
+
 void TDataReceivedEvent::Commit() {
     if (ReadInTransaction) {
         ythrow yexception() << "Offsets cannot be commited explicitly when reading in a transaction";
@@ -317,9 +328,17 @@ void TPrintable<TCommitOffsetAcknowledgementEvent>::DebugString(TStringBuilder& 
 
 TStartPartitionSessionEvent::TStartPartitionSessionEvent(TPartitionSession::TPtr partitionSession, uint64_t committedOffset,
                                                          uint64_t endOffset)
+    : TStartPartitionSessionEvent(std::move(partitionSession), committedOffset, committedOffset, endOffset, std::nullopt) {
+}
+
+TStartPartitionSessionEvent::TStartPartitionSessionEvent(TPartitionSession::TPtr partitionSession, uint64_t committedOffset,
+                                                         uint64_t readOffset, uint64_t endOffset,
+                                                         std::optional<uint64_t> retainedStartOffset)
     : TPartitionSessionAccessor(std::move(partitionSession))
     , CommittedOffset(committedOffset)
-    , EndOffset(endOffset) {
+    , ReadOffset(readOffset)
+    , EndOffset(endOffset)
+    , RetainedStartOffset(retainedStartOffset) {
 }
 
 void TStartPartitionSessionEvent::Confirm(std::optional<uint64_t> readOffset, std::optional<uint64_t> commitOffset, std::optional<uint64_t> maxOffset) {

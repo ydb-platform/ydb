@@ -79,9 +79,31 @@ namespace NPageCollection {
             return Meta.GetLocation(pageId);
         }
 
+        std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            return Meta.GetPageOffsetAndType(pageId);
+        }
+
+        TPageLocation CompleteLocation(
+            ui32 pageId,
+            NTable::NPage::TPageOffset offset,
+            NTable::NPage::EPage type) const override
+        {
+            return Meta.CompleteLocation(pageId, offset, type);
+        }
+
         size_t BackingSize() const noexcept override
         {
             return Meta.BackingSize();
+        }
+
+        ui64 GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(TPageCollection) - sizeof(TMeta) + Meta.GetMemoryUsage();
+        }
+
+        const TSharedData& GetMetadataBuffer() const noexcept override {
+            return Meta.Raw;
         }
 
         bool SkipBTreeIndexV1Shadow() const noexcept override
@@ -126,6 +148,18 @@ namespace NPageCollection {
                 pageId, info.Size,
                 static_cast<NTable::NPage::EPage>(info.Type),
                 Meta.GetPageChecksum(pageId));
+        }
+
+        std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            Y_ENSURE(
+                pageId < Meta.TotalPages(),
+                "Requested page " << pageId << " out of " << Meta.TotalPages() << " total pages");
+            return {
+                NTable::NPage::TPageOffset::FromPageIndex(pageId),
+                static_cast<NTable::NPage::EPage>(Meta.GetPageType(pageId)),
+            };
         }
     };
 }

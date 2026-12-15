@@ -1,6 +1,7 @@
 #include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/protos/schemeshard_config.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet_flat/util_fmt_cell.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -310,7 +311,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
 
         TTestEnvOptions opts;
         opts.EnableBackgroundCompaction(false);
-        opts.EnableTablePgTypes(true);
+        opts.EnableTablePgTypes(true).DisablePgCompatibility(false);
         opts.DataShardStatsReportIntervalSeconds(1);
 
         TTestEnv env(runtime, opts);
@@ -717,6 +718,94 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
                                {NLs::PartitionKeys({""})});
 
         }, true);
+    }
+
+    Y_UNIT_TEST(MergeBySizeDisabledByIcbControl) {
+        NDataShard::gDbStatsDataSizeResolution = 1;
+        NDataShard::gDbStatsRowCountResolution = 1;
+
+        TTestBasicRuntime runtime;
+
+        TTestEnvOptions opts;
+        opts.EnableBackgroundCompaction(false);
+        opts.DataShardStatsReportIntervalSeconds(0);
+        TTestEnv env(runtime, opts);
+
+        ui64 txId = 100;
+
+        // Two partitions with an explicit policy (MinPartitionsCount + SizeToSplit):
+        // the case where merge-by-size is enabled by table config alone.
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+                        Name: "Table"
+                        Columns { Name: "key"       Type: "Utf8"}
+                        KeyColumnNames: ["key"]
+                        SplitBoundary { KeyPrefix { Tuple { Optional { Text: "A" } }}}
+                        PartitionConfig {
+                            PartitioningPolicy {
+                                MinPartitionsCount: 1
+                                SizeToSplit: 100500
+                            }
+                        }
+                        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({"A", ""})});
+
+        // Disable merge-by-size cluster-wide via the ICB control.
+        TControlBoard::SetValue(0, runtime.GetAppData().Icb->SchemeShardControls.MergeBySizeEnabled);
+
+        // Let stats from both distinct shards through and give schemeshard time to react.
+        // A merge needs stats from both neighbours (TryAddShardToMerge rejects a
+        // shard without stats), and blocked events are dropped when the blocker
+        // leaves scope. Waiting for two events is not enough: with a zero report
+        // interval both may come from the same shard, in which case only one
+        // shard's stats reach schemeshard while the control is off and the
+        // "no merge" check below would pass vacuously. Collect the sender
+        // datashard ids and unblock everything only after both are seen.
+        {
+            TBlockEvents<TEvDataShard::TEvPeriodicTableStats> statsBlocker(runtime);
+            THashSet<ui64> seenShards;
+            runtime.WaitFor("stats from both shards", [&]{
+                for (const auto& ev : statsBlocker) {
+                    seenShards.insert(ev->Get()->Record.GetDatashardId());
+                }
+                return seenShards.size() >= 2;
+            });
+            statsBlocker.Unblock();
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+
+        // No merge must have happened while the control is off.
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({"A", ""})});
+
+        // Re-enable merge-by-size; the next stats wave must merge both shards into one.
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->SchemeShardControls.MergeBySizeEnabled);
+
+        TVector<ui64> shards;
+        auto shardCollector = [&shards](const NKikimrScheme::TEvDescribeSchemeResult& record) {
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusSuccess);
+            const auto& partitions = record.GetPathDescription().GetTablePartitions();
+            shards.clear();
+            shards.reserve(partitions.size());
+            for (const auto& partition : partitions) {
+                shards.emplace_back(partition.GetDatashardId());
+            }
+        };
+
+        while (true) {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true), {shardCollector});
+            if (shards.size() > 1) {
+                // If a merge happens, old shards are deleted and replaced with a new one.
+                env.TestWaitTabletDeletion(runtime, shards);
+            } else {
+                break;
+            }
+        }
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({""})});
     }
 
     void TryMergeWithInflyLimit(TTestActorRuntime &runtime, TTestEnv &env, const ui64 mergeNum, const ui64 remainMergeNum, const ui64 acceptedMergeNum, ui64 &txId) {
@@ -1235,6 +1324,8 @@ enum class ESendDuplicateTableStatsStrategy {
 struct TLoadAndSplitSimulator {
     std::map<ui32, NKikimrTabletBase::TMetrics> MetricsPatchByFollowerIdPeriodic;
     std::map<ui32, NKikimrTabletBase::TMetrics> MetricsPatchByFollowerIdStats;
+    std::map<ui32, NKikimrTableStats::TTableStats> TableStatsPatchByFollowerIdPeriodic;
+    std::map<ui32, NKikimrTableStats::TTableStats> TableStatsPatchByFollowerIdStats;
     NKikimrTableStats::THistogram KeyAccessHistogramPatch;
     ui64 TableLocalPathId;
     ui64 TableOwnerId;
@@ -1286,13 +1377,21 @@ struct TLoadAndSplitSimulator {
     {
         for (const auto& [followerId, targetCpuLoad] : targetCpuLoadByFollowerIdPeriodic) {
             MetricsPatchByFollowerIdPeriodic[followerId].SetCPU(CpuLoadMicroseconds(targetCpuLoad));
+            TableStatsPatchByFollowerIdPeriodic[followerId].SetCPUWithKeys(CpuLoadMicroseconds(targetCpuLoad));
+            TableStatsPatchByFollowerIdPeriodic[followerId].SetCPUWithoutKeys(0);
         }
 
         for (const auto& [followerId, targetCpuLoad] : targetCpuLoadByFollowerIdStats) {
             if (targetCpuLoad >= 0) {
                 MetricsPatchByFollowerIdStats[followerId].SetCPU(CpuLoadMicroseconds(targetCpuLoad));
+                TableStatsPatchByFollowerIdStats[followerId].SetCPUWithKeys(CpuLoadMicroseconds(targetCpuLoad));
+                TableStatsPatchByFollowerIdStats[followerId].SetCPUWithoutKeys(0);
             } else {
                 MetricsPatchByFollowerIdStats[followerId].ClearCPU();
+                // Ensure a matching (empty) entry exists so that TableStatsPatchByFollowerIdStats.find()
+                // below succeeds instead of pointing at end().
+                TableStatsPatchByFollowerIdStats[followerId].ClearCPUWithKeys();
+                TableStatsPatchByFollowerIdStats[followerId].ClearCPUWithoutKeys();
             }
         }
 
@@ -1334,6 +1433,16 @@ struct TLoadAndSplitSimulator {
                     << Endl;
             }
         }
+    }
+
+    void SetCpuWithKeys(ui32 followerId, ui32 cpuWithKeysPercent) {
+        const ui64 cpuWithKeys = CpuLoadMicroseconds(cpuWithKeysPercent);
+        const ui64 totalCpu = MetricsPatchByFollowerIdPeriodic.at(followerId).GetCPU();
+        Y_ENSURE(totalCpu >= cpuWithKeys);
+        TableStatsPatchByFollowerIdPeriodic[followerId].SetCPUWithKeys(cpuWithKeys);
+        TableStatsPatchByFollowerIdPeriodic[followerId].SetCPUWithoutKeys(totalCpu - cpuWithKeys);
+        TableStatsPatchByFollowerIdStats[followerId].SetCPUWithKeys(cpuWithKeys);
+        TableStatsPatchByFollowerIdStats[followerId].SetCPUWithoutKeys(totalCpu - cpuWithKeys);
     }
 
     /**
@@ -1439,10 +1548,12 @@ struct TLoadAndSplitSimulator {
                     }
 
                     const auto itTargetCpuForFollower = MetricsPatchByFollowerIdPeriodic.find(msg->Record.GetFollowerId());
+                    const auto itTableStatsForFollower = TableStatsPatchByFollowerIdPeriodic.find(msg->Record.GetFollowerId());
 
                     if (itTargetCpuForFollower != MetricsPatchByFollowerIdPeriodic.end()) {
                         const auto prevCPU = msg->Record.GetTabletMetrics().GetCPU();
                         msg->Record.MutableTabletMetrics()->MergeFrom(itTargetCpuForFollower->second);
+                        msg->Record.MutableTableStats()->MergeFrom(itTableStatsForFollower->second);
                         const auto newCPU = msg->Record.GetTabletMetrics().GetCPU();
 
                         Cerr << "TEST TLoadAndSplitSimulator for table id " << TableLocalPathId
@@ -1504,9 +1615,11 @@ struct TLoadAndSplitSimulator {
                     }
 
                     const auto itTargetCpuForFollower = MetricsPatchByFollowerIdStats.find(msg->Record.GetFollowerId());
+                    const auto itTableStatsForFollower = TableStatsPatchByFollowerIdStats.find(msg->Record.GetFollowerId());
 
                     if (itTargetCpuForFollower != MetricsPatchByFollowerIdStats.end()) {
                         const auto prevCPU = msg->Record.GetTabletMetrics().GetCPU();
+                        msg->Record.MutableTableStats()->MergeFrom(itTableStatsForFollower->second);
 
                         if (itTargetCpuForFollower->second.HasCPU()) {
                             msg->Record.MutableTabletMetrics()->MergeFrom(itTargetCpuForFollower->second);
@@ -1519,6 +1632,13 @@ struct TLoadAndSplitSimulator {
                                 << Endl;
                         } else {
                             msg->Record.MutableTabletMetrics()->ClearCPU();
+
+                            // MergeFrom() above only copies fields that are set on the source,
+                            // so it cannot remove CPUWithKeys/CPUWithoutKeys already filled in
+                            // by the real datashard code. Clear them explicitly to fully simulate
+                            // a stats response without any CPU usage information.
+                            msg->Record.MutableTableStats()->ClearCPUWithKeys();
+                            msg->Record.MutableTableStats()->ClearCPUWithoutKeys();
 
                             Cerr << "TEST TLoadAndSplitSimulator for table id " << TableLocalPathId
                                 << ", intercept EvGetTableStatsResult, from datashard " << msg->Record.GetDatashardId()
@@ -1886,6 +2006,54 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
         // Cerr << "TEST SplitByLoad, PeriodicTableStats " << simulator.PeriodicTableStatsCount << Endl;
         // Cerr << "TEST SplitByLoad, KeyAccessSampleReq " << simulator.KeyAccessSampleReqCount << Endl;
         // Cerr << "TEST SplitByLoad, SplitReq " << simulator.SplitReqCount << Endl;
+    }
+
+    Y_UNIT_TEST(KeylessCpuDoesNotTriggerSplit) {
+        TTestBasicRuntime runtime;
+        auto env = SetupEnv(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            "Name: \"Table\"\n"
+            "Columns { Name: \"key\" Type: \"Uint64\" }\n"
+            "Columns { Name: \"value\" Type: \"Uint64\" }\n"
+            "KeyColumnNames: [\"key\"]\n"
+            "PartitionConfig {\n"
+            "  PartitioningPolicy {\n"
+            "    SplitByLoadSettings { Enabled: true CpuPercentageThreshold: 50 }\n"
+            "  }\n"
+            "}\n");
+        env.TestWaitNotification(runtime, txId);
+
+        auto tableInfo = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        const ui64 tableLocalPathId = tableInfo.GetPathDescription().GetSelf().GetPathId();
+        const ui64 tableOwnerId = tableInfo.GetPathDescription().GetSelf().GetSchemeshardId();
+        const ui64 initialDatashardId = tableInfo.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+
+        TLoadAndSplitSimulator simulator(
+            tableLocalPathId,
+            tableOwnerId,
+            initialDatashardId,
+            false,
+            ESendDuplicateTableStatsStrategy::None,
+            {{0, 100}},
+            {{0, 100}},
+            runtime);
+        simulator.SetCpuWithKeys(0, 0);
+
+        auto observerHolder = runtime.AddObserver(
+            [&simulator](IEventHandle::TPtr& event) {
+                simulator.ChangeEvent(event);
+            });
+
+        runtime.WaitFor(
+            "keyless CPU does not trigger split",
+            [&simulator]() {
+                return simulator.PeriodicTableStatsCount > 10 && simulator.KeyAccessSampleReqCount == 0;
+            },
+            TDuration::Seconds(60));
+
+        UNIT_ASSERT_VALUES_EQUAL(simulator.SplitReqCount, 0);
     }
 
     static void TableSplitsUpToMaxPartitionsCount(ui32 splitProtocolVersion) {
@@ -2899,6 +3067,107 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitMergeValidation) {
             SourceTabletId: 72075186233409546
             SourceTabletId: 72075186233409546
         )", {{NKikimrScheme::StatusInvalidParameter, "Duplicate SourceTabletId"}});
+    }
+
+    NKikimrSchemeOp::TPersQueueGroupDescription MakePgKeyRangeTopic(const TString& pgTypeName) {
+        NKikimrSchemeOp::TPersQueueGroupDescription topic;
+        topic.SetName("Topic");
+        topic.SetTotalGroupCount(1);
+        topic.SetPartitionPerTablet(1);
+        auto& config = *topic.MutablePQTabletConfig();
+        config.MutablePartitionConfig()->SetLifetimeSeconds(10);
+        auto& keyComponent = *config.AddPartitionKeySchema();
+        keyComponent.SetName("key");
+        const auto pgType = NScheme::ProtoColumnTypeFromTypeInfoMod(NScheme::TTypeInfo(NPg::TypeDescFromPgTypeName(pgTypeName)), "");
+        keyComponent.SetTypeId(pgType.TypeId);
+        if (pgType.TypeInfo) {
+            *keyComponent.MutableTypeInfo() = *pgType.TypeInfo;
+        }
+        auto& strategy = *config.MutablePartitionStrategy();
+        strategy.SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+        strategy.SetMinPartitionCount(1);
+        strategy.SetMaxPartitionCount(10);
+        config.SetSplitByPartitionKey(true);
+        return topic;
+    }
+
+    void CreatePgNumericKeyRangeTopic(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", MakePgKeyRangeTopic("pgnumeric").ShortDebugString());
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    TString MakeTopicSplit(const TString& boundaryValue) {
+        NKikimrSchemeOp::TPersQueueGroupDescription alter;
+        alter.SetName("Topic");
+        auto* split = alter.AddSplit();
+        split->SetPartition(0);
+        const TVector<TCell> boundary = {TCell(boundaryValue.data(), boundaryValue.size())};
+        split->SetSplitBoundary(TSerializedCellVec::Serialize(boundary));
+        return alter.ShortDebugString();
+    }
+
+    Y_UNIT_TEST(ShouldRejectSplitBoundaryWhenPgKeyIsMalformed) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreatePgNumericKeyRangeTopic(runtime, env, txId);
+
+        // when
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", MakeTopicSplit("\xff\xff\xff"),
+            {{NKikimrScheme::StatusInvalidParameter, "Split boundary must be a table key strictly inside the partition"}});
+
+        // then
+        const auto described = DescribePath(runtime, "/MyRoot/Topic");
+        UNIT_ASSERT_VALUES_EQUAL(described.GetPathDescription().GetPersQueueGroup().PartitionsSize(), 1);
+    }
+
+    Y_UNIT_TEST(ShouldRejectPartitionBoundaryWhenPgKeyIsMalformed) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        auto topic = MakePgKeyRangeTopic("pgnumeric");
+        topic.SetTotalGroupCount(2);
+        topic.AddPartitionBoundaries()->AddTuple()->MutableOptional()->SetBytes("\xff\xff\xff");
+
+        // when
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", topic.ShortDebugString(),
+            {{NKikimrScheme::StatusSchemeError, "Invalid partition boundary at position: 0"}});
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Topic"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldRejectSplitByPartitionKeyWhenPgKeyIsNotComparable) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        // when
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", MakePgKeyRangeTopic("pgpoint").ShortDebugString(),
+            {{NKikimrScheme::StatusSchemeError, "is not allowed with SplitByPartitionKey"}});
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Topic"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldSplitByPgKeyWhenBoundaryIsValid) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreatePgNumericKeyRangeTopic(runtime, env, txId);
+        const auto boundary = NPg::PgNativeBinaryFromNativeText("5", NPg::TypeDescFromPgTypeName("pgnumeric")).Str;
+
+        // when
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", MakeTopicSplit(boundary));
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto described = DescribePath(runtime, "/MyRoot/Topic");
+        UNIT_ASSERT_VALUES_EQUAL(described.GetPathDescription().GetPersQueueGroup().PartitionsSize(), 3);
     }
 }
 

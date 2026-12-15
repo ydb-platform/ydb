@@ -6,10 +6,48 @@
 
 namespace NYql {
 
+TVector<TSqlStarItem> GetSqlStarItems(
+    const TStructExprType& type,
+    const TExprNode& columns,
+    const TSqlStarSourceResolver& resolveSource,
+    TColumnOrder* outputOrder)
+{
+    TVector<TSqlStarItem> items(Reserve(type.GetSize()));
+    THashSet<ui32> used;
+    TColumnOrder sourceOrder;
+    for (const auto& entry : columns.Children()) {
+        // An atom uses one name for both roles. A list carries (output name, source member).
+        const bool hasExplicitOutputName = entry->IsList();
+        const TStringBuf output = hasExplicitOutputName ? entry->Head().Content() : entry->Content();
+        const TStringBuf source = hasExplicitOutputName ? entry->Tail().Content() : output;
+        if (outputOrder) {
+            outputOrder->AddColumn(TString(output));
+        }
+
+        // Repeated bound members can refer to separate physical row fields.
+        TString sourceName = resolveSource
+            ? resolveSource(source, hasExplicitOutputName ? TMaybe<TStringBuf>(output) : Nothing())
+            : TString(source);
+        const TString physicalName = sourceOrder.AddColumn(sourceName);
+        if (const auto index = type.FindItem(physicalName); index && used.insert(*index).second) {
+            items.push_back({type.GetItems()[*index], std::move(sourceName), output, hasExplicitOutputName});
+        }
+    }
+
+    // Preserve all remaining members in struct order, with their own physical names.
+    for (ui32 index = 0; index < type.GetSize(); ++index) {
+        if (!used.contains(index)) {
+            const auto* field = type.GetItems()[index];
+            items.push_back({field, TString(field->GetName()), Nothing()});
+        }
+    }
+    return items;
+}
+
 TExprNode::TPtr ExpandYqlTraitsFactory(
     const TExprNode::TPtr& factory,
     TExprNode::TPtr listType,
-    TExprNode::TPtr extractor,
+    TExprNode::TListType extractors,
     TExprContext& ctxExpr,
     TTypeAnnotationContext& ctxTypes)
 {
@@ -36,7 +74,17 @@ TExprNode::TPtr ExpandYqlTraitsFactory(
     TExprNode::TPtr traits = ctxExpr.Builder(factory->Pos())
         .Apply(traitsFactory)
             .With(0, std::move(listType))
-            .With(1, std::move(extractor))
+            .Do([&](TExprNodeReplaceBuilder& parent) -> TExprNodeReplaceBuilder& {
+                for (ui32 index = 0; index < extractors.size(); ++index) {
+                    parent.With(index + 1, std::move(extractors[index]));
+                }
+
+                for (ui32 index = 1; index < factory->ChildrenSize(); ++index) {
+                    parent.With(index + extractors.size(), factory->ChildPtr(index));
+                }
+
+                return parent;
+            })
         .Seal()
         .Build();
     // clang-format on
@@ -71,6 +119,19 @@ TExprNode::TPtr ExpandResultType(
     TExprNode::TPtr init = ctxExpr.Builder(traits->Pos())
         .Apply(traits->Child(1))
             .With(0, body)
+            .Do([&](TExprNodeReplaceBuilder& parent) -> TExprNodeReplaceBuilder& {
+                if (traits->Child(1)->Head().ChildrenSize() == 2) {
+                    parent.With(1, ctxExpr.Builder(traits->Pos())
+                        .Callable("InstanceOf")
+                            .Callable(0, "DataType")
+                                .Atom(0, "Uint32")
+                            .Seal()
+                        .Seal()
+                        .Build());
+                }
+
+                return parent;
+            })
         .Seal()
         .Build();
     // clang-format on
@@ -78,24 +139,34 @@ TExprNode::TPtr ExpandResultType(
     TExprNode::TPtr defVal = traits->ChildPtr(defValIndex);
     const bool isDefault = !defVal->IsCallable("Null");
 
-    TExprNode::TPtr finish;
-    if (!isDefault) {
+    // clang-format off
+    TExprNode::TPtr finish = ctxExpr.Builder(traits->Pos())
+        .Apply(traits->Child(defValIndex - 1))
+            .With(0, std::move(init))
+        .Seal()
+        .Build();
+    // clang-format on
+
+    if (defVal->IsLambda()) {
         // clang-format off
-        finish = ctxExpr.Builder(traits->Pos())
-            .Apply(traits->Child(defValIndex - 1))
-                .With(0, std::move(init))
+        auto finishType = ctxExpr.Builder(traits->Pos())
+            .Callable("TypeOf")
+                .Add(0, finish)
             .Seal()
             .Build();
         // clang-format on
-    } else if (defVal->IsLambda()) {
-        ctxExpr.AddError(TIssue(
-            traits->Pos(ctxExpr),
-            TStringBuilder()
-                << "An aggregation with a lambda DefVal "
-                << "is not yet supported"));
-        return nullptr;
-    } else {
-        finish = std::move(defVal);
+        defVal = ExpandTraitsDefaultLambda(*defVal, std::move(finishType), ctxExpr);
+    }
+
+    if (isDefault) {
+        // clang-format off
+        finish = ctxExpr.Builder(traits->Pos())
+            .Callable("Coalesce")
+                .Add(0, std::move(finish))
+                .Add(1, std::move(defVal))
+            .Seal()
+            .Build();
+        // clang-format on
     }
 
     // clang-format off
@@ -273,18 +344,27 @@ TExprNode::TPtr ExpandSqlWindowCall(
         // clang-format on
     }
 
-    if (((name == "firstvalue" || name == "lastvalue") && argsCount == 1) ||
-        (name == "nthvalue" && argsCount == 2))
+    const bool ignoreNulls = isYql && name.EndsWith("ignorenulls");
+    TStringBuf valueFunction(name);
+    if (ignoreNulls) {
+        valueFunction.ChopSuffix("ignorenulls");
+    }
+    if (((valueFunction == "firstvalue" || valueFunction == "lastvalue") && argsCount == 1) ||
+        (valueFunction == "nthvalue" && argsCount == 2))
     {
         TString traitName;
-        if (name == "firstvalue") {
+        if (valueFunction == "firstvalue") {
             traitName = "first_value";
-        } else if (name == "lastvalue") {
+        } else if (valueFunction == "lastvalue") {
             traitName = "last_value";
-        } else if (name == "nthvalue") {
+        } else if (valueFunction == "nthvalue") {
             traitName = "nth_value";
         } else {
             YQL_ENSURE(false, "unexpected " << name);
+        }
+
+        if (ignoreNulls) {
+            traitName += "_ignore_nulls";
         }
 
         TString path = "/lib/yql/window.yqls";

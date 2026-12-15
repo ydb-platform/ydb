@@ -7,6 +7,8 @@
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication {
@@ -14,7 +16,7 @@ namespace NKikimr::NReplication {
 namespace NController {
 
 TController::TController(const TActorId& tablet, TTabletStorageInfo* info)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     , LogPrefix(CreateTabletLogPrefix(this))
     , TabletCountersPtr(new TProtobufTabletCounters<
@@ -58,40 +60,38 @@ STFUNC(TController::StateInit) {
     StateInitImpl(ev, SelfId());
 }
 
-STFUNC(TController::StateDatabaseResolve) {
-    YDB_LOG_CREATE_CONTEXT(LogPrefix,
-        {"actorState", "StateDatabaseResolve"});
-    switch (ev->GetTypeRewrite()) {
-        HFunc(TEvPrivate::TEvResolveTenantResult, HandleDatabaseResolve);
-    default:
-        HandleDefaultEvents(ev, SelfId());
-    }
-}
-
 STFUNC(TController::StateWork) {
     YDB_LOG_CREATE_CONTEXT(LogPrefix,
         {"actorState", "StateWork"});
     switch (ev->GetTypeRewrite()) {
+        HFunc(NChecksum::TEvSnapshot, Handle);
+        HFunc(NChecksum::TEvResult, Handle);
+        HFunc(TEvents::TEvWakeup, Handle);
         HFunc(TEvController::TEvCreateReplication, Handle);
         HFunc(TEvController::TEvAlterReplication, Handle);
         HFunc(TEvController::TEvDropReplication, Handle);
         HFunc(TEvController::TEvDescribeReplication, Handle);
         HFunc(TEvPrivate::TEvDropReplication, Handle);
         HFunc(TEvPrivate::TEvDiscoveryTargetsResult, Handle);
+        HFunc(TEvPrivate::TEvSchemaRoundResult, Handle);
+        HFunc(TEvPrivate::TEvRunSchemaSyncRound, Handle);
         HFunc(TEvPrivate::TEvAssignStreamName, Handle);
         HFunc(TEvPrivate::TEvCreateStreamResult, Handle);
         HFunc(TEvPrivate::TEvDropStreamResult, Handle);
+        HFunc(TEvPrivate::TEvCancelCreateStream, Handle);
+        HFunc(TEvPrivate::TEvCancelDropStream, Handle);
         HFunc(TEvPrivate::TEvCreateDstResult, Handle);
-        HFunc(TEvPrivate::TEvPrepareAttachDst, Handle);
         HFunc(TEvPrivate::TEvAlterDstResult, Handle);
         HFunc(TEvPrivate::TEvSchemaChangeDstAlterResult, Handle);
         HFunc(TEvPrivate::TEvSchemaChangeDstAlterTxId, Handle);
         HFunc(TEvPrivate::TEvDropDstResult, Handle);
         HFunc(TEvPrivate::TEvResolveSecretResult, Handle);
         HFunc(TEvPrivate::TEvResolveResourceIdResult, Handle);
-        HFunc(TEvPrivate::TEvResolveTenantResult, Handle);
         HFunc(TEvPrivate::TEvUpdateTenantNodes, Handle);
         HFunc(TEvPrivate::TEvProcessQueues, Handle);
+        HFunc(TEvPrivate::TEvExpireWorkerLag, Handle);
+        HFunc(TEvPrivate::TEvRestoreSession, Handle);
+        HFunc(TEvPrivate::TEvBootPersistedWorkers, Handle);
         HFunc(TEvPrivate::TEvRemoveWorker, Handle);
         HFunc(TEvPrivate::TEvCompleteWorkerSet, Handle);
         HFunc(TEvPrivate::TEvResumeDeferredAlter, Handle);
@@ -108,8 +108,10 @@ STFUNC(TController::StateWork) {
         HFunc(TEvService::TEvHeartbeat, Handle);
         HFunc(TEvService::TEvIndexBuildProgress, Handle);
         HFunc(TEvService::TEvSchemaChangeReport, Handle);
+        HFunc(TEvService::TEvSourceOffsetReport, Handle);
         HFunc(TEvTxAllocatorClient::TEvAllocateResult, Handle);
         HFunc(TEvTxUserProxy::TEvProposeTransactionStatus, Handle);
+        HFunc(TEvPrivate::TEvRetryCommit, Handle);
         HFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
     default:
         HandleDefaultEvents(ev, SelfId());
@@ -118,6 +120,7 @@ STFUNC(TController::StateWork) {
 
 void TController::Cleanup(const TActorContext& ctx) {
     for (auto& [_, replication] : Replications) {
+        replication->SetLagChangedCallback({});
         replication->Shutdown(ctx);
     }
 
@@ -125,6 +128,12 @@ void TController::Cleanup(const TActorContext& ctx) {
         Send(actorId, new TEvents::TEvPoison());
     }
     SchemaChangeDstAlterers.clear();
+
+    for (const auto& [actor, _] : ChecksumQueries) {
+        Send(actor, new TEvents::TEvPoison());
+    }
+    ChecksumQueries.clear();
+
     for (const auto& [_, actorId] : IndexReadyActors) {
         Send(actorId, new TEvents::TEvPoison());
     }
@@ -145,12 +154,6 @@ void TController::Cleanup(const TActorContext& ctx) {
     NodesManager.Shutdown(ctx);
 }
 
-void TController::SwitchToDatabaseResolve(const TActorContext& ctx) {
-    YDB_LOG_TRACE_CTX(ctx, "SwitchToDatabaseResolve");
-
-    Become(&TThis::StateDatabaseResolve);
-}
-
 void TController::SwitchToWork(const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "SwitchToWork");
 
@@ -165,54 +168,58 @@ void TController::SwitchToWork(const TActorContext& ctx) {
         TxAllocatorClient = ctx.RegisterWithSameMailbox(CreateTxAllocatorClient(AppData(ctx)));
     }
 
-    uint64_t unresolvedDatabaseReplications = 0;
     for (auto& [_, replication] : Replications) {
         const auto& tenant = replication->GetDatabase();
-        if (tenant) {
-            if (!NodesManager.HasTenant(tenant)) {
-                YDB_LOG_INFO_CTX(ctx, "Discover tenant nodes",
-                    {"tenant", tenant});
-                NodesManager.DiscoverNodes(tenant, DiscoveryCache, ctx);
-            }
-        } else {
-            ++unresolvedDatabaseReplications;
+        Y_ABORT_UNLESS(tenant);
+        if (!NodesManager.HasTenant(tenant)) {
+            YDB_LOG_INFO_CTX(ctx, "Discover tenant nodes",
+                {"tenant", tenant});
+            NodesManager.DiscoverNodes(tenant, DiscoveryCache, ctx);
         }
 
+        if (replication->GetConfig().HasSchemaSync() && !IsSchemaSync(replication->GetConfig())) {
+            replication->ReportSchemaSyncFallback(ctx);
+        }
         replication->Progress(ctx);
     }
 
-    for (const auto& [key, barrier] : SchemaBarriers) {
-        if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
-            StartSchemaChangeTargetFlush(key, ctx);
-        } else if (barrier.Phase == ESchemaBarrierPhase::Altering) {
-            StartSchemaChangeDstAlter(key, ctx);
-        }
-    }
-    RunTxIndexBuild(ctx);
-    for (const auto replicationId : DeferredAlters) {
-        if (!HasPendingAlter(replicationId)) {
-            ctx.Send(SelfId(), new TEvPrivate::TEvResumeDeferredAlter(replicationId));
-        }
-    }
+    // Workers are persisted once allowed to run (a root, or all parents ended),
+    // but their commands are not. Otherwise a child partition that is not running
+    // anywhere is never read. Boot them after a grace period, so that workers still
+    // running on nodes are re-adopted from TEvStatus first instead of being doubled.
+    Schedule(BootPersistedWorkersDelay, new TEvPrivate::TEvBootPersistedWorkers());
 
-    TabletCounters->Simple()[COUNTER_UNRESOLVED_DATABASE_REPLICATIONS] = unresolvedDatabaseReplications;
+    ProgressChecksumsAndAlters(ctx);
+    RunTxIndexBuild(ctx);
+    if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
+        RunTxHeartbeat(ctx);
+    }
 }
 
 void TController::Reset() {
     SysParams.Reset();
+    ProcessedSourceOffsets.clear();
+    ReplicationsWithSourceOffsetMismatch.clear();
+    for (auto& [_, replication] : Replications) {
+        replication->SetLagChangedCallback({});
+    }
     Replications.clear();
     ReplicationsByPathId.clear();
-    UnresolvedDatabaseReplications.clear();
-    AssignedTxIds.clear();
+    UpdateLagCounters();
+    GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
     Workers.clear();
+    SplitMergeTransitions.Clear();
+    LagExpiryQueue.Clear();
+    LagExpiryScheduled = false;
+    StoppingWorkers.clear();
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
     SchemaBarriers.clear();
+    ChecksumStates.clear();
     DeferredAlters.clear();
-    SchemaTargetFlushes.clear();
-    ActiveSchemaTargetFlush.reset();
+    WriteTxIdToCommitBackoff.clear();
     IndexBuilds.clear();
     IndexBuildProgress.clear();
     IndexCommits.clear();
@@ -230,18 +237,34 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
 }
 
 bool TController::HasPendingAlter(ui64 replicationId) const {
-    if (HasActiveSchemaBarrier(replicationId)) {
+    if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
+        return item.first.first == replicationId && HasChecksumReads(item.first);
+    })) {
         return true;
     }
 
     const auto replication = Find(replicationId);
-    return replication
-        && replication->GetDesiredState() == TReplication::EState::Done
-        && AnyOf(IndexBuilds, [replicationId](const auto& item) {
+    if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
+        return false;
+    }
+    if (AnyOf(IndexBuilds, [replicationId](const auto& item) {
             return item.first.first == replicationId
                 && item.second.GetPhase() != NKikimrReplication::TIndexBuildState::READY
                 && item.second.GetPhase() != NKikimrReplication::TIndexBuildState::CANCELLED;
-        });
+        }))
+    {
+        return true;
+    }
+    // DONE stops Progress, so a schema-sync removal must finish first.
+    return AnyOf(replication->GetTargets(), [&](const auto* target) {
+        return IsSchemaSyncRemoval(*replication, *target) && !IsFailedSchemaSyncRemoval(*replication, *target);
+    });
+}
+
+void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {
+    if (DeferredAlters.contains(replicationId) && !HasPendingAlter(replicationId)) {
+        ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+    }
 }
 
 void TController::Handle(TEvController::TEvCreateReplication::TPtr& ev, const TActorContext& ctx) {
@@ -284,6 +307,24 @@ void TController::Handle(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const 
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
     RunTxDiscoveryTargetsResult(ev, ctx);
+}
+
+void TController::Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx) {
+    YDB_LOG_TRACE_CTX(ctx, "Handle",
+        {"ev", ev->Get()->ToString()});
+    RunTxSchemaSyncRoundResult(ev, ctx);
+}
+
+void TController::Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx) {
+    if (auto replication = Find(ev->Get()->ReplicationId)) {
+        if (ev->Get()->Request) {
+            replication->OnHeldRecheck();
+            replication->RequestSchemaRound();
+        } else {
+            replication->OnSchemaRoundTimer();
+        }
+        replication->Progress(ctx);
+    }
 }
 
 void TController::Handle(TEvPrivate::TEvAssignStreamName::TPtr& ev, const TActorContext& ctx) {
@@ -329,6 +370,14 @@ void TController::Handle(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TAct
     RunTxCreateStreamResult(ev, ctx);
 }
 
+void TController::Handle(TEvPrivate::TEvCancelCreateStream::TPtr& ev, const TActorContext& ctx) {
+    // The request and cancellation come from the same actor in that order.
+    // A grant may already be in flight, so remove both queued and active entries.
+    std::erase(RequestedCreateStream, ev->Sender);
+    InflightCreateStream.erase(ev->Sender);
+    ProcessCreateStreamQueue(ctx);
+}
+
 void TController::Handle(TEvPrivate::TEvRequestDropStream::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
@@ -346,14 +395,16 @@ void TController::Handle(TEvPrivate::TEvDropStreamResult::TPtr& ev, const TActor
     RunTxDropStreamResult(ev, ctx);
 }
 
+void TController::Handle(TEvPrivate::TEvCancelDropStream::TPtr& ev, const TActorContext& ctx) {
+    std::erase(RequestedDropStream, ev->Sender);
+    InflightDropStream.erase(ev->Sender);
+    ProcessDropStreamQueue(ctx);
+}
+
 void TController::Handle(TEvPrivate::TEvCreateDstResult::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
     RunTxCreateDstResult(ev, ctx);
-}
-
-void TController::Handle(TEvPrivate::TEvPrepareAttachDst::TPtr& ev, const TActorContext& ctx) {
-    RunTxPrepareAttachDst(ev, ctx);
 }
 
 void TController::Handle(TEvPrivate::TEvAlterDstResult::TPtr& ev, const TActorContext& ctx) {
@@ -378,46 +429,6 @@ void TController::Handle(TEvPrivate::TEvResolveResourceIdResult::TPtr& ev, const
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
     RunTxResolveResourceIdResult(ev, ctx);
-}
-
-void TController::HandleDatabaseResolve(TEvPrivate::TEvResolveTenantResult::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_TRACE_CTX(ctx, "Handle",
-        {"ev", ev->Get()->ToString()});
-    RunTxResolveDatabaseResult(ev, ctx);
-}
-
-void TController::Handle(TEvPrivate::TEvResolveTenantResult::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_TRACE_CTX(ctx, "Handle",
-        {"ev", ev->Get()->ToString()});
-
-    const auto rid = ev->Get()->ReplicationId;
-    const auto& tenant = ev->Get()->Tenant;
-
-    auto replication = Find(rid);
-    if (!replication) {
-        YDB_LOG_WARN_CTX(ctx, "Unknown replication",
-            {"rid", rid});
-        return;
-    }
-
-    if (ev->Get()->IsSuccess()) {
-        YDB_LOG_NOTICE_CTX(ctx, "Database resolved",
-            {"rid", rid},
-            {"database", tenant});
-
-        if (!NodesManager.HasTenant(tenant)) {
-            YDB_LOG_INFO_CTX(ctx, "Discover tenant nodes",
-                {"tenant", tenant});
-            NodesManager.DiscoverNodes(tenant, DiscoveryCache, ctx);
-        }
-    } else {
-        YDB_LOG_ERROR_CTX(ctx, "Resolve database error",
-            {"rid", rid});
-        Y_ABORT_UNLESS(!tenant);
-    }
-
-    replication->SetDatabase(tenant);
-    replication->Progress(ctx);
 }
 
 void TController::Handle(TEvPrivate::TEvUpdateTenantNodes::TPtr& ev, const TActorContext& ctx) {
@@ -468,6 +479,7 @@ void TController::CreateSession(ui32 nodeId, const TActorContext& ctx) {
 
     auto ev = MakeHolder<TEvService::TEvHandshake>(TabletID(), Executor()->Generation());
     ev->Record.SetSupportsIndexMetadata(true);
+    ev->Record.SetSupportsSourceOffsets(true);
     ui32 flags = 0;
     if (SelfId().NodeId() != nodeId) {
         flags = IEventHandle::FlagSubscribeOnSession;
@@ -491,9 +503,14 @@ void TController::DeleteSession(ui32 nodeId, const TActorContext& ctx) {
         }
 
         auto& worker = it->second;
+        InvalidateLag(id);
+        StoppingWorkers.erase(id);
         worker.ClearSession();
 
-        if (worker.HasCommand()) {
+        // The stop acknowledgement is lost with the session, nothing else completes the removal
+        if (RemoveQueue.contains(id)) {
+            RemoveWorker(id, ctx);
+        } else {
             BootQueue.insert(id);
         }
     }
@@ -525,21 +542,31 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
 
     auto& session = Sessions[nodeId];
     session.SetReady();
+    session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
-        if (!IsValidWorker(id)) {
+        // Storage rollback requires restarting destination processes.
+        if (!IsValidWorker(id)
+            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
+        {
             StopQueue.emplace(id, nodeId);
             continue;
         }
 
         auto* worker = GetOrCreateWorker(id);
+
         if (worker->HasSession()) {
             if (const auto sessionId = worker->GetSession(); sessionId != nodeId) {
                 Y_ABORT_UNLESS(Sessions.contains(sessionId));
                 Sessions[sessionId].DetachWorker(id);
                 StopQueue.emplace(id, sessionId);
             }
+        }
+
+        if (!HasWorkerSession(id, nodeId)) {
+            InvalidateLag(id);
+            StoppingWorkers.erase(id);
         }
 
         session.AttachWorker(id);
@@ -565,10 +592,19 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
 
     switch (record.GetStatus()) {
     case NKikimrReplication::TEvWorkerStatus::STATUS_RUNNING:
-        if (!session.HasWorker(id)) {
+        if (!session.HasWorker(id) || ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())) {
             StopQueue.emplace(id, nodeId);
+        } else if (!HasWorkerSession(id, nodeId)) {
+            break;
+        } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_SOURCE_OFFSET_MISMATCH) {
+            RunTxWorkerError(id, record.GetErrorDescription(), ctx, true,
+                record.HasSourceCommittedOffset() ? TMaybe<ui64>(record.GetSourceCommittedOffset()) : Nothing());
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_INFO) {
-            UpdateLag(id, TDuration::MilliSeconds(record.GetLagMilliSeconds()));
+            if (record.HasLagMilliSeconds() && !StoppingWorkers.contains(id)) {
+                LagExpiryQueue.SetDeadline(id, ctx.Monotonic() + WorkerLagTimeout);
+                ScheduleLagExpiry(ctx);
+                UpdateLag(id, TDuration::MilliSeconds(record.GetLagMilliSeconds()));
+            }
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_STATS) {
             UpdateStats(id, record.GetStats());
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ACK) {
@@ -577,9 +613,16 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
         }
         break;
     case NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED:
+        if (!HasWorkerSession(id, nodeId)) {
+            session.DetachWorker(id);
+            break;
+        }
+
+        InvalidateLag(id);
+        StoppingWorkers.insert(id);
         UpdateStats(id, record.GetStatus());
         if (!MaybeRemoveWorker(id, ctx)) {
-            if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ERROR) {
+            if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ERROR && !ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())) {
                 RunTxWorkerError(id, record.GetErrorDescription(), ctx);
             } else {
                 session.DetachWorker(id);
@@ -588,7 +631,7 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
                     if (worker->second.HasSession() && worker->second.GetSession() == nodeId) {
                         worker->second.ClearSession();
                     }
-                    if (IsValidWorker(id) && !worker->second.HasSession() && worker->second.HasCommand()) {
+                    if (IsValidWorker(id) && !worker->second.HasSession()) {
                         BootQueue.insert(id);
                     }
                 }
@@ -625,9 +668,64 @@ void TController::UpdateLag(const TWorkerId& id, TDuration lag) {
     }
 
     target->UpdateLag(id.WorkerId(), lag);
-    if (const auto lag = replication->GetLag()) {
-        TabletCounters->Simple()[COUNTER_DATA_LAG] = lag->MilliSeconds();
+}
+
+void TController::UpdateLagCounters() {
+    TDuration maxLag;
+    ui64 unavailable = 0;
+    for (const auto& [_, replication] : Replications) {
+        if (const auto lag = replication->GetLag()) {
+            maxLag = std::max(maxLag, *lag);
+        } else {
+            ++unavailable;
+        }
     }
+
+    TabletCounters->Simple()[COUNTER_DATA_LAG] = maxLag.MilliSeconds();
+    TabletCounters->Simple()[COUNTER_DATA_LAG_UNAVAILABLE_REPLICATIONS] = unavailable;
+}
+
+void TController::InvalidateLag(const TWorkerId& id) {
+    LagExpiryQueue.Remove(id);
+    if (auto* target = FindTarget(id)) {
+        target->InvalidateLag(id.WorkerId());
+    }
+}
+
+void TController::ScheduleLagExpiry(const TActorContext& ctx) {
+    if (LagExpiryScheduled) {
+        // Receipt times only advance, so refreshed and newly added deadlines
+        // cannot precede the wakeup already pending, even if the queue was emptied.
+        return;
+    }
+
+    const auto deadline = LagExpiryQueue.GetNextDeadline();
+    if (!deadline) {
+        return;
+    }
+
+    LagExpiryScheduled = true;
+    if (*deadline <= ctx.Monotonic()) {
+        // Yield the mailbox between batches when many workers expire together.
+        Send(SelfId(), new TEvPrivate::TEvExpireWorkerLag());
+    } else {
+        ctx.Schedule(*deadline, new TEvPrivate::TEvExpireWorkerLag());
+    }
+}
+
+void TController::Handle(TEvPrivate::TEvExpireWorkerLag::TPtr&, const TActorContext& ctx) {
+    LagExpiryScheduled = false;
+    const auto now = ctx.Monotonic();
+    for (ui32 i = 0; i < ProcessBatchLimit; ++i) {
+        const auto id = LagExpiryQueue.PopExpired(now);
+        if (!id) {
+            break;
+        }
+
+        InvalidateLag(*id);
+    }
+
+    ScheduleLagExpiry(ctx);
 }
 
 void TController::UpdateStats(const TWorkerId& id, const NKikimrReplication::TWorkerStats& stats) {
@@ -659,8 +757,23 @@ void TController::Handle(TEvService::TEvWorkerDataEnd::TPtr& ev, const TActorCon
 
     const auto& record = ev->Get()->Record;
     const auto id = TWorkerId::Parse(record.GetWorker());
+    // DataEnd is resent on every handshake, the worker might be gone or about to be stopped
+    if (!Sessions[nodeId].HasWorker(id) || !IsValidWorker(id)) {
+        return;
+    }
+
     auto* worker = GetOrCreateWorker(id);
     worker->SetDataEnded(true);
+
+    TVector<TWorkerId> children;
+    for (auto partitionId : record.GetChildPartitionsIds()) {
+        children.emplace_back(id.ReplicationId(), id.TargetId(), partitionId);
+    }
+    worker->SetChildren(children);
+    if (!children.empty() && Replications.at(id.ReplicationId())->GetConfig().GetConsistencySettings().HasGlobal()) {
+        SplitMergeTransitions.StartTransition(id, children);
+    }
+    RunTxSchemaChangeWorkerDataEnd(id, ctx);
 
     auto allParentsEnded = AllOf(record.GetAdjacentPartitionsIds(), [&](auto partitionId) {
         auto it = Workers.find(TWorkerId{id.ReplicationId(), id.TargetId(), partitionId});
@@ -681,10 +794,33 @@ void TController::Handle(TEvService::TEvWorkerDataEnd::TPtr& ev, const TActorCon
                 {"ev", ev->Get()->ToString()});
             return;
         }
-        for (auto partitionId : record.GetChildPartitionsIds()) {
-            auto ev = MakeRunWorkerEv(replication, *target, partitionId);
+        for (const auto& child : children) {
+            auto ev = MakeHolder<TEvService::TEvRunWorker>();
+            child.Serialize(*ev->Record.MutableWorker());
             Send(SelfId(), std::move(ev));
         }
+    }
+
+    RemoveParentsWithReadyChildren(ctx);
+}
+
+void TController::RemoveParentsWithReadyChildren(const TActorContext& ctx) {
+    const auto isChildReady = [&](const TWorkerId& child) {
+        return WorkersWithHeartbeat.contains(child) || SplitMergeTransitions.IsTransitionCompleted(child);
+    };
+
+    TVector<TWorkerId> ready;
+    for (const auto& [parent, children] : SplitMergeTransitions.GetWaitingParents()) {
+        if (IsValidWorker(parent) && !RemoveQueue.contains(parent) && AllOf(children, isChildReady)) {
+            ready.push_back(parent);
+        }
+    }
+
+    SplitMergeTransitions.RequestParentRemoval(ready);
+    for (const auto& parent : ready) {
+        YDB_LOG_NOTICE_CTX(ctx, "Remove parent partition worker after its children reported heartbeats",
+            {"workerId", parent});
+        Send(SelfId(), new TEvPrivate::TEvRemoveWorker(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()));
     }
 }
 
@@ -694,12 +830,14 @@ bool TController::IsValidWorker(const TWorkerId& id) const {
         return false;
     }
 
-    if (replication->GetState() != TReplication::EState::Ready) {
+    if (ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())
+        || replication->GetState() != TReplication::EState::Ready)
+    {
         return false;
     }
 
     auto* target = replication->FindTarget(id.TargetId());
-    if (!target) {
+    if (!target || replication->IsTargetHeld(id.TargetId())) {
         return false;
     }
 
@@ -708,6 +846,10 @@ bool TController::IsValidWorker(const TWorkerId& id) const {
     }
 
     if (target->GetStreamState() != TReplication::EStreamState::Ready) {
+        return false;
+    }
+
+    if (SplitMergeTransitions.IsParentRemovalRequested(id) || SplitMergeTransitions.IsTransitionCompleted(id)) {
         return false;
     }
 
@@ -724,10 +866,10 @@ bool TController::HasWorkerSession(const TWorkerId& id, ui32 nodeId) const {
         && it->second.GetSession() == nodeId;
 }
 
-TWorkerInfo* TController::GetOrCreateWorker(const TWorkerId& id, NKikimrReplication::TRunWorkerCommand* cmd) {
+TWorkerInfo* TController::GetOrCreateWorker(const TWorkerId& id) {
     auto it = Workers.find(id);
     if (it == Workers.end()) {
-        it = Workers.emplace(id, cmd).first;
+        it = Workers.try_emplace(id).first;
         TabletCounters->Simple()[COUNTER_WORKERS] = Workers.size();
     }
 
@@ -789,6 +931,11 @@ void TController::ProcessBootQueue(const TActorContext&) {
         auto replication = Find(id.ReplicationId());
         Y_ABORT_UNLESS(replication);
 
+        if (!replication->IsCredentialsReady()) {
+            ++iter;
+            continue;
+        }
+
         const auto* target = replication->FindTarget(id.TargetId());
         const auto* base = replication->FindBaseTableTarget(*target);
         const bool awaitingBaseStream = base && base->GetStreamState() == TReplication::EStreamState::Creating;
@@ -812,8 +959,16 @@ void TController::ProcessBootQueue(const TActorContext&) {
             continue;
         }
 
-        Y_ABORT_UNLESS(worker.HasCommand());
-        BootWorker(nodeId, id, *worker.GetCommand());
+        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
+            ++iter;
+            continue;
+        }
+        // Commands are not persisted or cached: credentials may have resolved
+        // since recovery, adoption, or the registrar's request.
+        const auto ev = MakeRunWorkerEv(replication, *target, id.WorkerId());
+        BootWorker(nodeId, id, ev->Record.GetCommand());
+        InvalidateLag(id);
+        StoppingWorkers.erase(id);
         worker.AttachSession(nodeId);
 
         BootQueue.erase(iter++);
@@ -837,6 +992,11 @@ void TController::BootWorker(ui32 nodeId, const TWorkerId& id, const NKikimrRepl
     controller.SetGeneration(Executor()->Generation());
     id.Serialize(*record.MutableWorker());
     record.MutableCommand()->CopyFrom(cmd);
+    record.MutableCommand()->SetTrackSourceOffsets(TracksSourceOffsets(id) && session.SupportsSourceOffsets);
+    record.MutableCommand()->ClearProcessedSourceOffset();
+    if (const auto* saved = ProcessedSourceOffsets.FindPtr(id); saved && saved->PersistedNextOffset) {
+        record.MutableCommand()->SetProcessedSourceOffset(*saved->PersistedNextOffset);
+    }
 
     if (const auto build = IndexBuilds.find({id.ReplicationId(), id.TargetId()}); build != IndexBuilds.end()) {
         auto& settings = *record.MutableCommand()->MutableLocalTableWriter();
@@ -920,7 +1080,11 @@ void TController::StopWorker(ui32 nodeId, const TWorkerId& id) {
         {"workerId", id});
 
     Y_ABORT_UNLESS(Sessions.contains(nodeId));
-    auto& session = Sessions[nodeId];
+
+    if (HasWorkerSession(id, nodeId)) {
+        InvalidateLag(id);
+        StoppingWorkers.insert(id);
+    }
 
     auto ev = MakeHolder<TEvService::TEvStopWorker>();
     auto& record = ev->Record;
@@ -931,7 +1095,8 @@ void TController::StopWorker(ui32 nodeId, const TWorkerId& id) {
     id.Serialize(*record.MutableWorker());
 
     Send(MakeReplicationServiceId(nodeId), std::move(ev));
-    session.DetachWorker(id);
+    // Keep ownership until STATUS_STOPPED, so a disconnect before the
+    // acknowledgement clears the worker's session and allows it to recover.
 }
 
 void TController::Handle(TEvPrivate::TEvRemoveWorker::TPtr& ev, const TActorContext& ctx) {
@@ -988,6 +1153,9 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
         return;
     }
 
+    if (ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+        return;
+    }
     const auto& config = replication->GetConfig().GetConsistencySettings();
     switch (config.GetLevelCase()) {
     case NKikimrReplication::TConsistencySettings::kGlobal:
@@ -1031,6 +1199,9 @@ void TController::Handle(TEvService::TEvHeartbeat::TPtr& ev, const TActorContext
 
     const auto& record = ev->Get()->Record;
     const auto id = TWorkerId::Parse(record.GetWorker());
+    if (ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())) {
+        return;
+    }
     const auto version = TRowVersion::FromProto(record.GetVersion());
     PendingHeartbeats[id] = version;
 
@@ -1081,6 +1252,25 @@ void TController::Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const T
 
     if (Sessions.contains(nodeId)) {
         DeleteSession(nodeId, ctx);
+        // the node is still in discovery, so it will not be reported as a new one
+        Schedule(RestoreSessionInterval, new TEvPrivate::TEvRestoreSession(nodeId));
+    }
+}
+
+void TController::Handle(TEvPrivate::TEvBootPersistedWorkers::TPtr&, const TActorContext&) {
+    for (const auto& [id, worker] : Workers) {
+        if (!worker.HasSession() && IsValidWorker(id)) {
+            BootQueue.insert(id);
+        }
+    }
+
+    ScheduleProcessQueues();
+}
+
+void TController::Handle(TEvPrivate::TEvRestoreSession::TPtr& ev, const TActorContext& ctx) {
+    const ui32 nodeId = ev->Get()->NodeId;
+    if (!Sessions.contains(nodeId) && NodesManager.HasNode(nodeId)) {
+        CreateSession(nodeId, ctx);
     }
 }
 
@@ -1116,8 +1306,11 @@ void TController::Remove(ui64 id) {
         return;
     }
 
+    ReplicationsWithSourceOffsetMismatch.erase(id);
+    it->second->SetLagChangedCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());
     Replications.erase(it);
+    UpdateLagCounters();
 }
 
 } // NController

@@ -16,6 +16,8 @@
 #include <ydb/public/api/protos/ydb_secret.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
+#include <algorithm>
+
 #include <util/generic/hash.h>
 #include <util/generic/map.h>
 #include <util/stream/format.h>
@@ -361,6 +363,12 @@ void PrintColumnFamilies(const NTable::TTableDescription& tableDescription, IOut
                 break;
             case NTable::EColumnFamilyCompression::LZ4:
                 compression = "LZ4";
+                break;
+            case NTable::EColumnFamilyCompression::ZSTD:
+                compression = "ZSTD";
+                if (auto level = family.GetCompressionLevel()) {
+                    compression += TStringBuilder() << "(" << *level << ")";
+                }
                 break;
             default:
                 compression = TStringBuilder() << "unknown("
@@ -1027,6 +1035,22 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
 
     PrintConnectionParams(connParams, Out);
 
+    Out << Endl << "Availability period: ";
+    switch (desc.GetAvailabilityPeriodKind()) {
+    case NReplication::TReplicationDescription::EAvailabilityPeriodKind::Unknown:
+        Out << "unknown";
+        break;
+    case NReplication::TReplicationDescription::EAvailabilityPeriodKind::Finite:
+        Out << *desc.GetAvailabilityPeriod();
+        break;
+    case NReplication::TReplicationDescription::EAvailabilityPeriodKind::Unlimited:
+        Out << "UNLIMITED";
+        break;
+    case NReplication::TReplicationDescription::EAvailabilityPeriodKind::Invalid:
+        Out << "invalid";
+        break;
+    }
+
     Out << Endl << "Consistency level: " << desc.GetConsistencyLevel();
     switch (desc.GetConsistencyLevel()) {
     case NReplication::TReplicationDescription::EConsistencyLevel::Row:
@@ -1042,6 +1066,14 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
             columnNames.push_back("Lag");
             columnNames.push_back("Progress");
         }
+        // An item can be broken while the replication itself reports running, so the column is
+        // shown whenever any item has something to say.
+        const bool anyIssues = std::any_of(items.begin(), items.end(), [](const auto& item) {
+            return !item.Issues.Empty();
+        });
+        if (anyIssues) {
+            columnNames.push_back("Issues");
+        }
 
         TPrettyTable table(columnNames, TPrettyTableConfig().WithoutRowDelimiters());
         for (const auto& item : items) {
@@ -1050,13 +1082,67 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
                 .Column(1, SkipDatabasePrefix(TStringBuf(item.SrcPath), TStringBuf(srcDatabase)))
                 .Column(2, SkipDatabasePrefix(TStringBuf(item.DstPath), TStringBuf(dstDatabase)))
                 .Column(3, ValueOr(item.SrcChangefeedName, "n/a"));
+            size_t column = 4;
             if (options.ShowStats) {
                 row
-                    .Column(4, ValueOr(item.Stats.GetLag(), "n/a"))
-                    .Column(5, ProgressOr(item.Stats.GetInitialScanProgress(), "n/a"));
+                    .Column(column++, ValueOr(item.Stats.GetLag(), "n/a"))
+                    .Column(column++, ProgressOr(item.Stats.GetInitialScanProgress(), "n/a"));
+            }
+            if (anyIssues) {
+                row.Column(column, TString(item.Issues.ToOneLineString()));
             }
         }
         Out << Endl << "Items:" << Endl << table;
+    }
+
+    if (const auto& schemaSync = desc.GetSchemaSync()) {
+        const auto timeOr = [](const std::optional<TInstant>& value) {
+            return value ? value->ToStringUpToSeconds() : TString("never");
+        };
+        Out << Endl << "Schema sync:"
+            << Endl << "  Initial round: " << (schemaSync->InitialRoundDone ? "done" : "pending")
+            << Endl << "  Last round: " << timeOr(schemaSync->LastRoundTime)
+            << Endl << "  Last walk: " << timeOr(schemaSync->LastWalkTime)
+            << Endl << "  Objects: " << schemaSync->ObjectCount;
+        if (!schemaSync->RoundIssues.Empty()) {
+            Out << Endl << "  Round issues: " << schemaSync->RoundIssues.ToOneLineString();
+        }
+
+        if (!schemaSync->Objects.empty()) {
+            using EObjectState = NReplication::TReplicationDescription::TSchemaSyncObject::EState;
+            using EObjectKind = NReplication::TReplicationDescription::TSchemaSyncObject::EKind;
+            TPrettyTable table({ "Source", "Destination", "Kind", "State", "Issues" }, TPrettyTableConfig().WithoutRowDelimiters());
+            for (const auto& object : schemaSync->Objects) {
+                TStringBuf kind = "Unspecified";
+                switch (object.Kind) {
+                case EObjectKind::Unspecified: break;
+                case EObjectKind::Table: kind = "Table"; break;
+                case EObjectKind::Topic: kind = "Topic"; break;
+                }
+                TStringBuf state = "Unspecified";
+                switch (object.State) {
+                case EObjectState::Unspecified: break;
+                case EObjectState::Pending: state = "Pending"; break;
+                case EObjectState::Active: state = "Active"; break;
+                case EObjectState::Blocked: state = "Blocked"; break;
+                case EObjectState::Dropping: state = "Dropping"; break;
+                }
+                table.AddRow()
+                    .Column(0, SkipDatabasePrefix(TStringBuf(object.SrcPath), TStringBuf(srcDatabase)))
+                    .Column(1, SkipDatabasePrefix(TStringBuf(object.DstPath), TStringBuf(dstDatabase)))
+                    .Column(2, kind)
+                    .Column(3, state)
+                    .Column(4, TString(object.Issues.ToOneLineString()));
+            }
+            Out << Endl << "Objects not active:" << Endl << table;
+        }
+
+        if (!schemaSync->NotReplicated.empty()) {
+            Out << Endl << "Not replicated:";
+            for (const auto& path : schemaSync->NotReplicated) {
+                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(path), TStringBuf(srcDatabase));
+            }
+        }
     }
 
     Out << Endl;

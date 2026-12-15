@@ -49,6 +49,30 @@ struct TSchemeShard::TImport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
         TImportInfo::TPtr importInfo = it->second;
         NIceDb::TNiceDb db(txc.DB);
 
+        // A manual cancel must stop the import's helper actors: each of them holds
+        // a TImportInfo::TPtr, so leftover actors pin the whole import state in RAM
+        // and their late replies would otherwise resurrect the cancelled import.
+        auto killHelperActors = [&]() {
+            if (auto schemaMappingGetter = std::exchange(importInfo->SchemaMappingGetter, {})) {
+                Send(schemaMappingGetter, new TEvents::TEvPoisonPill());
+                Self->RunningImportSchemeGetters.erase(schemaMappingGetter);
+            }
+            for (auto& item : importInfo->Items) {
+                if (auto schemeGetter = std::exchange(item.SchemeGetter, {})) {
+                    Send(schemeGetter, new TEvents::TEvPoisonPill());
+                    Self->RunningImportSchemeGetters.erase(schemeGetter);
+                }
+                if (auto schemeQueryExecutor = std::exchange(item.SchemeQueryExecutor, {})) {
+                    Send(schemeQueryExecutor, new TEvents::TEvPoisonPill());
+                    Self->RunningImportSchemeQueryExecutors.erase(schemeQueryExecutor);
+                }
+                if (auto restorer = std::exchange(item.KesusRestorer, {})) {
+                    Send(restorer, new TEvents::TEvPoisonPill());
+                    Self->RunningImportKesusRestorers.erase(restorer);
+                }
+            }
+        };
+
         switch (importInfo->State) {
         case TImportInfo::EState::Done:
         case TImportInfo::EState::Cancelled:
@@ -58,7 +82,9 @@ struct TSchemeShard::TImport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
         case TImportInfo::EState::Waiting:
         case TImportInfo::EState::Cancellation:
             importInfo->Issue = "Cancelled manually";
-            importInfo->State = TImportInfo::EState::Cancelled;
+            // The progress transaction finishes the cancellation: it cancels outstanding transfers
+            // and restores the temporary compaction policies of the tables left in place.
+            importInfo->State = TImportInfo::EState::Cancellation;
 
             for (ui32 itemIdx : xrange(importInfo->Items.size())) {
                 const auto& item = importInfo->Items.at(itemIdx);
@@ -66,19 +92,13 @@ struct TSchemeShard::TImport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
                 switch (item.State) {
                 case TImportInfo::EState::Transferring:
                     if (item.WaitTxId != InvalidTxId) {
-                        importInfo->State = TImportInfo::EState::Cancellation;
                         Send(Self->SelfId(), CancelRestoreTableDataPropose(*importInfo, item.WaitTxId), 0, importInfo->Id);
-                    } else if (item.SubState == TImportInfo::TItem::ESubState::Proposed) {
-                        importInfo->State = TImportInfo::EState::Cancellation;
                     }
                     break;
 
                 case TImportInfo::EState::BuildIndexes:
                     if (item.WaitTxId != InvalidTxId) {
-                        importInfo->State = TImportInfo::EState::Cancellation;
                         Send(Self->SelfId(), CancelIndexBuildPropose(Self, *importInfo, item.WaitTxId), 0, importInfo->Id);
-                    } else if (item.SubState == TImportInfo::TItem::ESubState::Proposed) {
-                        importInfo->State = TImportInfo::EState::Cancellation;
                     }
                     break;
 
@@ -87,17 +107,13 @@ struct TSchemeShard::TImport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
                 }
             }
 
-            if (importInfo->State == TImportInfo::EState::Cancelled) {
-                importInfo->EndTime = TAppData::TimeProvider->Now();
-            }
+            killHelperActors();
+
+            // Wake up the progress transaction.
+            Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, importInfo->Id);
 
             Self->PersistImportState(db, *importInfo);
             Self->EraseEncryptionKey(db, *importInfo);
-            SendNotificationsIfFinished(importInfo);
-
-            if (importInfo->IsFinished()) {
-                AuditLogImportEnd(*importInfo.Get(), Self);
-            }
 
             return respond(Ydb::StatusIds::SUCCESS);
 
@@ -168,6 +184,7 @@ struct TSchemeShard::TImport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
                 found = true;
 
                 item.State = TImportInfo::EState::Cancelled;
+                item.WaitTxId = InvalidTxId;
                 itemIdx = i;
             }
 
@@ -187,16 +204,10 @@ struct TSchemeShard::TImport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
             return true;
         }
 
-        importInfo->State = TImportInfo::EState::Cancelled;
-        importInfo->EndTime = TAppData::TimeProvider->Now();
+        // All outstanding transfers are stopped. Wake up the progress transaction, which restores
+        // the temporary compaction policies (if any) and moves the import to Cancelled.
+        Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, importInfo->Id);
         Self->PersistImportState(db, *importInfo);
-        Self->EraseEncryptionKey(db, *importInfo);
-
-        SendNotificationsIfFinished(importInfo);
-
-        if (importInfo->IsFinished()) {
-            AuditLogImportEnd(*importInfo.Get(), Self);
-        }
 
         return true;
     }

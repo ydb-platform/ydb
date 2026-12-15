@@ -6,6 +6,8 @@
 #include <util/generic/vector.h>
 #include <util/system/types.h>
 
+#include <optional>
+
 namespace NKikimr {
 namespace NMiniKQL {
 
@@ -15,6 +17,8 @@ enum class EBuildSide : ui32 {
 };
 
 inline constexpr TStringBuf EqualNullsSettingName = "EqualNulls";
+inline constexpr TStringBuf MarkKeysSettingName = "MarkKeys";
+inline constexpr TStringBuf MarkJoinKindName = "Mark";
 
 struct TBlockHashJoinSettings {
     EBuildSide BuildSide = EBuildSide::Right;
@@ -23,6 +27,8 @@ struct TBlockHashJoinSettings {
     // equality, so a NULL on either side does not match. Rows with NULL in
     // these keys are valid join keys.
     TVector<ui32> EqualNullsKeys;
+    bool Mark = false;
+    TVector<ui32> MarkKeys;
     // Logical input sides, before applying BuildSide.
     EAnyJoinSettings Any = EAnyJoinSettings::None;
 

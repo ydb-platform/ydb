@@ -86,9 +86,6 @@ class TController::TTxInit: public TTxBase {
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
-            if (rowset.GetValueOrDefault<Schema::Replications::CommitProposed>(false)) {
-                Self->ReplicationsWithProposedCommit.insert(rid);
-            }
             if (rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false)) {
                 Self->DeferredAlters.insert(rid);
             }

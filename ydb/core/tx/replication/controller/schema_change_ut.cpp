@@ -6543,34 +6543,6 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, proposedTxId);
         runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
-
-    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposedBeforeHeartbeatResetAndRestart) {
-        // given
-        TEnv env;
-        const auto info = StartReplication(env, 2, "root@builtin", true);
-        auto& runtime = env.GetRuntime();
-        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
-        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
-        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
-        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
-        const auto proposedTxId = AssignWriteTx(env, info.ControllerId, 15000);
-        SendHeartbeat(env, info.ControllerId, first, TRowVersion(20000, 0));
-        SendHeartbeat(env, info.ControllerId, second, TRowVersion(20000, 0));
-        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, MakeSchemaChange(21000)));
-        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        UNIT_ASSERT(ReadWorkerHeartbeatStep(env, info.ControllerId, second) == 0u);
-        RestartController(env, info.ControllerId);
-        AttachWorkers(env, info.ControllerId, {first, second});
-        DescribeReplication(env, info);
-
-        // when
-        const auto nextTxId = AssignWriteTx(env, info.ControllerId, 25000);
-
-        // then
-        UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, proposedTxId);
-        runtime.RegisterService(MakeTxProxyID(), txProxy);
-    }
 }
 
 Y_UNIT_TEST_SUITE(IndexBuild) {

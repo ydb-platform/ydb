@@ -46,7 +46,6 @@ class StreamingTestBase:
             # Keep this protocol disabled while checking streaming compatibility.
             disabled_feature_flags=[
                 "enable_drain_on_shutdown",
-                "enable_data_shard_uncommitted_write_seq_num",
             ],
             extra_feature_flags=extra_feature_flags,
             additional_log_configs={

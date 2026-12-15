@@ -930,6 +930,101 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         UNIT_ASSERT_EQUAL_C(resultSet, "[[1;1;1;1]]", resultSet);
     }
 
+    void CreateMixedTypeJoinKeyTables(NQuery::TSession& session) {
+        const auto schema = session.ExecuteQuery(R"(
+            CREATE TABLE `/Root/ints` (id Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+            CREATE TABLE `/Root/decimals` (id Int64 NOT NULL, k Decimal(22,2) NOT NULL, int_key Int64, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        const auto insertInts = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/ints` (id, k) VALUES
+                (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8),
+                (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14), (15, 15), (16, 16);
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(insertInts.IsSuccess(), insertInts.GetIssues().ToString());
+        const auto insertDecimals = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/decimals` (id, k, int_key)
+            SELECT id, CAST(k AS Decimal(22,2)), k FROM `/Root/ints`;
+            UPSERT INTO `/Root/decimals` (id, k, int_key) VALUES (17, Decimal("1.50", 22, 2), NULL);
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(insertDecimals.IsSuccess(), insertDecimals.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST(HashShuffleMixedTypeJoinKeys) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        config.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr{TKikimrSettings(config).SetWithSampleTables(false)};
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateMixedTypeJoinKeyTables(session);
+
+        // Both tables are partitioned by id, so joining on k needs two shuffles.
+        for (const bool shuffleElimination : {false, true}) {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.UseBlockHashJoin = 'true';\n"
+                << "PRAGMA ydb.OptShuffleElimination = '" << (shuffleElimination ? "true" : "false") << "';\n"
+                << R"(
+                    PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                    PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+
+                    SELECT COUNT(*) AS matches
+                    FROM `/Root/ints` AS a
+                    JOIN `/Root/decimals` AS b ON a.k = b.k;
+                )";
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), TStringBuilder() << result.GetIssues().ToString() << "\n" << query);
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
+        }
+    }
+
+    Y_UNIT_TEST(BlockHashShuffleV1OptionalJoinKeys) {
+        NKikimrConfig::TAppConfig config;
+        auto* tableService = config.MutableTableServiceConfig();
+        tableService->SetEnableNewRBO(false);
+        tableService->SetAllowOlapDataQuery(true);
+        tableService->SetDefaultHashShuffleFuncType(NKikimrConfig::TTableServiceConfig_EHashKind_HASH_V1);
+        tableService->SetBlockChannelsMode(NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_FORCE);
+        TKikimrRunner kikimr{TKikimrSettings(config).SetWithSampleTables(false)};
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateMixedTypeJoinKeyTables(session);
+
+        // Check a key that's already nullable and a key whose cast can fail.
+        for (const TStringBuf join : {"INNER JOIN `/Root/decimals` AS b ON a.k = b.int_key", "LEFT JOIN `/Root/decimals` AS b ON a.k = b.k"}) {
+            const TString query = TStringBuilder() << R"(
+                PRAGMA ydb.UseBlockHashJoin = 'true';
+                PRAGMA ydb.UseScalarHashJoin = 'true';
+                PRAGMA ydb.OptShuffleElimination = 'false';
+                PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+
+                SELECT COUNT(b.id) AS matches FROM `/Root/ints` AS a
+            )" << join << ';';
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
+
+            const auto plan = result.GetStats()->GetPlan();
+            UNIT_ASSERT(plan);
+            NJson::TJsonValue planJson;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(*plan, &planJson, true), *plan);
+            const auto hashFunctions = FindPlanNodes(planJson.GetMapSafe().at("Plan"), "HashFunc");
+            UNIT_ASSERT_VALUES_EQUAL_C(hashFunctions.size(), 2, *plan);
+            for (const auto& hashFunction : hashFunctions) {
+                UNIT_ASSERT_VALUES_EQUAL_C(hashFunction.GetStringSafe(), "HashV1", *plan);
+            }
+
+            const auto ast = result.GetStats()->GetAst();
+            UNIT_ASSERT(ast);
+            UNIT_ASSERT_C(TStringBuf(*ast).Contains("BlockHashJoinCore"), *ast);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(ShuffleEliminationManyKeysJoinPredicate, EnableSeparationComputeActorsFromRead) {
         auto [plan, resultSets] = ExecuteJoinOrderTestGenericQueryWithStats(
             "queries/shuffle_elimination_many_keys_join_predicate.sql", "stats/tpch1000s.json", false, true, true, {.EnableSeparationComputeActorsFromRead = EnableSeparationComputeActorsFromRead}

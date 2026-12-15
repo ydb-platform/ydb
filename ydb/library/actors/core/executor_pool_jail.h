@@ -47,7 +47,7 @@ namespace NActors {
         }
 
         void AddPool(ui32 poolId, const std::vector<size_t> &pids) {
-            if (poolId < PoolCount) {
+            if (poolId >= PoolCount) {
                 return;
             }
             if (Pools[poolId].Guards) {

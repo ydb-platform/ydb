@@ -739,6 +739,135 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_C(!TString(desc.ShortDebugString()).Contains("cannot be followed"), desc.ShortDebugString());
         join.Release();
     }
+
+    enum class EForbiddenOrder {
+        SameBatchForbiddenFirst,
+        SameBatchForbiddenLast,
+        NeighbourAfterBlock,
+        ForbiddenAfterNeighbour,
+    };
+
+    // YDBBUGS-1539: the replication account may only describe t3; t4 in the same directory must still flow.
+    void ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder order) {
+        const TString user = "replicator@builtin";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key));",
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/t1` TO `" << user << "`;",
+        }, "/Root/src", {}, {}, user);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "t1 replicated");
+
+        const auto object = [&](const TString& path) {
+            std::optional<NKikimrReplication::TSchemaSyncState::TObject> result;
+            const auto desc = env.Describe();
+            for (const auto& item : desc.GetSchemaSync().GetObjects()) {
+                if (item.GetSrcPath() == path) {
+                    result = item;
+                }
+            }
+            return result;
+        };
+        const auto hasTarget = [&](const TString& path) {
+            const auto desc = env.Describe();
+            return AnyOf(desc.GetTargets(), [&](const auto& target) { return target.GetSrcPath() == path; });
+        };
+        const auto createT3 = [&] {
+            env.Exec(env.Source, "CREATE TABLE `/Root/src/t3` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        };
+        const auto createT4 = [&] {
+            env.Exec(env.Source, "CREATE TABLE `/Root/src/t4` (key Uint32, value Utf8, PRIMARY KEY (key));");
+            env.Exec(env.Source, TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/t4` TO `" << user << "`;");
+            env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (1u, "a"u);)");
+        };
+        const auto waitT3Blocked = [&] {
+            env.WaitFor([&] {
+                const auto t3 = object("/Root/src/t3");
+                return t3 && t3->GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED;
+            }, "t3 blocked");
+        };
+        // Stream creates wait at the limiter until the grant on t4 is in place.
+        const auto releaseCreates = [&](const TVector<TString>& joined) {
+            env.WaitFor([&] { return AllOf(joined, hasTarget); }, "joined targets");
+            env.SetCreateStreamLimit(1);
+            env.PokeCreateStreamQueue();
+        };
+
+        switch (order) {
+        case EForbiddenOrder::SameBatchForbiddenFirst:
+            env.SetCreateStreamLimit(0);
+            createT3();
+            createT4();
+            releaseCreates({"/Root/src/t3", "/Root/src/t4"});
+            break;
+        case EForbiddenOrder::SameBatchForbiddenLast:
+            env.SetCreateStreamLimit(0);
+            createT4();
+            createT3();
+            releaseCreates({"/Root/src/t3", "/Root/src/t4"});
+            break;
+        case EForbiddenOrder::NeighbourAfterBlock:
+            createT3();
+            waitT3Blocked();
+            env.SetCreateStreamLimit(0);
+            createT4();
+            releaseCreates({"/Root/src/t4"});
+            break;
+        case EForbiddenOrder::ForbiddenAfterNeighbour:
+            env.SetCreateStreamLimit(0);
+            createT4();
+            releaseCreates({"/Root/src/t4"});
+            env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]]])"; }, "t4 replicated");
+            createT3();
+            break;
+        }
+
+        // Bounded: a few poll intervals plus the initial scan, far below the 30 s backoff of t3.
+        const auto bound = TDuration::Seconds(20);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]]])"; }, "t4 initial rows", bound);
+        waitT3Blocked();
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (2u, "b"u);)");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "t4 control rows", bound);
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "t1 control rows", bound);
+
+        // Through the next rounds, with t3's cleanup and retries running.
+        env.WaitRound();
+        env.WaitRound();
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (3u, "c"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]];[[2u];["b"]];[[3u];["c"]]])";
+        }, "t4 later rows", bound);
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        const auto t3 = object("/Root/src/t3");
+        UNIT_ASSERT_C(t3 && t3->GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED, desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(t3->GetIssue(), "UNAUTHORIZED");
+        const auto t4 = object("/Root/src/t4");
+        UNIT_ASSERT_C(!t4 || t4->GetState() != NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED, desc.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameBatchForbiddenFirst) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameBatchForbiddenFirst);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameBatchForbiddenLast) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameBatchForbiddenLast);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourJoiningAfterBlock) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::NeighbourAfterBlock);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockReplicatedNeighbour) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::ForbiddenAfterNeighbour);
+    }
 }
 
 }

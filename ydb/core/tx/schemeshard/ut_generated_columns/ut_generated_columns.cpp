@@ -1400,6 +1400,137 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(GeneratedCompositeKeyProjectionAndLastRow, NotNull) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableNotNullDataColumns(true));
+        const auto steps = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchRows(4);
+        const ui64 fullRowBytes = TSerializedCellVec::SerializedSize({TCell::Make<ui32>(1), TCell::Make<ui32>(11)})
+            + TSerializedCellVec::SerializedSize({TCell::Make<i32>(101), TCell::Make<i32>(1001)});
+        runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(2 * fullRowBytes + 1);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "k1" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            Columns { Name: "k2" Type: "Uint32" }
+            Columns { Name: "b" Type: "Int32" }
+            KeyColumnNames: ["k1", "k2"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto table = DescribePath(runtime, "/MyRoot/Table", true);
+        for (ui32 k = 1; k <= 3; ++k) {
+            UploadRow(runtime, table, 0, {FindColumn(table, "k1")->GetId(), FindColumn(table, "k2")->GetId()},
+                {FindColumn(table, "a")->GetId(), FindColumn(table, "b")->GetId()},
+                {TCell::Make(k), TCell::Make<ui32>(k + 10)},
+                {TCell::Make<i32>(100 + k), k == 3 ? TCell() : TCell::Make<i32>(1000 + k)});
+        }
+        const auto program = [&] {
+            NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+            NMiniKQL::TTypeEnvironment types(alloc);
+            NMiniKQL::TProgramBuilder builder(types, *runtime.GetAppData().FunctionRegistry);
+            const auto integer = builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Int32));
+            const auto key = builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32));
+            const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(types)
+                .Add("b", integer).Add("k2", key).Add("a", integer).Add("k1", key).Build());
+            const auto value = builder.Add(builder.Add(builder.Member(row, "b"),
+                builder.Mul(builder.Cast(builder.Member(row, "k2"), integer), builder.NewDataLiteral<i32>(10))),
+                builder.Add(builder.Mul(builder.Member(row, "a"), builder.NewDataLiteral<i32>(100)),
+                    builder.Mul(builder.Cast(builder.Member(row, "k1"), integer), builder.NewDataLiteral<i32>(1000))));
+            return NGeneratedColumns::SerializeRowProgram(row, value, types);
+        }();
+        auto request = MakeStoredGeneratedBuildRequest(++txId,
+            "b + CAST(k2 AS Int32) * 10 + a * 100 + CAST(k1 AS Int32) * 1000", "b", program);
+        auto* column = request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0);
+        column->SetNotNull(NotNull);
+        for (const TString& name : {"k2", "a", "k1"}) {
+            column->mutable_default_from_expression()->AddDependencyColumnNames(name);
+        }
+        TVector<TVector<ui32>> batches;
+        auto observer = runtime.AddObserver<NDataShard::TEvGeneratedColumn::TEvEvaluateBatch>([&](const auto& event) {
+            TVector<ui32> keys;
+            for (const auto& row : event->Get()->Rows) {
+                // The two key fields are carried only in Key; ordinary input cells are a and b.
+                UNIT_ASSERT_VALUES_EQUAL(row.Key.GetCells().size(), 2);
+                keys.push_back(row.Key.GetCells()[0].template AsValue<ui32>());
+                UNIT_ASSERT_VALUES_EQUAL(TSerializedCellVec(row.Cells).GetCells().size(), 2);
+            }
+            batches.push_back(keys);
+        });
+        SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), std::move(request));
+        env.TestWaitNotification(runtime, txId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), NotNull
+            ? Ydb::Table::IndexBuildState::STATE_REJECTED : Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(batches, (TVector<TVector<ui32>>{{1, 2}, {3}}));
+        if (NotNull) {
+            UNIT_ASSERT_C(build.GetIndexBuild().IssuesSize() > 0, build.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(build.GetIndexBuild().GetIssues(0).message(), "Generated column 'g' must be non-NULL");
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        } else {
+            const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+            const auto data = ReadTable(runtime, shard, "Table", {"k1", "k2"}, {"k1", "k2", "g"});
+            const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+            UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 3);
+            for (ui32 k = 1; k <= 3; ++k) {
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[k - 1]["k1"]), k);
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[k - 1]["k2"]), k + 10);
+                if (k == 3) {
+                    UNIT_ASSERT(rows[k - 1]["g"].IsNull());
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(rows[k - 1]["g"].GetDataType(), NScheme::NTypeIds::Int32);
+                    UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[k - 1]["g"]), 11100 + 1111 * k);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(GeneratedDecimalModifiersAndConstantValues) {
+        for (const ui32 scale : {3u, 7u}) {
+            TTestBasicRuntime runtime;
+            TTestEnv env(runtime);
+            const auto steps = AdvanceFakeMediatorSteps(runtime);
+            EnableStoredGeneratedBackfill(runtime);
+            ui64 txId = 100;
+            const auto table = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+            const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+            SeedGeneratedInt32Rows(runtime, shard);
+            const ui32 precision = scale == 3 ? 9 : 22;
+            const auto program = [&] {
+                NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+                NMiniKQL::TTypeEnvironment types(alloc);
+                NMiniKQL::TProgramBuilder builder(types, *runtime.GetAppData().FunctionRegistry);
+                const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(types).Build());
+                return NGeneratedColumns::SerializeRowProgram(row, builder.NewDecimalLiteral(1234567, precision, scale), types);
+            }();
+            auto request = MakeStoredGeneratedBuildRequest(++txId,
+                scale == 3 ? "CAST(1234.567 AS Decimal(9,3))" : "CAST(0.1234567 AS Decimal(22,7))", "", program);
+            auto* column = request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0);
+            column->mutable_default_from_expression()->ClearDependencyColumnNames();
+            auto* type = column->mutable_default_from_literal()->mutable_type();
+            type->clear_type_id();
+            type->mutable_decimal_type()->set_precision(precision);
+            type->mutable_decimal_type()->set_scale(scale);
+            SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), std::move(request));
+            env.TestWaitNotification(runtime, txId);
+            const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+            UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
+                build.DebugString());
+            const auto schema = DescribePath(runtime, "/MyRoot/Table");
+            const auto* generated = FindColumn(schema, "g");
+            UNIT_ASSERT(generated);
+            UNIT_ASSERT_VALUES_EQUAL(generated->GetTypeInfo().GetDecimalPrecision(), precision);
+            UNIT_ASSERT_VALUES_EQUAL(generated->GetTypeInfo().GetDecimalScale(), scale);
+            const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
+            const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+            UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["key"]), 1);
+            UNIT_ASSERT_VALUES_EQUAL(rows[0]["g"].GetDataType(), NScheme::NTypeIds::Decimal);
+            UNIT_ASSERT_VALUES_EQUAL(rows[0]["g"].GetDataText(), scale == 3 ? "1234.567" : "0.1234567");
+        }
+    }
+
     Y_UNIT_TEST(GeneratedWideMixedProjection) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -1571,6 +1702,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                         UNIT_ASSERT_VALUES_EQUAL(counters.Size(), 1);
                         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(counters[0]["RowsProcessed"]), 2);
                         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(counters[0]["ReadBytesProcessed"]), 2 * expectedBytes);
+                        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+                        const auto final = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
+                        const auto rows = NClient::TValue::Create(final)["Result"]["List"];
+                        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 2);
+                        for (ui32 key = 1; key <= 2; ++key) {
+                            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[key - 1]["key"]), key);
+                            UNIT_ASSERT_VALUES_EQUAL(rows[key - 1]["g"].GetDataType(), NScheme::NTypeIds::Int32);
+                            UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[key - 1]["g"]), constant ? 42 : projected ? 7 : key);
+                        }
                     }
                     Cerr << "projection=" << projected << " constant=" << constant << " limit=" << limit
                         << " state=" << build.GetIndexBuild().GetState() << " batches=" << batches.size()

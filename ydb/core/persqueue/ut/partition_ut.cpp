@@ -157,6 +157,10 @@ public:
         return partition.PendingReplicationData.has_value();
     }
 
+    static NKikimrPQ::EScaleStatus GetScaleStatus(const TPartition& partition) {
+        return partition.ScaleStatus;
+    }
+
 private:
     TInitMetaStep* MetaStep;
 };
@@ -3555,6 +3559,42 @@ TActorId TPartitionFixture::StartMirrorer(bool mirrorConsumerOffsets) {
     WaitPartitionConfigChanged();
     UNIT_ASSERT(mirrorer);
     return mirrorer;
+}
+
+Y_UNIT_TEST_F(MirrorFromTogglesLocalAutopartitioning, TPartitionFixture)
+{
+    Ctx->Runtime->UpdateCurrentTime(TInstant::Days(1));
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}});
+    UNIT_ASSERT(Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvInitComplete>(Ctx->Edge, TDuration::Seconds(1)));
+
+    const auto applyConfig = [&] {
+        Config.SetVersion(Config.GetVersion() + 1);
+        SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+        WaitCmdWrite();
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitPartitionConfigChanged();
+    };
+
+    Config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+    Config.MutablePartitionStrategy()->SetMaxPartitionCount(4);
+    applyConfig();
+    const auto mirrorer = StartMirrorer();
+
+    auto split = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>(0, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    split->Record.MutableParticipatingPartitions()->AddChildPartitionIds(1);
+    split->Record.MutableParticipatingPartitions()->AddChildPartitionIds(2);
+    Ctx->Runtime->Send(ActorId, mirrorer, split.Release());
+    UNIT_ASSERT(TPartitionTestWrapper::GetScaleStatus(*partition) == NKikimrPQ::EScaleStatus::NEED_SPLIT);
+
+    // Completing a config write on an idle mirror must not cancel the source split.
+    Config.MutablePartitionConfig()->SetLifetimeSeconds(TDuration::Hours(12).Seconds());
+    applyConfig();
+    UNIT_ASSERT(TPartitionTestWrapper::GetScaleStatus(*partition) == NKikimrPQ::EScaleStatus::NEED_SPLIT);
+
+    // Once detached, the partition should evaluate its own load again.
+    Config.MutablePartitionConfig()->ClearMirrorFrom();
+    applyConfig();
+    UNIT_ASSERT(TPartitionTestWrapper::GetScaleStatus(*partition) == NKikimrPQ::EScaleStatus::NORMAL);
 }
 
 Y_UNIT_TEST_F(DisabledReplicationDiscardsBufferedOffsets, TPartitionFixture)

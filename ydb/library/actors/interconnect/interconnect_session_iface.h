@@ -40,6 +40,9 @@ namespace NActors {
         // TInterconnectSessionTCP returns true; TInterconnectSessionTCPv2 returns false.
         virtual bool SupportsContinuation() const = 0;
 
+        // V1 for TInterconnectSessionTCP, V2 for TInterconnectSessionTCPv2.
+        virtual EInterconnectSessionVersion GetSessionVersion() const = 0;
+
         // field-like accessors used by the proxy (replacing former direct member access)
         virtual const TSessionParams& GetParams() const = 0;
         virtual const TIntrusivePtr<NInterconnect::TStreamSocket>& GetSocket() const = 0;

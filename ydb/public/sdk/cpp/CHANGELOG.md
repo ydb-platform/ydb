@@ -1,5 +1,7 @@
 * Added Topic reader histograms `ydb.topic.reader.compression.duration` and `ydb.topic.reader.message.processing.duration` in seconds, labelled with `codec`, `outcome` and, on failure, `error.type`, recorded for messages the reader decompresses (a codec other than RAW, `Decompress(true)`) and published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry.
 
+* Fixed PersQueue dropping the `_write_mode` attribute when copying topic settings into `CreateTopic` and `AlterTopic` requests.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0
@@ -11,6 +13,8 @@
 * Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry. Non-empty reader names must be unique per metric registry until the owning read session is destroyed; a duplicate closes the new session with `BAD_REQUEST`.
 
 * Added `TDriverConfig::SetGrpcChannelCloseTimeout()` to cancel discovery-routed RPCs after the SDK applies an address removal. The default `TDuration::Max()` disables cancellation. A canceled RPC returns `CLIENT_CANCELLED`, which ends even an idempotent `RetryOperation`.
+
+* Added draft replication item checksum status and retained comparison history.
 
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "service_mask.h"
+#include <ydb/core/driver_lib/service_initializer/service_mask.h>
 
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/base/bridge_failover_on_startup.h>

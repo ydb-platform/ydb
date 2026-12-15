@@ -78,6 +78,7 @@
 - [ALTER STREAMING QUERY](../../yql/reference/syntax/alter-streaming-query.md) — изменение и управление состоянием;
 - [DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md) — удаление.
 
+{% if feature_federated_queries %}Чтобы посмотреть текущее определение запроса, используйте [SHOW CREATE STREAMING QUERY](../../yql/reference/syntax/show_create.md#streaming-queries).{% endif %}
 Состояние запросов доступно в системной таблице [`.sys/streaming_queries`](../../dev/system-views.md#streaming).
 
 ## Язык запросов {#syntax}

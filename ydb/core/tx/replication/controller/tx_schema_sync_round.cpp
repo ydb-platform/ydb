@@ -50,6 +50,9 @@ public:
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
+        if (!result.Success) {
+            Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
+        }
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
@@ -592,6 +595,39 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     }
     EraseSchemaSync(db, replication.GetId(), replication.GetSchemaSync());
     replication.GetSchemaSync() = {};
+}
+
+void TController::UpdateSchemaSyncCounters(ui64 rid) {
+    auto replication = Find(rid);
+    if (!replication || !IsSchemaSync(replication->GetConfig())) {
+        SchemaSyncCounts.erase(rid);
+        return UpdateSchemaSyncCounters();
+    }
+    const auto& state = replication->GetSchemaSync();
+    TSchemaSyncCounts counts;
+    counts.FailedTargets = CountFailedTargets(*replication);
+    counts.NotReplicatedObjects = state.NotReplicated.size();
+    for (const auto& [_, object] : state.Objects) {
+        counts.NotReplicatedObjects += object.NotReplicatedIndexes.size();
+        counts.BlockedObjects += object.State == ESchemaObjectState::Blocked;
+        counts.PendingObjects += object.State == ESchemaObjectState::Pending;
+    }
+    SchemaSyncCounts[rid] = counts;
+    UpdateSchemaSyncCounters();
+}
+
+void TController::UpdateSchemaSyncCounters() {
+    TSchemaSyncCounts total;
+    for (const auto& [_, counts] : SchemaSyncCounts) {
+        total.FailedTargets += counts.FailedTargets;
+        total.NotReplicatedObjects += counts.NotReplicatedObjects;
+        total.BlockedObjects += counts.BlockedObjects;
+        total.PendingObjects += counts.PendingObjects;
+    }
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_FAILED_TARGETS] = total.FailedTargets;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_NOT_REPLICATED_OBJECTS] = total.NotReplicatedObjects;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_BLOCKED_OBJECTS] = total.BlockedObjects;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_PENDING_OBJECTS] = total.PendingObjects;
 }
 
 void TController::RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx) {

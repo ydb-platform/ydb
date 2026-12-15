@@ -76,6 +76,7 @@ bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashS
 // A failed drop of our destination or of the source stream, with no stream work left.
 bool IsFailedTargetRemoval(const TReplication::ITarget& target);
 
+ui64 CountFailedTargets(const TReplication& replication); // destination or source stream in error
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);

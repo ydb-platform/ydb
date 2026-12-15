@@ -91,6 +91,15 @@ bool IsFailedTargetRemoval(const TReplication::ITarget& target) {
         && stream != TReplication::EStreamState::Creating && stream != TReplication::EStreamState::Removing;
 }
 
+ui64 CountFailedTargets(const TReplication& replication) {
+    ui64 count = 0;
+    for (const auto* target : replication.GetTargets()) {
+        count += target->GetDstState() == TReplication::EDstState::Error
+            || target->GetStreamState() == TReplication::EStreamState::Error;
+    }
+    return count;
+}
+
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;

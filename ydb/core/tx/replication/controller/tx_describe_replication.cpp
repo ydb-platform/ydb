@@ -1,6 +1,7 @@
 #include "controller_impl.h"
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "target_base.h"
 #include "util.h"
 
@@ -603,6 +604,19 @@ public:
             }
             if (hasTableTarget && totalScanProgress) {
                 state.MutableStandBy()->SetInitialScanProgress(totalScanProgress->GetProgress());
+            }
+            if (IsSchemaSync(replication->GetConfig())) {
+                auto addWarning = [&](const TString& message) {
+                    auto& issue = *state.MutableStandBy()->AddIssues();
+                    issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
+                    issue.set_message(message);
+                };
+                if (const auto failed = CountFailedTargets(*replication)) {
+                    addWarning(TStringBuilder() << "Schema sync degraded: " << failed << " target(s) failed");
+                }
+                if (const auto& issue = replication->GetSchemaSync().RoundIssue) {
+                    addWarning(TStringBuilder() << "Schema sync round failed: " << issue);
+                }
             }
             break;
         case TReplication::EState::Done:

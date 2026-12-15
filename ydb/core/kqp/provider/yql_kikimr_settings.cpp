@@ -113,6 +113,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, BlockHashJoinSwapLeftJoinSides);
     REGISTER_SETTING(*this, EnableBlockHashJoinEqualNulls);
     REGISTER_SETTING(*this, UseScalarHashJoinForMap);
+    REGISTER_SETTING(*this, EnableHashJoinAny);
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
     REGISTER_SETTING(*this, EnableOrderPreservingLookupJoin);
     REGISTER_SETTING(*this, OptEnableParallelUnionAllConnectionsForExtend);
@@ -423,6 +424,10 @@ bool TKikimrConfiguration::GetEnableBlockHashJoinEqualNulls() const {
 
 bool TKikimrConfiguration::GetUseScalarHashJoinForMap() const {
     return UseScalarHashJoinForMap.Get().GetOrElse(TTableServiceConfig::GetUseScalarHashJoinForMap());
+}
+
+bool TKikimrConfiguration::GetEnableHashJoinAny() const {
+    return EnableHashJoinAny.Get().GetOrElse(TTableServiceConfig::GetEnableHashJoinAny());
 }
 
 bool TKikimrConfiguration::GetEnableNewRBOPhysicalStagePeephole() const {

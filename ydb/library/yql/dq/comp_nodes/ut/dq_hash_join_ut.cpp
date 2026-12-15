@@ -2634,6 +2634,103 @@ void TestWithSlowSpiller(TJoinTestData testData, bool blockJoin) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
+    Y_UNIT_TEST_TWIN(TestAnyJoinSides, BlockJoin) {
+        for (const auto side : {EBuildSide::Right, EBuildSide::Left}) {
+            for (const auto any : {EAnyJoinSettings::Left, EAnyJoinSettings::Right, EAnyJoinSettings::Both}) {
+                TJoinTestData td;
+                auto& setup = *td.Setup;
+                td.Kind = EJoinKind::Inner;
+                td.JoinSettings.BuildSide = side;
+                td.JoinSettings.Any = any;
+                td.BlockSize = 1;
+                td.Left = ConvertVectorsToTuples(setup, TVector<ui64>{1, 2, 1}, TVector<ui64>{10, 20, 11});
+                td.Right = ConvertVectorsToTuples(setup, TVector<ui64>{1, 1, 2, 1}, TVector<ui64>{30, 31, 40, 32});
+
+                TVector<ui64> keys = {2}, left = {20}, right = {40};
+                for (ui64 l = 10; l <= (IsAnyJoinLeft(any) ? 10 : 11); ++l) {
+                    for (ui64 r = 30; r <= (IsAnyJoinRight(any) ? 30 : 32); ++r) {
+                        keys.push_back(1);
+                        left.push_back(l);
+                        right.push_back(r);
+                    }
+                }
+                td.Result = ConvertVectorsToTuples(setup, keys, left, keys, right);
+                Test(std::move(td), BlockJoin);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinPreservedRows, BlockJoin) {
+        using TKeys = TVector<std::optional<ui64>>;
+        for (const auto side : {EBuildSide::Right, EBuildSide::Left}) {
+            for (const auto kind : {EJoinKind::Left, EJoinKind::LeftSemi, EJoinKind::LeftOnly}) {
+                for (const bool equalNulls : {false, true}) {
+                    TJoinTestData td;
+                    auto& setup = *td.Setup;
+                    td.Kind = kind;
+                    td.JoinSettings.BuildSide = side;
+                    td.JoinSettings.Any = EAnyJoinSettings::Both;
+                    if (equalNulls) {
+                        td.JoinSettings.EqualNullsKeys = {0};
+                    }
+                    const auto null = std::nullopt;
+                    td.Left = ConvertVectorsToTuples(setup, TKeys{1, 2, null, 2, 1, null}, TVector<ui64>{1, 2, 3, 4, 5, 6});
+                    td.Right = ConvertVectorsToTuples(setup, TKeys{1, null, 1, null}, TVector<ui64>{7, 8, 9, 10});
+                    if (kind == EJoinKind::Left) {
+                        td.Result = equalNulls
+                            ? ConvertVectorsToTuples(setup, TKeys{1, 2, null}, TVector<ui64>{1, 2, 3},
+                                                     TKeys{1, null, null}, TKeys{7, null, 8})
+                            : ConvertVectorsToTuples(setup, TKeys{1, 2, null, null}, TVector<ui64>{1, 2, 3, 6},
+                                                     TKeys{1, null, null, null}, TKeys{7, null, null, null});
+                    } else if (kind == EJoinKind::LeftSemi) {
+                        td.Result = equalNulls
+                            ? ConvertVectorsToTuples(setup, TKeys{1, null}, TVector<ui64>{1, 3})
+                            : ConvertVectorsToTuples(setup, TKeys{1}, TVector<ui64>{1});
+                    } else {
+                        td.Result = equalNulls
+                            ? ConvertVectorsToTuples(setup, TKeys{2}, TVector<ui64>{2})
+                            : ConvertVectorsToTuples(setup, TKeys{2, null, null}, TVector<ui64>{2, 3, 6});
+                    }
+                    Test(std::move(td), BlockJoin);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinVariableKeys, BlockJoin) {
+        for (const bool spill : {false, true}) {
+            TJoinTestData td;
+            auto& setup = *td.Setup;
+            td.Kind = EJoinKind::Inner;
+            td.JoinSettings.Any = EAnyJoinSettings::Both;
+            td.LeftKeyColmns = td.RightKeyColmns = {0, 1};
+            const TString prefix(100, 'x');
+            TVector<TString> first, second;
+            for (int i = 0; i < 8192; ++i) {
+                first.push_back(prefix + ToString(i % 2));
+                second.push_back(prefix + ToString(i % 3));
+            }
+            td.Left = ConvertVectorsToTuples(setup, first, second);
+            td.Right = ConvertVectorsToTuples(setup, first, second);
+            first.resize(6);
+            second.resize(6);
+            td.Result = ConvertVectorsToTuples(setup, first, second, first, second);
+            if (spill) {
+                td.JoinMemoryConstraint = 1_MB;
+                td.ExpectsSpilling = true;
+            }
+            Test(std::move(td), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinResumeProbe, BlockJoin) {
+        auto td = HighFanoutInnerJoinTestData();
+        td.JoinSettings.Any = EAnyJoinSettings::Left;
+        td.Left = ConvertVectorsToTuples(*td.Setup, TVector<ui64>{1, 1},
+                                         TVector<TString>{TString(HighFanoutValueSize, 'P'), "duplicate"});
+        Test(std::move(td), BlockJoin);
+    }
+
     Y_UNIT_TEST_TWIN(TestBasicPassthrough, BlockJoin) {
         Test(BasicInnerJoinTestData(), BlockJoin);
     }

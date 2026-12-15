@@ -139,6 +139,17 @@ TRuntimeNode TDqProgramBuilder::AsTuple(TArrayRef<const ui32> nums) {
     return NewTuple(tupleNodes);
 }
 
+TRuntimeNode TDqProgramBuilder::HashJoinSettingsTuple(const TBlockHashJoinSettings& settings) {
+    TRuntimeNode::TList nodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
+    if (!settings.EqualNullsKeys.empty() || settings.Any != EAnyJoinSettings::None) {
+        nodes.push_back(AsTuple(settings.EqualNullsKeys));
+    }
+    if (settings.Any != EAnyJoinSettings::None) {
+        nodes.push_back(NewDataLiteral(static_cast<ui32>(settings.Any)));
+    }
+    return NewTuple(nodes);
+}
+
 TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forceOptional) {
     std::vector<TType*> columns;
     if (UnwrapBlockTypes(GetWideComponents(input.GetStaticType()), columns)) {
@@ -206,11 +217,7 @@ TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntim
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
-    TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
-    if (!settings.EqualNullsKeys.empty()) {
-        settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
-    }
-    callableBuilder.Add(NewTuple(settingsNodes));
+    callableBuilder.Add(HashJoinSettingsTuple(settings));
     AddJoinFilters(callableBuilder, leftStream, rightStream, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);
@@ -236,11 +243,7 @@ TRuntimeNode TDqProgramBuilder::DqScalarHashJoin(TRuntimeNode leftFlow, TRuntime
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
-    TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
-    if (!settings.EqualNullsKeys.empty()) {
-        settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
-    }
-    callableBuilder.Add(NewTuple(settingsNodes));
+    callableBuilder.Add(HashJoinSettingsTuple(settings));
     AddJoinFilters(callableBuilder, leftFlow, rightFlow, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);

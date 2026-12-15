@@ -250,7 +250,9 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
                                                     .Probe = {ctx, streams, meta, Converters_, ESide::Probe}},
                     ctx, "BlockHashJoin",
                     TSides<const NPackedTuple::TTupleLayout*>{.Build = Converters_.Build->GetTupleLayout(),
-                                                              .Probe = Converters_.Probe->GetTupleLayout()})
+                                                              .Probe = Converters_.Probe->GetTupleLayout()},
+                    SidesForLeftBuild(meta->Settings.LeftIsBuild(), IsAnyJoinLeft(meta->Settings.Any),
+                                      IsAnyJoinRight(meta->Settings.Any)))
             , Ctx_(&ctx)
             , Output_(meta, {.Build = Converters_.Build.get(), .Probe = Converters_.Probe.get()}, userBuildTypes, ctx.ArrowMemoryPool)
             , PairFilter_(std::move(pairFilter))

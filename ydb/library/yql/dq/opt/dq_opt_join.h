@@ -20,6 +20,7 @@ struct TOptimizerStatistics;
 namespace NDq {
 
 struct TEquiJoinCallbacks {
+    bool UseScalarHashJoinForAny = false;
     std::function<EJoinAlgoType(const TVector<TString>&)>   GetAlgoHint       = {};
     std::function<void(const TVector<TString>&)>            OnAlgoHintApplied = {};
     std::function<void(const TExprNode*, const TExprNode*)> TransferStats     = {};
@@ -49,7 +50,8 @@ NNodes::TExprBase DqBuildJoin(
     bool shuffleEliminationWithMap = false,
     bool buildCollectStage=true,
     bool blockHashJoinBuildSideLeft = false,
-    bool useScalarHashJoinForMap = false
+    bool useScalarHashJoinForMap = false,
+    bool enableHashJoinAny = false
 );
 
 NNodes::TExprBase DqBuildHashJoin(

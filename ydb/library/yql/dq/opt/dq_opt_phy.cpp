@@ -3226,6 +3226,22 @@ TMaybeNode<TDqJoin> DqFlipJoin(const TDqJoin& join, TExprContext& ctx) {
         return {};
     }
 
+    TMaybeNode<TCoAtomList> newFlags;
+    if (TMaybeNode<TCoAtomList> flags = join.Flags()) {
+        auto flagsBuilder = Build<TCoAtomList>(ctx, flags.Cast().Pos());
+        for (auto flag: flags.Cast()) {
+            TStringBuf tail;
+            if( flag.Value().AfterPrefix("Left", tail)) {
+                flagsBuilder.Add().Value("Right" + TString(tail)).Build();
+            } else if ( flag.Value().AfterPrefix("Right", tail)) {
+                flagsBuilder.Add().Value("Left" + TString(tail)).Build();
+            } else {
+                flagsBuilder.Add(flag);
+            }
+        }
+        newFlags = flagsBuilder.Done();
+    }
+
     auto joinKeysBuilder = Build<TDqJoinKeyTupleList>(ctx, join.Pos());
     for (const auto& keys : join.JoinKeys()) {
         joinKeysBuilder.Add<TDqJoinKeyTuple>()
@@ -3246,6 +3262,10 @@ TMaybeNode<TDqJoin> DqFlipJoin(const TDqJoin& join, TExprContext& ctx) {
         .LeftJoinKeyNames(join.RightJoinKeyNames())
         .RightJoinKeyNames(join.LeftJoinKeyNames())
         .JoinAlgo(join.JoinAlgo())
+        .ShuffleLeftSideBy(join.ShuffleRightSideBy())
+        .ShuffleRightSideBy(join.ShuffleLeftSideBy())
+        .JoinAlgoOptions(join.JoinAlgoOptions())
+        .Flags(newFlags)
         .Done();
 }
 
@@ -3265,7 +3285,8 @@ TExprBase DqBuildJoin(
     bool shuffleEliminationWithMap,
     bool buildCollectStage,
     bool blockHashJoinBuildSideLeft,
-    bool useScalarHashJoinForMap
+    bool useScalarHashJoinForMap,
+    bool enableHashJoinAny
 ) {
     if (!node.Maybe<TDqJoin>()) {
         return node;
@@ -3312,6 +3333,12 @@ TExprBase DqBuildJoin(
         }
     } else {
         return node;
+    }
+
+    if (!enableHashJoinAny && join.Flags() && !join.Flags().Cast().Empty()) {
+        // GraceJoinCore consumes the original ANY flags. Never drop them on a block join.
+        useBlockHashJoin = false;
+        useScalarHashJoinForMap = false;
     }
 
     if (useHashJoin && (hashJoin == EHashJoinMode::GraceAndSelf || hashJoin == EHashJoinMode::Grace || shuffleMapJoin)) {

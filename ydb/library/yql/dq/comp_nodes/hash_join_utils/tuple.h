@@ -267,6 +267,9 @@ struct TTupleLayout {
         TTupleData& outTuple, TTupleData& outOverflow) const;
 
 
+    // Retains only the key prefix, key validity bits and variable key data.
+    TSingleTuple CopyKey(TSingleTuple tuple, TPagedArena& arena) const;
+
     void Concat(
         std::vector<ui8, TMKQLAllocator<ui8>>& dst,
         std::vector<ui8, TMKQLAllocator<ui8>>& dstOverflow,

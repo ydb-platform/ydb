@@ -242,6 +242,10 @@ NMiniKQL::TBlockHashJoinSettings ParseHashJoinSettings(const TExprNode& settings
             if (setting->Child(1)->Content() == "Left") {
                 settings.BuildSide = NMiniKQL::EBuildSide::Left;
             }
+        } else if (name == "LeftAny") {
+            NMiniKQL::AddAnyJoinSide(settings.Any, NMiniKQL::EAnyJoinSettings::Left);
+        } else if (name == "RightAny") {
+            NMiniKQL::AddAnyJoinSide(settings.Any, NMiniKQL::EAnyJoinSettings::Right);
         } else if (name == NMiniKQL::EqualNullsSettingName) {
             const auto& value = *setting->Child(1);
             YQL_ENSURE(value.IsCallable("Uint32"), "EqualNulls setting value must be Uint32");

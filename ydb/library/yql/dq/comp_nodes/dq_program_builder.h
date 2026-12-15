@@ -54,6 +54,8 @@ class TDqProgramBuilder : public TProgramBuilder {
     );
 
   protected:
+    TRuntimeNode HashJoinSettingsTuple(const TBlockHashJoinSettings& settings);
+
     TRuntimeNode::TList MakeRowArgs(TRuntimeNode input, bool forceOptional);
 
     void AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput, TRuntimeNode rightInput,

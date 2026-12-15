@@ -1,5 +1,6 @@
 #pragma once
 #include "type_utils.h"
+#include "dq_rh_hash.h"
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/block_layout_converter.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/neumann_hash_table.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_rh_hash.h>
@@ -81,6 +82,28 @@ class TStdJoinTable {
     std::unordered_map<TTuple, TuplesWithSameJoinKey, NKikimr::NMiniKQL::TWideUnboxedHasher,
                        NKikimr::NMiniKQL::TWideUnboxedEqual>
         BuiltTable;
+};
+
+class TAnyJoinKeys {
+  public:
+    explicit TAnyJoinKeys(const NPackedTuple::TTupleLayout* layout);
+
+    static TPackResult Flatten(const NPackedTuple::TTupleLayout* layout, TArrayRef<TPackResult> pages);
+    bool InsertProbe(TSingleTuple row);
+
+  private:
+    struct TEqual {
+        const NPackedTuple::TTupleLayout* Layout;
+        bool operator()(TSingleTuple lhs, TSingleTuple rhs) const {
+            return Layout->KeysEqual(lhs.PackedData, lhs.OverflowBegin, rhs.PackedData, rhs.OverflowBegin);
+        }
+    };
+
+    bool Insert(TSingleTuple row, bool copyKey);
+
+    const NPackedTuple::TTupleLayout* Layout_;
+    TPagedArena Arena_{TlsAllocState};
+    TDqRobinHoodHashSet<TSingleTuple, TEqual, TMKQLAllocator<char, EMemorySubPool::Temporary>> Keys_;
 };
 
 class TNeumannJoinTable : public NNonCopyable::TMoveOnly {

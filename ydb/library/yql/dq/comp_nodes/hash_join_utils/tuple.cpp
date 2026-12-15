@@ -1847,6 +1847,33 @@ void TTupleLayout::TupleDeepCopy(
     }
 }
 
+TSingleTuple TTupleLayout::CopyKey(TSingleTuple tuple, TPagedArena& arena) const {
+    const size_t keySize = BitmaskOffset + (KeyColumnsNum + 7) / 8;
+    size_t overflowSize = 0;
+    for (ui32 i = KeyColumnsFixedNum; i < KeyColumnsNum; ++i) {
+        const auto* field = tuple.PackedData + KeyColumns[i].Offset;
+        if (*field == 255) {
+            overflowSize += ReadUnaligned<ui32>(field + 1 + sizeof(ui32));
+        }
+    }
+
+    auto* key = static_cast<ui8*>(arena.Alloc(keySize + overflowSize, EMemorySubPool::Temporary));
+    std::memcpy(key, tuple.PackedData, keySize);
+    auto* overflow = key + keySize;
+    ui32 offset = 0;
+    for (ui32 i = KeyColumnsFixedNum; i < KeyColumnsNum; ++i) {
+        auto* field = key + KeyColumns[i].Offset;
+        if (*field == 255) {
+            const ui32 source = ReadUnaligned<ui32>(field + 1);
+            const ui32 size = ReadUnaligned<ui32>(field + 1 + sizeof(ui32));
+            std::memcpy(overflow + offset, tuple.OverflowBegin + source, size);
+            WriteUnaligned<ui32>(field + 1, offset);
+            offset += size;
+        }
+    }
+    return {key, overflow};
+}
+
 /// TODO: write unit tests
 void TTupleLayout::Concat(
     std::vector<ui8, TMKQLAllocator<ui8>>& dst,

@@ -272,6 +272,7 @@ struct TPendingProbeMatchWrite {
 
 struct TTableAndSomeData {
     NJoinTable::TNeumannJoinTable Table;
+    std::unique_ptr<NJoinTable::TAnyJoinKeys> ProbeKeys;
     TMKQLDeque<TFuturePage> Futures;
     TMKQLDeque<TFuturePage> FutureMatchBits;
     TMKQLDeque<size_t> FutureGridProbeIndices;
@@ -465,6 +466,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         Probing(Self& self, TProbeSpiller<Settings>::State&& init)
             : Probe(std::move(self.Sources_).Probe())
             , Spiller(self.Spiller_, self.Layouts_.Probe, std::move(init))
+            , ProbeKeys(self.MakeProbeKeys())
         {
             using SpillerType = TProbeSpiller<Settings>;
             int inMemoryBuckets =
@@ -484,6 +486,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
         Source Probe;
         TProbeSpiller<Settings> Spiller;
+        std::unique_ptr<NJoinTable::TAnyJoinKeys> ProbeKeys;
         std::optional<TPackResult> FetchedPack;
         ui32 ResumeIndex = 0;
         size_t BuildCursor = 0;
@@ -612,18 +615,25 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     };
 
     THybridHashJoin(TSides<Source> sources, TComputationContext& ctx, TString componentName,
-                    TSides<const NPackedTuple::TTupleLayout*> layouts)
+                    TSides<const NPackedTuple::TTupleLayout*> layouts, TSides<bool> any)
         : Logger_(ctx, componentName)
         , Layouts_(layouts)
+        , Any_(any)
         , Spiller_(ctx.SpillerFactory ? ctx.SpillerFactory->CreateSpiller() : nullptr)
         , Sources_(std::move(sources))
     {
+        MKQL_ENSURE(!IsGrid || (!Any_.Build && !Any_.Probe), "ANY join requires equality keys");
     }
 
     struct Finish {};
 
     TPackResult Flatten(TMKQLVector<TPackResult> tuples) {
-        return Layouts_.Build->Flatten(tuples);
+        return Any_.Build ? NJoinTable::TAnyJoinKeys::Flatten(Layouts_.Build, tuples)
+                          : Layouts_.Build->Flatten(tuples);
+    }
+
+    std::unique_ptr<NJoinTable::TAnyJoinKeys> MakeProbeKeys() const {
+        return Any_.Probe ? std::make_unique<NJoinTable::TAnyJoinKeys>(Layouts_.Probe) : nullptr;
     }
 
     EFetchResult WaitWhileSpilling() {
@@ -892,6 +902,10 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                     {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex});
                             }
                         } else {
+                            // A nonzero cursor resumes the same probe row after an output flush.
+                            if (state.ProbeKeys && !state.BuildCursor && !state.ProbeKeys->InsertProbe(tuple)) {
+                                continue;
+                            }
                             TTable* thisTable = std::get_if<TTable>(&state.Spiller.GetState().Buckets[bucketIndex]);
                             MKQL_ENSURE(thisTable, "sanity check");
                             if (!lookupToTable(*thisTable, tuple, state.BuildCursor, state.ProbeRowMatched)) {
@@ -969,7 +983,8 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         }
                         NJoinTable::TNeumannJoinTable table{Layouts_.Build, PreservedRowsInBuildTable()};
                         table.BuildWith(Flatten(std::move(vec)));
-                        state.SelectedPair->Table = TTableAndSomeData{.Table = std::move(table), .Futures = {}};
+                        state.SelectedPair->Table = TTableAndSomeData{
+                            .Table = std::move(table), .ProbeKeys = MakeProbeKeys(), .Futures = {}};
                     } else {
                         return WaitWhileSpilling();
                     }
@@ -1026,6 +1041,9 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         ui32 idx = 0;
                         for (TSingleTuple probeTuple : *table->CurrentProbePack) {
                             if (idx++ < table->ProbeResumeIndex) {
+                                continue;
+                            }
+                            if (table->ProbeKeys && !table->BuildCursor && !table->ProbeKeys->InsertProbe(probeTuple)) {
                                 continue;
                             }
                             bool matched = false;
@@ -1153,6 +1171,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
   private:
     const Logger Logger_;
     TSides<const NPackedTuple::TTupleLayout*> Layouts_;
+    const TSides<bool> Any_;
     ISpiller::TPtr Spiller_;
     Sources Sources_;
     std::variant<Init, FetchingBuild, BuildingInMemoryTable, Probing, DumpRestOfPages, JoinPairsOfPartitions, Finish>
@@ -1179,6 +1198,9 @@ inline TBlockHashJoinSettings ParseHashJoinSettingsTuple(TRuntimeNode node) {
         for (ui32 i = 0; i < keys->GetValuesCount(); ++i) {
             settings.EqualNullsKeys.push_back(AS_VALUE(TDataLiteral, keys->GetValue(i))->AsValue().Get<ui32>());
         }
+    }
+    if (settingsTuple->GetValuesCount() >= 3) {
+        settings.Any = GetAnyJoinSettings(AS_VALUE(TDataLiteral, settingsTuple->GetValue(2))->AsValue().Get<ui32>());
     }
     return settings;
 }

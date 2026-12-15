@@ -985,6 +985,10 @@ TExprBase KqpJoinToIndexLookup(const TExprBase& node, TExprContext& ctx, const T
     }
 
     auto join = node.Cast<TDqJoin>();
+    if (join.Flags() && !join.Flags().Cast().Empty()) {
+        // An index lookup does not implement the per-key ANY selection.
+        return node;
+    }
     auto algo = FromString<EJoinAlgoType>(join.JoinAlgo().StringValue());
 
     if (algo == EJoinAlgoType::Undefined) {

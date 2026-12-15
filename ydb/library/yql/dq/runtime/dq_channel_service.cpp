@@ -1012,6 +1012,8 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
         return;
     }
 
+    // WaitQueueSize counts a chunk SendFromWaiters has taken off the WaitQueue until the chunk has its SeqNo,
+    // so that the lock free check below never lets a push of the channel overtake an older chunk
     if (descriptor->WaitQueueSize.load()) {
         // we are not allowed to reorder messages
         std::lock_guard lock(descriptor->WaitQueueMutex);
@@ -1590,7 +1592,6 @@ now may need to send very last msg from terminated descriptor
                 item = std::make_shared<TOutputItem>(std::move(data), waiter);
                 waiter->WaitQueue.pop();
                 waiter->WaitQueueBytes -= bytes;
-                waiter->WaitQueueSize--;
 
                 std::lock_guard lock1(Mutex);
 
@@ -1612,6 +1613,9 @@ now may need to send very last msg from terminated descriptor
                 SendCount++;
                 (*SessionMessagesSent)++;
                 InflightBytes += bytes;
+                // Only now, when the chunk has its SeqNo: until then a push of the channel must not skip the
+                // WaitQueue, see TNodeState::PushDataChunk, or it would overtake this chunk
+                waiter->WaitQueueSize--;
                 *OutputBufferInflightBytes += bytes;
                 (*OutputBufferInflightMessages)++;
             }

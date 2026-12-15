@@ -228,10 +228,7 @@ TString TTargetWithStream::GetCanonicalSourceTopicPath() const {
 }
 
 IActor* TTargetWithStream::MakeStreamRemover(const TActorContext& ctx) const {
-    const auto* replication = GetReplication();
-    const auto path = GetKind() == ETargetKind::Topic ? GetCanonicalSourceTopicPath() : GetSrcPath();
-    return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), GetId(), GetKind(), path, GetStreamName());
+    return CreateStreamRemover(GetReplication(), GetId(), ctx);
 }
 
 bool TTargetWithStream::CanDetachWithoutStream() const {
@@ -263,14 +260,14 @@ bool TTargetWithStream::ProgressRemoving(const TActorContext& ctx) {
     const bool hasCdcChildren = GetKind() == ETargetKind::Table && !replication->GetCdcChildren(GetId()).empty();
     switch (GetDstState()) {
     case EDstState::Alter:
-        if (IsTopicTarget(GetKind()) || hasCdcChildren) {
+        if (CleansDstBeforeStream() || hasCdcChildren) {
             // Complete destination cleanup before removing the source consumer.
             TTargetBase::Progress(ctx);
             return true;
         }
         break;
     case EDstState::Removing:
-        if (IsTopicTarget(GetKind())) {
+        if (CleansDstBeforeStream()) {
             TTargetBase::Progress(ctx);
             return true;
         }

@@ -7,7 +7,7 @@ import pytest
 
 from ydb.tests.olap.lib.remote_execution import ExecutionResult
 
-from ydb.tests.olap.lib.fill_tables import TableFiller
+from ydb.tests.olap.lib.fill_tables import TableFiller, _FillInputs, _run_idempotent
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
 
 
@@ -199,6 +199,137 @@ def test_wait_column_compaction_checks_all_tables_until_idle_together():
 
     wait_column_compaction(tables, execute, timeout=10, interval=0)
     assert next(pending_counts, None) is None
+
+
+def test_slow_poll_does_not_complete_stability_window(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    clock = [0]
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(compaction, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+
+    def execute(query, remaining):
+        start = clock[0]
+        if start == 90:
+            advance(40)
+        return [{'table_path': 'a', 'pending': 0, 'portions': 2, 'fingerprint': int(start >= 110)}]
+
+    compaction.wait_column_compaction(['a'], execute, timeout=360, interval=30, stable_for=120)
+    assert clock[0] == 250
+
+
+def test_column_compaction_polls_at_end_of_stability_window(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    clock = [0]
+    polls = []
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(compaction, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+
+    def execute(query, remaining):
+        polls.append(clock[0])
+        advance({0: 49, 94: 14}.get(clock[0], 0))
+        return [{'table_path': 'a', 'pending': 0, 'portions': 2, 'fingerprint': 1}]
+
+    compaction.wait_column_compaction(['a'], execute, timeout=120, interval=15, stable_for=60)
+    assert polls == [0, 64, 79, 94, 109]
+
+
+def test_base_statistics_skips_wait_when_cbo_is_disabled(monkeypatch, caplog):
+    from concurrent.futures import Future
+    from unittest.mock import MagicMock
+    from ydb.tests.olap.lib import fill_tables
+
+    pool = MagicMock()
+    session = pool.checkout.return_value.__enter__.return_value
+    session.last_query_stats.query_plan = '{"Plan":{"Operators":[{"Name":"TableFullScan"}]}}'
+    monkeypatch.setattr(fill_tables, 'sleep', lambda delay: pytest.fail('Unexpected statistics wait'))
+    fill_tables._wait_base_statistics(pool, ['table'], 300, Future())
+    session.execute.assert_called_once()
+    assert 'TableFullScan has no E-Size' in caplog.text
+
+
+def test_base_statistics_retries_placeholder_with_remaining_timeout(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import MagicMock
+    from ydb.tests.olap.lib import fill_tables
+
+    clock = [0]
+    pool = MagicMock()
+    session = pool.checkout.return_value.__enter__.return_value
+    plans = iter([
+        '{"Plan":{"Operators":[{"Name":"TableFullScan","E-Size":"100000","E-Rows":"1000"}]}}',
+        '{"Plan":{"Operators":[{"Name":"TableFullScan","E-Size":"100000","E-Rows":"999"}]}}',
+    ])
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    def execute(query, **kwargs):
+        assert kwargs['exec_mode'] == fill_tables.QueryExecMode.EXPLAIN
+        session.last_query_stats.query_plan = next(plans)
+        return []
+
+    pool.checkout.side_effect = lambda **kwargs: (advance(1), pool.checkout.return_value)[1]
+    session.execute.side_effect = execute
+    monkeypatch.setattr(fill_tables, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(fill_tables, 'sleep', advance)
+    fill_tables._wait_base_statistics(pool, ['table'], 20, Future())
+    assert [call.kwargs['settings'].timeout for call in session.execute.call_args_list] == [19, 13]
+
+
+def test_failed_compaction_prevents_analysis(monkeypatch):
+    from unittest.mock import MagicMock
+    from ydb.tests.olap.lib import fill_tables
+
+    pool = MagicMock()
+    monkeypatch.setattr(fill_tables, '_cli_token_env', lambda: {})
+    monkeypatch.setattr(YdbCluster, 'get_ydb_driver', lambda: object())
+    monkeypatch.setattr(fill_tables.ydb, 'QuerySessionPool', lambda driver: pool)
+    monkeypatch.setattr(fill_tables, 'execute_command', lambda *a, **k: ExecutionResult('{"type":"table"}', '', False, 0))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('Compact is not allowed')
+
+    monkeypatch.setattr(fill_tables, 'force_datashard_compact_sdk', fail)
+    monkeypatch.setattr(fill_tables, '_wait_base_statistics', lambda *a, compaction, **kw: compaction.exception(timeout=5))
+    with pytest.raises(RuntimeError, match='Compact is not allowed'):
+        TableFiller('ydb')._wait_compaction(fill_tables.Dataset('clickbench', 'hits'), 60, 'sdk')
+    pool.__enter__.return_value.execute_with_retries.assert_not_called()
+
+
+def test_column_compaction_waits_for_stable_active_portions(monkeypatch):
+    from types import SimpleNamespace
+    from ydb.tests.olap.lib import compaction
+
+    clock = [0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(compaction, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+
+    def execute(query, remaining):
+        assert 'primary_index_portion_stats' in query
+        assert 'Activity = 1' in query
+        return [
+            {'table_path': 'a', 'pending': int(clock[0] == 60), 'portions': 2, 'fingerprint': 1},
+            {'table_path': 'b', 'pending': 0, 'portions': 3, 'fingerprint': 2 if clock[0] < 180 else 3},
+        ]
+
+    compaction.wait_column_compaction(['a', 'b'], execute, timeout=360, interval=30, stable_for=120)
+    assert clock[0] == 300
+    clock[0] = 0
+    with pytest.raises(TimeoutError, match='Compaction timed out'):
+        compaction.wait_column_compaction(['a', 'b'], execute, timeout=200, interval=30, stable_for=120)
 
 
 @pytest.mark.parametrize('workload', ['clickbench', 'query'])
@@ -414,19 +545,28 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
 
     from unittest.mock import MagicMock
 
+    from threading import Event
+
+    analysis_started = Event()
+
+    def wait_for_columns(tables, *args, **kwargs):
+        observed['column'] = tables
+        assert analysis_started.wait(timeout=5)
+
     def execute_query(query, **kwargs):
-        assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
-        assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
+        analysis_started.set()
         queries.append(query)
 
     pool = MagicMock()
+    session = pool.__enter__.return_value.checkout.return_value.__enter__.return_value
+    session.last_query_stats.query_plan = '{"Plan":{"Operators":[{"Name":"TableFullScan","E-Size":123}]}}'
     pool.__enter__.return_value.execute_with_retries.side_effect = execute_query
     monkeypatch.setattr(fill_tables, '_cli_token_env', lambda: {})
     monkeypatch.setattr(YdbCluster, 'get_ydb_driver', lambda: object())
     monkeypatch.setattr(fill_tables.ydb, 'QuerySessionPool', lambda driver: pool)
     monkeypatch.setattr(fill_tables, 'execute_command', lambda *args, **kwargs: ExecutionResult(json.dumps(entries), '', False, 0))
     monkeypatch.setattr(fill_tables, 'force_datashard_compact_legacy', lambda tables, *a, **k: observed.update(row=tables))
-    monkeypatch.setattr(fill_tables, 'wait_column_compaction', lambda tables, *a, **k: observed.update(column=tables))
+    monkeypatch.setattr(fill_tables, 'wait_column_compaction', wait_for_columns)
 
     filler = TableFiller('ydb')
     filler._wait_compaction(fill_tables.Dataset(workload, 'data', tables=selection), 60, 'legacy',
@@ -434,7 +574,10 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
 
     assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
     assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
-    assert queries == ['\n'.join(f'ANALYZE `/Root/db/data/{name}`;' for name in row_names + column_names)]
+    assert sorted(queries) == sorted(f'ANALYZE `/Root/db/data/{name}`;' for name in row_names + column_names)
+    assert sorted(call.args[0] for call in session.execute.call_args_list) == sorted(
+        f'SELECT * FROM `/Root/db/data/{name}`' for name in row_names + column_names
+    )
 
 
 def test_cli_zero_compaction_timeout_skips_compaction(monkeypatch):
@@ -564,6 +707,8 @@ def test_sdk_compaction_uses_cli_environment_token(monkeypatch, iam_token, expec
     connect = Mock(return_value=driver)
     compact = Mock()
     pool = MagicMock()
+    session = pool.__enter__.return_value.checkout.return_value.__enter__.return_value
+    session.last_query_stats.query_plan = '{"Plan":{"Operators":[{"Name":"TableFullScan","E-Size":123}]}}'
     sessions = Mock(return_value=pool)
     monkeypatch.setattr(fill_tables.ydb, 'QuerySessionPool', sessions)
     monkeypatch.setattr(YdbCluster, '_create_ydb_driver', connect)
@@ -728,17 +873,22 @@ def test_remote_import_rechecks_same_process_after_ssh_failure(monkeypatch, reco
     dataset = fill_tables.Dataset('tpch', 'data')
 
     def import_part():
-        filler._import_part(dataset, worker, 0, 0, 1, None, prepared=(['ydb'], home, set()))
+        with _FillInputs() as inputs:
+            inputs.callback(filler._cleanup_worker, worker.host, '/dev/shm/first', home, inputs.pending_workers)
+            filler._import_part(dataset, worker, 0, 0, 1, None, prepared=(['ydb'], home, set()), inputs=inputs)
 
     if recovers:
         import_part()
         assert len(polls) == 3
-        assert cleanups == [run_dir]
+        assert cleanups == [run_dir, '/dev/shm/first']
     else:
         with pytest.raises(remote_execution.RemoteProcessStatusError, match=f'Remote logs: {run_dir}'):
             import_part()
         assert now[0] == 60
         assert not cleanups
+    with _FillInputs() as inputs:
+        inputs.callback(filler._cleanup_worker, worker.host, '/dev/shm/second', home, inputs.pending_workers)
+    assert '/dev/shm/second' in cleanups
     filler._cleanup_worker('worker', home)
     assert (home in cleanups) == recovers
     assert len(set(polls)) == len(starts) == 1
@@ -942,7 +1092,8 @@ def test_preparation_runs_concurrently_and_preserves_part_order(monkeypatch, hos
     monkeypatch.setattr(filler, '_download_resource', download)
     monkeypatch.setattr(filler, '_prepare_part', prepare)
     datasets = [Dataset('external_a1', 'first'), Dataset('external_a1', 'second')]
-    result = filler._prepare_inputs(datasets, {'external_a1': [{'id': part} for part in range(4)]}, 'test')
+    with _FillInputs() as inputs:
+        result = filler._prepare_inputs(datasets, {'external_a1': [{'id': part} for part in range(4)]}, 'test', inputs)
     expected = [(part, hosts[part % len(hosts)], str(part)) for part in range(4)]
     assert result == {0: expected, 1: expected}
     assert sorted(downloads) == sorted((host, part) for part, host, _ in expected)
@@ -1041,3 +1192,115 @@ def test_sandbox_resource_search_selects_newest_per_part_across_pages(monkeypatc
     else:
         assert fill_tables.find_resources('clickbench', 2) == [second[0], first[0]]
     assert calls == [0, len(first)]
+
+
+@pytest.mark.parametrize('code, attempts', [(None, 3), (255, 3), (1, 1)])
+def test_idempotent_command_retry(monkeypatch, code, attempts):
+    calls = []
+
+    def fail(host, command, timeout):
+        calls.append(timeout)
+        if code is None:
+            raise subprocess.TimeoutExpired(command, timeout)
+        raise subprocess.CalledProcessError(code, command)
+
+    monkeypatch.setattr('ydb.tests.olap.lib.fill_tables.execute_command', fail)
+    monkeypatch.setattr('ydb.tests.olap.lib.fill_tables.sleep', lambda _: None)
+    monkeypatch.setattr('ydb.tests.olap.lib.fill_tables.is_localhost', lambda _: False)
+    with pytest.raises(subprocess.TimeoutExpired if code is None else subprocess.CalledProcessError):
+        _run_idempotent('worker', ['mkdir', '-p', '/tmp/test'])
+    assert calls == [120] * attempts
+
+
+@pytest.mark.parametrize('size, free, ram, use_shm, multifile', [
+    (1024, 4096, 8192, True, False),
+    (1024, 4096, 8192, False, True),
+    (1024, 10240, 20480, True, True),
+    (1024, 10239, 20480, False, True),
+    (1024, 10240, 19456, False, True),
+    (1024, 4095, 8192, False, False),
+    (1024, 4096, 7168, False, False),
+    (None, 4096, 8192, False, False),
+])
+def test_download_worker_tmpfs(monkeypatch, size, free, ram, use_shm, multifile):
+    from ydb.tests.olap.lib import fill_tables
+
+    worker = fill_tables.Worker('worker', '', '/tmp/worker', 'ydb', (), True)
+    directory = '/dev/shm/ydb-fill-tables.ABC12345'
+    removed = []
+
+    def execute(host, command, **kwargs):
+        if command[0] == 'sh':
+            return ExecutionResult(f'tmpfs {free} 1 {ram // 1024}', '', False, 0)
+        assert command[0] == 'mktemp'
+        return ExecutionResult(directory, '', False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    with TableFiller('ydb') as filler:
+        monkeypatch.setattr(filler, '_cleanup', lambda host, path: removed.append(path))
+        with _FillInputs() as inputs:
+            target = filler._download_worker(worker, [{'size': size, 'multifile': multifile}] * 2, inputs)
+            assert target.directory == (directory if use_shm else worker.directory)
+            assert filler._download_worker(worker, [{'size': 1, 'file_name': 'data.tar.gz'}], inputs) == worker
+            commands = []
+            monkeypatch.setattr(fill_tables, 'execute_command', lambda host, cmd, **kw: commands.append(cmd[2]))
+            filler._download_resource(target, 'run', {'id': 42})
+            assert (f'TMPDIR={directory}/resources-run/42 ya --no-tmp-dir download' in commands[0]) == use_shm
+            assert 'YA_CACHE_DIR' not in commands[0]
+            assert not removed
+        assert removed == ([directory] if use_shm else [])
+
+
+def test_cleanup_retries_transient_ssh_errors(monkeypatch):
+    from ydb.tests.olap.lib import fill_tables
+
+    calls = []
+
+    def execute(host, command, timeout):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(command, timeout)
+        if len(calls) == 2:
+            raise subprocess.CalledProcessError(255, command)
+        return ExecutionResult('', '', False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    monkeypatch.setattr(fill_tables, 'is_localhost', lambda host: False)
+    monkeypatch.setattr(fill_tables, 'sleep', lambda delay: None)
+    TableFiller._cleanup('worker', '/dev/shm/inputs')
+    assert calls == [['rm', '-rf', '--', '/dev/shm/inputs']] * 3
+
+
+@pytest.mark.parametrize('code, stderr, use_shm, retry', [
+    (1, 'No space left on device', True, True),
+    (1, 'ENOSPC', True, True),
+    (1, '[Errno 28]', True, True),
+    (1, 'Permission denied', True, False),
+    (255, 'ENOSPC', True, False),
+    (1, 'ENOSPC', False, False),
+])
+def test_download_fallback(monkeypatch, code, stderr, use_shm, retry):
+    from ydb.tests.olap.lib import fill_tables
+
+    worker = fill_tables.Worker('worker', '', '/tmp/worker', 'ydb', (), True)
+    target = fill_tables.replace(worker, directory='/dev/shm/inputs') if use_shm else worker
+    calls = []
+
+    def execute(host, command, timeout):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(code, command, stderr=stderr)
+        return ExecutionResult('', '', False, 0)
+
+    monkeypatch.setattr(fill_tables, 'execute_command', execute)
+    filler = TableFiller('ydb')
+    if retry:
+        path = filler._download_with_fallback(worker, target, 'run', {'id': 42})
+        assert path == '/tmp/worker/resources-run/42/data/42'
+        assert calls[1] == ['rm', '-rf', '--', '/dev/shm/inputs/resources-run/42']
+        assert 'TMPDIR' not in calls[2][2]
+        assert len(calls) == 3
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            filler._download_with_fallback(worker, target, 'run', {'id': 42})
+        assert len(calls) == 1

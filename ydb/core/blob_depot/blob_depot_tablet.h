@@ -494,8 +494,10 @@ namespace NKikimr::NBlobDepot {
         bool Configured = false;
         bool RestartingForConfigChange = false;
         NKikimrBlobDepot::TBlobDepotConfig Config;
+        std::vector<std::unique_ptr<IEventHandle>> PendingS3EmptyChecks;
 
         void Handle(TEvBlobDepot::TEvApplyConfig::TPtr ev);
+        void ReplyToS3EmptyChecks();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Blocks

@@ -30,8 +30,8 @@ using namespace NKikimr;
 
 Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
-    auto GetFullSyncVDiskCounters(TEnvironmentSetup& env, const TActorId& actor, const TString& subsystem) {
-        auto counters = GetServiceCounters(env.Runtime->GetNode(actor.NodeId())->AppData->Counters, "vdisks");
+    auto GetFullSyncVDiskCounters(TEnvironmentSetup& env, const TActorId& actor, const TString& service, const TString& subsystem) {
+        auto counters = GetServiceCounters(env.Runtime->GetNode(actor.NodeId())->AppData->Counters, service);
         // These fixtures run one VDisk per node. FindSubgroup(label) requires a unique match.
         for (const char* label : {"storagePool", "group", "orderNumber", "pdisk", "media"}) {
             counters = counters->FindSubgroup(label);
@@ -260,7 +260,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_FAIL("Could not place a primary part on the provider VDisk");
             return TLogoBlobID{};
         };
-        const auto counters = GetFullSyncVDiskCounters(env, targetActor, "memhull");
+        const auto counters = GetFullSyncVDiskCounters(env, targetActor, "vdisks", "memhull");
         const auto freshData = counters->FindCounter("MemTotal:FreshData");
         const auto freshIndex = counters->FindCounter("MemTotal:FreshIndex");
         UNIT_ASSERT(freshData && freshIndex);
@@ -1625,7 +1625,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
     Y_UNIT_TEST(FullSyncAccountsForHandshakeTraffic) {
         TFullSyncSnapshotTest t;
-        const auto counters = GetFullSyncVDiskCounters(t.Env, t.Job, "syncer");
+        const auto counters = GetFullSyncVDiskCounters(t.Env, t.Job, "vdisks_extended", "syncer");
         const auto sentMessages = counters->FindCounter("SyncerVSyncFullMessagesSent");
         const auto sentBytes = counters->FindCounter("SyncerVSyncFullBytesSent");
         const auto receivedBytes = counters->FindCounter("SyncerVSyncFullBytesReceived");

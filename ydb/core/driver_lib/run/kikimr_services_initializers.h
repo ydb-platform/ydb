@@ -17,8 +17,6 @@
 
 #include <ydb/public/lib/base/msgbus.h>
 
-#include <ydb/core/fq/libs/shared_resources/interface/shared_resources.h>
-
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 
 #include <ydb/library/actors/core/defs.h>
@@ -31,10 +29,6 @@
 #include <util/generic/vector.h>
 
 namespace NKikimr {
-
-namespace NWorkloadManager::NPrivate {
-    class TWorkloadManagerGateway;
-}
 
 namespace NKikimrServicesInitializers {
 
@@ -60,9 +54,11 @@ class TBasicServicesInitializer : public IKikimrServicesInitializer {
     static ISchedulerThread* CreateScheduler(const NKikimrConfig::TActorSystemConfig::TScheduler &config);
 
     std::shared_ptr<TModuleFactories> Factories;
+    std::shared_ptr<TActorSystemInitializationInfo> ActorSystemInfo;
 
 public:
-    TBasicServicesInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories);
+    TBasicServicesInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories,
+        std::shared_ptr<TActorSystemInitializationInfo> actorSystemInfo = {});
 
     void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
 };
@@ -423,18 +419,6 @@ public:
     void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
 };
 
-class TWorkloadManagerServiceInitializer : public IKikimrServicesInitializer {
-public:
-    TWorkloadManagerServiceInitializer(
-        const TKikimrRunConfig& runConfig,
-        std::shared_ptr<NWorkloadManager::NPrivate::TWorkloadManagerGateway> gateway);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-
-private:
-    std::shared_ptr<NWorkloadManager::NPrivate::TWorkloadManagerGateway> Gateway_;
-};
-
 class TKqpServiceInitializer : public IKikimrServicesInitializer {
 public:
     TKqpServiceInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories,
@@ -635,19 +619,6 @@ public:
     TCountersInfoProviderInitializer(const TKikimrRunConfig& runConfig);
 
     void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TFederatedQueryInitializer : public IKikimrServicesInitializer {
-public:
-    TFederatedQueryInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories, NFq::IYqSharedResources::TPtr yqSharedResources);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-
-    static void SetIcPort(ui32 icPort);
-private:
-    std::shared_ptr<TModuleFactories> Factories;
-    NFq::IYqSharedResources::TPtr YqSharedResources;
-    static ui32 IcPort;
 };
 
 class TReplicationServiceInitializer : public IKikimrServicesInitializer {

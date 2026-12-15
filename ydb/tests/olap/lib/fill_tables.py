@@ -21,6 +21,7 @@ from uuid import uuid4
 
 import requests
 import ydb
+from ydb.query.base import QueryExecMode
 
 from .compaction import compaction_time_left, force_datashard_compact_legacy, force_datashard_compact_sdk, wait_column_compaction
 from .remote_execution import (
@@ -31,6 +32,20 @@ from .ydb_cluster import YdbCluster
 
 LOGGER = logging.getLogger(__name__)
 SANDBOX_RESOURCE_API = 'https://sandbox.yandex-team.ru/api/v1.0/resource'
+
+
+def _run_idempotent(host, command):
+    # A timed-out SSH client can leave its command running on the server.
+    for attempt in range(1, 4):
+        try:
+            return execute_command(host, command, timeout=120)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode != 255:
+                raise
+            if attempt == 3 or is_localhost(host):
+                raise
+            LOGGER.warning('Retrying %s on %s after SSH failure (attempt %d/3): %s', command[0], host, attempt, exc)
+            sleep(2 * attempt)
 
 
 # Native generators can write more than one destination table per selection.
@@ -133,6 +148,10 @@ def _normalize_cli_endpoint(endpoint: str) -> str:
     return f'{scheme}://{address}'
 
 
+def _needs_untar(resource):
+    return not resource.get('multifile') and (resource.get('file_name') or '').endswith(('.tar', '.tar.gz', '.tgz', '.tar.zst'))
+
+
 def find_resources(workload: str, count: int) -> list[dict]:
     headers = {}
     if os.getenv('SANDBOX_TOKEN'):
@@ -169,6 +188,71 @@ def _cli_token_env():
         if value:
             return {name: value}
     return {}
+
+
+def _quote_table(table):
+    quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
+    return f'`{quoted_table}`'
+
+
+def _has_base_statistics(plan):
+    nodes = [plan.get('Plan', {})]
+    while nodes:
+        node = nodes.pop()
+        for op in node.get('Operators', []):
+            if op.get('Name') == 'TableFullScan':
+                # KQP substitutes these estimates when the table size is unknown.
+                if 'E-Size' not in op:
+                    raise ValueError('TableFullScan has no E-Size, cost-based optimization may be disabled')
+                size = float(op['E-Size'])
+                return size > 0 and not (size == 100000 and float(op.get('E-Rows', 0)) == 1000)
+        nodes.extend(node.get('Plans', []))
+    return False
+
+
+def _wait_base_statistics(pool, tables, timeout, compaction):
+    # Without a size estimate ANALYZE can scan every shard separately, even for small tables.
+    deadline = monotonic() + timeout
+    pending = set(tables)
+    LOGGER.info('Waiting for base statistics for %d tables', len(pending))
+    while pending and monotonic() < deadline:
+        for table in list(pending):
+            if compaction.done():
+                compaction.result()
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            try:
+                with pool.checkout(timeout=remaining) as session:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        break
+                    # QuerySession.explain does not expose RPC settings.
+                    results = session.execute(
+                        f'SELECT * FROM {_quote_table(table)}',
+                        exec_mode=QueryExecMode.EXPLAIN,
+                        settings=ydb.BaseRequestSettings().with_timeout(remaining),
+                    )
+                    for _ in results:
+                        pass
+                    plan = json.loads(session.last_query_stats.query_plan)
+                if _has_base_statistics(plan):
+                    pending.remove(table)
+            except (ydb.Error, ValueError, TypeError) as error:
+                LOGGER.warning('Cannot estimate size of %s via EXPLAIN: %s', table, error)
+                pending.remove(table)
+        if pending:
+            sleep(max(0, min(5, deadline - monotonic())))
+    if pending:
+        LOGGER.warning('Starting ANALYZE without confirmed base statistics for %s', sorted(pending))
+
+
+class _FillInputs(ExitStack):
+    """Keep inputs only for workers whose import status was lost during this fill."""
+
+    def __init__(self):
+        super().__init__()
+        self.pending_workers = set()
 
 
 class TableFiller:
@@ -232,7 +316,7 @@ class TableFiller:
                 if remote:
                     stack.enter_context(shared_ssh_connection(host))
                 directory = execute_command(
-                    target, ['mktemp', '-d', '/tmp/ydb-fill-tables.XXXXXXXX'], timeout=30,
+                    target, ['mktemp', '-d', '/tmp/ydb-fill-tables.XXXXXXXX'], timeout=120,
                 ).stdout.strip()
                 if not re.fullmatch(r'/tmp/ydb-fill-tables\.[A-Za-z0-9]{8}', directory):
                     raise RuntimeError(f'Unexpected temporary directory on {host}: {directory!r}')
@@ -241,7 +325,7 @@ class TableFiller:
                 if remote:
                     cli = f'{directory}/ydb'
                     copy_file(self.cli, host, cli, prepare_destination=False)
-                    execute_command(host, ['chmod', 'u+x', cli], timeout=30)
+                    _run_idempotent(host, ['chmod', 'u+x', cli])
                     if auth:
                         key_path = f'{directory}/credentials'
                         copy_file(auth[1], host, key_path, prepare_destination=False)
@@ -256,8 +340,10 @@ class TableFiller:
         finally:
             self.__dict__.pop('workers', None)
 
-    def _cleanup_worker(self, host, directory):
-        if directory in self._workers_with_unknown_import_status:
+    def _cleanup_worker(self, host, directory, worker_directory=None, pending_workers=None):
+        if pending_workers is None:
+            pending_workers = self._workers_with_unknown_import_status
+        if (worker_directory or directory) in pending_workers:
             LOGGER.warning('Preserving worker files on %s at %s because an import may still be using them', host, directory)
             return
         self._cleanup(host, directory)
@@ -265,10 +351,8 @@ class TableFiller:
     @staticmethod
     def _cleanup(host, directory):
         try:
-            result = execute_command(host, ['rm', '-rf', '--', directory], raise_on_error=False, timeout=30)
-            if result.exit_code != 0:
-                LOGGER.warning('Failed to remove %s on %s', directory, host or 'localhost')
-        except (OSError, subprocess.TimeoutExpired):
+            _run_idempotent(host, ['rm', '-rf', '--', directory])
+        except (OSError, subprocess.SubprocessError):
             LOGGER.warning('Failed to remove %s on %s', directory, host or 'localhost', exc_info=True)
 
     @staticmethod
@@ -335,21 +419,21 @@ class TableFiller:
         def exclude_bundled_data(path, names):
             return {'import'} if Path(path) == source and 'import' in names else set()
 
-        execute_command(host, ['test', '-d', data_path], timeout=30)
+        _run_idempotent(host, ['test', '-d', data_path])
         if remote:
             with TemporaryDirectory() as temp:
                 prepared = shutil.copytree(source, Path(temp) / 'suite', ignore=exclude_bundled_data)
                 copy_file(str(prepared), host, staged, prepare_destination=False)
         else:
             shutil.copytree(source, staged, ignore=exclude_bundled_data)
-        execute_command(host, ['ln', '-sT', '--', data_path, f'{staged}/import'], timeout=30)
+        execute_command(host, ['ln', '-sT', '--', data_path, f'{staged}/import'], timeout=120)
         return staged
 
     @staticmethod
     def _import_entries(host, path, max_depth):
-        result = execute_command(host, [
+        result = _run_idempotent(host, [
             'find', '-L', path, '-maxdepth', str(max_depth), '-printf', r'%y\0%s\0%p\0',
-        ], timeout=30)
+        ])
         fields = result.stdout.split('\0')
         return zip(fields[0::3], fields[1::3], map(Path, fields[2::3]))
 
@@ -384,23 +468,77 @@ class TableFiller:
             raise ValueError(f'No table import data on {host} in {import_path}')
         return selected or available
 
+    def _download_worker(self, worker, parts, inputs):
+        # Keep executables and credentials outside tmpfs (which may be mounted noexec).
+        if not worker.remote or not parts:
+            return worker
+        required = 0
+        for part in parts:
+            size = part.get('size')
+            if not isinstance(size, int) or size <= 0 or _needs_untar(part):
+                return worker
+            # Ya may hold both the archive and extracted files during a multifile download.
+            # Budget 2.5 times the reported size, rounding up to whole bytes.
+            required += (5 * size + 1) // 2 if part.get('multifile') else size
+
+        probe = ('stat -f -c "%T %a %S" /dev/shm && '
+                 "awk '/^MemAvailable:/ {print $2}' /proc/meminfo")
+        try:
+            fs, blocks, block_size, available_kib = _run_idempotent(worker.host, ['sh', '-c', probe]).stdout.split()
+            free = int(blocks) * int(block_size)
+            # Leave half of shared memory and three quarters of available RAM for other processes.
+            if fs != 'tmpfs' or required > min(free // 2, int(available_kib) * 1024 // 4):
+                LOGGER.info('Using disk on %s for %d bytes of input', worker.host, required)
+                return worker
+            directory = execute_command(
+                worker.host, ['mktemp', '-d', '/dev/shm/ydb-fill-tables.XXXXXXXX'], timeout=120,
+            ).stdout.strip()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            LOGGER.warning('Cannot use tmpfs on %s, using disk', worker.host, exc_info=True)
+            return worker
+        if not re.fullmatch(r'/dev/shm/ydb-fill-tables\.[A-Za-z0-9]{8}', directory):
+            raise RuntimeError(f'Unexpected tmpfs directory on {worker.host}: {directory!r}')
+        inputs.callback(self._cleanup_worker, worker.host, directory, worker.directory, inputs.pending_workers)
+        LOGGER.info('Using %s on %s for %d bytes of input', directory, worker.host, required)
+        return replace(worker, directory=directory)
+
     @staticmethod
     def _download_resource(worker, run_id, resource):
         host = worker.host if worker.remote else 'localhost'
         resource_id = resource['id']
+        if not re.fullmatch(r'[0-9]+', str(resource_id)):
+            raise ValueError(f'Invalid Sandbox resource id: {resource_id!r}')
         directory = f'{worker.directory}/resources-{run_id}/{resource_id}'
         name = Path(resource.get('file_name') or '').name
         data_path = f'{directory}/data'
         options = []
         if not resource.get('multifile'):
-            if name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.zst')):
+            if _needs_untar(resource):
                 options.append('--untar')
             else:
                 data_path += f'/{name or resource_id}'
         mkdir = shlex.join(['mkdir', '-p', str(PurePosixPath(data_path).parent)])
-        download = shlex.join(['ya', 'download', *options, '--output', data_path, f'sbr:{resource_id}'])
+        ya = ['ya']
+        if worker.remote and worker.directory.startswith('/dev/shm/'):
+            # Stage beside the output without changing Ya's config or executable cache.
+            ya = ['env', f'TMPDIR={directory}', 'ya', '--no-tmp-dir']
+        download = shlex.join([*ya, 'download', *options, '--output', data_path, f'sbr:{resource_id}'])
         execute_command(host, ['sh', '-c', f'{mkdir} && exec {download}'], timeout=7200)
         return data_path
+
+    def _download_with_fallback(self, worker, target, run_id, resource):
+        try:
+            return self._download_resource(target, run_id, resource)
+        except subprocess.CalledProcessError as exc:
+            if target == worker or exc.returncode == 255:
+                raise
+            if not re.search(r'ENOSPC|No space left on device|\[Errno 28\]', exc.stderr or '', re.IGNORECASE):
+                raise
+        # Other downloads may still be using the same tmpfs worker directory.
+        resource_id = resource['id']
+        LOGGER.warning('No space in tmpfs on %s for resource %s, retrying on disk', worker.host, resource_id)
+        self._cleanup(worker.host, f'{target.directory}/resources-{run_id}/{resource_id}')
+        return self._download_resource(worker, run_id, resource)
 
     def _prepare_part(self, dataset, worker, index, part, count, data_path):
         host = worker.host if worker.remote else 'localhost'
@@ -408,10 +546,10 @@ class TableFiller:
         if dataset.input_path and worker.remote:
             input_directory = f'{directory}/input'
             data_path = f'{input_directory}/{Path(dataset.input_path).name}'
-            execute_command(host, ['mkdir', '-p', input_directory], timeout=30)
+            _run_idempotent(host, ['mkdir', '-p', input_directory])
             copy_file(dataset.input_path, host, data_path, prepare_destination=False)
         else:
-            execute_command(host, ['mkdir', '-p', directory], timeout=30)
+            _run_idempotent(host, ['mkdir', '-p', directory])
             if not data_path:
                 data_path = os.path.abspath(dataset.input_path) if dataset.input_path else ''
         command = [worker.cli, '-e', worker.endpoint, '-d', self.database, *worker.auth,
@@ -447,7 +585,7 @@ class TableFiller:
                 has_data = True
         return has_data
 
-    def _import_part(self, dataset, worker, index, part, count, resource, *, prepared=None):
+    def _import_part(self, dataset, worker, index, part, count, resource, *, prepared=None, inputs=None):
         host = worker.host if worker.remote else 'localhost'
         if prepared is None:
             data_path = self._download_resource(worker, index, resource) if resource else None
@@ -466,6 +604,8 @@ class TableFiller:
                                            dataset.path, part, host, return_code, execution.stdout, execution.stderr)
                 except RemoteProcessStatusError:
                     self._workers_with_unknown_import_status.add(worker.directory)
+                    if inputs is not None:
+                        inputs.pending_workers.add(worker.directory)
                     raise
             else:
                 result = execute_command('localhost', command, raise_on_error=False)
@@ -493,7 +633,7 @@ class TableFiller:
             raise ValueError(f'Dataset path {path!r} must identify a table or folder under {self.database}')
         return absolute
 
-    def _fill(self, dataset, index, resources, *, prepared=None):
+    def _fill(self, dataset, index, resources, *, prepared=None, inputs=None):
         count = len(resources) if resources else 1
         if dataset.uses_generator:
             count = len(self.workers)
@@ -508,7 +648,7 @@ class TableFiller:
                 for part in range(worker_index, count, len(self.workers)):
                     if prepared is not None and dataset.command[1] == 'query' and not prepared[part][2]:
                         continue
-                    options = {'prepared': prepared[part]} if prepared is not None else {}
+                    options = {'prepared': prepared[part], 'inputs': inputs} if prepared is not None else {}
                     self._import_part(dataset, worker, index, part, count, resources[part] if resources else None, **options)
 
             jobs = [executor.submit(import_parts, i, worker) for i, worker in enumerate(self.workers[:count])]
@@ -548,33 +688,47 @@ class TableFiller:
                 stack.callback(driver.stop)
             else:
                 driver = YdbCluster.get_ydb_driver()
-            if row_tables:
-                LOGGER.info('Compacting %d DataShard tables under %s using %s', len(row_tables), path, datashard_compaction)
-                if datashard_compaction == 'legacy':
-                    if not YdbCluster.ydb_mon_port:
-                        raise ValueError('Legacy DataShard compaction requires a monitoring port')
-                    force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
-                else:
-                    force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
 
-            if column_tables:
-                def execute_query(query, remaining):
-                    return self._read_cli_json(
-                        cli + ['sql', '--format', 'json-unicode-array', '-s', query],
-                        stage='Read compaction statistics', path=path, timeout=min(60, remaining),
-                    )
+            def compact():
+                if row_tables:
+                    LOGGER.info('Compacting %d DataShard tables under %s using %s', len(row_tables), path, datashard_compaction)
+                    if datashard_compaction == 'legacy':
+                        if not YdbCluster.ydb_mon_port:
+                            raise ValueError('Legacy DataShard compaction requires a monitoring port')
+                        force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
+                    else:
+                        force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
 
-                LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
-                wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
+                if column_tables:
+                    def execute_query(query, remaining):
+                        return self._read_cli_json(
+                            cli + ['sql', '--format', 'json-unicode-array', '-s', query],
+                            stage='Read compaction statistics', path=path, timeout=min(60, remaining),
+                        )
 
-            LOGGER.info('Analyzing %d tables under %s', len(row_tables) + len(column_tables), path)
-            statements = []
-            for table in row_tables + column_tables:
-                quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
-                statements.append(f'ANALYZE `{quoted_table}`;')
-            settings = ydb.BaseRequestSettings().with_timeout(timeout)
-            with ydb.QuerySessionPool(driver) as pool:
-                pool.execute_with_retries('\n'.join(statements), settings=settings)
+                    LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
+                    remaining = compaction_time_left(deadline)
+                    stable_for = min(120, remaining / 2)
+                    wait_column_compaction(column_tables, execute_query, timeout=remaining,
+                                           interval=stable_for / 4, stable_for=stable_for)
+
+            def analyze(table):
+                if compaction.done():
+                    compaction.result()
+                LOGGER.info('Analyzing %s', table)
+                settings = ydb.BaseRequestSettings().with_timeout(timeout)
+                pool.execute_with_retries(f'ANALYZE {_quote_table(table)};', settings=settings)
+
+            with ydb.QuerySessionPool(driver) as pool, ThreadPoolExecutor() as executor:
+                compaction = executor.submit(compact)
+                tables = row_tables + column_tables
+                _wait_base_statistics(pool, tables, timeout=min(timeout, 300), compaction=compaction)
+                if compaction.done():
+                    compaction.result()
+                jobs = [executor.submit(analyze, table) for table in tables]
+                compaction.result()
+                for job in jobs:
+                    job.result()
 
     @staticmethod
     def _validate_dataset(dataset: Dataset, *, initialize):
@@ -635,7 +789,13 @@ class TableFiller:
             if not isinstance(value, str) or not re.fullmatch(r'[0-9]+', value) or not 0 < int(value) <= IMPORT_TUNING_OPTIONS[option]:
                 raise ValueError(f'{option} for {location} must be a positive integer: {value!r}')
 
-    def _prepare_inputs(self, datasets, resources, run_id):
+    def _prepare_inputs(self, datasets, resources, run_id, inputs):
+        download_workers = [
+            self._download_worker(worker, [
+                part for group in resources.values() for part in group[i::len(self.workers)]
+            ], inputs)
+            for i, worker in enumerate(self.workers)
+        ] if resources else []
         with ThreadPoolExecutor() as executor:
             downloads = {}
             parts = {}
@@ -650,7 +810,10 @@ class TableFiller:
                     if resource is not None:
                         key = (worker.directory, worker.host, resource['id'])
                         if key not in downloads:
-                            downloads[key] = executor.submit(self._download_resource, worker, run_id, resource)
+                            target = download_workers[part % len(self.workers)]
+                            downloads[key] = executor.submit(
+                                self._download_with_fallback, worker, target, run_id, resource,
+                            )
                         download = downloads[key]
                     parts[index].append((worker, download))
 
@@ -686,12 +849,12 @@ class TableFiller:
             for workload in sorted({d.workload for d in datasets if d.needs_resources})
         }
         for worker in self.workers[:self.resource_parts] if resources else ():
-            execute_command(worker.host if worker.remote else 'localhost', ['ya', 'download', '--help'], timeout=30)
+            execute_command(worker.host if worker.remote else 'localhost', ['ya', 'download', '--help'], timeout=120)
         # A new namespace also allows successive fills using the same deployed CLI.
         run_id = uuid4().hex
         # Validate every replacement before any dataset can be cleared.
-        prepared = self._prepare_inputs(datasets, resources, run_id)
-        with ThreadPoolExecutor(max_workers=len(datasets)) as executor:
+        with _FillInputs() as inputs, ThreadPoolExecutor(max_workers=len(datasets)) as executor:
+            prepared = self._prepare_inputs(datasets, resources, run_id, inputs)
             imported_tables = {index: set().union(*(part[2] for part in parts)) for index, parts in prepared.items()}
             for index, available in imported_tables.items():
                 dataset = datasets[index]
@@ -705,10 +868,11 @@ class TableFiller:
                     # CLI init --clear can remove empty parent directories shared by datasets.
                     self.init(dataset)
                 dataset_resources = resources[dataset.workload] if dataset.needs_resources else None
-                options = {'prepared': prepared[index]} if index in prepared else {}
+                options = {'prepared': prepared[index], 'inputs': inputs} if index in prepared else {}
                 jobs.append(executor.submit(self._fill, dataset, f'{run_id}-{index}', dataset_resources, **options))
             for job in jobs:
                 job.result()
+            inputs.close()
             if compaction_timeout:
                 jobs = []
                 for index, dataset in enumerate(datasets):
@@ -770,7 +934,7 @@ def main():
     parser.add_argument('--resource-parts', type=int, default=16)
     parser.add_argument('--attempts', type=int, default=3)
     parser.add_argument('--compaction-timeout', type=int, default=3600,
-                        help='Timeout in seconds for compaction and for each dataset ANALYZE request. Use 0 to skip both (default: 3600)')
+                        help='Timeout in seconds for compaction and for each table ANALYZE request. Use 0 to skip both (default: 3600)')
     parser.add_argument('--datashard-compaction', choices=('sdk', 'legacy'), default='sdk',
                         help='DataShard compaction method (default: sdk)')
     auth = parser.add_mutually_exclusive_group()

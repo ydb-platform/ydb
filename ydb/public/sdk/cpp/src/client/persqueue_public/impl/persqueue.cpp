@@ -163,6 +163,8 @@ TDescribeTopicResult::TTopicSettings::TTopicSettings(const Ydb::PersQueue::V1::T
             AbcSlug_ = pair.second;
         } else if (pair.first == "_federation_account") {
             FederationAccount_ = pair.second;
+        } else if (pair.first == "_write_mode") {
+            WriteMode_ = pair.second;
         } else if (pair.first == "_advanced_monitoring") {
             AdvancedMonitoringSettings_ = pair.second;
         } else if (pair.first == "_ydb_replication_consumer") {

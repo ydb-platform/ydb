@@ -23,7 +23,6 @@ public:
 
     ui32 GetRecordsCount() const override;
     void ApplyArrowFilter(const TColumnFilter& filter) override;
-    void ApplySlicesFilter(TColumnFilter::TSlicesIterator slices) override;
     void ApplyEmpty() override;
 };
 

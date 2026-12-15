@@ -1,5 +1,7 @@
 #pragma once
 
+#include "upload_rows.h"
+
 #include <ydb/core/actorlib_impl/long_timer.h>
 
 #include <ydb/core/tx/long_tx_service/public/events.h>
@@ -34,6 +36,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <boost/container_hash/hash_fwd.hpp>
 #include <util/generic/size_literals.h>
@@ -193,6 +196,8 @@ protected:
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvertInplace;
 
     bool WriteToTableShadow = false;
+    std::optional<TColumnBuildTarget> ColumnBuild;
+    NKikimrTxDataShard::TIndexBuildUploadFence IndexBuildUploadFence;
     bool AllowWriteToPrivateTable = false;
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
@@ -609,6 +614,14 @@ private:
             }
         }
 
+        if (ColumnBuild) {
+            const bool matchesValueColumns = ValueColumnPositions.size() == 1
+                && ValueColumnPositions.front().ColId == ColumnBuild->ColumnId;
+            if (!ColumnBuild->BuildId || !ColumnBuild->ColumnId || isColumnTable || !matchesValueColumns) {
+                return TConclusionStatus::Fail("Generated-column build target changed");
+            }
+        }
+
         std::unordered_set<std::string_view> UpdatingValueColumns;
         if (UpsertIfExists) {
             for(const auto& name: ValueColumnNames) {
@@ -789,6 +802,11 @@ private:
 
         if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok) {
             return ReplyWithError(entry.Status, ctx);
+        }
+
+        if (IndexBuildUploadFence.HasTargetTableId() &&
+                entry.TableId.PathId != TPathId::FromProto(IndexBuildUploadFence.GetTargetTableId())) {
+            return ReplyWithError(Ydb::StatusIds::PRECONDITION_FAILED, "Index build upload destination table changed", ctx);
         }
 
         if (WorkloadManager.IsAdmitted()) {
@@ -1276,6 +1294,12 @@ private:
         MakeShardRequests(ctx);
     }
 
+    static void AddUploadRow(NKikimrTxDataShard::TEvUploadRowsRequest& record, const TSerializedCellVec& key, const TString& value) {
+        auto* row = record.HasFencedRows() ? record.MutableFencedRows()->AddRows() : record.AddRows();
+        row->SetKeyColumns(key.GetBuffer());
+        row->SetValueColumns(value);
+    }
+
     void RetryShardRequest(ui64 shardId, TShardUploadRetryState* state, const TActorContext& ctx) {
         Y_ABORT_UNLESS(ShardRepliesLeft.contains(shardId));
 
@@ -1285,9 +1309,7 @@ private:
             UserCtx->SerializeToEvent(ev->Record);
         }
         for (const auto& pr : state->Rows) {
-            auto* row = ev->Record.AddRows();
-            row->SetKeyColumns(pr.first.GetBuffer());
-            row->SetValueColumns(pr.second);
+            AddUploadRow(ev->Record, pr.first, pr.second);
         }
 
         // Mark our request as supporting overload subscriptions
@@ -1351,10 +1373,18 @@ private:
                 if (UpsertIfExists) {
                     ev->Record.SetUpsertIfExists(true);
                 }
+                if (ColumnBuild) {
+                    auto& target = *ev->Record.MutableFillIfUnset();
+                    target.SetBuildIndexId(ColumnBuild->BuildId);
+                    target.SetColumnId(ColumnBuild->ColumnId);
+                }
                 if (DisableChangeCollection) {
                     ev->Record.SetDisableChangeCollection(true);
                 }
                 WorkloadManager.ApplyToShardRequest(ev->Record);
+                if (IndexBuildUploadFence.HasGeneration()) {
+                    ev->Record.MutableFencedRows()->MutableFence()->CopyFrom(IndexBuildUploadFence);
+                }
                 // Copy protobuf settings without rows
                 retryState->Headers = ev->Record;
             }
@@ -1362,9 +1392,7 @@ private:
             auto keyColumns = keyValue.first;
             auto valueColumns = keyValue.second;
 
-            auto* row = ev->Record.AddRows();
-            row->SetKeyColumns(keyColumns.GetBuffer());
-            row->SetValueColumns(valueColumns);
+            AddUploadRow(ev->Record, keyColumns, valueColumns);
 
             // We expect to keep a reference to existing key and value data here
             uploadRetryStates[shardIdx]->Rows.emplace_back(std::move(keyColumns), std::move(valueColumns));
@@ -1459,6 +1487,11 @@ private:
             {"error", shardResponse.GetErrorDescription()});
 
         if (shardResponse.GetStatus() == NKikimrTxDataShard::TError::OK) {
+            if (IndexBuildUploadFence.HasGeneration() && !shardResponse.GetFencedRowsApplied()) {
+                return ReplyWithError(
+                    TUploadStatus(Ydb::StatusIds::UNAVAILABLE, "Destination DataShard does not support fenced index uploads"),
+                    ctx, NYql::TIssuesIds::KIKIMR_UNSUPPORTED);
+            }
             ShardUploadRetryStates.erase(shardId);
         } else {
             if (auto* state = ShardUploadRetryStates.FindPtr(shardId)) {
@@ -1580,12 +1613,13 @@ private:
         return ReplyWithError(TUploadStatus(code, errorMessage), ctx);
     }
 
-    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx) {
+    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx,
+                        NYql::TIssueCode issueCode = NYql::TIssuesIds::DEFAULT_ERROR) {
         YDB_LOG_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
         YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Error",
             {"logPrefix", LogPrefix()},
             {"error", status.GetErrorMessage()});
-        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()));
+        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
         ReplyWithResult(status, ctx);
     }
 

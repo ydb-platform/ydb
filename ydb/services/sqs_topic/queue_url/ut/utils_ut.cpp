@@ -51,6 +51,21 @@ Y_UNIT_TEST_SUITE(SqsTopicQueueUrl) {
         UNIT_ASSERT(*ParseQueueUrlPath(result) == qu);
     }
 
+    Y_UNIT_TEST(UndoJavaSdkDoubleSlashRestoresEveryEscape) {
+        TRichQueueUrl qu{
+            .Database = "/Root",
+            .TopicPath = "/Root/q",
+            .Consumer = "consumer",
+            .Fifo = false,
+        };
+        const TString packed = PackQueueUrlPath(qu);
+        UNIT_ASSERT_VALUES_EQUAL(packed, "/v1/5//Root/7//Root/q/8/consumer");
+        const TString wire = "/v1/5/%2FRoot/7/%2FRoot/q/8/consumer";
+        UNIT_ASSERT_VALUES_EQUAL(UndoJavaSdkDoubleSlash(wire), packed);
+        UNIT_ASSERT(*ParseQueueUrlPath(UndoJavaSdkDoubleSlash(wire)) == qu);
+        UNIT_ASSERT_VALUES_EQUAL(UndoJavaSdkDoubleSlash(packed), packed);
+    }
+
     Y_UNIT_TEST(MakeQueueUrlPrefersRequestEndpoint) {
         TRichQueueUrl qu{
             .Database = "/Root",

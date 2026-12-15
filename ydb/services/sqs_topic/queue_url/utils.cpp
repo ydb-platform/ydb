@@ -5,6 +5,7 @@
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
 #include <util/string/split.h>
+#include <util/string/subst.h>
 
 #include <expected>
 
@@ -89,15 +90,8 @@ namespace NKikimr::NSqsTopic {
     }
 
     TString UndoJavaSdkDoubleSlash(TStringBuf path) {
-        const size_t pos = path.find("/%2F");
-        if (pos == TString::npos) {
-            return TString{path};
-        }
-        TString restored;
-        restored.reserve(path.size());
-        restored.append(path.Head(pos));
-        restored.append("//");
-        restored.append(path.Tail(pos + 4));
+        TString restored{path};
+        SubstGlobal(restored, "/%2F", "//");
         return restored;
     }
 

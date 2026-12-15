@@ -12,7 +12,6 @@ struct TSemiJoinFixture {
     static TKikimrSettings Settings(bool streamLookup) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
-        config->SetEnableNewYqlParser(false);
         config->SetEnableNewRBO(false);
         config->SetEnableKqpDataQueryStreamIdxLookupJoin(streamLookup);
         return settings;

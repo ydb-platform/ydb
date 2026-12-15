@@ -144,6 +144,9 @@ public:
             Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
                 "Elastic percent must be between 0 and 100");
             const ui64 initialDemand = args.size() > 4 ? nonNegative(4, "InitialDemand") : 0;
+            if (arg(2) == NResourcePool::DEFAULT_POOL_ID) {
+                DefaultPool = Scheduler.GetOrCreateMemoryPool(kDatabaseId, arg(2)).get();
+            }
             auto [query, initialMemory] = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
             Memories[qid] = TMemoryEntry{
                 .Memory = std::make_shared<TSchedulableMemory>(query, elasticPercent),
@@ -151,9 +154,6 @@ public:
                 .Pool = query->GetParent(),
             };
             Queries[qid] = query;
-            if (arg(2) == NResourcePool::DEFAULT_POOL_ID) {
-                DefaultPool = query->GetParent();
-            }
             if (std::ranges::find(Pools, arg(2)) == Pools.end()) {
                 Pools.push_back(arg(2));
             }

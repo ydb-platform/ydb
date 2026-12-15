@@ -13,6 +13,7 @@ struct TActorSystemSetup;
 namespace NKikimr {
 
 struct TAppData;
+struct TLocalConfig;
 
 /**
  * Storage for global objects that must survive as long as the actor system
@@ -43,6 +44,9 @@ public:
 
 
 struct IServiceInitializer: public virtual TThrRefBase {
+    // Called before tablet availability settings are applied to the local service.
+    virtual void RegisterTablets(TLocalConfig*, const TAppData*) {}
+
     virtual void InitializeServices(
         NActors::TActorSystemSetup* setup,
         const NKikimr::TAppData* appData) = 0;
@@ -60,6 +64,8 @@ class TServiceInitializersList : public IServiceInitializer {
 
 public:
     void AddServiceInitializer(TIntrusivePtr<IServiceInitializer> serviceInitializer);
+
+    void RegisterTablets(TLocalConfig* localConfig, const TAppData* appData) override;
 
     virtual void InitializeServices(
         NActors::TActorSystemSetup* setup,

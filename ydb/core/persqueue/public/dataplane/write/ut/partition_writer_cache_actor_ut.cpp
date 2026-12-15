@@ -21,8 +21,8 @@ Y_UNIT_TEST_F(InactiveOwnershipReturnsRetryableError, TPartitionWriterCacheActor
     auto result = Ctx->Runtime->GrabEdgeEvent<NPQ::TEvPartitionWriter::TEvInitResult>();
     UNIT_ASSERT(result);
     UNIT_ASSERT(!result->IsSuccess());
-    UNIT_ASSERT_VALUES_EQUAL(result->GetError().Response.GetErrorCode(),
-        NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(result->GetError().Response.GetErrorCode()),
+        static_cast<int>(NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE));
     UNIT_ASSERT_VALUES_EQUAL(result->GetError().Response.GetErrorReason(), "Partition is inactive");
 }
 

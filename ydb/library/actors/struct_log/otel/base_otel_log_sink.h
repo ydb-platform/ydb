@@ -2,6 +2,9 @@
 
 #include "otel_any_value_builder.h"
 
+#include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/hfunc.h>
+
 #include <ydb/library/actors/struct_log/log_sink.h>
 
 #include <opentelemetry/proto/collector/logs/v1/logs_service.grpc.pb.h>
@@ -23,15 +26,12 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-namespace NActors {
-struct TActivationContext;
-}
 
 namespace NActors::NLog {
 struct TSettings;
@@ -72,7 +72,9 @@ public:
 
     void Write(const TLogMessage& message) override;
     void Stop() override;
+    void DumpStatistics();
 
+    bool IsAlive() const;
 protected:
     template <typename T>
     static TOtelAnyValue CreateAnyValue(T&& value) {
@@ -104,7 +106,6 @@ protected:
 
     const TOtelSettings Settings;
     const NLog::TSettings* const LogSettings;
-    TActivationContext* const CreatedInTlsActivationContext;
 
 private:
     static ui64 GetLogRecordsCount(const otel_collector_logs_v1::ExportLogsServiceRequest& request);
@@ -168,7 +169,6 @@ private:
 
     void Flush();
 
-    bool IsAlive() const;
     void SendLogRequest(TRequestSPtr request);
     void ScheduleRetryRequest(TRequestSPtr request, std::optional<TDuration> retryBackoffOverride = std::nullopt);
     std::optional<TDuration> TryExtractRetryDelay(const grpc::Status& status);
@@ -178,19 +178,15 @@ private:
     void ScheduleFlush(bool immediate = false);
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 
-    void DumpStatistics();
-    void ScheduleDumpStatistics();
-
     TLockedSharedPtr<grpc::Channel> Channel;
     TLockedSharedPtr<otel_collector_logs_v1::LogsService::Stub> Stub;
     TLockedSharedPtr<grpc::Alarm> FlushAlarm;
-    TAdaptiveLock StatisticsAlarmLock;
-    TLockedSharedPtr<grpc::Alarm> StatisticsAlarm;
     std::atomic<bool> FlushScheduled;
     std::atomic<bool> Stopped{false};
+    std::shared_mutex StopLock;
 
     std::atomic<ui64> SkipedRecords{0};
-    std::atomic<bool> StatisticsDumpStarted{false};
+    std::atomic<bool> DumpScheduled{false};
 
     std::atomic<ui32> InCallbacks{0};
     std::mutex InCallbacksMutex;
@@ -217,6 +213,27 @@ private:
     private:
         TBaseOtelLogSink& Sink;
     };
+};
+
+
+class TDumpStatisticActor : public NActors::TActorBootstrapped<TDumpStatisticActor> {
+public:
+    TDumpStatisticActor(std::shared_ptr<TBaseOtelLogSink> sink, TDuration interval);
+
+    void Bootstrap();
+
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NActors::TEvents::TEvWakeup, HandleWakeup);
+        }
+    }
+
+private:
+    void HandleWakeup(NActors::TEvents::TEvWakeup::TPtr& ev, const NActors::TActorContext& ctx);
+    void ScheduleNextFlush();
+
+    const std::shared_ptr<TBaseOtelLogSink> Sink;
+    const TDuration Interval;
 };
 
 }  // namespace NActors::NStructuredLog

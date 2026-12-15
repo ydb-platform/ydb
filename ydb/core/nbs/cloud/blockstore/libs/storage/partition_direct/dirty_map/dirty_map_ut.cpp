@@ -1650,8 +1650,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         auto sync = dirtyMap->BeginRangeSync(0, syncRange);
         UNIT_ASSERT(!sync.ReadyToStart.HasValue());
         sync.ReadyToStart.Subscribe(
-            [&](const NThreading::TFuture<void>&)
+            [&](const NThreading::TFuture<void>& f)
             {
+                Y_UNUSED(f);
                 auto handle = dirtyMap->LockDDiskRange(
                     syncRange,
                     MakeHostMask(true, false, false, false, false));
@@ -1727,8 +1728,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             UNIT_ASSERT(!sync.ReadyToStart.HasValue());
             const ui64 syncId = sync.SyncId;
             sync.ReadyToStart.Subscribe(
-                [&, syncId](const NThreading::TFuture<void>&)
+                [&, syncId](const NThreading::TFuture<void>& f)
                 {
+                    Y_UNUSED(f);
                     ++started;
                     dirtyMap->EndRangeSync(syncId, true);
                 });

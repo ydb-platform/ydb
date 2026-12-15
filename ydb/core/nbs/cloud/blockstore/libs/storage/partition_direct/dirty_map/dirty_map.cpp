@@ -567,8 +567,9 @@ TString TBlocksDirtyMap::CheckInvariantsDebugOnly() const
                 size_t overlaps = 0;
                 transports.EnumerateOverlapping(
                     transport.Range,
-                    [&](const TTransportItem&)
+                    [&](const TTransportItem& overlapping)
                     {
+                        Y_UNUSED(overlapping);
                         ++overlaps;
                         return TTransportContinuation::Continue;
                     });

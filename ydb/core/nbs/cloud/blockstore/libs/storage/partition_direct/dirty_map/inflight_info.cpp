@@ -338,7 +338,8 @@ void TInflightInfo::UpdateHosts(
             FlushConfirmed = FlushConfirmed.Exclude(removed);
 
             if (NeedsFlushRequest()) {
-                // New desired added. Will flush to it.
+                // A desired host was added, or a host was enabled again. Will
+                // flush to it.
                 ReadyQueue->Register(*this, IReadyQueue::EQueueType::Flush);
             }
 

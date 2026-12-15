@@ -1106,8 +1106,13 @@ namespace NUnifiedAgent::NPrivate {
         if (detail.ChopSuffix(")") && detail.TrySplit(" vs. ", actual, maximum)
                 && TryFromString(actual, sent) && TryFromString(maximum, limit)
                 && limit && limit < sent && limit < Bytes) {
-            Rejections = firstSeqNo <= RetrySeqNo ? Min(Rejections + 1, MaxRejections) : 1;
-            RetrySeqNo = Max(firstSeqNo, RetrySeqNo);
+            if (firstSeqNo > RetrySeqNo) {
+                StartProbe(firstSeqNo);
+            }
+            Rejections = Min(Rejections + 1, MaxAttempts);
+            if (Bytes != Max<size_t>()) {
+                LargestRejectedAdvertisement = Max(LargestRejectedAdvertisement, Bytes);
+            }
             RetryBytes = limit;
         }
     }

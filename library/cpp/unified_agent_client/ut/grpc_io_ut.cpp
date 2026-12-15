@@ -408,6 +408,28 @@ TEST_F(TGrpcSessionTest, ChangedAdvertisementRevalidatesThePendingRecord) {
     EXPECT_EQ(Counters->GrpcCalls.Val(), 3);
 }
 
+TEST_F(TGrpcSessionTest, LargerReceiverCanAcceptTheLastRejectedRecord) {
+    Receiver.Streams = {{1024, 256}, {1024, 256}, {1024, 256}, {2048, 2048, "replacement"}};
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    SendWithFixedEnvelope();
+    EXPECT_EQ(Receiver.PayloadBytes.load(), 512u);
+    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 1);
+    EXPECT_EQ(Counters->DroppedMessages.Val(), 0);
+    EXPECT_EQ(Counters->GrpcCalls.Val(), 4);
+}
+
+TEST_F(TGrpcSessionTest, IncreasingAdvertisementsCannotKeepTheQueueBlocked) {
+    Receiver.Streams = {{1024, 256}, {2048, 256}, {4096, 256}, {8192, 256}, {16384, 256}, {32768, 32768}};
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    SendWithFixedEnvelope();
+    Session->Send(TClientMessage{"next"});
+    WaitUntilDrained();
+    EXPECT_EQ(Receiver.SeqNo.load(), 2u);
+    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 1);
+    EXPECT_EQ(Counters->DroppedMessages.Val(), 1);
+    EXPECT_LE(Counters->GrpcCalls.Val(), 5);
+}
+
 TEST_F(TGrpcSessionTest, ReplacementWithoutAdvertisementGetsTheCompleteRecord) {
     Receiver.Streams = {{500, 256}, {0, 1024}};
     ASSERT_NO_FATAL_FAILURE(Start(4096));

@@ -189,18 +189,20 @@ namespace NUnifiedAgent::NPrivate {
         };
 
         struct TReceiveLimit {
-            // Retry an intact record once, then try the measured limit.
-            // If that would drop the record, allow one final full-size probe.
-            static constexpr unsigned MaxRejections = 3;
+            // Retry intact, try compaction, then probe before dropping.
+            // Reserve one further attempt for a newly advertised larger limit.
+            static constexpr unsigned NormalAttempts = 3;
+            static constexpr unsigned MaxAttempts = NormalAttempts + 1;
 
             size_t Bytes = Max<size_t>();
             size_t BatchBytes = Max<size_t>();
             size_t RetryBytes = Max<size_t>();
+            size_t LargestRejectedAdvertisement = 0;
             ui64 RetrySeqNo = 0;
             unsigned Rejections = 0;
 
             bool CanProbe(ui64 seqNo) const {
-                return seqNo != RetrySeqNo || Rejections < MaxRejections;
+                return seqNo != RetrySeqNo || Rejections < NormalAttempts;
             }
 
             void Update(TFMaybe<size_t> value, ui64 firstSeqNo, bool newSession = false) {
@@ -209,10 +211,11 @@ namespace NUnifiedAgent::NPrivate {
                 BatchBytes = value.GetOrElse(BatchBytes);
                 const auto advertised = value.GetOrElse(Max<size_t>());
                 if (RetrySeqNo < firstSeqNo) {
-                    RetrySeqNo = 0;
-                    Rejections = 0;
-                    RetryBytes = Max<size_t>();
-                } else if ((newSession || advertised != Bytes) && Rejections < MaxRejections) {
+                    *this = {.Bytes = advertised, .BatchBytes = BatchBytes};
+                    return;
+                }
+                const bool larger = value.GetOrElse(0) > LargestRejectedAdvertisement;
+                if ((newSession || advertised != Bytes) && Rejections < (larger ? MaxAttempts : NormalAttempts)) {
                     // A replacement session may have a different transport
                     // filter even if its advertisement stayed the same.
                     RetryBytes = Max<size_t>();
@@ -226,6 +229,7 @@ namespace NUnifiedAgent::NPrivate {
                 if (RetrySeqNo != seqNo) {
                     RetrySeqNo = seqNo;
                     Rejections = 0;
+                    LargestRejectedAdvertisement = 0;
                 }
                 RetryBytes = Max<size_t>();
             }

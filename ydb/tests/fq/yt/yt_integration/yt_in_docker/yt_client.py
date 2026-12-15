@@ -167,7 +167,7 @@ class YtClient:
         self,
         args: List[str],
         check: bool = True,
-        timeout: int = 60,
+        timeout: float = 60,
         input_data: Optional[str] = None,
         max_retries: int = 1,
     ) -> subprocess.CompletedProcess[str]:
@@ -395,13 +395,16 @@ class YtClient:
     def _get_queue_agent_status(self, path: str, timeout: int) -> str:
         # Queue and consumer registration can complete before the agent maps the object.
         deadline = time.monotonic() + timeout
-        while True:
-            try:
-                return self.get_attribute_cli(path, max(1, int(deadline - time.monotonic())))
-            except RuntimeError as error:
-                if "is not mapped to any queue agent" not in str(error) or time.monotonic() + 0.5 >= deadline:
-                    raise
-                time.sleep(0.5)
+        while (remaining := deadline - time.monotonic()) > 0:
+            result = self._run_yt_cli(["get", path], check=False, timeout=remaining, max_retries=0)
+            if result.returncode == 0:
+                if time.monotonic() > deadline:
+                    break
+                return result.stdout.strip()
+            if "is not mapped to any queue agent" not in result.stderr or time.monotonic() + 0.5 >= deadline:
+                raise RuntimeError(f"yt command failed: {result.stderr[:500]}")
+            time.sleep(0.5)
+        raise TimeoutError(f"Timed out waiting for YT queue agent status at {path}")
 
     def get_queue_status(self, queue_path: str, timeout: int = 60) -> str:
         """Get queue status from //queue_agent."""

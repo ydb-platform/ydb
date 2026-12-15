@@ -19,11 +19,19 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/hash_set.h>
+#include <util/system/mutex.h>
+
 #include <atomic>
 #include <memory>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
+
+struct TStopWorkerLog {
+    TMutex Lock;
+    THashSet<TWorkerId> Workers;
+};
 
 // Forwards everything to the replication service; holds TEvStopWorker and TEvSchemaChangeResult while closed.
 class TServiceGate: public TActor<TServiceGate> {
@@ -32,11 +40,12 @@ public:
     static constexpr ui64 ReleaseSchemaResultsTag = 0x6a7f;
 
     TServiceGate(const TActorId& service, std::shared_ptr<std::atomic<bool>> closed,
-            std::shared_ptr<std::atomic<bool>> schemaResultsClosed)
+            std::shared_ptr<std::atomic<bool>> schemaResultsClosed, std::shared_ptr<TStopWorkerLog> stops)
         : TActor(&TThis::StateWork)
         , Service(service)
         , Closed(std::move(closed))
         , SchemaResultsClosed(std::move(schemaResultsClosed))
+        , Stops(std::move(stops))
     {
     }
 
@@ -51,6 +60,10 @@ public:
                 held.clear();
                 return;
             }
+        }
+        if (ev->GetTypeRewrite() == TEvService::EvStopWorker) {
+            TGuard<TMutex> guard(Stops->Lock);
+            Stops->Workers.insert(TWorkerId::Parse(ev->Get<TEvService::TEvStopWorker>()->Record.GetWorker()));
         }
         if (ev->GetTypeRewrite() == TEvService::EvStopWorker && Closed->load()) {
             Held.push_back(ev);
@@ -67,6 +80,7 @@ private:
     const TActorId Service;
     std::shared_ptr<std::atomic<bool>> Closed;
     std::shared_ptr<std::atomic<bool>> SchemaResultsClosed;
+    std::shared_ptr<TStopWorkerLog> Stops;
     TVector<TAutoPtr<IEventHandle>> Held;
     TVector<TAutoPtr<IEventHandle>> HeldSchemaResults;
 };
@@ -103,7 +117,7 @@ public:
         auto& runtime = Destination.GetRuntime();
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
         const auto service = runtime.Register(CreateReplicationService());
-        ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld, SchemaChangeResultHeld));
+        ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld, SchemaChangeResultHeld, StoppedWorkers));
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), ServiceGate);
         CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : Source.GetEndpoint());
         ControllerId = Destination.GetDescription(ReplicationPath)
@@ -288,6 +302,11 @@ public:
         }
     }
 
+    bool WasWorkerStopped(const TWorkerId& id) {
+        TGuard<TMutex> guard(StoppedWorkers->Lock);
+        return StoppedWorkers->Workers.contains(id);
+    }
+
     // Runs a MiniKQL program against the controller's local database.
     NKikimrMiniKQL::TResult LocalQuery(const TString& program) {
         NKikimrMiniKQL::TResult result;
@@ -346,6 +365,7 @@ public:
     ui64 NextTxId = 281474976716000;
     std::shared_ptr<std::atomic<bool>> StopWorkerHeld = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> SchemaChangeResultHeld = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<TStopWorkerLog> StoppedWorkers = std::make_shared<TStopWorkerLog>();
     TActorId ServiceGate;
 };
 

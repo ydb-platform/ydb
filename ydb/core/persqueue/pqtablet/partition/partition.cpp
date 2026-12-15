@@ -4153,15 +4153,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
                                           NPersQueue::TTopicConverterPtr topicConverter,
                                           const TActorContext& ctx)
 {
-<<<<<<< HEAD
-    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config);
-=======
     const bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
-        || MirroringEnabled(Config) != MirroringEnabled(config)
-        || Config.GetSplitByPartitionKey() != config.GetSplitByPartitionKey();
-    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
-    const bool metricsAreDisabled = config.HasMetricsLevel() && config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
->>>>>>> 836a369e86a (LOGBROKER-10854: mirroring fixes)
+        || MirroringEnabled(Config) != MirroringEnabled(config);
 
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);

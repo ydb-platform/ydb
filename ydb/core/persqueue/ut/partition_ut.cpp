@@ -2390,8 +2390,6 @@ TActorId TPartitionFixture::StartMirrorer(bool mirrorConsumerOffsets) {
     return mirrorer;
 }
 
-<<<<<<< HEAD
-=======
 Y_UNIT_TEST_F(MirrorFromTogglesLocalAutopartitioning, TPartitionFixture)
 {
     Ctx->Runtime->UpdateCurrentTime(TInstant::Days(1));
@@ -2428,31 +2426,6 @@ Y_UNIT_TEST_F(MirrorFromTogglesLocalAutopartitioning, TPartitionFixture)
     UNIT_ASSERT(TPartitionTestWrapper::GetScaleStatus(*partition) == NKikimrPQ::EScaleStatus::NORMAL);
 }
 
-Y_UNIT_TEST_F(DisabledReplicationDiscardsBufferedOffsets, TPartitionFixture)
-{
-    const TConfigParams initialConfig{.Version = 1, .Consumers = {{.Consumer = "reader"}}};
-    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
-        .Config = initialConfig, .FillHead = true}, initialConfig);
-
-    const auto mirrorer = StartMirrorer();
-
-    SendSetOffset(1, "reader", 7, "");
-    WaitCmdWrite({.UserInfos = {{0, {.Consumer = "reader", .Offset = 7}}}});
-    auto update = MakeHolder<TEvPQ::TEvReplicationData>();
-    update->OffsetsByConsumers = {{"reader", 2}};
-    Ctx->Runtime->Send(ActorId, mirrorer, update.Release());
-    UNIT_ASSERT(TPartitionTestWrapper::HasPendingReplicationData(*partition));
-
-    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableDstTopicReplicationDisabled(true);
-    Ctx->Runtime->Send(ActorId, mirrorer, new TEvPQ::TEvReplicationData());
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-    WaitProxyResponse({.Cookie = 1});
-    UNIT_ASSERT(!TPartitionTestWrapper::HasPendingReplicationData(*partition));
-    SendGetOffset(2, "reader");
-    WaitProxyResponse({.Cookie = 2, .Offset = 7});
-}
-
->>>>>>> 836a369e86a (LOGBROKER-10854: mirroring fixes)
 Y_UNIT_TEST_F(StoppedMirrorerRejectsQueuedMultipartWrite, TPartitionFixture) {
     Ctx->Runtime->GetAppData().PQConfig.MutableQuotingConfig()->SetEnableQuoting(true);
     const TConfigParams config{.Version = 1, .Consumers = {{.Consumer = "reader"}}};

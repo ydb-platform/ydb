@@ -416,7 +416,7 @@ private:
 
 using TCompleteWorkerSetGate = TTargetEventGate<TEvPrivate::TEvCompleteWorkerSet>;
 using TDropDstResultGate = TTargetEventGate<TEvPrivate::TEvDropDstResult>;
-using TRunWorkerGate = TTargetEventGate<TEvService::TEvRunWorker, 35>;
+using TRunWorkerGate = TTargetEventGate<TEvService::TEvRunWorker, TCompleteWorkerSetGate::Released + 1>;
 
 class TDstAlterResultGate: public TDecorator {
 public:

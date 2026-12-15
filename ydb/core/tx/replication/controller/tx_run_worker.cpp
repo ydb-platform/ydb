@@ -221,9 +221,10 @@ public:
             // A late registrar completion must not recreate a removed target.
             return true;
         }
+        auto* target = replication->FindTarget(key.second);
         const bool canRunWorkers = Self->CanRunTargetWorkers(key.first, key.second);
-        if (!canRunWorkers || replication->FindTarget(key.second)->IsWorkerRunRejected()) {
-            replication->FindTarget(key.second)->ResetWorkerRegistar();
+        if (!canRunWorkers || target->IsWorkerRunRejected()) {
+            target->ResetWorkerRegistar();
             RestartRegistration = canRunWorkers;
             return true;
         }
@@ -236,6 +237,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         if (Accepted) {
             Self->CompleteWorkerSets.insert({Event->Get()->ReplicationId, Event->Get()->TargetId});
         }
@@ -244,6 +246,9 @@ public:
             return;
         }
 
+        YDB_LOG_NOTICE_CTX(ctx, "Restart worker registration instead of completing the worker set",
+            {"rid", Event->Get()->ReplicationId},
+            {"tid", Event->Get()->TargetId});
         const auto replication = Self->Find(Event->Get()->ReplicationId);
         auto* target = replication ? replication->FindTarget(Event->Get()->TargetId) : nullptr;
         if (target) {

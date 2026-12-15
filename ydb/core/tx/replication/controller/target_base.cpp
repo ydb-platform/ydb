@@ -347,7 +347,6 @@ void TTargetBase::Shutdown(const TActorContext& ctx) {
 
 void TTargetBase::ResetWorkerRegistar() {
     Reset(WorkerRegistar);
-    WorkerRunRejected = false;
 }
 
 void TTargetBase::Reset(TActorId& id) {

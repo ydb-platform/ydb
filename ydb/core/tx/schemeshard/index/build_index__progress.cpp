@@ -5152,7 +5152,7 @@ public:
 struct TSchemeShard::TIndexBuilder::TTxReplyModify: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
-    bool RetryDropColumns = false;
+    bool RetryCleanup = false;
 public:
     explicit TTxReplyModify(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& modifyResult)
         : TTxReply(self, InvalidIndexBuildId)
@@ -5271,6 +5271,53 @@ public:
             ChangeState(buildInfo.Id, to);
         };
 
+        auto resetApplyTx = [&] {
+            Self->TxIdToIndexBuilds.erase(txId);
+            buildInfo.ApplyTxId = InvalidTxId;
+            buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
+            buildInfo.ApplyTxDone = false;
+            Self->PersistBuildIndexApplyTx(db, buildInfo);
+        };
+
+        auto rejectedProposal = [&] {
+            switch (record.GetStatus()) {
+            case NKikimrScheme::StatusPathDoesNotExist:
+            case NKikimrScheme::StatusPathIsNotDirectory:
+            case NKikimrScheme::StatusSchemeError:
+            case NKikimrScheme::StatusNameConflict:
+            case NKikimrScheme::StatusInvalidParameter:
+            case NKikimrScheme::StatusMultipleModifications:
+            case NKikimrScheme::StatusReadOnly:
+            case NKikimrScheme::StatusAccessDenied:
+            case NKikimrScheme::StatusNotAvailable:
+            case NKikimrScheme::StatusPreconditionFailed:
+            case NKikimrScheme::StatusRedirectDomain:
+            case NKikimrScheme::StatusQuotaExceeded:
+            case NKikimrScheme::StatusResourceExhausted:
+                return true;
+            default:
+                return false;
+            }
+        };
+
+        auto keepGeneratedFinalize = [&] {
+            if (!buildInfo.IsBuildGeneratedColumn() || !buildInfo.InitiateTxDone) {
+                return false;
+            }
+            if (Self->Operations.contains(txId)) {
+                // Read-only mode can refuse a retry before the duplicate-operation
+                // check. The original active operation still proves acceptance.
+                buildInfo.ApplyTxStatus = NKikimrScheme::StatusAccepted;
+                Self->PersistBuildIndexApplyTx(db, buildInfo);
+                return true;
+            }
+            // Self-proposal retries return Accepted while the operation is in flight.
+            // A missing/unknown result must retain its id; recorded acceptance or
+            // completion must never be replaced with cancellation after a late reply.
+            return buildInfo.ApplyTxDone || buildInfo.ApplyTxStatus == NKikimrScheme::StatusAccepted ||
+                (record.GetStatus() != NKikimrScheme::StatusAccepted && !rejectedProposal());
+        };
+
         auto retryGeneratedColumnDrop = [&] {
             if (!buildInfo.IsBuildGeneratedColumn() || record.GetStatus() == NKikimrScheme::StatusAccepted) {
                 return false;
@@ -5290,7 +5337,7 @@ public:
             buildInfo.DropColumnsTxStatus = NKikimrScheme::StatusSuccess;
             buildInfo.DropColumnsTxDone = false;
             Self->PersistBuildIndexDropColumnsTx(db, buildInfo);
-            RetryDropColumns = true;
+            RetryCleanup = true;
             return true;
         };
 
@@ -5404,7 +5451,27 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
+            if (buildInfo.IsBuildGeneratedColumn() && buildInfo.InitiateTxDone) {
+                const auto* table = Self->Tables.FindPtr(buildInfo.TablePathId);
+                const auto* column = table ? (*table)->Columns.FindPtr(buildInfo.BuildColumns.front().ColumnId) : nullptr;
+                if (column && !column->IsDropped() && !column->IsBuildInProgress) {
+                    // Apply may have committed before its Accepted reply was persisted by
+                    // the builder. Publication proves acceptance; retain its id and await
+                    // completion even if a same-id reproposal was subsequently rejected.
+                    buildInfo.ApplyTxStatus = NKikimrScheme::StatusAccepted;
+                    Self->PersistBuildIndexApplyTx(db, buildInfo);
+                    Progress(BuildId);
+                    return true;
+                }
+            }
+            if (keepGeneratedFinalize()) {
+                Progress(BuildId);
+                return true;
+            }
             if (shouldRetry()) {
+                if (buildInfo.IsBuildGeneratedColumn()) {
+                    Self->TxIdToIndexBuilds.erase(txId);
+                }
                 buildInfo.ApplyTxId = InvalidTxId;
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
                 buildInfo.ApplyTxDone = false;
@@ -5414,6 +5481,9 @@ public:
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
                 if (buildInfo.IsBuildColumns()) {
                     ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_DroppingColumns);
+                    if (buildInfo.IsBuildGeneratedColumn() && buildInfo.InitiateTxDone && rejectedProposal()) {
+                        resetApplyTx();
+                    }
                 } else if (!buildInfo.RebuildIndexName.empty() && record.GetStatus() != NKikimrScheme::StatusAccepted) {
                     buildInfo.ApplyTxId = {};
                     buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
@@ -5430,11 +5500,22 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
+            if (keepGeneratedFinalize()) {
+                Progress(BuildId);
+                return true;
+            }
             if (shouldRetry()) {
+                if (buildInfo.IsBuildGeneratedColumn()) {
+                    Self->TxIdToIndexBuilds.erase(txId);
+                }
                 buildInfo.ApplyTxId = InvalidTxId;
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
                 buildInfo.ApplyTxDone = false;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
+            } else if (buildInfo.IsBuildGeneratedColumn() && buildInfo.InitiateTxDone && rejectedProposal()) {
+                resetApplyTx();
+                RetryCleanup = true;
+                return true;
             } else {
                 buildInfo.ApplyTxStatus = record.GetStatus();
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
@@ -5509,11 +5590,22 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
+            if (keepGeneratedFinalize()) {
+                Progress(BuildId);
+                return true;
+            }
             if (shouldRetry()) {
+                if (buildInfo.IsBuildGeneratedColumn()) {
+                    Self->TxIdToIndexBuilds.erase(txId);
+                }
                 buildInfo.ApplyTxId = InvalidTxId;
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
                 buildInfo.ApplyTxDone = false;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
+            } else if (buildInfo.IsBuildGeneratedColumn() && buildInfo.InitiateTxDone && rejectedProposal()) {
+                resetApplyTx();
+                RetryCleanup = true;
+                return true;
             } else {
                 buildInfo.ApplyTxStatus = record.GetStatus();
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
@@ -5571,7 +5663,7 @@ public:
     }
 
     void DoComplete(const TActorContext& ctx) override {
-        if (RetryDropColumns) {
+        if (RetryCleanup) {
             ctx.Schedule(TDuration::Seconds(1), std::make_unique<IEventHandle>(
                 Self->TxAllocatorClient, ctx.SelfID, new TEvTxAllocatorClient::TEvAllocate(), 0, ui64(BuildId)));
         }

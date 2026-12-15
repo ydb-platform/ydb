@@ -2,6 +2,7 @@
 
 #include "lightweight_schema.h"
 
+#include <ydb/core/base/changefeed.h>
 #include <ydb/core/change_exchange/change_record.h>
 #include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
@@ -12,10 +13,6 @@
 #include <util/memory/pool.h>
 
 #include <memory>
-
-namespace Ydb::Table {
-    enum ChangefeedFormat_Format : int;
-}
 
 namespace NKikimrTxDataShard {
     class TEvApplyReplicationChanges_TChange;

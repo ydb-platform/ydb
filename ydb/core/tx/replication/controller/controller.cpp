@@ -6,6 +6,7 @@
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <algorithm>
 

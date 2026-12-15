@@ -6,6 +6,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/library/aclib/user_context.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 namespace NKikimr::NReplication::NService {
 

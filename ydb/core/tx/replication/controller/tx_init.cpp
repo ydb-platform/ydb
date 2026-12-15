@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <util/string/split.h>
 

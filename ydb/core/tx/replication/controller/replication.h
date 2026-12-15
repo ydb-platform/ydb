@@ -2,6 +2,7 @@
 
 #include "sys_params.h"
 
+#include <ydb/core/base/changefeed.h>
 #include <ydb/core/base/defs.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 
@@ -12,10 +13,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-
-namespace Ydb::Table {
-    enum ChangefeedFormat_Format : int;
-}
 
 namespace NKikimrReplication {
     class TReplicationConfig;
@@ -143,6 +140,12 @@ public:
         virtual void UpdateConfig(const NKikimrReplication::TReplicationConfig&) = 0;
 
         virtual TString GetSrcIndexPath() const = 0;
+
+        // Kind-specific behaviour, so shared code does not switch on the kind.
+        virtual bool HasOwnershipMark() const = 0; // a destination at our path can be probed for ownership
+        virtual bool RunsWorkers() const = 0;
+        virtual bool CreatesDstWhilePaused() const = 0;
+        virtual bool CleansDstBeforeStream() const = 0; // on removal the destination goes before the source stream
 
     protected:
         virtual IActor* CreateWorkerRegistar(const TActorContext& ctx) const = 0;

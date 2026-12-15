@@ -22,10 +22,6 @@ void TGeneralContainerFilterable::ApplyArrowFilter(const TColumnFilter& filter) 
     }
 }
 
-void TGeneralContainerFilterable::ApplySlicesFilter(TColumnFilter::TSlicesIterator slices) {
-    Container = std::make_shared<TGeneralContainer>(ApplySlicesToTable(Container->BuildTableVerified(), slices));
-}
-
 std::shared_ptr<TGeneralContainer> ApplyFilter(
     const TColumnFilter& filter, const std::shared_ptr<TGeneralContainer>& container, const TColumnFilter::TApplyContext& context) {
     auto wrapper = std::make_shared<TGeneralContainerFilterable>(container);

@@ -41,6 +41,7 @@ namespace NKikimr::NStorage {
         bool Detached = false;
         bool AdvancesConflictingGeneration = false;
         bool RecoveryProposition = false;
+        bool CommitQuorumConfirmed = false;
         bool BridgeFailover = false;
         std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs
         std::function<void()> OnLeasesRetired; // restarts the proposition then
@@ -92,6 +93,11 @@ namespace NKikimr::NStorage {
         // Query execution logic
 
         void ExecuteQuery();
+        bool NeedsConfigPrepare() const;
+        void PrepareConfigBallot(bool retryHigher = true);
+        void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
+        void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
+        bool AdoptVotingBase(const TProcessCollectConfigsResult& result);
         void IssueScatterTask(TEvScatter&& task, TGatherCallback callback, TMonotonic gatherDeadline = TMonotonic::Max());
         void Handle(TEvNodeConfigGather::TPtr ev);
 

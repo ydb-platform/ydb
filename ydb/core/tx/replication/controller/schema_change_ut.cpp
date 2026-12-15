@@ -25,6 +25,7 @@
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/datetime/base.h>
@@ -1573,7 +1574,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
 
     class TCredentialResultGate {
         TTestEnv& Env;
-        bool Capture = true;
+        TActorId Delivering;
         TTestActorRuntime::TEventObserverHolder Observer;
 
         bool CompleteSecretLookup(IEventHandle::TPtr& ev) {
@@ -1625,7 +1626,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                 if (CompleteSecretLookup(ev) || CompleteResourceIdLookup(ev)) {
                     return;
                 }
-                if (!Capture || !ev->HasEvent()) {
+                if (ev->Sender == Delivering || !ev->HasEvent()) {
                     return;
                 }
 
@@ -1656,7 +1657,9 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                     ? new TEvPrivate::TEvResolveResourceIdResult(1, value)
                     : new TEvPrivate::TEvResolveResourceIdResult(1, false, "late resource id failure"));
             }
-            Capture = false;
+            // A secret reply can start resource discovery before DescribeReplication
+            // returns. Let only the injected resolver's reply through.
+            Delivering = original->Sender;
             auto& runtime = Env.GetRuntime();
             runtime.Send(new IEventHandle(
                 ResolveTablet(runtime, info.ControllerId),
@@ -1665,7 +1668,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                 0,
                 original->Cookie));
             auto description = DescribeReplication(Env, info);
-            Capture = true;
+            Delivering = {};
             return description;
         }
     };
@@ -1679,6 +1682,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         auto request = MakeAlterReplicationRequest(info, txId);
         auto& params = *request->Record.MutableConfig()->MutableSrcConnectionParams();
         if (resourceId) {
+            params.MutableIamCredentials()->SetServiceAccountId(name);
             params.MutableIamCredentials()->MutableInitialToken()->SetToken(name);
         } else {
             params.MutableOAuthToken()->ClearToken();
@@ -1694,6 +1698,78 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
     {
         const auto result = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(request));
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+    }
+
+    Y_UNIT_TEST_TWIN(AlterOAuthToIamResetsProxy, Deferred) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto schema = MakeSchemaChange();
+        if constexpr (Deferred) {
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+            runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema, true));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())->Get()->Record.GetApplied());
+        }
+        RequestPause(env, info, 140);
+        if constexpr (!Deferred) {
+            runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+            SendWorkerStopped(env, info.ControllerId, worker);
+            WaitForPaused(env, info);
+        }
+
+        // Identify the actual OAuth proxy via a source stats request.
+        TActorId proxy;
+        bool stopped = false;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() == TEvYdbProxy::EvDescribeTableRequest
+                && runtime.FindActor(ev->Sender)->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER)
+            {
+                proxy = ev->GetRecipientRewrite();
+            }
+            if (ev->GetTypeRewrite() == TEvents::TEvPoison::EventType && ev->GetRecipientRewrite() == proxy) {
+                stopped = true;
+            }
+        });
+        NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
+        UNIT_ASSERT(proxy);
+        TCredentialResultGate credentials(env);
+        auto update = MakeAlterReplicationRequest(info, 141);
+        auto& iam = *update->Record.MutableConfig()->MutableSrcConnectionParams()->MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+        Alter(env, info, std::move(update));
+        const auto description = DescribeReplication(env, info);
+        const auto& params = description->Get()->Record.GetConnectionParams();
+        UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetServiceAccountId(), "account");
+        UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetInitialToken().GetTokenSecretName(), "/Root/initial");
+        if constexpr (Deferred) {
+            UNIT_ASSERT(!stopped);
+            UNIT_ASSERT(credentials.Pending.empty());
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema, false, true));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())->Get()->Record.GetCompleted());
+        }
+        credentials.Wait(1);
+        UNIT_ASSERT(stopped);
+        UNIT_ASSERT(dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(credentials.Pending[0]->GetBase()));
+        const auto resolved = credentials.Deliver(info, 0, true);
+        UNIT_ASSERT(!resolved->Get()->Record.GetConnectionParams().GetIamCredentials().GetInitialToken().HasToken());
+        credentials.Wait(2);
+        UNIT_ASSERT(dynamic_cast<TEvPrivate::TEvResolveResourceIdResult*>(credentials.Pending[1]->GetBase()));
+    }
+
+    TString ExpectedDescription(const NKikimrReplication::TReplicationConfig& config) {
+        auto params = config.GetSrcConnectionParams();
+        if (params.HasIamCredentials()) {
+            params.MutableIamCredentials()->MutableInitialToken()->ClearToken();
+        }
+        if (params.HasStaticCredentials()) {
+            params.MutableStaticCredentials()->ClearPassword();
+        }
+        return params.SerializeAsString();
     }
 
     Y_UNIT_TEST_TWIN(LateResultsDuringAndAfterDone, ResourceId) {
@@ -1725,7 +1801,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                 UNIT_ASSERT_VALUES_EQUAL(description->Get()->Record.GetState().HasDone(), done);
                 UNIT_ASSERT_VALUES_EQUAL(
                     description->Get()->Record.GetConnectionParams().SerializeAsString(),
-                    config.GetSrcConnectionParams().SerializeAsString());
+                    ExpectedDescription(config));
             }
         };
         check(false);
@@ -1747,19 +1823,48 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         const auto config = replacement->Record.GetConfig();
         Alter(env, info, std::move(replacement));
         credentials.Wait(2);
+        auto& runtime = env.GetRuntime();
+        const TString replacementValue = ResourceId ? "replacement-cloud" : "root@builtin";
+        bool statsRequested = false;
+        auto statsObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>([&](const auto& ev) {
+            if (runtime.FindActor(ev->Sender)->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER) {
+                statsRequested = true;
+            }
+        });
+        bool described = false;
+        auto sourceObserver = runtime.AddObserver<NGRpcService::TEvProxyRuntimeEvent>([&](const auto& ev) {
+            if (ev->Get()->GetRpcMethodName().EndsWith("/DescribeTable")) {
+                UNIT_ASSERT(ev->Get()->GetYdbToken() == replacementValue);
+                described = true;
+            }
+        });
         for (const bool success : {false, true}) {
-            const auto description = credentials.Deliver(info, 0, success);
+            const auto description = credentials.Deliver(info, 0, success, "stale@builtin");
             UNIT_ASSERT(!description->Get()->Record.GetState().HasError());
             UNIT_ASSERT_VALUES_EQUAL(
                 description->Get()->Record.GetConnectionParams().SerializeAsString(),
-                config.GetSrcConnectionParams().SerializeAsString());
+                ExpectedDescription(config));
         }
-        const auto resolved = credentials.Deliver(info, 1, true);
+        if constexpr (!ResourceId) {
+            NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
+            UNIT_ASSERT(!statsRequested);
+            UNIT_ASSERT(!described);
+        }
+        const auto resolved = credentials.Deliver(info, 1, true, replacementValue);
         UNIT_ASSERT(!resolved->Get()->Record.GetState().HasError());
         if constexpr (ResourceId) {
-            UNIT_ASSERT_VALUES_EQUAL(resolved->Get()->Record.GetConnectionParams().GetIamCredentials().GetResourceId(), "root@builtin");
+            UNIT_ASSERT_VALUES_EQUAL(resolved->Get()->Record.GetConnectionParams().GetIamCredentials().GetResourceId(), replacementValue);
         } else {
-            UNIT_ASSERT_VALUES_EQUAL(resolved->Get()->Record.GetConnectionParams().GetOAuthToken().GetToken(), "root@builtin");
+            UNIT_ASSERT(!resolved->Get()->Record.GetConnectionParams().GetOAuthToken().HasToken());
+            NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
+            UNIT_ASSERT(statsRequested);
+            // Stats can time out in simulated time while the SDK is still opening
+            // a session. Bound the wait for the source RPC in wall time.
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            runtime.WaitFor("source DescribeTable with replacement credentials", [&] {
+                return described || TInstant::Now() >= deadline;
+            });
+            UNIT_ASSERT_C(described, "Source did not receive DescribeTable within 30 seconds");
         }
         // A duplicate error after successful resolution must not undo it.
         UNIT_ASSERT(!credentials.Deliver(info, 1, false)->Get()->Record.GetState().HasError());
@@ -1798,7 +1903,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
             deferred = MakeResolutionRequest(info, 137, resourceId, "replacement-secret");
             deferred->Record.MutableSwitchState()->MutablePaused();
         }
-        const auto expected = deferred->Record.GetConfig().GetSrcConnectionParams().SerializeAsString();
+        const auto expected = ExpectedDescription(deferred->Record.GetConfig());
         Alter(env, info, std::move(deferred));
         const auto checkOldResults = [&](const TString& expected) {
             for (const bool success : {false, true}) {
@@ -1813,12 +1918,12 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
             auto restore = MakeAlterReplicationRequest(info, 139);
             restore->Record.MutableConfig()->CopyFrom(config);
             Alter(env, info, std::move(restore));
-            checkOldResults(config.GetSrcConnectionParams().SerializeAsString());
+            checkOldResults(ExpectedDescription(config));
             auto changeVariant = MakeAlterReplicationRequest(info, 140);
             auto& auth = *changeVariant->Record.MutableConfig()->MutableSrcConnectionParams()->MutableStaticCredentials();
             auth.SetUser("replacement-user");
             auth.SetPassword("replacement-password");
-            const auto params = changeVariant->Record.GetConfig().GetSrcConnectionParams().SerializeAsString();
+            const auto params = ExpectedDescription(changeVariant->Record.GetConfig());
             Alter(env, info, std::move(changeVariant));
             checkOldResults(params);
         }
@@ -3037,25 +3142,27 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         });
         const auto start = [&](ui64 tid) {
             if constexpr (Create) {
-                return runtime.Register(CreateStreamCreator(
-                    controller,
-                    proxy,
-                    999,
-                    tid,
-                    std::make_shared<TTargetTable::TTableConfig>("/Root/table1", "/Root/replica1"),
-                    "stream",
-                    "/Root/table1/stream",
-                    "consumer",
-                    TDuration::Hours(1)));
+                return runtime.Register(CreateStreamCreator({
+                    .Parent = controller,
+                    .Proxy = proxy,
+                    .ReplicationId = 999,
+                    .TargetId = tid,
+                    .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/table1", "/Root/replica1"),
+                    .StreamName = "stream",
+                    .StreamPath = "/Root/table1/stream",
+                    .ConsumerName = "consumer",
+                    .RetentionPeriod = TDuration::Hours(1),
+                }));
             } else {
-                return runtime.Register(CreateStreamRemover(
-                    controller,
-                    proxy,
-                    999,
-                    tid,
-                    TReplication::ETargetKind::Table,
-                    "/Root/table1",
-                    "stream"));
+                return runtime.Register(CreateStreamRemover({
+                    .Parent = controller,
+                    .Proxy = proxy,
+                    .ReplicationId = 999,
+                    .TargetId = tid,
+                    .Kind = TReplication::ETargetKind::Table,
+                    .SrcPath = "/Root/table1",
+                    .StreamName = "stream",
+                }));
             }
         };
         const auto cancel = [&](const TActorId& actor) {
@@ -3439,8 +3546,15 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             const auto pipeCache = runtime.AllocateEdgeActor();
             runtime.RegisterService(MakeTxProxyID(), allocator);
             const TPathId pathId(1, 2);
-            const auto alterer = runtime.Register(CreateDstAlterer(parent, pathId.OwnerId,
-                1, 1, TReplication::ETargetKind::Table, pathId, TReplication::EState::Done));
+            const auto alterer = runtime.Register(CreateDstAlterer({
+                .Parent = parent,
+                .SchemeShardId = pathId.OwnerId,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .DstPathId = pathId,
+                .DesiredState = TReplication::EState::Done,
+            }));
 
             runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
             NTxProxy::TTxProxyServices services;

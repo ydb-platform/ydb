@@ -1,5 +1,7 @@
 * Added `EChangefeedFormat::InteroperableJson` to create and describe changefeeds in the `INTEROPERABLE_JSON` format.
 
+* Fixed PersQueue dropping the `_write_mode` attribute when copying topic settings into `CreateTopic` and `AlterTopic` requests.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0

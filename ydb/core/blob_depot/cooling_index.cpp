@@ -181,6 +181,10 @@ namespace NKikimr::NBlobDepot {
     }
 
     TCoolingIndex::TPack TCoolingIndex::SelectPack(ui64 waitingBytes, TMonotonic now, TSchedule schedule) {
+        if (now < BackoffUntil) {
+            schedule(BackoffUntil);
+            return {};
+        }
         const ui64 hotBytes = Data.GetTotalStoredDataSize();
         const ui64 targetExcess = hotBytes - Min(hotBytes, HotTargetBytes);
         const bool urgent = waitingBytes != 0;
@@ -213,7 +217,7 @@ namespace NKikimr::NBlobDepot {
         return pack;
     }
 
-    void TCoolingIndex::FinishPack(const TPack& pack, std::optional<size_t> failedSource, TMonotonic now) {
+    void TCoolingIndex::FinishPack(const TPack& pack, const TPackOutcome& outcome, TMonotonic now) {
         ColdSelectionNeedsRestart |= ColdSelectionNext.has_value();
         for (const auto& item : pack.Items) {
             CoolingKeysInFlight.erase(item.Key);
@@ -222,8 +226,19 @@ namespace NKikimr::NBlobDepot {
             }
         }
         HotBytesInFlight -= pack.HotBytes;
-        if (failedSource) {
-            const auto& item = pack.Items.at(*failedSource);
+
+        if (!outcome.Error) {
+            if (now >= BackoffUntil) {
+                Backoff.Reset();
+            }
+            return;
+        }
+        if (outcome.FailedSources.empty()) {
+            BackoffUntil = Max(BackoffUntil, now + Backoff.Next());
+            return;
+        }
+        for (const size_t index : outcome.FailedSources) {
+            const auto& item = pack.Items.at(index);
             if (const auto *value = Data.FindKey(item.Key);
                     value && IsSameValueChain(value->ValueChain, item.SourceChain)) {
                 const auto [it, inserted] = CoolingSourceRetries.try_emplace(item.Key);

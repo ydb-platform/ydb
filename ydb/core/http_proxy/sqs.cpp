@@ -44,6 +44,21 @@ namespace NKikimr::NHttpProxy {
         return {};
     }
 
+    // AWS Java SDK v1 Query handler moves QueueUrl onto the request target and
+    // drops the form parameter. Queue-scoped actions still require queue_url.
+    template <class TRequest>
+    void FillMissingQueryQueueUrl(TRequest& request, const THttpRequestContext& httpContext) {
+        if constexpr (requires { request.Getqueue_url(); }) {
+            if (!request.Getqueue_url().empty() || httpContext.ContentType != MIME_XML || !httpContext.Request) {
+                return;
+            }
+            const TString queueUrl = QueueUrlPathFromRequestTarget(httpContext.Request->URL);
+            if (!queueUrl.empty()) {
+                request.set_queue_url(queueUrl);
+            }
+        }
+    }
+
     template<class TProtoService, class TProtoRequest, class TProtoResponse, class TProtoResult, class TProtoCall, class TRpcEv>
     class TSqsTopicHttpRequestProcessor : public TBaseHttpRequestProcessor<TProtoService, TProtoRequest, TProtoResponse, TProtoResult, TProtoCall, TRpcEv>{
     using TProcessorBase = TBaseHttpRequestProcessor<TProtoService, TProtoRequest, TProtoResponse, TProtoResult, TProtoCall, TRpcEv>;
@@ -401,6 +416,7 @@ namespace NKikimr::NHttpProxy {
                 StartTime = ctx.Now();
                 try {
                     NSQS::Deserialize<TProtoRequest>(HttpContext, Request);
+                    FillMissingQueryQueueUrl(Request, HttpContext);
                 } catch (const NKikimr::NSQS::TSQSException& e) {
                     NYds::EErrorCodes issueCode = NYds::EErrorCodes::OK;
                     if (e.ErrorClass.ErrorCode == "MissingParameter") {

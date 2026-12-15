@@ -550,6 +550,18 @@ bool DecodeInteroperableInstant(TCell& cell, TStringBuf text, NScheme::TTypeId t
         return false;
     }
 
+    // The ISO parser discards digits after microseconds. Check the original fraction before conversion.
+    if (const auto dot = text.find('.'); dot != TStringBuf::npos) {
+        const size_t precision = type == NScheme::NTypeIds::Timestamp ? 6 : 0;
+        const auto fraction = text.SubStr(dot + 1);
+        for (size_t i = 0; i < fraction.size() && fraction[i] >= '0' && fraction[i] <= '9'; ++i) {
+            if (i >= precision && fraction[i] != '0') {
+                err = "fractional seconds exceed the column precision";
+                return false;
+            }
+        }
+    }
+
     // All three types have the same upper bound. Check it before narrowing days or seconds.
     const auto instant = parser.GetResult(TInstant::Max());
     if (instant.MicroSeconds() >= NUdf::MAX_TIMESTAMP) {
@@ -563,10 +575,6 @@ bool DecodeInteroperableInstant(TCell& cell, TStringBuf text, NScheme::TTypeId t
         }
         cell = TCell::Make(Days(instant));
     } else if (type == NScheme::NTypeIds::Datetime) {
-        if (instant.MicroSecondsOfSecond()) {
-            err = "Datetime cannot represent fractional seconds";
-            return false;
-        }
         cell = TCell::Make(Seconds(instant));
     } else {
         cell = TCell::Make(MicroSeconds(instant));

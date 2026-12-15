@@ -28,6 +28,12 @@ namespace NKikimr::NBlobDepot {
             bool SelectionLimited = false;
         };
 
+        struct TPackOutcome {
+            TString Error;
+            // An error without specific source items backs off all cooling.
+            THashSet<size_t> FailedSources;
+        };
+
         TCoolingIndex(const TData& data, ui64 tabletId, ui64 hotTargetBytes, ui32 targetObjectBytes, ui32 repackBelowLivePercent);
 
         void RemoveHotKey(const TKey& key, ui32 generation, ui64 sequence);
@@ -36,8 +42,9 @@ namespace NKikimr::NBlobDepot {
         bool IsRepackingEnabled() const { return RepackBelowLivePercent != 0; }
         void UpdateObjectOccupancy(const TS3ObjectKey& key, ui32 size, ui64 liveBytes);
         bool HasWork(ui64 waitingBytes);
+        TMonotonic GetBackoffUntil() const { return BackoffUntil; }
         TPack SelectPack(ui64 waitingBytes, TMonotonic now, TSchedule schedule);
-        void FinishPack(const TPack& pack, std::optional<size_t> failedSource, TMonotonic now);
+        void FinishPack(const TPack& pack, const TPackOutcome& outcome, TMonotonic now);
 
     private:
         const TData& Data;
@@ -63,6 +70,8 @@ namespace NKikimr::NBlobDepot {
             TMonotonic RetryAt;
         };
         THashMap<TKey, TSourceRetry> CoolingSourceRetries;
+        TBackoff Backoff{TDuration::MilliSeconds(100), TDuration::Seconds(60)};
+        TMonotonic BackoffUntil;
         ui64 HotBytesInFlight = 0;
 
         struct TPendingHotPack {

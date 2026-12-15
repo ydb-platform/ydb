@@ -20,8 +20,8 @@ namespace {
 
 // Under DONE a leaving schema-sync object only needs to know whether a destination at its path is ours.
 bool IsLeavingUnderDone(const TReplication* replication, const TReplication::ITarget& target) {
-    // A topic has no ownership mark to probe: its creator runs as usual.
-    if (target.GetKind() == ETargetKind::Topic || replication->GetDesiredState() != TReplication::EState::Done
+    // Without an ownership mark to probe the creator runs as usual.
+    if (!target.HasOwnershipMark() || replication->GetDesiredState() != TReplication::EState::Done
         || replication->GetState() == TReplication::EState::Removing || !IsSchemaSync(replication->GetConfig()))
     {
         return false;
@@ -38,7 +38,7 @@ bool IsLeavingUnderDone(const TReplication* replication, const TReplication::ITa
     return false;
 }
 
-bool CanAttachDestination(const TReplication* replication, ETargetKind kind) {
+bool CanAttachDestination(const TReplication* replication, const TReplication::ITarget& target) {
     if (replication->GetState() == TReplication::EState::Removing
         || replication->GetDesiredState() == TReplication::EState::Done)
     {
@@ -46,7 +46,7 @@ bool CanAttachDestination(const TReplication* replication, ETargetKind kind) {
     }
 
     if (replication->GetDesiredState() == TReplication::EState::Paused) {
-        return kind != ETargetKind::Topic && replication->GetConfig().GetInitialScan();
+        return target.CreatesDstWhilePaused() && replication->GetConfig().GetInitialScan();
     }
 
     return true;
@@ -283,7 +283,7 @@ const std::optional<TDuration> TTargetBase::GetLag() const {
 void TTargetBase::Progress(const TActorContext& ctx) {
     switch (DstState) {
     case EDstState::Creating:
-        if (Kind == ETargetKind::Topic && Replication->GetDesiredState() == TReplication::EState::Paused) {
+        if (!CreatesDstWhilePaused() && Replication->GetDesiredState() == TReplication::EState::Paused) {
             break;
         }
         if (!DstCreator) {
@@ -291,7 +291,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         }
         break;
     case EDstState::Ready:
-        if (Kind == ETargetKind::Topic) {
+        if (!RunsWorkers()) {
             break;
         }
         if (WorkerRegistar && WorkerRegistarProxy != Replication->GetYdbProxy()) {
@@ -309,7 +309,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
             RemoveWorkers(ctx);
         } else if (!DstCreator) {
             const bool probeOnly = !DstPathId && IsLeavingUnderDone(Replication, *this);
-            const bool canAttach = !DstPathId && CanAttachDestination(Replication, Kind);
+            const bool canAttach = !DstPathId && CanAttachDestination(Replication, *this);
             if (canAttach || probeOnly) {
                 DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, probeOnly));
             } else if (!DstAlterer) {

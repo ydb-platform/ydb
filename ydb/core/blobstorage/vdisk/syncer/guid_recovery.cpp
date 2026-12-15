@@ -6,6 +6,10 @@
 
 #include <ydb/library/actors/core/interconnect.h>
 
+#include <util/generic/algorithm.h>
+
+#include <optional>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
 
 using namespace NKikimrServices;
@@ -31,10 +35,12 @@ using namespace NKikimr::NSync;
  How does algorithm works:
  1. Get local state of the VDisk from recovery log (TLocalSyncerState structure)
  2. Ask all other VDisks of the BlobStorage group what they know about us
+    and collect the Final GUIDs they know for all slots.
  3. Receive quorum of answers and reach a verdict (EDecision enumeration). Note
     that we even can discover 'inconsistency', which means something goes
     really wrong and the given BlobStorage group can not exist anymore.
     The decision is made according Decision Table described below.
+ 4. On a writable VDisk, persist the Final GUIDs learned for other slots before reporting recovery complete.
 
  If a verdict is FirstRun phase (i.e. we are running this group for first time),
  additional activities must take place, i.e. we must select Guid for the given
@@ -298,6 +304,12 @@ namespace NKikimr {
                 }
             };
 
+            struct TFinalGuid {
+                // keep the first GUID even after a conflict so the slot still counts as observed
+                ui64 Guid = 0;
+                bool Conflicting = false;
+            };
+
         } // anonymous namespace
 
         ////////////////////////////////////////////////////////////////////////////
@@ -324,14 +336,34 @@ namespace NKikimr {
                 , Sublog(false, self.ToString() + ": ")
             {}
 
-            void SetResponse(const TVDiskID &vdisk, TVDiskEternalGuid guid, ESyncState state) {
+            void SetResponse(const TVDiskID &vdisk, TVDiskEternalGuid guid, ESyncState state, const TVector<ui64>& finalGuids) {
                 Y_VERIFY_S(Neighbors[vdisk].VDiskIdShort == vdisk, VDiskLogPrefix);
 
                 Sublog.Log() << "RESPONSE: vdisk# " << vdisk.ToString()
-                    << " state# " << state << " guid# " << guid << "\n";
+                    << " state# " << state << " guid# " << guid
+                    << " finalGuids# " << FormatList(finalGuids) << "\n";
 
                 Neighbors[vdisk].Get().Setup(guid, state);
                 QuorumTracker.Update(vdisk);
+
+                if (finalGuids.size() != Top->GetTotalVDisksNum()) {
+                    return;
+                }
+                FinalGuids.resize(finalGuids.size());
+                for (ui32 i = 0; i < FinalGuids.size(); ++i) {
+                    const ui64 learned = finalGuids[i];
+                    TFinalGuid& finalGuid = FinalGuids[i];
+                    if (!learned || finalGuid.Conflicting) {
+                        continue;
+                    }
+                    if (!finalGuid.Guid) {
+                        finalGuid.Guid = learned;
+                        continue;
+                    }
+                    if (finalGuid.Guid != learned) {
+                        finalGuid.Conflicting = true;
+                    }
+                }
             }
 
             void RunSurveyOfAllVDisks(std::function<void(TVDiskInfo<TNeighborVDiskState>&)> func) {
@@ -366,15 +398,37 @@ namespace NKikimr {
             void RestartSurvey(const TBlobStorageGroupInfo& info) {
                 Top = info.PickTopology();
                 QuorumTracker.ResetTopology(info);
+                FinalGuids.clear();
                 for (auto& peer : Neighbors) {
                     peer.Get() = {};
                 }
             }
 
             bool GotQuorum(const TBlobStorageGroupInfo& info) const {
-                return QuorumTracker.HasQuorum(info);
+                if (!QuorumTracker.HasQuorum(info)) {
+                    return false;
+                }
+                if (FinalGuids.empty() || FinalGuids.size() == 1) {
+                    return true;
+                }
+                const bool allFinalGuidsKnown = AllOf(FinalGuids, [](const TFinalGuid& entry) {
+                    return entry.Guid != 0;
+                });
+                if (allFinalGuidsKnown) {
+                    return true;
+                }
+
+                // check for a publication quorum consisting of Self and unanswered VDisks
+                TQuorumTracker unobserved(Self, Top, true);
+                for (const TVDiskInfo<TNeighborVDiskState>& peer : Neighbors) {
+                    if (peer.Myself || !peer.Get().Obtained) {
+                        unobserved.Update(peer.VDiskIdShort);
+                    }
+                }
+                return !unobserved.HasQuorum(info);
             }
 
+            const TVector<TFinalGuid>& GetFinalGuids() const { return FinalGuids; }
 
             // calculates final decision
             TDecision ReachAVerdict(const TBlobStorageGroupInfo& info) const {
@@ -401,6 +455,7 @@ namespace NKikimr {
             const TLocalSyncerState LocallyRecoveredState;
             NSync::TVDiskNeighbors<TNeighborVDiskState> Neighbors;
             NSync::TQuorumTracker QuorumTracker;
+            TVector<TFinalGuid> FinalGuids;
             TSublog<> Sublog;
 
             TVDiskQuorumDecision VDiskQuorumDecision(const TBlobStorageGroupInfo& info) const {
@@ -427,6 +482,14 @@ namespace NKikimr {
                             }
                             default: Y_ABORT("Unexpected case");
                         }
+                    }
+                }
+
+                // use a saved Final when ReadInfo has no Final, without adding a quorum vote
+                if (finalGuidMap.empty() && !FinalGuids.empty()) {
+                    const TFinalGuid& finalGuid = FinalGuids[Top->GetOrderNumber(Self)];
+                    if (finalGuid.Guid && !finalGuid.Conflicting) {
+                        finalGuidMap[finalGuid.Guid] = 0;
                     }
                 }
 
@@ -647,6 +710,8 @@ namespace NKikimr {
             EPhase Phase = PhaseNotSet;
             TActorId FirstRunActorId;
             const bool ReadOnly;
+            ui32 PendingPeerGuidWrites = 0;
+            std::optional<TOutcome> PendingOutcome;
 
 
             ////////////////////////////////////////////////////////////////////////
@@ -718,7 +783,7 @@ namespace NKikimr {
                         && msg->VDiskId.GroupGeneration != GInfo->GroupGeneration) {
                     return;
                 }
-                DecisionMaker.SetResponse(msg->VDiskId, msg->Guid, msg->State);
+                DecisionMaker.SetResponse(msg->VDiskId, msg->Guid, msg->State, msg->FinalGuids);
                 if (DecisionMaker.GotQuorum(*GInfo)) {
                     // kill actors that didn't respond
                     DecisionMaker.AbandomOngoingRequests(ctx);
@@ -777,6 +842,43 @@ namespace NKikimr {
             // Finish
             ////////////////////////////////////////////////////////////////////////
             void Finish(const TActorContext &ctx, TOutcome &&outcome) {
+                if (!ReadOnly && outcome.Decision != EDecision::Inconsistency) {
+                    const TVDiskID self = GInfo->GetVDiskId(VCtx->ShortSelfVDisk);
+                    const TVector<TFinalGuid>& guids = DecisionMaker.GetFinalGuids();
+                    for (ui32 i = 0; i < guids.size(); ++i) {
+                        const TVDiskID slot = GInfo->GetVDiskId(i);
+                        const TFinalGuid& entry = guids[i];
+                        if (slot != self && entry.Guid && !entry.Conflicting) {
+                            // Store the same peer entry that a Final publication from this slot would write.
+                            ctx.Send(NotifyId, new TEvBlobStorage::TEvVSyncGuid(slot, self, entry.Guid, TSyncVal::Final));
+                            ++PendingPeerGuidWrites;
+                        }
+                    }
+                }
+                if (PendingPeerGuidWrites) {
+                    PendingOutcome.emplace(std::move(outcome));
+                    Become(&TThis::WaitForPeerGuids);
+                } else {
+                    ReportOutcome(ctx, std::move(outcome));
+                }
+            }
+
+            STRICT_STFUNC(WaitForPeerGuids,
+                HFunc(TEvBlobStorage::TEvVSyncGuidResult, HandlePeerGuidWritten)
+                CFunc(TEvents::TEvPoisonPill::EventType, Die)
+                IgnoreFunc(TEvVDiskGuidObtained)
+                IgnoreFunc(TEvVGenerationChange)
+                HFunc(TEvSublogLine, Handle)
+            )
+
+            void HandlePeerGuidWritten(TEvBlobStorage::TEvVSyncGuidResult::TPtr& ev, const TActorContext& ctx) {
+                Y_VERIFY_S(ev->Get()->Record.GetStatus() == NKikimrProto::OK, VCtx->VDiskLogPrefix);
+                if (!--PendingPeerGuidWrites) {
+                    ReportOutcome(ctx, std::move(*PendingOutcome));
+                }
+            }
+
+            void ReportOutcome(const TActorContext &ctx, TOutcome &&outcome) {
                 // log result of guid recovery
                 auto pri = NActors::NLog::PRI_INFO;
                 if (outcome.BadDecision())

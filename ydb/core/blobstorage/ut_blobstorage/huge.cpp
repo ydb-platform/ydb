@@ -347,6 +347,42 @@ namespace {
             return {total, unreferenced};
         }
 
+        void RunHugeToInlineRewrite() {
+            SwitchHugeBlobSize(true);
+            Put(TestSubgroupNodeId, 0);
+            // Put the old SST below the partially sorted levels so an opportunistic merge of
+            // adjacent levels cannot reclaim the slot before we check the targeted compaction.
+            CompactLevels();
+
+            const TActorId service = ServiceIds[TestSubgroupNodeId];
+            using TLayout = TEvBlobStorage::TEvCaptureVDiskLayoutResult;
+            const auto layout = Env.SyncQuery<TLayout, TEvBlobStorage::TEvCaptureVDiskLayout>(service);
+            THashSet<ui64> tables;
+            for (const auto& item : layout->Layout) {
+                if (item.RecordType == TLayout::ERecordType::HugeBlob && item.BlobId == BlobId) {
+                    tables.insert(item.SstId);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1u);
+            UNIT_ASSERT(!tables.contains(0));
+            UNIT_ASSERT_EQUAL(GetHugeSlots(), std::make_pair(ui64(1), ui64(0)));
+
+            // Defrag rewrites the part at the new threshold and requests compaction of just the
+            // SST referencing the old slot. The request flushes the rewrite into a separate SST.
+            SwitchHugeBlobSize(false);
+            Put(TestSubgroupNodeId, 0);
+            Env.SyncQueryFactory<TEvCompactVDiskResult>(service, [&] {
+                return std::unique_ptr<TEvCompactVDisk>(TEvCompactVDisk::Create(EHullDbType::LogoBlobs, tables));
+            });
+            CheckPartsInPlace(1, 2);
+            UNIT_ASSERT_EQUAL(GetHugeSlots(), std::make_pair(ui64(0), ui64(0)));
+
+            Env.RestartNode(service.NodeId());
+            Env.Sim(TDuration::Seconds(30));
+            Env.CheckBlob(service, VDiskIds[TestSubgroupNodeId], TLogoBlobID(BlobId, 1), Parts[0].ConvertToString());
+            UNIT_ASSERT_EQUAL(GetHugeSlots(), std::make_pair(ui64(0), ui64(0)));
+        }
+
         // A table was dropped while its VDisk was short of space: blob G of the dropped tablet is collected, but its
         // huge slot is referenced from a Level 0 SST that also holds live data. The live blob is split between two
         // Level 0 SSTs: parts 0 and 2 inline in the older one, as they were written before the huge blob size went
@@ -416,6 +452,11 @@ Y_UNIT_TEST_SUITE(HugeBlobOnlineSizeChange) {
     Y_UNIT_TEST(Compaction5) { THugeBlobTest::CompactionTest(5); }
     Y_UNIT_TEST(Compaction6) { THugeBlobTest::CompactionTest(6); }
     Y_UNIT_TEST(Compaction7) { THugeBlobTest::CompactionTest(7); }
+
+    Y_UNIT_TEST(HugeToInlineRewriteReleasesOldSlot) {
+        THugeBlobTest test = THugeBlobTest::CreateHugeBlobTest();
+        test.RunHugeToInlineRewrite();
+    }
 
     Y_UNIT_TEST(EmergencyLevel0RunPlanned) {
         THugeBlobTest test = THugeBlobTest::CreateHugeBlobTest(true);

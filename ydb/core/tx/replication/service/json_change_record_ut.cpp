@@ -355,10 +355,88 @@ void CheckInteroperableSchemeType(NScheme::TTypeId id) {
     CheckInteroperableJsonCell(id, TCell(), null);
 }
 
+void CheckJsonColumnUsesConfiguredStreamFormat(bool interoperable) {
+    auto schema = MakeIntrusive<TLightweightSchema>();
+    schema->KeyColumns = {NScheme::NTypeIds::Uint32};
+    schema->ValueColumns["v"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
+    for (const auto* body : {
+        R"({"key":[1],"update":{"v":"null"}})",
+        R"({"format":"unrelated","key":[1],"update":{"v":"null"}})",
+    }) {
+        auto record = TChangeRecordBuilder()
+            .WithStreamFormat(interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON)
+            .WithSchema(schema).WithBody(body).Build();
+        TString error;
+        UNIT_ASSERT_C(record->IsValidJson(error), error);
+        TMemoryPool pool(256);
+        NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
+        record->Serialize(applied, pool);
+        TSerializedCellVec cells(applied.GetUpsert().GetData());
+        UNIT_ASSERT_VALUES_EQUAL(cells.GetCells()[0].AsBuf(), interoperable ? "null" : R"("null")");
+    }
+}
+
+void CheckChecksumControlRoundTrip(bool interoperable) {
+    const auto format = interoperable ? NKikimrSchemeOp::ECdcStreamFormatInteroperableJson : NKikimrSchemeOp::ECdcStreamFormatJson;
+    NKikimrChangeExchange::TCdcChecksumCheckpoint checkpoint;
+    auto* metadata = checkpoint.MutableMeta();
+    metadata->MutableTableId()->SetOwnerId(42);
+    metadata->MutableTableId()->SetLocalId(17);
+    metadata->SetSnapshotStep(100);
+    metadata->SetSnapshotTxId(Max<ui64>());
+    metadata->SetAlgorithm("CityHash64");
+    metadata->SetAlgorithmVersion(1);
+    NKikimrChangeExchange::TCdcChecksumResult terminal;
+    *terminal.MutableMeta() = *metadata;
+    terminal.SetStatus(Ydb::StatusIds::SUCCESS);
+    terminal.MutableChecksum()->SetRowCount(Max<ui64>());
+    terminal.MutableChecksum()->SetHash("0123456789ABCDEF");
+    for (const bool result : {false, true}) {
+        const auto json = result
+            ? SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, terminal, format)
+            : SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, checkpoint, format);
+        const auto& value = json[result ? "checksum_result" : "checksum_checkpoint"];
+        for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "partition_count", "version" }) {
+            UNIT_ASSERT(!value.Has(removed));
+        }
+        UNIT_ASSERT(!json.Has("format"));
+        UNIT_ASSERT_VALUES_EQUAL(value["algorithm_version"].GetUIntegerSafe(), 1);
+        if (interoperable) {
+            UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetStringSafe(), "100");
+            UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetStringSafe(), "18446744073709551615");
+            if (result) {
+                UNIT_ASSERT_VALUES_EQUAL(value["row_count"].GetStringSafe(), "18446744073709551615");
+            }
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetUIntegerSafe(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetUIntegerSafe(), Max<ui64>());
+        }
+        auto record = TChangeRecordBuilder()
+            .WithStreamFormat(interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON)
+            .WithBody(NJson::WriteJson(json)).Build();
+        UNIT_ASSERT_VALUES_EQUAL(record->GetKind(), result
+            ? TChangeRecord::EKind::CdcChecksumResult
+            : TChangeRecord::EKind::CdcChecksumCheckpoint);
+        UNIT_ASSERT_VALUES_EQUAL(record->GetStep(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), Max<ui64>());
+        NKikimrReplication::TSchemaChange parsed;
+        TString error;
+        UNIT_ASSERT_C(record->TryGetSchemaChange(parsed, error), error);
+        UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumCheckpoint(), !result);
+        UNIT_ASSERT(!(result ? parsed.GetChecksumResult().GetMeta() : parsed.GetChecksumCheckpoint().GetMeta()).HasTableId());
+        UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumResult(), result);
+        if (result) {
+            UNIT_ASSERT_VALUES_EQUAL(value["status"].GetString(), "SUCCESS");
+            UNIT_ASSERT_VALUES_EQUAL(
+                parsed.GetChecksumResult().GetChecksum().SerializeAsString(), terminal.GetChecksum().SerializeAsString());
+        }
+    }
+}
+
 } // namespace
 
-Y_UNIT_TEST_SUITE(JsonChangeRecord) {
-    Y_UNIT_TEST(InteroperableJsonKeyAndTimestamps) {
+Y_UNIT_TEST_SUITE(InteroperableJsonChangeRecord) {
+    Y_UNIT_TEST(KeyAndTimestamps) {
         const NScheme::TTypeInfo type(NScheme::NTypeIds::Uint32);
         const auto change = MakeRowChange(TCell::Make(ui32(1)));
         const auto message = SerializeInteroperableRow(type, change);
@@ -381,12 +459,12 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(applied.GetKey(), change.GetKey().GetData());
     }
 
-    Y_UNIT_TEST(InteroperableJsonDoublePrecision) {
+    Y_UNIT_TEST(DoublePrecision) {
         const auto message = SerializeInteroperableRow(NScheme::NTypeIds::Double, MakeRowChange(TCell::Make(0.1)));
         UNIT_ASSERT_STRING_CONTAINS(message.Body, R"("v":0.10000000000000001)");
     }
 
-    Y_UNIT_TEST(InteroperableJsonDateTimeBounds) {
+    Y_UNIT_TEST(DateTimeBounds) {
         using namespace NScheme::NTypeIds;
         CheckInteroperableJsonCell(Date, TCell::Make(ui16(NUdf::MAX_DATE - 1)), "2105-12-31");
         CheckInteroperableJsonCell(Datetime, TCell::Make(ui32(NUdf::MAX_DATETIME - 1)), "2105-12-31T23:59:59.000000Z");
@@ -401,7 +479,10 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             {Date, "2023-02-29"},
             {Date, "2024-03-00"},
             {Date, "1970-01-01T12:00:00Z"},
+            {Date, "2024-01-01T00:00:00.0000001Z"},
             {Datetime, "1970-01-01T00:00:00.000001Z"},
+            {Datetime, "2024-01-01T00:00:00.0000001Z"},
+            {Timestamp, "2024-01-01T00:00:00.12345607+03:00"},
             {Timestamp, "invalid"},
         };
         for (const auto& [type, text] : invalid) {
@@ -413,14 +494,30 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
-    Y_UNIT_TEST(InteroperableJsonRejectsEmptyYson) {
+    Y_UNIT_TEST(ExactFractionalSeconds) {
+        const auto check = [](NScheme::TTypeId type, TStringBuf text, TCell expected) {
+            const auto row = ReadInteroperableRow(type, TStringBuilder()
+                << R"({"key":["42"],"update":{"v":")" << text << R"("}})");
+            TString error;
+            UNIT_ASSERT_C(row->IsValidJson(error), error << " in " << text);
+            NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
+            TMemoryPool pool(256);
+            row->Serialize(applied, pool);
+            UNIT_ASSERT_VALUES_EQUAL_C(applied.GetUpsert().GetData(), TSerializedCellVec::Serialize({expected}), text);
+        };
+        check(NScheme::NTypeIds::Datetime, "1970-01-01T00:00:01.0000000Z", TCell::Make(ui32(1)));
+        check(NScheme::NTypeIds::Timestamp, "1970-01-01T03:00:00.12345600+03:00", TCell::Make(ui64(123456)));
+        check(NScheme::NTypeIds::Timestamp, "1970-01-01T01:00:00.1+01:00", TCell::Make(ui64(100000)));
+    }
+
+    Y_UNIT_TEST(RejectsEmptyYson) {
         const auto row = ReadInteroperableRow(NScheme::NTypeIds::Yson, R"({"key":["42"],"update":{"v":""}})");
         TString error;
         UNIT_ASSERT(!row->IsValidJson(error));
         UNIT_ASSERT_STRING_CONTAINS(error, "invalid value for column v");
     }
 
-    Y_UNIT_TEST(InteroperableJsonCellRoundTrip, Ydb::Type::PrimitiveTypeId) {
+    Y_UNIT_TEST(CellRoundTrip, Ydb::Type::PrimitiveTypeId) {
         const auto type = Arg<0>();
         const auto check = [type](TCell cell, const NJson::TJsonValue& expected, std::optional<TCell> restored = {}) {
             CheckInteroperableJsonCell(static_cast<NScheme::TTypeId>(type), cell, expected, restored);
@@ -546,13 +643,13 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
     }
 
 #define CHECK_INTEROPERABLE_SCHEME_TYPE(name, type, ...)                      \
-    Y_UNIT_TEST(InteroperableJsonSchemeTypeRoundTrip_##name) {                \
+    Y_UNIT_TEST(SchemeTypeRoundTrip_##name) {                                 \
         CheckInteroperableSchemeType(NScheme::NTypeIds::name);                \
     }
     KIKIMR_FOREACH_MINIKQL_TYPE(CHECK_INTEROPERABLE_SCHEME_TYPE)
 #undef CHECK_INTEROPERABLE_SCHEME_TYPE
 
-    Y_UNIT_TEST(InteroperableJsonPgRoundTrip) {
+    Y_UNIT_TEST(PgRoundTrip) {
         for (const auto& [name, text] : {std::pair{"pgint8", "9223372036854775807"}, {"pgbool", "t"},
                 {"pgbytea", "\\x00ff"}, {"pgtext", "null"}, {"pgtext", ""}}) {
             const auto* type = NPg::TypeDescFromPgTypeName(name);
@@ -568,28 +665,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         CheckInteroperableJsonCell(pgFloat, TCell("\x7f\xf8\0\0\0\0\0\x42", 8), "NaN", TCell(pgNan.Str.data(), pgNan.Str.size()));
     }
 
-    Y_UNIT_TEST_TWIN(JsonColumnUsesConfiguredStreamFormat, Interoperable) {
-        auto schema = MakeIntrusive<TLightweightSchema>();
-        schema->KeyColumns = {NScheme::NTypeIds::Uint32};
-        schema->ValueColumns["v"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
-        for (const auto* body : {
-            R"({"key":[1],"update":{"v":"null"}})",
-            R"({"format":"unrelated","key":[1],"update":{"v":"null"}})",
-        }) {
-            auto record = TChangeRecordBuilder()
-                .WithStreamFormat(Interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON)
-                .WithSchema(schema).WithBody(body).Build();
-            TString error;
-            UNIT_ASSERT_C(record->IsValidJson(error), error);
-            TMemoryPool pool(256);
-            NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
-            record->Serialize(applied, pool);
-            TSerializedCellVec cells(applied.GetUpsert().GetData());
-            UNIT_ASSERT_VALUES_EQUAL(cells.GetCells()[0].AsBuf(), Interoperable ? "null" : R"("null")");
-        }
-    }
-
-    Y_UNIT_TEST(InvalidInteroperableRecord) {
+    Y_UNIT_TEST(InvalidRecord) {
         auto schema = MakeIntrusive<TLightweightSchema>();
         schema->KeyColumns = {NScheme::NTypeIds::Uint64};
         schema->ValueColumns["doc"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::JsonDocument)};
@@ -622,6 +698,73 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT_C(!record->IsValidJson(error), json);
             UNIT_ASSERT_STRING_CONTAINS_C(error, expectedError, json);
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ControlTimestamps, Heartbeat) {
+        using EKind = TChangeRecord::EKind;
+        const NScheme::TTypeInfo keyType(NScheme::NTypeIds::Uint32);
+        auto schema = MakeIntrusive<NDataShard::TUserTable>();
+        schema->KeyColumnIds = {1};
+        schema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "key", true));
+        NKikimrSchemeOp::TFamilyDescription family;
+        family.SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
+        family.SetColumnCodecLevel(3);
+        schema->Families.emplace(0, NDataShard::TUserTable::TUserFamily(family));
+        const auto src = NDataShard::TChangeRecordBuilder(Heartbeat ? EKind::CdcHeartbeat : EKind::CdcSchemaChange)
+            .WithSchema(schema).WithSchemaVersion(Max<ui64>()).WithStep(Max<ui64>()).WithTxId(0).WithOrder(1).Build();
+        THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson,
+        }));
+        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite cmd;
+        serializer->Serialize(cmd, *src);
+        NKikimrPQClient::TDataChunk chunk;
+        UNIT_ASSERT(chunk.ParseFromString(Heartbeat ? cmd.GetHeartbeat().GetData() : cmd.GetSchemaChange().GetData()));
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
+        UNIT_ASSERT(!json.Has("format"));
+        const auto& timestamp = json[Heartbeat ? "resolved" : "ts"];
+        UNIT_ASSERT_VALUES_EQUAL(timestamp[0].GetStringSafe(), "18446744073709551615");
+        UNIT_ASSERT_VALUES_EQUAL(timestamp[1].GetStringSafe(), "0");
+        const auto dst = TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+            .WithBody(chunk.GetData()).Build();
+        TString error;
+        UNIT_ASSERT_C(dst->IsValidJson(error), error);
+        UNIT_ASSERT_VALUES_EQUAL(dst->GetStep(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(dst->GetTxId(), 0);
+        if (!Heartbeat) {
+            const auto& table = json["tableChanges"][0]["table"];
+            UNIT_ASSERT_VALUES_EQUAL(table["schemaVersion"].GetStringSafe(), "18446744073709551615");
+            UNIT_ASSERT_VALUES_EQUAL(table["columnFamilies"]["default"]["compressionLevel"].GetUIntegerSafe(), 3);
+            NKikimrReplication::TSchemaChange change;
+            UNIT_ASSERT_C(dst->TryGetSchemaChange(change, error), error);
+            UNIT_ASSERT_VALUES_EQUAL(change.GetSourceSchemaVersion(), Max<ui64>());
+        }
+    }
+
+    Y_UNIT_TEST(RejectInvalidTimestamps) {
+        for (const auto* body : {
+            R"({"resolved":["1","18446744073709551616"]})",
+            R"({"resolved":["1","-1"]})",
+            R"({"key":[1],"update":{},"ts":["1",42]})",
+        }) {
+            TString error;
+            UNIT_ASSERT(!TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+                .WithBody(body).Build()->IsValidJson(error));
+        }
+    }
+
+    Y_UNIT_TEST(JsonColumnUsesConfiguredStreamFormat) {
+        CheckJsonColumnUsesConfiguredStreamFormat(true);
+    }
+
+    Y_UNIT_TEST(ChecksumControlRoundTrip) {
+        CheckChecksumControlRoundTrip(true);
+    }
+}
+
+Y_UNIT_TEST_SUITE(JsonChangeRecord) {
+    Y_UNIT_TEST(JsonColumnUsesConfiguredStreamFormat) {
+        CheckJsonColumnUsesConfiguredStreamFormat(false);
     }
 
     Y_UNIT_TEST(FloatingPointRoundTripUpdate) {
@@ -1148,114 +1291,8 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
     }
 
-    Y_UNIT_TEST_TWIN(InteroperableControlTimestamps, Heartbeat) {
-        using EKind = TChangeRecord::EKind;
-        const NScheme::TTypeInfo keyType(NScheme::NTypeIds::Uint32);
-        auto schema = MakeIntrusive<NDataShard::TUserTable>();
-        schema->KeyColumnIds = {1};
-        schema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "key", true));
-        NKikimrSchemeOp::TFamilyDescription family;
-        family.SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
-        family.SetColumnCodecLevel(3);
-        schema->Families.emplace(0, NDataShard::TUserTable::TUserFamily(family));
-        const auto src = NDataShard::TChangeRecordBuilder(Heartbeat ? EKind::CdcHeartbeat : EKind::CdcSchemaChange)
-            .WithSchema(schema).WithSchemaVersion(Max<ui64>()).WithStep(Max<ui64>()).WithTxId(0).WithOrder(1).Build();
-        THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
-            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson,
-        }));
-        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite cmd;
-        serializer->Serialize(cmd, *src);
-        NKikimrPQClient::TDataChunk chunk;
-        UNIT_ASSERT(chunk.ParseFromString(Heartbeat ? cmd.GetHeartbeat().GetData() : cmd.GetSchemaChange().GetData()));
-        NJson::TJsonValue json;
-        UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
-        UNIT_ASSERT(!json.Has("format"));
-        const auto& timestamp = json[Heartbeat ? "resolved" : "ts"];
-        UNIT_ASSERT_VALUES_EQUAL(timestamp[0].GetStringSafe(), "18446744073709551615");
-        UNIT_ASSERT_VALUES_EQUAL(timestamp[1].GetStringSafe(), "0");
-        const auto dst = TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
-            .WithBody(chunk.GetData()).Build();
-        TString error;
-        UNIT_ASSERT_C(dst->IsValidJson(error), error);
-        UNIT_ASSERT_VALUES_EQUAL(dst->GetStep(), Max<ui64>());
-        UNIT_ASSERT_VALUES_EQUAL(dst->GetTxId(), 0);
-        if (!Heartbeat) {
-            const auto& table = json["tableChanges"][0]["table"];
-            UNIT_ASSERT_VALUES_EQUAL(table["schemaVersion"].GetStringSafe(), "18446744073709551615");
-            UNIT_ASSERT_VALUES_EQUAL(table["columnFamilies"]["default"]["compressionLevel"].GetUIntegerSafe(), 3);
-            NKikimrReplication::TSchemaChange change;
-            UNIT_ASSERT_C(dst->TryGetSchemaChange(change, error), error);
-            UNIT_ASSERT_VALUES_EQUAL(change.GetSourceSchemaVersion(), Max<ui64>());
-        }
-    }
-
-    Y_UNIT_TEST(RejectInvalidInteroperableTimestamps) {
-        for (const auto* body : {
-            R"({"resolved":["1","18446744073709551616"]})",
-            R"({"resolved":["1","-1"]})",
-            R"({"key":[1],"update":{},"ts":["1",42]})",
-        }) {
-            TString error;
-            UNIT_ASSERT(!TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
-                .WithBody(body).Build()->IsValidJson(error));
-        }
-    }
-
-    Y_UNIT_TEST_TWIN(ChecksumControlRoundTrip, Interoperable) {
-        const auto format = Interoperable ? NKikimrSchemeOp::ECdcStreamFormatInteroperableJson : NKikimrSchemeOp::ECdcStreamFormatJson;
-        NKikimrChangeExchange::TCdcChecksumCheckpoint checkpoint;
-        auto* metadata = checkpoint.MutableMeta();
-        metadata->MutableTableId()->SetOwnerId(42);
-        metadata->MutableTableId()->SetLocalId(17);
-        metadata->SetSnapshotStep(100);
-        metadata->SetSnapshotTxId(Max<ui64>());
-        metadata->SetAlgorithm("CityHash64");
-        metadata->SetAlgorithmVersion(1);
-        NKikimrChangeExchange::TCdcChecksumResult terminal;
-        *terminal.MutableMeta() = *metadata;
-        terminal.SetStatus(Ydb::StatusIds::SUCCESS);
-        terminal.MutableChecksum()->SetRowCount(Max<ui64>());
-        terminal.MutableChecksum()->SetHash("0123456789ABCDEF");
-        for (const bool result : {false, true}) {
-            const auto json = result
-                ? SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, terminal, format)
-                : SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, checkpoint, format);
-            const auto& value = json[result ? "checksum_result" : "checksum_checkpoint"];
-            for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "partition_count", "version" }) {
-                UNIT_ASSERT(!value.Has(removed));
-            }
-            UNIT_ASSERT(!json.Has("format"));
-            UNIT_ASSERT_VALUES_EQUAL(value["algorithm_version"].GetUIntegerSafe(), 1);
-            if (Interoperable) {
-                UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetStringSafe(), "100");
-                UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetStringSafe(), "18446744073709551615");
-                if (result) {
-                    UNIT_ASSERT_VALUES_EQUAL(value["row_count"].GetStringSafe(), "18446744073709551615");
-                }
-            } else {
-                UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetUIntegerSafe(), 100);
-                UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetUIntegerSafe(), Max<ui64>());
-            }
-            auto record = TChangeRecordBuilder()
-                .WithStreamFormat(Interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON)
-                .WithBody(NJson::WriteJson(json)).Build();
-            UNIT_ASSERT_VALUES_EQUAL(record->GetKind(), result
-                ? TChangeRecord::EKind::CdcChecksumResult
-                : TChangeRecord::EKind::CdcChecksumCheckpoint);
-            UNIT_ASSERT_VALUES_EQUAL(record->GetStep(), 100);
-            UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), Max<ui64>());
-            NKikimrReplication::TSchemaChange parsed;
-            TString error;
-            UNIT_ASSERT_C(record->TryGetSchemaChange(parsed, error), error);
-            UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumCheckpoint(), !result);
-            UNIT_ASSERT(!(result ? parsed.GetChecksumResult().GetMeta() : parsed.GetChecksumCheckpoint().GetMeta()).HasTableId());
-            UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumResult(), result);
-            if (result) {
-                UNIT_ASSERT_VALUES_EQUAL(value["status"].GetString(), "SUCCESS");
-                UNIT_ASSERT_VALUES_EQUAL(
-                    parsed.GetChecksumResult().GetChecksum().SerializeAsString(), terminal.GetChecksum().SerializeAsString());
-            }
-        }
+    Y_UNIT_TEST(ChecksumControlRoundTrip) {
+        CheckChecksumControlRoundTrip(false);
     }
 
     Y_UNIT_TEST(RejectMalformedChecksumControls) {

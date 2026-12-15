@@ -1096,6 +1096,23 @@ message TEvSplitTransferSnapshot {
     // owner's LockNodeId, including broken locks that still need lifetime tracking.
     repeated TSplitSrcLockInfo Locks = 20;
     optional TIndexBuildUploadFence IndexBuildUploadFence = 21;
+
+    message TCommitResult {
+        optional uint64 CommitId = 1;
+        optional uint32 OwnerNodeId = 2;
+        // Result.Origin identifies the original participant across split and merge.
+        optional NKikimrDataEvents.TEvWriteResult Result = 3;
+    }
+
+    message TCommitLock {
+        optional uint64 CommitId = 1;
+        optional uint64 LockId = 2;
+        optional uint32 OwnerNodeId = 3;
+        optional bool CleanupRequested = 4;
+    }
+
+    repeated TCommitResult CommitResults = 22;
+    repeated TCommitLock CommitLocks = 23;
 }
 
 message TEvSplitTransferSnapshotAck {

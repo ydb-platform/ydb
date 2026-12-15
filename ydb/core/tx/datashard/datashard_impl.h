@@ -1317,6 +1317,26 @@ class TDataShard
             using TColumns = TableColumns<LockId, Owner, CreatedOn, WriterIndex, ShardsPath, WriteSeqNum, WriteResult>;
         };
 
+        struct CommitResults : Table<46> {
+            struct CommitId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct OriginalShardId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct OwnerNodeId : Column<3, NScheme::NTypeIds::Uint32> {};
+            struct Result : Column<4, NScheme::NTypeIds::String> { using Type = NKikimrDataEvents::TEvWriteResult; };
+
+            using TKey = TableKey<CommitId, OriginalShardId>;
+            using TColumns = TableColumns<CommitId, OriginalShardId, OwnerNodeId, Result>;
+        };
+
+        struct CommitIdToLockIds : Table<47> {
+            struct CommitId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct LockId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct OwnerNodeId : Column<3, NScheme::NTypeIds::Uint32> {};
+            struct CleanupRequested : Column<4, NScheme::NTypeIds::Bool> {};
+
+            using TKey = TableKey<CommitId, LockId>;
+            using TColumns = TableColumns<CommitId, LockId, OwnerNodeId, CleanupRequested>;
+        };
+
         using TTables = SchemaTables<Sys, UserTables, TxMain, TxDetails, InReadSets, OutReadSets, PlanQueue,
             DeadlineQueue, SchemaOperations, SplitSrcSnapshots, SplitDstReceivedSnapshots, TxArtifacts, ScanProgress,
             Snapshots, S3Uploads, S3Downloads, ChangeRecords, ChangeRecordDetails, ChangeSenders, S3UploadedParts,
@@ -1326,7 +1346,8 @@ class TDataShard
             LockChangeRecords, LockChangeRecordDetails, ChangeRecordCommits,
             TxVolatileDetails, TxVolatileParticipants, CdcStreamScans,
             LockVolatileDependencies, CdcStreamHeartbeats, MultiTxIds, MultiTxIdGraph, IndexBuildScans,
-            LockWriteSeqNums, AncestorShardsLocks, AncestorLockWriteSeqNums, AncestorLockBranches>;
+            LockWriteSeqNums, AncestorShardsLocks, AncestorLockWriteSeqNums, AncestorLockBranches,
+            CommitResults, CommitIdToLockIds>;
 
         // These settings are persisted on each Init. So we use empty settings in order not to overwrite what
         // was changed by the user
@@ -2560,6 +2581,10 @@ public:
     TVolatileTxManager& GetVolatileTxManager() { return VolatileTxManager; }
     const TVolatileTxManager& GetVolatileTxManager() const { return VolatileTxManager; }
 
+    void PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ownerNodeId,
+        const NKikimrDataEvents::TEvWriteResult& result);
+    void PersistCommitLock(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested = false);
+
     TConflictsCache& GetConflictsCache() { return ConflictsCache; }
 
     TCdcStreamScanManager& GetCdcStreamScanManager() { return CdcStreamScanManager; }
@@ -3290,6 +3315,8 @@ private:
     // Persistent write-only locks collected during split to transfer to dst shards.
     // Populated in TTxStartSplit when all remaining locks are qualifying (persistent, no reads).
     TVector<NKikimrTxDataShard::TSplitSrcLockInfo> SrcLocksToTransfer;
+    TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitResult> SrcCommitResultsToTransfer;
+    TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitLock> SrcCommitLocksToTransfer;
     // TODO: make this persitent
     THashSet<ui64> ReceiveSnapshotsFrom;
     ui64 DstSplitOpId;

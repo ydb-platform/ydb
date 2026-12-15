@@ -2,6 +2,7 @@
 #include "datashard_impl.h"
 #include "datashard_locks_db.h"
 #include "setup_sys_locks.h"
+#include <ydb/core/protos/query_stats.pb.h>
 #include <library/cpp/resource/resource.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
@@ -230,6 +231,19 @@ namespace NKikimr::NDataShard {
 
             Y_ENSURE(info && info->State == EVolatileTxState::Aborting);
 
+            using TResults = Schema::CommitResults;
+            NIceDb::TNiceDb db(txc.DB);
+            std::optional<NKikimrDataEvents::TEvWriteResult> localVote;
+            if (info->CommitId) {
+                auto result = db.Table<TResults>().Key(info->CommitId, Self->TabletID()).Select<TResults::Result>();
+                if (!result.IsReady()) {
+                    return false;
+                }
+                if (!result.EndOfSet()) {
+                    localVote = result.GetValue<TResults::Result>();
+                }
+            }
+
             for (auto& pr : Self->GetUserTables()) {
                 auto tid = pr.second->LocalTid;
                 for (ui64 commitTxId : info->CommitTxIds) {
@@ -250,6 +264,23 @@ namespace NKikimr::NDataShard {
                 EraseRetainedLocks(*Self, txc);
             }
 
+            // Only replace this attempt's local vote. A restored older attempt
+            // can still abort without a vote in CommitResults.
+            if (localVote && localVote->GetTxId() == info->TxId) {
+                auto result = db.Table<TResults>().Key(info->CommitId, Self->TabletID());
+                if (info->AbortNotFatal) {
+                    result.Delete();
+                } else {
+                    auto error = NEvents::TDataEvents::TEvWriteResult::BuildError(Self->TabletID(), info->TxId,
+                        NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED, "Distributed transaction aborted due to commit failure");
+                    if (localVote->HasTxStats()) {
+                        error->Record.MutableTxStats()->Swap(localVote->MutableTxStats());
+                    }
+                    info->FatalWriteResult = std::make_unique<NKikimrDataEvents::TEvWriteResult>(std::move(error->Record));
+                    result.Update(NIceDb::TUpdate<TResults::Result>(*info->FatalWriteResult));
+                }
+            }
+
             Self->VolatileTxManager.RemoveFromTxMap(info);
             Self->VolatileTxManager.UnstableVolatileTxByVersion.insert(info);
 
@@ -261,7 +292,6 @@ namespace NKikimr::NDataShard {
                 bool ok = data.SerializeToString(&bodyStr);
                 Y_ENSURE(ok, "Failed to serialize an abort decision readset");
 
-                NIceDb::TNiceDb db(txc.DB);
                 // Persist the replacement decision and its flag together so
                 // the arbiter resends the same outcome after a reboot.
                 const ui32 flags = info->AbortNotFatal ? NKikimrTx::TEvReadSet::FLAG_NOT_FATAL : 0;
@@ -437,6 +467,19 @@ namespace NKikimr::NDataShard {
             auto* info = res.first->second.get();
             info->TxId = txId;
             info->CommitId = details.GetCommitId();
+            if (info->CommitId) {
+                using TLocks = Schema::CommitIdToLockIds;
+                auto locks = db.Table<TLocks>().Prefix(info->CommitId).Select();
+                if (!locks.IsReady()) {
+                    return false;
+                }
+                while (!locks.EndOfSet()) {
+                    info->LockIds.push_back(locks.GetValue<TLocks::LockId>());
+                    if (!locks.Next()) {
+                        return false;
+                    }
+                }
+            }
             info->State = state;
             info->Version = TRowVersion(details.GetVersionStep(), details.GetVersionTxId());
             info->CommitTxIds.insert(details.GetCommitTxIds().begin(), details.GetCommitTxIds().end());

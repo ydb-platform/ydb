@@ -20,6 +20,10 @@ namespace NKikimr::NIceDb {
 
 } // namespace NKikimr::NIceDb
 
+namespace NKikimrDataEvents {
+    class TEvWriteResult;
+}
+
 namespace NKikimr::NDataShard {
 
     class TDataShard;
@@ -70,8 +74,11 @@ namespace NKikimr::NDataShard {
         ui32 AbortNotFatal : 1 = false;
         TRowVersion Version;
         absl::flat_hash_set<ui64> CommitTxIds;
-        // Retained locks for the current attempt. Restoring them requires CommitIdToLockIds.
+        // Retained locks, restored from CommitIdToLockIds after a restart.
         TVector<ui64> LockIds;
+        // Only used for retryable commits (CommitId != 0). Keep the fatal abort
+        // result written to CommitResults in Execute until OnAbort sends it.
+        std::unique_ptr<NKikimrDataEvents::TEvWriteResult> FatalWriteResult;
         absl::flat_hash_set<ui64> Dependencies;
         absl::flat_hash_set<ui64> Dependents;
         absl::flat_hash_set<ui64> Participants;

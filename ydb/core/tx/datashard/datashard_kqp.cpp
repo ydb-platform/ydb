@@ -78,7 +78,7 @@ TVector<TCell> MakeLockKey(const NKikimrDataEvents::TLock& lockProto, ui64 selfS
 // returns list of broken locks
 TVector<NKikimrDataEvents::TLock> ValidateLocks(
     const NKikimrDataEvents::TKqpLocks& txLocks, TSysLocks& sysLocks,
-    bool allowAncestorLocks, bool requireReadOnlyLocks)
+    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit = false)
 {
     TVector<NKikimrDataEvents::TLock> brokenLocks;
 
@@ -134,6 +134,11 @@ TVector<NKikimrDataEvents::TLock> ValidateLocks(
             }
         } else {
             if (!allowAncestorLocks) {
+                // Transfer may have been disabled after PREPARE. A retryable commit
+                // must not record success for an ancestor lock it cannot validate.
+                if (isRetryableCommit) {
+                    brokenLocks.emplace_back(lockProto);
+                }
                 continue;
             }
 
@@ -357,7 +362,7 @@ std::tuple<EVolatileReadSetDecision, TVector<NKikimrDataEvents::TLock>> KqpValid
     bool sendLocks = SendLocks(*kqpLocks, selfShardId);
     if (sendLocks) {
         // Note: it is possible to have no locks
-        auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks);
+        auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks, commitId != 0);
 
         if (!brokenLocks.empty()) {
             return {EVolatileReadSetDecision::Abort, std::move(brokenLocks)};

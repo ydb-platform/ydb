@@ -841,10 +841,15 @@ public:
         auto txStats = std::move(*WriteResult->Record.MutableTxStats());
         const auto* info = Self->VolatileTxManager.FindByTxId(txId);
         Y_ENSURE(info && info->State == EVolatileTxState::Aborting);
-        const auto status = info->AbortNotFatal
-            ? NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL
-            : NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED;
-        WriteResult = NEvents::TDataEvents::TEvWriteResult::BuildError(Self->TabletID(), txId, status, "Distributed transaction aborted due to commit failure");
+        if (info->FatalWriteResult) {
+            WriteResult->Record = *info->FatalWriteResult;
+        } else {
+            const auto status = info->AbortNotFatal
+                ? NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL
+                : NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED;
+            WriteResult = NEvents::TDataEvents::TEvWriteResult::BuildError(Self->TabletID(), txId, status,
+                "Distributed transaction aborted due to commit failure");
+        }
         *WriteResult->Record.MutableTxStats() = std::move(txStats);
         OnCommit(txId);
     }
@@ -1819,6 +1824,26 @@ bool TDataShard::SysGetActorId(NIceDb::TNiceDb& db, ui64 key, TActorId& value) {
         value = TActorId(x1, x2);
     }
     return true;
+}
+
+void TDataShard::PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ownerNodeId,
+        const NKikimrDataEvents::TEvWriteResult& result) {
+    Y_ENSURE(commitId && result.GetOrigin());
+    using TResults = Schema::CommitResults;
+    db.Table<TResults>().Key(commitId, result.GetOrigin()).Update(
+        NIceDb::TUpdate<TResults::OwnerNodeId>(ownerNodeId),
+        NIceDb::TUpdate<TResults::Result>(result));
+}
+
+void TDataShard::PersistCommitLock(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested) {
+    Y_ENSURE(commitId && lockId);
+    using TLocks = Schema::CommitIdToLockIds;
+    auto row = db.Table<TLocks>().Key(commitId, lockId);
+    row.Update(NIceDb::TUpdate<TLocks::OwnerNodeId>(ownerNodeId));
+    // An unset flag is false. Once requested, cleanup survives repeated writes and merges.
+    if (cleanupRequested) {
+        row.Update(NIceDb::TUpdate<TLocks::CleanupRequested>(true));
+    }
 }
 
 void TDataShard::PersistUserTable(NIceDb::TNiceDb& db, ui64 tableId, const TUserTable& tableInfo) {

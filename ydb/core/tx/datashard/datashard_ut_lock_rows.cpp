@@ -1,6 +1,7 @@
 #include "datashard.h"
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
+#include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/tablet_flat/flat_page_iface.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
@@ -10,6 +11,7 @@
 #include <ydb/library/actors/wilson/test_util/fake_wilson_uploader.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/wilson_ids/wilson.h>
+#include <ydb/public/lib/value/value.h>
 #include "datashard_ut_common_kqp.h"
 
 #include <util/digest/multi.h>
@@ -295,6 +297,35 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         return wgStr;
     }
 
+    NKikimrMiniKQL::TResult ReadCommitState(TTestActorRuntime& runtime, ui64 shard) {
+        auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
+        // The two commit tables share the CommitId prefix. Persistent locks are keyed by LockId.
+        request->Record.MutableProgram()->MutableProgram()->SetText(R"((
+            (let range '('ExcFrom '('CommitId (Uint64 '0) (Void))))
+            (let results (SelectRange 'CommitResults range '('CommitId 'OriginalShardId 'OwnerNodeId 'Result) '()))
+            (let links (SelectRange 'CommitIdToLockIds range '('CommitId 'LockId 'OwnerNodeId 'CleanupRequested) '()))
+            (let lockRange '('ExcFrom '('LockId (Uint64 '0) (Void))))
+            (let locks (SelectRange 'Locks lockRange '('LockId) '()))
+            (return (AsList
+                (SetResult 'Results (Member results 'List))
+                (SetResult 'CommitLocks (Member links 'List))
+                (SetResult 'PersistentLocks (Member locks 'List))))
+        ))");
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.SendToPipe(shard, sender, request.release(), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvTablet::TEvLocalMKQLResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), NKikimrProto::OK,
+            response->Get()->Record.ShortDebugString());
+        return response->Get()->Record.GetExecutionEngineEvaluatedResponse();
+    }
+
+    NKikimrDataEvents::TEvWriteResult DecodeCommitResult(const NClient::TValue& row) {
+        NKikimrDataEvents::TEvWriteResult result;
+        UNIT_ASSERT(result.ParseFromString(TString(row["Result"])));
+        UNIT_ASSERT_VALUES_EQUAL(result.GetOrigin(), ui64(row["OriginalShardId"]));
+        return result;
+    }
+
     class TRetryableCommitTest {
     public:
         using TWriteResult = NKikimrDataEvents::TEvWriteResult;
@@ -303,9 +334,14 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         TRetryableCommitTest(TTestActorRuntime& runtime, const Tests::TServer::TPtr& server, TActorId sender,
                 TStringBuf partitionAtKeys = "10")
+            : TRetryableCommitTest(runtime, server, sender, CreateTable(runtime, server, sender, partitionAtKeys))
+        {}
+
+        TRetryableCommitTest(TTestActorRuntime& runtime, const Tests::TServer::TPtr& server, TActorId sender,
+                const TTableId& tableId)
             : Runtime(runtime)
             , Sender(sender)
-            , TableId(CreateTable(server, partitionAtKeys))
+            , TableId(tableId)
             , Shards(GetTableShards(server, Sender, "/Root/retryable_commit"))
             , PeerShard(Shards.at(1))
             , Pipe(Runtime, Shards.at(0))
@@ -341,12 +377,15 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             return result->Get()->Record.GetTxLocks(0);
         }
 
-        NKikimrDataEvents::TLock Flush(const TLockHandle& lock) {
+        NKikimrDataEvents::TLock Flush(const TLockHandle& lock, bool withWriteSeqNum = false) {
             auto request = MakeWriteRequestOneKeyValue(std::nullopt, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
                 NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, TableId,
                 {{"key", "Int32", true, false}, {"value", "Int32", false, false}}, 1, 42);
             request->SetLockId(lock.GetLockId(), lock.GetLockNodeId());
             request->Record.SetLockMode(NKikimrDataEvents::PESSIMISTIC_NONE);
+            if (withWriteSeqNum) {
+                request->Record.MutableOperations(0)->MutableWriteSeqNum()->SetWriteSeqNum(1);
+            }
             const auto result = Write(Runtime, Sender, Shard(), std::move(request));
             UNIT_ASSERT_VALUES_EQUAL(result.TxLocksSize(), 1);
             return result.GetTxLocks(0);
@@ -373,6 +412,56 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             return Write(Runtime, Sender, Shard(), std::move(request), expectedStatus);
         }
 
+        ui32 CommitOnBothShards(ui64 txId, ui64 completedCommitId, const TLockHandle& owner) {
+            UNIT_ASSERT_VALUES_EQUAL(Shards.size(), 2u);
+            TVector<TActorId> senders;
+            ui64 coordinator = 0;
+            ui64 minStep = 0;
+            ui64 maxStep = Max<ui64>();
+            for (size_t i = 0; i < Shards.size(); ++i) {
+                const auto shard = Shards[i];
+                TTestPipe pipe(Runtime, shard);
+                TLockRowsHelper lockRows(Runtime, pipe);
+                const auto request = lockRows.SendRequest(owner, TableId, TKeysBuilder().Add(i == 0 ? 2 : 11).Build());
+                const auto locked = lockRows.ExpectResult(request);
+                UNIT_ASSERT_VALUES_EQUAL(locked->Record.LocksSize(), 1);
+
+                auto prepare = std::make_unique<NEvents::TDataEvents::TEvWrite>(txId, NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE);
+                prepare->Record.SetCommitId(completedCommitId);
+                auto* locks = prepare->Record.MutableLocks();
+                locks->SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+                *locks->AddLocks() = locked->Record.GetLocks(0);
+                for (ui64 participant : Shards) {
+                    locks->AddSendingShards(participant);
+                    locks->AddReceivingShards(participant);
+                }
+                // The commit and lock owners use different nodes, so substituting
+                // the lock's node during persistence would change transferred state.
+                const auto replyTo = senders.emplace_back(Runtime.AllocateEdgeActor(1));
+                Runtime.SendToPipe(shard, replyTo, prepare.release(), 1, GetPipeConfigWithRetries());
+                const auto response = Runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(replyTo, TDuration::Seconds(10));
+                UNIT_ASSERT(response);
+                const auto& prepared = response->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), TWriteResult::STATUS_PREPARED);
+                coordinator = prepared.GetDomainCoordinators(0);
+                minStep = Max(minStep, prepared.GetMinStep());
+                maxStep = Min(maxStep, prepared.GetMaxStep());
+            }
+            SendProposeToCoordinator(Runtime, Sender, Shards, {
+                .TxId = txId,
+                .Coordinator = coordinator,
+                .MinStep = minStep,
+                .MaxStep = maxStep,
+                .Volatile = true,
+            });
+            for (const auto& replyTo : senders) {
+                const auto response = Runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(replyTo, TDuration::Seconds(10));
+                UNIT_ASSERT(response);
+                UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), TWriteResult::STATUS_COMPLETED);
+            }
+            return senders.front().NodeId();
+        }
+
         void Plan(const TWriteResult& prepared) {
             UNIT_ASSERT_VALUES_EQUAL(prepared.DomainCoordinatorsSize(), 1);
             SendProposeToCoordinator(Runtime, Sender, {Shard()}, {
@@ -382,6 +471,21 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
                 .MaxStep = prepared.GetMaxStep(),
                 .Volatile = true,
             });
+        }
+
+        void PlanWithEarlyVote(const TWriteResult& prepared, TDecision::EDecision decision, ui32 flags = 0) {
+            // Use the actual plan step, but deliver the peer's vote before the plan reaches the shard.
+            TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(Runtime, [&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                return record.GetTabletID() == Shard() && AnyOf(record.GetTransactions(), [&](const auto& tx) {
+                    return tx.GetTxId() == TxId;
+                });
+            });
+            Plan(prepared);
+            Runtime.WaitFor("blocked plan step", [&] { return !plans.empty(); });
+            SendVote(plans.front()->Get()->Record.GetStep(), decision, flags);
+            Runtime.SimulateSleep(TDuration::MilliSeconds(10));
+            plans.Stop().Unblock();
         }
 
         ui64 WaitForLocalVote() {
@@ -426,11 +530,12 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             });
         }
 
-        void ExpectResult(TWriteResult::EStatus status) {
+        TWriteResult ExpectResult(TWriteResult::EStatus status) {
             const auto event = Runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(Sender, TDuration::Seconds(10));
             UNIT_ASSERT(event);
             UNIT_ASSERT_VALUES_EQUAL(event->Get()->Record.GetTxId(), TxId);
             UNIT_ASSERT_VALUES_EQUAL(event->Get()->Record.GetStatus(), status);
+            return std::move(event->Get()->Record);
         }
 
         void Reboot() {
@@ -453,12 +558,13 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         TLockRowsHelper LockRows;
 
     private:
-        TTableId CreateTable(const Tests::TServer::TPtr& server, TStringBuf partitionAtKeys) {
+        static TTableId CreateTable(TTestActorRuntime& runtime, const Tests::TServer::TPtr& server,
+                TActorId sender, TStringBuf partitionAtKeys) {
             const auto query = TStringBuilder()
                 << "CREATE TABLE `/Root/retryable_commit` (key int, value int, PRIMARY KEY (key)) "
                 << "WITH (PARTITION_AT_KEYS = (" << partitionAtKeys << "));";
-            UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(Runtime, query), "SUCCESS");
-            return ResolveTableId(server, Sender, "/Root/retryable_commit");
+            UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime, query), "SUCCESS");
+            return ResolveTableId(server, sender, "/Root/retryable_commit");
         }
 
         ui64 TxId = 0;
@@ -479,6 +585,10 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         test.SendVote(step, TRetryableCommitTest::TDecision::DECISION_COMMIT);
         test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_COMPLETED);
+        const auto state = ReadCommitState(runtime, test.Shard());
+        const auto locks = NClient::TValue::Create(state)["CommitLocks"];
+        UNIT_ASSERT_VALUES_EQUAL(locks.Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(locks[0]["LockId"]), owner.GetLockId());
     }
 
     Y_UNIT_TEST(RetryableCommitRejectsEmptyLockList) {
@@ -486,6 +596,63 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         auto [runtime, server, sender] = TestCreateServer(pm);
         TRetryableCommitTest test(runtime, server, sender);
         test.Prepare(1001, std::nullopt, /* arbiter */ false, TRetryableCommitTest::TWriteResult::STATUS_BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(RetryableCommitRejectsAncestorWhenTransferDisabledAfterPrepare) {
+        using TWriteResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.FeatureFlags.SetEnableDataShardLocksTransferOnSplit(true);
+        auto [runtime, server, sender] = TestCreateServer(pm, settings);
+        TRetryableCommitTest source(runtime, server, sender);
+        // Split immediately without waiting for the first partition stats at SchemeShard.
+        SetSplitMergePartCountLimit(&runtime, -1);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+
+        // A write sequence number makes the lock and its deltas eligible for transfer.
+        const auto lock = source.Flush(owner, /* withWriteSeqNum */ true);
+
+        NKikimrMiniKQL::TValue splitAt;
+        splitAt.SetInt32(5);
+        WaitTxNotification(server, sender, AsyncSplitTable(server, sender, "/Root/retryable_commit",
+            source.Shard(), std::move(splitAt)));
+        TRetryableCommitTest child(runtime, server, sender, source.TableId);
+        UNIT_ASSERT(child.Shard() != lock.GetDataShard());
+        UNIT_ASSERT(child.Pipe.GetOpenTxs(child.TableId).contains(owner.GetLockId()));
+
+        const auto prepared = child.Prepare(1001, lock);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardLocksTransferOnSplit(false);
+        child.PlanWithEarlyVote(prepared, TRetryableCommitTest::TDecision::DECISION_COMMIT);
+        const auto aborted = child.ExpectResult(TWriteResult::STATUS_LOCKS_BROKEN);
+        UNIT_ASSERT_VALUES_EQUAL(aborted.TxLocksSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(aborted.GetTxLocks(0).GetDataShard(), source.Shard());
+        const auto state = ReadCommitState(runtime, child.Shard());
+        const auto rows = NClient::TValue::Create(state);
+        UNIT_ASSERT_VALUES_EQUAL(rows["Results"].Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(DecodeCommitResult(rows["Results"][0]).GetStatus(), TWriteResult::STATUS_LOCKS_BROKEN);
+        UNIT_ASSERT_VALUES_EQUAL(rows["CommitLocks"].Size(), 1u);
+        const auto link = rows["CommitLocks"][0];
+        UNIT_ASSERT_VALUES_EQUAL(ui64(link["CommitId"]), child.CommitId);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(link["LockId"]), owner.GetLockId());
+        UNIT_ASSERT_VALUES_EQUAL(ui32(link["OwnerNodeId"]), sender.NodeId());
+        UNIT_ASSERT(!child.Pipe.GetOpenTxs(child.TableId).contains(owner.GetLockId()));
+    }
+
+    Y_UNIT_TEST(RetryableCommitRejectsUnrelatedShardWithoutErasingLock) {
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        auto lock = test.Flush(owner);
+        // The same LockId on another shard does not establish ancestry.
+        lock.SetDataShard(test.PeerShard);
+        lock.SetCreatedOn(test.PeerShard);
+        test.Plan(test.Prepare(1001, lock));
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_LOCKS_BROKEN);
+        const auto state = ReadCommitState(runtime, test.Shard());
+        UNIT_ASSERT_VALUES_EQUAL(NClient::TValue::Create(state)["CommitLocks"].Size(), 0u);
+        UNIT_ASSERT(test.Pipe.GetOpenTxs(test.TableId).contains(owner.GetLockId()));
     }
 
     void TestRetryableCommitKeepsPessimisticOwnerUntilFinalVote(TRetryableCommitTest::TDecision::EDecision decision) {
@@ -559,25 +726,209 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         test.LockRow(owner);
         const auto lock = test.Flush(owner);
 
+        auto hasOwnerLock = [&](const NClient::TValue& state) {
+            const auto locks = state["PersistentLocks"];
+            for (size_t i = 0; i < locks.Size(); ++i) {
+                if (ui64(locks[int(i)]["LockId"]) == owner.GetLockId()) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         test.Plan(test.Prepare(1001, lock, /* arbiter */ true));
         const auto firstStep = test.WaitForLocalVote();
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
         test.Reboot();
         UNIT_ASSERT_VALUES_EQUAL(test.WaitForLocalVote(), firstStep);
 
+        const auto waitingState = ReadCommitState(runtime, test.Shard());
+        const auto waiting = NClient::TValue::Create(waitingState);
+        UNIT_ASSERT(hasOwnerLock(waiting));
+        UNIT_ASSERT_VALUES_EQUAL(waiting["Results"].Size(), 1u);
+        const auto vote = waiting["Results"][0];
+        UNIT_ASSERT_VALUES_EQUAL(ui64(vote["CommitId"]), test.CommitId);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(vote["OwnerNodeId"]), sender.NodeId());
+        const auto provisional = DecodeCommitResult(vote);
+        UNIT_ASSERT_VALUES_EQUAL(provisional.GetTxId(), 1001u);
+        UNIT_ASSERT_VALUES_EQUAL(provisional.GetStatus(), TRetryableCommitTest::TWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(waiting["CommitLocks"].Size(), 1u);
+        const auto retained = waiting["CommitLocks"][0];
+        UNIT_ASSERT_VALUES_EQUAL(ui64(retained["CommitId"]), test.CommitId);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(retained["LockId"]), owner.GetLockId());
+        UNIT_ASSERT_VALUES_EQUAL(ui32(retained["OwnerNodeId"]), sender.NodeId());
+
         // A divergent step still produces a retryable decision after restoring CommitId.
         test.SendVote(firstStep + 1, TRetryableCommitTest::TDecision::DECISION_COMMIT);
         test.WaitForNonfatalAbortVote();
         UNIT_ASSERT(test.Pipe.GetOpenTxs(test.TableId).contains(owner.GetLockId()));
+        const auto abortedState = ReadCommitState(runtime, test.Shard());
+        const auto aborted = NClient::TValue::Create(abortedState);
+        UNIT_ASSERT(hasOwnerLock(aborted));
+        UNIT_ASSERT_VALUES_EQUAL(aborted["Results"].Size(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(aborted["CommitLocks"].Size(), 1u);
 
         test.Plan(test.Prepare(1002, lock));
         const auto secondStep = test.WaitForLocalVote();
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
         test.Reboot();
         UNIT_ASSERT_VALUES_EQUAL(test.WaitForLocalVote(), secondStep);
+        const auto restoredState = ReadCommitState(runtime, test.Shard());
+        UNIT_ASSERT(hasOwnerLock(NClient::TValue::Create(restoredState)));
 
         test.SendVote(secondStep, TRetryableCommitTest::TDecision::DECISION_COMMIT);
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/retryable_commit"), "key = 1, value = 42\n");
+        TLockHandle competitor(234, runtime.GetActorSystem(0));
+        test.LockRow(competitor);
+
+        const auto committedState = ReadCommitState(runtime, test.Shard());
+        const auto committed = NClient::TValue::Create(committedState);
+        // FlatDB hides committed row locks even if their metadata remains in Schema::Locks.
+        UNIT_ASSERT(!hasOwnerLock(committed));
+        UNIT_ASSERT_VALUES_EQUAL(committed["CommitLocks"].Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(committed["Results"].Size(), 1u);
+        const auto result = DecodeCommitResult(committed["Results"][0]);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTxId(), 1002u);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), TRetryableCommitTest::TWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST(RetryableCommitDoesNotPersistEarlyPeerAbort) {
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        const auto lock = test.LockRow(owner);
+
+        test.PlanWithEarlyVote(test.Prepare(1001, lock), TRetryableCommitTest::TDecision::DECISION_ABORT);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_ABORTED);
+        const auto state = ReadCommitState(runtime, test.Shard());
+        UNIT_ASSERT_VALUES_EQUAL(NClient::TValue::Create(state)["Results"].Size(), 0u);
+    }
+
+    Y_UNIT_TEST(RetryableCommitPersistsFatalResults) {
+        using TWriteResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+
+        const auto lock = test.LockRow(owner);
+        test.Plan(test.Prepare(1001, lock));
+        test.SendVote(test.WaitForLocalVote(), TRetryableCommitTest::TDecision::DECISION_ABORT);
+        const auto peerAbort = test.ExpectResult(TWriteResult::STATUS_ABORTED);
+
+        ++test.CommitId;
+        TLockHandle otherOwner(234, runtime.GetActorSystem(0));
+        auto broken = test.LockRow(otherOwner);
+        broken.SetCounter(broken.GetCounter() + 1);
+        test.Plan(test.Prepare(1002, broken));
+        const auto localAbort = test.ExpectResult(TWriteResult::STATUS_LOCKS_BROKEN);
+        UNIT_ASSERT_VALUES_EQUAL(localAbort.TxLocksSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(localAbort.GetTxLocks(0).GetLockId(), broken.GetLockId());
+        UNIT_ASSERT_VALUES_EQUAL(localAbort.GetTxStats().GetLocksBrokenAsVictim(), 1u);
+
+        test.Reboot();
+        const auto state = ReadCommitState(runtime, test.Shard());
+        const auto rows = NClient::TValue::Create(state);
+        const auto results = rows["Results"];
+        UNIT_ASSERT_VALUES_EQUAL(results.Size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(rows["CommitLocks"].Size(), 2u);
+        auto checkStoredResult = [&](int index, TWriteResult expected) {
+            const auto stored = DecodeCommitResult(results[index]);
+            UNIT_ASSERT_VALUES_EQUAL(expected.IssuesSize(), 1);
+            // FillExecutionStats adds these statistics only when sending the reply.
+            expected.MutableTxStats()->ClearPerShardStats();
+            UNIT_ASSERT_VALUES_EQUAL_C(stored.SerializeAsString(), expected.SerializeAsString(),
+                "stored " << stored.ShortDebugString() << ", expected " << expected.ShortDebugString());
+        };
+        checkStoredResult(0, peerAbort);
+        checkStoredResult(1, localAbort);
+    }
+
+    Y_UNIT_TEST(RetryableCommitStateSurvivesSplitAndMerge) {
+        using TWriteResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false).SetNodeCount(2);
+        settings.FeatureFlags.SetEnableDataShardLocksTransferOnSplit(true);
+        auto [runtime, server, sender] = TestCreateServer(pm, settings);
+        TRetryableCommitTest test(runtime, server, sender);
+        SetSplitMergePartCountLimit(&runtime, -1);
+        TLockHandle retryOwner(123, runtime.GetActorSystem(1));
+        UNIT_ASSERT(retryOwner.GetLockNodeId() != sender.NodeId());
+        const auto retryLock = test.LockRow(retryOwner);
+        test.PlanWithEarlyVote(test.Prepare(1001, retryLock), TRetryableCommitTest::TDecision::DECISION_UNKNOWN,
+            TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
+        test.ExpectResult(TWriteResult::STATUS_ABORTED_NOT_FATAL);
+        test.WaitForNonfatalAbortVote();
+
+        constexpr ui64 txId = 1002;
+        const ui64 completedCommitId = test.CommitId + 1;
+        TLockHandle owner(234, runtime.GetActorSystem(0));
+        const auto commitOwnerNodeId = test.CommitOnBothShards(txId, completedCommitId, owner);
+
+        const TString table = "/Root/retryable_commit";
+        // Force a memtable flush so the flag changes between snapshot creation and completion.
+        ExecSQL(server, sender, "UPSERT INTO `/Root/retryable_commit` (key, value) VALUES (3, 42);");
+        const auto sourceNode = ResolveTablet(runtime, test.Shard()).NodeId() - runtime.GetNodeId(0);
+        auto& sourceFlags = runtime.GetAppData(sourceNode).FeatureFlags;
+        TBlockEvents<TEvBlobStorage::TEvPut> snapshotWrites(runtime, [&](const auto& ev) {
+            return ev->Get()->Id.TabletID() == test.Shard() && ev->Get()->WriteSource == TWriteSource::FlatCompactionPut;
+        });
+        NKikimrMiniKQL::TValue splitAt;
+        splitAt.SetInt32(5);
+        const auto splitTx = AsyncSplitTable(server, sender, table, test.Shard(), std::move(splitAt));
+        runtime.WaitFor("split snapshot compaction", [&] { return !snapshotWrites.empty(); });
+        sourceFlags.SetEnableDataShardLocksTransferOnSplit(false);
+        snapshotWrites.Stop().Unblock();
+        WaitTxNotification(server, sender, splitTx);
+        sourceFlags.SetEnableDataShardLocksTransferOnSplit(true);
+        const auto splitShards = GetTableShards(server, sender, table);
+        UNIT_ASSERT_VALUES_EQUAL(splitShards.size(), 3u);
+        for (ui64 shard : splitShards) {
+            const auto state = ReadCommitState(runtime, shard);
+            const auto rows = NClient::TValue::Create(state);
+            UNIT_ASSERT_VALUES_EQUAL(rows["Results"].Size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(rows["Results"][0]["CommitId"]), completedCommitId);
+            UNIT_ASSERT_VALUES_EQUAL(ui32(rows["Results"][0]["OwnerNodeId"]), commitOwnerNodeId);
+            const auto result = DecodeCommitResult(rows["Results"][0]);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTxId(), txId);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), TWriteResult::STATUS_COMPLETED);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetOrigin(), shard == test.PeerShard ? test.PeerShard : test.Shard());
+            UNIT_ASSERT_VALUES_EQUAL(rows["CommitLocks"].Size(), shard == test.PeerShard ? 1u : 2u);
+            if (shard != test.PeerShard) {
+                const auto earlyLink = rows["CommitLocks"][0];
+                UNIT_ASSERT_VALUES_EQUAL(ui64(earlyLink["CommitId"]), test.CommitId);
+                UNIT_ASSERT_VALUES_EQUAL(ui64(earlyLink["LockId"]), retryOwner.GetLockId());
+                UNIT_ASSERT_VALUES_EQUAL(ui32(earlyLink["OwnerNodeId"]), sender.NodeId());
+                const auto cleanupRequested = earlyLink["CleanupRequested"];
+                UNIT_ASSERT(!cleanupRequested.HaveValue() || !bool(cleanupRequested));
+            }
+            const auto completedLink = rows["CommitLocks"][int(rows["CommitLocks"].Size()) - 1];
+            UNIT_ASSERT_VALUES_EQUAL(ui64(completedLink["CommitId"]), completedCommitId);
+            UNIT_ASSERT_VALUES_EQUAL(ui32(completedLink["OwnerNodeId"]), commitOwnerNodeId);
+            CompactBorrowed(runtime, shard, test.TableId);
+        }
+
+        // The initial partition layout sets a minimum of two, but this test merges all sources.
+        UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime, R"(
+            ALTER TABLE `/Root/retryable_commit` SET (AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )"), "SUCCESS");
+        WaitTxNotification(server, sender, AsyncMergeTable(server, sender, table, splitShards));
+        const auto mergedShards = GetTableShards(server, sender, table);
+        UNIT_ASSERT_VALUES_EQUAL(mergedShards.size(), 1u);
+        RebootTablet(runtime, mergedShards.front(), sender);
+        const auto state = ReadCommitState(runtime, mergedShards.front());
+        const auto rows = NClient::TValue::Create(state);
+        UNIT_ASSERT_VALUES_EQUAL(rows["Results"].Size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(rows["Results"][0]["CommitId"]), completedCommitId);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(rows["Results"][1]["CommitId"]), completedCommitId);
+        const THashSet<ui64> origins{DecodeCommitResult(rows["Results"][0]).GetOrigin(),
+            DecodeCommitResult(rows["Results"][1]).GetOrigin()};
+        UNIT_ASSERT(origins.contains(test.Shard()) && origins.contains(test.PeerShard));
+        UNIT_ASSERT_VALUES_EQUAL(rows["CommitLocks"].Size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(rows["CommitLocks"][0]["LockId"]), retryOwner.GetLockId());
+        UNIT_ASSERT_VALUES_EQUAL(ui32(rows["CommitLocks"][0]["OwnerNodeId"]), sender.NodeId());
     }
 
     Y_UNIT_TEST(RetryableCommitKeepsDeltasWhenParticipantIsDeleted) {

@@ -137,6 +137,38 @@ void TDataShard::CheckSplitCanStart(const TActorContext& ctx) {
 
 
 class TDataShard::TTxStartSplit : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
+private:
+    bool ReadCommitState(NIceDb::TNiceDb& db) {
+        using TResults = Schema::CommitResults;
+        using TLocks = Schema::CommitIdToLockIds;
+        auto results = db.Table<TResults>().Select();
+        auto locks = db.Table<TLocks>().Select();
+        if (!results.IsReady() || !locks.IsReady()) {
+            return false;
+        }
+        while (!results.EndOfSet()) {
+            auto& entry = Self->SrcCommitResultsToTransfer.emplace_back();
+            entry.SetCommitId(results.GetValue<TResults::CommitId>());
+            entry.SetOwnerNodeId(results.GetValue<TResults::OwnerNodeId>());
+            *entry.MutableResult() = results.GetValue<TResults::Result>();
+            Y_ENSURE(entry.GetResult().GetOrigin() == results.GetValue<TResults::OriginalShardId>());
+            if (!results.Next()) {
+                return false;
+            }
+        }
+        while (!locks.EndOfSet()) {
+            auto& entry = Self->SrcCommitLocksToTransfer.emplace_back();
+            entry.SetCommitId(locks.GetValue<TLocks::CommitId>());
+            entry.SetLockId(locks.GetValue<TLocks::LockId>());
+            entry.SetOwnerNodeId(locks.GetValue<TLocks::OwnerNodeId>());
+            entry.SetCleanupRequested(locks.GetValueOrDefault<TLocks::CleanupRequested>());
+            if (!locks.Next()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
 public:
     explicit TTxStartSplit(TDataShard* ds)
         : NTabletFlatExecutor::TTransactionBase<TDataShard>(ds)
@@ -183,12 +215,11 @@ public:
         }
 
         Self->SplitStarted = true;
+        const bool lockTransferEnabled = AppData(ctx)->FeatureFlags.GetEnableDataShardLocksTransferOnSplit();
 
         // We need to remove all locks that we won't be transferring to dst shards first,
         // making sure their uncommitted changes are not borrowed by new shards.
         if (!Self->SysLocksTable().GetLocks().empty()) {
-            const bool lockTransferEnabled = AppData(ctx)
-                ->FeatureFlags.GetEnableDataShardLocksTransferOnSplit();
             auto lockTransferPredicate = [lockTransferEnabled](const TLockInfo& lock) {
                 if (!lockTransferEnabled || lock.IsBroken() || (!lock.IsPersistent() && !lock.IsTrackingOnly())) {
                     return false;
@@ -360,6 +391,14 @@ public:
         // InReadSets could contain data for already completed Tx's in case of lost Ack's and retries on readset source tablets
         // Just ignore if for now but we should only persist readsets for known TxId's
         VERIFY_TABLE_IS_EMPTY(InReadSets, false);
+
+        // A page fault may have left partial results from an earlier Execute.
+        Self->SrcCommitResultsToTransfer.clear();
+        Self->SrcCommitLocksToTransfer.clear();
+        // Commit results can outlive all physical locks.
+        if (lockTransferEnabled && !ReadCommitState(db)) {
+            return false;
+        }
 
         TVector<ui32> tablesToSnapshot(Self->SysTablesToTransferAtSplit,
             Self->SysTablesToTransferAtSplit + Y_ARRAY_SIZE(Self->SysTablesToTransferAtSplit));
@@ -584,6 +623,10 @@ public:
                     snapshot->SetReplicationSourceOffsetsBytes(sourceOffsetsBytes);
                 }
 
+                // Every descendant can report the original participant's outcome.
+                snapshot->MutableCommitResults()->Assign(Self->SrcCommitResultsToTransfer.begin(), Self->SrcCommitResultsToTransfer.end());
+                snapshot->MutableCommitLocks()->Assign(Self->SrcCommitLocksToTransfer.begin(), Self->SrcCommitLocksToTransfer.end());
+
                 // Logical copies follow CreatedOnRange. Every other destination
                 // retains only the transaction's lifetime and borrowed references.
                 const TSerializedTableRange destinationRange(dstRangeDescr.GetKeyRangeBegin(),
@@ -670,6 +713,8 @@ public:
     }
 
     void Complete(const TActorContext &ctx) override {
+        Self->SrcCommitResultsToTransfer.clear();
+        Self->SrcCommitLocksToTransfer.clear();
         YDB_LOG_DEBUG_CTX(ctx, "Sending snapshots from src for split",
             {"tabletId", Self->TabletID()},
             {"opId", Self->SrcSplitOpId});

@@ -700,6 +700,39 @@ public:
 
         const auto* kqpLocks = writeTx->GetKqpLocks() ? &writeTx->GetKqpLocks().value() : nullptr;
         const ui64 commitId = writeOp->GetCommitId();
+        const ui32 ownerNodeId = writeOp->GetTarget().NodeId();
+        NIceDb::TNiceDb db(txc.DB);
+
+        auto persistCommitResult = [&] {
+            DataShard.PersistCommitResult(db, commitId, ownerNodeId, writeOp->GetWriteResult()->Record);
+        };
+
+        auto persistExistingCommitLocks = [&](bool eraseLocks) {
+            Y_ENSURE(commitId && kqpLocks);
+            auto& sysLocks = DataShard.SysLocksTable();
+            absl::flat_hash_set<ui64> processedLockIds;
+            for (const auto& lock : kqpLocks->GetLocks()) {
+                const ui64 lockId = lock.GetLockId();
+                const auto info = sysLocks.GetRawLock(lockId);
+                if (!info) {
+                    continue;
+                }
+                // Transfer may now be disabled. Only a matching ancestor identifies
+                // a previously transferred lock that we can safely remove.
+                if (lock.GetDataShard() != tabletId
+                        && !info->GetAncestorLocks().contains(TLockKey{lock.GetDataShard(), lock.GetCreatedOn()})) {
+                    continue;
+                }
+                // Several ancestor descriptions can name the same physical lock after a merge.
+                if (!processedLockIds.insert(lockId).second) {
+                    continue;
+                }
+                DataShard.PersistCommitLock(db, commitId, lockId, ownerNodeId);
+                if (eraseLocks) {
+                    sysLocks.EraseLock(lockId);
+                }
+            }
+        };
 
         auto ensureAbortOutReadSets = [&](ui32 flags = 0) -> std::optional<EExecutionStatus> {
             if (!op->IsImmediate() && !keepOutReadSets) {
@@ -822,10 +855,14 @@ public:
                 Y_ENSURE(commitId && brokenLocks.empty());
                 writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL,
                     "Distributed commit attempt aborted by a readset");
+                persistExistingCommitLocks(/* eraseLocks */ false);
+                // Neither remaining unit (CompleteWrite or CompletedOperations) can restart the LocalDB transaction.
+                // CompleteWrite sends the reply after commit even without WaitCompletion.
                 return ensureAbortOutReadSets(NKikimrTx::TEvReadSet::FLAG_NOT_FATAL).value_or(EExecutionStatus::Executed);
             }
 
             if (decision == EVolatileReadSetDecision::Abort) {
+                const bool localCommitError = commitId && !brokenLocks.empty();
                 // Local validation reports the broken locks. A peer can abort
                 // the attempt even when all of our locks are valid.
                 if (commitId && brokenLocks.empty()) {
@@ -851,18 +888,26 @@ public:
                     }
                 }
 
-                KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
+                if (localCommitError) {
+                    persistExistingCommitLocks(/* eraseLocks */ true);
+                } else {
+                    KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
+                }
                 auto [_, locksBrokenByTxCleanup] = sysLocks.ApplyLocks();
                 HandleBreakerLocks(locksBrokenByTxCleanup, writeOp->GetTxId(), guardLocks.QuerySpanId,
                     sysLocks, writeOp->GetWriteResult()->Record, ctx,
                     "Write transaction aborted, broke other transaction locks during cleanup");
                 DataShard.SubscribeNewLocks(ctx);
 
+                if (localCommitError) {
+                    persistCommitResult();
+                }
+
                 if (auto status = ensureAbortOutReadSets()) {
                     return *status;
                 }
 
-                if (locksDb.HasChanges()) {
+                if (locksDb.HasChanges() || localCommitError) {
                     op->SetWaitCompletionFlag(true);
                     return EExecutionStatus::ExecutedNoMoreRestarts;
                 }
@@ -940,6 +985,9 @@ public:
                     }
                 }
                 TVector<ui64> participants(awaitingDecisions.begin(), awaitingDecisions.end());
+                for (ui64 lockId : retainedLocks) {
+                    DataShard.PersistCommitLock(db, commitId, lockId, ownerNodeId);
+                }
                 DataShard.GetVolatileTxManager().PersistAddVolatileTx(
                     userDb.GetVolatileTxId(),
                     mvccVersion,
@@ -1002,6 +1050,10 @@ public:
             }
 
             StoreWriteSeqNumResult(writeOp, guardLocks, &locksDb);
+            if (commitId) {
+                // The volatile state distinguishes a local vote from a final success.
+                persistCommitResult();
+            }
 
         } catch (const TNeedGlobalTxId&) {
             Y_ENSURE(op->GetGlobalTxId() == 0,
@@ -1041,6 +1093,8 @@ public:
             writeOp->ReleaseTxData(txc);
             return EExecutionStatus::Executed;
         } catch (const TUniqueConstrainException&) {
+            // TODO: If PREPARE supports INSERT with CommitId != 0, persist the fatal
+            // error in CommitResults after rollback so retries return the same error.
             if (!OnUniqueConstrainException(userDb, *writeOp, guardLocks.LockTxId, txc, ctx)) {
                 return EExecutionStatus::Continue;
             }

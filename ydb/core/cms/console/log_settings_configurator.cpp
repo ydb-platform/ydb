@@ -4,14 +4,8 @@
 
 #include <ydb/core/cms/console/grpc_library_helper.h>
 
-#include <ydb/core/kqp/event_log/audit_event_log_writer.h>
-#include <ydb/core/kqp/event_log/kqp_event_log_writer.h>
-#include <ydb/core/kqp/event_log/tli_event_log_writer.h>
-
 #include <ydb/library/actors/core/actor_bootstrapped.h>
-
 #include <ydb/library/actors/struct_log/otel/full_otel_log_sink.h>
-#include <ydb/library/actors/struct_log/otel/simple_otel_log_sink.h>
 
 #include <util/system/file.h>
 #include <util/system/fs.h>
@@ -53,6 +47,14 @@ public:
                              const TActorContext &ctx);
     void ApplyComponentSettings(const TVector<NLog::TComponentSettings> &settings,
                                 const TActorContext &ctx);
+
+    static NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
+    GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
+        const NKikimrConfig::TLogConfig_TSink* defaultSink);
+
+    std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
+        const NKikimrConfig::TLogConfig_TSink* defaultSink);
+    void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx);
 
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
@@ -154,8 +156,7 @@ void TLogSettingsConfigurator::ApplyLogConfig(const NKikimrConfig::TLogConfig &c
     // TODO: support update for AllowDrop, Format, ClusterName, UseLocalTimestamps.
     // Options should either become atomic or update should be done via log service.
 
-    auto* logSettings = static_cast<NLog::TSettings*>(ctx.LoggerSettings());
-    ApplyLogSinkSettings(config, *logSettings);
+    ApplyLogSinkSettings(config, ctx);
 }
 
 TVector<NLog::TComponentSettings>
@@ -226,55 +227,15 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
     }
 }
 
-TString GetDefaultTableName(const TString& eventSource) {
-    std::map<TString, TString> defValues = {
-        {"kqp-requests", "kqp_requests"},
-        {"tli-datashard", "tli_datashard"},
-        {"tli-session",  "tli_session"},
-        {"audit-schemeshard", "audit_schemeshard"},
-        {"audit-grpc-proxy", "audit_grpc_proxy"},
-        {"audit-grpc-conn", "audit_grpc_conn"},
-        {"audit-grpc-login", "audit_grpc_login"},
-        {"audit-monitoring", "audit_monitoring"},
-        {"audit-heartbeat", "audit_heartbeat"},
-        {"audit-bsc", "audit_bsc"},
-        {"audit-distconf", "audit_distconf"},
-        {"audit-web-login", "audit_web_login"},
-        {"audit-console", "audit_console"}};
-    auto it = defValues.find(eventSource);
-    if (it == end(defValues)) {
-        return {};
-    }
-    return it->second;
-}
-
-NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings
-GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
-
-    NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings settings;
-
-    settings.DatabasePath = effective.GetDatabasePath();
-    settings.TableName = effective.GetTableName();
-    settings.MaxBatchSize = effective.GetMaxBatchSize();
-    settings.FlushBatchSize = effective.GetFlushBatchSize();
-
-    settings.FlushTimeout = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
-
-    settings.TableShardsCount = effective.GetTableShardsCount();
-    settings.MaxWriteAttempts = effective.GetMaxWriteAttempts();
-    settings.MaxActiveWrites = effective.GetMaxActiveWrites();
-
-    settings.TryCreateTimeout = TDuration::MilliSeconds(effective.GetTryCreateTimeout());
-
-    // Apply default table name
-    if (settings.TableName.empty()) {
-        settings.TableName = GetDefaultTableName(effective.GetSource());
-    }
-    return settings;
-}
-
 NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
+    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
+
+    NKikimrConfig::TLogConfig_TSink effective;
+    if (defaultSink != nullptr) {
+        effective.CopyFrom(*defaultSink);
+    }
+    effective.MergeFrom(sink);
 
     NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
     settings.CollectorUri = effective.GetCollectorUri();
@@ -292,56 +253,37 @@ GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
     return settings;
 }
 
-std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
+std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
+    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
 
     auto eventSource = sink.GetSource();
-    auto destination = sink.GetDestination();
+
+    TString destination;
+    if (sink.HasDestination()) {
+        destination = sink.GetDestination();
+    } else if (defaultSink != nullptr && defaultSink->HasDestination()) {
+        destination = defaultSink->GetDestination();
+    }
 
 #define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
              && destination == Class :: GetSinkDestinationName()) {                            \
-        return std::make_shared<Class>(GetSettings(sink));                                     \
+        auto settings = GetSettings(sink, defaultSink);                                        \
+        return std::make_shared<Class>(settings);                                              \
     }
 
-#define TRY_CREATE_EVENT_SINK(TemplateClass, LogClass, GetSettings)                                           \
-        TRY_CREATE_SINK(TemplateClass <LogClass>, GetSettings);
-
-#define TRY_CREATE_EVENT_SINKS(TemplateClass, GetSettings)                                                    \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TKqpEventLog, GetSettings);                     \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TDataShardTliEventLog, GetSettings);            \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TSessionTliEventLog, GetSettings);              \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TSchemeShardEventLog, GetSettings);     \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcProxyEventLog, GetSettings);       \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcConnEventLog, GetSettings);        \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcLoginEventLog, GetSettings);       \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TMonitoringEventLog, GetSettings);      \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TAuditServiceEventLog, GetSettings);    \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TBscEventLog, GetSettings);             \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TDistconfEventLog, GetSettings);        \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TWebLoginEventLog, GetSettings);        \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TConsoleEventLog, GetSettings);
-
-    // Write event logs to columnshard
-    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TColumnShardLogWriter, GetColumnShardDatabaseSettings);
-
-    // Write event logs to columnshard otel (simple form)
-    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TSimpleOtelLogWriter, GetBaseOtelSettings);
-
-    // Write event logs to columnshard otel (full form)
-    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TFullOtelLogWriter, GetBaseOtelSettings);
-
     // Common logs to otel
-    TRY_CREATE_SINK(NActors::NStructuredLog::TSimpleOtelLogSink, GetBaseOtelSettings);
     TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
 
 #undef TRY_CREATE_SINK
-
     return nullptr;
 }
 
-void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettings &logSettings) {
+void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx) {
+    auto* logSettings = static_cast<NLog::TSettings*>(ctx.LoggerSettings());
+
     NActors::NLog::TSettings::TLogSinkMap oldSinks, newSinks;
 
-    auto oldSinksPtr = logSettings.Sinks.atomic_load();
+    auto oldSinksPtr = logSettings->Sinks.atomic_load();
     if (oldSinksPtr) {
         oldSinks = *oldSinksPtr;
     }
@@ -364,13 +306,7 @@ void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettin
             continue;
         }
 
-        NKikimrConfig::TLogConfig_TSink effectiveSettings;
-        if (defaultSinkPtr != nullptr) {
-            effectiveSettings.CopyFrom(*defaultSinkPtr);
-        }
-        effectiveSettings.MergeFrom(sink);
-
-        auto sinkConfig = effectiveSettings.ShortDebugString();
+        auto sinkConfig = sink.ShortDebugString();
         YDB_LOG_CREATE_CONTEXT({"sinkConfig", sinkConfig});
 
         if (!sink.HasSource()) {
@@ -379,7 +315,7 @@ void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettin
         }
 
         TStringBuilder key;
-        key << sinkConfig;
+        key << sinkConfig << " defaults: " << defaultSinkConfig;
 
         if (keys.contains(key)) {
             YDB_LOG_ERROR("LogSinksConfig: Configuration has duplicate sinks");
@@ -394,7 +330,7 @@ void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettin
             newSinks[key] = it->second;
             oldSinks.erase(it);
         } else {
-            auto sinkPtr = CreateLogSink(effectiveSettings);
+            auto sinkPtr = CreateLogSink(sink, defaultSinkPtr);
             if (sinkPtr != nullptr) {
                 YDB_LOG_INFO("LogSinksConfig: Create sink");
 
@@ -405,7 +341,7 @@ void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettin
         }
     }
 
-    logSettings.Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(newSinks)));
+    logSettings->Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(newSinks)));
     for(auto& oldSink: oldSinks) {
         oldSink.second->Stop();
     }

@@ -119,6 +119,10 @@ struct TBaseFixture: public NUnitTest::TBaseFixture
     // wait for, until none is left.
     void FinishEraseRequests();
 
+    // Checks that the dirty map of the vchunk is consistent and that its
+    // queued flush or erase work will be picked up.
+    void CheckVChunkInvariants(TVChunk& vchunk);
+
     static auto& AccessBlocksDirtyMap(TVChunk& vchunk)
     {
         return *vchunk.BlocksDirtyMap;

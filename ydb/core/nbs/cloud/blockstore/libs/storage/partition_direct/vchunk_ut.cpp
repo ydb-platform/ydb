@@ -127,6 +127,25 @@ public:
         return future;
     }
 
+    // Makes the direct block group pass its PB-to-DDisk flushes to the
+    // model, which must outlive them.
+    void HandleSyncsOf(TDirectBlockGroupMock& directBlockGroup)
+    {
+        directBlockGroup.SyncWithPBufferHandler = [this]   //
+            (ui32 vChunkIndex,
+             THostIndex pbufferHostIndex,
+             THostIndex ddiskHostIndex,
+             const TVector<TPBufferSegment>& segments,
+             const NWilson::TTraceId& traceId)
+        {
+            Y_UNUSED(vChunkIndex);
+            Y_UNUSED(pbufferHostIndex);
+            Y_UNUSED(traceId);
+
+            return OnSync(ddiskHostIndex, segments);
+        };
+    }
+
     // The most Syncs that were active at once on the DDisk.
     size_t GetMaxActiveSyncs(THostIndex host) const
     {
@@ -2127,19 +2146,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         const auto range = TBlockRange16::WithLength(10, 1);
 
         TFlushDDiskModel ddisks(BlockSize, {{keyA.Lsn, 'A'}, {keyB.Lsn, 'B'}});
-        DirectBlockGroup->SyncWithPBufferHandler = [&]   //
-            (ui32 vChunkIndex,
-             THostIndex pbufferHostIndex,
-             THostIndex ddiskHostIndex,
-             const TVector<TPBufferSegment>& segments,
-             const NWilson::TTraceId& traceId)
-        {
-            Y_UNUSED(vChunkIndex);
-            Y_UNUSED(pbufferHostIndex);
-            Y_UNUSED(traceId);
-
-            return ddisks.OnSync(ddiskHostIndex, segments);
-        };
+        ddisks.HandleSyncsOf(*DirectBlockGroup);
 
         auto vchunk = std::make_shared<TVChunk>(
             Runtime->GetActorSystem(0),
@@ -2269,6 +2276,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         // Erase requests of the flushed records must finish before teardown.
         FinishEraseRequests();
+        CheckVChunkInvariants(*vchunk);
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
 
@@ -2362,6 +2370,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         // Erase requests of the flushed record must finish before teardown.
         FinishEraseRequests();
+        CheckVChunkInvariants(*vchunk);
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
@@ -2442,6 +2451,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         UNIT_ASSERT(WaitEraseRequests(1, TDuration::Seconds(1)));
 
         FinishEraseRequests();
+        CheckVChunkInvariants(*vchunk);
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
@@ -2503,6 +2513,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         // Erase requests of the flushed record must finish before teardown.
         FinishEraseRequests();
+        CheckVChunkInvariants(*vchunk);
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
@@ -2563,6 +2574,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         UNIT_ASSERT(WaitEraseRequests(1, TDuration::Seconds(1)));
 
         FinishEraseRequests();
+        CheckVChunkInvariants(*vchunk);
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
@@ -2579,19 +2591,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         const auto range = TBlockRange16::WithLength(10, 1);
 
         TFlushDDiskModel ddisks(BlockSize, {{keyA.Lsn, 'A'}});
-        DirectBlockGroup->SyncWithPBufferHandler = [&]   //
-            (ui32 vChunkIndex,
-             THostIndex pbufferHostIndex,
-             THostIndex ddiskHostIndex,
-             const TVector<TPBufferSegment>& segments,
-             const NWilson::TTraceId& traceId)
-        {
-            Y_UNUSED(vChunkIndex);
-            Y_UNUSED(pbufferHostIndex);
-            Y_UNUSED(traceId);
-
-            return ddisks.OnSync(ddiskHostIndex, segments);
-        };
+        ddisks.HandleSyncsOf(*DirectBlockGroup);
 
         auto vchunk = std::make_shared<TVChunk>(
             Runtime->GetActorSystem(0),
@@ -2701,8 +2701,187 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         // Erase requests of the flushed record must finish before teardown.
         FinishEraseRequests();
+        CheckVChunkInvariants(*vchunk);
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
+    }
+
+    // The flush of A to host 0 times out, and the host goes offline and
+    // returns while that Sync is still pending. A needs a new Sync to host 0,
+    // and the newer B waits for A. Neither may be sent to host 0 while the
+    // old Sync can still be applied there, and both must stay queued. Then
+    // the old Sync completes and only the timers of the vchunk run: A and B
+    // must reach every DDisk, in this order.
+    Y_UNIT_TEST_F(
+        ShouldFlushToHostAfterOrphanedSyncCompletesWithoutClientIo,
+        TBaseFixture)
+    {
+        Init();
+
+        DirectBlockGroup->Oracle.FlushRequestTimeout = TDuration::Seconds(5);
+
+        const auto keyA = MakeKey(100);
+        const auto keyB = MakeKey(200);
+        const auto range = TBlockRange16::WithLength(10, 1);
+
+        TFlushDDiskModel ddisks(BlockSize, {{keyA.Lsn, 'A'}, {keyB.Lsn, 'B'}});
+        ddisks.HandleSyncsOf(*DirectBlockGroup);
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            1,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+
+        const auto executor = DirectBlockGroup->GetExecutor();
+        auto runOnExecutor = [&](auto func)
+        {
+            RunOnExecutor(executor, std::move(func))
+                .GetValue(TDuration::Seconds(10));
+        };
+        auto completeCalls = [&](const TVector<size_t>& calls)
+        {
+            for (const size_t index: calls) {
+                runOnExecutor(
+                    [&, index]()
+                    {
+                        ddisks.Complete(index);
+                        return true;
+                    });
+            }
+            DrainExecutor(executor);
+        };
+        auto runScheduledTasks = [&]
+        {
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            DrainExecutor(executor);
+        };
+        auto setHostState = [&](THostIndex host, EHostState state)
+        {
+            runOnExecutor(
+                [&]()
+                {
+                    vchunk->SetHostState(host, state);
+                    return true;
+                });
+            for (int i = 0; i < 4; ++i) {
+                ReplyUpdateRequests();
+                ReplyUpdateDirtyMapStateRequests();
+                DrainExecutor(executor);
+            }
+        };
+        // Writes the record to the PBuffers of the three desired DDisks.
+        auto writeRecord = [&](TPBufferKey key)
+        {
+            runOnExecutor(
+                [&]()
+                {
+                    auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
+                    const auto hosts = THostMask::MakeAll(3);
+                    dirtyMap.RegisterInflightWrite(key, range);
+                    dirtyMap.WriteFinished(
+                        key,
+                        range,
+                        MakeAnsweredHosts(hosts, hosts));
+                    return true;
+                });
+            DrainExecutor(executor);
+        };
+
+        writeRecord(keyA);
+        runScheduledTasks();
+        UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
+
+        // The Sync to host 0 stays pending, the other hosts confirm A.
+        TVector<size_t> confirmed;
+        size_t lateCall = 0;
+        for (size_t i = 0; i < 3; ++i) {
+            if (ddisks.GetCall(i).Destination == 0) {
+                lateCall = i;
+            } else {
+                confirmed.push_back(i);
+            }
+        }
+        completeCalls(confirmed);
+
+        // The flush request to host 0 times out. A is not sent again: the
+        // DDisk may still apply the Sync.
+        for (int i = 0; i < 2; ++i) {
+            runScheduledTasks();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
+        CheckVChunkInvariants(*vchunk);
+
+        // Host 0 goes offline and returns, then B overwrites A.
+        setHostState(0, EHostState::TemporaryOffline);
+        setHostState(0, EHostState::Online);
+        writeRecord(keyB);
+
+        // The cleanup runs, but sends nothing, and both records stay queued.
+        for (int i = 0; i < 3; ++i) {
+            runScheduledTasks();
+            UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
+            CheckVChunkInvariants(*vchunk);
+            size_t queued = 0;
+            runOnExecutor(
+                [&]()
+                {
+                    queued =
+                        AccessBlocksDirtyMap(*vchunk).GetFlushPendingCount();
+                    return true;
+                });
+            UNIT_ASSERT_VALUES_EQUAL(2, queued);
+        }
+
+        // The old Sync completes. Only the timers of the vchunk run: A is
+        // sent to host 0 again.
+        completeCalls({lateCall});
+        for (int i = 0; i < 4 && ddisks.GetCallCount() == 3; ++i) {
+            runScheduledTasks();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(4, ddisks.GetCallCount());
+        const auto retry = ddisks.GetCall(3);
+        UNIT_ASSERT_VALUES_EQUAL(0, retry.Destination);
+        UNIT_ASSERT_VALUES_EQUAL(1, retry.Keys.size());
+        UNIT_ASSERT_VALUES_EQUAL(keyA.Print(), retry.Keys[0].Print());
+        CheckVChunkInvariants(*vchunk);
+        completeCalls({3});
+
+        // B follows A to every DDisk.
+        for (int i = 0; i < 4 && ddisks.GetCallCount() == 4; ++i) {
+            runScheduledTasks();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(7, ddisks.GetCallCount());
+        UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetPendingCalls(keyB.Lsn).size());
+        completeCalls(ddisks.GetPendingCalls(keyB.Lsn));
+
+        // Erase requests of the flushed records must finish before teardown.
+        FinishEraseRequests();
+        CheckVChunkInvariants(*vchunk);
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+
+        const TString expected(BlockSize, 'B');
+        for (THostIndex host = 0; host < 3; ++host) {
+            const auto block = ddisks.GetBlock(host);
+            UNIT_ASSERT_C(
+                block == expected,
+                "DDisk " << static_cast<ui32>(host) << " must hold B, got "
+                         << DescribeBlock(block));
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                1,
+                ddisks.GetMaxActiveSyncs(host),
+                "DDisk " << static_cast<ui32>(host));
+        }
     }
 }
 

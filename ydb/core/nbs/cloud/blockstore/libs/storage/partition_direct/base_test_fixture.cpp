@@ -342,6 +342,24 @@ void TBaseFixture::FinishEraseRequests()
     }
 }
 
+void TBaseFixture::CheckVChunkInvariants(TVChunk& vchunk)
+{
+    TString error;
+    bool armed = false;
+    RunOnExecutor(
+        DirectBlockGroup->GetExecutor(),
+        [&]() -> bool
+        {
+            error = vchunk.BlocksDirtyMap->CheckInvariantsDebugOnly();
+            armed = IsMaintenanceArmed(vchunk);
+            return true;
+        })
+        .GetValue(TDuration::Seconds(10));
+
+    UNIT_ASSERT_VALUES_EQUAL("", error);
+    UNIT_ASSERT_C(armed, "nothing will pick up the queued flush or erase work");
+}
+
 size_t TBaseFixture::ReplyUpdateDirtyMapStateRequests()
 {
     auto requests =

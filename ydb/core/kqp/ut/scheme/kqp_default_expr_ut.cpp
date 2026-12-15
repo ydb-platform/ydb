@@ -634,6 +634,15 @@ public:
         Runtime.Send(new IEventHandle(CompileServiceActor, Edge, pool.Release()));
     }
 
+    void UpdateValidationLimit(ui32 limit) {
+        auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        auto& config = *notification->Record.MutableConfig()->MutableTableServiceConfig();
+        config = Fixture.Runner().GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
+        config.MutableColumnExpressionValidationConfig()->SetMaxActiveRequests(limit);
+        Runtime.Send(new IEventHandle(CompileService, Edge, notification.Release()));
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(Edge, TDuration::Seconds(30)));
+    }
+
     void ReplyToCachedDatabaseLookup(const TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr& lookup,
         TNavigate::EKind kind, TPathId databaseId, TPathId resourcesId)
     {
@@ -1790,6 +1799,35 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         for (const auto& sender : validationSenders) {
             UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(sender)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         }
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationResumesAfterIncreasingActiveLimit) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+
+        test.SendValidation(1);
+        test.Runtime.WaitFor("first validation admitted", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        const auto queued = test.Runtime.AllocateEdgeActor();
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, queued);
+        test.SendValidation(3, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 1u);
+
+        test.UpdateValidationLimit(2);
+        test.Runtime.WaitFor("queued validation admitted", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
+
+        test.SendValidation(4, probe);
+        const auto rejected = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(5, rejected);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(rejected)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 2u);
+
+        bootstraps.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST_TWIN(FullCompileQueueKeepsIdleSlotsUsable, ValidationQueued) {

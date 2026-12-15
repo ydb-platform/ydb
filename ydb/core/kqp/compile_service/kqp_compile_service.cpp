@@ -548,7 +548,7 @@ private:
             hFunc(TEvTenantPool::TEvTenantPoolStatus, Handle);
 
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
-            hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
+            HFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
             hFunc(TEvents::TEvUndelivered, HandleUndelivery);
 
             hFunc(TEvKqp::TEvListQueryCacheQueriesRequest, Handle);
@@ -818,7 +818,7 @@ private:
         Send(ev->Sender, response.release());
     }
 
-    void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
+    void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev, const TActorContext& ctx) {
         auto &event = ev->Get()->Record;
         const bool aliasesChanged = ev->Get()->PathNormalizer.has_value()
             && *ev->Get()->PathNormalizer != PathNormalizer;
@@ -841,6 +841,7 @@ private:
 
         auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
         Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
+        ProcessQueue(ctx);
     }
 
     void HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
@@ -1399,7 +1400,8 @@ private:
     }
 
     bool HasValidationSlot() const {
-        return ActiveColumnExpressionValidations.empty();
+        return ActiveColumnExpressionValidations.size()
+            < TableServiceConfig.GetColumnExpressionValidationConfig().GetMaxActiveRequests();
     }
 
     bool CanStart(const TKqpCompileRequest& request) const {

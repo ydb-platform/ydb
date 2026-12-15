@@ -820,12 +820,6 @@ class Workload(unittest.TestCase):
             except ydb.NotFound:
                 continue
             except ydb.Error as error:
-                # DropTopic can also report a missing path as SCHEME_ERROR.
-                if isinstance(error, ydb.SchemeError) and any(
-                    issue.message.endswith((f"'{topic}' does not exist", f"/{topic}' does not exist"))
-                    for issue in error.issues or ()
-                ):
-                    continue
                 errors.append(f"{topic}: {error}")
         if errors:
             raise RuntimeError("Failed to drop Kafka topics: " + "; ".join(errors))

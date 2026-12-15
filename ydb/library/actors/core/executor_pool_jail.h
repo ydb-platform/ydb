@@ -72,7 +72,7 @@ namespace NActors {
                     jailCoresLeft--;
                 }
             }
-            return jailCpus;
+            return jailCoresLeft;
         }
 
         bool ReevaluateJailCpuMask() {

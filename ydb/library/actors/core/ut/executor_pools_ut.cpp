@@ -285,6 +285,17 @@ Y_UNIT_TEST_SUITE(ExecutorPoolsTests) {
         UNIT_ASSERT_LE(state.PossibleMaxLimit, state.MaxLimit);
     }
 
+    Y_UNIT_TEST(JailReturnsUnassignedCpuCount) {
+        TExecutorPoolJailConfig config;
+        config.JailAffinity.Set(1);
+        config.JailAffinity.Set(4);
+        TExecutorPoolJail jail(1, config);
+
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(0), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(2), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(3), 1u);
+    }
+
     Y_UNIT_TEST(SharedPoolReportsUnitedMode) {
         for (const bool united : {false, true}) {
             TSharedExecutorPoolConfig config;

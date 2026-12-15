@@ -26,9 +26,14 @@ using TAuditLogBackends = TMap<NKikimrConfig::TAuditConfig::EFormat, TVector<THo
 // after the audit writer has been destroyed.
 class ILimitedAuditLogBackend {
 public:
+    struct TEnvelope {
+        std::function<TString(TStringBuf)> Apply;
+        size_t Overhead = 0; // Encoded envelope with an empty message, without the trailing newline.
+    };
+
     virtual ~ILimitedAuditLogBackend() = default;
     virtual size_t MaxRecordBytes() const = 0;
-    virtual std::function<TString(TStringBuf)> GetJsonEnvelope() const = 0;
+    virtual TEnvelope GetJsonEnvelope() const = 0;
     virtual void WriteDeferred(size_t size, std::function<TString(size_t)> format) = 0;
 };
 

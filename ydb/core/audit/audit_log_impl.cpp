@@ -224,15 +224,45 @@ static bool Shorten(TAuditLogParts& fields, TStringBuf key, size_t length) {
     return true;
 }
 
+// The built-in writers emit complete UTF-8 runs. Count their bytes as sent
+// or escaped inside the envelope's message string, without building either.
+class TLoginSizeOutput final : public IOutputStream {
+public:
+    explicit TLoginSizeOutput(bool wrapped) {
+        if (wrapped) {
+            Json.emplace(NJsonWriter::HEM_UNSAFE, &Bytes);
+            Initial = Json->State();
+        }
+    }
+
+    size_t Size = 0;
+
+private:
+    void DoWrite(const void* buf, size_t len) override {
+        if (!Json) {
+            Size += len;
+            return;
+        }
+        Json->Reset(Initial);
+        const auto before = Bytes.Counter();
+        Json->WriteString(TStringBuf(static_cast<const char*>(buf), len));
+        Size += Bytes.Counter() - before - 2; // The envelope already contains the quotes.
+    }
+
+    TCountingOutput Bytes{&Cnull};
+    std::optional<NJsonWriter::TBuf> Json;
+    NJsonWriter::TBufState Initial{};
+};
+
 struct TLoginEncoder {
     TAuditLogItemBuilder Build;
     TInstant Time;
-    std::function<TString(TStringBuf)> Envelope;
+    ILimitedAuditLogBackend::TEnvelope Envelope;
 
     TString operator()(const TAuditLogParts& fields) const {
         auto line = Build(Time, fields);
-        if (Envelope) {
-            line = Envelope(line);
+        if (Envelope.Apply) {
+            line = Envelope.Apply(line);
         }
         // Match the default Unified Agent record converter.
         if (line.EndsWith('\n')) {
@@ -241,43 +271,34 @@ struct TLoginEncoder {
         return line;
     }
 
-    size_t Measure(const TAuditLogParts& fields) const {
-        if (Envelope) {
-            return (*this)(fields).size();
-        }
-        TCountingOutput out(&Cnull);
-        if (Build == GetTxtLog) {
+    size_t Measure(const TAuditLogParts& fields, TStringBuf rendered = {}) const {
+        TLoginSizeOutput out{bool(Envelope.Apply)};
+        if (rendered) {
+            out.Write(rendered);
+        } else if (Build == GetTxtLog) {
             WriteTxtLog(out, Time, fields);
         } else {
             WriteJsonLog(out, Time, fields, Build == GetJsonLogCompatibleLog);
         }
-        return out.Counter() - 1; // The default converter strips the final newline.
+        // The default converter strips only the outermost newline.
+        return Envelope.Apply ? Envelope.Overhead + out.Size : out.Size - 1;
     }
 
     // Count just the changing value. Only a JSON envelope needs to see the
     // escaped bytes of the inner string. Its fixed part is already in the base.
     size_t ValueBytes(TStringBuf value, bool quoted) const {
-        TCountingOutput bytes(&Cnull);
-        TStringStream inner;
-        IOutputStream* out = &bytes;
-        if (Envelope) {
-            out = &inner;
-        }
+        TLoginSizeOutput out{bool(Envelope.Apply)};
         if (Build == GetTxtLog) {
             if (quoted) {
-                WriteQuotedTxtValue(*out, value);
+                WriteQuotedTxtValue(out, value);
             } else {
-                out->Write(value);
+                out.Write(value);
             }
         } else {
             const auto mode = Build == GetJsonLog ? NJsonWriter::HEM_UNSAFE : NJsonWriter::HEM_DONT_ESCAPE_HTML;
-            NJsonWriter::TBuf(mode, out).WriteString(value);
+            NJsonWriter::TBuf(mode, &out).WriteString(value);
         }
-        if (Envelope) {
-            NJsonWriter::TBuf(NJsonWriter::HEM_UNSAFE, &bytes).WriteString(inner.Str());
-            return bytes.Counter() - 2; // The surrounding JSON string already exists.
-        }
-        return bytes.Counter();
+        return out.Size;
     }
 
     size_t PrefixBytes(TStringBuf value, size_t budget, bool quoted) const {
@@ -467,11 +488,11 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
 }
 
 static void WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
-        TInstant time, TAuditLogParts parts, size_t renderedBytes) {
+        TInstant time, TAuditLogParts parts, TStringBuf rendered) {
     const TLoginEncoder encode{build, time, backend.GetJsonEnvelope()};
     const auto limit = backend.MaxRecordBytes();
-    const size_t size = renderedBytes && !encode.Envelope && renderedBytes <= limit
-        ? renderedBytes : FitLogin(parts, encode, limit);
+    const auto renderedBytes = rendered && rendered.size() - 1 <= limit ? encode.Measure(parts, rendered) : 0;
+    const size_t size = renderedBytes && renderedBytes <= limit ? renderedBytes : FitLogin(parts, encode, limit);
     if (!size) {
         // Account for rejected input without expanding an unbounded name.
         backend.WriteDeferred(FieldBytes(parts), {});
@@ -500,7 +521,7 @@ static void WriteLog(TInstant time, const TAuditLogParts& parts, TAuditLogItemBu
                 line = build(time, parts);
             }
             if (deferred) {
-                WriteLimitedLogin(*limited, build, time, parts, line ? line->size() - 1 : 0);
+                WriteLimitedLogin(*limited, build, time, parts, line ? TStringBuf(*line) : TStringBuf());
                 continue;
             }
             if (!line->empty()) {

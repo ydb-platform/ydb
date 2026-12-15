@@ -114,11 +114,11 @@ TEST(TGrpcBatch, KeepTheLastKnownReceiveLimitSeparateFromTheRawBudget) {
     };
 
     TSession::TReceiveLimit receiver;
-    auto wireSize = [&](TFMaybe<size_t> advertised) {
+    auto wireSize = [&](TFMaybe<size_t> advertised, ui64 seqNo = 1, bool deferred = true) {
         receiver.Update(advertised);
         NUnifiedAgentProto::Request single;
         TSession::TRequestBuilder builder(single, limit, receiver);
-        EXPECT_FALSE(builder.TryAddMessage(makeMessage(limit, true), 1).LimitExceeded);
+        EXPECT_FALSE(builder.TryAddMessage(makeMessage(limit, deferred), seqNo).LimitExceeded);
         return single.ByteSizeLong();
     };
     const auto full = wireSize(Nothing());
@@ -129,9 +129,10 @@ TEST(TGrpcBatch, KeepTheLastKnownReceiveLimitSeparateFromTheRawBudget) {
     EXPECT_EQ(wireSize(Nothing()), full);
 
     // Both orderings of a mixed batch must keep the same wire bound.
-    receiver.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
-        "SERVER: Received message larger than max (271 vs. 256)"));
-    receiver.Update(Nothing());
+    const grpc::Status rejected(grpc::StatusCode::RESOURCE_EXHAUSTED,
+        "SERVER: Received message larger than max (271 vs. 256)");
+    receiver.ObserveRejection(rejected, 1);
+    EXPECT_EQ(wireSize(Nothing()), full);
     for (bool deferredFirst : {true, false}) {
         NUnifiedAgentProto::Request batch;
         TSession::TRequestBuilder mixed(batch, limit, receiver);
@@ -139,29 +140,46 @@ TEST(TGrpcBatch, KeepTheLastKnownReceiveLimitSeparateFromTheRawBudget) {
         EXPECT_TRUE(mixed.TryAddMessage(makeMessage(limit / 2, !deferredFirst), 2).LimitExceeded);
         EXPECT_LE(batch.ByteSizeLong(), limit);
     }
+
+    // Only the repeatedly rejected LOGIN can be shortened. Never apply the
+    // previous receiver's diagnostic to a later record or a plain payload.
+    receiver.ObserveRejection(rejected, 1);
+    EXPECT_EQ(wireSize(Nothing()), limit);
+    EXPECT_EQ(wireSize(Nothing(), 1, false), full);
+    EXPECT_EQ(wireSize(Nothing(), 2), full);
+    receiver.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+        "SERVER: Received message larger than max (256 vs. 225)"), 1);
+    EXPECT_EQ(wireSize(Nothing()), 225u);
+    EXPECT_EQ(wireSize(512), full);
 }
 
 TEST(TGrpcBatch, OnlyAReceiveSizeErrorTightensTheWireLimit) {
     NUnifiedAgent::NPrivate::TClientSession::TReceiveLimit limit;
     limit.Update(512);
     limit.ObserveRejection(grpc::Status(grpc::StatusCode::UNAVAILABLE,
-        "SERVER: Received message larger than max (313 vs. 294)"));
+        "SERVER: Received message larger than max (313 vs. 294)"), 1);
     for (const auto* error : {"quota exhausted", "CLIENT: Received message larger than max (313 vs. 294)",
              "SERVER: Received message larger than max (313 vs. unknown)",
              "SERVER: Received message larger than max (294 vs. 313)"}) {
-        limit.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, error));
+        limit.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, error), 1);
     }
-    EXPECT_EQ(limit.Bytes, 512u);
+    EXPECT_EQ(limit.RetryBytes, Max<size_t>());
     limit.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
-        "SERVER: Received message larger than max (313 vs. 294)"));
+        "SERVER: Received message larger than max (313 vs. 294)"), 1);
     limit.Update(Nothing());
-    EXPECT_EQ(limit.Bytes, 294u);
+    EXPECT_EQ(limit.Bytes, 512u);
+    EXPECT_EQ(limit.RetryBytes, 294u);
     limit.Update(1024);
     EXPECT_EQ(limit.Bytes, 1024u);
+    EXPECT_EQ(limit.RetryBytes, Max<size_t>());
 }
 
-TEST(TGrpcBatch, SkippedMessageReleasesItsBudgetWithoutAck) {
+class TGrpcSessionTest : public ::testing::Test {
+protected:
     struct TReceiver final : NUnifiedAgentProto::UnifiedAgentService::Service {
+        size_t Advertised = 0;
+        std::atomic<size_t> FirstLimit{0};
+        std::atomic<size_t> PayloadBytes{0};
         std::atomic<ui64> SeqNo{0};
 
         grpc::Status Session(grpc::ServerContext* ctx,
@@ -170,7 +188,9 @@ TEST(TGrpcBatch, SkippedMessageReleasesItsBudgetWithoutAck) {
             if (!stream->Read(&request) || !request.HasInitialize()) {
                 return grpc::Status::CANCELLED;
             }
-            ctx->AddInitialMetadata("ua-max-receive-message-size", "217");
+            if (Advertised) {
+                ctx->AddInitialMetadata("ua-max-receive-message-size", std::to_string(Advertised));
+            }
             NUnifiedAgentProto::Response response;
             response.MutableInitialized()->SetSessionId("test");
             if (!stream->Write(response)) {
@@ -181,6 +201,13 @@ TEST(TGrpcBatch, SkippedMessageReleasesItsBudgetWithoutAck) {
                 if (!batch.SeqNoSize()) {
                     return grpc::Status::CANCELLED;
                 }
+                const auto limit = FirstLimit.exchange(0);
+                if (limit && request.ByteSizeLong() > limit) {
+                    return {grpc::StatusCode::RESOURCE_EXHAUSTED,
+                        "SERVER: Received message larger than max (" + std::to_string(request.ByteSizeLong())
+                            + " vs. " + std::to_string(limit) + ")"};
+                }
+                PayloadBytes = batch.GetPayload(0).size();
                 SeqNo = batch.GetSeqNo(0);
                 response.MutableAck()->SetSeqNo(batch.GetSeqNo(batch.SeqNoSize() - 1));
                 if (!stream->Write(response)) {
@@ -189,37 +216,71 @@ TEST(TGrpcBatch, SkippedMessageReleasesItsBudgetWithoutAck) {
             }
             return grpc::Status::OK;
         }
-    } receiver;
-    int port = 0;
-    grpc::ServerBuilder builder;
-    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
-    builder.RegisterService(&receiver);
-    auto server = builder.BuildAndStart();
-    ASSERT_TRUE(server && port > 0);
+    } Receiver;
+    std::unique_ptr<grpc::Server> Server;
+    TIntrusivePtr<TClientSessionCounters> Counters = MakeIntrusive<TClientSessionCounters>();
+    TClientPtr Client;
+    TClientSessionPtr Session;
 
-    const auto counters = MakeIntrusive<TClientSessionCounters>();
-    auto client = MakeClient(TClientParameters("127.0.0.1:" + ToString(port)).SetMaxInflightBytes(512));
-    auto session = client->CreateSession(TSessionParameters().SetCounters(counters));
+    void Start(size_t maxInflightBytes) {
+        int port = 0;
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(&Receiver);
+        Server = builder.BuildAndStart();
+        ASSERT_TRUE(Server && port > 0);
+        Client = MakeClient(TClientParameters("127.0.0.1:" + ToString(port)).SetMaxInflightBytes(maxInflightBytes));
+        Session = Client->CreateSession(TSessionParameters().SetCounters(Counters));
+    }
+
+    void WaitUntilDrained() {
+        const auto deadline = Now() + TDuration::Seconds(10);
+        while (Counters->InflightBytes.Val() && Now() < deadline) {
+            Sleep(TDuration::MilliSeconds(5));
+        }
+        EXPECT_EQ(Counters->InflightBytes.Val(), 0);
+        EXPECT_EQ(Counters->InflightMessages.Val(), 0);
+    }
+
+    void TearDown() override {
+        if (Session) {
+            Session->Close(TDuration::Seconds(10));
+        }
+        if (Server) {
+            Server->Shutdown();
+        }
+    }
+};
+
+TEST_F(TGrpcSessionTest, SkippedMessageReleasesItsBudgetWithoutAck) {
+    Receiver.Advertised = 217;
+    ASSERT_NO_FATAL_FAILURE(Start(512));
     auto first = MakeDefaultRecordConverter()->Convert(TLogRecord(TLOG_INFO, "", 0));
     first.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
         .Size = 512 - SizeOf(first),
         .Format = [](size_t available) { return available >= 180 ? TString(180, 'x') : TString{}; },
     });
-    session->Send(std::move(first));
+    Session->Send(std::move(first));
     // With no earlier batch, the server has nothing to acknowledge.
-    const auto deadline = Now() + TDuration::Seconds(10);
-    while (counters->InflightBytes.Val() && Now() < deadline) {
-        Sleep(TDuration::MilliSeconds(5));
-    }
-    EXPECT_EQ(counters->InflightBytes.Val(), 0);
-    EXPECT_EQ(counters->InflightMessages.Val(), 0);
-    session->Send(TClientMessage{"next"});
-    session->Close(TDuration::Seconds(10));
-    server->Shutdown();
-    EXPECT_EQ(receiver.SeqNo.load(), 2u);
-    EXPECT_EQ(counters->AcknowledgedMessages.Val(), 1);
-    EXPECT_EQ(counters->DroppedMessages.Val(), 1);
-    EXPECT_EQ(counters->InflightBytes.Val(), 0);
+    WaitUntilDrained();
+    Session->Send(TClientMessage{"next"});
+    WaitUntilDrained();
+    EXPECT_EQ(Receiver.SeqNo.load(), 2u);
+    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 1);
+    EXPECT_EQ(Counters->DroppedMessages.Val(), 1);
+}
+
+TEST_F(TGrpcSessionTest, RetryUnmodifiedRecordOnReplacementReceiver) {
+    // Neither stream advertises a limit. Only the first rejects the record.
+    Receiver.FirstLimit = 256 * 1024;
+    ASSERT_NO_FATAL_FAILURE(Start(1024 * 1024));
+    Session->Send(TClientMessage{TString(400 * 1024, 'x')});
+    WaitUntilDrained();
+    EXPECT_EQ(Receiver.PayloadBytes.load(), 400u * 1024);
+    EXPECT_EQ(Receiver.SeqNo.load(), 1u);
+    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 1);
+    EXPECT_EQ(Counters->DroppedMessages.Val(), 0);
+    EXPECT_GE(Counters->GrpcCalls.Val(), 2);
 }
 
 TEST(TGrpcBatch, FormattingFailureKeepsTheNextRecord) {

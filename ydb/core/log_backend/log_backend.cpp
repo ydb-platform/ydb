@@ -17,6 +17,7 @@ public:
         , LogBackend(std::move(logBackend))
         , Agent(dynamic_cast<NUnifiedAgent::IDeferredLogBackend*>(LogBackend.Get()))
         , Limit(Agent && (!JsonEnvelope || JsonEnvelope->HasMessagePlaceholder()) ? limit : Max<size_t>())
+        , EnvelopeOverhead(JsonEnvelope && Limit != Max<size_t>() ? JsonEnvelope->ApplyJsonEnvelope({}).size() - 1 : 0)
     {
     }
 
@@ -24,12 +25,13 @@ public:
         return Limit;
     }
 
-    std::function<TString(TStringBuf)> GetJsonEnvelope() const override {
+    TEnvelope GetJsonEnvelope() const override {
         if (!JsonEnvelope) {
             return {};
         }
-        return [envelope = JsonEnvelope](TStringBuf line) {
-            return envelope->ApplyJsonEnvelope(line);
+        return {
+            [envelope = JsonEnvelope](TStringBuf line) { return envelope->ApplyJsonEnvelope(line); },
+            EnvelopeOverhead,
         };
     }
 
@@ -85,6 +87,7 @@ private:
     const THolder<TLogBackend> LogBackend;
     NUnifiedAgent::IDeferredLogBackend* const Agent;
     const size_t Limit;
+    const size_t EnvelopeOverhead;
 };
 
 TAutoPtr<TLogBackend> CreateLogBackendWithUnifiedAgent(

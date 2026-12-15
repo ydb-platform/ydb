@@ -797,6 +797,7 @@ namespace NUnifiedAgent::NPrivate {
         , RequestPayloadLimitBytes(RequestPayloadLimitBytes)
         , SerializedRequestSize(0)
         , ReceiveLimit(receiveLimit)
+        , SerializedRequestLimit(receiveLimit.Bytes)
         , CountersInvalid(false)
     {
     }
@@ -816,7 +817,7 @@ namespace NUnifiedAgent::NPrivate {
         while (lo < size) {
             const size_t mid = lo + (size - lo + 1) / 2;
             payload.SetValueSize(mid);
-            if (PwTarget->ByteSizeLong() <= ReceiveLimit.Bytes) {
+            if (PwTarget->ByteSizeLong() <= SerializedRequestLimit) {
                 lo = mid;
             } else {
                 size = mid - 1;
@@ -862,9 +863,18 @@ namespace NUnifiedAgent::NPrivate {
         }
         auto newSerializedRequestSize = PwTarget->ByteSizeLong();
         const auto newPayloadSize = RequestPayloadSize + message.Size;
-        const bool exceedsWireLimit = newSerializedRequestSize > ReceiveLimit.Bytes;
+        const auto& currentBatch = Target.GetDataBatch();
+        const bool single = !currentBatch.SeqNoSize();
+        const ui64 firstSeqNo = single ? seqNo : currentBatch.GetSeqNo(0);
+        // A replacement receiver may accept the original message. Split the
+        // rejected batch, but retry each record intact before compacting it.
+        // An inferred limit must never cause an ordinary record to be skipped.
+        const bool retry = firstSeqNo == ReceiveLimit.RetrySeqNo
+            && (!single || (deferred && ReceiveLimit.Repeated));
+        SerializedRequestLimit = retry ? ReceiveLimit.RetryBytes : ReceiveLimit.Bytes;
+        const bool exceedsWireLimit = newSerializedRequestSize > SerializedRequestLimit;
         // Flush a non-empty batch before considering a shorter representation.
-        if (newPayloadSize > RequestPayloadLimitBytes || (exceedsWireLimit && (!deferred || Target.GetDataBatch().SeqNoSize()))) {
+        if (newPayloadSize > RequestPayloadLimitBytes || (exceedsWireLimit && (!deferred || !single))) {
             CountersInvalid = true;
             return {true, newPayloadSize, newSerializedRequestSize};
         }
@@ -941,7 +951,7 @@ namespace NUnifiedAgent::NPrivate {
             }
 
             const auto addResult = requestBuilder.TryAddMessage(queueItem, *AckSeqNo + i + 1);
-            const size_t serializedLimitToLog = ReceiveLimit.Bytes;
+            const size_t serializedLimitToLog = requestBuilder.GetSerializedRequestLimit();
             if (addResult.LimitExceeded && target.GetDataBatch().SeqNoSize() == 0) {
                 if (addResult.FormatError) {
                     YLOG_ERROR_T("message formatting failed [{}], dropping it", addResult.FormatError);
@@ -1054,7 +1064,7 @@ namespace NUnifiedAgent::NPrivate {
             protocolVersion.Defined() ? ToString(*protocolVersion) : TString("legacy"));
     }
 
-    void TClientSession::TReceiveLimit::ObserveRejection(const grpc::Status& status) {
+    void TClientSession::TReceiveLimit::ObserveRejection(const grpc::Status& status, ui64 firstSeqNo) {
         if (status.error_code() != grpc::StatusCode::RESOURCE_EXHAUSTED) {
             return;
         }
@@ -1074,7 +1084,9 @@ namespace NUnifiedAgent::NPrivate {
         if (detail.ChopSuffix(")") && detail.TrySplit(" vs. ", actual, maximum)
                 && TryFromString(actual, sent) && TryFromString(maximum, limit)
                 && limit && limit < sent && limit < Bytes) {
-            Bytes = limit;
+            Repeated = firstSeqNo == RetrySeqNo;
+            RetrySeqNo = firstSeqNo;
+            RetryBytes = limit;
         }
     }
 
@@ -1082,7 +1094,7 @@ namespace NUnifiedAgent::NPrivate {
         Y_ABORT_UNLESS(!Closed);
         Y_ABORT_UNLESS(ActiveGrpcCall);
         if (ActiveGrpcCall->Initialized() && GrpcInflightMessages) {
-            ReceiveLimit.ObserveRejection(finishStatus);
+            ReceiveLimit.ObserveRejection(finishStatus, *AckSeqNo + 1);
         }
         ActiveGrpcCall = nullptr;
         if (!finishStatus.ok() && finishStatus.error_code() == grpc::StatusCode::ALREADY_EXISTS) {

@@ -190,14 +190,17 @@ namespace NUnifiedAgent::NPrivate {
 
         struct TReceiveLimit {
             size_t Bytes = Max<size_t>();
+            size_t RetryBytes = Max<size_t>();
+            ui64 RetrySeqNo = 0;
+            bool Repeated = false;
 
             void Update(TFMaybe<size_t> value) {
                 if (value.Defined()) {
-                    Bytes = *value;
+                    *this = {.Bytes = *value};
                 }
             }
 
-            void ObserveRejection(const grpc::Status& status);
+            void ObserveRejection(const grpc::Status& status, ui64 firstSeqNo);
         };
 
         class TRequestBuilder {
@@ -213,6 +216,10 @@ namespace NUnifiedAgent::NPrivate {
 
             inline size_t GetSerializedRequestSize() const {
                 return SerializedRequestSize;
+            }
+
+            inline size_t GetSerializedRequestLimit() const {
+                return SerializedRequestLimit;
             }
 
             inline size_t GetRequestPayloadSize() const {
@@ -243,6 +250,7 @@ namespace NUnifiedAgent::NPrivate {
             size_t RequestPayloadLimitBytes;
             size_t SerializedRequestSize;
             TReceiveLimit ReceiveLimit;
+            size_t SerializedRequestLimit;
             bool CountersInvalid;
         };
 

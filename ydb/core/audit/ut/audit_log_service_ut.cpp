@@ -677,7 +677,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
     Y_UNIT_TEST_TWIN(LoggingLoginFitsEscapedPrefixesExactly, WithEnvelope) {
         NKikimrConfig::TAppConfig config;
         if (WithEnvelope) {
-            config.MutableAuditConfig()->MutableUnifiedAgentBackend()->SetLogJsonEnvelope(R"({"message":"%message%"})");
+            config.MutableAuditConfig()->MutableUnifiedAgentBackend()->SetLogJsonEnvelope(
+                R"({"type":"audit","messages":["\"[%message%]\"\n"]})");
         }
         for (auto format : {NKikimrConfig::TAuditConfig::TXT, NKikimrConfig::TAuditConfig::JSON,
                             NKikimrConfig::TAuditConfig::JSON_LOG_COMPATIBLE}) {

@@ -3,6 +3,7 @@
 #include <ydb/core/protos/replication.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/charset/utf8.h>
 #include <util/generic/size_literals.h>
 
 namespace NKikimr::NReplication::NController {
@@ -326,17 +327,21 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.RebootController();
         check();
 
-        // The warning is capped like any target issue.
+        // The warning is capped like any target issue, without splitting a multibyte character.
+        const TStringBuf prefix = "Worker stopped, waiting for a schema sync round: ";
+        const TString held = TString(2_KB - 4 - prefix.size(), 'x') + "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC";
         env.LocalQuery(Sprintf(R"((
             (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '1))))
             (return (AsList (UpdateRow 'Targets key '('('HeldError (Utf8 '"%s"))))))
-        ))", env.GetReplicationId(), TString(3_KB, 'x').c_str()));
+        ))", env.GetReplicationId(), held.c_str()));
         env.RebootController();
         const auto desc = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(desc.GetTargets(0).IssuesSize(), 1);
         const TString message = desc.GetTargets(0).GetIssues(0).message();
-        UNIT_ASSERT_VALUES_EQUAL(message.size(), 2_KB);
+        UNIT_ASSERT_LE(message.size(), 2_KB);
+        UNIT_ASSERT_GT(message.size(), 2_KB - 4);
+        UNIT_ASSERT_C(IsUtf(message), message);
         UNIT_ASSERT(message.StartsWith("Worker stopped, waiting for a schema sync round: x"));
         UNIT_ASSERT(message.EndsWith("x..."));
     }

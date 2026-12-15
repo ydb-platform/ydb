@@ -99,6 +99,10 @@ public:
 
     // The number of DDisks that have a registry of pending flush Syncs.
     [[nodiscard]] size_t GetFlushTransportRegistryCountDebugOnly() const;
+    // Checks that the flush and erase queues, the registry of pending flush
+    // Syncs, the flush bits of the records and the range syncs agree. Returns
+    // a description of the first disagreement, or an empty string.
+    [[nodiscard]] TString CheckInvariantsDebugOnly() const;
     // Returns the first "fresh" range to be synced with data from another
     // replicas. Nullopt means that the disk is completely full of data. And you
     // can read it from anywhere.

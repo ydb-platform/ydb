@@ -2299,6 +2299,80 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         }
     }
 
+    // The dirty map has a record queued for erase, fewer than a batch. A config
+    // change is persisted, and nothing else happens in the vchunk. The erase
+    // must still be sent.
+    Y_UNIT_TEST_F(ShouldEraseQueuedRecordAfterConfigPersisted, TBaseFixture)
+    {
+        Init();
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            3,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        const auto executor = DirectBlockGroup->GetExecutor();
+        DrainExecutor(executor);
+
+        RunOnExecutor(
+            executor,
+            [&]() -> bool
+            {
+                auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
+                const auto range = TBlockRange16::WithLength(10, 10);
+                const auto hosts = THostMask::MakeAll(3);
+
+                dirtyMap.RegisterInflightWrite(MakeKey(100), range);
+                dirtyMap.WriteFinished(
+                    MakeKey(100),
+                    range,
+                    MakeAnsweredHosts(hosts, hosts));
+                const auto flushHints = dirtyMap.MakeFlushHint(1);
+                for (const auto& [route, hint]: flushHints.GetAllHints()) {
+                    dirtyMap.FlushFinished(
+                        route,
+                        MakePBufferKeys(hint.Segments),
+                        {});
+                }
+                UNIT_ASSERT(dirtyMap.NeedErase());
+
+                vchunk->SetHostState(3, EHostState::TemporaryOffline);
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+
+        for (int i = 0; i < 4; ++i) {
+            ReplyUpdateRequests();
+            ReplyUpdateDirtyMapStateRequests();
+            DrainExecutor(executor);
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            DrainExecutor(executor);
+        }
+        UNIT_ASSERT(!AccessConfig(*vchunk).GetEnabledDDisks().Get(3));
+        UNIT_ASSERT(WaitEraseRequests(1, TDuration::Seconds(1)));
+
+        for (int i = 0; i < 10; ++i) {
+            {
+                auto guard = TGuard(PromisesGuard);
+                if (ErasePromises.empty()) {
+                    break;
+                }
+            }
+            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+            DrainExecutor(executor);
+        }
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+    }
+
     // A flush to a host is pending when the host goes offline. The Sync
     // completes while the host is offline, and the cleanup timer finds
     // nothing to flush. When the host is online again, the record is flushed

@@ -1409,6 +1409,76 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetErasePendingCount());
     }
 
+    Y_UNIT_TEST(ShouldNotFlushNewerRecordToDDiskWithOrphanedFlush)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        vchunkConfig.PromoteHost(3);
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+        dirtyMap->SetReadablePrefixDebugOnly(3, DefaultBlockSize * 1024);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto keyA = MakeKey(10);
+        const auto keyB = MakeKey(20);
+        dirtyMap->RegisterInflightWrite(keyA, range);
+        dirtyMap->WriteFinished(
+            keyA,
+            range,
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+
+        // The flush of A to DDisk 0 stays pending, the others confirm.
+        auto hintA = dirtyMap->MakeFlushHint(1);
+        THostRoute route0;
+        for (const auto& [route, flushHint]: hintA.GetAllHints()) {
+            if (route.DestinationHostIndex == 0) {
+                route0 = route;
+            } else {
+                dirtyMap->FlushFinished(
+                    route,
+                    MakePBufferKeys(flushHint.Segments),
+                    {});
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(0, route0.DestinationHostIndex);
+
+        // Host 0 is disabled, so A is flushed to the remaining quorum and no
+        // longer holds back newer overlapping records. Then host 0 is
+        // enabled again.
+        vchunkConfig.DisableHost(0);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        vchunkConfig.EnableHost(0);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetErasePendingCount());
+
+        // B is flushed to every desired DDisk but DDisk 0, where the Sync of
+        // A is still pending.
+        dirtyMap->RegisterInflightWrite(keyB, range);
+        dirtyMap->WriteFinished(
+            keyB,
+            range,
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        auto hintB = dirtyMap->MakeFlushHint(1);
+        THostMask destinations;
+        for (const auto& [route, flushHint]: hintB.GetAllHints()) {
+            destinations.Set(route.DestinationHostIndex);
+            UNIT_ASSERT_VALUES_EQUAL(
+                keyB.Print(),
+                MakePBufferKeys(flushHint.Segments).at(0).Print());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            THostMask::MakeAll(4).Exclude(THostMask::MakeOne(0)).Print(),
+            destinations.Print());
+
+        // Once the Sync of A completes, B is flushed to DDisk 0 too.
+        dirtyMap->FlushFinished(route0, {keyA}, {});
+        auto retryB = dirtyMap->MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(1, retryB.GetAllHints().size());
+        const auto& [retryRoute, retryHint] = *retryB.GetAllHints().begin();
+        UNIT_ASSERT_VALUES_EQUAL(0, retryRoute.DestinationHostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(
+            keyB.Print(),
+            MakePBufferKeys(retryHint.Segments).at(0).Print());
+    }
+
     Y_UNIT_TEST(ShouldStartRangeSyncAfterPendingFlushToReenabledHost)
     {
         auto vchunkConfig = MakeTestVChunkConfig();

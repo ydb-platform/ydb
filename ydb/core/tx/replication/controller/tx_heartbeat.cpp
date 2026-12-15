@@ -86,6 +86,10 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
     }
 
     const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
+    if (earliest && IsWriteTxBeforeSchemaChange(earliest->WriteTxId)) {
+        return false;
+    }
+
     const bool mayBeProposed = earliest && MayBeProposedBeforeRestart(*earliest);
     return !mayBeProposed || AnyOf(targets, [&](const auto* target) {
         return AllOf(target->GetWorkers(), [&](ui64 workerId) {
@@ -96,7 +100,9 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
 
 bool TController::ShouldJoinFirstWriteTx(const TReplication& replication) const {
     const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
-    if (!earliest || !IsBeforeFirstInitialScanCommit(replication) || MayBeProposedBeforeRestart(*earliest)) {
+    if (!earliest || !IsBeforeFirstInitialScanCommit(replication) || MayBeProposedBeforeRestart(*earliest)
+        || IsWriteTxBeforeSchemaChange(earliest->WriteTxId))
+    {
         return false;
     }
 
@@ -120,6 +126,13 @@ bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
 bool TController::HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const {
     return AnyOf(GlobalWriteTxs.GetAssignedTxIds(), [&barrier](const auto& assigned) {
         return ::Find(barrier.WriteTxIdsBeforeSchemaChange, assigned.second) != barrier.WriteTxIdsBeforeSchemaChange.end();
+    });
+}
+
+bool TController::IsWriteTxBeforeSchemaChange(ui64 writeTxId) const {
+    return AnyOf(SchemaBarriers, [writeTxId](const auto& item) {
+        const auto& writeTxIds = item.second.WriteTxIdsBeforeSchemaChange;
+        return ::Find(writeTxIds, writeTxId) != writeTxIds.end();
     });
 }
 

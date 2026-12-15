@@ -582,14 +582,22 @@ void TBlocksDirtyMap::ClearRangeSyncs(THostIndex host)
         [&](TInflightDDiskSyncMap::TFindItem& item)
         {
             if (item.Value.DestinationHost == host) {
-                item.Value.SyncStartTrigger.TrySetValue();
                 syncIds.push_back(item.Key);
             }
 
             return TInflightDDiskSyncMap::EEnumerateContinuation::Continue;
         });
+
+    // The triggers are set after the range syncs are removed: a range sync
+    // may end as soon as it starts.
+    TVector<NThreading::TPromise<void>> triggers;
     for (ui64 syncId: syncIds) {
-        InflightDDiskSyncMap.RemoveRange(syncId);
+        auto sync = InflightDDiskSyncMap.ExtractRange(syncId);
+        Y_ABORT_UNLESS(sync);
+        triggers.push_back(sync->Value.SyncStartTrigger);
+    }
+    for (auto& trigger: triggers) {
+        trigger.TrySetValue();
     }
 }
 

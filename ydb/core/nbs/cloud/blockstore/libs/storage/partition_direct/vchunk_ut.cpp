@@ -2249,6 +2249,12 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         flush();
         completeCalls(ddisks.GetPendingCalls(keyB.Lsn));
 
+        // The PBuffer record of A is kept while its Sync is pending.
+        {
+            auto guard = TGuard(PromisesGuard);
+            UNIT_ASSERT_VALUES_EQUAL(0, ErasePromises.size());
+        }
+
         // The original request of A finally completes. Then the remaining
         // flushes, if any are withheld, run to the end.
         completeCalls({lateCall});

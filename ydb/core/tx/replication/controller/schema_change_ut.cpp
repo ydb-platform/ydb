@@ -7046,6 +7046,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT_C(release, "DROP INDEX barrier did not release the worker: "
             << DescribeReplication(env, env.Info)->Get()->Record.GetState().DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), env.Base);
         CompleteSchemaChange(env, env.Info.ControllerId, env.Base, dropIndex);
         SendHeartbeat(env, env.Info.ControllerId, env.Base, TRowVersion(500, 0));
         env.StopWorker(env.Base);

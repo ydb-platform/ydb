@@ -254,6 +254,22 @@ class TestSimulator(unittest.TestCase):
             ("state", r"ok default:\d+:1000:200 p1:\d+:800:0"),
         ])
 
+    def test_default_pool_query_without_prior_pool_command(self):
+        self.check_transcript([
+            ("limits 4 1000", "ok"),
+            ("query 2 missing 80", "error .*Pool not configured.*"),
+            ("query 1 default 80 300", "ok"),
+            ("avail 1", "800"),
+            ("mem 1 200 0", "ok"),
+            ("task 10 1", "ok"),
+            ("update", "ok"),
+            ("start 10", "ok"),
+            ("state_full", r"ok root:1000:200:300:200 default:1:1000:1000:-1:200:300"),
+            ("qstate", r"ok 1:default:1000:-1:200:300:600"),
+            ("stop 10", "ok"),
+            ("query_end 1", "ok"),
+        ])
+
     def test_query_end_releases_memory(self):
         self.check_transcript(
             [

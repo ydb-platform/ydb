@@ -139,32 +139,9 @@ def test_udf_store_feature_flag(enable_udf_store):
         assert table_appeared == enable_udf_store
         assert not _wait_for_condition(
             lambda: _kv_volume_exists(grpc_endpoint, database),
-<<<<<<< HEAD
-            timeout_seconds=timeout,
-            description="KV volume (enable_udf_store=%s)" % enable_udf_store,
-        )
-
-        if enable_udf_store:
-            assert table_appeared, (
-                "UDF metadata table `%s` was NOT created within %ds when udf_store_config.enabled=true"
-                % (UDF_TABLE_MODULES_PATH, _SETTLE_TIMEOUT)
-            )
-            assert kv_appeared, (
-                "KV volume `%s` was NOT created within %ds when udf_store_config.enabled=true"
-                % (UDF_KV_BINARIES_PATH, _SETTLE_TIMEOUT)
-            )
-        else:
-            assert not table_appeared, (
-                "UDF metadata table `%s` appeared even though udf_store_config is disabled" % UDF_TABLE_MODULES_PATH
-            )
-            assert not kv_appeared, (
-                "KV volume `%s` appeared even though udf_store_config is disabled" % UDF_KV_BINARIES_PATH
-            )
-=======
             timeout_seconds=_ABSENT_TIMEOUT,
             description="unexpected native KV volume",
         ), f"KV volume {UDF_KV_BINARIES_PATH} appeared with native UDFs disabled"
->>>>>>> db11962c6dc (Create the UDF Store KV volume only when native UDFs are enabled (#63199))
     finally:
         cluster.remove_database(database)
         cluster.unregister_and_stop_slots(db_nodes)
@@ -1168,19 +1145,9 @@ def test_using_wasm_udf(source_size):
         if source_size:
             wasm_file_path = _pad_wat(wasm_file_path, source_size)
 
-<<<<<<< HEAD
-        assert _wait_for_condition(
-            lambda: _kv_volume_exists(endpoint, database),
-            timeout_seconds=60,
-            description="KV volume creation at startup",
-        )
-
         udf_name = _run_upload_udf(
             endpoint, database, wasm_file_path, udf_type="WASM", manifest_path=manifest_path
         )
-=======
-        udf_name = _run_upload_udf(endpoint, database, wasm_file_path, udf_type="WASM", manifest_path=manifest_path)
->>>>>>> db11962c6dc (Create the UDF Store KV volume only when native UDFs are enabled (#63199))
 
         def _wasm_compile_ready():
             return _module_compile_ready(endpoint, database, udf_name)

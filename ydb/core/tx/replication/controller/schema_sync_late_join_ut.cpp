@@ -271,6 +271,33 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), "[]");
     }
 
+    // The walks that see the source drop skip the row while its stream drop waits: the end of the cleanup forgets it.
+    Y_UNIT_TEST(BlockedJoinIsForgottenWhenSourceIsDroppedDuringCleanup) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+
+        const auto dropped = TInstant::Now();
+        env.Exec(env.Source, "DROP TABLE `/Root/src/late`;");
+        env.WaitFor([&] { return env.WalkedAfter(dropped); }, "walk after the source drop");
+        env.WaitRound();
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 0; }, "stream drop of the dropped source");
+        // Well within the 30 s backoff of the blocked join and the 600 s walk interval.
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetObjectCount() == 0; },
+            "catalog row gone with the source", TDuration::Seconds(10));
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+    }
+
     struct TInjectedTarget {
         TReplication::ETargetKind Kind;
         TString SrcPath;

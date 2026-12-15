@@ -60,7 +60,7 @@ def s1_growth_beyond_initial_demand(lib: Path, update_us: int) -> ScenarioMetric
             )
 
         sim.schedule(1 * SEC, arrive_q2)
-        sim.run(3500 * MS)
+        sim.run(4500 * MS)
 
         q1_min_share = min(
             (int(s.queries[1]["query_share"]) for s in sim.samples if 1 in s.queries and 2 in s.queries),
@@ -165,7 +165,7 @@ def s4_default_pool_interference(lib: Path, update_us: int) -> ScenarioMetrics:
         sim.schedule(1600 * MS, b2.start)
         sim.schedule(2600 * MS, b3.start)
 
-        sim.run(3800 * MS)
+        sim.run(4800 * MS)
         return sim.summarize(
             "S4_default_pool_interference",
             "Named pool (Noble v2 + Transport) under 350-400M default-pool bursts",
@@ -264,7 +264,7 @@ def s7_irreversible_spiller_noise(lib: Path, update_us: int) -> ScenarioMetrics:
         sim.schedule(0, q_grace.start)
         sim.schedule(800 * MS, noise.start)
 
-        sim.run(3500 * MS)
+        sim.run(4500 * MS)
         return sim.summarize(
             "S7_irreversible_spiller_noise",
             "GraceJoin (320M) hit by 250ms 550M neighbor spike -> irreversible spill?",
@@ -311,7 +311,7 @@ def s8_limit_shrink(lib: Path, update_us: int) -> ScenarioMetrics:
             sim.watch_convergence(lambda s: s.root["usage"] <= 600 * MiB)
 
         sim.schedule(1000 * MS, shrink_limit)
-        sim.run(3500 * MS)
+        sim.run(5000 * MS)
         return sim.summarize(
             "S8_limit_shrink",
             "TotalMemoryLimit shrinks 1000M -> 600M at t=1s with 4 mixed classes",
@@ -411,7 +411,7 @@ def format_ooms(oom_by_class: dict[str, tuple[int, int]]) -> str:
 def print_table(results: list[ScenarioMetrics]) -> None:
     header = (
         f"{'Scenario':<34} | {'OOM (by class)':<18} | {'Spills (Prem/Tot)':<19} | "
-        f"{'PremMiB':>7} | {'Irrev':>5} | {'ConvMs':>7} | {'Jain':>5} | {'Util':>5} | {'Calls':>5}"
+        f"{'PremMiB':>7} | {'Irrev':>5} | {'ConvMs':>7} | {'Jain':>5} | {'Util':>5} | {'AvgMs':>6} | {'TO':>2} | {'Calls':>5}"
     )
     print(header)
     print("-" * len(header))
@@ -422,7 +422,8 @@ def print_table(results: list[ScenarioMetrics]) -> None:
         print(
             f"{r.name:<34} | {format_ooms(r.oom_by_class):<18} | {spills:<19} | "
             f"{prem_mib:>7.0f} | {r.irreversible_spills:>5} | {conv:>7} | "
-            f"{r.fairness_index:>5.2f} | {r.avg_utilization:>5.2f} | {r.scheduler_calls:>5}"
+            f"{r.fairness_index:>5.2f} | {r.avg_utilization:>5.2f} | "
+            f"{r.avg_completion_ms:>6.0f} | {r.timed_out_queries:>2} | {r.scheduler_calls:>5}"
         )
         if r.extra:
             extras = ", ".join(f"{k}={v}" for k, v in r.extra.items())
@@ -445,6 +446,8 @@ def to_json_dict(results: list[ScenarioMetrics]) -> list[dict[str, object]]:
             "fairness_index": round(r.fairness_index, 4),
             "avg_utilization": round(r.avg_utilization, 4),
             "peak_utilization": round(r.peak_utilization, 4),
+            "avg_completion_ms": round(r.avg_completion_ms, 2),
+            "timed_out_queries": r.timed_out_queries,
             "scheduler_calls": r.scheduler_calls,
             "extra": r.extra,
         })

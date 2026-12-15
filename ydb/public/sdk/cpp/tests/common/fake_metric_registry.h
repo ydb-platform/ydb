@@ -73,19 +73,29 @@ private:
 
 class TFakeHistogram : public NMetrics::IHistogram {
 public:
+    explicit TFakeHistogram(std::shared_ptr<TFakeMetricUpdates> updates)
+        : Updates_(std::move(updates))
+    {}
+
     void Record(double value) override {
-        std::lock_guard lock(Mutex_);
-        Values_.push_back(value);
-        ++RecordCalls_;
+        {
+            std::lock_guard lock(Mutex_);
+            Values_.push_back(value);
+            ++RecordCalls_;
+        }
+        Updates_->Notify();
     }
 
     void RecordMany(const std::vector<double>& values) override {
         if (values.empty()) {
             return;
         }
-        std::lock_guard lock(Mutex_);
-        Values_.insert(Values_.end(), values.begin(), values.end());
-        ++RecordManyCalls_;
+        {
+            std::lock_guard lock(Mutex_);
+            Values_.insert(Values_.end(), values.begin(), values.end());
+            ++RecordManyCalls_;
+        }
+        Updates_->Notify();
     }
 
     std::vector<double> GetValues() const {
@@ -109,6 +119,7 @@ public:
     }
 
 private:
+    const std::shared_ptr<TFakeMetricUpdates> Updates_;
     mutable std::mutex Mutex_;
     std::vector<double> Values_;
     std::uint64_t RecordCalls_ = 0;
@@ -182,7 +193,7 @@ public:
         if (it != Histograms_.end()) {
             return it->second;
         }
-        auto histogram = std::make_shared<TFakeHistogram>();
+        auto histogram = std::make_shared<TFakeHistogram>(Updates_);
         Histograms_[key] = histogram;
         return histogram;
     }

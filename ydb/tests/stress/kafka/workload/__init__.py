@@ -158,7 +158,7 @@ class Workload(unittest.TestCase):
         self.num_workers = num_workers
         self.duration = duration
         self.source_writer = source_writer
-        self.topic_cleanup = ExitStack()
+        self.topic_names = []
         self.tmp_dirs = []
         self.archive_path = "https://storage.yandexcloud.net/ydb-ci/kafka/jdk-linux-x86_64.yandex.tgz"
         self.jar_path = "https://storage.yandexcloud.net/ydb-ci/kafka/e2e-kafka-api-tests-1.0-with-parameter-choice.jar"
@@ -247,8 +247,7 @@ class Workload(unittest.TestCase):
             for i, parameters in enumerate(testOptions):
                 use_transactions, use_idempotence, _ = parameters
                 targetTopicName = target_topic_names[i]
-                # Workers may auto-create the changelog after startup and then exit before processing any data.
-                self.topic_cleanup.callback(self._drop_changelog, stream_consumers[i])
+                self.topic_names.append(f"{stream_consumers[i]}-state-store-changelog")
                 for j in range(self.num_workers):
                     label = (
                         f"target={targetTopicName}, worker={j}, "
@@ -810,12 +809,20 @@ class Workload(unittest.TestCase):
             consumers=consumers,
             min_active_partitions=SOURCE_TOPIC_PARTITIONS,
         )
-        self.topic_cleanup.callback(self.driver.topic_client.drop_topic, topic)
+        self.topic_names.append(topic)
         self.wait_topic_ready(topic, SOURCE_TOPIC_PARTITIONS)
 
-    def _drop_changelog(self, application_id):
+    def drop_topics(self):
+        errors = []
         with ydb.QuerySessionPool(self.driver) as pool:
-            pool.execute_with_retries(f"DROP TOPIC IF EXISTS `{application_id}-state-store-changelog`;")
+            for topic in reversed(self.topic_names):
+                identifier = topic.replace("\\", "\\\\").replace("`", "``")
+                try:
+                    pool.execute_with_retries(f"DROP TOPIC IF EXISTS `{identifier}`;")
+                except ydb.Error as error:
+                    errors.append(f"{topic}: {error}")
+        if errors:
+            raise RuntimeError("Failed to drop Kafka topics: " + "; ".join(errors))
 
     def wait_topic_ready(self, topic: str, min_partitions: int, timeout=30):
         deadline = time.time() + timeout
@@ -834,10 +841,7 @@ class Workload(unittest.TestCase):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        try:
-            if exc_type is None:
-                self.topic_cleanup.close()
-        finally:
+        if self.driver is not None:
             self.driver.stop()
-            for tmp_dir in self.tmp_dirs:
-                shutil.rmtree(tmp_dir)
+        for tmp_dir in self.tmp_dirs:
+            shutil.rmtree(tmp_dir)

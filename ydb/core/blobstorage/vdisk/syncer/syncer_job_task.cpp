@@ -246,12 +246,13 @@ namespace NKikimr {
         }
 
         void TSyncerJobTask::ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied) {
-            if (Current.ReportedGeneration != VDiskId.GroupGeneration && reply.HasGenerationStartLsn()
+            if (Current.ReportedGeneration != VDiskId.GroupGeneration
                     && Ctx->SyncerCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
                     && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)
                     && VDiskIDFromVDiskID(reply.GetVDiskID()) == VDiskId
                     && SyncStateFromSyncState(reply.GetNewSyncState()).Guid == applied.Guid
-                    && applied.SyncedLsn >= reply.GetGenerationStartLsn()) {
+                    // Legacy peers do not advertise a SyncLog boundary during a rolling upgrade.
+                    && (!reply.HasGenerationStartLsn() || applied.SyncedLsn >= reply.GetGenerationStartLsn())) {
                 Current.ReportedGeneration = VDiskId.GroupGeneration;
                 TActivationContext::AsActorContext().Send(Ctx->SyncerCtx->SkeletonId, new TEvPeerSyncedForGeneration(VDiskId));
             }

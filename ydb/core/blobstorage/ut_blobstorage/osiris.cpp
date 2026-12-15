@@ -828,6 +828,54 @@ Y_UNIT_TEST_SUITE(Osiris) {
         env.Runtime->FilterFunction = {};
     }
 
+    Y_UNIT_TEST(Mirror3dcIntactRestartWithLegacyPeers) {
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        auto info = env.GetGroupInfo(env.GetGroups().front());
+        ui32 order = info->GetActorId(0).NodeId() == env.Settings.ControllerNodeId ? 1 : 0;
+        auto service = info->GetActorId(order);
+        auto node = service.NodeId();
+        auto replicated = [&] {
+            auto edge = env.Runtime->AllocateEdgeActor(node);
+            env.Runtime->Send(new IEventHandle(service, edge, new TEvBlobStorage::TEvVStatus(info->GetVDiskId(order))), node);
+            auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
+            auto& record = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            return record.GetReplicated() && record.GetDurabilityReplicated();
+        };
+        UNIT_ASSERT(replicated());
+        // The first upgraded VDisk only receives replies from peers without the new field.
+        ui32 legacyReplies = 0;
+        ui32 finished = 0;
+        ui32 osiris = 0;
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (dst == node) {
+                if (event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                    auto& record = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                    legacyReplies += record.HasGenerationStartLsn();
+                    record.ClearGenerationStartLsn();
+                } else if (event->GetTypeRewrite() == TEvBlobStorage::EvReplDone && !event->Cookie) {
+                    ++finished;
+                } else if (event->GetTypeRewrite() == TEvBlobStorage::EvOsirisDone) {
+                    ++osiris;
+                }
+            }
+            return true;
+        };
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.StopNode(node);
+        env.StartNode(node);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_GT(legacyReplies, 0u);
+        UNIT_ASSERT_GT(osiris, 0u);
+        UNIT_ASSERT_GT(finished, 0u);
+        UNIT_ASSERT(replicated());
+    }
+
     Y_UNIT_TEST(Mirror3dcRepeatsRecoveryOnDurabilityChange) {
         using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
         TMirror3dcGroupState states;
@@ -866,10 +914,13 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 case TEvBlobStorage::EvVSyncResult: {
                     NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
                     TVDiskID peer = VDiskIDFromVDiskID(reply.GetVDiskID());
-                    if (withholdQuorum && peer.FailRealm == 1) {
-                        reply.ClearGenerationStartLsn();
-                    } else if (withholdQuorum && peer.FailDomain != 0) {
-                        reply.SetGenerationStartLsn(Max<ui64>());
+                    if (withholdQuorum) {
+                        // One legacy peer must not waive the LSN check for the other peers.
+                        if (peer.FailRealm == 1 && peer.FailDomain == 0) {
+                            reply.ClearGenerationStartLsn();
+                        } else {
+                            reply.SetGenerationStartLsn(Max<ui64>());
+                        }
                     }
                     break;
                 }

@@ -79,11 +79,16 @@ TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query, double elasticMem
     , ElasticMemoryPercent(std::clamp(elasticMemoryPercent, 0.0, 100.0))
 {
     Y_ENSURE(query);
-    FindRoot(query->GetParent());
+    auto* pool = query->GetParent();
+    FindRoot(pool);
+    if (dynamic_cast<const TDefaultPool*>(pool)) {
+        SkippedDatabase = pool->GetParent();
+    }
 }
 
 TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool, double elasticMemoryPercent)
     : Leaf(pool)
+    , SkippedDatabase(pool ? pool->GetParent() : nullptr)
     , ElasticMemoryPercent(std::clamp(elasticMemoryPercent, 0.0, 100.0))
 {
     Y_ENSURE(dynamic_cast<const TDefaultPool*>(pool.get()),
@@ -93,6 +98,11 @@ TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool, double elasticMemor
 
 TTreeElement* TSchedulableMemory::GetLeaf() const {
     return std::visit([](const auto& leaf) -> TTreeElement* { return leaf.get(); }, Leaf);
+}
+
+TTreeElement* TSchedulableMemory::NextParent(const TTreeElement* node) const {
+    TTreeElement* parent = node->GetParent();
+    return parent && parent == SkippedDatabase ? parent->GetParent() : parent;
 }
 
 bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
@@ -105,7 +115,7 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
 
     TTreeElement* leaf = GetLeaf();
     TTreeElement* failed = nullptr;
-    for (TTreeElement* node = leaf; node; node = node->GetParent()) {
+    for (TTreeElement* node = leaf; node; node = NextParent(node)) {
         if (!TryIncrease(node->MemoryUsage, bytes, GetElasticPart(node->MemoryFairShare, elasticPercent))) {
             failed = node;
             break;
@@ -113,7 +123,7 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     }
 
     if (failed) {
-        for (TTreeElement* node = leaf; node != failed; node = node->GetParent()) {
+        for (TTreeElement* node = leaf; node != failed; node = NextParent(node)) {
             node->MemoryUsage -= bytes;
         }
         return false;
@@ -123,7 +133,7 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
 }
 
 void TSchedulableMemory::IncreaseUsage(ui64 bytes) {
-    for (TTreeElement* parent = GetLeaf(); parent; parent = parent->GetParent()) {
+    for (TTreeElement* parent = GetLeaf(); parent; parent = NextParent(parent)) {
         parent->MemoryUsage += bytes;
     }
 }
@@ -151,7 +161,7 @@ void TSchedulableMemory::DecreaseDemand(ui64 bytes) {
 }
 
 void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
-    for (TTreeElement* parent = GetLeaf(); parent; parent = parent->GetParent()) {
+    for (TTreeElement* parent = GetLeaf(); parent; parent = NextParent(parent)) {
         [[maybe_unused]] const auto prevUsage = parent->MemoryUsage.fetch_sub(bytes);
         Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
     }
@@ -159,7 +169,7 @@ void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
 
 i64 TSchedulableMemory::GetAvailability() const {
     i64 availability = std::numeric_limits<i64>::max();
-    for (const TTreeElement* node = GetLeaf(); node; node = node->GetParent()) {
+    for (const TTreeElement* node = GetLeaf(); node; node = NextParent(node)) {
         availability = Min(availability, CalculateAvailability(
             node->MemoryUsage, GetElasticPart(node->MemoryFairShare, ElasticMemoryPercent)));
     }

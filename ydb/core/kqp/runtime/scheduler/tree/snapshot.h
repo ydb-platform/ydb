@@ -96,10 +96,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     class TDatabase : public TPool {
     public:
         explicit TDatabase(const NDynamic::TPoolPtr& origin, const NStatic::TPoolPtr& pool = {});
-
-    protected:
-        // NDynamic::TDatabase::MemoryUsage includes TDefaultPool, while snapshot MemoryFairShare is for named pools only.
-        void PublishMemoryFairShare() override {}
     };
 
     class TRoot : public TPool {

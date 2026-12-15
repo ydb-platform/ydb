@@ -377,15 +377,18 @@ int main(int argc, const char** argv) {
         }
 
         auto result = fakeMapper.RunReplay(std::move(queryJson));
+        if (fakeMapper.HasUdfLoadFailed()) {
+            Cerr << "One or more --udf-file failed to load" << Endl;
+            return EXIT_FAILURE;
+        }
+        if (!result) {
+            return EXIT_FAILURE;
+        }
 
         auto status = result.Get()->Status;
         TString failReason = fakeMapper.ResolveFailReason(status, result.Get()->Message);
         Cerr << failReason << Endl;
         Cerr << result.Get()->Message << Endl;
-        if (fakeMapper.HasUdfLoadFailed()) {
-            Cerr << "One or more --udf-file failed to load" << Endl;
-            return EXIT_FAILURE;
-        }
         return 0;
     }
 

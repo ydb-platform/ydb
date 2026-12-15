@@ -160,6 +160,20 @@ Y_UNIT_TEST_SUITE(TICStorageTransportRegistrationTest)
         }
     }
 
+    Y_UNIT_TEST(FailsConnectWhenNodeDisconnects)
+    {
+        TRegistrationFixture fixture;
+        fixture.Runtime.Send(
+            new IEventHandle(
+                fixture.Transport,
+                fixture.Peer,
+                new TEvInterconnect::TEvNodeDisconnected(1)),
+            1);
+        fixture.Runtime.Sim([&] { return !fixture.Future.HasValue(); });
+        UNIT_ASSERT(fixture.Future.GetValue().GetStatus() == TStatus::ERROR);
+        UNIT_ASSERT(!fixture.DisconnectFuture.HasValue());
+    }
+
     Y_UNIT_TEST(PropagatesRegistrationFailure)
     {
         TRegistrationFixture fixture;

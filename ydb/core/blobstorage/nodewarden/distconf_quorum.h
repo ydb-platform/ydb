@@ -4,11 +4,11 @@
 
 namespace NKikimr::NStorage {
 
+    bool HasSameConfigVoters(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs);
+
     bool HasNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TNodeIdentifier> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, TStringStream *out,
         bool allowConfigQuorum = false);
-
-    using TSuccessfulDisk = std::tuple<TNodeIdentifier, TString, std::optional<ui64>>;
 
     // Drives the disk quorum of the config counts: those of the nodes in the piles requiring config quorum (or in the
     // single pile given), by pile and datacenter. The quorum of the pile is a strict majority of its datacenters, each

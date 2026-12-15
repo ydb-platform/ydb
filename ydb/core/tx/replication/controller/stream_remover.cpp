@@ -289,23 +289,15 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_STREAM_REMOVER;
     }
 
-    explicit TStreamRemover(
-            const TActorId& parent,
-            const TActorId& proxy,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TString& srcPath,
-            const TString& streamName,
-            const TString& srcIdentity)
-        : Parent(parent)
-        , YdbProxy(proxy)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , SrcPath(srcPath)
-        , StreamName(streamName)
-        , SrcIdentity(srcIdentity)
+    explicit TStreamRemover(const TStreamRemoverSettings& settings)
+        : Parent(settings.Parent)
+        , YdbProxy(settings.Proxy)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , SrcPath(settings.SrcPath)
+        , StreamName(settings.StreamName)
+        , SrcIdentity(settings.SrcIdentity)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -362,14 +354,20 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
             : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
-    return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName(), srcIdentity);
+    return CreateStreamRemover({
+        .Parent = ctx.SelfID,
+        .Proxy = replication->GetYdbProxy(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Kind = target->GetKind(),
+        .SrcPath = srcPath,
+        .StreamName = target->GetStreamName(),
+        .SrcIdentity = srcIdentity,
+    });
 }
 
-IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
-        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName, const TString& srcIdentity)
-{
-    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName, srcIdentity);
+IActor* CreateStreamRemover(TStreamRemoverSettings s) {
+    return new TStreamRemover(s);
 }
 
 }

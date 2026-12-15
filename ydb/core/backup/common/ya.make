@@ -7,6 +7,7 @@ SRCS(
     fields_wrappers.cpp
     metadata.cpp
     omit_backup.cpp
+    secrets.cpp
 )
 
 PEERDIR(

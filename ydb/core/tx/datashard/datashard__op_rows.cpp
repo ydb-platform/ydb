@@ -2,6 +2,8 @@
 #include "datashard_direct_transaction.h"
 #include "datashard_txs.h"
 
+#include <ydb/core/base/statestorage.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
@@ -12,6 +14,7 @@ using namespace NTabletFlatExecutor;
 template <typename TEvRequest>
 class TTxDirectBase : public TTransactionBase<TDataShard> {
     TEvRequest Ev;
+    const std::optional<TIndexBuildUploadTarget> IndexBuildUploadTarget;
 
     TOperation::TPtr Op;
     TVector<EExecutionUnitKind> CompleteList;
@@ -19,9 +22,10 @@ class TTxDirectBase : public TTransactionBase<TDataShard> {
     bool KeyedOperation = false;
 
 public:
-    TTxDirectBase(TDataShard* ds, TEvRequest ev)
+    TTxDirectBase(TDataShard* ds, TEvRequest ev, std::optional<TIndexBuildUploadTarget> indexBuildUploadTarget = {})
         : TBase(ds, std::move(ev->TraceId))
         , Ev(ev)
+        , IndexBuildUploadTarget(indexBuildUploadTarget)
     {
     }
 
@@ -38,7 +42,11 @@ public:
 
         if (Ev) {
             const ui64 tieBreaker = Self->NextTieBreakerIndex++;
-            Op = new TDirectTransaction(ctx.Now(), tieBreaker, Ev);
+            if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest::TPtr>) {
+                Op = new TDirectTransaction(ctx.Now(), tieBreaker, Ev, IndexBuildUploadTarget);
+            } else {
+                Op = new TDirectTransaction(ctx.Now(), tieBreaker, Ev);
+            }
             KeyedOperation = Op->HasUserTableKeys();
             Op->BuildExecutionPlan(false);
             Self->Pipeline.GetExecutionUnit(Op->GetCurrentUnit()).AddOperation(Op);
@@ -113,6 +121,95 @@ class TDataShard::TTxUploadRows : public TTxDirectBase<TEvDataShard::TEvUploadRo
 public:
     using TTxDirectBase::TTxDirectBase;
     TTxType GetTxType() const override { return TXTYPE_UPLOAD_ROWS; }
+};
+
+class TDataShard::TCheckIndexBuildUpload : public TActorBootstrapped<TCheckIndexBuildUpload> {
+    const TActorId DataShard;
+    TEvDataShard::TEvUploadRowsRequest::TPtr Request;
+    const TIndexBuildUploadTarget Target;
+
+public:
+    TCheckIndexBuildUpload(TActorId dataShard, TEvDataShard::TEvUploadRowsRequest::TPtr request, TIndexBuildUploadTarget target)
+        : DataShard(dataShard)
+        , Request(std::move(request))
+        , Target(target)
+    {}
+
+    void Bootstrap() {
+        const auto& fence = Request->Get()->Record.GetFencedRows().GetFence();
+        Send(MakeStateStorageProxyID(), new TEvStateStorage::TEvLookup(fence.GetSchemeShardId(), 0),
+            IEventHandle::FlagTrackDelivery);
+        Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup);
+        Become(&TThis::StateWork);
+    }
+
+private:
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvStateStorage::TEvInfo, Handle);
+            cFunc(TEvents::TSystem::Undelivered, Retry);
+            cFunc(TEvents::TSystem::Wakeup, Retry);
+        }
+    }
+
+    void Handle(TEvStateStorage::TEvInfo::TPtr& ev) {
+        const auto& info = *ev->Get();
+        const auto& fence = Request->Get()->Record.GetFencedRows().GetFence();
+        if (info.Status != NKikimrProto::OK || info.CurrentGeneration < fence.GetGeneration()) {
+            Retry();
+        } else if (info.CurrentGeneration > fence.GetGeneration()) {
+            Finish(NKikimrTxDataShard::TError::BAD_ARGUMENT);
+        } else if (info.Locked || !info.CurrentLeader) {
+            Retry();
+        } else {
+            Finish(NKikimrTxDataShard::TError::OK);
+        }
+    }
+
+    void Retry() {
+        Finish(NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
+    }
+
+    void Finish(NKikimrTxDataShard::TError::EKind status) {
+        Send(DataShard, new TEvPrivate::TEvIndexBuildUploadChecked(std::move(Request), Target, status));
+        PassAway();
+    }
+};
+
+class TDataShard::TTxCheckIndexBuildUpload : public TTransactionBase<TDataShard> {
+    TEvDataShard::TEvUploadRowsRequest::TPtr Request;
+    TIndexBuildUploadTarget Target{};
+
+public:
+    TTxCheckIndexBuildUpload(TDataShard* self, TEvDataShard::TEvUploadRowsRequest::TPtr request)
+        : TBase(self)
+        , Request(std::move(request))
+    {}
+
+    TTxType GetTxType() const override { return TXTYPE_UPLOAD_ROWS; }
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        const auto& record = Request->Get()->Record;
+        const TTableId table(Self->GetPathOwnerId(), record.GetTableId());
+        const ui64 localTableId = Self->GetLocalTableId(table);
+        if (localTableId) {
+            const ui64 shadowTableId = Self->GetShadowTableId(table);
+            Target.TableId = record.GetWriteToTableShadow() && shadowTableId ? shadowTableId : localTableId;
+            Target.Head = txc.DB.Head(Target.TableId);
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (!Target.TableId) {
+            auto response = MakeHolder<TEvDataShard::TEvUploadRowsResponse>(Self->TabletID(), NKikimrTxDataShard::TError::SCHEME_ERROR);
+            response->Record.SetErrorDescription("Index build upload target is missing");
+            ctx.Send(Request->Sender, response.Release(), 0, Request->Cookie);
+            return;
+        }
+        ctx.Register(new TCheckIndexBuildUpload(Self->SelfId(), std::move(Request), Target));
+    }
 };
 
 class TDataShard::TTxEraseRows : public TTxDirectBase<TEvDataShard::TEvEraseRowsRequest::TPtr> {
@@ -303,7 +400,34 @@ void TDataShard::Handle(TEvDataShard::TEvUploadRowsRequest::TPtr& ev, const TAct
     }
 
     if (!MaybeReject<TEvDataShard::TEvUploadRowsResponse, true>(this, ev, ctx, "bulk upsert", TDataShard::ELogThrottlerType::UploadRows_Reject)) {
-        Executor()->Execute(new TTxUploadRows(this, ev), ctx);
+        if (ev->Get()->Record.HasFencedRows()) {
+            const auto& fence = ev->Get()->Record.GetFencedRows().GetFence();
+            if (fence.GetSchemeShardId() != GetCurrentSchemeShardId() || !fence.GetGeneration()) {
+                auto response = MakeHolder<TEvDataShard::TEvUploadRowsResponse>(TabletID(), NKikimrTxDataShard::TError::BAD_ARGUMENT);
+                response->Record.SetErrorDescription("Invalid fenced index build upload");
+                ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+                return;
+            }
+            Executor()->Execute(new TTxCheckIndexBuildUpload(this, ev), ctx);
+        } else {
+            Executor()->Execute(new TTxUploadRows(this, ev), ctx);
+        }
+    }
+}
+
+void TDataShard::Handle(TEvPrivate::TEvIndexBuildUploadChecked::TPtr& ev, const TActorContext& ctx) {
+    auto& result = *ev->Get();
+    if (result.Status != NKikimrTxDataShard::TError::OK) {
+        auto response = MakeHolder<TEvDataShard::TEvUploadRowsResponse>(TabletID(), result.Status);
+        response->Record.SetErrorDescription(result.Status == NKikimrTxDataShard::TError::BAD_ARGUMENT
+            ? "Stale index build upload" : "Cannot verify the index build upload generation");
+        ctx.Send(result.Request->Sender, response.Release(), 0, result.Request->Cookie);
+        return;
+    }
+
+    if (!MaybeReject<TEvDataShard::TEvUploadRowsResponse, true>(
+            this, result.Request, ctx, "bulk upsert", TDataShard::ELogThrottlerType::UploadRows_Reject)) {
+        Executor()->Execute(new TTxUploadRows(this, result.Request, result.Target), ctx);
     }
 }
 

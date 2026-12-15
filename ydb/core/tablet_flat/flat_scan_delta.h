@@ -106,7 +106,7 @@ namespace NTable {
             return EScan::Feed;
         }
 
-        EScan Feed(const TRow&, ui64) override
+        EScan Feed(const TRow&, ui64, ui32) override
         {
             /* Uncommitted deltas don't belong to any snapshot, ignore them */
             return EScan::Feed;

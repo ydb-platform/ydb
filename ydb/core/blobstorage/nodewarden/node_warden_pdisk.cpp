@@ -595,6 +595,11 @@ namespace NKikimr::NStorage {
             Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateDelete(pdiskId));
             const auto jt = PDiskByPath.find(it->second.Record.GetPath());
             Y_ABORT_UNLESS(jt != PDiskByPath.end() && jt->second.RunningPDiskId == it->first);
+            for (const auto& actor : it->second.ConfigVoteActors) {
+                if (actor) {
+                    Send(actor, new TEvents::TEvPoison);
+                }
+            }
             MetadataReadsInFlight.erase(jt->first);
             if (it->second.Temporary) { // it has already stopped
                 pending = std::move(jt->second.Pending);
@@ -1061,6 +1066,7 @@ namespace NKikimr::NStorage {
         std::unique_ptr<IEventHandle> Forward;
         std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> PendingRecord;
         bool ConfirmingAccepted = false;
+        bool VoteRetried = false;
 
     public:
         TPDiskMetadataInteractionActor(TPDiskKey pdiskKey, std::weak_ptr<TPDiskRecord::TLifetimeToken> pdiskLifetime,
@@ -1088,7 +1094,7 @@ namespace NKikimr::NStorage {
             Become(&TThis::StateFunc, TDuration::Seconds(30), new TEvents::TEvWakeup);
         }
 
-        void Handle(TEvents::TEvUndelivered::TPtr /*ev*/) {
+        void ForwardOriginalRequest() {
             Forward = std::move(OriginalEv);
             PassAway();
         }
@@ -1120,9 +1126,28 @@ namespace NKikimr::NStorage {
                 }
                 if (write.Vote) {
                     const auto& vote = *write.Vote;
-                    if (!ApplyConfigBallot(record, vote.Ballot, vote.Config ? &*vote.Config : nullptr)) {
+                    const bool existingPromise = !vote.Config && ConfigBallotOrder(record.GetPromisedBallot()) == ConfigBallotOrder(vote.Ballot);
+                    const bool existingCommit = vote.Commit && vote.Config &&
+                        (TStorageConfigMeta(record.GetCommittedStorageConfig()) == TStorageConfigMeta(*vote.Config) ||
+                            (!record.GetCommitPendingFingerprint().empty() &&
+                                TStorageConfigMeta(record.GetProposedStorageConfig()) == TStorageConfigMeta(*vote.Config)));
+                    if (!ApplyConfigBallot(record, vote.Ballot, vote.Config.get(), vote.Commit, vote.VotingCluster)) {
+                        return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true,
+                            ECheckpointRetry::Uncertain, GetHigherPromisedRound(record, vote.Ballot));
+                    }
+                    if (existingPromise || existingCommit) {
+                        PendingRecord.emplace(std::move(record));
+                        return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::OK, false,
+                            ECheckpointRetry::Uncertain, existingPromise ? vote.Ballot.GetRound() : 0);
+                    }
+                } else if (!HasConfigBallot(record) && (IsVotingConfig(write.Record.GetCommittedStorageConfig())
+                        || IsVotingConfig(write.Record.GetProposedStorageConfig()))) {
+                    if (!CanPersistVotingConfig(record, write.Record, write.IsCheckpoint)) {
                         return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
                     }
+                    record = write.Record;
+                } else if (HasConfigBallot(record) && !write.IsCheckpoint) {
+                    return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
                 } else {
                     Y_ABORT_UNLESS(write.IsCheckpoint);
                     const auto& published = write.Record.GetCommittedStorageConfig();
@@ -1157,6 +1182,11 @@ namespace NKikimr::NStorage {
                 {"outcome", msg->Outcome},
                 {"PDiskGuid", msg->PDiskGuid});
             const auto& write = *OriginalEv->Get<TEvNodeWardenWriteMetadata>();
+            if (msg->ConditionFailed && write.Vote && !std::exchange(VoteRetried, true)) {
+                PendingRecord.reset();
+                Send(PDiskActorId, new NPDisk::TEvReadMetadata, IEventHandle::FlagTrackDelivery);
+                return;
+            }
             if (msg->ConditionFailed && write.IsCheckpoint && !PendingRecord) {
                 Send(PDiskActorId, new NPDisk::TEvReadMetadata, IEventHandle::FlagTrackDelivery);
                 return;
@@ -1192,12 +1222,14 @@ namespace NKikimr::NStorage {
         }
 
         void ReplyWrite(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome, bool rejected = false,
-                ECheckpointRetry retry = ECheckpointRetry::Uncertain) {
+                ECheckpointRetry retry = ECheckpointRetry::Uncertain, ui64 higherRound = 0) {
             if (outcome != NPDisk::EPDiskMetadataOutcome::OK) {
                 PendingRecord.reset();
             }
-            auto result = std::make_unique<TEvNodeWardenWriteMetadataResult>(guid, outcome, rejected, std::move(PendingRecord));
+            const auto& request = *OriginalEv->Get<TEvNodeWardenWriteMetadata>();
+            auto result = std::make_unique<TEvNodeWardenWriteMetadataResult>(request, guid, outcome, rejected, std::move(PendingRecord));
             result->CheckpointRetry = retry;
+            result->HigherRound = higherRound;
             Forward = std::make_unique<IEventHandle>(OriginalEv->Sender, SelfId(), result.release(), 0, OriginalEv->Cookie);
             PassAway();
         }
@@ -1220,7 +1252,8 @@ namespace NKikimr::NStorage {
         }
 
         STRICT_STFUNC(StateFunc,
-            hFunc(TEvents::TEvUndelivered, Handle);
+            cFunc(TEvents::TEvUndelivered::EventType, ForwardOriginalRequest);
+            cFunc(TEvents::TEvPoison::EventType, ForwardOriginalRequest);
             hFunc(NPDisk::TEvReadMetadataResult, Handle);
             hFunc(NPDisk::TEvWriteMetadataResult, Handle);
             cFunc(TEvents::TSystem::Wakeup, HandleWakeup);
@@ -1265,7 +1298,8 @@ namespace NKikimr::NStorage {
             {"path", path},
             {"metadataSize", msg->Record.ByteSizeLong()},
             {"vote", bool(msg->Vote)});
-        if (DelayMetadataRequestOnReleasingPath(path, ev)) {
+        const bool vote = bool(msg->Vote);
+        if (!vote && DelayMetadataRequestOnReleasingPath(path, ev)) {
             return;
         }
         if (!msg->Vote && !msg->IsCheckpoint && HasConfigBallot(msg->Record)) {
@@ -1273,27 +1307,35 @@ namespace NKikimr::NStorage {
                 0, ev->Cookie);
             return;
         }
-        const auto key = GetPDiskForMetadata(path);
+        const auto key = GetPDiskForMetadata(path, vote);
         if (!key) {
-            Send(ev->Sender, new TEvNodeWardenWriteMetadataResult(std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR),
+            Send(ev->Sender, new TEvNodeWardenWriteMetadataResult(*msg, std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR),
                 0, ev->Cookie);
             return;
         }
         std::unique_ptr<IEventBase> request;
-        if (msg->Vote || HasConfigBallot(msg->Record)) {
+        if (msg->Vote || HasConfigBallot(msg->Record) || IsVotingConfig(msg->Record.GetCommittedStorageConfig())
+                || IsVotingConfig(msg->Record.GetProposedStorageConfig())) {
             request = std::make_unique<NPDisk::TEvReadMetadata>();
         } else {
             TString data;
             Y_ABORT_UNLESS(msg->Record.SerializeToString(&data));
             request = std::make_unique<NPDisk::TEvWriteMetadata>(TRcBuf(std::move(data)), std::nullopt, AllowsLegacyConfigWrite);
         }
-        Register(new TPDiskMetadataInteractionActor(*key, LocalPDisks.at(*key).LifetimeToken, ev.Release(),
+        auto& pdisk = LocalPDisks.at(*key);
+        const auto actor = Register(new TPDiskMetadataInteractionActor(*key, pdisk.LifetimeToken, ev.Release(),
             std::move(request), "TEvNodeWardenWriteMetadata"));
+        if (vote) {
+            *std::ranges::find(pdisk.ConfigVoteActors, TActorId()) = actor;
+        }
     }
 
-    std::optional<TPDiskKey> TNodeWarden::GetPDiskForMetadata(const TString& path) {
+    std::optional<TPDiskKey> TNodeWarden::GetPDiskForMetadata(const TString& path, bool vote) {
         TPDiskKey key(LocalNodeId, Max<ui32>());
         if (const auto it = PDiskByPath.find(path); it != PDiskByPath.end()) {
+            if (it->second.Releasing) {
+                return std::nullopt;
+            }
             key = it->second.RunningPDiskId;
         } else {
             while (LocalPDisks.contains(key)) {
@@ -1310,7 +1352,7 @@ namespace NKikimr::NStorage {
         const auto it = LocalPDisks.find(key);
         Y_ABORT_UNLESS(it != LocalPDisks.end());
         TPDiskRecord& pdisk = it->second;
-        if (pdisk.StopCookie) {
+        if (pdisk.StopCookie || (vote && std::ranges::find(pdisk.ConfigVoteActors, TActorId()) == pdisk.ConfigVoteActors.end())) {
             return std::nullopt;
         }
         ++pdisk.RefCount;
@@ -1336,6 +1378,7 @@ namespace NKikimr::NStorage {
             const auto it = LocalPDisks.find(msg.PDiskKey);
             Y_ABORT_UNLESS(it != LocalPDisks.end());
             TPDiskRecord& pdisk = it->second;
+            std::ranges::replace(pdisk.ConfigVoteActors, ev->Sender, TActorId());
             Y_ABORT_UNLESS(pdisk.RefCount);
             --pdisk.RefCount;
             if (!pdisk.RefCount && pdisk.Temporary) {
@@ -1374,7 +1417,8 @@ namespace NKikimr::NStorage {
                     break;
                 case TEvNodeWardenWriteMetadata::EventType:
                     msg.Forward = std::make_unique<IEventHandle>(msg.Forward->Sender, SelfId(),
-                        new TEvNodeWardenWriteMetadataResult(std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR),
+                        new TEvNodeWardenWriteMetadataResult(*msg.Forward->Get<TEvNodeWardenWriteMetadata>(), std::nullopt,
+                            NPDisk::EPDiskMetadataOutcome::ERROR),
                         0, msg.Forward->Cookie);
                     break;
                 case TEvNodeWardenReadMetadataResult::EventType: {
@@ -1389,6 +1433,7 @@ namespace NKikimr::NStorage {
                     result.Guid.reset();
                     result.Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
                     result.Rejected = false;
+                    result.HigherRound = 0;
                     result.CheckpointRetry = ECheckpointRetry::Uncertain;
                     result.Record.reset();
                     break;

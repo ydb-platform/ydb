@@ -6,6 +6,8 @@
 
 * Added `NMetrics::IObservableGaugeRegistry` and `NMetrics::IObservableGauge`. A metric registry that also implements `IObservableGaugeRegistry` gets the Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. `ObservableGauge()` returns null when the registry cannot observe gauges, and the SDK does not ask it again; it throws on a transient failure, which the SDK retries. The OpenTelemetry plugin and the buffered registry implement the interface. The SDK observes points only for topics with active partition assignments; the OpenTelemetry plugin reports one 0 when such a series stops.
 
+* Fixed PersQueue dropping the `_write_mode` attribute when copying topic settings into `CreateTopic` and `AlterTopic` requests.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0
@@ -17,6 +19,8 @@
 * Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry. Non-empty reader names must be unique per metric registry until the owning read session is destroyed; a duplicate closes the new session with `BAD_REQUEST`.
 
 * Added `TDriverConfig::SetGrpcChannelCloseTimeout()` to cancel discovery-routed RPCs after the SDK applies an address removal. The default `TDuration::Max()` disables cancellation. A canceled RPC returns `CLIENT_CANCELLED`, which ends even an idempotent `RetryOperation`.
+
+* Added draft replication item checksum status and retained comparison history.
 
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 

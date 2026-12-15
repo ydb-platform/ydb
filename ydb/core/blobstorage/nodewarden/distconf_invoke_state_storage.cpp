@@ -149,14 +149,16 @@ namespace NKikimr::NStorage {
         // A regular Sentinel push also satisfies the current root's refresh.
         Self->CancelStateStorageSelfHealRefresh();
         Self->SelfHealNodesState.clear();
-        for (auto node : cmd.GetNodesState()) {
+        for (const auto& node : cmd.GetNodesState()) {
             Self->SelfHealNodesState[node.GetNodeId()] = node.GetState();
         }
-        if (cmd.GetEnableSelfHealStateStorage()) {
-            SelfHealStateStorage(cmd.GetWaitForConfigStep(), true, cmd.GetPileupReplicas(), cmd.GetOverrideReplicasInRingCount(), cmd.GetOverrideRingsCount(), cmd.GetReplicasSpecificVolume());
-        } else {
-            Finish(TResult::OK, std::nullopt);
+        if (!cmd.GetEnableSelfHealStateStorage()) {
+            return Finish(TResult::OK, std::nullopt);
         }
+        if (Self->UsesConfigBallot(*Self->StorageConfig) && !Self->HasPreparedBallot()) {
+            return PrepareConfigBallot();
+        }
+        SelfHealStateStorage(cmd.GetWaitForConfigStep(), true, cmd.GetPileupReplicas(), cmd.GetOverrideReplicasInRingCount(), cmd.GetOverrideRingsCount(), cmd.GetReplicasSpecificVolume());
     }
 
     void TInvokeRequestHandlerActor::SelfHealStateStorage(const TQuery::TSelfHealStateStorage& cmd) {

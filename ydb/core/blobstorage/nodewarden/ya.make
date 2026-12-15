@@ -21,6 +21,7 @@ SRCS(
     distconf_invoke_state_storage.cpp
     distconf_invoke_static_group.cpp
     distconf_invoke_storage_config.cpp
+    distconf_lease.cpp
     distconf_mon.cpp
     distconf_persistent_storage.cpp
     distconf_quorum.cpp
@@ -31,6 +32,7 @@ SRCS(
     distconf_statestorage_config_generator.h
     distconf_statestorage_config_generator.cpp
     distconf_validate.cpp
+    distconf_vote.cpp
     node_warden.h
     node_warden_blob_depot_s3.cpp
     node_warden_cache.cpp

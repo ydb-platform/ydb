@@ -44,6 +44,8 @@ namespace NActors {
         constexpr ui32 RingQueueDepth = 4096;
         constexpr unsigned CqeBatchSize = 64;
         constexpr size_t MaxSpansPerWrite = 64;
+        // SSL_MODE_ENABLE_PARTIAL_WRITE completes after one plaintext record.
+        constexpr size_t MaxTlsPlaintextRecordSize = 16 * 1024;
 
         // Bytes per XDC readv into the already-allocated section destinations.
         constexpr size_t MaxXdcReadBytes = 1 << 20;
@@ -452,14 +454,16 @@ namespace NActors {
 
             bool PrepareIovec() {
                 const auto& spans = Compressor ? Compressor->GetMainWireSpans() : OutgoingSpans;
-                if (!PrepareIovecFromSpans(spans, Iov, &IovLen, &BytesToWriteLastTime,
-                        SecureSocket ? 1 : MaxSpansPerWrite)) {
-                    return false;
+                size_t maxBytes = Max<size_t>();
+                if (SecureSocket) {
+                    maxBytes = MaxTlsPlaintextRecordSize;
+                    if (const size_t expected = SecureSocket->ExpectedWriteLength()) {
+                        maxBytes = Min(maxBytes, expected);
+                    }
                 }
-                if (const size_t expected = SecureSocket ? SecureSocket->ExpectedWriteLength() : 0;
-                        expected && expected < BytesToWriteLastTime) {
-                    Iov[0].iov_len = expected;
-                    BytesToWriteLastTime = expected;
+                if (!PrepareIovecFromSpans(spans, Iov, &IovLen, &BytesToWriteLastTime,
+                        SecureSocket ? 1 : MaxSpansPerWrite, maxBytes)) {
+                    return false;
                 }
                 const ui64 mainEnd = BytesSent + BytesToWriteLastTime;
                 if (Compressor) {
@@ -473,14 +477,15 @@ namespace NActors {
             bool PrepareXdcIovec() {
                 const auto& spans = Compressor ? Compressor->GetXdcWireSpans() : XdcOutgoingSpans;
                 const ui64 limit = Compressor ? Compressor->GetXdcAllowedToSend() : Serializer.GetXdcAllowedToSend();
-                const bool prepared = PrepareIovecFromSpans(spans, XdcIov, &XdcIovLen, &XdcBytesToWriteLastTime,
-                    XdcSecureSocket ? 1 : MaxSpansPerWrite, limit > BytesSentXdc ? limit - BytesSentXdc : 0);
-                if (const size_t expected = prepared && XdcSecureSocket ? XdcSecureSocket->ExpectedWriteLength() : 0;
-                        expected && expected < XdcBytesToWriteLastTime) {
-                    XdcIov[0].iov_len = expected;
-                    XdcBytesToWriteLastTime = expected;
+                size_t maxBytes = limit > BytesSentXdc ? limit - BytesSentXdc : 0;
+                if (XdcSecureSocket) {
+                    maxBytes = Min(maxBytes, MaxTlsPlaintextRecordSize);
+                    if (const size_t expected = XdcSecureSocket->ExpectedWriteLength()) {
+                        maxBytes = Min(maxBytes, expected);
+                    }
                 }
-                return prepared;
+                return PrepareIovecFromSpans(spans, XdcIov, &XdcIovLen, &XdcBytesToWriteLastTime,
+                    XdcSecureSocket ? 1 : MaxSpansPerWrite, maxBytes);
             }
 
             static void DropFrontSpans(std::vector<TContiguousSpan>& spans, size_t num) {
@@ -1857,12 +1862,21 @@ namespace NActors {
                 }
 
                 candidate->MigrateTargetShard = bestTarget;
+                LWPROBE(IO, reinterpret_cast<ui64>(candidate), "migrate-start", false,
+                    (candidate->WritePending ? 1 : 0) | (candidate->XdcWritePending ? 2 : 0),
+                    candidate->UnsentBytes + candidate->XdcUnsentBytes);
 
                 if (candidate->ReadPending) {
                     CancelOp(*candidate, kOpRead, candidate->ReadPendingRingIdx);
                 }
                 if (candidate->XdcReadPending) {
                     CancelOp(*candidate, kOpXdcRead, candidate->XdcReadPendingRingIdx);
+                }
+                if (candidate->SecureSocket && candidate->WritePending) {
+                    CancelOp(*candidate, kOpWrite, candidate->PreferredRingIdx);
+                }
+                if (candidate->XdcSecureSocket && candidate->XdcWritePending) {
+                    CancelOp(*candidate, kOpXdcWrite, candidate->PreferredRingIdx);
                 }
 
                 TouchedSessions.PushBack(candidate);
@@ -1894,6 +1908,8 @@ namespace NActors {
                 Y_DEBUG_ABORT_UNLESS(node);
 
                 ++*SessionsMigratedOut;
+                LWPROBE(IO, reinterpret_cast<ui64>(&session), "migrate-complete", false, session.MigrateTargetShard,
+                    session.UnsentBytes + session.XdcUnsentBytes);
                 Engine.Shards[session.MigrateTargetShard]->AcceptMigrated(std::move(node.value()));
 
                 return true;
@@ -1920,7 +1936,7 @@ namespace NActors {
                 Y_ABORT_UNLESS(sqe);
                 io_uring_prep_nop(sqe);
                 SecurePendingFlag(session, xdc, read) = true;
-                LWPROBE(IO, reinterpret_cast<ui64>(&session), "tls-retry-submit", xdc, 0,
+                LWPROBE(IO, reinterpret_cast<ui64>(&session), read ? "tls-read-retry-submit" : "tls-retry-submit", xdc, 0,
                     xdc ? session.XdcUnsentBytes : session.UnsentBytes);
             }
 
@@ -1951,6 +1967,7 @@ namespace NActors {
                 session.EventsReceivedCallback = 0;
                 session.EventsReceivedActorSystem = 0;
                 ACTIVITY(&ApplyBytesReadTotalTime) {
+                    // Remember the last input for dead-peer detection.
                     session.LastInputActivityTimestamp = LastActivitySwitchTimestamp;
                     if (poolData) {
                         session.ApplyBytesReadCopy(poolData, num, MinReadBufferSize, &Codec);

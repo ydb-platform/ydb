@@ -177,6 +177,18 @@ namespace {
         std::atomic<size_t> Count = 0;
     };
 
+    class TLifetimeReceiveCallback final : public IReceiveCallback {
+    public:
+        explicit TLifetimeReceiveCallback(std::shared_ptr<int> token)
+            : Token(std::move(token))
+        {}
+
+        void Receive(TAutoPtr<IEventHandle>) override {}
+
+    private:
+        std::shared_ptr<int> Token;
+    };
+
     // Deterministic payload content derived from the sequence number so the receiver can validate
     // that the bytes survived the v2 wire format intact (unlike a fill of '*', which hides corruption
     // that preserves size).
@@ -507,20 +519,24 @@ namespace {
         TLoadTrace trace;
         auto cluster = MakeV2Cluster(0, nullptr, TDuration::Seconds(2), useTls);
         TTraceOnFailure traceOnFailure(&trace, name);
-        // Establish the session before sending an untracked, single-shot payload.
+        // Establish the session before sending untracked payload events.
         UNIT_ASSERT(GrabDirectSession(*cluster, 1, 2));
         auto* collector = new TPayloadCollectorActor;
         const TActorId collectorId = cluster->RegisterActor(collector, 2);
 
-        TString payload = MakeLoadPayload(1, 200000);
-        auto ev = MakeHolder<TEvTest>(1);
-        ev->AddPayload(TRope(payload));
+        constexpr ui64 total = 16;
         const TActorId sender(1, 0, 0xBEEF, 0);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, ev.Release()));
+        for (ui64 seq = 1; seq <= total; ++seq) {
+            const TString payload = MakeLoadPayload(seq, 200000);
+            auto ev = MakeHolder<TEvTest>(seq, payload);
+            ev->AddPayload(TRope(payload));
+            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, ev.Release()));
 
-        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
-            TStringBuilder() << "XDC payload event received for " << name);
-        UNIT_ASSERT_VALUES_EQUAL(collector->GetLastRopePayload(), payload);
+            WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= seq; },
+                TStringBuilder() << "main/XDC payload event " << seq << " received for " << name);
+            UNIT_ASSERT_VALUES_EQUAL(collector->GetLastPayload(), payload);
+            UNIT_ASSERT_VALUES_EQUAL(collector->GetLastRopePayload(), payload);
+        }
         WaitFor(TDuration::Seconds(10), [&] {
             try {
                 return SessionHtmlCounter(*cluster, 1, 2, "BytesSentXdc") > 0
@@ -530,14 +546,11 @@ namespace {
             }
         }, "XDC bytes observed on both sides");
         UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.UseExternalDataChannel"), 1);
-        // Per-socket caps start at the configured max (sndbuf-bounded). A large XDC payload must
-        // not collapse the session window back to 4 KiB.
-        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSize"), 8192);
-        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSizeXdc"), 8192);
-        if (useTls) {
-            UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.Encryption"), 1);
-            UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 2, 1, "Params.Encryption"), 1);
-        }
+        // Sustained traffic must not make ordinary TLS record completion look like a short socket write.
+        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSizeMain"), 20 * 1024);
+        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSizeXdc"), 20 * 1024);
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.Encryption"), ui64(useTls));
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 2, 1, "Params.Encryption"), ui64(useTls));
     }
 
 } // namespace
@@ -698,6 +711,30 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         for (ui64 i = 0; i < N; ++i) {
             UNIT_ASSERT_VALUES_EQUAL(received[i], i);
         }
+    }
+
+    Y_UNIT_TEST(TlsClusterShutdownReleasesReceiveCallbacks) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        std::weak_ptr<int> token;
+        {
+            auto cluster = MakeV2Cluster(0, nullptr, TDuration::Seconds(2), true);
+            auto directSession = GrabDirectSession(*cluster, 1, 2);
+            auto strongToken = std::make_shared<int>();
+            token = strongToken;
+            auto callback = MakeIntrusive<TLifetimeReceiveCallback>(strongToken);
+            const TActorId localId(1, 0, 0xD1EC7A, 0);
+            directSession->RegisterReceiveCallback(localId, callback);
+            WaitFor(TDuration::Seconds(10), [&] {
+                return SessionHtmlCounter(*cluster, 1, 2, "ReceiveCallbacks size") == 1;
+            }, "direct receive callback registered");
+            callback.Reset();
+            strongToken.reset();
+            directSession.reset();
+        }
+        UNIT_ASSERT(token.expired());
     }
 
     // A large payload must survive chunk splitting/reassembly across the v2 wire format.

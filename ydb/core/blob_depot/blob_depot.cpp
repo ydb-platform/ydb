@@ -215,10 +215,10 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepot::PassAway() {
         // An unlimited-deadline restore waiting for space can have no other event in flight.
-        for (const auto& [key, eventType] : InternalHotWriteWaiters) {
+        for (const auto& [key, waiter] : InternalHotWriteWaiters) {
             const TActorId actor = key.second;
             if (actor != SelfId() && actor != GroupAssimilatorId) {
-                TActivationContext::Send(new IEventHandle(eventType, 0, actor, SelfId(), nullptr, 0));
+                TActivationContext::Send(new IEventHandle(waiter.EventType, 0, actor, SelfId(), nullptr, 0));
             }
         }
         for (const TActorId& actorId : {GroupAssimilatorId, CopyBlobActorId}) {

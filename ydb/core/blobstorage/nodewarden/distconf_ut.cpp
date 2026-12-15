@@ -16333,55 +16333,6 @@ selector_config: []
 
 Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
 
-    Y_UNIT_TEST(DataCenterStateStoragePreservesVotesAndSelection) {
-        NKikimrBlobStorage::TStorageConfig config;
-        auto& ss = *config.MutableStateStorageConfig();
-        auto& group = *ss.AddRingGroups();
-        group.SetNToSelect(9);
-        group.SetUseRingIndexForNodeSelection(true);
-        for (ui32 i = 0; i < 9; ++i) {
-            auto* ring = group.AddRing();
-            for (ui32 nodeId : {i + 1, i + 10}) {
-                ring->AddNode(nodeId);
-                auto* node = config.AddAllNodes();
-                node->SetNodeId(nodeId);
-                node->MutableLocation()->SetDataCenter(ToString(i % 3));
-            }
-        }
-
-        const auto all = BuildStateStorageInfo(ss);
-        config.SetDataCenterQuorumEnabled(true);
-        auto exclude = [&](const char* dc) {
-            auto* item = config.MutableDataCenterStates()->AddDataCenter();
-            item->SetName(dc);
-            item->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
-            auto info = BuildStateStorageInfo(ss);
-            const auto error = NStorage::ApplyDataCenterStateStorage(config, {info});
-            UNIT_ASSERT_C(!error, error.value_or(""));
-            return info;
-        };
-        auto two = exclude("1");
-        auto solo = exclude("0");
-        for (ui64 tabletId : xrange(32)) {
-            TStateStorageInfo::TSelection original, dual, single;
-            all->SelectReplicas(tabletId, &original, 0);
-            two->SelectReplicas(tabletId, &dual, 0);
-            solo->SelectReplicas(tabletId, &single, 0);
-            UNIT_ASSERT_VALUES_EQUAL(dual.Sz, 6);
-            UNIT_ASSERT_VALUES_EQUAL(dual.Quorum, 5);
-            UNIT_ASSERT_VALUES_EQUAL(single.Sz, 3);
-            UNIT_ASSERT_VALUES_EQUAL(single.Quorum, 2);
-            for (ui32 i : xrange(3)) {
-                UNIT_ASSERT_VALUES_EQUAL(dual.SelectedReplicas[2 * i], original.SelectedReplicas[3 * i]);
-                UNIT_ASSERT_VALUES_EQUAL(dual.SelectedReplicas[2 * i + 1], original.SelectedReplicas[3 * i + 2]);
-                UNIT_ASSERT_VALUES_EQUAL(single.SelectedReplicas[i], original.SelectedReplicas[3 * i + 2]);
-            }
-        }
-        group.SetNToSelect(5);
-        auto invalid = BuildStateStorageInfo(ss);
-        UNIT_ASSERT(NStorage::ApplyDataCenterStateStorage(config, {invalid}));
-    }
-
     Y_UNIT_TEST(DataCenterFailoverValidatesEveryStateStorageLayoutBeforeFirstExclusion) {
         NKikimrBlobStorage::TStorageConfig config;
         config.SetDataCenterQuorumEnabled(true);

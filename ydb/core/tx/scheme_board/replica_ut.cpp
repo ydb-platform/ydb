@@ -2,7 +2,6 @@
 #include "helpers.h"
 #include "ut_helpers.h"
 
-#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -15,8 +14,8 @@ namespace NSchemeBoard {
 
 namespace {
 
-    TActorId CreateReplica(TTestActorRuntimeBase& runtime, TIntrusivePtr<TStateStorageInfo> info = {}) {
-        const auto replica = runtime.Register(CreateSchemeBoardReplica(info, 0));
+    TActorId CreateReplica(TTestActorRuntimeBase& runtime) {
+        const auto replica = runtime.Register(CreateSchemeBoardReplica(TIntrusivePtr<TStateStorageInfo>(), 0));
         runtime.EnableScheduleForActor(replica, true);
 
         // wait until replica is ready
@@ -64,9 +63,6 @@ public:
     UNIT_TEST(Merge);
     UNIT_TEST(DoubleDelete);
     UNIT_TEST(SyncVersion);
-    UNIT_TEST(DataCenterFailoverWaitsForPublisherSnapshot);
-    UNIT_TEST(DataCenterFailoverResolvesTenantPathAbsence);
-    UNIT_TEST(DataCenterFailoverWaitsForTenantRootByName);
     UNIT_TEST(IdempotencyUpdatesAliveSubscriber);
     UNIT_TEST(IdempotencyUpdatesWithoutSubscribers);
     UNIT_TEST(IdempotencyUpdatesVariant2);
@@ -95,9 +91,6 @@ public:
     void Merge();
     void DoubleDelete();
     void SyncVersion();
-    void DataCenterFailoverWaitsForPublisherSnapshot();
-    void DataCenterFailoverResolvesTenantPathAbsence();
-    void DataCenterFailoverWaitsForTenantRootByName();
     void IdempotencyUpdates(bool aliveSubscriber);
     void IdempotencyUpdatesAliveSubscriber();
     void IdempotencyUpdatesWithoutSubscribers();
@@ -431,226 +424,6 @@ void TReplicaTest::SyncVersion() {
 
     UNIT_ASSERT_VALUES_EQUAL(version, ev->Get()->Record.GetVersion());
     UNIT_ASSERT_VALUES_EQUAL(false, ev->Get()->Record.GetPartial());
-}
-
-void TReplicaTest::DataCenterFailoverWaitsForPublisherSnapshot() {
-    auto info = MakeIntrusive<TStateStorageInfo>();
-    info->SchemeBoardReplicaGroup = 2;
-    const auto replica = CreateReplica(*Context, info);
-    const auto publisher = Context->AllocateEdgeActor();
-    const auto reader = Context->AllocateEdgeActor();
-    // A migrated path keeps its original owner in the path id.
-    const TPathId pathId(1, 123);
-    constexpr ui64 owner = 42;
-    Context->HandshakeReplica(replica, publisher, owner, 1);
-    Context->Send(replica, publisher, GenerateUpdate(GenerateDescribe("path", pathId, 17), owner, 1));
-
-    Context->SubscribeReplica(replica, reader, pathId, false);
-    UNIT_ASSERT(Context->GrabEdgeEvent<TEvStateStorage::TEvReplicaShutdown>(reader));
-    Context->Send(replica, reader, new NInternalEvents::TEvSyncVersionRequest(pathId), 0, 1);
-    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(reader)->Get()->Record.GetPartial());
-
-    Context->CommitReplica(replica, publisher, owner, 1);
-    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(publisher));
-    auto notify = Context->SubscribeReplica(replica, reader, pathId);
-    UNIT_ASSERT_VALUES_EQUAL(notify->Get()->GetRecord().GetVersion(), 17);
-    Context->Send(replica, reader, new NInternalEvents::TEvSyncVersionRequest(pathId), 0, 2);
-    const auto sync = Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(reader);
-    UNIT_ASSERT(!sync->Get()->Record.GetPartial());
-    UNIT_ASSERT_VALUES_EQUAL(sync->Get()->Record.GetVersion(), 17);
-}
-
-void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
-    namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
-    constexpr ui64 root = 1;
-    constexpr ui64 tenant = 42;
-    constexpr ui64 otherTenant = 99;
-    const TString existing = "/Root/Tenant/Table";
-    const TString missing = "/Root/Tenant/Missing";
-    const TPathId pathId(tenant, 123);
-    const auto timeout = TDuration::Seconds(10);
-    const TVector<ui64> tablets;
-    const auto domain = TDomainsInfo::TDomain::ConstructDomainWithExplicitTabletIds("Root", 0, root, 500, tablets, tablets, tablets);
-    Context->GetAppData().DomainsInfo->AddDomain(domain.Get());
-    auto info = MakeIntrusive<TStateStorageInfo>();
-    info->SchemeBoardReplicaGroup = 2;
-    const auto replica = CreateReplica(*Context, info);
-    const auto reader = Context->AllocateEdgeActor();
-    const auto rootPublisher = Context->AllocateEdgeActor();
-    const auto tenantPublisher = Context->AllocateEdgeActor();
-    const auto pipe = Context->AllocateEdgeActor();
-    Context->RegisterService(MakePipePerNodeCacheID(false), pipe);
-    Context->HandshakeReplica(replica, rootPublisher, root, 1);
-    Context->CommitReplica(replica, rootPublisher, root, 1);
-    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(rootPublisher, timeout));
-    Context->HandshakeReplica(replica, tenantPublisher, tenant, 1);
-
-    auto checkSync = [&](const TActorId& subscriber, const auto& path, ui64 cookie, bool partial) {
-        Context->Send(replica, subscriber, new NInternalEvents::TEvSyncVersionRequest(path), 0, cookie);
-        auto response = Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(subscriber, timeout);
-        UNIT_ASSERT(response);
-        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, cookie);
-        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetPartial(), partial);
-    };
-    auto expectDescribe = [&](const TString& path, ui64 tabletId) {
-        auto forward = Context->GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe, timeout);
-        UNIT_ASSERT(forward);
-        UNIT_ASSERT_VALUES_EQUAL(forward->Get()->TabletId, tabletId);
-        UNIT_ASSERT_VALUES_EQUAL(forward->Get()->Ev->Type(), TEvSchemeShard::TEvDescribeScheme::EventType);
-        const auto& request = static_cast<const TEvSchemeShard::TEvDescribeScheme&>(*forward->Get()->Ev);
-        UNIT_ASSERT_VALUES_EQUAL(request.Record.GetPath(), path);
-        UNIT_ASSERT(request.Record.GetOptions().GetShowPrivateTable());
-        return forward;
-    };
-    auto redirectToTenant = [&](const TString& path) {
-        auto request = expectDescribe(path, root);
-        auto redirect = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
-        redirect->Record.SetPath(path);
-        redirect->Record.SetStatus(NKikimrScheme::StatusRedirectDomain);
-        redirect->Record.MutablePathDescription()->MutableDomainDescription()->MutableProcessingParams()->SetSchemeShard(tenant);
-        Context->Send(request->Sender, pipe, redirect.Release(), 0, request->Cookie);
-        return expectDescribe(path, tenant);
-    };
-
-    // The global SchemeShard has committed, but only the tenant can resolve this name.
-    Context->SubscribeReplica(replica, reader, existing, false, otherTenant);
-    auto lookup = redirectToTenant(existing);
-    checkSync(reader, existing, 1, true);
-    auto found = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
-    found->Record = GenerateDescribe(existing, pathId, 17);
-    found->Record.SetStatus(NKikimrScheme::StatusSuccess);
-    Context->Send(lookup->Sender, pipe, found.Release(), 0, lookup->Cookie);
-    UNIT_ASSERT(Context->GrabEdgeEvent<TEvStateStorage::TEvReplicaShutdown>(reader, timeout));
-    Context->UnsubscribeReplica(replica, reader, existing);
-
-    Context->Send(replica, tenantPublisher, GenerateUpdate(GenerateDescribe(existing, pathId, 17), tenant, 1));
-    Context->CommitReplica(replica, tenantPublisher, tenant, 1);
-    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(tenantPublisher, timeout));
-    Context->SubscribeReplica(replica, reader, existing, false, root);
-    const auto update = Context->GrabEdgeEvent<NInternalEvents::TEvNotify>(reader, timeout);
-    UNIT_ASSERT(update);
-    UNIT_ASSERT(!update->Get()->GetRecord().GetIsDeletion());
-    UNIT_ASSERT_VALUES_EQUAL(update->Get()->GetRecord().GetVersion(), 17);
-    checkSync(reader, existing, 2, false);
-    Context->UnsubscribeReplica(replica, reader, existing);
-
-    Context->SubscribeReplica(replica, reader, missing, false, otherTenant);
-    lookup = redirectToTenant(missing);
-    // These subscribers arrived after Describe. Their negative answer must come from a fresh read.
-    const auto secondReader = Context->AllocateEdgeActor();
-    const auto thirdReader = Context->AllocateEdgeActor();
-    const auto leavingReader = Context->AllocateEdgeActor();
-    Context->SubscribeReplica(replica, secondReader, missing, false, root);
-    Context->SubscribeReplica(replica, thirdReader, missing, false, root);
-    Context->SubscribeReplica(replica, leavingReader, missing, false, root);
-    Context->UnsubscribeReplica(replica, leavingReader, missing);
-    checkSync(reader, missing, 3, true);
-    auto confirmAbsence = [&] {
-        auto absent = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
-        absent->Record.SetPath(missing);
-        absent->Record.SetStatus(NKikimrScheme::StatusPathDoesNotExist);
-        Context->Send(lookup->Sender, pipe, absent.Release(), 0, lookup->Cookie);
-    };
-    auto expectAbsence = [&](const TActorId& subscriber) {
-        const auto deletion = Context->GrabEdgeEvent<NInternalEvents::TEvNotify>(subscriber, timeout);
-        UNIT_ASSERT(deletion);
-        UNIT_ASSERT_VALUES_EQUAL(deletion->Get()->GetRecord().GetPath(), missing);
-        UNIT_ASSERT(deletion->Get()->GetRecord().GetIsDeletion());
-        UNIT_ASSERT(deletion->Get()->GetRecord().GetStrong());
-    };
-    confirmAbsence();
-    expectAbsence(reader);
-    lookup = redirectToTenant(missing);
-    checkSync(secondReader, missing, 1, true);
-    confirmAbsence();
-    expectAbsence(secondReader);
-    expectAbsence(thirdReader);
-    checkSync(reader, missing, 4, false);
-    Context->UnsubscribeReplica(replica, reader, missing);
-    Context->UnsubscribeReplica(replica, secondReader, missing);
-    Context->UnsubscribeReplica(replica, thirdReader, missing);
-
-    // A lookup by id already names its owner. The root hint cannot certify absence on the tenant's behalf.
-    const TPathId tenantId(tenant, 124);
-    Context->SubscribeReplica(replica, reader, tenantId, false, root);
-    const auto byId = Context->GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe, timeout);
-    UNIT_ASSERT(byId);
-    UNIT_ASSERT_VALUES_EQUAL(byId->Get()->TabletId, tenant);
-    UNIT_ASSERT_VALUES_EQUAL(byId->Get()->Ev->Type(), TEvSchemeShard::TEvDescribeScheme::EventType);
-    const auto& idRequest = static_cast<const TEvSchemeShard::TEvDescribeScheme&>(*byId->Get()->Ev).Record;
-    UNIT_ASSERT_VALUES_EQUAL(idRequest.GetSchemeshardId(), tenantId.OwnerId);
-    UNIT_ASSERT_VALUES_EQUAL(idRequest.GetPathId(), tenantId.LocalPathId);
-    checkSync(reader, tenantId, 5, true);
-
-    // A reply from a cancelled lookup cannot complete a later subscription to the same path id.
-    Context->UnsubscribeReplica(replica, reader, tenantId);
-    Context->SubscribeReplica(replica, reader, tenantId, false, root);
-    const auto retry = Context->GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe, timeout);
-    UNIT_ASSERT(retry && retry->Cookie != byId->Cookie);
-    auto missingId = [] {
-        auto result = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
-        result->Record.SetStatus(NKikimrScheme::StatusPathDoesNotExist);
-        return result;
-    };
-    Context->Send(byId->Sender, pipe, missingId().Release(), 0, byId->Cookie);
-    checkSync(reader, tenantId, 6, true);
-    Context->Send(retry->Sender, pipe, missingId().Release(), 0, retry->Cookie);
-    const auto deletedId = Context->GrabEdgeEvent<NInternalEvents::TEvNotify>(reader, timeout);
-    UNIT_ASSERT(deletedId && deletedId->Get()->GetRecord().GetStrong() && deletedId->Get()->GetRecord().GetIsDeletion());
-}
-
-void TReplicaTest::DataCenterFailoverWaitsForTenantRootByName() {
-    auto info = MakeIntrusive<TStateStorageInfo>();
-    info->SchemeBoardReplicaGroup = 2;
-    const auto replica = CreateReplica(*Context, info);
-    const auto rootPublisher = Context->AllocateEdgeActor();
-    const auto tenantPublisher = Context->AllocateEdgeActor();
-    const auto reader = Context->AllocateEdgeActor();
-    const TPathId globalId(1, 2);
-    const TPathId tenantId(42, 1);
-    const TString path = "/Root/Tenant";
-    const auto timeout = TDuration::Seconds(10);
-
-    auto read = [&](const auto& key, const TPathId& expectedId, ui64 version) {
-        Context->SubscribeReplica(replica, reader, key, false, globalId.OwnerId);
-        const auto notify = Context->GrabEdgeEvent<NInternalEvents::TEvNotify>(reader, timeout);
-        UNIT_ASSERT(notify);
-        const auto& record = notify->Get()->GetRecord();
-        UNIT_ASSERT(!record.GetIsDeletion());
-        UNIT_ASSERT_VALUES_EQUAL(TPathId(record.GetPathOwnerId(), record.GetLocalPathId()), expectedId);
-        UNIT_ASSERT_VALUES_EQUAL(record.GetVersion(), version);
-        Context->UnsubscribeReplica(replica, reader, key);
-    };
-
-    Context->HandshakeReplica(replica, rootPublisher, globalId.OwnerId, 1);
-    auto stub = GenerateDescribe(path, globalId, 1, globalId);
-    stub.SetStatus(NKikimrScheme::StatusSuccess);
-    stub.MutablePathDescription()->MutableSelf()->SetPathType(NKikimrSchemeOp::EPathTypeExtSubDomain);
-    Context->Send(replica, rootPublisher, GenerateUpdate(stub, globalId.OwnerId, 1));
-    Context->CommitReplica(replica, rootPublisher, globalId.OwnerId, 1);
-    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(rootPublisher, timeout));
-    read(path, globalId, 1);
-
-    // The global description remains available by id after the tenant SchemeShard is allocated.
-    stub.MutablePathDescription()->MutableSelf()->SetPathVersion(2);
-    stub.MutablePathDescription()->MutableDomainDescription()->MutableProcessingParams()->SetSchemeShard(tenantId.OwnerId);
-    Context->Send(replica, rootPublisher, GenerateUpdate(stub, globalId.OwnerId, 1));
-    read(globalId, globalId, 2);
-    Context->SubscribeReplica(replica, reader, path, false, globalId.OwnerId);
-    UNIT_ASSERT(Context->GrabEdgeEvent<TEvStateStorage::TEvReplicaShutdown>(reader, timeout));
-    Context->Send(replica, reader, new NInternalEvents::TEvSyncVersionRequest(path), 0, 1);
-    const auto pending = Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(reader, timeout);
-    UNIT_ASSERT(pending);
-    UNIT_ASSERT(pending->Get()->Record.GetPartial());
-
-    Context->HandshakeReplica(replica, tenantPublisher, tenantId.OwnerId, 1);
-    auto tenant = GenerateDescribe(path, tenantId, 17, globalId);
-    tenant.SetStatus(NKikimrScheme::StatusSuccess);
-    tenant.MutablePathDescription()->MutableSelf()->SetPathType(NKikimrSchemeOp::EPathTypeSubDomain);
-    Context->Send(replica, tenantPublisher, GenerateUpdate(tenant, tenantId.OwnerId, 1));
-    Context->CommitReplica(replica, tenantPublisher, tenantId.OwnerId, 1);
-    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(tenantPublisher, timeout));
-    read(path, tenantId, 17);
 }
 
 void TReplicaTest::IdempotencyUpdates(bool aliveSubscriber) {

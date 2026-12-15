@@ -212,26 +212,24 @@ private:
             return MarkPathCompleted(it);
         }
 
-        auto sendDescribe = [&](const TActorId& replica, ui64 requestCookie) {
-            auto request = MakeHolder<TSchemeBoardMonEvents::TEvDescribeRequest>(path);
-            request->Record.SetRequireAuthoritative(true);
-            Send(replica, std::move(request), 0, requestCookie);
-        };
         if (RequireMajority) {
             auto requiredDescriptions = TVector<ui32>(Reserve(ev->Get()->ReplicaGroups.size()));
             for (size_t i = 0; i < ev->Get()->ReplicaGroups.size(); ++i) {
                 const auto& replicaGroup = ev->Get()->ReplicaGroups[i];
                 // require descriptions from majority of replicas
-                requiredDescriptions.emplace_back(replicaGroup.Quorum);
+                requiredDescriptions.emplace_back(replicaGroup.Replicas.size() / 2 + 1);
 
                 for (const auto& replica : replicaGroup.Replicas) {
-                    sendDescribe(replica, AddReplicaGroupIndex(cookie, i));
+                    const ui64 cookieWithReplicaGroupIndex = AddReplicaGroupIndex(cookie, i);
+                    Send(replica, new TSchemeBoardMonEvents::TEvDescribeRequest(path), 0, cookieWithReplicaGroupIndex);
                 }
             }
             DescriptionsByCookie.emplace(cookie, TPathDescriptionAggregate(requiredDescriptions));
         } else {
-            sendDescribe(SelectReplica(replicas), cookie);
+            Send(SelectReplica(replicas), new TSchemeBoardMonEvents::TEvDescribeRequest(path), 0, cookie);
         }
+
+        Schedule(DefaultTimeout, new TEvents::TEvWakeup(cookie));
     }
 
     static TActorId SelectReplica(const TVector<TActorId>& replicas) {
@@ -283,6 +281,7 @@ private:
                                     ParseAndAddChildrenToPending(chosenDescription, path);
                                     (*OutputFile) << chosenDescription << "\n";
                                     ++ProcessedPaths;
+                                    DescriptionsByCookie.erase(aggregate);
                                     MarkPathCompleted(it);
                                 }
                             } else {
@@ -303,6 +302,12 @@ private:
                     {"error", e.what()},
                     {"path", path});
             }
+        }
+
+        ProcessPaths();
+
+        if (PathByCookie.empty() && PendingPaths.empty()) {
+            ReplySuccess();
         }
     }
 
@@ -335,12 +340,7 @@ private:
     }
 
     void MarkPathCompleted(THashMap<ui64, TString>::iterator it) {
-        DescriptionsByCookie.erase(it->first);
         PathByCookie.erase(it);
-        ProcessPaths();
-        if (PathByCookie.empty() && PendingPaths.empty()) {
-            ReplySuccess();
-        }
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -357,6 +357,9 @@ private:
             {"path", it->second});
         Timeouts.emplace(it->second);
         MarkPathCompleted(it);
+        if (RequireMajority) {
+            DescriptionsByCookie.erase(cookie);
+        }
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {

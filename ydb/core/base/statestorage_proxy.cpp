@@ -89,7 +89,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
     }
 
     ui32 Majority() const {
-        return ReplicaSelection->Quorum;
+        return Replicas / 2 + 1;
     }
 
     void SelectRequestReplicas(TStateStorageInfo *info) {
@@ -432,29 +432,9 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
     // lookup handling
 
-    TStateStorageInfo::TSelection::EStatus LookupStatus(bool timedOut = false) const {
-        using TSelection = TStateStorageInfo::TSelection;
-        if (!Info->RingGroups[RingGroupIndex].MinQuorum || ReplyStatus == TSelection::StatusOk || ReplyStatus == TSelection::StatusUnavailable) {
-            return ReplyStatus;
-        }
-        // A returning DC starts with empty replicas. MergeReply marks empty replies received
-        // before the first leader as outdated, so use the actual vote counts in either order.
-        if (NoDataReplies >= Majority()) {
-            return TSelection::StatusNoInfo;
-        }
-        if (RepliedReplicasCount() < Majority()) {
-            return TSelection::StatusUnknown;
-        }
-        if (!NoDataReplies) {
-            return ReplyStatus;
-        }
-        // A responsive quorum with split votes can start a new election once the lookup ends.
-        return timedOut || AccountedReplicasCount() == Replicas ? TSelection::StatusOutdated : TSelection::StatusUnknown;
-    }
-
     void HandleLookupTimeout() {
         YDB_LOG_DEBUG("ProxyRequest::HandleLookupTimeout");
-        switch (LookupStatus(/*timedOut=*/true)) {
+        switch (ReplyStatus) {
         case TStateStorageInfo::TSelection::StatusUnknown:
             ReplyAndDie(NKikimrProto::TIMEOUT);
             return;
@@ -481,7 +461,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
             || AccountedReplicasCount() == Replicas;
 
         if (allowReply) {
-            switch (LookupStatus()) {
+            switch (ReplyStatus) {
             case TStateStorageInfo::TSelection::StatusUnknown:
                 return; // not yet ready, do nothing
             case TStateStorageInfo::TSelection::StatusOk:
@@ -1184,7 +1164,7 @@ public:
                 continue;
             }
             anyGroup = true;
-            if (GroupAcks[idx] < ringGroup.Quorum()) {
+            if (GroupAcks[idx] <= ringGroup.NToSelect / 2) {
                 return false;
             }
         }
@@ -1396,7 +1376,6 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
         TAutoPtr<TEvStateStorage::TEvResolveReplicasList> reply(new TEvStateStorage::TEvResolveReplicasList());
         reply->ClusterStateGeneration = info->ClusterStateGeneration;
         reply->ClusterStateGuid = info->ClusterStateGuid;
-        reply->SchemeBoardReplicaGroup = info->SchemeBoardReplicaGroup;
         reply->ReplicaGroups.reserve(info->RingGroups.size());
         for (ui32 ringGroupIndex : xrange(info->RingGroups.size())) {
             if (info->RingGroups[ringGroupIndex].State == ERingGroupState::DISCONNECTED) {
@@ -1408,7 +1387,6 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
             auto &rg = reply->ReplicaGroups.back();
             rg.WriteOnly = info->RingGroups[ringGroupIndex].WriteOnly;
             rg.State = info->RingGroups[ringGroupIndex].State;
-            rg.Quorum = selection->Quorum;
             rg.Replicas.insert(rg.Replicas.end(), selection->SelectedReplicas.Get(), selection->SelectedReplicas.Get() + selection->Sz);
         }
         reply->ConfigContentHash = info->ContentHash();

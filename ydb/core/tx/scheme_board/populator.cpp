@@ -86,7 +86,7 @@ bool ShouldIgnoreInQuorum(const TStateStorageInfo::TRingGroup& ringGroup) {
 }
 
 bool IsMajorityReached(const TStateStorageInfo::TRingGroup& ringGroup, ui32 ringGroupAcks) {
-    return ringGroupAcks >= ringGroup.Quorum();
+    return ringGroupAcks > ringGroup.NToSelect / 2;
 }
 
 class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
@@ -687,8 +687,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         const TActorId replicaPopulator = ev->Sender;
         const TActorId replica = ev->Get()->Replica;
 
-        const auto* child = ReplicaToReplicaPopulator.FindPtr(replica);
-        if (!child || *child != replicaPopulator) {
+        if (ReplicaToReplicaPopulator[replica] != replicaPopulator) {
             YDB_LOG_CRIT("Inconsistent replica populator",
                 {"selfId", SelfId()},
                 {"replica", replica},

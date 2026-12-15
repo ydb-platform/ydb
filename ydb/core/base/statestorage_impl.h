@@ -153,7 +153,6 @@ struct TEvStateStorage::TEvResolveReplicasList : public TEventLocal<TEvResolveRe
         TVector<TActorId> Replicas;
         bool WriteOnly;
         ERingGroupState State;
-        ui32 Quorum = 0;
 
         TString ToString() const {
             TStringStream str;
@@ -166,7 +165,6 @@ struct TEvStateStorage::TEvResolveReplicasList : public TEventLocal<TEvResolveRe
     };
 
     TVector<TReplicaGroup> ReplicaGroups;
-    ui32 SchemeBoardReplicaGroup = 0;
     ui32 ConfigContentHash = Max<ui32>();
     ui64 ClusterStateGeneration;
     ui64 ClusterStateGuid;

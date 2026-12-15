@@ -79,7 +79,6 @@ void TStateStorageInfo::SelectReplicas(ui64 tabletId, TSelection *selection, ui3
     }
 
     selection->Sz = ringGroup.NToSelect;
-    selection->Quorum = ringGroup.Quorum();
 
     Fill(selection->Status.Get(), selection->Status.Get() + ringGroup.NToSelect, TStateStorageInfo::TSelection::StatusUnknown);
 
@@ -101,7 +100,7 @@ TActorId TStateStorageInfo::TRingGroup::SelectReplica(ui32 ringIdx, ui64 key, ui
         return ring.Replicas.front();
     }
     if (UseRingIndexForNodeSelection) {
-        return ring.Replicas[Hash128to64({key, ring.SelectionIndex.value_or(ringIdx)}) % ring.Replicas.size()];
+        return ring.Replicas[Hash128to64({key, ringIdx}) % ring.Replicas.size()];
     }
     if (ring.UseRingSpecificNodeSelection) {
         legacyHash = CombineHashes(legacyHash, ring.ContentHash());
@@ -145,13 +144,7 @@ ui32 TStateStorageInfo::ContentHash() const {
             if (ringGroup.UseRingIndexForNodeSelection) {
                 hash = Hash64to32((hash << 32) | 1);
             }
-            if (ringGroup.MinQuorum) {
-                hash = Hash64to32((hash << 32) | ringGroup.MinQuorum);
-            }
             for (const TRing &ring : ringGroup.Rings) {
-                if (ring.SelectionIndex) {
-                    hash = Hash64to32((hash << 32) | *ring.SelectionIndex);
-                }
                 hash = Hash64to32((hash << 32) | ring.ContentHash());
             }
         }
@@ -212,7 +205,7 @@ void TStateStorageInfo::TSelection::MergeReply(EStatus status, EStatus *owner, u
     ui32 outdated = 0;
     ui32 unavailable = 0;
 
-    const ui32 majority = Quorum;
+    const ui32 majority = Sz / 2 + 1;
 
     ui32 cookie = 0;
     for (ui32 i = 0; i < Sz; ++i) {
@@ -258,7 +251,7 @@ void TStateStorageInfo::TSelection::MergeReply(EStatus status, EStatus *owner, u
 }
 
 bool TStateStorageInfo::TRingGroup::SameSelectionParameters(const TRingGroup& rg) const {
-    return Rings.size() == rg.Rings.size() && NToSelect == rg.NToSelect && MinQuorum == rg.MinQuorum
+    return Rings.size() == rg.Rings.size() && NToSelect == rg.NToSelect
         && UseRingIndexForNodeSelection == rg.UseRingIndexForNodeSelection;
 }
 
@@ -267,8 +260,7 @@ bool TStateStorageInfo::TRingGroup::SameConfiguration(const TStateStorageInfo::T
 }
 
 bool operator==(const TStateStorageInfo::TRing& lhs, const TStateStorageInfo::TRing& rhs) {
-    return lhs.IsDisabled == rhs.IsDisabled && lhs.UseRingSpecificNodeSelection == rhs.UseRingSpecificNodeSelection
-        && lhs.SelectionIndex == rhs.SelectionIndex && lhs.Replicas == rhs.Replicas;
+    return lhs.IsDisabled == rhs.IsDisabled && lhs.UseRingSpecificNodeSelection == rhs.UseRingSpecificNodeSelection && lhs.Replicas == rhs.Replicas;
 }
 
 bool operator==(const TStateStorageInfo::TRingGroup& lhs, const TStateStorageInfo::TRingGroup& rhs) {
@@ -369,7 +361,7 @@ ERingGroupState GetRingGroupState(const NKikimrConfig::TStateStorageConfig::TRin
     }
 }
 TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfoImpl(const TString& namePrefix,
-        const NKikimrConfig::TStateStorageConfig& config, ui32 replicaGroup = 1) {
+        const NKikimrConfig::TStateStorageConfig& config) {
     char name[TActorId::MaxServiceIDLength];
     Y_ABORT_UNLESS(namePrefix.size() < TActorId::MaxServiceIDLength - sizeof(ui32) * 2);
     memcpy(name, namePrefix.c_str(), namePrefix.size());
@@ -386,7 +378,8 @@ TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfoImpl(const TString& namePr
     }
 
     const size_t offset = namePrefix.size() + sizeof(ui32);
-    memcpy(name + offset - sizeof(ui32), &replicaGroup, sizeof(replicaGroup));
+    const ui32 stateStorageGroup = 1;
+    memcpy(name + offset - sizeof(ui32), reinterpret_cast<const char *>(&stateStorageGroup), sizeof(ui32));
     memset(name + offset, 0, TActorId::MaxServiceIDLength - offset);
     for (size_t i = 0; i < config.RingGroupsSize(); i++) {
         auto& ringGroup = config.GetRingGroups(i);
@@ -412,12 +405,6 @@ TIntrusivePtr<TStateStorageInfo> BuildStateStorageBoardInfo(const NKikimrConfig:
 
 TIntrusivePtr<TStateStorageInfo> BuildSchemeBoardInfo(const NKikimrConfig::TStateStorageConfig& config) {
     return BuildStateStorageInfoImpl("sbr", config);
-}
-
-TIntrusivePtr<TStateStorageInfo> BuildSchemeBoardInfoForReplicaGroup(const NKikimrConfig::TStateStorageConfig& config, ui32 replicaGroup) {
-    auto info = BuildStateStorageInfoImpl("sbr", config, Max<ui32>(1, replicaGroup));
-    info->SchemeBoardReplicaGroup = replicaGroup;
-    return info;
 }
 
 void BuildStateStorageInfos(const NKikimrConfig::TStateStorageConfig& config,

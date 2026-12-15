@@ -419,7 +419,7 @@ void TStorage::RecordReceiveAttemptDelete(const TString& receiveAttemptId) {
     Batch.AddReceiveAttemptDelete(receiveAttemptId);
 }
 
-std::deque<TReadMessage> TStorage::Read(
+TStorage::TReadResult TStorage::Read(
     TInstant now,
     TInstant visibilityDeadline,
     TPosition& position,
@@ -438,6 +438,12 @@ std::deque<TReadMessage> TStorage::Read(
         if (auto it = ReceiveAttempts_.find(receiveAttemptId); it != ReceiveAttempts_.end()) {
             auto& attempt = it->second;
             for (ui64 offset : attempt.Offsets) {
+                auto [message, _] = GetMessageInt(offset);
+                if (message && IsBehindHeadOfOrderedGroup(offset, *message)) {
+                    return {.Rejected = true};
+                }
+            }
+            for (ui64 offset : attempt.Offsets) {
                 if (auto result = ReadForReplay(offset, visibilityDeadline)) {
                     messages.push_back(std::move(result.value()));
                 }
@@ -449,7 +455,7 @@ std::deque<TReadMessage> TStorage::Read(
                     DoUnlock(message.Offset);
                 }
             }
-            return messages;
+            return {.Messages = std::move(messages)};
         }
     }
 
@@ -467,7 +473,7 @@ std::deque<TReadMessage> TStorage::Read(
         for (const auto& message : messages) {
             DoUnlock(message.Offset);
         }
-        return messages;
+        return {.Messages = std::move(messages)};
     }
 
     if (receiveAttemptId && !messages.empty()) {
@@ -481,7 +487,7 @@ std::deque<TReadMessage> TStorage::Read(
         RecordReceiveAttemptUpsert(receiveAttemptId, ReceiveAttempts_[receiveAttemptId]);
     }
 
-    return messages;
+    return {.Messages = std::move(messages)};
 }
 
 EOperationResult TStorage::Commit(ui64 messageId) {

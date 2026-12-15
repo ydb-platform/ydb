@@ -103,8 +103,17 @@ class WorkloadIndexTtl(WorkloadBase):
     def _enable_ttl(self, table):
         try:
             self.client.query(f'ALTER TABLE `{table}` SET (TTL = Interval("P1D") ON ts);', True)
-        except ydb.Error as error:
-            if not any(f"Table with {index} index doesn't support TTL" in str(error) for index in self.unsupported_ttl):
+        except ydb.BadRequest as error:
+            expected = {f"Table with {index} index doesn't support TTL" for index in self.unsupported_ttl}
+            pending = list(error.issues or ())
+            messages = set()
+            while pending:
+                issue = pending.pop()
+                if issue.issues:
+                    pending.extend(issue.issues)
+                else:
+                    messages.add(issue.message)
+            if not messages or not messages.issubset(expected):
                 raise
             print(f"Verified server rejection of unsupported index TTL on {table}: {error}")
             return False

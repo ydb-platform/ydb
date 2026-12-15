@@ -777,13 +777,14 @@ TOperation::TOperationId CreateAlterTableOperation(
             return opResult.Status();
         } else {
             LOG_W("Failed to " << operationName << " for " << tablePath << ": "
-                << opResult.ToString() << ", retrying");
+                << opResult.Status().GetStatus() << ", " << opResult.Status().GetIssues().ToOneLineString());
             return opResult.Status();
         }
     });
 
     if (operationId.GetKind() == TOperation::TOperationId::UNUSED) {
-        LOG_E("Failed to " << operationName << " for " << tablePath);
+        LOG_E("Failed to " << operationName << " for " << tablePath << ": "
+            << result.GetStatus() << ", " << result.GetIssues().ToOneLineString());
     }
 
     return operationId;

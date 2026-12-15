@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 import threading
 
+import ydb
+
 from ydb.tests.stress.common.common import WorkloadBase
 
 
@@ -54,6 +56,7 @@ class WorkloadEncodings(WorkloadBase):
 
         states = ["DICT", "OFF", "", "DICT", "", "OFF"]
         current_state = 0
+        idempotent = ydb.RetrySettings(idempotent=True)
         while not self.is_stop_requested():
             query = f"INSERT INTO `{table_path}` (`id`, `i64Val`) VALUES "
             for v in i_values:
@@ -72,6 +75,7 @@ class WorkloadEncodings(WorkloadBase):
                     WHERE i64Val % 2 == 1
                 """,
                 False,
+                retry_settings=idempotent,
             )
 
             distinct_no_optimization = self.client.query(
@@ -80,6 +84,7 @@ class WorkloadEncodings(WorkloadBase):
                     SELECT SOME(i64Val) AS res FROM `{table_path}` GROUP BY i64Val;
                 """,
                 False,
+                retry_settings=idempotent,
             )
 
             distinct_with_optimization = self.client.query(
@@ -88,6 +93,7 @@ class WorkloadEncodings(WorkloadBase):
                     SELECT SOME(i64Val) AS res FROM `{table_path}` GROUP BY i64Val;
                 """,
                 False,
+                retry_settings=idempotent,
             )
 
             total_rows_actual = self.client.query(
@@ -95,6 +101,7 @@ class WorkloadEncodings(WorkloadBase):
                     SELECT count(*) AS res FROM `{table_path}`;
                 """,
                 False,
+                retry_settings=idempotent,
             )[0].rows[0]['res']
 
             if total_rows != total_rows_actual:

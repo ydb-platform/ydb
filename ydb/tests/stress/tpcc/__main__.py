@@ -11,6 +11,7 @@ if __name__ == '__main__':
     parser.add_argument('--database', default=None, required=True, help='A database to connect')
     parser.add_argument('--duration', default=120, type=int, help='A duration of workload in seconds')
     parser.add_argument('--warmup', default=30, type=int, help="Warmup duration in seconds (0 selects the CLI default)")
+    parser.add_argument('--retry-import', action='store_true', help='Retry a failed import once using freshly initialized TPC-C tables')
     parser.add_argument('--warehouses', default=100, type=int, help='Number of warehouses')
     parser.add_argument('--path', default='tpcc_workload', help='Table path prefix')
     parser.add_argument('--log_file', default=None, help='Append log into specified file')
@@ -32,14 +33,14 @@ if __name__ == '__main__':
 
     workload = YdbTpccWorkload(args.endpoint, args.database, duration=args.duration, warehouses=args.warehouses, tables_prefix=args.path, tx_mode=args.tx_mode, warmup=args.warmup)
     if args.phase == 'prepare':
-        workload.import_data()
+        workload.import_data(retry_import=args.retry_import)
     elif args.phase == 'run':
         workload.start()
         workload.join()
     elif args.phase == 'clean':
         workload.clean_data()
     else:
-        workload.import_data()
+        workload.import_data(retry_import=args.retry_import)
         workload.start()
         workload.join()
         workload.clean_data()

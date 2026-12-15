@@ -55,13 +55,20 @@ class YdbTpccWorkload(WorkloadBase):
         subprocess.run(cmd, check=True, text=True)
         print(f"End at {time.time()}")
 
-    def import_data(self):
-        self.cmd_run(
-            self.get_command_prefix(['init', '--log-level', 'NOTICE', '--warehouses', self.warehouses])
-        )
-        self.cmd_run(
-            self.get_command_prefix(['import', '--log-level', 'NOTICE', '--no-tui', '--warehouses', self.warehouses])
-        )
+    def import_data(self, *, retry_import=False):
+        init = self.get_command_prefix(['init', '--log-level', 'NOTICE', '--warehouses', self.warehouses])
+        load = self.get_command_prefix(['import', '--log-level', 'NOTICE', '--no-tui', '--warehouses', self.warehouses])
+        self.cmd_run(init)
+        try:
+            self.cmd_run(load)
+        except subprocess.CalledProcessError:
+            if not retry_import:
+                raise
+            # Import requires empty tables. Only clean the TPC-C tables after our init succeeded.
+            logger.exception("Import failed, rebuilding this run's TPC-C tables for one retry")
+            self.cmd_run(self.get_command_prefix(['clean']))
+            self.cmd_run(init)
+            self.cmd_run(load)
 
     def clean_data(self):
         self.cmd_run(

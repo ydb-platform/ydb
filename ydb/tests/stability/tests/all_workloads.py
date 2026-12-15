@@ -169,7 +169,7 @@ def _init_stress_utils():
                 "--endpoint", "grpc://{node_host}:2135",
                 "--path", "workload_tpcc_{node_host}_{test_run_uuid}",
                 "--warehouses", "1000",
-                "--phase", "prepare",
+                "--phase", "prepare", "--retry-import",
             ],
             'args': [
                 "--endpoint", "grpc://{node_host}:2135",

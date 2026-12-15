@@ -125,7 +125,9 @@ class ParallelWorkloadTestBase:
             logging.debug(f"Deploy finished with {preparation_result}")
 
             # PRE-NEMESIS: one-time data import and other setup steps
-            stress_executor.run_pre_nemesis_commands(workload_params, preparation_result['deployed_nodes'])
+            preparation_result['preparation_failures'] = stress_executor.run_pre_nemesis_commands(
+                workload_params, preparation_result['deployed_nodes'],
+            )
 
             # PHASE 2: EXECUTION (run workloads in parallel)
             execution_result = stress_executor.execute_stress_runs(

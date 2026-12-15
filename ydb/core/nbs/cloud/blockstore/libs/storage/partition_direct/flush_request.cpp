@@ -97,6 +97,11 @@ TFlushRequestExecutor::GetFuture() const
     return Promise.GetFuture();
 }
 
+NThreading::TFuture<TFlushRequestExecutor::TResponse>
+TFlushRequestExecutor::GetTransportFuture() const {
+    return TransportPromise.GetFuture();
+}
+
 void TFlushRequestExecutor::DoRun()
 {
     ScheduleRequestTimeout();

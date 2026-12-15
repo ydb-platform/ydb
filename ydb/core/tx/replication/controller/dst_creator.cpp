@@ -1,6 +1,8 @@
+#include "dst_scheme_tx_actor.h"
 #include "dst_creator.h"
 #include "logging.h"
 #include "private_events.h"
+#include "target_discoverer.h"
 #include "util.h"
 #include "topic_mirror.h"
 
@@ -122,7 +124,9 @@ bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
 
 } // anonymous namespace
 
-class TDstCreator: public TActorBootstrapped<TDstCreator> {
+class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
+    friend class TDstSchemeTxActor<TDstCreator>;
+
     bool IsStandby() const {
         return DesiredState == TReplication::EState::Ready;
     }
@@ -290,6 +294,13 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
         Ydb::Table::CreateTableRequest scheme;
         const auto description = result.GetTableDescription();
+        if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !Switchover) {
+            if (const auto index = FindBuildingIndex(description)) {
+                // A destination index created now would be ready but empty; a later round retries the join.
+                return Error(NKikimrScheme::StatusNotAvailable, TStringBuilder()
+                    << "Source index is being built: " << index);
+            }
+        }
         description.SerializeTo(scheme);
 
         // SDK table descriptions do not retain literal defaults when serialized.
@@ -477,28 +488,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
     }
 
-    void AllocateTxId() {
-        WaitingTxId = 0;
-        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
-        Become(&TThis::StateAllocateTxId);
-    }
-
-    STATEFN(StateAllocateTxId) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateAllocateTxId"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        TxId = ev->Get()->TxId;
-        PipeCache = ev->Get()->Services.LeaderPipeCache;
+    void OnTxIdAllocated() {
         if (SwitchoverTx.HasAlterTable()) {
             ExecuteSchemeTx(SwitchoverTx);
         } else if (InitialScan || CreatePlaceholder) {
@@ -536,38 +526,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         AllocateTxId();
     }
 
-    void ExecuteSchemeTx(const NKikimrSchemeOp::TModifyScheme& tx) {
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
-        *ev->Record.AddTransaction() = tx;
-
-        if (Owner) {
-            ev->Record.SetOwner(Owner);
-        }
-
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
-        Become(&TThis::StateExecuteSchemeTx);
-    }
-
-    STATEFN(StateExecuteSchemeTx) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateExecuteSchemeTx"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, Handle);
-            hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        const auto& record = ev->Get()->Record;
-        if (record.GetTxId() != TxId) {
-            return;
-        }
-
+    void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusAccepted:
             if (!NeedToCheck) {
@@ -611,21 +570,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
     }
 
-    void SubscribeTx(ui64 txId) {
-        YDB_LOG_DEBUG("Subscribe tx",
-            {"txId", txId});
-        WaitingTxId = txId;
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
-    }
-
-    void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        if (!WaitingTxId || ev->Get()->Record.GetTxId() != WaitingTxId) {
-            return;
-        }
-
+    void OnSchemeTxComplete() {
         if (NeedToCheck) {
             DescribeDstPath();
         } else {
@@ -1364,52 +1309,55 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_CREATOR;
     }
 
-    explicit TDstCreator(
-            const TActorId& parent,
-            ui64 schemeShardId,
-            const TActorId& proxy,
-            const TPathId& pathId,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TString& srcPath,
-            const TString& dstPath,
-            EReplicationMode mode,
-            EConsistencyLevel consistency,
-            const TString& database,
-            bool initialScan,
-            TReplication::EState desiredState,
-            bool switchover,
-            TTopicMirrorSettings&& topicMirror,
-            const TString& streamName,
-            const TString& streamPath,
-            bool strictOwnership = false,
-            bool probeOnly = false)
-        : Parent(parent)
-        , SchemeShardId(schemeShardId)
-        , YdbProxy(proxy)
-        , PathId(pathId)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , SrcPath(srcPath)
-        , StreamName(streamName)
-        , StreamPath(streamPath)
-        , DstPath(dstPath)
-        , Mode(mode)
-        , Consistency(consistency)
-        , InitialScan(initialScan)
-        , Switchover(switchover)
+    explicit TDstCreator(const TDstCreatorSettings& settings)
+        : TDstCreator(settings, TTopicMirrorSettings())
+    {
+    }
+
+    explicit TDstCreator(const TDstTopicCreatorSettings& settings, TTopicMirrorSettings&& topicMirror)
+        : TDstCreator(TDstCreatorSettings{
+                .Parent = settings.Parent,
+                .SchemeShardId = settings.SchemeShardId,
+                .Proxy = settings.Proxy,
+                .Database = settings.Database,
+                .PathId = settings.PathId,
+                .ReplicationId = settings.ReplicationId,
+                .TargetId = settings.TargetId,
+                .Kind = TReplication::ETargetKind::Topic,
+                .SrcPath = settings.SrcPath,
+                .DstPath = settings.DstPath,
+                .InitialScan = !settings.Switchover,
+                .Switchover = settings.Switchover,
+            }, std::move(topicMirror))
+    {
+    }
+
+    TDstCreator(const TDstCreatorSettings& settings, TTopicMirrorSettings&& topicMirror)
+        : Parent(settings.Parent)
+        , SchemeShardId(settings.SchemeShardId)
+        , YdbProxy(settings.Proxy)
+        , PathId(settings.PathId)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , SrcPath(settings.SrcPath)
+        , StreamName(settings.StreamName)
+        , StreamPath(settings.StreamPath)
+        , DstPath(settings.DstPath)
+        , Mode(settings.Mode)
+        , Consistency(settings.Consistency)
+        , InitialScan(settings.InitialScan)
+        , Switchover(settings.Switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
-        , CreatePlaceholder(kind != TReplication::ETargetKind::Topic
-            && !initialScan && !switchover && desiredState == TReplication::EState::Paused)
-        , DesiredState(desiredState)
+        , CreatePlaceholder(Kind != TReplication::ETargetKind::Topic
+            && !InitialScan && !Switchover && settings.DesiredState == TReplication::EState::Paused)
+        , DesiredState(settings.DesiredState)
         , TopicMirror(std::move(topicMirror))
         , LogPrefix(CreateActorLogPrefix("DstCreator", ReplicationId, TargetId))
-        , Database(database)
-        , StrictOwnership(strictOwnership)
-        , ProbeOnly(probeOnly)
+        , Database(settings.Database)
+        , StrictOwnership(settings.StrictOwnership)
+        , ProbeOnly(settings.ProbeOnly)
     {
     }
 
@@ -1525,8 +1473,6 @@ private:
     TString Owner;
     TVector<TString> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
-    ui64 TxId = 0;
-    ui64 WaitingTxId = 0;
     NKikimrSchemeOp::TModifyScheme TxBody;
     NKikimrSchemeOp::TModifyScheme SwitchoverTx;
     ui64 SwitchoverPathVersion = 0;
@@ -1537,7 +1483,6 @@ private:
     };
     std::optional<TRefusal> SwitchoverRefusal;
     std::optional<TRefusal> PendingError;
-    TActorId PipeCache;
     bool NeedToCheck = false;
     bool AssignOwner = false;
     const bool StrictOwnership;
@@ -1615,42 +1560,49 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
             target->GetSrcPath(), target->GetStreamConsumerName());
-        return CreateDstTopicCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-            replication->GetDatabase(), replication->GetPathId(),
-            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(),
-            std::move(topicMirror), IsSwitchover(replication->GetConfig()));
+        return CreateDstTopicCreator({
+            .Parent = ctx.SelfID,
+            .SchemeShardId = replication->GetSchemeShardId(),
+            .Proxy = replication->GetYdbProxy(),
+            .Database = replication->GetDatabase(),
+            .PathId = replication->GetPathId(),
+            .ReplicationId = replication->GetId(),
+            .TargetId = target->GetId(),
+            .SrcPath = target->GetSrcPath(),
+            .DstPath = target->GetDstPath(),
+            .Switchover = IsSwitchover(replication->GetConfig()),
+        }, std::move(topicMirror));
     }
 
-    return CreateDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-        replication->GetDatabase(), replication->GetPathId(),
-        replication->GetId(), target->GetId(), target->GetKind(), target->GetSrcPath(), target->GetDstPath(),
-        EReplicationMode::ReadOnly, ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
-        replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
-        IsSwitchover(replication->GetConfig()),
-        target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
-        IsSchemaSync(replication->GetConfig()), probeOnly);
+    return CreateDstCreator({
+        .Parent = ctx.SelfID,
+        .SchemeShardId = replication->GetSchemeShardId(),
+        .Proxy = replication->GetYdbProxy(),
+        .Database = replication->GetDatabase(),
+        .PathId = replication->GetPathId(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Kind = target->GetKind(),
+        .SrcPath = target->GetSrcPath(),
+        .DstPath = target->GetDstPath(),
+        .Mode = EReplicationMode::ReadOnly,
+        .Consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
+        .InitialScan = replication->GetConfig().GetInitialScan(),
+        .DesiredState = replication->GetDesiredState(),
+        .Switchover = IsSwitchover(replication->GetConfig()),
+        .StreamName = target->GetStreamName(),
+        .StreamPath = target->GetStreamName() ? target->GetStreamPath() : TString(),
+        .StrictOwnership = IsSchemaSync(replication->GetConfig()),
+        .ProbeOnly = probeOnly,
+    });
 }
 
-IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
-        const TString& database, const TPathId& pathId,
-        ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TString& srcPath, const TString& dstPath,
-        EReplicationMode mode, EConsistencyLevel consistency, bool initialScan,
-        TReplication::EState desiredState, bool switchover,
-        const TString& streamName, const TString& streamPath, bool strictOwnership, bool probeOnly)
-{
-    return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath,
-        mode, consistency, database, initialScan, desiredState, switchover, {},
-        streamName, streamPath, strictOwnership, probeOnly);
+IActor* CreateDstCreator(TDstCreatorSettings s) {
+    return new TDstCreator(s);
 }
 
-IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
-        const TString& database, const TPathId& pathId,
-        ui64 rid, ui64 tid, const TString& srcPath, const TString& dstPath,
-        TTopicMirrorSettings&& topicMirror, bool switchover)
-{
-    return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, TReplication::ETargetKind::Topic,
-        srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, !switchover,
-        TReplication::EState::Ready, switchover, std::move(topicMirror), {}, {});
+IActor* CreateDstTopicCreator(TDstTopicCreatorSettings s, TTopicMirrorSettings&& topicMirror) {
+    return new TDstCreator(s, std::move(topicMirror));
 }
 
 }

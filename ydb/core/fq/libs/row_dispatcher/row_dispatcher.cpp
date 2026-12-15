@@ -25,7 +25,7 @@
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 #include <util/generic/queue.h>
 #include <util/stream/format.h>
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 

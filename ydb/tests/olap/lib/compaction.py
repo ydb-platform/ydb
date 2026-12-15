@@ -164,7 +164,24 @@ def force_datashard_compact_sdk(driver, tables: list[str], timeout: float):
                         logging.warning('Could not forget compaction operation %s for %s', operation_id, table, exc_info=True)
 
 
-def column_compaction_query(tables):
+def column_compaction_query(tables, *, include_portions=False):
+    if include_portions:
+        # Tiling planners expose no tasks. Track active (tablet, portion) pairs even
+        # when compaction replaces portions without changing their count.
+        return ' UNION ALL '.join(
+            f"""SELECT {json.dumps(table)}u AS table_path, tasks.pending AS pending,
+                       state.portions AS portions, state.fingerprint AS fingerprint
+                FROM (
+                    SELECT COUNT(*) AS pending FROM `{table}/.sys/primary_index_optimizer_stats`
+                    WHERE CAST(JSON_VALUE(CAST(Details AS JsonDocument), "$.weight") AS Uint64) > 0
+                ) AS tasks CROSS JOIN (
+                    SELECT COUNT(*) AS portions,
+                           SUM(Digest::CityHash(CAST(TabletId AS String) || ":" || CAST(PortionId AS String))) AS fingerprint
+                    FROM `{table}/.sys/primary_index_portion_stats`
+                    WHERE Activity = 1
+                ) AS state"""
+            for table in tables
+        )
     return ' UNION ALL '.join(
         f"""SELECT {json.dumps(table)}u AS table_path, COUNT(*) AS pending
             FROM `{table}/.sys/primary_index_optimizer_stats`
@@ -173,16 +190,40 @@ def column_compaction_query(tables):
     )
 
 
-def wait_column_compaction(tables, execute_query, *, timeout=None, interval=1):
+def wait_column_compaction(tables, execute_query, *, timeout=None, interval=1, stable_for=0):
     deadline = None if timeout is None else time.monotonic() + timeout
+    tables = list(tables)
+    if not tables:
+        return
+    query = column_compaction_query(tables, include_portions=stable_for > 0)
+    previous = {}
+    stable_since = {}
     pending_tables = tables
     while pending_tables:
-        remaining = None if deadline is None else deadline - time.monotonic()
+        poll_started = time.monotonic()
+        remaining = None if deadline is None else deadline - poll_started
         if remaining is not None and remaining <= 0:
             raise TimeoutError(f'Compaction timed out for {", ".join(pending_tables)}')
-        rows = execute_query(column_compaction_query(tables), remaining)
-        pending = {row['table_path']: row['pending'] for row in rows}
-        pending_tables = [table for table in tables if pending[table]]
+        rows = {row['table_path']: row for row in execute_query(query, remaining)}
+        now = time.monotonic()
+        pending_tables = []
+        next_poll = now + interval
+        for table in tables:
+            row = rows[table]
+            if row['pending']:
+                stable_since.pop(table, None)
+                pending_tables.append(table)
+            elif stable_for:
+                snapshot = (row['portions'], row['fingerprint'])
+                if previous.get(table) != snapshot or table not in stable_since:
+                    stable_since[table] = now
+                    previous[table] = snapshot
+                # The snapshot could have been read as early as the start of this poll.
+                stable_at = stable_since[table] + stable_for
+                if poll_started < stable_at:
+                    pending_tables.append(table)
+                    next_poll = min(next_poll, stable_at)
         if pending_tables:
-            delay = interval if deadline is None else min(interval, max(0, deadline - time.monotonic()))
-            time.sleep(delay)
+            if deadline is not None:
+                next_poll = min(next_poll, deadline)
+            time.sleep(max(0, next_poll - time.monotonic()))

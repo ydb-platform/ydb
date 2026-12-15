@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
 import pytest
-import library.python.port_manager
 import yatest
 
 from ydb.tests.library.stress.fixtures import StressFixture
@@ -10,8 +9,6 @@ from ydb.tests.library.stress.fixtures import StressFixture
 class TestYdbTopicWorkload(StressFixture):
     @pytest.fixture(autouse=True, scope="function")
     def setup(self, request):
-        port_manager = library.python.port_manager.PortManager()
-        self.kafka_api_port = port_manager.get_port()
         extra_feature_flags = [
             "enable_kafka_native_balancing",
             "enable_kafka_transactions",
@@ -23,7 +20,7 @@ class TestYdbTopicWorkload(StressFixture):
                 "enable_topic_messages_batching",
             ])
         yield from self.setup_cluster(
-            kafka_api_port=self.kafka_api_port,
+            kafka_api_port="auto",
             extra_feature_flags=extra_feature_flags,
             kafka_auto_create_topics=True,
         )

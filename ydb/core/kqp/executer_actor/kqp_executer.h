@@ -15,6 +15,7 @@
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io_factory.h>
@@ -50,6 +51,7 @@ struct TEvKqpExecuter {
         std::optional<ui64> BrokenLockQuerySpanId;
 
         std::optional<TCurrentExecStatsReport> CurrentExecutionStats;
+        std::unique_ptr<NKqpProto::TKqpStatsQuery> SubqueryStats;
         ui64 ResultRowsCount = 0;
         ui64 ResultRowsBytes = 0;
         ui64 LocksBrokenAsBreaker = 0;
@@ -178,6 +180,10 @@ IActor* CreateKqpSchemeExecuter(
     bool expectsResult = false, TTxAllocatorState::TPtr txAlloc = nullptr,
     const TActorId& kqpTempTablesAgentActor = TActorId(), NWilson::TTraceId traceId = {},
     TInstant deadline = TInstant::Max());
+
+IActor* CreateKqpPublishChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, const TActorId& target, const TString& database,
+    TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,
+    NFormats::TFormatsSettings formats, const TUserRequestContext& requestContext, Ydb::Table::QueryStatsCollection::Mode statsMode);
 
 IActor* CreateKqpUnsafeTruncateExecuter(
     TKqpPhyTxHolder::TConstPtr phyTx, const TActorId& target, const TString& database,

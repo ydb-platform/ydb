@@ -3007,25 +3007,27 @@ FROM `{table_name}`"""
         join_row_table = f"test_join_and_other_ops_join_row_table_{local_topics!s:.1}_{additional_operator}"
         join_column_table = f"test_join_and_other_ops_join_column_table_{local_topics!s:.1}_{additional_operator}"
         output_table = f"test_join_and_other_ops_output_table_{local_topics!s:.1}_{additional_operator}"
-        kikimr.ydb_client.query(f"""
-            CREATE TABLE `{join_row_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key)
-            );
-            CREATE TABLE `{join_column_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key)
-            ) WITH (
-                STORE = COLUMN
-            );
-            CREATE TABLE `{output_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key, Value)
-            );
-        """)
+
+        def create_empty_table(name: str, primary_key: list[str], store: str) -> None:
+            # The SDK retries the whole query, even when a CREATE has already taken effect.
+            kikimr.ydb_client.query(f"""
+                CREATE TABLE IF NOT EXISTS `{name}` (
+                    Key Int32 NOT NULL,
+                    Value String NOT NULL,
+                    PRIMARY KEY ({", ".join(primary_key)})
+                ) WITH (STORE = {store});
+            """)
+            path = f"{kikimr.get_database_name()}/{name}"
+            table = kikimr.ydb_client.driver.table_client.describe_table(path)
+            columns = {column.name: column.type for column in table.columns}
+            assert columns == {"Key": ydb.PrimitiveType.Int32, "Value": ydb.PrimitiveType.String}, path
+            assert table.primary_key == primary_key, path
+            assert table.is_column_table() == (store == "COLUMN"), path
+            assert not kikimr.ydb_client.query(f"SELECT * FROM `{name}` LIMIT 1")[0].rows, path
+
+        create_empty_table(join_row_table, ["Key"], "ROW")
+        create_empty_table(join_column_table, ["Key"], "COLUMN")
+        create_empty_table(output_table, ["Key", "Value"], "ROW")
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_row_table}`
                 (Key, Value)

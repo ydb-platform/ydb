@@ -702,7 +702,7 @@ public:
     bool PruneOutputs(const TUnorderedIUs& liveOut, TExprContext& ctx) override;
     // Names are resolved from the current registry only for presentation.
     TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
-    virtual TString GetExplainName() const override { return RangeInfo.has_value() ? "TableRangeScan" : "TableFullScan"; }
+    virtual TString GetExplainName() const override { return HasRanges() ? "TableRangeScan" : "TableFullScan"; }
     NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
 
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
@@ -710,6 +710,10 @@ public:
     NYql::EStorageType GetTableStorageType() const;
 
     TExprNode::TPtr GetRanges() const { return RangeInfo ? RangeInfo->ComputeNode : nullptr; }
+    // RangeInfo with no range carries only point prefixes for a lookup join: the read itself is a full scan.
+    bool HasRanges() const {
+        return RangeInfo && (RangeInfo->ComputeNode || RangeInfo->LiteralRange || RangeInfo->ExpectedMaxRanges);
+    }
     TExprNode::TPtr GetLiteralRange() const { return RangeInfo ? RangeInfo->LiteralRange : nullptr; }
     TExprNode::TPtr GetTable() const { return TableCallable; }
 

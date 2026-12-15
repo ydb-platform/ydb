@@ -2156,6 +2156,41 @@ Y_UNIT_TEST(WalReplayOfMessageMovedAndDeletedInOneBatch) {
     UNIT_ASSERT_VALUES_EQUAL(loaded.GetMessageCount(), 1);
 }
 
+// The delayed tail is stored as Unprocessed in AddedMessages and becomes Delayed via ChangedMessages.
+// Replay must not clear the locked head while applying that status.
+Y_UNIT_TEST(WalReplayOfDelayedTailKeepsLockedHead) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = true});
+    storage.SetRetentionPeriod(TDuration::Seconds(5));
+    UNIT_ASSERT(storage.AddMessage(0, true, 7, now));
+
+    TStorage::TPosition position;
+    auto head = storage.Next(now + TDuration::Seconds(60), position);
+    UNIT_ASSERT(head.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(head->Offset, 0);
+
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    storage.ExtractBatch();
+    UNIT_ASSERT(storage.SerializeTo(snapshot));
+
+    UNIT_ASSERT(storage.AddMessage(1, true, 7, now + TDuration::Seconds(20), TDuration::Seconds(30)));
+
+    NKikimrPQ::TMLPStorageWAL wal;
+    UNIT_ASSERT(storage.ExtractBatch().SerializeTo(wal));
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.SetRetentionPeriod(TDuration::Seconds(5));
+    UNIT_ASSERT(loaded.Initialize(snapshot));
+    UNIT_ASSERT(loaded.ApplyWAL(wal));
+    loaded.InitMetrics();
+
+    timeProvider->Tick(TDuration::Seconds(6));
+    loaded.Compact();
+    UNIT_ASSERT_VALUES_EQUAL(loaded.GetMessageCount(), 1);
+}
+
 Y_UNIT_TEST(StorageSerialization_WAL_WithMoveBaseTime_Deadline) {
     auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
 

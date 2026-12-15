@@ -959,6 +959,40 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(FindSeen(*result, "/Root/app/topic"));
     }
 
+    // With EnableTopicReplication off, followed topics stay and new ones are not joined.
+    Y_UNIT_TEST(NewTopicNotJoinedWhenTopicReplicationIsOff) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("known", EType::Topic, 10, 20), Entry("fresh", EType::Topic, 10, 30)};
+        f.State->Topics["/Root/app/known"] = TopicProto(1);
+        f.State->Topics["/Root/app/fresh"] = TopicProto(1);
+        auto request = f.TopicRequest({{"/Root/app/known", "20", TReplication::ETargetKind::Topic}});
+        request.JoinNewTopics = false;
+
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(FindSeen(*result, "/Root/app/known"));
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/fresh"));
+        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/fresh"}));
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/fresh"), 0);
+    }
+
+    // With EnableTopicReplication off, a followed topic recreated at its path retires the old target.
+    Y_UNIT_TEST(ReplacedTopicRetiredWhenTopicReplicationIsOff) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
+        f.State->Topics["/Root/app/topic"] = TopicProto(1);
+        f.State->Paths["/Root/app/topic"] = EType::Topic; // a kind check alone would keep the old target
+        auto request = f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}});
+        request.JoinNewTopics = false;
+
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/topic"));
+        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/topic"}));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
+    }
+
     Y_UNIT_TEST(KnownTopicIsDescribedEveryWalk) {
         TFixture f;
         f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};

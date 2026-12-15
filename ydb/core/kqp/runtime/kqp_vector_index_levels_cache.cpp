@@ -109,12 +109,13 @@ public:
 
         ui64 maxAllowedSizeBytes = RmConfig.GetKqpLevelCacheMaxSizeBytes();
 
-        if ((maxCurrentSizeBytes == 0 || leftBytes < static_cast<i64>(increaseBatchSize))
+        if ((leftBytes < static_cast<i64>(increaseBatchSize) || Cache_->HasRejectedEntry())
             && static_cast<ui64>(maxCurrentSizeBytes) + increaseBatchSize <= maxAllowedSizeBytes) {
 
             auto res = ResourceManager->AllocateResources(*Tx, 1, NRm::TKqpResourcesRequest{.Memory=increaseBatchSize});
             if (res) {
                 Cache_->SetMaxBytes(maxCurrentSizeBytes + increaseBatchSize);
+                Cache_->ResetHasRejectedEntry();
                 YDB_LOG_NOTICE("Vector index levels cache max size increased",
                     {"newMaxSize", HumanReadableSize(maxCurrentSizeBytes + increaseBatchSize, ESizeFormat::SF_BYTES)},
                     {"previousMaxSize", HumanReadableSize(maxCurrentSizeBytes, ESizeFormat::SF_BYTES)});
@@ -191,6 +192,7 @@ void TVectorIndexLevelsCache::Put(const TPathId& tableId, const TString& seriali
 
     const size_t bytes = EstimateCachedDataBytes(*data);
     if (bytes > MaxCacheBytes_.load()) {
+        HasRejectedEntry_.store(true);
         return;
     }
     Evict(bytes);

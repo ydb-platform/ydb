@@ -110,6 +110,12 @@ public:
         return BytesTotal_;
     }
 
+    bool HasRejectedEntry() const { return HasRejectedEntry_.load(); }
+
+    void ResetHasRejectedEntry() {
+        HasRejectedEntry_.store(false);
+    }
+
     // Counters argument: a parent group under which the cache exposes its
     // metrics. Pass nullptr in tests / contexts without a counters tree — the
     // cache attaches to a private group and metric updates become no-op-ish.
@@ -144,6 +150,7 @@ private:
     }
 
     std::atomic<ui64> MaxCacheBytes_;
+    std::atomic<bool> HasRejectedEntry_;
     size_t BytesTotal_ = 0;
 
     mutable TRWMutex Lock_;

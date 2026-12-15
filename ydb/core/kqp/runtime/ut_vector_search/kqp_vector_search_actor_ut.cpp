@@ -1114,6 +1114,25 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT(!cache->Get(tableId, hugeKey));
         }
 
+        Y_UNIT_TEST(PutRemembersRejectedEntryUntilRoomAvailable) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const auto hugeKey = ParentCacheKey(2);
+            TString hugeCentroid(2 << 20, 'x');
+            auto huge = CachedChildren({{10, hugeCentroid}});
+            const size_t hugeBytes = EstimateCachedDataBytes(*huge);
+            UNIT_ASSERT_C(hugeBytes > cache->MaxBytes(), "Test entry should be larger than the cache");
+
+            cache->Put(tableId, hugeKey, std::move(huge));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(cache->HasRejectedEntry(), true);
+
+            cache->SetMaxBytes(hugeBytes);
+            cache->Put(tableId, hugeKey, CachedChildren({{10, hugeCentroid}}));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+            UNIT_ASSERT(cache->Get(tableId, hugeKey));
+        }
+
         Y_UNIT_TEST(PutKeepsAlreadySortedRows) {
             auto cache = MakeLevelsCache();
             const auto tableId = LevelTablePathId();

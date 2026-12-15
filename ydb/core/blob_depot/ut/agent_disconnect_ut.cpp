@@ -1335,6 +1335,42 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         UNIT_ASSERT(env.ReceiveHotWriteCredit(writer, NKikimrProto::OK) >= 100);
     }
 
+    Y_UNIT_TEST(HotWriteCreditWaitExpiresWithoutCallerDeadline) {
+        TTestEnv env(TAsyncMode{.MaxPendingBytes = MaxWriteCreditBytes});
+        const auto agent = env.StartAgent();
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const TLogoBlobID hot(12345, 1, 1, 0, MaxBlobSize, 0);
+        const TLogoBlobID waiting(12345, 1, 2, 0, MaxWriteCreditBytes - MaxBlobSize + 1, 0);
+        const auto timeout = 2 * DefaultS3PutTimeout;
+
+        // An admitted PUT can finish its commit after the credit deadline.
+        TBlockEvents<TEvBlobDepot::TEvCommitBlobSeqResult> commits(env.Runtime);
+        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(
+            hot, TString(hot.BlobSize(), 'h'), TInstant::Max())));
+        env.Runtime.WaitFor("hot PUT commit", [&] { return !commits.empty(); }, TDuration::Seconds(1));
+        env.Runtime.AdvanceCurrentTime(timeout);
+        UNIT_ASSERT(!env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, TDuration::Seconds(1)));
+        commits.Stop().Unblock();
+        const auto stored = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, TDuration::Seconds(1));
+        UNIT_ASSERT(stored);
+        UNIT_ASSERT_VALUES_EQUAL_C(stored->Get()->Status, NKikimrProto::OK, stored->Get()->ErrorReason);
+
+        // The test router never completes cooling. Hold the tablet's reply to exercise the agent watchdog.
+        TBlockEvents<TEvBlobDepot::TEvHotWriteCreditResult> replies(env.Runtime);
+        const auto start = env.Runtime.GetCurrentTime();
+        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(
+            waiting, TString(waiting.BlobSize(), 'w'), TInstant::Max())));
+        const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, timeout + TDuration::Seconds(1));
+        UNIT_ASSERT_C(result, "PUT still waiting for hot write credit");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Id, waiting);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::TIMEOUT, result->Get()->ErrorReason);
+        UNIT_ASSERT(env.Runtime.GetCurrentTime() >= start + timeout);
+        env.Runtime.WaitFor("tablet credit deadline", [&] { return !replies.empty(); }, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrProto::DEADLINE);
+        replies.Stop().Unblock();
+        UNIT_ASSERT(!env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, TDuration::Seconds(1)));
+    }
+
     Y_UNIT_TEST(HotWriteCreditQueueBoundsPendingPayloads) {
         TTestEnv env(TAsyncMode{.MaxPendingBytes = MaxWriteCreditBytes});
         const auto owner = env.Connect(1);

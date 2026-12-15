@@ -24,6 +24,7 @@ STATE_TABLE_CONFIG_KEY = "ci_metrics_state"
 WATERMARK_KEY = "export_watermark"
 OPEN_RUNS_KEY = "open_runs"
 FAILED_RUNS_KEY = "failed_runs"
+CURSORS_KEY = "export_cursors"
 
 # A completed run whose jobs could not be listed is retried this many times
 # before it is dropped, so a deleted run cannot be retried forever.
@@ -122,25 +123,13 @@ def write_state(name: str, payload: Dict[str, Any], table_path: Optional[str] = 
 
 
 def load_watermark(table_path: Optional[str] = None) -> Tuple[Optional[datetime], bool]:
-    """Return (watermark, read_ok). read_ok is false when the read itself failed.
-
-    Unlike a MAX(exported_at) scan over the metrics table, this has no lookback
-    floor, so a watermark of any age is visible.
-    """
+    """Cold fallback when a workflow has no export_cursors entry yet."""
     payload, ok = read_state(WATERMARK_KEY, table_path)
     if not ok:
         return None, False
     if payload is None:
         return None, True
     return parse_datetime(payload.get("exported_until")), True
-
-
-def save_watermark(moment: datetime, table_path: Optional[str] = None) -> bool:
-    return write_state(
-        WATERMARK_KEY,
-        {"exported_until": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
-        table_path,
-    )
 
 
 def _refs_from_payload(payload: Optional[Dict[str, Any]]) -> List[RunRef]:
@@ -172,6 +161,29 @@ def save_open_runs(refs: List[RunRef], table_path: Optional[str] = None) -> bool
     )
 
 
+def save_open_runs_merged(
+    pending: List[RunRef],
+    baseline: List[RunRef],
+    table_path: Optional[str] = None,
+) -> bool:
+    """Write pending open refs without dropping refs another exporter just added."""
+    remote, ok = load_open_runs(table_path)
+    if not ok:
+        return False
+    baseline_set = set(baseline)
+    merged: List[RunRef] = []
+    seen = set()
+    for ref in pending:
+        if ref not in seen:
+            merged.append(ref)
+            seen.add(ref)
+    for ref in remote:
+        if ref not in baseline_set and ref not in seen:
+            merged.append(ref)
+            seen.add(ref)
+    return save_open_runs(merged, table_path)
+
+
 def load_failed_runs(table_path: Optional[str] = None) -> Tuple[Dict[RunRef, int], bool]:
     payload, ok = read_state(FAILED_RUNS_KEY, table_path)
     if not ok:
@@ -200,6 +212,26 @@ def save_failed_runs(failed: Dict[RunRef, int], table_path: Optional[str] = None
     return write_state(FAILED_RUNS_KEY, {"runs": runs}, table_path)
 
 
+def save_failed_runs_merged(
+    local: Dict[RunRef, int],
+    baseline: Dict[RunRef, int],
+    table_path: Optional[str] = None,
+) -> bool:
+    """Merge with the current row so a concurrent exporter's new retries survive."""
+    remote, ok = load_failed_runs(table_path)
+    if not ok:
+        return False
+    merged = dict(local)
+    for ref, tries in remote.items():
+        if ref not in baseline:
+            merged[ref] = max(merged.get(ref, 0), tries)
+        elif ref not in local and tries > baseline.get(ref, 0):
+            merged[ref] = tries
+        elif ref in local:
+            merged[ref] = max(local[ref], tries)
+    return save_failed_runs(merged, table_path)
+
+
 def record_failure(failed: Dict[RunRef, int], ref: RunRef) -> bool:
     """Count one more failure for ref. False means the retry budget is spent."""
     tries = failed.get(ref, 0) + 1
@@ -208,3 +240,26 @@ def record_failure(failed: Dict[RunRef, int], ref: RunRef) -> bool:
         return False
     failed[ref] = tries
     return True
+
+
+def load_export_cursors(table_path: Optional[str] = None) -> Tuple[Dict[str, datetime], bool]:
+    payload, ok = read_state(CURSORS_KEY, table_path)
+    if not ok:
+        return {}, False
+    cursors: Dict[str, datetime] = {}
+    workflows = (payload or {}).get("workflows") if isinstance(payload, dict) else None
+    if not isinstance(workflows, dict):
+        return cursors, True
+    for name, raw in workflows.items():
+        moment = parse_datetime(raw)
+        if moment is not None and isinstance(name, str) and name.strip():
+            cursors[name.strip()] = moment
+    return cursors, True
+
+
+def save_export_cursors(cursors: Dict[str, datetime], table_path: Optional[str] = None) -> bool:
+    workflows = {
+        name: moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for name, moment in sorted(cursors.items())
+    }
+    return write_state(CURSORS_KEY, {"workflows": workflows}, table_path)

@@ -67,7 +67,35 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        if (target->GetDstState() == TReplication::EDstState::Removing) {
+        // A catalog-driven removal may join the same source table again: keep a stream that failed to drop
+        // for a later round, unless DROP or a DONE without a source connection gives up on the source.
+        const bool abandoned = Replication->GetDesiredState() == TReplication::EState::Done
+            && Ev->Get()->Status.GetStatus() == NYdb::EStatus::CLIENT_CANCELLED;
+        if (!Ev->Get()->IsSuccess() && !abandoned && Replication->GetState() != TReplication::EState::Removing
+            && Self->FindSchemaObject(*Replication, *target))
+        {
+            target->SetStreamState(TReplication::EStreamState::Error);
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(TStringBuilder() << "Drop stream error: " << Ev->Get()->Status.GetStatus()
+                << ", " << Ev->Get()->Status.GetIssues().ToOneLineString());
+            db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            if (Replication->GetDesiredState() == TReplication::EState::Done) {
+                // No round runs under DONE: fail it rather than finish with the stream left; a DONE retry retries.
+                Self->SetReplicationError(*Replication, *target);
+                db.Table<Schema::Replications>().Key(rid).Update(
+                    NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                    NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            }
+            return true;
+        }
+
+        // A failed drop of our destination keeps the target for a retry; only the stream is done.
+        const bool keepForDstRetry = target->GetDstState() == TReplication::EDstState::Error && target->GetDstPathId()
+            && Replication->GetState() != TReplication::EState::Removing && Self->FindSchemaObject(*Replication, *target);
+        if (target->GetDstState() == TReplication::EDstState::Removing || keepForDstRetry) {
             Self->DeleteProcessedSourceOffsets(rid, tid, db);
             target->SetStreamState(TReplication::EStreamState::Removed);
             db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
@@ -85,6 +113,7 @@ public:
         if (Replication) {
             Replication->Progress(ctx);
         }
+        Self->MaybeResumeDeferredAlter(Ev->Get()->ReplicationId, ctx);
     }
 
 }; // TTxDropStreamResult

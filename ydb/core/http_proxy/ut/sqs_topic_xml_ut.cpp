@@ -370,6 +370,39 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
             UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(json1, "__type"), "AWS.SimpleQueueService.NonExistentQueue");
         }
 
+        // AWS Java SDK v1 posts operations that carry QueueUrl to the path of that absolute URL.
+        Y_UNIT_TEST_F(TestAwsSdkSendMessageUsesQueueUrlPath, TFixture) {
+            const TString queueName = "SdkQueueUrlXml";
+            auto created = CreateQueueXml({{"QueueName", queueName}});
+            const TString queueUrl = GetByPath<TString>(created, "QueueUrl");
+            const TString queuePath = GetPathFromFullQueueUrl(queueUrl);
+            UNIT_ASSERT(queuePath.StartsWith("/v1/"));
+            UNIT_ASSERT(queuePath.Contains("//"));
+
+            auto ok = SendMessageXml({
+                {"QueueUrl", queueUrl},
+                {"MessageBody", "via-database-endpoint"},
+            });
+            UNIT_ASSERT(!GetByPath<TString>(ok, "MessageId").empty());
+
+            // Java SDK 1.12.500 puts the queue URL in the request target, percent-encodes
+            // the database slash, and omits QueueUrl from the form.
+            const TString encodedPath = EncodeJavaSdkQueueTarget(queuePath);
+            UNIT_ASSERT_C(encodedPath.Contains("%2F"), encodedPath);
+            const TString body = EncodeSqsXmlRequest("SendMessage", {
+                {"Version", "2012-11-05"},
+                {"MessageBody", "via-queue-url-path"},
+            });
+            UNIT_ASSERT(!body.Contains("QueueUrl"));
+            auto res = SendHttpRequestXmlRaw(
+                encodedPath,
+                {body.data(), body.size()},
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, res.Body);
+            NJson::TJsonMap json = ParseSqsXmlResponse(res.Body);
+            UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
+        }
+
         Y_UNIT_TEST_F(TestSendMessageTooBig, TFixture) {
             auto driver = MakeDriver(*this);
             const TSqsTopicPaths path;

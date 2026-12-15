@@ -1,0 +1,3 @@
+UPDATE TestTable
+SET a = CASE k WHEN 2 THEN 10 ELSE 40 END
+WHERE k IN (2, 3);

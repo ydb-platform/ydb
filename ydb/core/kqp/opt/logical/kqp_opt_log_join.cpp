@@ -696,10 +696,12 @@ TMaybeNode<TExprBase> KqpJoinToIndexLookupImpl(const TDqJoin& join, TExprContext
         return {};
     }
 
+    // A residual RightSemi also reuses the left input for lookup keys and the join.
+    const bool rightSemiWithResidual = join.JoinType().Value() == "RightSemi" && !rightTableUnmatchedJoinKeys.empty();
     bool needPrecomputeLeft = (kqpCtx.IsDataQuery() || kqpCtx.IsGenericQuery())
         && !join.LeftInput().Maybe<TCoParameter>()
         && !IsParameterToListOfStructsRepack(join.LeftInput())
-        && !useStreamIndexLookupJoin;
+        && (!useStreamIndexLookupJoin || rightSemiWithResidual);
 
     TExprBase leftData = needPrecomputeLeft
         ? Build<TDqPrecompute>(ctx, join.Pos())
@@ -908,7 +910,9 @@ TMaybeNode<TExprBase> KqpJoinToIndexLookupImpl(const TDqJoin& join, TExprContext
 
     lookup = rightReadMatch->BuildProcessNodes(lookup, ctx);
 
-    if (join.JoinType().Value() == "RightSemi") {
+    // A lookup alone implements RightSemi only when it enforces every equality.
+    // Otherwise retain the join with the original left rows to check residual keys.
+    if (join.JoinType().Value() == "RightSemi" && rightTableUnmatchedJoinKeys.empty()) {
         auto arg = TCoArgument(ctx.NewArgument(join.Pos(), "row"));
         auto rightLabel = join.RightLabel().Cast<TCoAtom>().Value();
 

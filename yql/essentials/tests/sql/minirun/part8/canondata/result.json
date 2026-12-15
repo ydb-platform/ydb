@@ -1453,6 +1453,20 @@
             "uri": "https://{canondata_backend}/1781765/a173c93434bd360c8f12636e7cfb2943057a075d/resource.tar.gz#test.test_union-union_distinct--Results_/results.txt"
         }
     ],
+    "test.test[window-full_frame_partition_sum--Debug]": [
+        {
+            "checksum": "0566cc111f2540cfcf04daf2b1d4ffd8",
+            "size": 1201,
+            "uri": "https://{canondata_backend}/21014256/bc334843a43713e765c26c0d4be3997927f38e44/resource.tar.gz#test.test_window-full_frame_partition_sum--Debug_/opt.yql"
+        }
+    ],
+    "test.test[window-full_frame_partition_sum--Results]": [
+        {
+            "checksum": "52103ab7d87d3faf142da16265d7419e",
+            "size": 2076,
+            "uri": "https://{canondata_backend}/21014256/bc334843a43713e765c26c0d4be3997927f38e44/resource.tar.gz#test.test_window-full_frame_partition_sum--Results_/results.txt"
+        }
+    ],
     "test.test[window-fuse_filter_intermediate_extract_members-default.txt-Debug]": [
         {
             "checksum": "f9eeea3fc97c4f9874f108c19d94e5c6",
@@ -1507,6 +1521,20 @@
             "checksum": "bb7642bd2bc60add8ecc49fad5b423ac",
             "size": 915,
             "uri": "https://{canondata_backend}/1781765/a173c93434bd360c8f12636e7cfb2943057a075d/resource.tar.gz#test.test_window-range_pg_win_range_two_columns_success--Results_/results.txt"
+        }
+    ],
+    "test.test[window-session_running_reverse_order--Debug]": [
+        {
+            "checksum": "fdc31197789e53bf3321419250a54240",
+            "size": 1806,
+            "uri": "https://{canondata_backend}/995452/9ea1cf5adcad181ec4b189d2e41151fac0e90398/resource.tar.gz#test.test_window-session_running_reverse_order--Debug_/opt.yql"
+        }
+    ],
+    "test.test[window-session_running_reverse_order--Results]": [
+        {
+            "checksum": "d58e048cfe84a227695d8f6dfa2f68b8",
+            "size": 2189,
+            "uri": "https://{canondata_backend}/995452/9ea1cf5adcad181ec4b189d2e41151fac0e90398/resource.tar.gz#test.test_window-session_running_reverse_order--Results_/results.txt"
         }
     ],
     "test.test[window-win_func_cume_dist_ansi-default.txt-Debug]": [

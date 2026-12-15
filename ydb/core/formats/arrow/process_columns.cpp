@@ -238,67 +238,7 @@ NKikimr::TConclusion<std::shared_ptr<arrow::Table>> TColumnOperator::Reorder(
     return ReorderImpl(incoming, columnNames);
 }
 namespace {
-template <class TDataContainer>
-TConclusion<TSchemaSubset> BuildSequentialSubsetImpl(const std::shared_ptr<TDataContainer>& srcBatch, const TSchemaLiteView& dstSchema,
-    const TColumnOperator::ECheckFieldTypesPolicy checkFieldTypesPolicy) {
-    YDB_LOG_VERIFY(srcBatch);
-    if (dstSchema.num_fields() < srcBatch->schema()->num_fields()) {
-        YDB_LOG_ERROR("",
-            {"event", "incorrect columns set: destination must been wider than source"},
-            {"source", srcBatch->schema()->ToString()},
-            {"destination", dstSchema});
-        return TConclusionStatus::Fail("incorrect columns set: destination must been wider than source");
-    }
-    std::set<ui32> fieldIdx;
-    auto itSrc = srcBatch->schema()->fields().begin();
-    auto itDst = dstSchema.begin();
-    while (itSrc != srcBatch->schema()->fields().end() && itDst != dstSchema.end()) {
-        if ((*itSrc)->name() != (*itDst)->name()) {
-            ++itDst;
-        } else {
-            fieldIdx.emplace(itDst - dstSchema.begin());
-            if (checkFieldTypesPolicy != TColumnOperator::ECheckFieldTypesPolicy::Ignore && (*itDst)->Equals(*itSrc)) {
-                switch (checkFieldTypesPolicy) {
-                    case TColumnOperator::ECheckFieldTypesPolicy::Error: {
-                        YDB_LOG_ERROR("",
-                            {"event", "cannot_use_incoming_batch"},
-                            {"reason", "invalid_column_type"},
-                            {"columnType", (*itDst)->ToString(true)},
-                            {"incomingType", (*itSrc)->ToString(true)});
-                        return TConclusionStatus::Fail("incompatible column types");
-                    }
-                    case TColumnOperator::ECheckFieldTypesPolicy::Verify: {
-                        YDB_LOG_VERIFY(false,
-                            {"event", "cannot_use_incoming_batch"},
-                            {"reason", "invalid_column_type"},
-                            {"columnType", (*itDst)->ToString(true)},
-                            {"incomingType", (*itSrc)->ToString(true)});
-                    }
-                    case TColumnOperator::ECheckFieldTypesPolicy::Ignore:
-                        YDB_LOG_VERIFY(false);
-                }
-            }
 
-            ++itDst;
-            ++itSrc;
-        }
-    }
-    if (itDst == dstSchema.end() && itSrc != srcBatch->schema()->fields().end()) {
-        YDB_LOG_ERROR("",
-            {"event", "incorrect columns order in source set"},
-            {"source", srcBatch->schema()->ToString()},
-            {"destination", dstSchema});
-        return TConclusionStatus::Fail("incorrect columns order in source set");
-    }
-    return TSchemaSubset(fieldIdx, dstSchema.num_fields());
-}
-}   // namespace
-
-TConclusion<TSchemaSubset> TColumnOperator::BuildSequentialSubset(
-    const std::shared_ptr<arrow::RecordBatch>& incoming, const NArrow::TSchemaLiteView& dstSchema) {
-    return BuildSequentialSubsetImpl(incoming, dstSchema, DifferentColumnTypesPolicy);
-}
-namespace {
 template <class TDataContainer>
 TConclusion<TContainerWithIndexes<TDataContainer>> AdaptIncomingToDestinationExtImpl(const std::shared_ptr<TDataContainer>& incoming,
     const TSchemaLiteView& dstSchema, const std::function<TConclusionStatus(const ui32, const i32)>& checker,

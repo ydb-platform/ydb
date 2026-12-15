@@ -16,6 +16,7 @@ from ydb.tests.fq.mem_alloc.test_base import (
     wait_memory_released,
     wait_pool_memory,
 )
+from ydb.tests.fq.streaming_common.common import counter_nodes, get_sensors
 from ydb.tests.library.common.wait_for import wait_for
 
 K = 1024
@@ -37,23 +38,48 @@ class TestAlloc:
     def test_default_delta(self, kikimr, memory_query):
         io = memory_query('select_default_delta')
         query = io.create(io.aggregation_sql(count=True))
-        actors = total_metric(kikimr, 'RM/ComputeActors')
-        assert actors > 0
-        assert total_metric(kikimr, 'RM/ExternalMemory') == actors * M, memory_metrics(kikimr)
-        before = next(iter(memory_metrics(kikimr).values()))
-        initial_memory = before['RM/Memory']
-        initial_allocations = before['RM/ExtraMemAllocs']
-        io.write_until(lambda: total_metric(kikimr, 'RM/Memory') > initial_memory, query)
-        after = next(iter(memory_metrics(kikimr).values()))
-        extra_memory = after['RM/Memory'] - initial_memory
-        allocations = after['RM/ExtraMemAllocs'] - initial_allocations
-        assert allocations > 0
-        # MinMemAllocSize is a minimum, not a fixed step: a larger request is
-        # valid, and the allocator rounds it to whole MiB.
-        assert extra_memory >= allocations * DEFAULT_DELTA, (extra_memory, allocations, memory_metrics(kikimr))
-        assert extra_memory % DEFAULT_DELTA == 0, extra_memory
+        memory_counter = 'streaming.query.memory.usage.bytes'
+        tasks_counter = 'streaming.query.tasks.count'
+        metrics = {}
+
+        def query_metrics():
+            result = {}
+            for node_id in counter_nodes(kikimr.cluster):
+                values = get_sensors(kikimr.cluster, node_id, 'kqp').find_sensors(
+                    {'subsystem': 'streaming_queries', 'path': query}, key_label='sensor'
+                )
+                for name, value in values.items():
+                    result[name] = result.get(name, 0) + value
+            return result
+
+        def initial_memory_reported():
+            nonlocal metrics
+            metrics = query_metrics()
+            tasks = metrics.get(tasks_counter, 0)
+            return tasks > 0 and metrics.get(memory_counter, 0) >= tasks * M
+
+        assert wait_for(initial_memory_reported, timeout_seconds=TIMEOUT, step_seconds=0.2, multiply=1), metrics
+        initial_memory = metrics[memory_counter]
+        tasks = metrics[tasks_counter]
+        retries = io.state(query)['RetryCount']
+
+        def memory_increased():
+            nonlocal metrics
+            metrics = query_metrics()
+            assert metrics.get(tasks_counter) == tasks, metrics
+            return metrics.get(memory_counter, 0) >= initial_memory + DEFAULT_DELTA
+
+        # This query-scoped metric sums the tasks' peak quotas: unrelated SQL
+        # and memory returned between polls cannot distort the observed growth.
+        io.write_until(memory_increased, query)
+        extra_memory = metrics[memory_counter] - initial_memory
+        # Several allocations may happen between reports; check the minimum
+        # growth and MiB alignment rather than the number of node-wide grants.
+        assert extra_memory >= DEFAULT_DELTA, (extra_memory, metrics)
+        assert extra_memory % DEFAULT_DELTA == 0, (extra_memory, metrics)
+        assert io.state(query)['RetryCount'] == retries, io.state(query)
         io.stop(query)
-        wait_memory_released(kikimr)
+        wait_pool_memory(kikimr, 0)
 
     @pytest.mark.parametrize('kikimr', [(1 * M, 24 * M, 1 * M, None)], indirect=['kikimr'])
     def test_node_limit(self, kikimr, memory_query):

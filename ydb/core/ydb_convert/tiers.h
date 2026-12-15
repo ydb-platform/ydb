@@ -64,7 +64,16 @@ namespace NKikimr {
                 tier->SetGroupIndexesInDescriptor(tierSettings.group_indexes_in_descriptor());
             }
 
+            // TIER default contains only this request's settings. Inherited values live in family 0.
+            // A later ALTER entry can set the codec and clear an explicitly supplied level.
+            const bool defaultTierHasLevel = tierSettings.name() == "default"
+                && (tierSettings.has_compression_level() || tier->HasColumnCodecLevel());
             if (!NPrivate::ApplyFamilyCompressionSettings(tierSettings, tier, "tier", code, error)) {
+                return false;
+            }
+            if (defaultTierHasLevel && tier->HasColumnCodec() && tier->GetColumnCodec() != NKikimrSchemeOp::ColumnCodecZSTD) {
+                *code = Ydb::StatusIds::BAD_REQUEST;
+                *error = "COMPRESSION_LEVEL is supported only for ZSTD compression";
                 return false;
             }
 

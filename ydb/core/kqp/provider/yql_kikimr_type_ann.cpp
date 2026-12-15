@@ -2300,19 +2300,30 @@ private:
             }
         }
 
-        for (auto tierNode : create.Tiers()) {
-            if (auto maybeTupleList = tierNode.Maybe<TCoNameValueTupleList>()) {
-                TTier tier;
-                if (!ParseDataPlacementSettings(maybeTupleList.Cast(), tier, "tier", ctx)) {
+        // ParseWriteTableSettings forwards the KQP-specific "tiers" option through Other.
+        for (const auto& setting : create.Settings()) {
+            if (setting.Name().Value() != "tiers") {
+                continue;
+            }
+            const auto tiers = setting.Value().Maybe<TExprList>();
+            if (!tiers) {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Pos()), "Expected a list of tiers"));
+                return TStatus::Error;
+            }
+            if (!tiers.Cast().Empty() && meta->TableType == ETableType::ExternalTable) {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Pos()), "TIER is only supported for row tables"));
+                return TStatus::Error;
+            }
+            for (const auto& entry : tiers.Cast()) {
+                const auto tier = entry.Maybe<TCoNameValueTupleList>();
+                if (!tier) {
+                    ctx.AddError(TIssue(ctx.GetPosition(entry.Pos()), "Expected a list of tier settings"));
                     return TStatus::Error;
                 }
-                meta->Tiers.push_back(tier);
+                if (!ParseDataPlacementSettings(tier.Cast(), meta->Tiers.emplace_back(), "tier", ctx)) {
+                    return TStatus::Error;
+                }
             }
-        }
-
-        if (!meta->Tiers.empty() && meta->TableType == ETableType::ExternalTable) {
-            ctx.AddError(TIssue(ctx.GetPosition(create.Tiers().Pos()), "TIER is only supported for row tables"));
-            return TStatus::Error;
         }
 
         switch (meta->TableType) {

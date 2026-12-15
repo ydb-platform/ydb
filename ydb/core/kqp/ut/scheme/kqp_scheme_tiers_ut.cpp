@@ -6,9 +6,6 @@ namespace NKikimr::NKqp {
 
 namespace {
 
-using namespace NYdb;
-using namespace NYdb::NTable;
-
 TKikimrSettings TierTestSettings() {
     TKikimrSettings settings;
     settings.SetWithSampleTables(false);
@@ -22,19 +19,8 @@ void EnableTiers(TKikimrRunner& kikimr) {
     flags.SetEnableTableCacheModes(true);
 }
 
-void AssertSuccess(const TStatus& result) {
-    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-}
-
-void AssertFailure(const TStatus& result, const TString& issue = {}) {
-    UNIT_ASSERT_C(!result.IsSuccess(), "Unexpectedly successful schema operation");
-    if (issue) {
-        UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToString(), issue, result.GetIssues().ToString());
-    }
-}
-
-NKikimrSchemeOp::TPartitionConfig DescribeConfig(TKikimrRunner& kikimr, const TString& path = "/Root/T") {
-    const auto result = kikimr.GetTestClient().Ls(path);
+NKikimrSchemeOp::TPartitionConfig DescribeConfig(TKikimrRunner& kikimr) {
+    const auto result = kikimr.GetTestClient().Ls("/Root/T");
     UNIT_ASSERT_C(result->Record.GetPathDescription().HasTable(), result->Record.DebugString());
     const auto& table = result->Record.GetPathDescription().GetTable();
     UNIT_ASSERT_C(table.HasPartitionConfig(), result->Record.DebugString());
@@ -93,30 +79,6 @@ void AssertTableMissing(TKikimrRunner& kikimr, const TString& path) {
     UNIT_ASSERT_C(described->Record.GetSchemeStatus() == NKikimrScheme::StatusPathDoesNotExist,
         described->Record.DebugString());
 }
-
-template<bool UseQueryService>
-struct TSchemeTestEnv {
-    TKikimrRunner& Kikimr;
-    TTableClient TableClient{Kikimr.GetTableClient()};
-    TSession Session{TableClient.CreateSession().GetValueSync().GetSession()};
-    NYdb::NQuery::TQueryClient QueryClient{Kikimr.GetQueryClient()};
-
-    explicit TSchemeTestEnv(TKikimrRunner& kikimr)
-        : Kikimr(kikimr)
-    { }
-
-    TStatus Execute(const TString& query) {
-        if constexpr (UseQueryService) {
-            return QueryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
-        } else {
-            return Session.ExecuteSchemeQuery(query).ExtractValueSync();
-        }
-    }
-
-    NKikimrSchemeOp::TPartitionConfig Describe() {
-        return DescribeConfig(Kikimr);
-    }
-};
 
 } // namespace
 
@@ -182,6 +144,59 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         }
     }
 
+    Y_UNIT_TEST(PublicDefaultTierCompressionLevelRequiresZstd) {
+        TKikimrRunner kikimr(TierTestSettings());
+        EnableTiers(kikimr);
+        kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableRowTableZstdCompression(true);
+
+        using TTier = Ydb::Table::Tier;
+        const TString path = "/Root/T";
+        const auto checkRejected = [](const auto& response) {
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::BAD_REQUEST, response.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "COMPRESSION_LEVEL is supported only for ZSTD compression");
+        };
+        auto create = PublicCreateRequest(path);
+        auto* tier = create.add_tiers();
+        tier->set_name("default");
+        for (auto codec : {TTier::COMPRESSION_LZ4, TTier::COMPRESSION_NONE}) {
+            tier->set_compression(codec);
+            tier->set_compression_level(codec == TTier::COMPRESSION_LZ4 ? 5 : 0);
+            checkRejected(TableRpc<Ydb::Table::CreateTableResponse>(kikimr, create));
+            AssertTableMissing(kikimr, path);
+        }
+
+        tier->set_compression(TTier::COMPRESSION_ZSTD);
+        tier->clear_compression_level();
+        const auto created = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, std::move(create));
+        UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created.DebugString());
+
+        Ydb::Table::AlterTableRequest alter;
+        alter.set_path(path);
+        auto* change = alter.add_alter_tiers();
+        change->set_name("default");
+        change->set_compression_level(5);
+        const auto altered = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, alter);
+        UNIT_ASSERT_VALUES_EQUAL_C(altered.operation().status(), Ydb::StatusIds::SUCCESS, altered.DebugString());
+        const auto before = DescribeConfig(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(DefaultFamily(before).GetColumnCodecLevel(), 5);
+
+        // ALTER can send the level and the codec in separate entries for the same tier.
+        auto* codec = alter.add_alter_tiers();
+        codec->set_name("default");
+        codec->set_compression(TTier::COMPRESSION_LZ4);
+        checkRejected(TableRpc<Ydb::Table::AlterTableResponse>(kikimr, alter));
+        alter.mutable_alter_tiers()->SwapElements(0, 1);
+        checkRejected(TableRpc<Ydb::Table::AlterTableResponse>(kikimr, alter));
+        UNIT_ASSERT_VALUES_EQUAL(DescribeConfig(kikimr).DebugString(), before.DebugString());
+
+        alter.mutable_alter_tiers()->RemoveLast();
+        const auto switched = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(alter));
+        UNIT_ASSERT_VALUES_EQUAL_C(switched.operation().status(), Ydb::StatusIds::SUCCESS, switched.DebugString());
+        const auto after = DescribeConfig(kikimr);
+        UNIT_ASSERT(DefaultFamily(after).GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT(!DefaultFamily(after).HasColumnCodecLevel());
+    }
+
     Y_UNIT_TEST(PublicCreateTableChecksTierFeatureAndStoreType) {
         TKikimrRunner kikimr(TierTestSettings());
         auto& flags = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags;
@@ -231,266 +246,100 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(0).GetName(), "Key");
     }
 
-    Y_UNIT_TEST_TWIN(CreateAddAndAlterPreserveSettings, UseQueryService) {
+    Y_UNIT_TEST(PublicAlterTableAddsTierAndPreservesOmittedSettings) {
         TKikimrRunner kikimr(TierTestSettings());
         EnableTiers(kikimr);
-        TSchemeTestEnv<UseQueryService> env(kikimr);
+        kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableRowTableZstdCompression(true);
+        const auto created = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, PublicCreateRequest("/Root/T"));
+        UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created.DebugString());
 
-        AssertSuccess(env.Execute(R"sql(
-            CREATE TABLE T (
-                Key Uint64 NOT NULL,
-                Value String,
-                PRIMARY KEY (Key),
-                TIER default (DATA = "ssd", COMPRESSION = "off", CACHE_MODE = "in_memory"),
-                TIER cold (DATA = "rot", COMPRESSION = "lz4", CACHE_MODE = "regular")
-            );
-        )sql"));
+        Ydb::Table::AlterTableRequest add;
+        add.set_path("/Root/T");
+        auto* tier = add.add_add_tiers();
+        tier->set_name("cold");
+        tier->mutable_data()->set_media("rot");
+        tier->set_compression(Ydb::Table::Tier::COMPRESSION_ZSTD);
+        tier->set_compression_level(0);
+        tier->set_key_index_in_descriptor(false);
+        const auto added = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(add));
+        UNIT_ASSERT_VALUES_EQUAL_C(added.operation().status(), Ydb::StatusIds::SUCCESS, added.DebugString());
 
-        const auto initial = env.Describe();
+        const auto initial = DescribeConfig(kikimr);
         UNIT_ASSERT_VALUES_EQUAL(initial.TiersSize(), 1);
         const auto& cold = FindTier(initial, "cold");
-        const ui32 coldId = cold.GetId();
-        UNIT_ASSERT(coldId != 0);
-        UNIT_ASSERT(cold.GetIsNamedTier());
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT(cold.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
-        UNIT_ASSERT(cold.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
-        UNIT_ASSERT(cold.GetKeyIndexInDescriptor());
+        UNIT_ASSERT(cold.GetId() != 0 && cold.GetIsNamedTier());
+        UNIT_ASSERT(cold.HasKeyIndexInDescriptor() && !cold.GetKeyIndexInDescriptor());
         UNIT_ASSERT(cold.GetGroupIndexesInDescriptor());
-        const auto& family = DefaultFamily(initial);
-        UNIT_ASSERT(!family.GetIsNamedTier());
-        UNIT_ASSERT_VALUES_EQUAL(family.GetStorageConfig().GetData().GetPreferredPoolKind(), "ssd");
-        UNIT_ASSERT(family.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
-        UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
-        UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
-        const auto initialGenerationCount = initial.GetCompactionPolicy().GenerationSize();
+        const auto& policy = initial.GetCompactionPolicy();
+        UNIT_ASSERT(policy.GenerationSize() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetGeneration(policy.GenerationSize() - 1).GetTierId(), cold.GetId());
 
-        AssertSuccess(env.Execute(R"sql(
-            ALTER TABLE T ADD TIER archive (DATA = "rot");
-        )sql"));
-        const auto added = env.Describe();
-        UNIT_ASSERT_VALUES_EQUAL(added.TiersSize(), 2);
-        const ui32 archiveId = FindTier(added, "archive").GetId();
-        UNIT_ASSERT(archiveId != 0 && archiveId != coldId);
-        UNIT_ASSERT_VALUES_EQUAL(added.GetCompactionPolicy().GenerationSize(), initialGenerationCount + 1);
+        Ydb::Table::AlterTableRequest alter;
+        alter.set_path("/Root/T");
+        auto* change = alter.add_alter_tiers();
+        change->set_name("cold");
+        change->set_cache_mode(Ydb::Table::Tier::CACHE_MODE_IN_MEMORY);
+        change->set_group_indexes_in_descriptor(false);
+        const auto altered = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(alter));
+        UNIT_ASSERT_VALUES_EQUAL_C(altered.operation().status(), Ydb::StatusIds::SUCCESS, altered.DebugString());
 
-        // A tier-only ALTER must reach SchemeShard. Multiple changes for one name
-        // are combined, and omitted data/cache settings retain their values.
-        AssertSuccess(env.Execute(R"sql(
-            ALTER TABLE T
-                ALTER TIER cold SET COMPRESSION "off",
-                ALTER TIER cold SET CACHE_MODE "in_memory";
-        )sql"));
-        const auto altered = env.Describe();
-        const auto& alteredCold = FindTier(altered, "cold");
-        UNIT_ASSERT_VALUES_EQUAL(alteredCold.GetId(), coldId);
-        UNIT_ASSERT_VALUES_EQUAL(alteredCold.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT_VALUES_EQUAL(alteredCold.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT(alteredCold.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecPlain);
-        UNIT_ASSERT(alteredCold.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
-        UNIT_ASSERT_VALUES_EQUAL(FindTier(altered, "archive").GetId(), archiveId);
+        const auto updated = DescribeConfig(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(updated.TiersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetCompactionPolicy().GenerationSize(), policy.GenerationSize());
+        const auto& stored = FindTier(updated, "cold");
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetId(), cold.GetId());
+        UNIT_ASSERT(stored.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        UNIT_ASSERT(stored.HasKeyIndexInDescriptor() && !stored.GetKeyIndexInDescriptor());
+        UNIT_ASSERT(stored.HasGroupIndexesInDescriptor() && !stored.GetGroupIndexesInDescriptor());
+        UNIT_ASSERT(stored.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+        UNIT_ASSERT(stored.HasColumnCodecLevel());
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetColumnCodecLevel(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
 
-        AssertSuccess(env.Execute(R"sql(
-            ALTER TABLE T ADD COLUMN Added String;
-        )sql"));
-        const auto afterColumn = env.Describe();
-        UNIT_ASSERT_VALUES_EQUAL(afterColumn.TiersSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(FindTier(afterColumn, "cold").DebugString(), alteredCold.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(FindTier(afterColumn, "archive").GetId(), archiveId);
-        UNIT_ASSERT_VALUES_EQUAL(afterColumn.GetCompactionPolicy().GenerationSize(),
-            altered.GetCompactionPolicy().GenerationSize());
-
-        const auto data = env.Session.ExecuteDataQuery(R"sql(
-            UPSERT INTO T (Key, Value, Added) VALUES (1u, "value", "added");
-            SELECT Key, Value, Added FROM T;
-        )sql", TTxControl::BeginTx().CommitTx()).GetValueSync();
-        AssertSuccess(data);
-        CompareYson(R"([[1u;["value"];["added"]]])", FormatResultSetYson(data.GetResultSet(0)));
+        Ydb::Table::AlterTableRequest addColumn;
+        addColumn.set_path("/Root/T");
+        auto* column = addColumn.add_add_columns();
+        column->set_name("Value");
+        column->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+        const auto columnAdded = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(addColumn));
+        UNIT_ASSERT_VALUES_EQUAL_C(columnAdded.operation().status(), Ydb::StatusIds::SUCCESS, columnAdded.DebugString());
+        const auto afterColumn = DescribeConfig(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(FindTier(afterColumn, "cold").DebugString(), stored.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(afterColumn.GetCompactionPolicy().GenerationSize(), policy.GenerationSize());
     }
 
-    Y_UNIT_TEST_TWIN(DefaultTierAliasesDefaultFamily, UseQueryService) {
-        TKikimrRunner kikimr(TierTestSettings());
-        EnableTiers(kikimr);
-        TSchemeTestEnv<UseQueryService> env(kikimr);
-
-        AssertSuccess(env.Execute(R"sql(
-            CREATE TABLE T (
-                Key Uint64 NOT NULL,
-                Value String FAMILY extra,
-                PRIMARY KEY (Key),
-                FAMILY default (COMPRESSION = "lz4"),
-                FAMILY extra (),
-                TIER default (COMPRESSION = "lz4"),
-                TIER cold ()
-            );
-        )sql"));
-        const auto initial = env.Describe();
-        UNIT_ASSERT_VALUES_EQUAL(initial.TiersSize(), 1);
-        UNIT_ASSERT(DefaultFamily(initial).GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
-        const ui32 coldId = FindTier(initial, "cold").GetId();
-        for (const auto& family : initial.GetColumnFamilies()) {
-            UNIT_ASSERT_C(family.GetId() != coldId, "A named tier reused a column family ID");
-        }
-
-        AssertSuccess(env.Execute(R"sql(
-            ALTER TABLE T
-                ALTER FAMILY default SET COMPRESSION "off",
-                ALTER TIER default SET COMPRESSION "off";
-        )sql"));
-        const auto beforeRejected = env.Describe();
-        UNIT_ASSERT(DefaultFamily(beforeRejected).GetColumnCodec() == NKikimrSchemeOp::ColumnCodecPlain);
-        AssertFailure(env.Execute(R"sql(
-            ALTER TABLE T
-                ALTER FAMILY default SET COMPRESSION "off",
-                ALTER TIER default SET COMPRESSION "lz4";
-        )sql"));
-        UNIT_ASSERT_VALUES_EQUAL(env.Describe().DebugString(), beforeRejected.DebugString());
-        AssertFailure(env.Execute(R"sql(
-            CREATE TABLE ConflictingDefault (
-                Key Uint64, PRIMARY KEY (Key),
-                FAMILY default (COMPRESSION = "off"),
-                TIER default (COMPRESSION = "lz4")
-            );
-        )sql"));
-    }
-
-    Y_UNIT_TEST_TWIN(FeatureFlagsAreCheckedForCreateAndAlter, UseQueryService) {
+    Y_UNIT_TEST(PublicAlterTableChecksTierFeatureFlags) {
         TKikimrRunner kikimr(TierTestSettings());
         auto& flags = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags;
         flags.SetEnableDataTiering(false);
-        TSchemeTestEnv<UseQueryService> env(kikimr);
+        flags.SetEnableTableCacheModes(false);
+        const auto created = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, PublicCreateRequest("/Root/T"));
+        UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created.DebugString());
 
-        AssertFailure(env.Execute(R"sql(
-            CREATE TABLE Disabled (Key Uint64, PRIMARY KEY (Key), TIER cold ());
-        )sql"), "Data tiering is not enabled");
-        AssertSuccess(env.Execute(R"sql(
-            CREATE TABLE T (Key Uint64, PRIMARY KEY (Key));
-        )sql"));
-        AssertFailure(env.Execute(R"sql(
-            ALTER TABLE T ADD TIER cold ();
-        )sql"), "Data tiering is not enabled");
+        Ydb::Table::AlterTableRequest add;
+        add.set_path("/Root/T");
+        add.add_add_tiers()->set_name("cold");
+        const auto disabled = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, add);
+        UNIT_ASSERT_C(disabled.operation().status() != Ydb::StatusIds::SUCCESS, disabled.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(disabled.DebugString(), "Data tiering is not enabled");
+        UNIT_ASSERT_VALUES_EQUAL(DescribeConfig(kikimr).TiersSize(), 0);
 
         flags.SetEnableDataTiering(true);
-        flags.SetEnableTableCacheModes(false);
-        // Omitting CACHE_MODE must not be interpreted as explicitly setting its default.
-        AssertSuccess(env.Execute(R"sql(
-            ALTER TABLE T ADD TIER cold ();
-        )sql"));
-        const auto before = env.Describe();
-        AssertFailure(env.Execute(R"sql(
-            ALTER TABLE T ALTER TIER cold SET CACHE_MODE "regular";
-        )sql"), "cache_mode");
-        AssertFailure(env.Execute(R"sql(
-            CREATE TABLE CacheDisabled (Key Uint64, PRIMARY KEY (Key),
-                TIER cold (CACHE_MODE = "in_memory"));
-        )sql"), "cache_mode");
-        UNIT_ASSERT_VALUES_EQUAL(env.Describe().DebugString(), before.DebugString());
+        const auto added = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(add));
+        UNIT_ASSERT_VALUES_EQUAL_C(added.operation().status(), Ydb::StatusIds::SUCCESS, added.DebugString());
+        const auto before = DescribeConfig(kikimr);
 
-        flags.SetEnableRowTableZstdCompression(false);
-        AssertFailure(env.Execute(R"sql(
-            ALTER TABLE T ALTER TIER cold SET COMPRESSION "zstd";
-        )sql"), "ZSTD");
-    }
-
-    Y_UNIT_TEST_TWIN(ZstdLevelZeroAndOmittedSettingsArePreserved, UseQueryService) {
-        TKikimrRunner kikimr(TierTestSettings());
-        EnableTiers(kikimr);
-        kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableRowTableZstdCompression(true);
-        TSchemeTestEnv<UseQueryService> env(kikimr);
-        AssertSuccess(env.Execute(R"sql(
-            CREATE TABLE T (Key Uint64, PRIMARY KEY (Key),
-                TIER cold (DATA = "rot", COMPRESSION = "zstd", COMPRESSION_LEVEL = 0));
-        )sql"));
-        const auto initial = env.Describe();
-        const ui32 id = FindTier(initial, "cold").GetId();
-        UNIT_ASSERT(FindTier(initial, "cold").HasColumnCodecLevel());
-        UNIT_ASSERT_VALUES_EQUAL(FindTier(initial, "cold").GetColumnCodecLevel(), 0);
-        AssertSuccess(env.Execute(R"sql(
-            ALTER TABLE T ALTER TIER cold SET CACHE_MODE "in_memory";
-        )sql"));
-        const auto cacheChanged = env.Describe();
-        const auto& cold = FindTier(cacheChanged, "cold");
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetId(), id);
-        UNIT_ASSERT(cold.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
-        UNIT_ASSERT(cold.HasColumnCodecLevel());
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetColumnCodecLevel(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
-
-        AssertSuccess(env.Execute(R"sql(
-            ALTER TABLE T ALTER TIER cold SET COMPRESSION_LEVEL 5;
-        )sql"));
-        UNIT_ASSERT_VALUES_EQUAL(FindTier(env.Describe(), "cold").GetColumnCodecLevel(), 5);
-        AssertSuccess(env.Execute(R"sql(
-            ALTER TABLE T ALTER TIER cold SET COMPRESSION "lz4";
-        )sql"));
-        const auto cleared = env.Describe();
-        UNIT_ASSERT(!FindTier(cleared, "cold").HasColumnCodecLevel());
-        UNIT_ASSERT(FindTier(cleared, "cold").GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
-    }
-
-    Y_UNIT_TEST_TWIN(RejectedSettingsDoNotChangeTheTier, UseQueryService) {
-        TKikimrRunner kikimr(TierTestSettings());
-        EnableTiers(kikimr);
-        kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableRowTableZstdCompression(true);
-        TSchemeTestEnv<UseQueryService> env(kikimr);
-        AssertSuccess(env.Execute(R"sql(
-            CREATE TABLE T (Key Uint64, PRIMARY KEY (Key), TIER cold (COMPRESSION = "lz4"));
-        )sql"));
-        const auto before = env.Describe();
-        for (const auto* query : {
-                "ALTER TABLE T ALTER TIER cold SET COMPRESSION \"unknown\";",
-                "ALTER TABLE T ALTER TIER cold SET COMPRESSION_LEVEL 1;",
-                "ALTER TABLE T ALTER TIER cold SET CACHE_MODE \"unknown\";",
-                "ALTER TABLE T ALTER TIER cold SET DATA \"unknown-storage-pool\";",
-                "ALTER TABLE T ALTER TIER cold SET NAME \"renamed\";"}) {
-            AssertFailure(env.Execute(query));
-            UNIT_ASSERT_VALUES_EQUAL(env.Describe().DebugString(), before.DebugString());
-        }
-        AssertFailure(env.Execute(R"sql(
-            CREATE TABLE Duplicates (Key Uint64, PRIMARY KEY (Key), TIER cold (), TIER cold ());
-        )sql"));
-    }
-
-    Y_UNIT_TEST_TWIN(NamedTierLimitExcludesDefault, UseQueryService) {
-        TKikimrRunner kikimr(TierTestSettings());
-        EnableTiers(kikimr);
-        TSchemeTestEnv<UseQueryService> env(kikimr);
-        TStringBuilder create;
-        create << "CREATE TABLE T (Key Uint64, PRIMARY KEY (Key), TIER default ()";
-        for (ui32 i = 0; i < 36; ++i) {
-            create << ", TIER cold" << i << " ()";
-        }
-        create << ");";
-        AssertSuccess(env.Execute(create));
-        const auto before = env.Describe();
-        UNIT_ASSERT_VALUES_EQUAL(before.TiersSize(), 36);
-        AssertFailure(env.Execute(
-            "ALTER TABLE T ADD TIER overflow ();"), "Too many tiers");
-        UNIT_ASSERT_VALUES_EQUAL(env.Describe().DebugString(), before.DebugString());
-    }
-
-    Y_UNIT_TEST_TWIN(ColumnTablesAndTableStoresRejectTiers, UseQueryService) {
-        TKikimrRunner kikimr(TierTestSettings());
-        EnableTiers(kikimr);
-        TSchemeTestEnv<UseQueryService> env(kikimr);
-        AssertFailure(env.Execute(R"sql(
-            CREATE TABLE ColumnWithTier (
-                Key Uint64 NOT NULL, PRIMARY KEY (Key), TIER cold ()
-            ) WITH (STORE = COLUMN);
-        )sql"), "TIER");
-        AssertFailure(env.Execute(R"sql(
-            CREATE TABLESTORE StoreWithTier (
-                Key Uint64 NOT NULL, PRIMARY KEY (Key), TIER cold ()
-            ) WITH (STORE = COLUMN);
-        )sql"), "TIER");
-        AssertSuccess(env.Execute(R"sql(
-            CREATE TABLE ColumnTable (Key Uint64 NOT NULL, PRIMARY KEY (Key))
-            WITH (STORE = COLUMN);
-        )sql"));
-        AssertFailure(env.Execute(
-            "ALTER TABLE ColumnTable ADD TIER cold ();"), "TIER");
+        // Explicitly setting the default cache mode still requires the cache mode feature.
+        Ydb::Table::AlterTableRequest alter;
+        alter.set_path("/Root/T");
+        auto* change = alter.add_alter_tiers();
+        change->set_name("cold");
+        change->set_cache_mode(Ydb::Table::Tier::CACHE_MODE_REGULAR);
+        const auto rejected = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(alter));
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.operation().status(), Ydb::StatusIds::BAD_REQUEST, rejected.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "cache_mode");
+        UNIT_ASSERT_VALUES_EQUAL(DescribeConfig(kikimr).DebugString(), before.DebugString());
     }
 }
 

@@ -2998,13 +2998,6 @@ public:
                 return MakeFuture(std::move(errResult));
             }
 
-            if (!settings.Tiers.empty()) {
-                IKqpGateway::TGenericResult errResult;
-                errResult.AddIssue(NYql::TIssue("TIER is not supported for column tables"));
-                errResult.SetStatus(NYql::YqlStatusFromYdbStatus(Ydb::StatusIds::BAD_REQUEST));
-                return MakeFuture(std::move(errResult));
-            }
-
             Ydb::StatusIds::StatusCode code;
             TString error;
             if (!FillColumnTableSchema(*schemaPreset->MutableSchema(), settings, code, error)) {

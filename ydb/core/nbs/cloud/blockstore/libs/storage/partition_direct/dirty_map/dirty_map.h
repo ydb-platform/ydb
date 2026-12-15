@@ -16,6 +16,7 @@
 
 #include <util/datetime/base.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 #include <util/generic/set.h>
 #include <util/generic/vector.h>
 
@@ -212,6 +213,10 @@ private:
     using TInflightDDiskSyncMap =
         TBlockRangeMap<ui64, TInflightDDiskSync, TBlockRange16>;
 
+    using TFlushTransportKey = std::pair<THostIndex, TPBufferKey>;
+    using TInflightFlushTransportMap =
+        TBlockRangeMap<ui64, THostIndex, TBlockRange16>;
+
     void ResizeHosts(size_t newHostCount);
 
     [[nodiscard]] THostMask FilterLocations(
@@ -229,7 +234,18 @@ private:
         const TInflightInfo& inflight,
         THostMask ddisks);
 
+    // Returns whether a Sync sent to the DDisk over the range is pending.
     [[nodiscard]] bool HasInflightFlush(THostIndex host, TBlockRange16 range);
+    void AddInflightFlushTransport(
+        THostIndex host,
+        TPBufferKey pBufferKey,
+        TBlockRange16 range);
+    // Returns the range of the completed Sync, if it was pending.
+    [[nodiscard]] std::optional<TBlockRange16> ExtractInflightFlushTransport(
+        THostIndex host,
+        TPBufferKey pBufferKey);
+    void OnFlushTransportFinished(THostIndex host, TBlockRange16 range);
+    void MaybeStartRangeSyncs(THostIndex host, TBlockRange16 range);
 
     [[nodiscard]] bool HasOlderUnflushedOverlap(
         TPBufferKey pBufferKey,
@@ -287,6 +303,14 @@ private:
     // to complete in order to start execution.
     ui64 InflightDDiskSyncIdGenerator = 0;
     TInflightDDiskSyncMap InflightDDiskSyncMap;
+
+    // Sync requests sent to DDisks and not completed yet. A record forgets
+    // its flush request when the destination gets disabled, but the DDisk
+    // may still apply that Sync. No other Sync over the range is sent to the
+    // DDisk, and no range sync of the DDisk starts, until it completes.
+    ui64 InflightFlushTransportIdGenerator = 0;
+    TInflightFlushTransportMap InflightFlushTransports;
+    TMap<TFlushTransportKey, ui64> InflightFlushTransportIds;
 
     // DDisks freshness state.
     TVector<TDDiskState> DDiskStates;

@@ -275,9 +275,15 @@ TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
         }
 
         for (THostIndex destination: DesiredDDisks.Exclude(DisabledHosts)) {
+            if (HasInflightFlush(destination, item->Range)) {
+                // A Sync over the range may still be applied by the DDisk.
+                // The record is queued again when that Sync completes.
+                continue;
+            }
             const THostIndex source = val.RequestFlush(destination);
             if (source != InvalidHostIndex) {
                 result.AddHint(source, destination, item->Key, item->Range);
+                AddInflightFlushTransport(destination, item->Key, item->Range);
             }
         }
     }
@@ -391,32 +397,54 @@ void TBlocksDirtyMap::FlushFinished(
         ++Stats.InNodeFlushCount;
     }
 
-    if (DisabledHosts.Get(route.DestinationHostIndex)) {
-        // No processing is required, all inflight operations have been updated
-        // when transition to disabled state occurs.
-        return;
+    const THostIndex destination = route.DestinationHostIndex;
+
+    TVector<TBlockRange16> finishedRanges;
+    for (const auto* keys: {&flushOk, &flushFailed}) {
+        for (TPBufferKey pBufferKey: *keys) {
+            if (auto range =
+                    ExtractInflightFlushTransport(destination, pBufferKey))
+            {
+                finishedRanges.push_back(*range);
+            }
+        }
     }
 
-    for (TPBufferKey pBufferKey: flushOk) {
+    // A record may have dropped the request when the host was disabled. Such
+    // a response does not belong to the record's current request, if any.
+    auto getRequested = [&](TPBufferKey pBufferKey) -> TInflightInfo*
+    {
+        if (DisabledHosts.Get(destination)) {
+            return nullptr;
+        }
         auto item = Inflight.GetValue(pBufferKey);
         if (!item) {
             // The item was deleted when the host was disabled.
-            continue;
+            return nullptr;
         }
         auto& inflight = item->Value;
+        if (inflight.GetState() != TInflightInfo::EState::PBufferFlushing ||
+            !inflight.GetInflightFlushes().Get(destination))
+        {
+            return nullptr;
+        }
+        return &inflight;
+    };
 
-        inflight.ConfirmFlush(route.DestinationHostIndex);
+    for (TPBufferKey pBufferKey: flushOk) {
+        if (auto* inflight = getRequested(pBufferKey)) {
+            inflight->ConfirmFlush(destination);
+        }
     }
 
     for (TPBufferKey pBufferKey: flushFailed) {
-        auto item = Inflight.GetValue(pBufferKey);
-        if (!item) {
-            // The item was deleted when the host was disabled.
-            continue;
+        if (auto* inflight = getRequested(pBufferKey)) {
+            inflight->FlushFailed(destination);
         }
-        auto& inflight = item->Value;
+    }
 
-        inflight.FlushFailed(route.DestinationHostIndex);
+    for (const auto range: finishedRanges) {
+        OnFlushTransportFinished(destination, range);
     }
 
     MaybeAdvanceRestoreBarrier();
@@ -716,11 +744,14 @@ void TBlocksDirtyMap::InflightFlushFinished(
     const TInflightInfo& inflight,
     THostIndex host)
 {
+    MaybeStartRangeSyncs(host, TInflightMap::GetRangeByValue(inflight));
+}
+
+void TBlocksDirtyMap::MaybeStartRangeSyncs(THostIndex host, TBlockRange16 range)
+{
     if (InflightDDiskSyncMap.Empty()) {
         return;
     }
-
-    const auto range = TInflightMap::GetRangeByValue(inflight);
 
     InflightDDiskSyncMap.EnumerateOverlapping(
         range,
@@ -1208,21 +1239,66 @@ bool TBlocksDirtyMap::HasOlderOverlap(
 bool TBlocksDirtyMap::HasInflightFlush(THostIndex host, TBlockRange16 range)
 {
     bool hasOverlaps = false;
+    InflightFlushTransports.EnumerateOverlapping(
+        range,
+        [&](TInflightFlushTransportMap::TFindItem& item)
+        {
+            if (item.Value == host) {
+                hasOverlaps = true;
+                return TInflightFlushTransportMap::EEnumerateContinuation::Stop;
+            }
+            return TInflightFlushTransportMap::EEnumerateContinuation::Continue;
+        });
+    return hasOverlaps;
+}
+
+void TBlocksDirtyMap::AddInflightFlushTransport(
+    THostIndex host,
+    TPBufferKey pBufferKey,
+    TBlockRange16 range)
+{
+    const ui64 id = ++InflightFlushTransportIdGenerator;
+    const bool inserted = InflightFlushTransportIds
+                              .emplace(TFlushTransportKey{host, pBufferKey}, id)
+                              .second;
+    Y_ABORT_UNLESS(inserted);
+    InflightFlushTransports.AddRange(id, range, host);
+}
+
+std::optional<TBlockRange16> TBlocksDirtyMap::ExtractInflightFlushTransport(
+    THostIndex host,
+    TPBufferKey pBufferKey)
+{
+    auto it =
+        InflightFlushTransportIds.find(TFlushTransportKey{host, pBufferKey});
+    if (it == InflightFlushTransportIds.end()) {
+        return std::nullopt;
+    }
+    auto transport = InflightFlushTransports.ExtractRange(it->second);
+    InflightFlushTransportIds.erase(it);
+    Y_ABORT_UNLESS(transport);
+    return transport->Range;
+}
+
+void TBlocksDirtyMap::OnFlushTransportFinished(
+    THostIndex host,
+    TBlockRange16 range)
+{
+    // The records that waited for the Sync to the DDisk may be flushed now.
     Inflight.EnumerateOverlapping(
         range,
         [&](TInflightMap::TFindItem& item)
         {
             const auto state = item.Value.GetState();
-
-            if (state == TInflightInfo::EState::PBufferFlushing &&
-                item.Value.GetInflightFlushes().Get(host))
+            if (state == TInflightInfo::EState::PBufferWritten ||
+                state == TInflightInfo::EState::PBufferFlushing)
             {
-                hasOverlaps = true;
-                return TInflightMap::EEnumerateContinuation::Stop;
+                Register(item.Value, IReadyQueue::EQueueType::Flush);
             }
             return TInflightMap::EEnumerateContinuation::Continue;
         });
-    return hasOverlaps;
+
+    MaybeStartRangeSyncs(host, range);
 }
 
 bool TBlocksDirtyMap::CheckEraseAbility(

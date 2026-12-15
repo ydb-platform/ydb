@@ -357,6 +357,8 @@ class TestSchemaSync(SchemaSyncTestBase):
         self.wait_initial_round()
         controller = self.controller_id()
 
+        # Fill the tables while no round runs: every row predates the join, so only the initial scan can copy it.
+        self.pause()
         tables = [f"t{i}" for i in range(3)]
         for t in tables:
             self.src.query(f"""
@@ -364,6 +366,9 @@ class TestSchemaSync(SchemaSyncTestBase):
                 WITH (UNIFORM_PARTITIONS = 8)
             """)
             self.fill(t, rows, t)
+        assert not self.describe().get("items"), self.describe()
+        assert not any(self.dst_exists(t) for t in tables)
+        self.resume()
 
         # Hold the joins: once a round has created the targets, PAUSE stops them before their initial scans finish.
         assert wait_for(lambda: len(self.describe().get("items", [])) == len(tables), timeout_seconds=TIMEOUT), \
@@ -457,24 +462,38 @@ class TestSchemaSyncIdleRound(SchemaSyncTestBase):
         self.wait_unchanged("last_walk_time", 5 * POLL_INTERVAL_SECONDS)
 
         # Sample faster than rounds can follow each other, so every completed round is seen.
-        before_state = self.schema_sync()
-        rounds = [self.last_round_time()]
-        before = self.grpc_counters()
+        rounds = []
         max_span = 0
-        prev_start = time.time()
-        deadline = prev_start + self.IDLE_SECONDS
-        while time.time() < deadline:
+        prev_start = None
+
+        def sample():
+            nonlocal max_span, prev_start
             start = time.time()
             value = self.last_round_time()
-            max_span = max(max_span, time.time() - prev_start)
+            if prev_start is not None:
+                max_span = max(max_span, time.time() - prev_start)
             prev_start = start
-            if value != rounds[-1]:
+            if rounds and value != rounds[-1]:
                 rounds.append(value)
+            return value
+
+        # Counters read while no round completes; a retry means one did.
+        def counters():
+            for _ in range(5):
+                first = sample()
+                result = self.grpc_counters()
+                if sample() == first:
+                    return first, result
+            raise AssertionError("A round completed during every counter read")
+
+        before_state = self.schema_sync()
+        base, before = counters()
+        rounds.append(base)
+        deadline = time.time() + self.IDLE_SECONDS
+        while time.time() < deadline:
+            sample()
             time.sleep(0.05)
-        after = self.grpc_counters()
-        value = self.last_round_time()
-        if value != rounds[-1]:
-            rounds.append(value)
+        _, after = counters()
         after_state = self.schema_sync()
         completed = len(rounds) - 1
 
@@ -490,7 +509,7 @@ class TestSchemaSyncIdleRound(SchemaSyncTestBase):
         assert before, "No grpc request counters on the source"
         assert delta.get("ListDirectory", 0) == 0, delta
         assert delta.get("DescribeTable", 0) == 0, delta
-        # One call per completed round; at most one round straddles each sampling boundary.
+        # One call per completed round; a call in flight at either counter read is seen on one side only.
         assert completed - 1 <= delta.get("DescribePath", 0) <= completed + 1, (delta, completed)
         self.assert_healthy()
 

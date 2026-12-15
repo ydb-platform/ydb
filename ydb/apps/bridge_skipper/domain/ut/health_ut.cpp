@@ -1123,6 +1123,34 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         UNIT_ASSERT(s.State.CleanSince.empty());
     }
 
+    Y_UNIT_TEST(CachedBscReplyDoesNotSeedWarmupAfterHostFallback) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(8);
+        s.Evaluate();
+        for (ui64 time : {106, 112, 118, 124, 130}) {
+            s.Refresh(time);
+            s.Evaluate();
+        }
+        AssertVerdict(s.Evaluate(), "a", EPileVerdict::Healthy);
+
+        s.Now = TMonotonic::Seconds(131);
+        s.AddSelfCheck("a", Classify("fallback_grey"));
+        s.Replies.Endpoints.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().Endpoint = "a2:2135";
+        AssertVerdict(s.Evaluate(), "a", EPileVerdict::Unknown);
+
+        s.Replies.Endpoints.back().Current = false;
+        s.Now = TMonotonic::Seconds(132);
+        AssertVerdict(s.Evaluate(), "a", EPileVerdict::Unknown);
+        for (ui64 time : {137, 144, 151, 158, 160}) {
+            s.Refresh(time);
+            AssertVerdict(s.Evaluate(), "a", EPileVerdict::Unknown);
+        }
+        s.Refresh(167);
+        AssertVerdict(s.Evaluate(), "a", EPileVerdict::Healthy);
+    }
+
     // S10 (B7): a BSC RED part for a NOT_SYNCHRONIZED pile implies stage-2 participation.
     Y_UNIT_TEST(BscRedPartForStageTwoPileImpliesParticipation) {
         TScenario s;

@@ -171,6 +171,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         // Discovery must let a switchover graph reach the creator's compatibility check.
         for (const bool switchover : {false, true}) {
             NKikimrReplication::TReplicationConfig config;
+            config.MutableSrcConnectionParams()->SetEndpoint(env.GetEndpoint());
+            config.MutableSrcConnectionParams()->SetDatabase(env.GetDatabase());
             config.MutableConsistencySettings()->MutableRow();
             if (switchover) {
                 config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);

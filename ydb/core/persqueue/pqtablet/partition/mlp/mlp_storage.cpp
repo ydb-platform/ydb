@@ -353,12 +353,6 @@ std::optional<TReadMessage> TStorage::ReadForReplay(ui64 offset, TInstant deadli
         return std::nullopt;
     }
 
-    // A restored attempt may name a FIFO tail whose lock was dropped. Locking it again would
-    // deliver the tail ahead of the head and block the group.
-    if (IsNeverDelivered(offset, *message)) {
-        return std::nullopt;
-    }
-
     switch (message->GetStatus()) {
         case EMessageStatus::Unprocessed: {
             // The message returned to the queue (deadline expired) between reads. Re-lock it,

@@ -203,6 +203,21 @@ Y_UNIT_TEST(PessimisticNoneModeWriteWriteUncommitted) {
         "{ items { uint32_value: 2 } items { int32_value: 202 } }");
 }
 
+Y_UNIT_TEST(PessimisticNoneModeConcurrentInserts) {
+    TTestEnv env;
+    auto [server, runtime, sender, tableId, shards] = env.GetAll();
+    TTransactionState tx1(runtime, NKikimrDataEvents::PESSIMISTIC_NONE);
+    TTransactionState tx2(runtime, NKikimrDataEvents::PESSIMISTIC_NONE);
+
+    UNIT_ASSERT_VALUES_EQUAL(tx1.Write(tableId, shards.at(0), TWriteOperation::Insert(1, 101)), "OK");
+    UNIT_ASSERT_VALUES_EQUAL(tx1.Write(tableId, shards.at(0), TWriteOperation::Insert(2, 201)), "OK");
+
+    // Key 2 is invisible to tx2, but committing its insert must still break tx1.
+    UNIT_ASSERT_VALUES_EQUAL(tx2.Write(tableId, shards.at(0), TWriteOperation::Insert(2, 202)), "OK");
+    UNIT_ASSERT_VALUES_EQUAL(tx2.WriteCommit(tableId, shards.at(0)), "OK");
+    UNIT_ASSERT_VALUES_EQUAL(tx1.WriteCommit(tableId, shards.at(0)), "ERROR: STATUS_LOCKS_BROKEN");
+}
+
 Y_UNIT_TEST(BlockedWritesAndConflicts) {
     // Test that
     // 1) Transactions using the TEvLockRows + TEvWrite(PESSIMISTIC_NONE) write protocol block on

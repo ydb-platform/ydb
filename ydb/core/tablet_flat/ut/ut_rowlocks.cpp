@@ -39,6 +39,41 @@ Y_UNIT_TEST_SUITE(DBRowLocks) {
         }
     };
 
+    Y_UNIT_TEST(SelectDistinguishesMissingKeysFromInvisibleRows) {
+        TDbExec me;
+        const ui32 table = 1;
+
+        me.ToLine().Begin();
+        me.ToLine().Apply(*TAlter()
+            .AddTable("test", table)
+            .AddColumn(table, "key", 1, ETypes::Uint64, false, false)
+            .AddColumnToKey(table, 1));
+        me.ToLine().WriteTx(101).LockRowN(table, ELockMode::Exclusive, 1_u64);
+        me.ToLine().WriteTx(102).PutN(table, 3_u64);
+        me.ToLine().WriteVer({2, 1}).PutN(table, 4_u64);
+        me.ToLine().WriteVer({1, 1}).EraseN(table, 5_u64);
+        me.ToLine().Commit();
+
+        auto check = [&] {
+            me.ToLine().Begin();
+            for (ui64 key = 1; key <= 5; ++key) {
+                const TRawTypeValue cell(&key, sizeof(key), ETypes::Uint64);
+                TRowState row;
+                TSelectStats stats;
+                UNIT_ASSERT_VALUES_EQUAL(me->Select(table, {&cell, 1}, {}, row, stats, 0, {1, 2}), EReady::Gone);
+                // Only key 2 has no physical record.
+                UNIT_ASSERT_VALUES_EQUAL(stats.KeyFound, key != 2);
+            }
+            me.ToLine().Commit();
+        };
+
+        check();
+        me.ToLine().Snap(table);
+        check();
+        me.ToLine().Compact(table, false);
+        check();
+    }
+
     Y_UNIT_TEST(LockSurvivesCompactions) {
         TDbExec me;
 

@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 import hashlib
+import json
 import re
 import time
+import unittest
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -19,6 +21,7 @@ from ydb.tests.oss.ydb_sdk_import import ydb
 
 # MakeBSControllerID(): (1 << 56) | 0x1001
 BSC_TABLET_ID = 72057594037932033
+HIVE_BALANCER_STATUSES = (200, 409)
 
 
 def _is_valid_tablet_id(tablet_id):
@@ -355,9 +358,9 @@ def _hive_pages(node_id, tablet_id, domain_ss, domain_path):
         (f'page=KickNode&node={node_id}', 200),
         (f'page=DrainNode&node={node_id}&wait=0', 200),
         (f'page=TabletAvailability&node={node_id}&resettype=Dummy', 200),
-        ('page=Rebalance', 200),
+        ('page=Rebalance', HIVE_BALANCER_STATUSES),
         ('page=RebalanceFromScratch', 400),  # missing tenant name confirmation
-        ('page=StorageRebalance', 200),
+        ('page=StorageRebalance', HIVE_BALANCER_STATUSES),
         ('page=ReassignTablet&tablet=all&wait=0', 200),
         (f'page=MoveTablet&tablet={tablet_id}&node={node_id}', 200),
         (f'page=StopTablet&tablet={tablet_id}', 200),
@@ -384,10 +387,16 @@ def _hive_assert_status(response, expected_status, endpoint_path, token):
             f'to pass the access check, got {response.status_code}: {response.text[:300]}'
         )
     else:
-        assert response.status_code == expected_status, (
+        statuses = expected_status if isinstance(expected_status, tuple) else (expected_status,)
+        assert response.status_code in statuses, (
             f'Expected POST {endpoint_path} with token={_hive_token_desc(token)} '
             f'to return {expected_status}, got {response.status_code}: {response.text[:300]}'
         )
+        if response.status_code == 409:
+            result = response.json()
+            assert isinstance(result, dict) and result.get('status') == 'NOT_STARTED', (
+                f'Expected balancer conflict for POST {endpoint_path}, got {response.text[:300]}'
+            )
 
 
 def _hive_devui_cases(tablet_id, pages, secure_path_mode):
@@ -407,6 +416,53 @@ def _hive_devui_cases(tablet_id, pages, secure_path_mode):
     # Tablets summary page is a different handler and keeps monitoring-level access.
     cases.extend(_hive_endpoint_cases([f'/tablets?{q_base}'], monitoring_allowed))
     return cases
+
+
+class TestHiveBalancerAuthorizationStatus(unittest.TestCase):
+    @staticmethod
+    def response(status, body):
+        response = requests.Response()
+        response.status_code = status
+        response._content = body.encode()
+        return response
+
+    def test_authorized_balancer_responses(self):
+        for status, body in ((200, '{}'), (409, '{"status":"NOT_STARTED"}')):
+            with self.subTest(status=status):
+                _hive_assert_status(self.response(status, body), HIVE_BALANCER_STATUSES, '/balancer', 'root@builtin')
+
+    def test_invalid_balancer_responses(self):
+        for status in (201, 400, 401, 403, 404, 500):
+            with self.subTest(status=status), self.assertRaises(AssertionError):
+                _hive_assert_status(
+                    self.response(status, '{"status":"NOT_STARTED"}'), HIVE_BALANCER_STATUSES, '/balancer', 'root@builtin'
+                )
+        for body in ('{}', '{"status":"STARTED"}', '{"status":"not_started"}', 'null', '[]', '"NOT_STARTED"', '{'):
+            with self.subTest(body=body), self.assertRaises((AssertionError, ValueError)):
+                _hive_assert_status(self.response(409, body), HIVE_BALANCER_STATUSES, '/balancer', 'root@builtin')
+
+    def test_conflict_only_allowed_for_authorized_balancer_handlers(self):
+        pages = _hive_pages(1, 2, 3, 4)
+        for secure_path_mode in (False, True):
+            handler_path = '/tablets/app/secure?' if secure_path_mode else '/tablets/app?'
+            for path, token, expected in _hive_devui_cases(5, pages, secure_path_mode):
+                is_balancer = path.split('&page=', 1)[-1] in ('Rebalance', 'StorageRebalance')
+                authorized = token == 'root@builtin' or (not secure_path_mode and token == 'monitoring@builtin')
+                allow_conflict = path.startswith(handler_path) and is_balancer and authorized
+                response = self.response(409, json.dumps({'status': 'NOT_STARTED'}))
+                with self.subTest(path=path, token=token, secure_path_mode=secure_path_mode):
+                    if allow_conflict:
+                        self.assertEqual(expected, HIVE_BALANCER_STATUSES)
+                        _hive_assert_status(response, expected, path, token)
+                    else:
+                        self.assertNotIsInstance(expected, tuple)
+                        with self.assertRaises(AssertionError):
+                            _hive_assert_status(response, expected, path, token)
+                    if expected in (401, 403):
+                        _hive_assert_status(self.response(expected, '{}'), expected, path, token)
+                        for wrong_status in (200, 401 if expected == 403 else 403):
+                            with self.assertRaises(AssertionError):
+                                _hive_assert_status(self.response(wrong_status, '{}'), expected, path, token)
 
 
 def _hive_sweep(cluster, secure_path_mode):

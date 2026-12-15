@@ -46,6 +46,7 @@ struct TSchemaObject {
     // A failed removal of its targets is retried by rounds with a growing delay.
     TInstant RemovalRetryAfter;
     TDuration RemovalRetryDelay;
+    bool RemovalAttemptDelayed = false; // a failure of the current attempt has advanced the delay
 };
 
 struct TSchemaSyncState {
@@ -68,7 +69,7 @@ struct TSchemaSyncState {
 bool IsIntervalDue(TInstant last, TInstant now, TDuration interval);
 bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now);
 bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now);
-// Failures of sibling targets within one attempt advance the delay once.
+// Failures of sibling targets within one attempt (until failed targets are retried) advance the delay once.
 void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now);
 // failedRemovalTables: TReplication::CollectFailedRemovalTables.
 bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashSet<ui64>& failedRemovalTables);

@@ -442,6 +442,7 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
         return;
     }
     const auto targets = CollectSchemaObjectTargets(replication, *object);
+    bool retried = false;
     for (const auto tid : targets) {
         if (replication.ReleaseHeldTarget(tid)) {
             db.Table<Schema::Targets>().Key(rid, tid).UpdateToNull<Schema::Targets::HeldError>();
@@ -457,6 +458,7 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
         if (IsParkedTable(*target) || (!retryFailed && IsFailedTargetRemoval(*target))) {
             continue;
         }
+        retried |= IsFailedTargetRemoval(*target);
 
         const auto stream = target->GetStreamState();
         const auto dst = target->GetDstState();
@@ -490,6 +492,13 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()));
+    }
+
+    // Retrying failed targets starts a new attempt: its first failure advances the delay again.
+    object = replication.GetSchemaSync().Objects.FindPtr(objectId);
+    if (retried && object && object->RemovalAttemptDelayed) {
+        object->RemovalAttemptDelayed = false;
+        PersistSchemaObject(db, rid, *object);
     }
 }
 

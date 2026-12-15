@@ -112,15 +112,18 @@ public:
                 NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
             return true;
         }
-        // The backoff stays while another target of the object (its table or an index) has a failed removal.
+        // The backoff stays while another target of the object (its table or an index) has a failed or retried removal.
         if (object && object->RemovalRetryDelay && Ev->Get()->IsSuccess()
             && !AnyOf(Self->CollectSchemaObjectTargets(*Replication, *object), [&](ui64 id) {
                 const auto* other = Replication->FindTarget(id);
-                return id != tid && other && IsFailedTargetRemoval(*other);
+                return id != tid && other && (IsFailedTargetRemoval(*other)
+                    || other->GetDstState() == TReplication::EDstState::Removing
+                    || other->GetStreamState() == TReplication::EStreamState::Removing);
             }))
         {
             object->RemovalRetryDelay = {};
             object->RemovalRetryAfter = {};
+            object->RemovalAttemptDelayed = false;
             PersistSchemaObject(db, rid, *object);
         }
         if (target->GetKind() == TReplication::ETargetKind::Topic
@@ -213,6 +216,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         object->NotReplicatedIndexes.clear();
         object->RemovalRetryAfter = {};
         object->RemovalRetryDelay = {};
+        object->RemovalAttemptDelayed = false;
         if (object->State == ESchemaObjectState::Dropping) {
             EraseSchemaObject(db, rid, object->Id);
             replication.GetSchemaSync().Objects.erase(object->Id);

@@ -72,11 +72,12 @@ bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now) {
 }
 
 void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now) {
-    if (!IsRemovalRetryDue(object, now)) {
+    if (object.RemovalAttemptDelayed) {
         return;
     }
     object.RemovalRetryDelay = Min(Max(object.RemovalRetryDelay * 2, TDuration::Seconds(5)), TDuration::Minutes(10));
     object.RemovalRetryAfter = now + object.RemovalRetryDelay;
+    object.RemovalAttemptDelayed = true;
 }
 
 bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashSet<ui64>& failedRemovalTables) {
@@ -155,7 +156,8 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::RetryAfter>(object.RetryAfter.MicroSeconds()),
         NIceDb::TUpdate<Schema::SchemaObjects::RetryDelay>(object.RetryDelay.MicroSeconds()),
         NIceDb::TUpdate<Schema::SchemaObjects::RemovalRetryAfter>(object.RemovalRetryAfter.MicroSeconds()),
-        NIceDb::TUpdate<Schema::SchemaObjects::RemovalRetryDelay>(object.RemovalRetryDelay.MicroSeconds()));
+        NIceDb::TUpdate<Schema::SchemaObjects::RemovalRetryDelay>(object.RemovalRetryDelay.MicroSeconds()),
+        NIceDb::TUpdate<Schema::SchemaObjects::RemovalAttemptDelayed>(object.RemovalAttemptDelayed));
 }
 
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId) {

@@ -208,6 +208,17 @@ bool IsStreamRemoving(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     return TargetStreamState(env, rid, tid) == static_cast<ui32>(TReplication::EStreamState::Removing);
 }
 
+ui64 IndexTargetId(TSchemaSyncEnv& env, const TString& dstPrefix) {
+    const auto desc = env.Describe();
+    for (const auto& target : desc.GetTargets()) {
+        if (target.GetDstPath().StartsWith(dstPrefix)) {
+            return target.GetId();
+        }
+    }
+    UNIT_FAIL("no index target under " << dstPrefix);
+    return 0;
+}
+
 bool IsDropping(TSchemaSyncEnv& env) {
     const auto desc = env.Describe();
     for (const auto& object : desc.GetSchemaSync().GetObjects()) {
@@ -598,6 +609,63 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         FailStreamDrop(env, rid, indexTid);
         FailStreamDrop(env, rid, tid);
         UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
+    }
+
+    // A sibling failure of the same attempt after the deadline, with no retry started, does not advance the backoff.
+    Y_UNIT_TEST(LateSiblingStreamDropFailureAdvancesBackoffOnce) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {R"(CREATE TABLE `/Root/src/t` (
+            key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));)", CreateKeep},
+            "/Root/src", {}, {}, "root@builtin", 3600);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 3 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        const auto indexTid = IndexTargetId(env, "/Root/dst/t/");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RebootController();
+        env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "removal");
+        // No round may retry the table before the index result: the next poll is an hour away.
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3600);
+        Sleep(TDuration::Seconds(2));
+
+        FailStreamDrop(env, rid, tid);
+        UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
+        Sleep(TDuration::Seconds(6));
+        // No round has retried the table meanwhile: the index failure belongs to the same attempt.
+        UNIT_ASSERT_VALUES_EQUAL(TargetStreamState(env, rid, tid), static_cast<ui32>(TReplication::EStreamState::Error));
+        FailStreamDrop(env, rid, indexTid);
+        UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
+    }
+
+    // A table drop that succeeds while a sibling index retry is in flight keeps the history: the next failure doubles it.
+    Y_UNIT_TEST(TableDropDuringIndexRetryKeepsBackoff) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {R"(CREATE TABLE `/Root/src/t` (
+            key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));)", CreateKeep},
+            "/Root/src", {}, {}, "root@builtin", 3600);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 3 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        const auto indexTid = IndexTargetId(env, "/Root/dst/t/");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RebootController();
+        env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "removal");
+        FailStreamDrop(env, rid, indexTid);
+        FailStreamDrop(env, rid, tid);
+        UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
+
+        // The backoff over, the restart's round retries both.
+        SetObjectColumn(env, "/Root/src/t", "RemovalRetryAfter", 0);
+        env.RebootController();
+        env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "retry");
+
+        ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+            new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+        env.WaitFor([&] { return TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Done); },
+            "table dropped and parked");
+        UNIT_ASSERT(IsStreamRemoving(env, rid, indexTid));
+        FailStreamDrop(env, rid, indexTid);
+        UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Seconds(10).MicroSeconds());
     }
 
     // Repeated removal failures at a 1 s poll are retried a bounded number of times, not on every round.

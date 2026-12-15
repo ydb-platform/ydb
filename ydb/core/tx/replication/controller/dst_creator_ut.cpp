@@ -185,8 +185,18 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto checkSwitchover = [&](const TString& src, const TString& dst) {
             TTopicMirrorSettings mirror;
             mirror.Config->SetConsumer("replicator");
-            runtime.Register(CreateDstTopicCreator(env.GetSender(), schemeShard, env.GetYdbProxy(),
-                "/Root", env.GetPathId("/Root"), 1, 1, src, dst, std::move(mirror), true));
+            runtime.Register(CreateDstTopicCreator({
+                .Parent = env.GetSender(),
+                .SchemeShardId = schemeShard,
+                .Proxy = env.GetYdbProxy(),
+                .Database = "/Root",
+                .PathId = env.GetPathId("/Root"),
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .SrcPath = src,
+                .DstPath = dst,
+                .Switchover = true,
+            }, std::move(mirror)));
             return runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         };
         const auto behind = checkSwitchover("/Root/Dst", "/Root/Unsplit");
@@ -1992,11 +2002,22 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             "by_value", TVector<TString>{"value"}, NKikimrSchemeOp::EIndexTypeGlobal);
 
         // when
-        env.GetRuntime().Register(CreateDstCreator(
-            env.GetSender(), env.GetSchemeshardId("/Root"), env.GetYdbProxy(),
-            "/Root", env.GetPathId("/Root"), 1, 2, TReplication::ETargetKind::IndexTable,
-            "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable",
-            EReplicationMode::ReadOnly, EConsistencyLevel::Global, true));
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 2,
+            .Kind = TReplication::ETargetKind::IndexTable,
+            .SrcPath = "/Root/Source/by_value/indexImplTable",
+            .DstPath = "/Root/Dst/by_value/indexImplTable",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Global,
+            .InitialScan = true,
+            .DesiredState = TReplication::EState::Ready,
+        }));
         const auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
 
         // then
@@ -2006,10 +2027,22 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     }
 
     TActorId RegisterGlobalScanCreator(TEnv<>& env, const TActorId& parent, const TActorId& proxy, const TString& replication) {
-        return env.GetRuntime().Register(CreateDstCreator(
-            parent, env.GetSchemeshardId("/Root"), proxy, "/Root", env.GetPathId(replication),
-            1, 1, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Dst",
-            EReplicationMode::ReadOnly, EConsistencyLevel::Global, true));
+        return env.GetRuntime().Register(CreateDstCreator({
+            .Parent = parent,
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = proxy,
+            .Database = "/Root",
+            .PathId = env.GetPathId(replication),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Dst",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Global,
+            .InitialScan = true,
+            .DesiredState = TReplication::EState::Ready,
+        }));
     }
 
     void CreateSourceAndReplicationPaths(TEnv<>& env) {

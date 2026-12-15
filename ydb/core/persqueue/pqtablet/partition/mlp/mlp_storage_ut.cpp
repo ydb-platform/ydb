@@ -221,7 +221,7 @@ struct TUtils {
             skipMessageGroups,
             maxCount,
             receiveAttemptId
-        );
+        ).Messages;
     }
 
     void AssertEquals(TUtils& other) {
@@ -3909,6 +3909,41 @@ Y_UNIT_TEST(ReadAttemptReplayReturnsSameMessages) {
     const auto second = utils.ReadMessages(10, attemptId);
     UNIT_ASSERT_VALUES_EQUAL(second.size(), 5);
     UNIT_ASSERT_VALUES_EQUAL(GetReadOffsets(first), GetReadOffsets(second));
+}
+
+Y_UNIT_TEST(ReadAttemptReplayOfOrderedTailIsRejected) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now));
+
+    auto snapshot = utils.CreateSnapshot();
+    auto* attempt = snapshot.AddReceiveAttempts();
+    attempt->SetReceiveAttemptId("tail");
+    attempt->AddOffsets(1);
+    attempt->SetExpirySeconds((now + TDuration::Seconds(30)).Seconds());
+
+    TUtils loaded(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    loaded.Storage.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
+    loaded.LoadSnapshot(snapshot);
+    loaded.Storage.FinishInitialization();
+
+    TStorage::TPosition position;
+    absl::flat_hash_set<ui32> skipMessageGroups;
+    const auto replay = loaded.Storage.Read(
+        loaded.TimeProvider->Now(),
+        loaded.TimeProvider->Now() + TDuration::Seconds(8),
+        position,
+        skipMessageGroups,
+        10,
+        "tail"
+    );
+    UNIT_ASSERT(replay.Rejected);
+    UNIT_ASSERT(replay.Messages.empty());
+
+    auto head = loaded.ReadMessages(1);
+    UNIT_ASSERT_VALUES_EQUAL(head.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(head.front().Offset, 0);
 }
 
 Y_UNIT_TEST(ReadAttemptDifferentIdsDoNotShareState) {

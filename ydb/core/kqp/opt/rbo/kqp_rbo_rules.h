@@ -578,7 +578,8 @@ class TPullUpMapOverCBORule : public ISimplifiedRule {
  */
 class TOptimizeCBOTreeRule : public ISimplifiedRule {
   public:
-    TOptimizeCBOTreeRule() : ISimplifiedRule("Optimize CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireStatistics) {}
+    TOptimizeCBOTreeRule()
+        : ISimplifiedRule("Optimize CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireStatistics) {}
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;

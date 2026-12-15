@@ -47,67 +47,76 @@ jobs:
     runs-on: [self-hosted, tiny-worker]
     timeout-minutes: 600
     outputs:
-      result: ${{ steps.check-ownership-membership.outputs.result == 'true' && steps.check-is-mergeable.outputs.result == 'true' }}
+      result: ${{ steps.authorize-pr.outputs.result == 'true' && steps.check-is-mergeable.outputs.result == 'true' }}
       commit_sha: ${{ steps.check-is-mergeable.outputs.commit_sha }}
     steps:
+      - name: Authorize PR checks for the event head
+        id: authorize-pr
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+          script: |
+            const { action, label, pull_request: pr, repository, sender } = context.payload;
+            const headSha = pr.head.sha;
+            if (!headSha || !pr.head.repo) {
+              core.setFailed('The PR head is unavailable.');
+              return false;
+            }
+
+            const isWriter = async (username) => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo,
+                  username,
+                });
+                return ['admin', 'write'].includes(data.permission);
+              } catch (error) {
+                if (error.status === 404) return false;
+                throw error;
+              }
+            };
+
+            // A label already present on the PR does not approve any revision.
+            if (action === 'labeled' && label?.name === 'ok-to-test') {
+              if (!(await isWriter(sender.login))) {
+                core.warning(`Ignoring ok-to-test from @${sender.login}: write permission is required.`);
+                return false;
+              }
+              core.info(`@${sender.login} approved PR #${pr.number} at ${headSha}.`);
+            } else {
+              // Preserve automatic checks for repository collaborators, including fork PRs.
+              const author = pr.user.login;
+              if (author !== repository.owner.login) {
+                let isCollaborator = false;
+                try {
+                  const { status } = await github.rest.repos.checkCollaborator({
+                    ...context.repo,
+                    username: author,
+                  });
+                  isCollaborator = status === 204;
+                } catch (error) {
+                  if (error.status !== 404) throw error;
+                }
+                if (!isCollaborator) {
+                  core.notice(`Waiting for a repository writer to apply ok-to-test to ${headSha}.`);
+                  return false;
+                }
+              }
+            }
+
+            core.setOutput('head_sha', headSha);
+            return true;
+
       - name: Reset integrated status
+        # A rejected label must not overwrite checks for the same head SHA.
+        if: github.event.action != 'labeled' || steps.authorize-pr.outputs.result == 'true'
         run: |
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/${{github.repository}}/statuses/${{github.event.pull_request.head.sha}} \
             -d '{"state":"pending","description":"Waiting for relevant checks to complete","context":"checks_integrated","target_url":"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}'
 
-      - name: Check if running tests is allowed
-        id: check-ownership-membership
-        uses: actions/github-script@v8
-        with:
-          github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
-          script: |
-            const labels = context.payload.pull_request.labels;
-            const okToTestLabel = labels.find(
-              label => label.name == 'ok-to-test'
-            );
-            
-            console.log("okToTestLabel=%o", okToTestLabel !== undefined);
-            
-            if (okToTestLabel !== undefined) {
-              return true;
-            }
-            
-            // This is used primarily in forks. Repository owner
-            // should be allowed to run anything.
-            const userLogin = context.payload.pull_request.user.login;
-            
-            // How to interpret membership status code:
-            // https://docs.github.com/rest/collaborators/collaborators#check-if-a-user-is-a-repository-collaborator
-            const isRepoCollaborator = async function () {
-              try {
-                const response = await github.rest.repos.checkCollaborator({
-                  owner: context.payload.repository.owner.login,
-                  repo: context.payload.repository.name,
-                  username: userLogin,
-                });
-                return response.status == 204;
-              } catch (error) {
-                if (error.status && error.status == 404) {
-                  return false;
-                }
-                throw error;
-              }
-            }
-            
-            if (context.payload.repository.owner.login == userLogin) {
-              console.log("You are the repository owner!");
-              return true;
-            }
-            
-            if (await isRepoCollaborator()) {
-              console.log("You are a collaborator!");
-              return true;
-            }
-            
-            return false;
       - name: comment-if-waiting-on-ok
-        if: steps.check-ownership-membership.outputs.result == 'false' &&
+        if: steps.authorize-pr.outputs.result == 'false' &&
             github.event.action == 'opened'
         uses: actions/github-script@v8
         with:
@@ -118,7 +127,7 @@ jobs:
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body: 'Hi! Thank you for contributing!\nThe tests on this PR will run after a maintainer adds an `ok-to-test` label to this PR manually. Thank you for your patience!'
+              body: 'Hi! Thank you for contributing!\nThe tests on this PR will run after a maintainer adds the `ok-to-test` label to approve the current commit. New commits require a new approval. Thank you for your patience!'
             });
 
             github.rest.issues.addLabels({
@@ -127,68 +136,59 @@ jobs:
                 labels: [externalContributorLabel]
             });
 
-      - name: cleanup-test-label
+      - name: Consume the triggering label
+        if: >-
+          github.event.action == 'labeled' &&
+          (github.event.label.name == 'ok-to-test' || github.event.label.name == 'rebase-and-check')
         uses: actions/github-script@v8
         with:
           script: |
-            let labelsToRemove = ['ok-to-test', 'rebase-and-check'];
-            const prNumber = context.payload.pull_request.number;
-            const prLabels = new Set(context.payload.pull_request.labels.map(l => l.name));
-            for await (const label of labelsToRemove.filter(l => prLabels.has(l))) {
-              core.info(`remove label=${label} for pr=${prNumber}`);
-              try {
-                const result = await github.rest.issues.removeLabel({
-                  ...context.repo,
-                  issue_number: prNumber,
-                  name: label
-                });
-              } catch(error) {
-                // ignore the 404 error that arises
-                // when the label did not exist for the
-                // organization member
-                if (error.status && error.status != 404) {
-                  throw error;
-                }
-              }
+            // Do not remove labels seen on other events: an approval may be queued.
+            const { label, pull_request: pr } = context.payload;
+            try {
+              await github.rest.issues.removeLabel({
+                ...context.repo,
+                issue_number: pr.number,
+                name: label.name,
+              });
+            } catch (error) {
+              if (error.status !== 404) throw error;
             }
-      - name: check is mergeable
+      - name: Pin and verify the test merge commit
         id: check-is-mergeable
-        if: steps.check-ownership-membership.outputs.result == 'true'
+        if: steps.authorize-pr.outputs.result == 'true'
         uses: actions/github-script@v8
+        env:
+          APPROVED_HEAD_SHA: ${{ steps.authorize-pr.outputs.head_sha }}
         with:
           result-encoding: string
           script: |
-            let pr = context.payload.pull_request;
+            const eventPr = context.payload.pull_request;
+            const approvedHeadSha = process.env.APPROVED_HEAD_SHA;
             const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-            const header = `<!-- merge pr=${pr.number} -->\n`;
-            
+            const header = `<!-- merge pr=${eventPr.number} -->\n`;
+
             const fail_msg = header + ':red_circle: Unable to merge your PR into the base branch. '
-                + 'Please rebase or merge it with the base branch.'
-            
-            let i = 0;
-            
-            while (pr.mergeable == null && i < 60) {
-                console.log("get pull-request status");
-    
-                let result = await github.rest.pulls.get({
-                    ...context.repo,
-                    pull_number: pr.number
-                })
-            
-                pr = result.data;
-              
-                if (pr.mergeable == null) {
-                  await delay(5000);
-                }
-            
-                i += 1;
-            }
-            
-            console.log("pr.mergeable=%o", pr.mergeable);
-            
-            if (pr.mergeable === null) {
-                core.setFailed("Unable to check if the PR is mergeable, please re-run the check.");
+                + 'Please rebase or merge it with the base branch.';
+
+            let pr;
+            for (let attempt = 0; attempt < 60; attempt++) {
+              ({ data: pr } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: eventPr.number,
+              }));
+              if (pr.state !== 'open' || pr.base.ref !== eventPr.base.ref ||
+                  pr.head.sha !== approvedHeadSha) {
+                core.setFailed('The PR was closed, retargeted, or its head changed after approval.');
                 return false;
+              }
+              if (pr.mergeable === false || (pr.mergeable === true && pr.merge_commit_sha)) break;
+              if (attempt < 59) await delay(5000);
+            }
+
+            if (pr.mergeable == null || (pr.mergeable === true && !pr.merge_commit_sha)) {
+              core.setFailed('Unable to determine the PR test merge commit. Please re-run the check.');
+              return false;
             }
             
             const { data: comments } = await github.rest.issues.listComments({
@@ -223,8 +223,21 @@ jobs:
                     comment_id: commentToUpdate.id,
                 });
             }
-            core.info(`commit_sha=${pr.commit_sha}`);
-            core.setOutput('commit_sha', pr.merge_commit_sha);
+            // Never hand off a merge commit for a different PR revision, even if
+            // GitHub computed the merge ref asynchronously while we were polling.
+            const mergeSha = pr.merge_commit_sha;
+            const { data: commit } = await github.rest.git.getCommit({
+              ...context.repo,
+              commit_sha: mergeSha,
+            });
+            // pulls.get can report an older base.sha than the test merge uses.
+            if (commit.sha !== mergeSha || commit.parents.length !== 2 ||
+                commit.parents[1].sha !== approvedHeadSha) {
+              core.setFailed('The test merge commit does not match the approved PR head.');
+              return false;
+            }
+            core.info(`commit_sha=${mergeSha} (approved head: ${approvedHeadSha})`);
+            core.setOutput('commit_sha', mergeSha);
             return true;
   build_and_test:
     needs:
@@ -401,10 +414,9 @@ jobs:
         GIT_HTTP_LOW_SPEED_LIMIT: "1024"
         GIT_HTTP_LOW_SPEED_TIME: "60"
       with: &checkout_inputs_1
+        # Both checkout attempts must use the exact merge SHA verified by the gate.
         ref: ${{ needs.check-running-allowed.outputs.commit_sha }}
         fetch-depth: 2
-        # Fork code is checked out only after the check-running-allowed gate
-        # (collaborator/owner or a maintainer-applied `ok-to-test` label)
         allow-unsafe-pr-checkout: true
     - name: Switch checkout route
       id: switch_checkout_route

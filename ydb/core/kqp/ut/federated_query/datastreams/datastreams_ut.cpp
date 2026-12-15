@@ -575,7 +575,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         constexpr char s3SinkName[] = "s3Sink";
         CreateS3Source(writeBucket, s3SinkName);
 
-        const auto& [_, operationId] = ExecScriptNative(fmt::format(R"(
+        const auto& [executionId, operationId] = ExecScriptNative(fmt::format(R"(
             PRAGMA ydb.OptValidateStreamingCheckpoints = "FALSE";
             PRAGMA s3.AtomicUploadCommit = "true";
 
@@ -590,7 +590,26 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
             ) LIMIT 1;)", "s3_sink"_a = s3SinkName, "source"_a = pqSourceName, "topic"_a = topicName),
             { .SaveState = true, .RetryMapping = CreateRetryMapping({ Ydb::StatusIds::BAD_REQUEST }) });
 
-        pqGateway->WaitReadSession(topicName)->AddCloseSessionEvent(EStatus::UNAVAILABLE, { NIssue::TIssue("Test pq session failure") });
+        const auto readSession = pqGateway->WaitReadSession(topicName);
+
+        // The session can open before the script records the zero checkpoint needed for retry.
+        auto& runtime = GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        WaitFor(TEST_OPERATION_TIMEOUT, TStringBuilder() << "zero checkpoint for script " << executionId, [&](TString& error) {
+            runtime.Register(CreateGetScriptExecutionPhysicalGraphActor(edge, TEST_DATABASE, TString{ executionId }));
+            const auto reply = runtime.template GrabEdgeEvent<TEvGetScriptPhysicalGraphResponse>(edge, TEST_OPERATION_TIMEOUT);
+            UNIT_ASSERT_C(reply, "Empty graph response for script " << executionId);
+            const auto& result = *reply->Get();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::SUCCESS, result.Issues.ToOneLineString());
+            UNIT_ASSERT_C(result.ExecutionEntryExists, "Script execution disappeared: " << executionId);
+            if (result.PhysicalGraph && result.PhysicalGraph->GetZeroCheckpointSaved()) {
+                return true;
+            }
+            error = result.PhysicalGraph ? "Zero checkpoint is not saved" : "Physical graph is not saved";
+            return false;
+        });
+
+        readSession->AddCloseSessionEvent(EStatus::UNAVAILABLE, { NIssue::TIssue("Test pq session failure") });
         WaitScriptExecution(operationId, EExecStatus::Failed, true);
 
         ExecQuery(fmt::format(R"(
@@ -1246,7 +1265,22 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
                 ) LIMIT 2
             )", "input_topic"_a = inputTopic, "output_topic"_a = outputTopic), TTxControl::NoTx());
 
-        Sleep(TDuration::Seconds(1));
+        // The default read timestamp is set during query startup, so an earlier write can be skipped.
+        WaitFor(TDuration::Seconds(30), "test_consumer read session on the local input topic", [&]() {
+            if (asyncResult.IsReady()) {
+                const auto& result = asyncResult.GetValue();
+                UNIT_FAIL("Query ended before first write with status " << result.GetStatus() << " " << result.GetIssues().ToOneLineString());
+            }
+
+            const auto result = GetTopicClient(/* local */ true)
+                                    ->DescribeConsumer(inputTopic, "test_consumer", NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true))
+                                    .GetValue(TEST_OPERATION_TIMEOUT);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& partitions = result.GetConsumerDescription().GetPartitions();
+            UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
+            const auto& stats = partitions.front().GetPartitionConsumerStats();
+            return stats && !stats->GetReadSessionId().empty();
+        });
         WriteTopicMessage(inputTopic, "data", 0, /* local */ true);
         ReadTopicMessage(outputTopic, "data", TInstant::Now() - TDuration::Seconds(100), /* local */ true);
 

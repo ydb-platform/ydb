@@ -16,6 +16,10 @@ using TKqpOptimizerStatistics = NKikimr::NKqp::TOptimizerStatistics;
 using TKqpJoinAlgoType = NKikimr::NKqp::EJoinAlgoType;
 constexpr auto KqpBaseTable = NKikimr::NKqp::BaseTable;
 
+std::shared_ptr<TRelOptimizerNode> MakeTestRelation(TStringBuf label, const NYql::TExprNode::TPtr&, const TKqpOptimizerStatistics& stats) {
+    return std::make_shared<TRelOptimizerNode>(TString(label), stats);
+}
+
 NYql::TExprNode::TPtr MakeLabel(NYql::TExprContext& ctx, const std::vector<TStringBuf>& vars) {
     TVector<NYql::TExprNodePtr> label; label.reserve(vars.size());
 
@@ -439,20 +443,19 @@ Y_UNIT_TEST(RelCollector) {
 
     TKqpStatsStore kqpStats;
     TVector<std::shared_ptr<TRelOptimizerNode>> rels;
-    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, [&](auto, auto, auto, auto) {}) == false);
+    UNIT_ASSERT(!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, MakeTestRelation));
 
     kqpStats.SetStats(tables[1].Ptr()->Child(0), std::make_shared<TKqpOptimizerStatistics>(KqpBaseTable, 1, 1, 1));
-    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, [&](auto, auto, auto, auto) {}) == false);
+    UNIT_ASSERT(!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, MakeTestRelation));
 
     kqpStats.SetStats(tables[0].Ptr()->Child(0), std::make_shared<TKqpOptimizerStatistics>(KqpBaseTable, 1, 1, 1));
     kqpStats.SetStats(tables[2].Ptr()->Child(0), std::make_shared<TKqpOptimizerStatistics>(KqpBaseTable, 1, 1, 1));
 
-    TVector<TString> labels;
-    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, [&](auto, auto label, auto, auto) { labels.emplace_back(label); }) == true);
-    UNIT_ASSERT(labels.size() == 3);
-    UNIT_ASSERT_STRINGS_EQUAL(labels[0], "orders");
-    UNIT_ASSERT_STRINGS_EQUAL(labels[1], "customer");
-    UNIT_ASSERT_STRINGS_EQUAL(labels[2], "nation");
+    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, MakeTestRelation));
+    UNIT_ASSERT_VALUES_EQUAL(rels.size(), 3);
+    UNIT_ASSERT_STRINGS_EQUAL(rels[0]->Label, "orders");
+    UNIT_ASSERT_STRINGS_EQUAL(rels[1]->Label, "customer");
+    UNIT_ASSERT_STRINGS_EQUAL(rels[2]->Label, "nation");
 }
 
 Y_UNIT_TEST(RelCollectorBrokenEquiJoin) {
@@ -467,7 +470,7 @@ Y_UNIT_TEST(RelCollectorBrokenEquiJoin) {
 
     TKqpStatsStore kqpStats;
     TVector<std::shared_ptr<TRelOptimizerNode>> rels;
-    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, [&](auto, auto, auto, auto) {}) == false);
+    UNIT_ASSERT(!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, MakeTestRelation));
 }
 
 void _KqpOptimizeEquiJoinWithCosts(const std::function<IOptimizerNew*()>& optFactory, NYql::TExprContext& ctx) {
@@ -502,12 +505,7 @@ void _KqpOptimizeEquiJoinWithCosts(const std::function<IOptimizerNew*()>& optFac
         .Done();
 
     auto opt = std::unique_ptr<IOptimizerNew>(optFactory());
-    std::function<void(TVector<std::shared_ptr<TRelOptimizerNode>>&, TStringBuf, const NYql::TExprNode::TPtr, const std::shared_ptr<TKqpOptimizerStatistics>&)> providerCollect = [](auto& rels, auto label, auto node, auto stats) {
-        Y_UNUSED(node);
-        auto rel = std::make_shared<TRelOptimizerNode>(TString(label), *stats);
-        rels.push_back(rel);
-    };
-    auto res = KqpOptimizeEquiJoinWithCosts(equiJoin, ctx, typeCtx, kqpStats, 2, *opt, providerCollect);
+    auto res = KqpOptimizeEquiJoinWithCosts(equiJoin, ctx, typeCtx, kqpStats, 2, *opt, MakeTestRelation);
     UNIT_ASSERT(equiJoin.Ptr() != res.Ptr());
     UNIT_ASSERT(equiJoin.Ptr()->ChildrenSize() == res.Ptr()->ChildrenSize());
     UNIT_ASSERT(equiJoin.Maybe<TCoEquiJoin>());
@@ -528,6 +526,58 @@ Y_UNIT_TEST(KqpOptimizeEquiJoinWithCostsNative) {
         return MakeNativeOptimizerNew(pctx, settings, ctx, false);
     };
     _KqpOptimizeEquiJoinWithCosts(optFactory, ctx);
+}
+
+Y_UNIT_TEST(TransitiveClosureAcrossTypeConversion) {
+    NYql::TExprContext ctx;
+    NYql::TTypeAnnotationContext types;
+    TKqpStatsStore stats;
+    const auto pos = ctx.AppendPosition({});
+    const NYql::TTypeAnnotationNode* int64Type = ctx.MakeType<NYql::TDataExprType>(NYql::NUdf::EDataSlot::Int64);
+    const auto* doubleType = ctx.MakeType<NYql::TDataExprType>(NYql::NUdf::EDataSlot::Double);
+    const auto* optionalInt64 = ctx.MakeType<NYql::TOptionalExprType>(int64Type);
+
+    TVector<TExprBase> args;
+    for (TStringBuf label : {"A", "B", "C"}) {
+        TVector<const NYql::TItemExprType*> fields = {
+            ctx.MakeType<NYql::TItemExprType>("k", label == "B" ? doubleType : int64Type),
+            ctx.MakeType<NYql::TItemExprType>("id", label == "B" ? optionalInt64 : int64Type),
+        };
+        auto input = ctx.NewList(pos, {});
+        input->SetTypeAnn(ctx.MakeType<NYql::TListExprType>(ctx.MakeType<NYql::TStructExprType>(fields)));
+        stats.SetStats(input.Get(), std::make_shared<TKqpOptimizerStatistics>(KqpBaseTable, 100, 2, 1000));
+        args.emplace_back(ctx.NewList(pos, {input, ctx.NewAtom(pos, label)}));
+    }
+    auto join = [&](NYql::TExprNode::TPtr left, TStringBuf lhs, TStringBuf rhs) {
+        return ctx.NewList(pos, {ctx.NewAtom(pos, "Inner"), left, ctx.NewAtom(pos, rhs),
+            MakeLabel(ctx, {lhs, "k", lhs, "id"}), MakeLabel(ctx, {rhs, "k", rhs, "id"}), ctx.NewList(pos, {})});
+    };
+    args.emplace_back(join(join(ctx.NewAtom(pos, "A"), "A", "B"), "B", "C"));
+    args.emplace_back(ctx.NewList(pos, {}));
+
+    TBaseProviderContext provider;
+    std::unique_ptr<IOptimizerNew> optimizer(MakeNativeOptimizerNew(provider, {}, ctx, false));
+    auto result = KqpOptimizeEquiJoinWithCosts(Build<TCoEquiJoin>(ctx, pos).Add(args).Done(), ctx, types, stats, 4, *optimizer,
+        MakeTestRelation, TOptimizerHints::Parse("JoinOrder((A C) B)")).Cast<TCoEquiJoin>();
+
+    const auto root = result.Arg(3).Cast<TCoEquiJoinTuple>();
+    const auto ac = root.LeftScope().Cast<TCoEquiJoinTuple>();
+    UNIT_ASSERT_VALUES_EQUAL(ac.LeftKeys().Size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(ac.RightKeys().Size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(ac.LeftKeys().Item(0).Value(), "A");
+    UNIT_ASSERT_VALUES_EQUAL(ac.RightKeys().Item(0).Value(), "C");
+    UNIT_ASSERT_VALUES_EQUAL(ac.LeftKeys().Item(1).Value(), "id");
+    UNIT_ASSERT_VALUES_EQUAL(ac.RightKeys().Item(1).Value(), "id");
+    // Both original comparisons with B.k still apply after joining A to C.
+    THashSet<TString> kRelations;
+    for (size_t i = 0; i < root.LeftKeys().Size(); i += 2) {
+        if (root.LeftKeys().Item(i + 1).Value() == "k") {
+            UNIT_ASSERT_VALUES_EQUAL(root.RightKeys().Item(i).Value(), "B");
+            UNIT_ASSERT_VALUES_EQUAL(root.RightKeys().Item(i + 1).Value(), "k");
+            kRelations.insert(root.LeftKeys().Item(i).StringValue());
+        }
+    }
+    UNIT_ASSERT(kRelations.contains("A") && kRelations.contains("C"));
 }
 
 Y_UNIT_TEST(EquiJoinRebuildKeepsResidualAtItsJoin) {
@@ -561,9 +611,7 @@ Y_UNIT_TEST(EquiJoinRebuildKeepsResidualAtItsJoin) {
         auto original = Build<TCoEquiJoin>(ctx, pos).Add(inputs).Done();
         std::unique_ptr<IOptimizerNew> optimizer(MakeNativeOptimizerNew(pctx, {}, ctx, false));
         auto result = KqpOptimizeEquiJoinWithCosts(original, ctx, types, stats, 4, *optimizer,
-            [](auto& rels, auto label, auto, auto statistics) {
-                rels.push_back(std::make_shared<TRelOptimizerNode>(TString(label), *statistics));
-            }, TOptimizerHints::Parse(nested ? "JoinOrder(F ((A C) B))" : "JoinOrder((A C) B)"));
+            MakeTestRelation, TOptimizerHints::Parse(nested ? "JoinOrder(F ((A C) B))" : "JoinOrder((A C) B)"));
         if (nested) {
             auto outer = result.Cast<TCoEquiJoin>();
             UNIT_ASSERT_VALUES_EQUAL(outer.ArgCount(), 4);

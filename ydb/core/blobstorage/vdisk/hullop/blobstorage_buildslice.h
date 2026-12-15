@@ -235,6 +235,26 @@ namespace NKikimr {
         Y_VERIFY_S(!addIt.Valid(), vctx->VDiskLogPrefix);
         Y_VERIFY_S(!delIt.Valid(), vctx->VDiskLogPrefix); // ensure we didn't miss something
 
+        // An empty rewrite can leave the last DoNotKeep in an overlapping Level 0 SST.
+        // Recheck its zero-output estimate before bidding for it on the next round.
+        if (ctask.SelectStrategy == NHullComp::ESelectStrategy::Emergency && ctask.GetSstsToAdd().Empty()) {
+            for (delIt.SeekToFirst(); delIt.Valid() && delIt.Get().Level == 0; delIt.Next()) {
+                const auto removed = delIt.Get().SstPtr;
+                const TKey firstKey = removed->FirstKey();
+                const TKey lastKey = removed->LastKey();
+                auto it = res->GetLevel0SstIterator(res->Level0CurSstsNum());
+                for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                    const auto sst = it.Get();
+                    if (sst->LastKey() < firstKey || lastKey < sst->FirstKey()) {
+                        continue;
+                    }
+                    if (const auto ratio = sst->StorageRatio.Get(); ratio && ratio->CanDeleteSst()) {
+                        sst->ResetStorageRatio();
+                    }
+                }
+            }
+        }
+
 #ifdef HULL_COMPACT_APPLY
         debugOutput << " RESULT\n" << res->ToString("  ");
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(vctx, "%s", ~debugOutput.Str()));

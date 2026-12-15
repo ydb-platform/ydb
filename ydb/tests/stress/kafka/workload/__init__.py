@@ -159,7 +159,6 @@ class Workload(unittest.TestCase):
         self.duration = duration
         self.source_writer = source_writer
         self.topic_names = []
-        self.changelog_topics = []
         self.tmp_dirs = []
         self.archive_path = "https://storage.yandexcloud.net/ydb-ci/kafka/jdk-linux-x86_64.yandex.tgz"
         self.jar_path = "https://storage.yandexcloud.net/ydb-ci/kafka/e2e-kafka-api-tests-1.0-with-parameter-choice.jar"
@@ -248,7 +247,7 @@ class Workload(unittest.TestCase):
             for i, parameters in enumerate(testOptions):
                 use_transactions, use_idempotence, _ = parameters
                 targetTopicName = target_topic_names[i]
-                self.changelog_topics.append(f"{stream_consumers[i]}-state-store-changelog")
+                self.topic_names.append(f"{stream_consumers[i]}-state-store-changelog")
                 for j in range(self.num_workers):
                     label = (
                         f"target={targetTopicName}, worker={j}, "
@@ -815,17 +814,18 @@ class Workload(unittest.TestCase):
 
     def drop_topics(self):
         errors = []
-        topics = self.topic_names.copy()
-        if self.changelog_topics:
-            try:
-                children = self.driver.scheme_client.list_directory(self.database).children
-                topics.extend(child.name for child in children if child.name in self.changelog_topics)
-            except ydb.Error as error:
-                errors.append(f"listing changelogs in {self.database}: {error}")
-        for topic in topics:
+        for topic in self.topic_names:
             try:
                 self.driver.topic_client.drop_topic(topic)
+            except ydb.NotFound:
+                continue
             except ydb.Error as error:
+                # DropTopic can also report a missing path as SCHEME_ERROR.
+                if isinstance(error, ydb.SchemeError) and any(
+                    issue.message.endswith((f"'{topic}' does not exist", f"/{topic}' does not exist"))
+                    for issue in error.issues or ()
+                ):
+                    continue
                 errors.append(f"{topic}: {error}")
         if errors:
             raise RuntimeError("Failed to drop Kafka topics: " + "; ".join(errors))

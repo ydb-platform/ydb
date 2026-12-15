@@ -1,3 +1,4 @@
+#include <ydb/core/tablet_flat/flat_part_iter.h>
 #include <ydb/core/tablet_flat/test/libs/rows/cook.h>
 #include <ydb/core/tablet_flat/test/libs/table/model/large.h>
 #include <ydb/core/tablet_flat/test/libs/table/wrap_part.h>
@@ -51,6 +52,34 @@ Y_UNIT_TEST_SUITE(TCompaction) {
         auto eggs = TCompaction(env, { }, 1 /* early abort */).Do(*subset);
 
         UNIT_ASSERT(!eggs.Parts && eggs.NoResult());
+    }
+
+    Y_UNIT_TEST(LockOnCommittedSavepointDelta)
+    {
+        using namespace NTest;
+
+        TLayoutCook lay;
+        lay.Col(0, 0, NScheme::NTypeIds::Uint64)
+            .Col(0, 1, NScheme::NTypeIds::Uint32)
+            .Key({ 0 });
+
+        constexpr ui64 committedTx = 20, lockTx = 30;
+        auto part = TPartCook(lay, { false, 4096 })
+            .Lock(ELockMode::Exclusive, lockTx).Delta(committedTx, 2).AddN(1_u64, 20_u32)
+            .Finish();
+
+        TSubset subset(TEpoch::Zero(), part.Scheme, TVector<TPartView>{ part.ToPartView() });
+        subset.CommittedTransactions.Add(committedTx, TRowVersion(1, 1));
+        auto result = TCompaction().Do(subset);
+
+        TTestEnv env;
+        TPartIter it(result.Lone().Get(), {1}, result.Scheme->Keys, &env);
+        UNIT_ASSERT_VALUES_EQUAL(it.Seek(0), EReady::Data);
+        UNIT_ASSERT(!it.IsDelta());
+        UNIT_ASSERT_VALUES_EQUAL(it.GetRowVersion(), TRowVersion(1, 1));
+        const auto [mode, owner] = it.GetLockInfo();
+        UNIT_ASSERT(mode == ELockMode::Exclusive);
+        UNIT_ASSERT_VALUES_EQUAL(owner, lockTx);
     }
 
     Y_UNIT_TEST(Defaults)

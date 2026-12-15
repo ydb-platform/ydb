@@ -1,0 +1,1 @@
+Added pile types and counts of backup members awaiting configuration to `ydb admin cluster bridge list --detailed`. The detailed `groups` view shows virtual group and BlobDepot tablet IDs, provisioning state and errors, and desired and applied configuration revisions. Group JSON reports `blob_depot_id` as a decimal string.

@@ -9,6 +9,7 @@
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/core/backup/common/secrets.h>
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>
@@ -180,6 +181,10 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         return it != entry.Attributes.end() && it->second == "true";
     }
 
+    static constexpr bool DoesExportTypeSupportSecrets() {
+        return IsS3Export || IsFsExport;
+    }
+
     bool IsItemSupportedInExport(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) const {
         if (NBackup::IsOmittedFromBackup(entry.Attributes)) {
             return false;
@@ -192,6 +197,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     && CanonizePath(entry.Path) != CanonizePath(this->GetDatabaseName());
             case NSchemeCache::TSchemeCacheNavigate::KindTable:
                 return !IsAsyncReplica(entry);
+            case NSchemeCache::TSchemeCacheNavigate::KindSecret:
+                return ShouldExportSecrets;
             case NSchemeCache::TSchemeCacheNavigate::KindTopic:
                 return true;
             case NSchemeCache::TSchemeCacheNavigate::KindKesus:
@@ -219,6 +226,10 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         return kind == NSchemeCache::TSchemeCacheNavigate::KindPath
             || kind == NSchemeCache::TSchemeCacheNavigate::KindSubdomain
             || kind == NSchemeCache::TSchemeCacheNavigate::KindExtSubdomain;
+    }
+
+    static bool IsDatabaseRoot(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
+        return entry.DomainInfo && entry.DomainDescription;
     }
 
     IEventBase* MakeRequest() override {
@@ -381,6 +392,59 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
     }
 
+    bool CheckSecretAccess(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TString& path) {
+        if (!ExportItems.contains(path) || !IsItemSupportedInExport(entry)) {
+            return true;
+        }
+
+        if (!entry.SecurityObject
+            || (!UserHasDbManagementAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
+        ) {
+            this->Reply(StatusIds::UNAUTHORIZED, TIssuesIds::ACCESS_DENIED,
+                TStringBuilder() << "Exporting secret " << path
+                    << " requires ownership or both ydb.database.create and ydb.database.drop on the database root");
+            return false;
+        }
+
+        return true;
+    }
+
+    bool CheckNonSecretAccess(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TString& path, size_t index) {
+        ui32 access = NACLib::SelectRow;
+        if (Stage == EStage::ResolvePaths) {
+            if (index == 0) { // database
+                access = NACLib::GenericRead | NACLib::GenericWrite;
+            } else if (index == 1) { // common source path, used only as a prefix
+                return true;
+            } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(path)) {
+                // Objects omitted during resolution are not exported. Directories still need access checks.
+                return true;
+            }
+        }
+
+        return this->CheckAccess(path, entry.SecurityObject, access);
+    }
+
+    bool CheckExportAccess(const NSchemeCache::TSchemeCacheNavigate& request) {
+        // The gRPC request check enforces the cluster's token requirement.
+        if (!this->UserToken) {
+            return true;
+        }
+
+        for (size_t i = 0; i < request.ResultSet.size(); ++i) {
+            const auto& entry = request.ResultSet[i];
+            const TString path = CanonizePath(entry.Path);
+            const bool allowed = entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret
+                ? CheckSecretAccess(entry, path)
+                : CheckNonSecretAccess(entry, path, i);
+            if (!allowed) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const auto& request = ev->Get()->Request;
 
@@ -431,6 +495,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
 
         if (Stage == EStage::ResolvePaths) {
+            const auto& root = request->ResultSet.front();
+            UserHasDbManagementAccess = this->UserToken && IsDatabaseRoot(root) && root.SecurityObject
+                && root.SecurityObject->CheckAccess(NACLib::GenericManage, *this->UserToken);
             // All explicitly specified items must be supported in export
             for (size_t i = 2; i < request->ResultSet.size(); ++i) {
                 const NSchemeCache::TSchemeCacheNavigate::TEntry& entry = request->ResultSet[i];
@@ -459,6 +526,12 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 } else if (!ExplicitItems && path == CommonSourcePath && IsExcludedFromExport(path)) {
                     ExportItems.erase(it);
                     continue;
+                }
+                if constexpr (DoesExportTypeSupportSecrets()) {
+                    if (kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && this->GetProtoRequest()->settings().no_secrets()) {
+                        ExportItems.erase(it);
+                        continue;
+                    }
                 }
                 if (!IsItemSupportedInExport(entry)) {
                     if (!ExplicitItems && IsLikeDirectory(kind)) {
@@ -519,26 +592,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
         }
 
-        TString error;
-
-        if (this->UserToken) {
-            for (size_t i = 0; i < request->ResultSet.size(); ++i) {
-                const auto& entry = request->ResultSet[i];
-                ui32 access = NACLib::SelectRow;
-                if (Stage == EStage::ResolvePaths) {
-                    if (i == 0) { // database
-                        access = NACLib::GenericRead | NACLib::GenericWrite;
-                    } else if (i == 1) { // common source path => don't check, it is only a prefix
-                        access = 0;
-                    } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(CanonizePath(entry.Path))) {
-                        // Objects omitted during resolution are not exported. Directories still need access checks.
-                        access = 0;
-                    }
-                }
-                if (access && !this->CheckAccess(CanonizePath(entry.Path), entry.SecurityObject, access)) {
-                    return;
-                }
-            }
+        if (!CheckExportAccess(*request)) {
+            return;
         }
 
         for (const auto& entry : request->ResultSet) {
@@ -647,6 +702,10 @@ public:
         }
 
         const auto& settings = request.settings();
+        if constexpr (DoesExportTypeSupportSecrets()) {
+            // Use the same decision for access checks and item selection throughout the request.
+            ShouldExportSecrets = NBackup::ShouldExportSecrets(settings, *AppData());
+        }
         InitCommonSourcePath();
         DirectoryExportEnabled = (IsS3Export || IsFsExport) && AppData()->FeatureFlags.GetEnableDirectoryExport();
         if (ExplicitItems && !DirectoryExportEnabled) {
@@ -777,6 +836,8 @@ private:
     std::vector<TRegExMatch> ExcludeRegexps;
     const bool ExplicitItems;
     bool DirectoryExportEnabled = false;
+    bool ShouldExportSecrets = false;
+    bool UserHasDbManagementAccess = false;
 }; // TExportRPC
 
 class TExportToYtRPC: public TExportRPC<TExportToYtRPC, TEvExportToYtRequest> {
@@ -793,6 +854,16 @@ class TExportToFsRPC: public TExportRPC<TExportToFsRPC, TEvExportToFsRequest> {
 public:
     using TExportRPC::TExportRPC;
 };
+
+template <>
+IActor* TEvExportToS3Request::CreateRpcActor(IRequestOpCtx* request) {
+    return new TExportToS3RPC(request);
+}
+
+template <>
+IActor* TEvExportToFsRequest::CreateRpcActor(IRequestOpCtx* request) {
+    return new TExportToFsRPC(request);
+}
 
 void DoExportToYtRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(new TExportToYtRPC(p.release()));

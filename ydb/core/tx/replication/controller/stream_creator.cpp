@@ -83,6 +83,11 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     void Handle(TEvPrivate::TEvAllowCreateStream::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
+        Permitted = true;
+        if (const auto state = std::exchange(ResumeState, nullptr)) {
+            Become(state);
+            return RetryCurrentOperation();
+        }
         CreateStream();
     }
 
@@ -351,7 +356,20 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     }
 
     void Retry() {
+        if (std::exchange(Permitted, false)) {
+            // Give the slot to other creators while the source is unavailable.
+            Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+            Released = true;
+        }
         Schedule(RetryDelay, new TEvents::TEvWakeup(RequestCookie));
+    }
+
+    void Resume() {
+        if (std::exchange(Released, false)) {
+            ResumeState = CurrentStateFunc();
+            return RequestPermission();
+        }
+        RetryCurrentOperation();
     }
 
     void RetryCurrentOperation() {
@@ -369,16 +387,16 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == RequestCookie) {
-            RetryCurrentOperation();
+            Resume();
         }
     }
 
     void Handle(TEvPrivate::TEvUpdateYdbProxy::TPtr& ev) {
         if (YdbProxy != ev->Get()->YdbProxy) {
             YdbProxy = ev->Get()->YdbProxy;
-            // Keep the controller's existing scheme-operation permission. Only
-            // replay the pending source operation, which may have committed.
-            RetryCurrentOperation();
+            // Keep the controller's existing scheme-operation permission (or ask again if a retry gave it back).
+            // Only replay the pending source operation, which may have committed.
+            Resume();
         }
     }
 
@@ -392,7 +410,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     void Cancel() {
         // Cancellation only releases the limiter; it must not change the
         // persisted stream state as a successful or failed creation would.
-        Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+        if (!Released) {
+            Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+        }
         PassAway();
     }
 
@@ -401,47 +421,28 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_STREAM_CREATOR;
     }
 
-    explicit TStreamCreator(
-            const TActorId& parent,
-            const TActorId& proxy,
-            ui64 rid,
-            ui64 tid,
-            const TReplication::ITarget::IConfig::TPtr& config,
-            const TString& streamName,
-            const TString& streamPath,
-            const TString& consumerName,
-            const TDuration& retentionPeriod,
-            const std::optional<TDuration>& resolvedTimestamps,
-            bool supportsTopicAutopartitioning,
-            bool schemaChanges,
-            bool needCreate,
-            bool initialScan,
-            bool describeOnly,
-            TDuration streamRetentionPeriod,
-            TDuration consumerAvailabilityPeriod,
-            bool consumerImportant,
-            bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
-        : Parent(parent)
-        , YdbProxy(proxy)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(config->GetKind())
-        , SrcPath(config->GetSrcPath())
-        , SrcStreamPath(streamPath)
-        , SrcConsumerName(consumerName)
-        , Changefeed(MakeChangefeed(streamName, retentionPeriod, resolvedTimestamps, NJson::TJsonMap{
-            {"path", config->GetDstPath()},
-            {"id", ToString(rid)},
+    explicit TStreamCreator(const TStreamCreatorSettings& settings)
+        : Parent(settings.Parent)
+        , YdbProxy(settings.Proxy)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind((*settings.Config)->GetKind())
+        , SrcPath((*settings.Config)->GetSrcPath())
+        , SrcStreamPath(settings.StreamPath)
+        , SrcConsumerName(settings.ConsumerName)
+        , Changefeed(MakeChangefeed(settings.StreamName, settings.RetentionPeriod, settings.ResolvedTimestamps, NJson::TJsonMap{
+            {"path", (*settings.Config)->GetDstPath()},
+            {"id", ToString(ReplicationId)},
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
-            {"supports_topic_autopartitioning", supportsTopicAutopartitioning && !schemaChanges},
-        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning))
-        , StreamRetentionPeriod(streamRetentionPeriod)
-        , ConsumerAvailabilityPeriod(consumerAvailabilityPeriod)
-        , ConsumerImportant(consumerImportant)
-        , NeedCreate(needCreate)
-        , DescribeOnly(describeOnly)
+            {"supports_topic_autopartitioning", settings.SupportsTopicAutopartitioning && !settings.SchemaChanges},
+        }, settings.SchemaChanges, settings.InitialScan, settings.EnableOmitBackupAttribute,
+            settings.SupportsKeyRangeAutopartitioning))
+        , StreamRetentionPeriod(settings.StreamRetentionPeriod)
+        , ConsumerAvailabilityPeriod(settings.ConsumerAvailabilityPeriod)
+        , ConsumerImportant(settings.ConsumerImportant)
+        , NeedCreate(settings.NeedCreate)
+        , DescribeOnly(settings.DescribeOnly)
         , LogPrefix(CreateActorLogPrefix("StreamCreator", ReplicationId, TargetId))
     {
     }
@@ -490,6 +491,9 @@ private:
     const bool ConsumerImportant;
     ETopicOperation TopicOperation = ETopicOperation::CreateConsumer;
     bool VerifyConsumerSettings = false;
+    bool Permitted = false;
+    bool Released = false; // gave the slot back for a retry
+    TReceiveFunc ResumeState = nullptr; // the operation to replay once permitted again
     const bool NeedCreate;
     const bool DescribeOnly;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
@@ -517,28 +521,32 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         : config.GetAvailabilityPeriod().HasDuration() ? GetDuration(config.GetAvailabilityPeriod().GetDuration())
         : TDuration::Seconds(AppData()->ReplicationConfig.GetConsumerAvailabilityPeriodSeconds());
 
-    return CreateStreamCreator(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(),
-        target->GetConfig(), target->GetStreamName(), target->GetStreamPath(), target->GetStreamConsumerName(),
-        TDuration::Seconds(AppData()->ReplicationConfig.GetRetentionPeriodSeconds()), resolvedTimestamps,
-        supportsTopicAutopartitioning, needCreate, schemaChanges, initialScan, describeOnly,
-        TDuration::Seconds(AppData()->ReplicationConfig.GetStreamRetentionPeriodSeconds()),
-        consumerAvailabilityPeriod, consumerImportant, AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
-        supportsKeyRangeAutopartitioning);
+    return CreateStreamCreator({
+        .Parent = ctx.SelfID,
+        .Proxy = replication->GetYdbProxy(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = target->GetId(),
+        .Config = target->GetConfig(),
+        .StreamName = target->GetStreamName(),
+        .StreamPath = target->GetStreamPath(),
+        .ConsumerName = target->GetStreamConsumerName(),
+        .RetentionPeriod = TDuration::Seconds(AppData()->ReplicationConfig.GetRetentionPeriodSeconds()),
+        .ResolvedTimestamps = resolvedTimestamps,
+        .SupportsTopicAutopartitioning = supportsTopicAutopartitioning,
+        .NeedCreate = needCreate,
+        .SchemaChanges = schemaChanges,
+        .InitialScan = initialScan,
+        .DescribeOnly = describeOnly,
+        .StreamRetentionPeriod = TDuration::Seconds(AppData()->ReplicationConfig.GetStreamRetentionPeriodSeconds()),
+        .ConsumerAvailabilityPeriod = consumerAvailabilityPeriod,
+        .ConsumerImportant = consumerImportant,
+        .EnableOmitBackupAttribute = AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
+        .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
+    });
 }
 
-IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
-        const TReplication::ITarget::IConfig::TPtr& config,
-        const TString& streamName, const TString& streamPath, const TString& consumerName, const TDuration& retentionPeriod,
-        const std::optional<TDuration>& resolvedTimestamps,
-        bool supportsTopicAutopartitioning, bool needCreate, bool schemaChanges, bool initialScan, bool describeOnly,
-        TDuration streamRetentionPeriod, TDuration consumerAvailabilityPeriod, bool consumerImportant, bool enableOmitBackupAttribute,
-        bool supportsKeyRangeAutopartitioning)
-{
-    return new TStreamCreator(parent, proxy, rid, tid, config,
-        streamName, streamPath, consumerName, retentionPeriod, resolvedTimestamps, supportsTopicAutopartitioning,
-        schemaChanges, needCreate, initialScan, describeOnly, streamRetentionPeriod, consumerAvailabilityPeriod, consumerImportant,
-        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning);
+IActor* CreateStreamCreator(TStreamCreatorSettings s) {
+    return new TStreamCreator(s);
 }
 
 }

@@ -41,56 +41,9 @@ private:
     }
 
 public:
-    class TSlicesIterator {
-    private:
-        const TColumnFilter& Owner;
-        const std::optional<ui32> StartIndex;
-        const std::optional<ui32> Count;
-        ui32 CurrentStartIndex = 0;
-        bool CurrentIsFiltered = false;
-        std::vector<ui32>::const_iterator CurrentIterator;
-
-    public:
-        TSlicesIterator(const TColumnFilter& owner, const std::optional<ui32> start, const std::optional<ui32> count);
-
-        bool IsFiltered() const {
-            return CurrentIsFiltered;
-        }
-
-        ui32 GetRecordsCount() const {
-            if (StartIndex) {
-                return *Count;
-            } else {
-                return Owner.GetRecordsCountVerified();
-            }
-        }
-
-        ui32 GetStartIndex() const {
-            if (!StartIndex) {
-                return CurrentStartIndex;
-            } else {
-                return std::max<ui32>(CurrentStartIndex, *StartIndex);
-            }
-        }
-
-        ui32 GetSliceSize() const;
-
-        void Start();
-
-        bool IsValid() const {
-            return CurrentIterator != Owner.GetFilter().end() && (!StartIndex || CurrentStartIndex < *StartIndex + *Count);
-        }
-
-        bool Next();
-    };
-
     TColumnFilter Cut(const ui32 totalRecordsCount, const ui32 limit, const bool reverse) const;
 
     [[nodiscard]] TColumnFilter CreateReversed() const;
-
-    TSlicesIterator BuildSlicesIterator(const std::optional<ui32> startIndex, const std::optional<ui32> count) const {
-        return TSlicesIterator(*this, startIndex, count);
-    }
 
     std::optional<ui32> GetRecordsCount() const;
 
@@ -278,7 +231,6 @@ public:
     private:
         YDB_READONLY_DEF(std::optional<ui32>, StartPos);
         YDB_READONLY_DEF(std::optional<ui32>, Count);
-        YDB_ACCESSOR(bool, TrySlices, false);
 
     public:
         TApplyContext() = default;
@@ -302,7 +254,6 @@ public:
 
         virtual ui32 GetRecordsCount() const = 0;
         virtual void ApplyArrowFilter(const TColumnFilter& filter) = 0;
-        virtual void ApplySlicesFilter(TSlicesIterator slices) = 0;
         virtual void ApplyEmpty() = 0;
     };
 
@@ -319,7 +270,5 @@ public:
 
 // Table-level filtering primitives shared between TColumnFilter::IFilterable implementations.
 [[nodiscard]] std::shared_ptr<arrow::Table> ApplyArrowFilterToTable(const std::shared_ptr<arrow::Table>& table, const TColumnFilter& filter);
-[[nodiscard]] std::shared_ptr<arrow::Table> ApplySlicesToTable(
-    const std::shared_ptr<arrow::Table>& table, TColumnFilter::TSlicesIterator slices);
 
 }   // namespace NKikimr::NArrow

@@ -241,6 +241,7 @@ namespace NKikimr::NBlobDepot {
             using TKey = std::pair<TActorSystem*, ui64>;
             const TKey Key;
             std::atomic<size_t> AgentGets{0};
+            std::atomic<size_t> CoolingGets{0};
             std::atomic<size_t> AgentPuts{0};
             std::atomic<size_t> CoolingPuts{0};
             std::atomic<size_t> Deletes{0};
@@ -744,11 +745,14 @@ namespace NKikimr::NBlobDepot {
                 switch (ev->GetTypeRewrite()) {
                     case TEvGetObjectRequest::EventType: {
                         auto& get = *ev->Get<TEvGetObjectRequest>();
-                        // Tablet-side source reads have their own concurrency budget.
-                        if (std::dynamic_pointer_cast<TS3GetContext>(get.GetRequestContext())) {
-                            slot = SdkRequests->Acquire(SdkRequests->AgentGets, S3ControlLimit(MaxAgentGets));
+                        if (const auto context = std::dynamic_pointer_cast<TS3GetContext>(get.GetRequestContext())) {
+                            const bool cooling = context->Source == TS3GetContext::ESource::Cooling;
+                            slot = cooling ? SdkRequests->Acquire(SdkRequests->CoolingGets,
+                                Settings.GetAsyncMode().GetUploadPutsInFlight() * MaxCoolingReadsPerUploader)
+                                : SdkRequests->Acquire(SdkRequests->AgentGets, S3ControlLimit(MaxAgentGets));
                             if (!slot) {
-                                return RejectRequest(std::move(ev), "too many outstanding S3 agent reads");
+                                return RejectRequest(std::move(ev), cooling ? "too many outstanding S3 cooling reads"
+                                    : "too many outstanding S3 agent reads");
                             }
                         }
                         break;

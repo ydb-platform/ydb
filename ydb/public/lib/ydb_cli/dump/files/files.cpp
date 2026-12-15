@@ -23,6 +23,7 @@ enum EFilesType {
     CREATE_EXTERNAL_TABLE,
     SYSTEM_VIEW,
     CREATE_TRANSFER,
+    SECRET,
 };
 
 static constexpr TFileInfo FILES_INFO[] = {
@@ -46,6 +47,7 @@ static constexpr TFileInfo FILES_INFO[] = {
     {"create_external_table.sql", "external table"},
     {"system_view.pb", "system view"},
     {"create_transfer.sql", "transfer"},
+    {"secret.pb", "secret"},
 };
 
 const TFileInfo& TableScheme() {
@@ -126,6 +128,10 @@ const TFileInfo& SystemView() {
 
 const TFileInfo& CreateTransfer() {
     return FILES_INFO[CREATE_TRANSFER];
+}
+
+const TFileInfo& Secret() {
+    return FILES_INFO[SECRET];
 }
 
 } // NYdb::NDump::NFiles

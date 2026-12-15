@@ -1,12 +1,15 @@
 #include <util/charset/utf8.h>
 #include <util/generic/algorithm.h>
 #include <util/stream/length.h>
+#include <util/stream/mem.h>
 #include <util/stream/null.h>
+#include <util/stream/str.h>
 #include <util/string/hex.h>
 
 #include <library/cpp/json/writer/json.h>
 #include <library/cpp/logger/record.h>
 #include <library/cpp/logger/backend.h>
+#include <library/cpp/monlib/encode/varint.h>
 #include <library/cpp/string_utils/relaxed_escaper/relaxed_escaper.h>
 
 #include <ydb/core/base/events.h>
@@ -138,7 +141,7 @@ static void WriteQuotedTxtValue(IOutputStream& out, TStringBuf value) {
 }
 
 static bool QuoteTxtLoginValue(TStringBuf key, TStringBuf value) {
-    return (key == "subject" || key == "login_user" || key == "reason")
+    return (key == "subject" || key == "subject_preview" || key == "login_user" || key == "reason")
         && PlainTxtPrefix(value) != value.size();
 }
 
@@ -190,6 +193,9 @@ static size_t FieldBytes(const TAuditLogParts& fields) {
 }
 
 static void MarkTruncated(TAuditLogParts& fields, TStringBuf key) {
+    if (key == "subject_preview") {
+        key = "subject";
+    }
     if (fields.empty() || fields.back().first != "truncated_fields") {
         fields.emplace_back("truncated_fields", key);
     } else if (!fields.back().second.Contains(key)) {
@@ -394,6 +400,10 @@ struct TLoginSize {
         if (it == fields.end() || it->second == "{none}" || it->second.empty()) {
             return 0;
         }
+        // A prefix can be a different account's complete SID.
+        if (key == "subject") {
+            it->first = "subject_preview";
+        }
         const TString value = std::move(it->second);
         it->second.clear();
         const auto base = Measure(fields);
@@ -425,7 +435,8 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
 
     // Without an authenticated SID the attempted name is the only account
     // identifier. A diagnostic may contain another copy of that name.
-    const bool authenticated = AnyOf(parts, [](const auto& field) {
+    const bool preview = AnyOf(parts, [](const auto& field) { return field.first == "subject_preview"; });
+    const bool authenticated = preview || AnyOf(parts, [](const auto& field) {
         return field.first == "subject" && field.second && field.second != "{none}";
     });
     if (target == ELoginLimit::Queue && !authenticated && AnyOf(parts, [](const auto& field) {
@@ -437,9 +448,9 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
         constexpr size_t MaxFailurePreviewBytes = 8 * 1024;
         size.Limit = Min(limit, MaxFailurePreviewBytes + encode.Envelope.Overhead);
     }
-    const TStringBuf identity = authenticated ? "subject" : "login_user";
-    const bool partial = !parts.empty() && parts.back().first == "truncated_fields"
-        && parts.back().second.Contains(identity);
+    const TStringBuf identity = preview ? "subject_preview" : authenticated ? "subject" : "login_user";
+    const bool partial = preview || (!parts.empty() && parts.back().first == "truncated_fields"
+        && parts.back().second.Contains(identity));
     if (partial || !authenticated) {
         if (const auto bytes = size.FitPrefix(parts, partial ? identity : "reason")) {
             return bytes;
@@ -517,25 +528,67 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
     return 0;
 }
 
-static void WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
-        TInstant time, TAuditLogParts parts, TStringBuf rendered) {
-    const TLoginEncoder encode{build, time, backend.GetJsonEnvelope()};
-    const auto limit = backend.MaxRecordBytes();
+// Keep a single buffer per queued record. Length prefixes preserve field
+// order, embedded zeroes and arbitrary values without escaping them twice.
+static TString PackLogin(TInstant time, const TAuditLogParts& fields, size_t size) {
+    TString buffer;
+    TStringOutput out(buffer);
+    out.Reserve(FieldBytes(fields) + 2 * fields.size() + NMonitoring::MAX_VAR_UINT64_SIZE);
+    NMonitoring::WriteVarUInt64(&out, time.MicroSeconds());
+    for (const auto& [key, value] : fields) {
+        NMonitoring::WriteVarUInt64(&out, key.size());
+        out.Write(key);
+        NMonitoring::WriteVarUInt64(&out, value.size());
+        out.Write(value);
+    }
+    // Long length prefixes can cause the string to grow past the queue budget.
+    if (buffer.capacity() > size) {
+        return TString(buffer.data(), buffer.size());
+    }
+    return buffer;
+}
+
+static TString FormatLogin(TAuditLogItemBuilder build, const ILimitedAuditLogBackend::TEnvelope& envelope,
+        TStringBuf source, size_t size, size_t limit) {
+    TMemoryInput in(source);
+    const TLoginEncoder encode{build, TInstant::MicroSeconds(NMonitoring::ReadVarUInt64(&in)), envelope};
+    TAuditLogParts fields;
+    while (in.Avail()) {
+        auto& field = fields.emplace_back();
+        for (auto* part : {&field.first, &field.second}) {
+            const auto length = NMonitoring::ReadVarUInt64(&in);
+            if (length > in.Avail()) {
+                return {};
+            }
+            part->assign(in.Buf(), length);
+            in.Skip(length);
+        }
+    }
+    if (size > limit && !FitLogin(fields, encode, limit, ELoginLimit::Receiver)) {
+        return {};
+    }
+    return encode(fields);
+}
+
+void ILimitedAuditLogBackend::WriteLogin(TAuditLogItemBuilder build, TInstant time,
+        TAuditLogParts parts, TStringBuf rendered) {
+    const TLoginEncoder encode{build, time, GetJsonEnvelope()};
+    const auto limit = MaxRecordBytes();
     const auto renderedBytes = rendered && rendered.size() - 1 <= limit ? encode.Measure(parts, rendered) : 0;
     const size_t size = renderedBytes && renderedBytes <= limit
         ? renderedBytes : FitLogin(parts, encode, limit, ELoginLimit::Queue);
     if (!size) {
         // Account for rejected input without expanding an unbounded name.
-        backend.WriteDeferred(FieldBytes(parts), {});
+        WriteDeferred(FieldBytes(parts), {}, {});
         return;
     }
-    backend.WriteDeferred(size, [encode, size, fields = std::move(parts)](size_t limit) {
-        if (size <= limit) {
-            return encode(fields);
-        }
-        auto compact = fields;
-        return FitLogin(compact, encode, limit, ELoginLimit::Receiver) ? encode(compact) : TString{};
-    });
+    if (!LoginFormatter) {
+        LoginFormatter = std::make_shared<const TFormatter>(
+            [build, envelope = encode.Envelope](TStringBuf source, size_t size, size_t limit) {
+                return FormatLogin(build, envelope, source, size, limit);
+            });
+    }
+    WriteDeferred(size, PackLogin(time, parts, size), LoginFormatter);
 }
 
 static void WriteLog(TInstant time, const TAuditLogParts& parts, TAuditLogItemBuilder build,
@@ -552,7 +605,7 @@ static void WriteLog(TInstant time, const TAuditLogParts& parts, TAuditLogItemBu
                 line = build(time, parts);
             }
             if (deferred) {
-                WriteLimitedLogin(*limited, build, time, parts, line ? TStringBuf(*line) : TStringBuf());
+                limited->WriteLogin(build, time, parts, line ? TStringBuf(*line) : TStringBuf());
                 continue;
             }
             if (!line->empty()) {

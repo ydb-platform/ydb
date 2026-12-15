@@ -20,7 +20,7 @@ namespace NUnifiedAgent {
     class IDeferredLogBackend {
     public:
         virtual ~IDeferredLogBackend() = default;
-        virtual void WriteDeferred(ELogPriority priority, TDeferredPayload payload) = 0;
+        virtual void WriteDeferred(ELogPriority priority, TString source, TDeferredPayload payload) = 0;
     };
 
     THolder<TLogBackend> AsLogBackend(const TClientSessionPtr& session, bool stripTrailingNewLine = true);

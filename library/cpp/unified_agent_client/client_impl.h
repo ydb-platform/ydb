@@ -194,6 +194,7 @@ namespace NUnifiedAgent::NPrivate {
             static constexpr unsigned MaxRejections = 3;
 
             size_t Bytes = Max<size_t>();
+            size_t BatchBytes = Max<size_t>();
             size_t RetryBytes = Max<size_t>();
             ui64 RetrySeqNo = 0;
             unsigned Rejections = 0;
@@ -203,17 +204,28 @@ namespace NUnifiedAgent::NPrivate {
             }
 
             void Update(TFMaybe<size_t> value, ui64 firstSeqNo) {
-                // A new receiver may accept the record in full. Keep the retry
-                // count on the queue head even if advertisements alternate.
-                const size_t advertised = value.GetOrElse(Bytes);
-                if (RetrySeqNo != firstSeqNo) {
-                    *this = {.Bytes = advertised};
-                } else if (advertised != Bytes) {
-                    Bytes = advertised;
-                    if (CanProbe(firstSeqNo)) {
-                        RetryBytes = Max<size_t>();
-                    }
+                // A stale advertisement can split a batch, but must not
+                // shorten a record on a stream without an advertised limit.
+                BatchBytes = value.GetOrElse(BatchBytes);
+                const auto advertised = value.GetOrElse(Max<size_t>());
+                if (RetrySeqNo < firstSeqNo) {
+                    RetrySeqNo = 0;
+                    Rejections = 0;
+                    RetryBytes = Max<size_t>();
+                } else if (advertised != Bytes && Rejections < MaxRejections) {
+                    RetryBytes = Max<size_t>();
                 }
+                Bytes = advertised;
+            }
+
+            void StartProbe(ui64 seqNo) {
+                // Earlier writes may still be awaiting an ACK. Charge a
+                // rejection to the record we actually tried over the limit.
+                if (RetrySeqNo != seqNo) {
+                    RetrySeqNo = seqNo;
+                    Rejections = 0;
+                }
+                RetryBytes = Max<size_t>();
             }
 
             void ObserveRejection(const grpc::Status& status, ui64 firstSeqNo);

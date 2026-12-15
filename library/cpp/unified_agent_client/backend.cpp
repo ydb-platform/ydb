@@ -60,9 +60,10 @@ namespace NUnifiedAgent {
         public:
             using TClientSessionAdapter::TClientSessionAdapter;
 
-            void WriteDeferred(ELogPriority priority, TDeferredPayload payload) override {
+            void WriteDeferred(ELogPriority priority, TString source, TDeferredPayload payload) override {
                 auto message = RecordConverter->Convert(TLogRecord(priority, "", 0));
-                message.DeferredPayload = std::make_shared<TDeferredPayload>(std::move(payload));
+                message.Payload = std::move(source);
+                message.DeferredPayload = std::move(payload);
                 Session->Send(std::move(message));
             }
         };

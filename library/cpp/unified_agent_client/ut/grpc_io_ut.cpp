@@ -10,6 +10,11 @@
 using namespace NUnifiedAgent;
 
 namespace {
+    TDeferredPayload Deferred(size_t size, std::function<TString(size_t)> format) {
+        return {size, std::make_shared<const TDeferredPayload::TFormatter>(
+            [format = std::move(format)](TStringBuf, size_t, size_t limit) { return format(limit); })};
+    }
+
     struct TDummyCallback : public IIOCallback {
         std::atomic<bool> Completed{false};
         std::atomic<int> Refs{0};
@@ -42,9 +47,7 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     message.Timestamp = TInstant::MicroSeconds(123);
     message.Meta = THashMap<TString, TString>{{"key", "value"}};
     const size_t overhead = SizeOf(message);
-    message.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
-        .Size = 200, .Format = [](size_t limit) { return TString(limit, 'a'); },
-    });
+    message.DeferredPayload = Deferred(200, [](size_t limit) { return TString(limit, 'a'); });
     pending.Size = SizeOf(message);
     ASSERT_EQ(pending.Size, overhead + 200);
 
@@ -84,7 +87,7 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     ASSERT_FALSE(reconnected.TryAddMessage(pending, 2).LimitExceeded);
     EXPECT_EQ(retry.GetDataBatch().GetPayload(0).size(), 200u);
 
-    message.DeferredPayload.reset();
+    message.DeferredPayload = {};
     message.Payload = TString(200, 'a');
     EXPECT_EQ(SizeOf(message), pending.Size);
     NUnifiedAgentProto::Request plainRequest;
@@ -103,9 +106,7 @@ TEST(TGrpcBatch, KeepTheLastKnownReceiveLimitSeparateFromTheRawBudget) {
         message.Timestamp = TInstant::Now();
         const auto size = bytes - SizeOf(message);
         if (deferred) {
-            message.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
-                .Size = size, .Format = [](size_t available) { return TString(available, 'a'); },
-            });
+            message.DeferredPayload = Deferred(size, [](size_t available) { return TString(available, 'a'); });
         } else {
             message.Payload = TString(size, 'b');
         }
@@ -124,7 +125,13 @@ TEST(TGrpcBatch, KeepTheLastKnownReceiveLimitSeparateFromTheRawBudget) {
     const auto full = wireSize(Nothing());
     EXPECT_GT(full, limit);
     EXPECT_EQ(wireSize(128), 128u);
-    EXPECT_EQ(wireSize(Nothing()), 128u);
+    EXPECT_EQ(wireSize(Nothing()), full);
+    // Keep the previous advertisement as a batching hint only. A receiver
+    // omitting it may accept a complete record that the old one could not.
+    NUnifiedAgentProto::Request pair;
+    TSession::TRequestBuilder split(pair, limit, receiver);
+    ASSERT_FALSE(split.TryAddMessage(makeMessage(80, true), 1).LimitExceeded);
+    EXPECT_TRUE(split.TryAddMessage(makeMessage(80, true), 2).LimitExceeded);
     EXPECT_EQ(wireSize(512), full);
     EXPECT_EQ(wireSize(Nothing()), full);
 
@@ -166,8 +173,7 @@ TEST(TGrpcBatch, OnlyAReceiveSizeErrorTightensTheWireLimit) {
     EXPECT_EQ(limit.RetryBytes, Max<size_t>());
     limit.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
         "SERVER: Received message larger than max (313 vs. 294)"), 1);
-    limit.Update(Nothing(), 1);
-    EXPECT_EQ(limit.Bytes, 512u);
+    limit.Update(512, 1);
     EXPECT_EQ(limit.RetryBytes, 294u);
     limit.Update(1024, 2);
     EXPECT_EQ(limit.Bytes, 1024u);
@@ -183,6 +189,7 @@ protected:
         };
         // Each entry describes one connection. The last receiver stays in service.
         TVector<TLimits> Streams{{}};
+        bool DeferFirstAck = false;
         std::atomic<size_t> NextStream{0};
         std::atomic<size_t> PayloadBytes{0};
         std::atomic<ui64> SeqNo{0};
@@ -214,6 +221,9 @@ protected:
                 }
                 PayloadBytes = batch.GetPayload(0).size();
                 SeqNo = batch.GetSeqNo(0);
+                if (DeferFirstAck && batch.GetSeqNo(batch.SeqNoSize() - 1) == 1) {
+                    continue;
+                }
                 response.MutableAck()->SetSeqNo(batch.GetSeqNo(batch.SeqNoSize() - 1));
                 if (!stream->Write(response)) {
                     break;
@@ -227,7 +237,8 @@ protected:
     TClientPtr Client;
     TClientSessionPtr Session;
 
-    void Start(size_t maxInflightBytes, int receiveLimit = 0) {
+    void Start(size_t maxInflightBytes, int receiveLimit = 0,
+            size_t rawLimit = TClientParameters::DefaultGrpcMaxMessageSize) {
         int port = 0;
         grpc::ServerBuilder builder;
         if (receiveLimit) {
@@ -237,7 +248,8 @@ protected:
         builder.RegisterService(&Receiver);
         Server = builder.BuildAndStart();
         ASSERT_TRUE(Server && port > 0);
-        Client = MakeClient(TClientParameters("127.0.0.1:" + ToString(port)).SetMaxInflightBytes(maxInflightBytes));
+        Client = MakeClient(TClientParameters("127.0.0.1:" + ToString(port))
+            .SetMaxInflightBytes(maxInflightBytes).SetGrpcMaxMessageSize(rawLimit));
         Session = Client->CreateSession(TSessionParameters().SetCounters(Counters));
     }
 
@@ -256,9 +268,7 @@ protected:
         size_t calls = 0;
         for (size_t i = 1; i <= 2; ++i) {
             TClientMessage record{};
-            record.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
-                .Size = 300 * 1024, .Format = [](size_t available) { return TString(available, 'a'); },
-            });
+            record.DeferredPayload = Deferred(300 * 1024, [](size_t available) { return TString(available, 'a'); });
             Session->Send(std::move(record));
             WaitUntilDrained();
             ASSERT_EQ(Counters->AcknowledgedMessages.Val(), i);
@@ -274,13 +284,14 @@ protected:
         EXPECT_EQ(Counters->DroppedMessages.Val(), 0);
     }
 
-    void SendWithFixedEnvelope() {
+    static TClientMessage MakeFixedEnvelope() {
         TClientMessage record{};
-        record.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
-            .Size = 512,
-            .Format = [](size_t available) { return available >= 350 ? TString(available, 'a') : TString{}; },
-        });
-        Session->Send(std::move(record));
+        record.DeferredPayload = Deferred(512, [](size_t available) { return available >= 350 ? TString(available, 'a') : TString{}; });
+        return record;
+    }
+
+    void SendWithFixedEnvelope() {
+        Session->Send(MakeFixedEnvelope());
         WaitUntilDrained();
     }
 
@@ -294,14 +305,36 @@ protected:
     }
 };
 
+TEST_F(TGrpcSessionTest, RetainedBytesOnlyCountAgainstTheQueueBudget) {
+    Receiver.DeferFirstAck = true;
+    ASSERT_NO_FATAL_FAILURE(Start(1024, 0, 128));
+    const auto makeRecord = [] {
+        TClientMessage record{TString(700, 'x')};
+        record.DeferredPayload = Deferred(64, [](size_t available) { return TString(available, 'a'); });
+        return record;
+    };
+    auto record = makeRecord();
+    const auto queued = record.Payload.capacity() + sizeof(TInstant);
+    const auto raw = SizeOf(record);
+    Session->Send(std::move(record));
+    EXPECT_EQ(Counters->InflightBytes.Val(), queued);
+    Session->Send(makeRecord());
+    EXPECT_EQ(Counters->DroppedMessages.Val(), 1);
+    const TClientMessage next{"next"};
+    Session->Send(TClientMessage(next));
+    WaitUntilDrained();
+    EXPECT_EQ(Counters->AcknowledgedBytes.Val(), raw + SizeOf(next));
+    Session->Send(makeRecord());
+    WaitUntilDrained();
+    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 3);
+    EXPECT_EQ(Receiver.PayloadBytes.load(), 64u);
+}
+
 TEST_F(TGrpcSessionTest, SkippedMessageReleasesItsBudgetWithoutAck) {
     Receiver.Streams = {{.Advertised = 217}};
     ASSERT_NO_FATAL_FAILURE(Start(512));
     auto first = MakeDefaultRecordConverter()->Convert(TLogRecord(TLOG_INFO, "", 0));
-    first.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
-        .Size = 512 - SizeOf(first),
-        .Format = [](size_t available) { return available >= 180 ? TString(180, 'x') : TString{}; },
-    });
+    first.DeferredPayload = Deferred(512 - SizeOf(first), [](size_t available) { return available >= 180 ? TString(180, 'x') : TString{}; });
     Session->Send(std::move(first));
     // With no earlier batch, the server has nothing to acknowledge.
     WaitUntilDrained();
@@ -357,6 +390,29 @@ TEST_F(TGrpcSessionTest, ChangedAdvertisementRevalidatesThePendingRecord) {
     EXPECT_EQ(Counters->GrpcCalls.Val(), 3);
 }
 
+TEST_F(TGrpcSessionTest, ReplacementWithoutAdvertisementGetsTheCompleteRecord) {
+    Receiver.Streams = {{500, 256}, {0, 1024}};
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    SendWithFixedEnvelope();
+    EXPECT_EQ(Receiver.PayloadBytes.load(), 512u);
+    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 1);
+    EXPECT_EQ(Counters->GrpcCalls.Val(), 2);
+}
+
+TEST_F(TGrpcSessionTest, PendingAckDoesNotRenewTheNextRecordsProbeBudget) {
+    Receiver.DeferFirstAck = true;
+    Receiver.Streams.assign(7, {1024, 256});
+    Receiver.Streams.push_back({1024, 1024});
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    Session->Send(TClientMessage{"first"});
+    Session->Send(MakeFixedEnvelope());
+    Session->Send(TClientMessage{"next"});
+    WaitUntilDrained();
+    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 2);
+    EXPECT_EQ(Counters->DroppedMessages.Val(), 1);
+    EXPECT_LE(Counters->GrpcCalls.Val(), 5);
+}
+
 TEST_F(TGrpcSessionTest, StopRetryingWhenEvenTheEnvelopeDoesNotFit) {
     Receiver.Streams = {{.Advertised = 1024}};
     ASSERT_NO_FATAL_FAILURE(Start(4096, 256));
@@ -377,9 +433,7 @@ TEST(TGrpcBatch, FormattingFailureKeepsTheNextRecord) {
     using TSession = NUnifiedAgent::NPrivate::TClientSession;
     TSession::TPendingMessage pending{};
     pending.Message.Timestamp = TInstant::MicroSeconds(123);
-    pending.Message.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
-        .Size = 10, .Format = [](size_t) -> TString { throw std::runtime_error("encoder failed"); },
-    });
+    pending.Message.DeferredPayload = Deferred(10, [](size_t) -> TString { throw std::runtime_error("encoder failed"); });
     pending.Size = SizeOf(pending.Message);
     NUnifiedAgentProto::Request batch;
     TSession::TRequestBuilder builder(batch, 1024, {});
@@ -387,7 +441,7 @@ TEST(TGrpcBatch, FormattingFailureKeepsTheNextRecord) {
     EXPECT_EQ(result.FormatError, "encoder failed");
     EXPECT_EQ(batch.GetDataBatch().PayloadSize(), 0);
     builder.ResetCounters();
-    pending.Message.DeferredPayload.reset();
+    pending.Message.DeferredPayload = {};
     pending.Message.Payload = "next";
     pending.Size = SizeOf(pending.Message);
     ASSERT_FALSE(builder.TryAddMessage(pending, 2).LimitExceeded);

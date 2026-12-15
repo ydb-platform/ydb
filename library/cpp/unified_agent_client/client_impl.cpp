@@ -556,11 +556,19 @@ namespace NUnifiedAgent::NPrivate {
         YLOG_DEBUG("destroyed");
     }
 
+    static size_t QueueSizeOf(const TClientMessage& message, size_t encodedSize) {
+        const auto& deferred = message.DeferredPayload;
+        if (deferred && message.Payload.capacity() > deferred.Size) {
+            return encodedSize - deferred.Size + message.Payload.capacity();
+        }
+        return encodedSize;
+    }
+
     void TClientSession::Send(TClientMessage&& message) {
         const size_t messageSize = SizeOf(message);
         ++Counters->ReceivedMessages;
         Counters->ReceivedBytes += messageSize;
-        if (message.DeferredPayload && (!message.Payload.empty() || !message.DeferredPayload->Format)) {
+        if (message.DeferredPayload && !message.DeferredPayload.Formatter) {
             YLOG_ERR("payload rejected before formatting, message dropped");
             ++Counters->DroppedMessages;
             Counters->DroppedBytes += messageSize;
@@ -585,8 +593,9 @@ namespace NUnifiedAgent::NPrivate {
         if (!message.Timestamp.Defined()) {
             message.Timestamp = TInstant::Now();
         }
+        const size_t queueSize = QueueSizeOf(message, messageSize);
         ++Counters->InflightMessages;
-        Counters->InflightBytes += messageSize;
+        Counters->InflightBytes += queueSize;
         {
             auto g = Guard(Lock);
 
@@ -598,18 +607,18 @@ namespace NUnifiedAgent::NPrivate {
                 g.Release();
                 YLOG_ERROR_T("session is closing, message dropped, [{}] bytes", messageSize);
                 --Counters->InflightMessages;
-                Counters->InflightBytes -= messageSize;
+                Counters->InflightBytes -= queueSize;
                 ++Counters->DroppedMessages;
                 Counters->DroppedBytes += messageSize;
                 ++Counters->ErrorsCount;
                 return;
             }
-            if (InflightBytes.load() + messageSize > MaxInflightBytes) {
+            if (queueSize > MaxInflightBytes || InflightBytes.load() > MaxInflightBytes - queueSize) {
                 g.Release();
 
                 // Update counters first before potentially slow logging operations
                 --Counters->InflightMessages;
-                Counters->InflightBytes -= messageSize;
+                Counters->InflightBytes -= queueSize;
                 ++Counters->DroppedMessages;
                 Counters->DroppedBytes += messageSize;
                 ++Counters->ErrorsCount;
@@ -628,7 +637,7 @@ namespace NUnifiedAgent::NPrivate {
 
                 return;
             }
-            InflightBytes.fetch_add(messageSize);
+            InflightBytes.fetch_add(queueSize);
             EventsBatch.push_back(TMessageReceivedEvent{std::move(message), messageSize});
             EventsBatchSize += messageSize;
             if ((PollingStatus == EPollingStatus::Inactive ||
@@ -835,7 +844,7 @@ namespace NUnifiedAgent::NPrivate {
             // add item to pwRequest to increase calculated size
             PwTarget->DataBatch.SeqNo.Add(seqNo);
             PwTarget->DataBatch.Timestamp.Add(message.Message.Timestamp->MicroSeconds());
-            payload.SetValueSize(deferred ? deferred->Size : message.Message.Payload.size());
+            payload.SetValueSize(deferred ? deferred.Size : message.Message.Payload.size());
             if (message.Message.Meta.Defined()) {
                 for (const auto &m: *message.Message.Meta) {
                     TMetaItemBuilder *metaItemBuilder = nullptr;
@@ -868,7 +877,8 @@ namespace NUnifiedAgent::NPrivate {
         // measured cap for all deferred records on this stream, including
         // pipelined writes. Ordinary records are always retried intact.
         const bool useMeasuredLimit = !single || (deferred && ReceiveLimit.Rejections >= 2);
-        SerializedRequestLimit = useMeasuredLimit ? Min(ReceiveLimit.Bytes, ReceiveLimit.RetryBytes) : ReceiveLimit.Bytes;
+        const auto advertised = single && deferred ? ReceiveLimit.Bytes : ReceiveLimit.BatchBytes;
+        SerializedRequestLimit = useMeasuredLimit ? Min(advertised, ReceiveLimit.RetryBytes) : advertised;
         const bool exceedsWireLimit = newSerializedRequestSize > SerializedRequestLimit;
         // Flush a non-empty batch before considering a shorter representation.
         if (newPayloadSize > RequestPayloadLimitBytes || (exceedsWireLimit && (!deferred || !single))) {
@@ -880,18 +890,18 @@ namespace NUnifiedAgent::NPrivate {
         if (deferred) {
             auto payloadLimit = [&] {
                 return newSerializedRequestSize > SerializedRequestLimit
-                    ? SinglePayloadLimit(payload, deferred->Size) : deferred->Size;
+                    ? SinglePayloadLimit(payload, deferred.Size) : deferred.Size;
             };
             size_t limit = payloadLimit();
             try {
-                formatted = deferred->Format(limit);
+                formatted = deferred.Format(message.Message.Payload, limit);
                 if (!formatted && exceedsWireLimit && SerializedRequestLimit < ReceiveLimit.Bytes
                         && ReceiveLimit.CanProbe(seqNo)) {
                     // Even an identical advertisement can mask a change in
                     // the transport filter. Probe before skipping this record.
                     SerializedRequestLimit = ReceiveLimit.Bytes;
                     limit = payloadLimit();
-                    formatted = deferred->Format(limit);
+                    formatted = deferred.Format(message.Message.Payload, limit);
                 }
             } catch (const std::exception& e) {
                 CountersInvalid = true;
@@ -1000,10 +1010,8 @@ namespace NUnifiedAgent::NPrivate {
         }
         Y_ABORT_UNLESS(requestBuilder.GetSerializedRequestSize() == target.ByteSizeLong(),
             "failed to calculate size for message [%s]", target.ShortDebugString().c_str());
-        // A probe supersedes the earlier estimate. A fresh rejection will
-        // restore it without resetting the retry count.
         if (requestBuilder.GetSerializedRequestSize() > ReceiveLimit.RetryBytes) {
-            ReceiveLimit.RetryBytes = Max<size_t>();
+            ReceiveLimit.StartProbe(target.GetDataBatch().GetSeqNo(0));
         }
         GrpcInflightMessages += messagesCount;
         GrpcInflightBytes += requestBuilder.GetRequestPayloadSize();
@@ -1020,13 +1028,13 @@ namespace NUnifiedAgent::NPrivate {
         size_t messagesCount = 0;
         size_t bytesCount = 0;
         size_t skippedMessagesCount = 0;
-        size_t skippedBytesCount = 0;
+        size_t queueBytes = 0;
 
         if (AckSeqNo.Defined()) {
             while (!WriteQueue.empty() && ((*AckSeqNo < seqNo) || WriteQueue.front().Skipped)) {
+                queueBytes += QueueSizeOf(WriteQueue.front().Message, WriteQueue.front().Size);
                 if (WriteQueue.front().Skipped) {
                     skippedMessagesCount++;
-                    skippedBytesCount += WriteQueue.front().Size;
                 } else {
                     ++messagesCount;
                     bytesCount += WriteQueue.front().Size;
@@ -1042,9 +1050,9 @@ namespace NUnifiedAgent::NPrivate {
 
         Counters->AcknowledgedMessages += messagesCount;
         Counters->AcknowledgedBytes += bytesCount;
-        InflightBytes.fetch_sub(bytesCount + skippedBytesCount);
+        InflightBytes.fetch_sub(queueBytes);
         Counters->InflightMessages -= (messagesCount + skippedMessagesCount);
-        Counters->InflightBytes -= (bytesCount + skippedBytesCount);
+        Counters->InflightBytes -= queueBytes;
         Counters->GrpcInflightMessages -= messagesCount;
         Counters->GrpcInflightBytes -= bytesCount;
         GrpcInflightMessages -= messagesCount;
@@ -1098,8 +1106,8 @@ namespace NUnifiedAgent::NPrivate {
         if (detail.ChopSuffix(")") && detail.TrySplit(" vs. ", actual, maximum)
                 && TryFromString(actual, sent) && TryFromString(maximum, limit)
                 && limit && limit < sent && limit < Bytes) {
-            Rejections = firstSeqNo == RetrySeqNo ? Min(Rejections + 1, MaxRejections) : 1;
-            RetrySeqNo = firstSeqNo;
+            Rejections = firstSeqNo <= RetrySeqNo ? Min(Rejections + 1, MaxRejections) : 1;
+            RetrySeqNo = Max(firstSeqNo, RetrySeqNo);
             RetryBytes = limit;
         }
     }
@@ -1130,19 +1138,21 @@ namespace NUnifiedAgent::NPrivate {
 
     auto TClientSession::PurgeWriteQueue() -> TPurgeWriteQueueStats {
         size_t bytesCount = 0;
+        size_t queueBytes = 0;
         for (const auto& m: WriteQueue) {
             bytesCount += m.Size;
+            queueBytes += QueueSizeOf(m.Message, m.Size);
         }
         auto result = TPurgeWriteQueueStats{WriteQueue.size(), bytesCount};
 
         Counters->DroppedMessages += WriteQueue.size();
         Counters->DroppedBytes += bytesCount;
         Counters->InflightMessages -= WriteQueue.size();
-        Counters->InflightBytes -= bytesCount;
+        Counters->InflightBytes -= queueBytes;
         Counters->GrpcInflightMessages -= GrpcInflightMessages;
         Counters->GrpcInflightBytes -= GrpcInflightBytes;
 
-        InflightBytes.fetch_sub(bytesCount);
+        InflightBytes.fetch_sub(queueBytes);
         GrpcInflightMessages = 0;
         GrpcInflightBytes = 0;
         WriteQueue.clear();
@@ -1460,10 +1470,7 @@ namespace NUnifiedAgent::NPrivate {
 
 namespace NUnifiedAgent {
     size_t SizeOf(const TClientMessage& message) {
-        auto result = message.Payload.size() + sizeof(TInstant);
-        if (message.DeferredPayload) {
-            result += message.DeferredPayload->Size;
-        }
+        auto result = sizeof(TInstant) + (message.DeferredPayload ? message.DeferredPayload.Size : message.Payload.size());
         if (message.Meta.Defined()) {
             for (const auto& m: *message.Meta) {
                 result += m.first.size() + m.second.size();

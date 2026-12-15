@@ -35,8 +35,8 @@ public:
         };
     }
 
-    void WriteDeferred(size_t size, std::function<TString(size_t)> format) override {
-        Agent->WriteDeferred(ELogPriority::TLOG_INFO, {size, std::move(format)});
+    void WriteDeferred(size_t size, TString source, std::shared_ptr<const TFormatter> formatter) override {
+        Agent->WriteDeferred(ELogPriority::TLOG_INFO, std::move(source), {size, std::move(formatter)});
     }
 
     void WriteData(const TLogRecord& rec) override {

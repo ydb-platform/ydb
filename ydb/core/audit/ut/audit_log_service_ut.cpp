@@ -153,8 +153,8 @@ public:
     }
 
     TString FormatAgentPayload(size_t limit) const {
-        UNIT_ASSERT(LastPayload);
-        auto line = LastPayload->Format(limit);
+        UNIT_ASSERT(LastMessage.DeferredPayload.Formatter);
+        auto line = LastMessage.DeferredPayload.Format(LastMessage.Payload, limit);
         UNIT_ASSERT(line);
         UNIT_ASSERT_LE(line.size(), limit);
         return line + "\n";
@@ -163,12 +163,11 @@ public:
     TString SendAuditLog(TAuditLogParts&& parts) { // Send log and wait for result
         NAudit::SendAuditLog(Runtime.SingleSys(), std::move(parts));
         if (Agent) {
-            const auto message = Agent->Messages.Pop();
-            UNIT_ASSERT(message.Payload.empty());
-            LastPayload = message.DeferredPayload;
-            UNIT_ASSERT(LastPayload);
-            const auto line = FormatAgentPayload(LastPayload->Size);
-            UNIT_ASSERT_VALUES_EQUAL(line.size() - 1, LastPayload->Size);
+            LastMessage = Agent->Messages.Pop();
+            const auto size = LastMessage.DeferredPayload.Size;
+            UNIT_ASSERT_LE(LastMessage.Payload.capacity(), size);
+            const auto line = FormatAgentPayload(size);
+            UNIT_ASSERT_VALUES_EQUAL(line.size() - 1, size);
             return line;
         }
         return WaitAuditLog();
@@ -187,7 +186,7 @@ public:
 private:
     TLogQueuePtr LogQueue = std::make_shared<TLogQueue>();
     TIntrusivePtr<TTestAgentSession> Agent;
-    std::shared_ptr<const NUnifiedAgent::TDeferredPayload> LastPayload;
+    NUnifiedAgent::TClientMessage LastMessage;
     TTestAuditLogActorSystem Runtime;
 };
 
@@ -446,7 +445,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_VALUES_EQUAL(result, full);
     }
 
-    Y_UNIT_TEST(LoggingLoginUsesAvailableSpaceForSid) {
+    Y_UNIT_TEST(LoggingLoginDoesNotIdentifyAnotherAccountBySidPrefix) {
         NKikimrConfig::TAppConfig config;
         config.MutableAuditConfig()->MutableUnifiedAgentBackend()->MutableUAClientConfig()->SetMaxInflightBytes(400);
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
@@ -456,7 +455,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             {"subject", name}, {"login_user", name}, {"sanitized_token", TString(550, 'b')},
             {"remote_address", "::1"}, {"database", "/Root"}, {"login_user_level", "admin"},
         });
-        UNIT_ASSERT_STRING_CONTAINS(result, "subject=" + TString(64, 'a'));
+        UNIT_ASSERT(!result.Contains("subject="));
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject_preview=" + TString(64, 'a'));
         UNIT_ASSERT_STRING_CONTAINS(result, "remote_address=::1, operation=LOGIN, status=SUCCESS, database=/Root");
         UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=sanitized_token login_user subject");
         UNIT_ASSERT_VALUES_EQUAL(NUnifiedAgent::SizeOf(AgentMessage(result)), 400);
@@ -651,9 +651,39 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         } else {
             UNIT_ASSERT(message.Payload.empty());
             UNIT_ASSERT(message.DeferredPayload);
-            UNIT_ASSERT(!message.DeferredPayload->Format);
-            UNIT_ASSERT_GE(message.DeferredPayload->Size, 100000);
+            UNIT_ASSERT(!message.DeferredPayload.Formatter);
+            UNIT_ASSERT_GE(message.DeferredPayload.Size, 100000);
         }
+    }
+
+    Y_UNIT_TEST(LoggingLoginSharesTheFormatterAndPreservesEachRecord) {
+        auto agent = MakeIntrusive<TTestAgentSession>();
+        NUnifiedAgent::TClientMessage first, second;
+        {
+            TAuditLogBackends backends;
+            backends[NKikimrConfig::TAuditConfig::JSON].push_back(TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
+                NUnifiedAgent::AsLogBackend(agent), NKikimrConfig::TAppConfig{}));
+            TTestAuditLogActorSystem runtime;
+            runtime.Init(std::move(backends));
+            for (const auto* name : {"alice", "bob"}) {
+                NAudit::SendAuditLog(runtime.SingleSys(), {
+                    {"component", "grpc-login"}, {"operation", "LOGIN"}, {"subject", name},
+                    {"login_user", TString("a\0b", 3)},
+                });
+            }
+            first = agent->Messages.Pop();
+            second = agent->Messages.Pop();
+        }
+        UNIT_ASSERT(first.DeferredPayload.Formatter);
+        UNIT_ASSERT(first.DeferredPayload.Formatter == second.DeferredPayload.Formatter);
+        const auto format = [](const auto& message) {
+            const auto& deferred = message.DeferredPayload;
+            UNIT_ASSERT_LE(message.Payload.capacity(), deferred.Size);
+            return deferred.Format(message.Payload, deferred.Size);
+        };
+        UNIT_ASSERT_STRING_CONTAINS(format(first), R"("subject":"alice")");
+        UNIT_ASSERT_STRING_CONTAINS(format(second), R"("subject":"bob")");
+        UNIT_ASSERT_STRING_CONTAINS(format(first), R"("login_user":"a\u0000b")");
     }
 
     Y_UNIT_TEST(LoggingLoginCountsAgentMetadataAtSizeLimit) {
@@ -740,7 +770,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
                 }
                 const auto expected = reference.SendAuditLog({
                     {"component", "web-login"}, {"operation", "LOGOUT"},
-                    {"subject", TString(prefix)}, {"truncated_fields", "subject"},
+                    {"subject_preview", TString(prefix)}, {"truncated_fields", "subject"},
                 });
                 const auto actual = original.FormatAgentPayload(expected.size() - 1);
                 UNIT_ASSERT_VALUES_EQUAL(actual.size(), expected.size());
@@ -761,9 +791,15 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             {"component", "web-login"}, {"operation", "LOGOUT"}, {"subject", subject},
         });
         UNIT_ASSERT(IsUtf(result));
-        UNIT_ASSERT_STRING_CONTAINS(result, "subject=aй");
+        UNIT_ASSERT(!result.Contains("subject="));
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject_preview=aй");
         UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=subject");
         UNIT_ASSERT_STRING_CONTAINS(result, "operation=LOGOUT");
+        const auto smaller = test.FormatAgentPayload(256);
+        UNIT_ASSERT(IsUtf(smaller));
+        UNIT_ASSERT(!smaller.Contains("subject="));
+        UNIT_ASSERT_STRING_CONTAINS(smaller, "subject_preview=aй");
+        UNIT_ASSERT(smaller.EndsWith("truncated_fields=subject\n"));
     }
 
     Y_UNIT_TEST(LoggingTxtKeepsCertificateSubject) {

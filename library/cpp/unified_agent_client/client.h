@@ -212,15 +212,22 @@ namespace NUnifiedAgent {
         TMaybe<size_t> MaxInflightBytes;
     };
 
-    // Alternative to a preformatted payload. The queue retains only the source
-    // record. Size is its unabridged encoded size, including any envelope.
+    // For deferred records Payload holds the source bytes. The immutable
+    // formatter is shared across a backend's records, including after reconnect.
     struct TDeferredPayload {
-        size_t Size;
-        // Called on the session thread and potentially again after reconnect.
-        // An empty result means that the record cannot fit in the given budget.
-        // An absent formatter reports a record rejected at the source. In
-        // that case Size counts input bytes and nothing is added to the queue.
-        std::function<TString(size_t)> Format;
+        using TFormatter = std::function<TString(TStringBuf source, size_t size, size_t limit)>;
+
+        size_t Size = 0; // Encoded bytes, including any envelope.
+        std::shared_ptr<const TFormatter> Formatter;
+
+        explicit operator bool() const {
+            return Size || Formatter;
+        }
+
+        // An empty result means the record cannot fit in the receiver's budget.
+        TString Format(TStringBuf source, size_t limit) const {
+            return (*Formatter)(source, Size, limit);
+        }
     };
 
     // Message data to be sent to unified agent.
@@ -239,11 +246,12 @@ namespace NUnifiedAgent {
         // Default: time the client library has received this instance of TClientMessage.
         TMaybe<TInstant> Timestamp{};
 
-        // Mutually exclusive with Payload. Ordinary messages are sent unchanged.
-        std::shared_ptr<const TDeferredPayload> DeferredPayload{};
+        // Empty for ordinary, already formatted messages.
+        TDeferredPayload DeferredPayload{};
     };
 
-    // Message size as it is accounted in byte-related metrics (ReceivedBytes, InflightBytes, etc).
+    // Encoded message size for batching and byte counters. InflightBytes
+    // also accounts for deferred source storage if it is larger.
     size_t SizeOf(const TClientMessage& message);
 
     class IClientSession: public TAtomicRefCount<IClientSession> {

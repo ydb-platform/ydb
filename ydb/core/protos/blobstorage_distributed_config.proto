@@ -392,7 +392,6 @@ message TEvNodeConfigInvokeOnRoot {
     }
 
     message TChangeDataCenterState {
-        // Requires non-voting distconf (EnableDistconfCommitBarrier=false).
         // Upgrade all nodes before first use. Fence the failed DC externally before requesting failover.
         // Commands are serialized by the operator. Retry only while the same target state is intended.
         string Name = 1;

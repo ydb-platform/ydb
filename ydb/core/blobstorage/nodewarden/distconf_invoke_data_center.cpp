@@ -117,7 +117,6 @@ namespace NKikimr::NStorage {
         if (!Self->SelfManagementEnabled || Self->IsBridged()) {
             throw TExError() << "Changing data center state requires non-bridged distconf self-management";
         }
-        // A voting cluster requires a prepared ballot from the original quorum, which a single survivor cannot obtain.
         if (Self->UsesConfigBallot(*Self->StorageConfig)) {
             throw TExError() << "Data center failover is not supported with configuration voting";
         }

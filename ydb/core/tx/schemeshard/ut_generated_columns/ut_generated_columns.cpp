@@ -2602,6 +2602,149 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
     }
 
+    Y_UNIT_TEST(ActiveGeneratedBackfillPreservesOrdinaryCommittedWrites) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true)
+            .RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        const auto mediator = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        runtime.GetAppData().TenantName = "/MyRoot";
+        const auto sender = runtime.AllocateEdgeActor();
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            Columns { Name: "marker" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto shard = DescribePath(runtime, "/MyRoot/Table", true)
+            .GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        const auto execute = [&](const TString& sql) {
+            auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+            auto* query = request->Record.MutableRequest();
+            query->SetDatabase("/MyRoot");
+            query->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+            query->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
+            query->SetQuery(sql);
+            query->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
+            query->MutableTxControl()->set_commit_tx(true);
+            runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+            const auto response = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS,
+                response->Get()->Record.DebugString());
+        };
+        execute("UPSERT INTO `/MyRoot/Table` (key, a, marker) VALUES "
+            "(1u,41,7),(2u,51,7),(3u,61,7),(4u,71,7),(5u,81,7),(6u,91,7);");
+        const auto buildId = ++txId;
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            return record.HasFillIfUnset() && record.GetFillIfUnset().GetBuildIndexId() == buildId;
+        });
+        auto buildRequest = MakeStoredGeneratedIncrementRequest(runtime, buildId);
+        buildRequest->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(6);
+        SendStoredGeneratedBuildRequest(runtime, sender, std::move(buildRequest));
+        runtime.WaitFor("evaluated conditional backfill", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        const auto pending = uploads.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(pending.RowsSize(), 6);
+        THashMap<ui32, i32> evaluated;
+        for (const auto& row : pending.GetRows()) {
+            const TSerializedCellVec key(row.GetKeyColumns());
+            const TSerializedCellVec value(row.GetValueColumns());
+            UNIT_ASSERT_VALUES_EQUAL(key.GetCells().size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(value.GetCells().size(), 1u);
+            UNIT_ASSERT(!value.GetCells()[0].IsNull());
+            evaluated.emplace(key.GetCells()[0].AsValue<ui32>(), value.GetCells()[0].AsValue<i32>());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(evaluated.size(), 6u);
+        for (ui32 key = 1; key <= 6; ++key) {
+            UNIT_ASSERT_VALUES_EQUAL(evaluated.at(key), i32(key * 10 + 32));
+        }
+        const auto check = [&] {
+            const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g", "marker"});
+            const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+            UNIT_ASSERT_VALUES_EQUAL_C(rows.Size(), 6u, data.DebugString());
+            THashSet<ui32> keys;
+            for (size_t i = 0; i < rows.Size(); ++i) {
+                const ui32 key = static_cast<ui32>(rows[i]["key"]);
+                UNIT_ASSERT(keys.insert(key).second);
+                UNIT_ASSERT(key == 1 || key == 2 || key == 4 || key == 5 || key == 6 || key == 7);
+                const i32 expected = key == 1 ? 99 : key == 4 ? 170 : key == 7 ? 110 : i32(key * 10 + 31);
+                if (key == 2) {
+                    UNIT_ASSERT_C(rows[i]["a"].IsNull() && rows[i]["g"].IsNull(), data.DebugString());
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL_C(rows[i]["a"].GetDataType(), NScheme::NTypeIds::Int32, data.DebugString());
+                    UNIT_ASSERT_VALUES_EQUAL_C(static_cast<i32>(rows[i]["a"]), expected, data.DebugString());
+                    UNIT_ASSERT_VALUES_EQUAL_C(rows[i]["g"].GetDataType(), NScheme::NTypeIds::Int32, data.DebugString());
+                    UNIT_ASSERT_VALUES_EQUAL_C(static_cast<i32>(rows[i]["g"]), expected + 1, data.DebugString());
+                }
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[i]["marker"]), key == 6 ? 8 : 7);
+            }
+        };
+        execute("UPDATE `/MyRoot/Table` SET a = 99 WHERE key = 1u;");
+        const auto committed = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g"});
+        const auto committedRows = NClient::TValue::Create(committed)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(committedRows.Size(), 6u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(committedRows[0]["key"]), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(committedRows[0]["a"]), 99);
+        UNIT_ASSERT_VALUES_EQUAL_C(committedRows[0]["g"].GetDataType(), NScheme::NTypeIds::Int32, committed.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(static_cast<i32>(committedRows[0]["g"]), 100, committed.DebugString());
+        execute("UPDATE `/MyRoot/Table` SET a = NULL WHERE key = 2u;");
+        execute("DELETE FROM `/MyRoot/Table` WHERE key IN (3u,4u);");
+        execute("UPSERT INTO `/MyRoot/Table` (key,a,marker) VALUES (4u,170,7),(7u,110,7);");
+        execute("UPDATE `/MyRoot/Table` SET marker = 8 WHERE key = 6u;");
+        const auto beforeRelease = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g"});
+        const auto beforeRows = NClient::TValue::Create(beforeRelease)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(beforeRows.Size(), 6u);
+        THashSet<ui32> beforeKeys;
+        for (size_t i = 0; i < beforeRows.Size(); ++i) {
+            const ui32 key = static_cast<ui32>(beforeRows[i]["key"]);
+            UNIT_ASSERT(beforeKeys.insert(key).second);
+            if (key == 2) {
+                UNIT_ASSERT(beforeRows[i]["a"].IsNull());
+                UNIT_ASSERT(beforeRows[i]["g"].IsNull());
+            } else if (key == 5) {
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(beforeRows[i]["a"]), 81);
+                UNIT_ASSERT(beforeRows[i]["g"].IsNull());
+            }
+        }
+        UNIT_ASSERT(beforeKeys.contains(2) && beforeKeys.contains(5));
+        THashSet<TActorId> uploaders{uploads.front()->Sender};
+        TBlockEvents<TEvDataShard::TEvUploadRowsResponse> replies(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTabletID() == shard && uploaders.contains(event->GetRecipientRewrite());
+        });
+        uploads.Unblock(1);
+        runtime.WaitFor("successful conditional upload reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrTxDataShard::TError::OK);
+        check();
+        // A lost successful reply kills the uploader and makes the scan recreate its bounded upload attempt.
+        const auto oldUploader = replies.front()->GetRecipientRewrite();
+        runtime.Send(new IEventHandle(oldUploader, sender, new TEvPipeCache::TEvDeliveryProblem(shard, false)));
+        runtime.WaitFor("same-build retry after lost reply", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        auto repeated = uploads.front()->Get()->Record;
+        auto original = pending;
+        repeated.ClearCancelDeadlineMs();
+        original.ClearCancelDeadlineMs();
+        UNIT_ASSERT_VALUES_EQUAL(repeated.SerializeAsString(), original.SerializeAsString());
+        uploaders.insert(uploads.front()->Sender);
+        const auto active = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(FindColumn(active, "g")->GetIsBuildInProgress());
+        // Deliver the old success while the replacement attempt is still blocked.
+        replies.Unblock(1);
+        uploads.Stop().Unblock();
+        runtime.WaitFor("same-build retry reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrTxDataShard::TError::OK);
+        check();
+        replies.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        check();
+    }
+
     Y_UNIT_TEST(PublishedGeneratedColumnSurvivesUnlockAdmissionFailure) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true).RunFakeConfigDispatcher(true).SetupKqpProxy(true));

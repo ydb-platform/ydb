@@ -1416,7 +1416,7 @@ Y_UNIT_TEST_SUITE(MoveData) {
         const size_t Versions;
     };
 
-    void CheckFullCompactionAfterMovingSharedBlob(bool enableSharing) {
+    void CheckFullCompactionAfterMovingSharedBlob(bool enableSharing, bool compactBeforeMove = false) {
         TMyEnvBase env;
         if (enableSharing) {
             env->GetAppData().FeatureFlags.SetEnableLocalDBMoveDataCrossFrameBlobSharing(true);
@@ -1441,6 +1441,12 @@ Y_UNIT_TEST_SUITE(MoveData) {
         // The newest version inherits both external values, including the one in the current group.
         env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 1, "x", MarkerColumnId, TRowVersion(5, 1))});
         revisions.push_back(revisions.back());
+        if (compactBeforeMove) {
+            // Exercise the on-disk reader when the newest version keeps a
+            // current-group blob and the next version needs a physical copy.
+            env.SendSync(new NFake::TEvCompact(101));
+            env.WaitFor<NFake::TEvCompacted>();
+        }
         UNIT_ASSERT_EQUAL(MoveData(env, {2}), NKikimrTabletBase::TEvMoveDataResponse::Success);
         UNIT_ASSERT(LiveExternalBlobs(env, 2, value).empty());
         const auto relocated = LiveExternalBlobs(env, 3, value);
@@ -1472,6 +1478,7 @@ Y_UNIT_TEST_SUITE(MoveData) {
         } while (finishedId < compactionId);
 
         UNIT_ASSERT(LiveExternalBlobs(env, 3, value) == relocated);
+        UNIT_ASSERT(IsIn(LiveExternalBlobs(env, 3, revisions.back()), currentGroupIds.back()));
         if (!enableSharing) {
             env.SendSync(new NFake::TEvExecute{new TTxCheckLegacyBlobReadOrder(1 + revisions.size())});
         }
@@ -1484,6 +1491,10 @@ Y_UNIT_TEST_SUITE(MoveData) {
 
     Y_UNIT_TEST(FullCompactionAfterMovingSharedBlobWithDefaultFlags) {
         CheckFullCompactionAfterMovingSharedBlob(false);
+    }
+
+    Y_UNIT_TEST(RetainedOnDiskBlobSurvivesMoveDataAndFullCompaction) {
+        CheckFullCompactionAfterMovingSharedBlob(false, true);
     }
 
     Y_UNIT_TEST(RepackSmallBlobDuringMoveData) {

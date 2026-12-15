@@ -55,7 +55,7 @@ namespace NFwd {
             Propagate(Lower);
 
             auto &page = Lookup(pageId);
-            const bool need = NeedMaterialize(page) || WasRetained(pageId);
+            const bool need = NeedMaterialize(page);
             // An older frame may not have been loaded when entering this row at
             // a historical version. Already loaded shared blobs need no rewind.
             Grow = again || (page.Fetch == EFetch::None && need)
@@ -121,28 +121,24 @@ namespace NFwd {
 
         EBlobRelocation GetRelocation(TPageId ref) const
         {
-            if (!IsInMoveGroup(ref) && !WasRetained(ref)) {
-                return EBlobRelocation::None;
-            }
+            // Preserve the source of every materialized external during MoveData.
+            // A tier-aware pass can rewrite a blob already moved by the memory pass.
             const auto& entry = Frames->Relation(ref);
             return entry.Size < Edge.at(entry.Tag) ? EBlobRelocation::Repack : EBlobRelocation::KeepExternal;
         }
 
     private:
-        bool WasRetained(TPageId ref) const
-        {
-            return PreviouslyRetainedBlobs && !PreviouslyRetainedBlobs->empty()
-                && PreviouslyRetainedBlobs->contains(PageCollection->Glob(ref).Logo);
-        }
-
-        bool IsInMoveGroup(TPageId ref) const
-        {
-            return ForceMaterializeGroups && ForceMaterializeGroups->contains(PageCollection->Glob(ref).Group);
-        }
-
         bool NeedMaterialize(const TPage& page) const
         {
-            return page.Size < Edge.at(page.Tag) || IsInMoveGroup(page.Offset.AsPageIndex());
+            if (page.Size < Edge.at(page.Tag)) {
+                return true;
+            }
+            if (!ForceMaterializeGroups) {
+                return false;
+            }
+            const auto& glob = PageCollection->Glob(page.Offset.AsPageIndex());
+            return ForceMaterializeGroups->contains(glob.Group)
+                || (PreviouslyRetainedBlobs && PreviouslyRetainedBlobs->contains(glob.Logo));
         }
 
         TPage& Lookup(TPageId id)
@@ -195,7 +191,7 @@ namespace NFwd {
                     auto &page = Lookup(Grow);
                     const auto rel = Frames->Relation(Grow);
 
-                    if (!Tags.at(page.Tag) || (!NeedMaterialize(page) && !WasRetained(Grow)) || !Filter.Has(rel.Row)) {
+                    if (!Tags.at(page.Tag) || !NeedMaterialize(page) || !Filter.Has(rel.Row)) {
                         /* Page doesn't fits to load criteria   */
                     } else if (page.Fetch == EFetch::None) {
                          auto size = head->AddToQueue(TPageOffset::FromPageIndex(Grow), EPage::Opaque, page.Size, page.Crc32);

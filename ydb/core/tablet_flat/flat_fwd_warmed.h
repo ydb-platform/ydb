@@ -46,7 +46,7 @@ namespace NFwd {
             Y_ENSURE(!Blobs || ref >= Offset, "Unexpected ELargeObj reference");
 
             const bool passByRef = glob.Bytes() >= Edge && !TRowScheme::HasTag(Tags, tag);
-            if ((ForceMaterializeGroups && ForceMaterializeGroups->contains(glob.GId.Group)) ||
+            if ((ForceMaterializeGroups && (!passByRef || ForceMaterializeGroups->contains(glob.GId.Group))) ||
                 (PreviouslyRetainedBlobs && PreviouslyRetainedBlobs->contains(glob.GId.Logo))) {
                 return { true, &glob.Data, passByRef ? EBlobRelocation::KeepExternal : EBlobRelocation::Repack };
             }

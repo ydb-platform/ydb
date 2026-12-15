@@ -769,6 +769,7 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
 
     Y_UNIT_TEST(TierAwarePreparesAllDistinctTiers) {
         TOutputConfigFixture env;
+        env.Settings.EnableMoveDataCrossFrameBlobSharing = true;
         TCompactCfg conf(MakeHolder<TCompactionParams>());
         conf.Params->Mode = TCompactionParams::EMode::TierAware;
         conf.Params->TierId = TOutputConfigFixture::ColdTier;
@@ -781,6 +782,7 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
             UNIT_ASSERT_VALUES_EQUAL(conf.Outputs[i].OutputId, i);
             UNIT_ASSERT_VALUES_EQUAL(conf.Outputs[i].Writer.PageTableChannel.has_value(), expected[i] != 0);
             UNIT_ASSERT_VALUES_EQUAL(conf.Outputs[i].MaterializeExtEdge, Max<ui32>());
+            UNIT_ASSERT(conf.Outputs[i].Layout.EnableMoveDataCrossFrameBlobSharing);
         }
         TCompactionOutputs outputs(TLogoBlobID(1, 2, 3, 0, 0, 0), conf,
             MakeHolder<TDefaultCompactionRouter>());

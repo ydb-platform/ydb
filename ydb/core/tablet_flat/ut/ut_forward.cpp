@@ -607,6 +607,12 @@ Y_UNIT_TEST_SUITE(NFwd_TBlobs) {
         const auto retained = cache.Traced();
         UNIT_ASSERT_VALUES_EQUAL(retained.size(), 1u);
         UNIT_ASSERT(retained.front() == TScreen::THole(0, 1));
+
+        // A tier-aware pass rewrites even current-group blobs. Keep their
+        // source IDs so the destination can share them across versions.
+        TBlobs tiered(frames, TSlices::All(), {Max<ui32>()}, true, blobs, &groups);
+        UNIT_ASSERT(tiered.Get(&queue, TPageOffset::FromPageIndex(0), EPage::Opaque, 0).Need);
+        UNIT_ASSERT(tiered.GetRelocation(0) == EBlobRelocation::Repack);
     }
 
     Y_UNIT_TEST(TraceRetainedBlobAfterMaterialization)

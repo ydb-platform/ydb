@@ -265,8 +265,9 @@ namespace NKikimr {
                 Ctx->SyncerCtx->VCtx->VDiskLogPrefix);
             if (record.HasStatusFlags()) {
                 auto flags = static_cast<NPDisk::TStatusFlags>(record.GetStatusFlags());
-                TVDiskID fromVDisk = VDiskIDFromVDiskID(record.GetVDiskID());
-                auto vdiskOrderNum = Ctx->SyncerCtx->VCtx->Top->GetOrderNumber(fromVDisk);
+                // attribute the flags to the disk this task syncs with, not to the id claimed
+                // by the reply: the latter may be outside the topology
+                auto vdiskOrderNum = Ctx->SyncerCtx->VCtx->Top->GetOrderNumber(VDiskId);
                 Ctx->SyncerCtx->VCtx->GetOutOfSpaceState().Update(vdiskOrderNum, flags);
             }
         }

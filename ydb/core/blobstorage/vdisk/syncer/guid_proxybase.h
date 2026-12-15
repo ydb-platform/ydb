@@ -79,13 +79,28 @@ namespace NKikimr {
             }
 
             TVDiskID fromVDisk = VDiskIDFromVDiskID(record.GetVDiskID());
-            if (!SelfVDiskId.SameGroupAndGeneration(fromVDisk)) {
+            if (!SelfVDiskId.SameGroupAndGeneration(fromVDisk) || !TargetVDiskId.SameDisk(fromVDisk)) {
                 // In case of race, we retry. The idea is either target VDisk restarts in the correct
-                // blobstorage group, or we restart or reconfigure with correct blobstorage group settings
+                // blobstorage group, or we restart or reconfigure with correct blobstorage group settings.
+                // A reply from a different disk of the same group/generation is also rejected here:
+                // its guid must not be attributed to the target disk.
                 YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::BS_SYNCER, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidProxyBase::Handle(TEvVSyncGuidResult): RACE: msg# %s", ev->Get()->ToString().data()));
 
                 Become(&TThis::StateSleep, ctx, RetryPeriod, new TEvents::TEvWakeup());
                 return;
+            }
+
+            if (record.HasReadInfo()) {
+                const auto &readInfo = record.GetReadInfo();
+                if (readInfo.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final && readInfo.GetGuid() == 0) {
+                    // Final state with zero eternal guid is invalid; treat the reply as a transient
+                    // error and retry instead of aborting in the TEvVDiskGuidObtained constructor
+                    YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::BS_SYNCER, VDISKP(VCtx->VDiskLogPrefix,
+                        "TVDiskGuidProxyBase::Handle(TEvVSyncGuidResult): zero guid in Final state: msg# %s",
+                        ev->Get()->ToString().data()));
+                    Become(&TThis::StateSleep, ctx, RetryPeriod, new TEvents::TEvWakeup());
+                    return;
+                }
             }
 
             Y_VERIFY_S(record.GetStatus() == NKikimrProto::OK, VCtx->VDiskLogPrefix);

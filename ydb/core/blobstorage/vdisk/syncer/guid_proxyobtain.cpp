@@ -28,7 +28,9 @@ namespace NKikimr {
             auto state = guidInfo.GetState();
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TObtainVDiskGuidProxy: SUCCESS; vdisk# %s guid# %" PRIu64, fromVDisk.ToString().data(), guid));
 
-            ctx.Send(NotifyId, new TEvVDiskGuidObtained(fromVDisk, guid, state));
+            // the base class has verified that the reply comes from TargetVDiskId; use the
+            // target id so the receiver attributes the guid to the disk it asked about
+            ctx.Send(NotifyId, new TEvVDiskGuidObtained(TargetVDiskId, guid, state));
 
         }
 

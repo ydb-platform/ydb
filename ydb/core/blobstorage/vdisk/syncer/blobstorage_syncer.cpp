@@ -584,11 +584,37 @@ namespace NKikimr {
             const NKikimrBlobStorage::TEvVSyncGuid &record = ev->Get()->Record;
             TVDiskID vdisk = VDiskIDFromVDiskID(record.GetSourceVDiskID());
             auto selfVDisk = GInfo->GetVDiskId(SyncerCtx->VCtx->ShortSelfVDisk);
+
+            auto replyError = [&] {
+                auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::ERROR,
+                    selfVDisk, TAppData::TimeProvider->Now(), nullptr, nullptr, ev->GetChannel());
+                ctx.Send(ev->Sender, result.release());
+            };
+
+            // the source must be a known neighbour of this group and not this disk itself,
+            // otherwise indexing Neighbors below would access out-of-range data
+            if (!selfVDisk.SameGroupAndGeneration(vdisk) || vdisk == selfVDisk ||
+                    !SyncerCtx->VCtx->Top->IsValidId(vdisk)) {
+                YDB_LOG_WARN_CTX_COMP(ctx, BS_SYNCER, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix,
+                    "%s: invalid source vdisk id; selfVDisk# %s sourceVDisk# %s", __PRETTY_FUNCTION__,
+                    selfVDisk.ToString().data(), vdisk.ToString().data()));
+                replyError();
+                return;
+            }
+
             if (record.HasInfo()) {
                 // handle WRITE request
                 auto &info = record.GetInfo();
                 auto state = info.GetState();
                 auto guid = info.GetGuid();
+                if (state == NKikimrBlobStorage::TSyncGuidInfo::Final && guid == 0) {
+                    // Final state requires a non-zero eternal guid; refuse to store an invalid one
+                    YDB_LOG_WARN_CTX_COMP(ctx, BS_SYNCER, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix,
+                        "%s: zero guid in Final state; sourceVDisk# %s", __PRETTY_FUNCTION__,
+                        vdisk.ToString().data()));
+                    replyError();
+                    return;
+                }
                 // update local
                 // FIXME: check that this CACHE works correctly. It can be a good
                 // idea to forward all this messages directly to Committer, because

@@ -3,7 +3,6 @@
 #include "lightweight_schema.h"
 
 #include <ydb/core/change_exchange/change_record.h>
-#include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -54,7 +53,6 @@ private:
         TMemoryPool& pool, TString& error) const;
 
     NJson::TJsonValue JsonBody;
-    NFormats::TJsonNumberTokens JsonNumbers;
     bool JsonParsed = false;
     TString JsonError;
     TLightweightSchema::TCPtr Schema;

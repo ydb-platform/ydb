@@ -1,10 +1,9 @@
 #include "json.h"
-#include "json_number_tokens.h"
 
 #include <contrib/libs/rapidjson/include/rapidjson/reader.h>
+#include <contrib/libs/rapidjson/include/rapidjson/stringbuffer.h>
+#include <contrib/libs/rapidjson/include/rapidjson/writer.h>
 #include <library/cpp/json/rapidjson_helpers.h>
-
-#include <util/stream/str.h>
 
 #include <limits>
 
@@ -85,106 +84,152 @@ private:
     NJson::TJsonCallbacks& Callbacks;
 };
 
-class TNumberTokenCallbacks : public TRapidJsonCallbacks {
+class TCompactWriter: public rapidjson::Writer<rapidjson::StringBuffer> {
 public:
-    TNumberTokenCallbacks(NJson::TJsonCallbacks& callbacks, const NJson::TStringBufStreamWrapper& input,
-            TJsonNumberTokens& tokens)
-        : TRapidJsonCallbacks(callbacks)
-        , Input(input)
-        , Tokens(tokens)
-    {}
+    using rapidjson::Writer<rapidjson::StringBuffer>::Writer;
 
-    bool RawNumber(const char*, rapidjson::SizeType size, bool) {
-        return Int64(Tokens.Add(Input.Tell() - size, size));
+    bool RawNumber(const char* value, rapidjson::SizeType length, bool) {
+        return RawValue(value, length, rapidjson::kNumberType);
+    }
+};
+
+class TRawValueCallbacks: public TRapidJsonCallbacks {
+public:
+    TRawValueCallbacks(TJsonParserWithRawValues& parser, const NJson::TStringBufStreamWrapper& input)
+        : TRapidJsonCallbacks(parser)
+        , Parser(parser)
+        , Input(input)
+    {
+    }
+
+    bool Null() {
+        return RawBegin ? OnRawScalar(true) : TRapidJsonCallbacks::Null();
+    }
+
+    bool Bool(bool value) {
+        return RawBegin ? OnRawScalar(false) : TRapidJsonCallbacks::Bool(value);
+    }
+
+    bool Int(int value) {
+        return RawBegin ? OnRawScalar(false) : TRapidJsonCallbacks::Int(value);
+    }
+
+    bool Uint(unsigned value) {
+        return RawBegin ? OnRawScalar(false) : TRapidJsonCallbacks::Uint(value);
+    }
+
+    bool Int64(i64 value) {
+        return RawBegin ? OnRawScalar(false) : TRapidJsonCallbacks::Int64(value);
+    }
+
+    bool Uint64(ui64 value) {
+        return RawBegin ? OnRawScalar(false) : TRapidJsonCallbacks::Uint64(value);
+    }
+
+    bool Double(double value) {
+        return RawBegin ? OnRawScalar(false) : TRapidJsonCallbacks::Double(value);
+    }
+
+    bool String(const char* value, rapidjson::SizeType length, bool copy) {
+        return RawBegin ? OnRawScalar(false) : TRapidJsonCallbacks::String(value, length, copy);
+    }
+
+    bool StartObject() {
+        if (RawBegin) {
+            ++RawDepth;
+            return true;
+        }
+
+        return TRapidJsonCallbacks::StartObject();
+    }
+
+    bool Key(const char* value, rapidjson::SizeType length, bool copy) {
+        if (RawBegin) {
+            return true;
+        }
+
+        if (!TRapidJsonCallbacks::Key(value, length, copy)) {
+            return false;
+        }
+
+        if (Parser.ShouldHandleAsRawValue(TStringBuf(value, length))) {
+            // RapidJSON has consumed the key but not the colon or whitespace.
+            RawBegin = Input.Tell();
+        }
+        return true;
+    }
+
+    bool EndObject(rapidjson::SizeType count) {
+        return RawBegin ? OnRawClose() : TRapidJsonCallbacks::EndObject(count);
+    }
+
+    bool StartArray() {
+        if (RawBegin) {
+            ++RawDepth;
+            return true;
+        }
+
+        return TRapidJsonCallbacks::StartArray();
+    }
+
+    bool EndArray(rapidjson::SizeType count) {
+        return RawBegin ? OnRawClose() : TRapidJsonCallbacks::EndArray(count);
     }
 
 private:
+    bool OnRawScalar(bool isNull) {
+        return RawDepth ? true : OnRawEnd(isNull);
+    }
+
+    bool OnRawClose() {
+        return --RawDepth ? true : OnRawEnd(false);
+    }
+
+    bool OnRawEnd(bool isNull) {
+        const auto text = Input.Data.SubStr(*RawBegin, Input.Tell() - *RawBegin);
+        RawBegin.reset();
+        if (isNull) {
+            return Parser.OnNull();
+        }
+
+        return Parser.OnString(text.Tail(text.find_first_not_of(" \t\n\r:")));
+    }
+
+    TJsonParserWithRawValues& Parser;
     const NJson::TStringBufStreamWrapper& Input;
-    TJsonNumberTokens& Tokens;
+    std::optional<size_t> RawBegin;
+    size_t RawDepth = 0;
 };
 
 } // namespace
 
-void TJsonNumberTokens::WriteDocument(NJson::TJsonWriter& writer, TStringBuf body) {
-    NJson::TStringBufStreamWrapper input(body);
-    NJson::TJsonValue tree;
-    NJson::TParserCallbacks parser(tree);
-    TJsonNumberTokens tokens;
-    TNumberTokenCallbacks callbacks(parser, input, tokens);
-    rapidjson::Reader reader;
-    constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseNumbersAsStringsFlag;
-    Y_ENSURE(reader.Parse<flags>(input, callbacks) && parser.OnEnd(), "Invalid Json column in change record");
-    tokens.Write(writer, tree, body);
-}
-
-TString CompactJsonPreservingNumbers(TStringBuf body) {
-    TStringStream out;
-    NJson::TJsonWriter writer(&out, DefaultJsonWriterConfig(), true);
-    TJsonNumberTokens::WriteDocument(writer, body);
-    writer.Flush();
-    return out.Str();
-}
-
-i64 TJsonNumberTokens::Add(size_t offset, size_t length) {
-    Tokens.push_back({offset, length});
-    return Tokens.size() - 1;
-}
-
-i64 TJsonNumberTokens::AddEndingAt(TStringBuf body, size_t end) {
-    // The full-precision reader has just consumed a valid number. Its typed
-    // callbacks expose the end position but do not pass the token length.
-    size_t begin = end;
-    while (begin && TStringBuf("-+.0123456789eE").Contains(body[begin - 1])) {
-        --begin;
-    }
-    return Add(begin, end - begin);
-}
-
-void TJsonNumberTokens::Write(NJson::TJsonWriter& writer, const NJson::TJsonValue& node, TStringBuf body) const {
-    switch (node.GetType()) {
-    case NJson::JSON_INTEGER: {
-        const auto& span = Tokens.at(node.GetInteger());
-        writer.UnsafeWrite(body.SubStr(span.Offset, span.Length));
-        break;
-    }
-    case NJson::JSON_MAP:
-        writer.OpenMap();
-        for (const auto& [key, value] : node.GetMap()) {
-            writer.WriteKey(key);
-            Write(writer, value, body);
-        }
-        writer.CloseMap();
-        break;
-    case NJson::JSON_ARRAY:
-        writer.OpenArray();
-        for (const auto& value : node.GetArray()) {
-            Write(writer, value, body);
-        }
-        writer.CloseArray();
-        break;
-    default:
-        writer.Write(node);
-    }
-}
-
-TString TJsonNumberTokens::Serialize(const NJson::TJsonValue& node, TStringBuf body) const {
-    TStringStream out;
-    NJson::TJsonWriter writer(&out, DefaultJsonWriterConfig(), true);
-    Write(writer, node, body);
-    writer.Flush();
-    return out.Str();
-}
-
 bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser) {
     NJson::TStringBufStreamWrapper input(body);
-    return ReadJsonWithFullPrecision(input, parser);
-}
-
-bool ReadJsonWithFullPrecision(NJson::TStringBufStreamWrapper& input, NJson::TJsonCallbacks& parser) {
     TRapidJsonCallbacks callbacks(parser);
     rapidjson::Reader reader;
     constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseFullPrecisionFlag;
     return reader.Parse<flags>(input, callbacks) && parser.OnEnd();
+}
+
+bool ReadJsonWithRawValues(TStringBuf body, TJsonParserWithRawValues& parser) {
+    NJson::TStringBufStreamWrapper input(body);
+    TRawValueCallbacks callbacks(parser, input);
+    rapidjson::Reader reader;
+    constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseFullPrecisionFlag;
+    return reader.Parse<flags>(input, callbacks) && parser.OnEnd();
+}
+
+std::optional<TString> CompactRawJsonString(TStringBuf json) {
+    NJson::TStringBufStreamWrapper input(json);
+    rapidjson::StringBuffer output;
+    TCompactWriter writer(output);
+    rapidjson::Reader reader;
+    constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseNumbersAsStringsFlag;
+    if (!reader.Parse<flags>(input, writer)) {
+        return std::nullopt;
+    }
+
+    return TString(output.GetString(), output.GetSize());
 }
 
 NJson::TJsonWriterConfig DefaultJsonWriterConfig() {

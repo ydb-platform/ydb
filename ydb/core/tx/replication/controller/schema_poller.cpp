@@ -534,6 +534,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         const ui64 tag = ev->Get()->Tag;
+        if (tag == DestinationsTimeoutTag) {
+            if (std::exchange(DescribingDestinations, false)) {
+                YDB_LOG_INFO("Legacy destination describe timed out", {"roundId", RoundId});
+                MaybeDone();
+            }
+            return;
+        }
         const ui64 id = tag >> 1;
         if (tag & 1) {
             auto it = Waiting.find(id);
@@ -591,13 +598,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
             entry.SyncVersion = true;
         }
-        DescribingDestinations = true;
+        DescribingDestinations = DestinationsDescribed = true;
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(DestinationsTimeoutTag));
     }
 
     // An entry that cannot be described stays unknown: its adoption waits for a round that can.
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        DescribingDestinations = false;
+        if (!std::exchange(DescribingDestinations, false)) {
+            return;
+        }
         for (const auto& entry : ev->Get()->Request->ResultSet) {
             if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok
                 || entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindTable)
@@ -608,9 +618,6 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             for (const auto& index : entry.Indexes) {
                 indexes.push_back(index.GetName());
             }
-        }
-        if (FailedError) {
-            return MaybeReportFailure();
         }
         MaybeDone();
     }
@@ -630,6 +637,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (Inflight) {
                 return;
             }
+        }
+        if (Request.LegacyDstPaths && !DestinationsDescribed) {
+            // After the source walk: a stream Ready by now was Ready before its describe.
+            return DescribeLegacyDestinations();
         }
         if (VanishedObjects) {
             // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
@@ -676,7 +687,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     }
 
     void MaybeReportFailure() {
-        if (!Inflight.empty() || DescribingDestinations) {
+        if (!Inflight.empty()) {
             return;
         }
         auto result = MakeHolder<TResult>(ReplicationId, RoundId, *FailedError);
@@ -715,9 +726,6 @@ public:
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         Become(&TThis::StateWork);
-        if (Request.LegacyDstPaths) {
-            DescribeLegacyDestinations();
-        }
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");
         }
@@ -782,7 +790,9 @@ private:
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
     bool RootNotDirectory = false;
+    static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1
     bool DescribingDestinations = false;
+    bool DestinationsDescribed = false;
     THashMap<TString, TVector<TString>> DstIndexes; // legacy destinations by canonical path
     THolder<TResult> Result;
 

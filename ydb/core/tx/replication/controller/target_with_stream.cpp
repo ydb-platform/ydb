@@ -360,7 +360,7 @@ bool TTargetWithStream::AwaitsCatalog(TReplication& replication) const {
     }
     auto& state = replication.GetSchemaSync();
     const auto* object = state.FindByTargetId(GetId());
-    return !state.InitialRoundDone || (object && !object->SrcIdentity);
+    return object ? !object->SrcIdentity : !state.Unadoptable.contains(GetId());
 }
 
 void TTargetWithStream::Shutdown(const TActorContext& ctx) {

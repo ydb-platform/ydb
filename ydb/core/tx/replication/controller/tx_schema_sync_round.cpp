@@ -255,6 +255,31 @@ private:
 
     // Every target made with a catalog has a row, so an unlinked one was made before it (rolling upgrade).
     std::optional<THashMap<TString, TVector<TReplication::ITarget*>>> LegacyTargets; // by canonical dst path
+    THashSet<ui64> AdoptionDeferred;
+
+    // Unlinked targets this walk did not defer cannot be adopted: their probe and held worker errors go on.
+    void ClassifyUnlinked(NIceDb::TNiceDb& db, TSchemaSyncState& state, const THashMap<TString, const TSeenObject*>& seenByPath,
+            ui64 roundId, const TActorContext& ctx)
+    {
+        THashSet<ui64> linked;
+        for (const auto& [_, object] : state.Objects) {
+            linked.insert(object.TargetId);
+        }
+        state.Unadoptable.clear();
+        for (auto* target : Replication->GetTargets()) {
+            if (target->GetKind() == TReplication::ETargetKind::IndexTable || linked.contains(target->GetId())
+                || AdoptionDeferred.contains(target->GetId()))
+            {
+                continue;
+            }
+            const auto* seen = seenByPath.Value(CanonizePath(target->GetSrcPath()), nullptr);
+            if (seen && !seen->Finished) {
+                continue;
+            }
+            state.Unadoptable.insert(target->GetId());
+            FailHeldTargets(db, TSchemaObject{.TargetId = target->GetId()}, roundId, ctx);
+        }
+    }
 
     TVector<TReplication::ITarget*>& LegacyTargetsAt(const TString& dstPath) {
         if (!LegacyTargets) {
@@ -289,11 +314,13 @@ private:
             return true;
         }
         if (!seen.Targets || (row.Kind == TReplication::ETargetKind::Table && !seen.DstIndexes)) {
+            AdoptionDeferred.insert(target->GetId());
             return true; // not described: wait for a round that does
         }
         const bool streamSeen = IsIn(seen.Streams, target->GetStreamName());
         const bool streamReady = target->GetStreamState() == TReplication::EStreamState::Ready;
         if (streamReady && !streamSeen && !Ev->Get()->LegacyReadyStreams.contains(target->GetId())) {
+            AdoptionDeferred.insert(target->GetId());
             return true; // Ready after the describe: a pending row makes the next walk confirm it
         }
         legacy.clear();
@@ -473,6 +500,8 @@ private:
             TryJoin(db, state, row, seen, ctx);
             PersistSchemaObject(db, rid, row);
         }
+
+        ClassifyUnlinked(db, state, seenByPath, result.RoundId, ctx);
     }
 
 }; // TTxSchemaSyncRoundResult
@@ -485,6 +514,17 @@ TSchemaObject* TController::FindSchemaObject(TReplication& replication, const TR
         ? replication.FindBaseTableTarget(target)
         : &target;
     return table ? replication.GetSchemaSync().FindByTargetId(table->GetId()) : nullptr;
+}
+
+bool TController::AwaitsAdoption(TReplication& replication, const TReplication::ITarget& target) const {
+    if (!IsSchemaSync(replication.GetConfig())) {
+        return false;
+    }
+    const auto* table = target.GetKind() == TReplication::ETargetKind::IndexTable
+        ? replication.FindBaseTableTarget(target)
+        : &target;
+    auto& state = replication.GetSchemaSync();
+    return table && !state.FindByTargetId(table->GetId()) && !state.Unadoptable.contains(table->GetId());
 }
 
 TVector<ui64> TController::CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const {

@@ -3943,7 +3943,12 @@ Y_UNIT_TEST_F(ShouldEmitSchemaChangeWhenAdvancedAndNewSourcesSendItInOneBatch, T
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
 
     // then
-    WaitProxyResponse({.Cookie = 4, .SeqNo = 2});
+    auto response = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(TDuration::Seconds(5));
+    UNIT_ASSERT_C(response, "schema change at step 200 was not written to the log, both writes still wait for it");
+    UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4);
+    const auto& result = response->Response->GetPartitionResponse();
+    UNIT_ASSERT_VALUES_EQUAL(result.CmdWriteResultSize(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(result.GetCmdWriteResult(0).GetSeqNo(), 2);
     WaitProxyResponse({.Cookie = 4, .SeqNo = 1});
     UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 2);
 }

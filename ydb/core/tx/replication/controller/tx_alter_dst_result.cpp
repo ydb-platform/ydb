@@ -96,10 +96,13 @@ public:
 
             const auto desired = Replication->GetDesiredState();
             // A failed PAUSE detach leaves the topic mirror running: the replication is not paused.
-            auto* object = desired != TReplication::EState::Done && desired != TReplication::EState::Paused
-                && Replication->GetState() != TReplication::EState::Removing
-                && !FailsReplicationOnObjectError()
-                ? Self->FindSchemaObject(*Replication, *target) : nullptr;
+            const bool replicationEnding = desired == TReplication::EState::Done
+                || desired == TReplication::EState::Paused
+                || Replication->GetState() == TReplication::EState::Removing;
+            TSchemaObject* object = nullptr;
+            if (!replicationEnding && !FailsReplicationOnObjectError()) {
+                object = Self->FindSchemaObject(*Replication, *target);
+            }
             if (object) {
                 // Only this object fails: schema-sync rounds go on.
                 object->Issue = target->GetIssue();

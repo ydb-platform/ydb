@@ -774,7 +774,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
     Y_UNIT_TEST(DescribeTimeoutFailsRoundUnderStrictPolicy) {
         TFixture f;
-        f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+        f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
         f.State->Dirs["/Root/app"] = {Entry("a", EType::Table, 1, 5), Entry("slow", EType::Table, 1, 7)};
         for (const auto* name : {"a", "slow"}) {
             f.State->Tables[TString("/Root/app/") + name] = TableProto(false);
@@ -790,7 +791,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
     Y_UNIT_TEST(ExhaustedDescribeRetriesFailRoundUnderStrictPolicy) {
         for (const bool topic : {false, true}) {
             TFixture f;
-            f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+            f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
             if (topic) {
                 f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
                 f.State->Topics["/Root/app/topic"] = TopicProto(1);

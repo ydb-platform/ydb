@@ -2386,6 +2386,98 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
 
+    // A flushed record is not erased while a read holds its PBuffer lock.
+    // The lock is released after the last cleanup, and nothing else happens
+    // in the vchunk. The record must still be erased.
+    Y_UNIT_TEST_F(ShouldEraseRecordAfterPBufferLockIsReleased, TBaseFixture)
+    {
+        Init();
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            3,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        const auto executor = DirectBlockGroup->GetExecutor();
+        DrainExecutor(executor);
+
+        const auto key = MakeKey(100);
+        RunOnExecutor(
+            executor,
+            [&]() -> bool
+            {
+                auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
+                const auto range = TBlockRange16::WithLength(10, 10);
+                const auto hosts = THostMask::MakeAll(3);
+                dirtyMap.RegisterInflightWrite(key, range);
+                dirtyMap.WriteFinished(
+                    key,
+                    range,
+                    MakeAnsweredHosts(hosts, hosts));
+
+                dirtyMap.LockPBuffer(key);
+                const auto flushHints = dirtyMap.MakeFlushHint(1);
+                for (const auto& [route, hint]: flushHints.GetAllHints()) {
+                    dirtyMap.FlushFinished(
+                        route,
+                        MakePBufferKeys(hint.Segments),
+                        {});
+                }
+                UNIT_ASSERT(!dirtyMap.NeedErase());
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+
+        // The last cleanup runs while the record is locked.
+        for (int i = 0; i < 4; ++i) {
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            ReplyUpdateDirtyMapStateRequests();
+            DrainExecutor(executor);
+        }
+        UNIT_ASSERT(!WaitEraseRequests(1, TDuration::MilliSeconds(100)));
+
+        RunOnExecutor(
+            executor,
+            [&]() -> bool
+            {
+                AccessBlocksDirtyMap(*vchunk).UnlockPBuffer(key);
+                UNIT_ASSERT(IsMaintenanceArmed(*vchunk));
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+
+        for (int i = 0; i < 4; ++i) {
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            ReplyUpdateDirtyMapStateRequests();
+            DrainExecutor(executor);
+        }
+        UNIT_ASSERT(WaitEraseRequests(1, TDuration::Seconds(1)));
+
+        for (int i = 0; i < 10; ++i) {
+            {
+                auto guard = TGuard(PromisesGuard);
+                if (ErasePromises.empty()) {
+                    break;
+                }
+            }
+            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+            DrainExecutor(executor);
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            ReplyUpdateDirtyMapStateRequests();
+            DrainExecutor(executor);
+        }
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+    }
+
     // Fewer records than a batch are restored from the PBuffers, and nothing
     // else happens in the vchunk. The records must still be flushed.
     Y_UNIT_TEST_F(ShouldFlushRestoredRecordsWithoutClientIo, TBaseFixture)

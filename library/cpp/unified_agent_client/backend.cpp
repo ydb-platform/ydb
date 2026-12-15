@@ -36,7 +36,7 @@ namespace NUnifiedAgent {
             const TString PriorityKey;
         };
 
-        class TClientSessionAdapter: public ILogBackendWithFallback {
+        class TClientSessionAdapter: public IDeferredLogBackend {
         public:
             explicit TClientSessionAdapter(const TClientSessionPtr& session, THolder<IRecordConverter> recordConverter)
                 : Session(session)
@@ -48,9 +48,9 @@ namespace NUnifiedAgent {
                 Session->Send(RecordConverter->Convert(rec));
             }
 
-            void WriteDataWithFallback(const TLogRecord& record, const TLogRecord& fallback) override {
-                auto message = RecordConverter->Convert(record);
-                message.FallbackPayload = RecordConverter->Convert(fallback).Payload;
+            void WriteDeferred(ELogPriority priority, TDeferredPayload payload) override {
+                auto message = RecordConverter->Convert(TLogRecord(priority, "", 0));
+                message.DeferredPayload = std::make_shared<TDeferredPayload>(std::move(payload));
                 Session->Send(std::move(message));
             }
 

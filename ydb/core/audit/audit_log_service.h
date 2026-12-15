@@ -5,6 +5,7 @@
 #include <ydb/library/actors/core/actorid.h>
 #include <ydb/core/protos/config.pb.h>
 
+#include <functional>
 #include <memory>
 
 class TLogBackend;
@@ -21,15 +22,14 @@ inline NActors::TActorId MakeAuditServiceID() {
 
 using TAuditLogBackends = TMap<NKikimrConfig::TAuditConfig::EFormat, TVector<THolder<TLogBackend>>>;
 
-// Only bounded destinations need a compact alternative. The transport decides
-// whether the primary record fits after the receiver advertises its limit.
+// The transport owns the encoder and may have to format a queued record
+// after the audit writer has been destroyed.
 class ILimitedAuditLogBackend {
 public:
     virtual ~ILimitedAuditLogBackend() = default;
     virtual size_t MaxRecordBytes() const = 0;
-    virtual size_t FallbackRecordBytes() const = 0;
-    virtual TString Prepare(TString line) const = 0;
-    virtual void WritePrepared(TStringBuf primary, TStringBuf fallback) = 0;
+    virtual std::function<TString(TString)> MakePayloadEncoder() const = 0;
+    virtual void WriteDeferred(size_t size, std::function<TString(size_t)> format) = 0;
 };
 
 std::unique_ptr<NActors::IActor> CreateAuditWriter(TAuditLogBackends&& logBackends);

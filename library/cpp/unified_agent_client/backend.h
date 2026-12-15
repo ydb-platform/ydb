@@ -15,9 +15,9 @@ namespace NUnifiedAgent {
 
     THolder<IRecordConverter> MakeDefaultRecordConverter(bool stripTrailingNewLine = true);
 
-    class ILogBackendWithFallback : public TLogBackend {
+    class IDeferredLogBackend : public TLogBackend {
     public:
-        virtual void WriteDataWithFallback(const TLogRecord& record, const TLogRecord& fallback) = 0;
+        virtual void WriteDeferred(ELogPriority priority, TDeferredPayload payload) = 0;
     };
 
     THolder<TLogBackend> AsLogBackend(const TClientSessionPtr& session, bool stripTrailingNewLine = true);

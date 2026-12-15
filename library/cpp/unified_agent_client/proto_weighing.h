@@ -121,6 +121,7 @@ namespace NUnifiedAgent::NPW {
         explicit TStringField(const TFieldLink& link);
 
         void SetValue(const TString& value);
+        void SetValueSize(size_t size);
 
     private:
         TFieldLink Link;

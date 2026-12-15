@@ -4,55 +4,41 @@
 #include <ydb/core/audit/audit_log_service.h>
 #include <ydb/core/base/counters.h>
 
-#include <library/cpp/unified_agent_client/proto/unified_agent.pb.h>
-#include <google/protobuf/io/coded_stream.h>
-
 #include <util/system/mutex.h>
 
-#include <optional>
+#include <memory>
 
 namespace NKikimr {
 
-struct TAuditPayloadLimits {
-    size_t Raw = Max<size_t>();
-    size_t WithFraming = Max<size_t>();
-};
-
 class TAuditLogBackend final : public TLogBackend, public NAudit::ILimitedAuditLogBackend {
 public:
-    TAuditLogBackend(const TString& jsonEnvelope, THolder<TLogBackend> logBackend, TAuditPayloadLimits limits = {})
-        : LogBackend(std::move(logBackend))
-        , Limits(limits)
+    TAuditLogBackend(const TString& jsonEnvelope, THolder<TLogBackend> logBackend, size_t limit = Max<size_t>())
+        : JsonEnvelope(jsonEnvelope ? std::make_shared<TJsonEnvelope>(jsonEnvelope) : nullptr)
+        , LogBackend(std::move(logBackend))
+        , Agent(dynamic_cast<NUnifiedAgent::IDeferredLogBackend*>(LogBackend.Get()))
+        , Limit(Agent && (!JsonEnvelope || JsonEnvelope->HasMessagePlaceholder()) ? limit : Max<size_t>())
     {
-        if (jsonEnvelope) {
-            JsonEnvelope.emplace(jsonEnvelope);
-        }
     }
 
     size_t MaxRecordBytes() const override {
-        return Limits.Raw;
+        return Limit;
     }
 
-    size_t FallbackRecordBytes() const override {
-        return Limits.WithFraming;
-    }
-
-    TString Prepare(TString line) const override {
-        if (JsonEnvelope) {
-            return JsonEnvelope->ApplyJsonEnvelope(line);
-        }
-        return line;
-    }
-
-    void WritePrepared(TStringBuf primary, TStringBuf fallback) override {
-        const TLogRecord record(ELogPriority::TLOG_INFO, primary.data(), primary.size());
-        if (fallback) {
-            if (auto* agent = dynamic_cast<NUnifiedAgent::ILogBackendWithFallback*>(LogBackend.Get())) {
-                agent->WriteDataWithFallback(record, TLogRecord(record.Priority, fallback.data(), fallback.size()));
-                return;
+    std::function<TString(TString)> MakePayloadEncoder() const override {
+        return [envelope = JsonEnvelope](TString line) {
+            if (envelope) {
+                line = envelope->ApplyJsonEnvelope(line);
             }
-        }
-        LogBackend->WriteData(record);
+            // Same convention as the default Unified Agent record converter.
+            if (line.EndsWith('\n')) {
+                line.pop_back();
+            }
+            return line;
+        };
+    }
+
+    void WriteDeferred(size_t size, std::function<TString(size_t)> format) override {
+        Agent->WriteDeferred(ELogPriority::TLOG_INFO, {size, std::move(format)});
     }
 
     void WriteData(const TLogRecord& rec) override {
@@ -99,9 +85,10 @@ public:
     }
 
 private:
-    std::optional<TJsonEnvelope> JsonEnvelope;
+    const std::shared_ptr<const TJsonEnvelope> JsonEnvelope;
     const THolder<TLogBackend> LogBackend;
-    const TAuditPayloadLimits Limits;
+    NUnifiedAgent::IDeferredLogBackend* const Agent;
+    const size_t Limit;
 };
 
 TAutoPtr<TLogBackend> CreateLogBackendWithUnifiedAgent(
@@ -207,38 +194,21 @@ static const NKikimrConfig::TUAClientConfig& GetAuditUAClientConfig(const NKikim
     return uaBackend.HasUAClientConfig() ? uaBackend.GetUAClientConfig() : appConfig.GetLogConfig().GetUAClientConfig();
 }
 
-static TAuditPayloadLimits AuditPayloadLimits(const NKikimrConfig::TUAClientConfig& config) {
+static size_t AuditPayloadLimit(const NKikimrConfig::TUAClientConfig& config) {
     const size_t grpcLimit = config.HasGrpcMaxMessageSize()
         ? config.GetGrpcMaxMessageSize() : NUnifiedAgent::TClientParameters::DefaultGrpcMaxMessageSize;
     const auto empty = NUnifiedAgent::MakeDefaultRecordConverter()->Convert(TLogRecord(ELogPriority::TLOG_INFO, "", 0));
 
-    // The raw limit selects the primary record. Reserve worst-case protobuf
-    // framing only for a fallback, which the UA client may need after handshake.
-    NUnifiedAgentProto::Request request;
-    auto* batch = request.MutableDataBatch();
-    batch->AddSeqNo(Max<ui64>());
-    batch->AddTimestamp(Max<ui64>());
-    batch->AddPayload("");
-    for (const auto& [key, value] : *empty.Meta) {
-        auto* item = batch->AddMeta();
-        item->SetKey(key);
-        item->AddValue(value);
-    }
-    // Both payload and data_batch have one-byte lengths in the empty request.
-    const auto lengthBytes = google::protobuf::io::CodedOutputStream::VarintSize64(grpcLimit);
-    const size_t wireOverhead = request.ByteSizeLong() + 2 * (lengthBytes - 1);
+    // The session checks the serialized request separately after the handshake.
     const size_t rawOverhead = NUnifiedAgent::SizeOf(empty);
     const size_t rawLimit = Min<size_t>(grpcLimit, config.GetMaxInflightBytes());
-    return {
-        .Raw = rawLimit > rawOverhead ? rawLimit - rawOverhead : 0,
-        .WithFraming = grpcLimit > wireOverhead ? grpcLimit - wireOverhead : 0,
-    };
+    return rawLimit > rawOverhead ? rawLimit - rawOverhead : 0;
 }
 
 THolder<TLogBackend> TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
         THolder<TLogBackend> backend, const NKikimrConfig::TAppConfig& appConfig) {
     return MakeHolder<TAuditLogBackend>(appConfig.GetAuditConfig().GetUnifiedAgentBackend().GetLogJsonEnvelope(),
-        std::move(backend), AuditPayloadLimits(GetAuditUAClientConfig(appConfig)));
+        std::move(backend), AuditPayloadLimit(GetAuditUAClientConfig(appConfig)));
 }
 
 TAutoPtr<TLogBackend> CreateAuditLogUnifiedAgentBackend(

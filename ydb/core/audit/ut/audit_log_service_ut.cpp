@@ -59,11 +59,10 @@ private:
 using TLogQueue = TWaitableQueue<TString>;
 using TLogQueuePtr = std::shared_ptr<TWaitableQueue<TString>>;
 
-class TTestLogBackend : public NUnifiedAgent::ILogBackendWithFallback {
+class TTestLogBackend : public TLogBackend {
 public:
-    TTestLogBackend(TLogQueuePtr queue, TLogQueuePtr fallback = nullptr)
+    explicit TTestLogBackend(TLogQueuePtr queue)
         : Queue(std::move(queue))
-        , Fallback(std::move(fallback))
     {
     }
 
@@ -71,19 +70,24 @@ public:
         Queue->Push(TString(rec.Data, rec.Len));
     }
 
-    void WriteDataWithFallback(const TLogRecord& record, const TLogRecord& fallback) override {
-        if (Fallback) {
-            Fallback->Push(TString(fallback.Data, fallback.Len));
-        }
-        WriteData(record);
-    }
-
     void ReopenLog() override {
     }
 
 private:
     TLogQueuePtr Queue;
-    TLogQueuePtr Fallback;
+};
+
+class TTestAgentSession : public NUnifiedAgent::IClientSession {
+public:
+    void Send(NUnifiedAgent::TClientMessage&& message) override {
+        Messages.Push(message);
+    }
+
+    NThreading::TFuture<void> CloseAsync(TInstant) override {
+        return NThreading::MakeFuture();
+    }
+
+    TWaitableQueue<NUnifiedAgent::TClientMessage> Messages;
 };
 
 class TExceptionLogBackend : public TLogBackend {
@@ -127,9 +131,10 @@ public:
 
     TTestAuditLogService(NKikimrConfig::TAuditConfig::EFormat format, const NKikimrConfig::TAppConfig& config,
             TLogQueuePtr file = nullptr) {
+        Agent = MakeIntrusive<TTestAgentSession>();
         TAuditLogBackends backends;
         backends[format].push_back(TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
-            MakeHolder<TTestLogBackend>(LogQueue, FallbackQueue), config));
+            NUnifiedAgent::AsLogBackend(Agent), config));
         if (file) {
             backends[format].emplace_back(new TTestLogBackend(file));
         }
@@ -147,12 +152,25 @@ public:
         return backends;
     }
 
-    TString WaitAgentFallback() {
-        return FallbackQueue->Pop();
+    TString FormatAgentPayload(size_t limit) const {
+        UNIT_ASSERT(LastPayload);
+        auto line = LastPayload->Format(limit);
+        UNIT_ASSERT(line);
+        UNIT_ASSERT_LE(line.size(), limit);
+        return line + "\n";
     }
 
     TString SendAuditLog(TAuditLogParts&& parts) { // Send log and wait for result
         NAudit::SendAuditLog(Runtime.SingleSys(), std::move(parts));
+        if (Agent) {
+            const auto message = Agent->Messages.Pop();
+            UNIT_ASSERT(message.Payload.empty());
+            LastPayload = message.DeferredPayload;
+            UNIT_ASSERT(LastPayload);
+            const auto line = FormatAgentPayload(LastPayload->Size);
+            UNIT_ASSERT_VALUES_EQUAL(line.size() - 1, LastPayload->Size);
+            return line;
+        }
         return WaitAuditLog();
     }
 
@@ -168,7 +186,8 @@ public:
 
 private:
     TLogQueuePtr LogQueue = std::make_shared<TLogQueue>();
-    TLogQueuePtr FallbackQueue = std::make_shared<TLogQueue>();
+    TIntrusivePtr<TTestAgentSession> Agent;
+    std::shared_ptr<const NUnifiedAgent::TDeferredPayload> LastPayload;
     TTestAuditLogActorSystem Runtime;
 };
 
@@ -251,7 +270,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(result, "operation=LOGIN, status=ERROR,");
         UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user="Doe\u002C )");
         UNIT_ASSERT_STRING_CONTAINS(result, R"(reason="Cannot find user 'Doe\u002C )");
-        UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=login_user reason");
+        UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=reason login_user");
     }
 
     static NUnifiedAgent::TClientMessage AgentMessage(const TString& line) {
@@ -274,6 +293,14 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         return request.ByteSizeLong();
     }
 
+    static TString FormatForReceiver(const TTestAuditLogService& test, size_t limit) {
+        const auto timestamp = Now().MicroSeconds();
+        const size_t overhead = AgentRequestSize(TString(limit, 'x'), 1, timestamp) - limit;
+        const auto result = test.FormatAgentPayload(limit - overhead);
+        UNIT_ASSERT_LE(AgentRequestSize(result, 1, timestamp), limit);
+        return result;
+    }
+
     Y_UNIT_TEST(LoggingFailedLoginFitsSingleAgentRequest) {
         NKikimrConfig::TAppConfig config;
         config.MutableAuditConfig()->MutableUnifiedAgentBackend()->MutableUAClientConfig()->SetGrpcMaxMessageSize(1024);
@@ -288,14 +315,63 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         });
         const auto full = file->Pop();
         UNIT_ASSERT_VALUES_EQUAL(primary, full);
-        const auto line = test.WaitAgentFallback();
         const auto timestamp = Now().MicroSeconds();
+        const auto line = FormatForReceiver(test, 1030);
         UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(full)), 1024);
         UNIT_ASSERT_GT(AgentRequestSize(full, 1, timestamp), 1030);
         UNIT_ASSERT_LE(AgentRequestSize(line, 1, timestamp), 1030);
-        UNIT_ASSERT_LE(AgentRequestSize(line), 1024);
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(line)), 1024);
         UNIT_ASSERT_STRING_CONTAINS(line, R"("status":"ERROR")");
-        UNIT_ASSERT_STRING_CONTAINS(line, R"("truncated_fields":"login_user")");
+        UNIT_ASSERT_STRING_CONTAINS(line, R"("truncated_fields":"reason")");
+        UNIT_ASSERT_STRING_CONTAINS(line, name);
+    }
+
+    Y_UNIT_TEST(LoggingLoginPreservesAttemptedName) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableLogConfig()->MutableUAClientConfig()->SetGrpcMaxMessageSize(432);
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, config);
+        const TString name(80, 'a');
+        const auto result = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "127.0.0.1"},
+            {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"detailed_status", "UNAUTHORIZED"}, {"reason", "Cannot find user '" + name + "'"},
+            {"database", "/Root"}, {"login_user", name},
+        });
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), 432);
+        UNIT_ASSERT_STRING_CONTAINS(result, R"("login_user":")" + name + "\"");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"("truncated_fields":"reason")");
+    }
+
+    Y_UNIT_TEST(LoggingLoginRespectsSmallerReceiverLimit) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, NKikimrConfig::TAppConfig{});
+        const TString name(130919, 'a');
+        const auto primary = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "127.0.0.1"},
+            {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"detailed_status", "UNAUTHORIZED"}, {"reason", "Cannot find user '" + name + "'"},
+            {"database", "/Root"}, {"login_user", name},
+        });
+        UNIT_ASSERT_GT(AgentRequestSize(primary, 1, Now().MicroSeconds()), 256 * 1024);
+        UNIT_ASSERT(!primary.Contains("truncated_fields"));
+        const auto line = FormatForReceiver(test, 256 * 1024);
+        UNIT_ASSERT_STRING_CONTAINS(line, R"("login_user":")" + name + "\"");
+        UNIT_ASSERT_STRING_CONTAINS(line, R"("truncated_fields":"reason")");
+    }
+
+    Y_UNIT_TEST(LoggingLoginKeepsSidAtNegotiatedLimit) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableLogConfig()->MutableUAClientConfig()->SetGrpcMaxMessageSize(234);
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
+        const auto primary = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "ouruser"}, {"remote_address", "127.0.0.1"},
+            {"sanitized_token", TString(550, 'b')}, {"operation", "LOGIN"}, {"status", "SUCCESS"},
+            {"login_user_level", "admin"}, {"database", "/Root"}, {"login_user", "ouruser"},
+        });
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(primary)), 234);
+        const auto line = FormatForReceiver(test, 235);
+        UNIT_ASSERT_STRING_CONTAINS(line, "subject=ouruser,");
+        UNIT_ASSERT_STRING_CONTAINS(line, "status=SUCCESS");
+        UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=sanitized_token login_user");
     }
 
     Y_UNIT_TEST(LoggingLoginKeepsSidWhenShorterPreviewsFit) {
@@ -315,7 +391,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
 
     Y_UNIT_TEST(LoggingLoginKeepsSidWhenOnlyRemovingDuplicatesFits) {
         NKikimrConfig::TAppConfig config;
-        config.MutableAuditConfig()->MutableUnifiedAgentBackend()->MutableUAClientConfig()->SetMaxInflightBytes(290);
+        config.MutableAuditConfig()->MutableUnifiedAgentBackend()->MutableUAClientConfig()->SetMaxInflightBytes(260);
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
         const TString name = "serviceauthenticationaccount1234";
         const auto result = test.SendAuditLog({
@@ -323,7 +399,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             {"subject", name}, {"login_user", name}, {"sanitized_token", TString(256, 'b')},
             {"remote_address", "2001:db8:85a3:1234:127a:8a2e:370:7334"}, {"database", "/Root"},
         });
-        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), 290);
+        UNIT_ASSERT_VALUES_EQUAL(NUnifiedAgent::SizeOf(AgentMessage(result)), 260);
         UNIT_ASSERT_STRING_CONTAINS(result, "subject=" + name + ",");
         UNIT_ASSERT_STRING_CONTAINS(result, "database=/Root, truncated_fields=sanitized_token login_user");
     }
@@ -378,8 +454,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             {"database", "/Root"}, {"login_user", "bob"},
         });
         UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), limit);
-        const auto fallback = test.WaitAgentFallback();
-        UNIT_ASSERT_LE(AgentRequestSize(fallback, 1, Now().MicroSeconds()), limit + 1);
+        const auto compact = FormatForReceiver(test, limit + 1);
+        UNIT_ASSERT_STRING_CONTAINS(compact, "login_user=bob");
         UNIT_ASSERT_LE(AgentRequestSize(result), 512);
         NJson::TJsonValue envelope;
         if (WithEnvelope) {
@@ -436,12 +512,43 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             {"subject", "{none}"}, {"login_user", TString(300, '\\')}, {"reason", "Access denied"},
         });
         UNIT_ASSERT_LE(AgentRequestSize(file->Pop()), 512);
-        UNIT_ASSERT_LE(AgentRequestSize(result), 512);
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), 512);
+        const auto received = FormatForReceiver(test, 512);
         NJson::TJsonValue envelope;
-        UNIT_ASSERT(NJson::ReadJsonTree(result, &envelope));
+        UNIT_ASSERT(NJson::ReadJsonTree(received, &envelope));
         const auto& line = envelope["message"].GetStringSafe();
         UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR, reason=Access denied");
         UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=login_user");
+    }
+
+    Y_UNIT_TEST_TWIN(LoggingLoginDoesNotQueueUnusedFields, ConstantEnvelope) {
+        NKikimrConfig::TAppConfig config;
+        auto* ua = config.MutableAuditConfig()->MutableUnifiedAgentBackend();
+        if (ConstantEnvelope) {
+            ua->SetLogJsonEnvelope("{}");
+        } else {
+            ua->MutableUAClientConfig()->SetGrpcMaxMessageSize(64);
+        }
+        auto agent = MakeIntrusive<TTestAgentSession>();
+        TAuditLogBackends backends;
+        backends[NKikimrConfig::TAuditConfig::JSON].push_back(TLogBackendBuildHelper::WrapAuditLogUnifiedAgentBackend(
+            NUnifiedAgent::AsLogBackend(agent), config));
+        TTestAuditLogActorSystem runtime;
+        runtime.Init(std::move(backends));
+        NAudit::SendAuditLog(runtime.SingleSys(), {
+            {"component", "grpc-login"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"subject", "{none}"}, {"login_user", TString(100000, 'a')}, {"reason", "Access denied"},
+        });
+        const auto message = agent->Messages.Pop();
+        if (ConstantEnvelope) {
+            UNIT_ASSERT_VALUES_EQUAL(message.Payload, "{}");
+            UNIT_ASSERT(!message.DeferredPayload);
+        } else {
+            UNIT_ASSERT(message.Payload.empty());
+            UNIT_ASSERT(message.DeferredPayload);
+            UNIT_ASSERT(!message.DeferredPayload->Format);
+            UNIT_ASSERT_GE(message.DeferredPayload->Size, 100000);
+        }
     }
 
     Y_UNIT_TEST(LoggingLoginCountsAgentMetadataAtSizeLimit) {
@@ -467,7 +574,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), inflightLimit);
             UNIT_ASSERT_VALUES_EQUAL(result.Contains("truncated_fields"), inflightLimit < raw);
             if (grpcLimit < wire) {
-                UNIT_ASSERT_LE(AgentRequestSize(test.WaitAgentFallback()), grpcLimit);
+                UNIT_ASSERT_LE(AgentRequestSize(test.FormatAgentPayload(full.size() - 2)), grpcLimit);
             }
         }
     }
@@ -485,11 +592,19 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), limit);
             UNIT_ASSERT_STRING_CONTAINS(result, "operation=LOGIN, status=ERROR, detailed_status=UNAUTHORIZED");
             UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}, remote_address=::1");
-            UNIT_ASSERT_STRING_CONTAINS(result, "reason=bbbb, login_user=aaaa, truncated_fields=login_user reason");
+            UNIT_ASSERT_STRING_CONTAINS(result, "reason=bbbb");
+            UNIT_ASSERT_STRING_CONTAINS(result, "login_user=aaaa");
+            UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=");
             if (limit == 265) {
-                const auto fallback = test.WaitAgentFallback();
-                UNIT_ASSERT_LE(AgentRequestSize(fallback), limit);
-                UNIT_ASSERT_STRING_CONTAINS(fallback, "truncated_fields=sanitized_token login_user reason");
+                const auto received = FormatForReceiver(test, limit);
+                UNIT_ASSERT_STRING_CONTAINS(received, "reason=bbbb");
+                UNIT_ASSERT_STRING_CONTAINS(received, "login_user=aaaa");
+                // With maximum-width sequence and timestamp only seven bytes
+                // remain for the two values after accounting for the marker.
+                const auto overhead = AgentRequestSize(result) - (result.size() - 1);
+                const auto compact = test.FormatAgentPayload(limit - overhead);
+                UNIT_ASSERT_VALUES_EQUAL(AgentRequestSize(compact), limit);
+                UNIT_ASSERT_STRING_CONTAINS(compact, "reason=bbbb, login_user=aaa,");
             }
         }
     }

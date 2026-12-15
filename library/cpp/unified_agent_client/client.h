@@ -10,6 +10,9 @@
 #include <util/generic/maybe.h>
 #include <util/generic/string.h>
 
+#include <functional>
+#include <memory>
+
 namespace NUnifiedAgent {
     struct TClientParameters {
         // uri format https://github.com/grpc/grpc/blob/master/doc/naming.md
@@ -209,6 +212,17 @@ namespace NUnifiedAgent {
         TMaybe<size_t> MaxInflightBytes;
     };
 
+    // Alternative to a preformatted payload. The queue retains only the source
+    // record. Size is its unabridged encoded size, including any envelope.
+    struct TDeferredPayload {
+        size_t Size;
+        // Called on the session thread and potentially again after reconnect.
+        // An empty result means that the record cannot fit in the given budget.
+        // An absent formatter reports a record rejected at the source. In
+        // that case Size counts input bytes and nothing is added to the queue.
+        std::function<TString(size_t)> Format;
+    };
+
     // Message data to be sent to unified agent.
     struct TClientMessage {
         // Opaque message payload.
@@ -225,10 +239,8 @@ namespace NUnifiedAgent {
         // Default: time the client library has received this instance of TClientMessage.
         TMaybe<TInstant> Timestamp{};
 
-        // Optional shorter representation of the same record. Used only if the
-        // negotiated receive limit would drop this message even in an empty batch.
-        // The sender's byte limits and counters still account for the original payload.
-        TString FallbackPayload{};
+        // Mutually exclusive with Payload. Ordinary messages are sent unchanged.
+        std::shared_ptr<const TDeferredPayload> DeferredPayload{};
     };
 
     // Message size as it is accounted in byte-related metrics (ReceivedBytes, InflightBytes, etc).

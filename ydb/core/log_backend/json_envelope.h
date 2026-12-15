@@ -40,6 +40,10 @@ public:
 
     TString ApplyJsonEnvelope(const TStringBuf& message) const;
 
+    bool HasMessagePlaceholder() const {
+        return Replace.has_value();
+    }
+
 private:
     void Parse();
     bool Parse(const NJson::TJsonValue& value, std::vector<TReplace::TPathComponent>& path);

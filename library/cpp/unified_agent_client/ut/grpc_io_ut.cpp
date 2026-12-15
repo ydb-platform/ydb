@@ -24,39 +24,80 @@ namespace {
     };
 }
 
-TEST(TGrpcBatch, UseFallbackOnlyWhenASingleMessageCannotFit) {
+TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     using TSession = NUnifiedAgent::NPrivate::TClientSession;
     TSession::TPendingMessage pending{};
     auto& message = pending.Message;
-    message.Payload = TString(200, 'a');
     message.Timestamp = TInstant::MicroSeconds(123);
     message.Meta = THashMap<TString, TString>{{"key", "value"}};
-    message.FallbackPayload = "short";
+    const size_t overhead = SizeOf(message);
+    message.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
+        .Size = 200, .Format = [](size_t limit) { return TString(limit, 'a'); },
+    });
     pending.Size = SizeOf(message);
+    ASSERT_EQ(pending.Size, overhead + 200);
 
     NUnifiedAgentProto::Request batch;
     TSession::TRequestBuilder large(batch, 1024, 300);
     ASSERT_FALSE(large.TryAddMessage(pending, 1).LimitExceeded);
-    EXPECT_EQ(batch.GetDataBatch().GetPayload(0), message.Payload);
+    EXPECT_EQ(batch.GetDataBatch().GetPayload(0).size(), 200u);
     EXPECT_TRUE(large.TryAddMessage(pending, 2).LimitExceeded);
     EXPECT_EQ(batch.GetDataBatch().PayloadSize(), 1);
 
-    NUnifiedAgentProto::Request single;
-    TSession::TRequestBuilder small(single, 1024, 128);
-    ASSERT_FALSE(small.TryAddMessage(pending, 2).LimitExceeded);
-    const auto& data = single.GetDataBatch();
-    EXPECT_EQ(data.GetPayload(0), "short");
-    EXPECT_EQ(data.GetSeqNo(0), 2u);
-    EXPECT_EQ(data.GetTimestamp(0), 123u);
-    EXPECT_EQ(data.GetMeta(0).GetValue(0), "value");
-    EXPECT_EQ(small.GetSerializedRequestSize(), single.ByteSizeLong());
-    EXPECT_EQ(small.GetRequestPayloadSize(), pending.Size);
+    // Check both sides of the protobuf length boundaries and sequence numbers
+    // using different varint widths. The next payload byte must not fit.
+    for (const size_t limit : {100, 127, 128, 129, 150, 200}) {
+        for (const ui64 seqNo : {2ull, 128ull, 123456789012345ull}) {
+            NUnifiedAgentProto::Request single;
+            TSession::TRequestBuilder small(single, 1024, limit);
+            ASSERT_FALSE(small.TryAddMessage(pending, seqNo).LimitExceeded);
+            const auto& data = single.GetDataBatch();
+            EXPECT_EQ(data.GetSeqNo(0), seqNo);
+            EXPECT_EQ(data.GetTimestamp(0), 123u);
+            EXPECT_EQ(data.GetMeta(0).GetValue(0), "value");
+            EXPECT_EQ(small.GetSerializedRequestSize(), single.ByteSizeLong());
+            EXPECT_EQ(small.GetRequestPayloadSize(), pending.Size);
+            EXPECT_LE(single.ByteSizeLong(), limit);
+            single.MutableDataBatch()->MutablePayload(0)->push_back('a');
+            EXPECT_GT(single.ByteSizeLong(), limit);
+        }
+    }
 
-    message.FallbackPayload.clear();
-    NUnifiedAgentProto::Request noFallback;
-    TSession::TRequestBuilder plain(noFallback, 1024, 128);
+    // Retry after reconnect with a larger receive limit.
+    NUnifiedAgentProto::Request retry;
+    TSession::TRequestBuilder reconnected(retry, 1024, 300);
+    ASSERT_FALSE(reconnected.TryAddMessage(pending, 2).LimitExceeded);
+    EXPECT_EQ(retry.GetDataBatch().GetPayload(0).size(), 200u);
+
+    message.DeferredPayload.reset();
+    message.Payload = TString(200, 'a');
+    EXPECT_EQ(SizeOf(message), pending.Size);
+    NUnifiedAgentProto::Request plainRequest;
+    TSession::TRequestBuilder plain(plainRequest, 1024, 128);
     EXPECT_TRUE(plain.TryAddMessage(pending, 3).LimitExceeded);
-    EXPECT_EQ(noFallback.GetDataBatch().PayloadSize(), 0);
+    EXPECT_EQ(plainRequest.GetDataBatch().PayloadSize(), 0);
+}
+
+TEST(TGrpcBatch, FormattingFailureKeepsTheNextRecord) {
+    using TSession = NUnifiedAgent::NPrivate::TClientSession;
+    TSession::TPendingMessage pending{};
+    pending.Message.Timestamp = TInstant::MicroSeconds(123);
+    pending.Message.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
+        .Size = 10, .Format = [](size_t) -> TString { throw std::runtime_error("encoder failed"); },
+    });
+    pending.Size = SizeOf(pending.Message);
+    NUnifiedAgentProto::Request batch;
+    TSession::TRequestBuilder builder(batch, 1024, 1024);
+    const auto result = builder.TryAddMessage(pending, 1);
+    EXPECT_EQ(result.FormatError, "encoder failed");
+    EXPECT_EQ(batch.GetDataBatch().PayloadSize(), 0);
+    builder.ResetCounters();
+    pending.Message.DeferredPayload.reset();
+    pending.Message.Payload = "next";
+    pending.Size = SizeOf(pending.Message);
+    ASSERT_FALSE(builder.TryAddMessage(pending, 2).LimitExceeded);
+    EXPECT_EQ(batch.GetDataBatch().GetPayload(0), "next");
+    EXPECT_EQ(builder.GetSerializedRequestSize(), batch.ByteSizeLong());
 }
 
 class TGrpcTimerTest : public ::testing::Test {

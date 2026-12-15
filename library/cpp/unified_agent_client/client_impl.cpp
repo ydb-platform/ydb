@@ -565,6 +565,13 @@ namespace NUnifiedAgent::NPrivate {
         const size_t messageSize = SizeOf(message);
         ++Counters->ReceivedMessages;
         Counters->ReceivedBytes += messageSize;
+        if (message.DeferredPayload && (!message.Payload.empty() || !message.DeferredPayload->Format)) {
+            YLOG_ERR("payload rejected before formatting, message dropped");
+            ++Counters->DroppedMessages;
+            Counters->DroppedBytes += messageSize;
+            ++Counters->ErrorsCount;
+            return;
+        }
         if (messageSize > Client->GetParameters().GrpcMaxMessageSize) {
             YLOG_ERROR_T("message size [{}] is greater than max grpc message size [{}], message dropped",
                 messageSize, Client->GetParameters().GrpcMaxMessageSize);
@@ -807,29 +814,32 @@ namespace NUnifiedAgent::NPrivate {
         CountersInvalid = false;
     }
 
-    TClientSession::TRequestBuilder::TAddResult TClientSession::TRequestBuilder::TryAddMessage(
-            const TPendingMessage& message, size_t seqNo) {
-        const auto& original = message.Message.Payload;
-        const auto& fallback = message.Message.FallbackPayload;
-        auto result = TryAddPayload(message, seqNo, original);
-        // A full batch can be flushed and retried. Only use the shorter payload
-        // when a single record exceeds the receiver's serialized request limit.
-        if (result.LimitExceeded && !Target.GetDataBatch().SeqNoSize()
-                && !fallback.empty() && fallback.size() < original.size()) {
-            ResetCounters();
-            return TryAddPayload(message, seqNo, fallback);
+    size_t TClientSession::TRequestBuilder::SinglePayloadLimit(NPW::TStringField& payload, size_t size) {
+        // The sequence number, timestamp and metadata are already known. Vary
+        // only the byte count, including both protobuf length prefixes.
+        size_t lo = 0;
+        while (lo < size) {
+            const size_t mid = lo + (size - lo + 1) / 2;
+            payload.SetValueSize(mid);
+            if (PwTarget->ByteSizeLong() <= *SerializedRequestLimitBytes) {
+                lo = mid;
+            } else {
+                size = mid - 1;
+            }
         }
-        return result;
+        return lo;
     }
 
-    TClientSession::TRequestBuilder::TAddResult TClientSession::TRequestBuilder::TryAddPayload(
-            const TPendingMessage& message, size_t seqNo, const TString& payload) {
+    TClientSession::TRequestBuilder::TAddResult TClientSession::TRequestBuilder::TryAddMessage(
+            const TPendingMessage& message, size_t seqNo) {
         Y_ABORT_UNLESS(!CountersInvalid);
+        const auto& deferred = message.Message.DeferredPayload;
+        auto& payload = PwTarget->DataBatch.Payload.Add();
         {
             // add item to pwRequest to increase calculated size
             PwTarget->DataBatch.SeqNo.Add(seqNo);
             PwTarget->DataBatch.Timestamp.Add(message.Message.Timestamp->MicroSeconds());
-            PwTarget->DataBatch.Payload.Add().SetValue(payload);
+            payload.SetValueSize(deferred ? deferred->Size : message.Message.Payload.size());
             if (message.Message.Meta.Defined()) {
                 for (const auto &m: *message.Message.Meta) {
                     TMetaItemBuilder *metaItemBuilder = nullptr;
@@ -855,20 +865,44 @@ namespace NUnifiedAgent::NPrivate {
                 }
             }
         }
-        const auto newSerializedRequestSize = PwTarget->ByteSizeLong();
+        auto newSerializedRequestSize = PwTarget->ByteSizeLong();
         const auto newPayloadSize = RequestPayloadSize + message.Size;
-        if ((SerializedRequestLimitBytes.Defined() && newSerializedRequestSize > *SerializedRequestLimitBytes) ||
-                newPayloadSize > RequestPayloadLimitBytes) {
+        const bool exceedsWireLimit = SerializedRequestLimitBytes.Defined() && newSerializedRequestSize > *SerializedRequestLimitBytes;
+        // Flush a non-empty batch before considering a shorter representation.
+        if (newPayloadSize > RequestPayloadLimitBytes || (exceedsWireLimit && (!deferred || Target.GetDataBatch().SeqNoSize()))) {
             CountersInvalid = true;
             return {true, newPayloadSize, newSerializedRequestSize};
         }
 
+        TString formatted;
+        if (deferred) {
+            const size_t limit = exceedsWireLimit ? SinglePayloadLimit(payload, deferred->Size) : deferred->Size;
+            try {
+                formatted = deferred->Format(limit);
+            } catch (const std::exception& e) {
+                CountersInvalid = true;
+                return {true, newPayloadSize, newSerializedRequestSize, e.what()};
+            } catch (...) {
+                CountersInvalid = true;
+                return {true, newPayloadSize, newSerializedRequestSize, "unknown exception"};
+            }
+            if (!formatted && exceedsWireLimit) {
+                CountersInvalid = true;
+                return {true, newPayloadSize, newSerializedRequestSize};
+            }
+            if (!formatted || formatted.size() > limit) {
+                CountersInvalid = true;
+                return {true, newPayloadSize, newSerializedRequestSize, "invalid formatted payload size"};
+            }
+            payload.SetValue(formatted);
+            newSerializedRequestSize = PwTarget->ByteSizeLong();
+        }
         {
             // add item to the real request
             auto& batch = *Target.MutableDataBatch();
             batch.AddSeqNo(seqNo);
             batch.AddTimestamp(message.Message.Timestamp->MicroSeconds());
-            batch.AddPayload(payload);
+            batch.AddPayload(deferred ? formatted : message.Message.Payload);
             if (message.Message.Meta.Defined()) {
                 for (const auto &m: *message.Message.Meta) {
                     TMetaItemBuilder *metaItemBuilder;
@@ -914,10 +948,14 @@ namespace NUnifiedAgent::NPrivate {
             const auto addResult = requestBuilder.TryAddMessage(queueItem, *AckSeqNo + i + 1);
             const size_t serializedLimitToLog = AgentMaxReceiveMessage.Defined() ? *AgentMaxReceiveMessage : 0;
             if (addResult.LimitExceeded && target.GetDataBatch().SeqNoSize() == 0) {
-                YLOG_ERROR_T(
-                    "single serialized message is too large [{}] > [{}], dropping it",
-                    addResult.NewSerializedRequestSize,
-                    serializedLimitToLog);
+                if (addResult.FormatError) {
+                    YLOG_ERROR_T("message formatting failed [{}], dropping it", addResult.FormatError);
+                } else {
+                    YLOG_ERROR_T(
+                        "single serialized message is too large [{}] > [{}], dropping it",
+                        addResult.NewSerializedRequestSize,
+                        serializedLimitToLog);
+                }
                 queueItem.Skipped = true;
                 ++Counters->DroppedMessages;
                 Counters->DroppedBytes += queueItem.Size;
@@ -1371,6 +1409,9 @@ namespace NUnifiedAgent::NPrivate {
 namespace NUnifiedAgent {
     size_t SizeOf(const TClientMessage& message) {
         auto result = message.Payload.size() + sizeof(TInstant);
+        if (message.DeferredPayload) {
+            result += message.DeferredPayload->Size;
+        }
         if (message.Meta.Defined()) {
             for (const auto& m: *message.Meta) {
                 result += m.first.size() + m.second.size();

@@ -84,7 +84,11 @@ namespace NUnifiedAgent::NPW {
     }
 
     void TStringField::SetValue(const TString& value) {
-        Link.SetValueSize(value.empty(), value.size() + SizeOf(static_cast<ui32>(value.size())));
+        SetValueSize(value.size());
+    }
+
+    void TStringField::SetValueSize(size_t size) {
+        Link.SetValueSize(!size, size + SizeOf(static_cast<ui32>(size)));
     }
 
     template class TNumberField<ui64>;

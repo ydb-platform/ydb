@@ -215,10 +215,11 @@ namespace NUnifiedAgent::NPrivate {
                 bool LimitExceeded;
                 size_t NewRequestPayloadSize;  // == actual value, if !LimitExceeded
                 size_t NewSerializedRequestSize;  // == actual value, if !LimitExceeded
+                TString FormatError{};
             };
 
         private:
-            TAddResult TryAddPayload(const TPendingMessage& message, size_t seqNo, const TString& payload);
+            size_t SinglePayloadLimit(NPW::TStringField& payload, size_t size);
 
             struct TMetaItemBuilder {
                 size_t ItemIndex;

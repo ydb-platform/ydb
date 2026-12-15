@@ -1,6 +1,5 @@
-#include <ydb/core/driver_lib/columnshard/init/initializers.h>
-
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/driver_lib/columnshard/init/initializers.h>
 #include <ydb/core/mind/local.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/blob_cache.h>
@@ -9,10 +8,10 @@
 #include <ydb/core/tx/columnshard/flow_control_manager/flow_control_manager_service.h>
 #include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
 #include <ydb/core/tx/general_cache/usage/service.h>
+
 #include <ydb/library/actors/core/actorsystem.h>
 
 #include <library/cpp/testing/unittest/registar.h>
-
 #include <util/generic/hash_set.h>
 
 namespace NKikimr {
@@ -20,7 +19,7 @@ namespace {
 
 struct TFixture {
     static constexpr ui32 NodeId = 42;
-    TAppData AppData{1, 2, 7, 3, TMap<TString, ui32>{}, nullptr, nullptr, nullptr, nullptr};
+    TAppData AppData{ 1, 2, 7, 3, TMap<TString, ui32>{}, nullptr, nullptr, nullptr, nullptr };
     NKikimrConfig::TAppConfig Config;
     TBasicKikimrServicesMask ServicesMask;
 
@@ -30,11 +29,11 @@ struct TFixture {
     }
 
     TIntrusivePtr<IServiceInitializer> CreateInitializer() {
-        return CreateColumnShardServiceInitializer({Config, ServicesMask, NodeId, &AppData, {}});
+        return CreateColumnShardServiceInitializer({ Config, ServicesMask, NodeId, &AppData, {} });
     }
 };
 
-} // namespace
+}   // namespace
 
 Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
     Y_UNIT_TEST(RegistersColumnShardAndPreservesOtherTablets) {
@@ -87,11 +86,11 @@ Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
                 UNIT_ASSERT_VALUES_EQUAL(expectedIds.erase(id), 1);
                 UNIT_ASSERT_VALUES_EQUAL(command.PoolId, fixture.AppData.UserPoolId);
                 UNIT_ASSERT_VALUES_EQUAL(command.MailboxType,
-                                         id == NBlobCache::MakeBlobCacheServiceId() ? NActors::TMailboxType::ReadAsFilled : NActors::TMailboxType::HTSwap);
+                    id == NBlobCache::MakeBlobCacheServiceId() ? NActors::TMailboxType::ReadAsFilled : NActors::TMailboxType::HTSwap);
             }
             UNIT_ASSERT(expectedIds.empty());
         }
     }
-} // Y_UNIT_TEST_SUITE(TColumnShardInitializerTest)
+}   // Y_UNIT_TEST_SUITE(TColumnShardInitializerTest)
 
-} // namespace NKikimr
+}   // namespace NKikimr

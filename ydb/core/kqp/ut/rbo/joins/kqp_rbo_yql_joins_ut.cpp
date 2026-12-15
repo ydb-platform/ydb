@@ -1062,10 +1062,11 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         const auto plan = TString{*explain.GetStats()->GetPlan()};
         const auto simplifiedPlan = GetSimplifiedPlan(plan);
-        const auto* crossJoin = FindOperatorByStringField(simplifiedPlan, "JoinKind", "Cross");
-        UNIT_ASSERT_C(crossJoin, plan);
-        const auto filters = crossJoin->GetMapSafe().find("Filters");
-        UNIT_ASSERT_C(filters != crossJoin->GetMapSafe().end() && filters->second.IsArray(), plan);
+        // FIXME: Expect a synthetic-key LEFT JOIN until physical joins support keyless LEFT JOINs directly.
+        const auto* leftJoin = FindOperatorByStringField(simplifiedPlan, "JoinKind", "Left");
+        UNIT_ASSERT_C(leftJoin, plan);
+        const auto filters = leftJoin->GetMapSafe().find("Filters");
+        UNIT_ASSERT_C(filters != leftJoin->GetMapSafe().end() && filters->second.IsArray(), plan);
         UNIT_ASSERT_VALUES_EQUAL_C(filters->second.GetArraySafe().size(), 1, plan);
 
         auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();

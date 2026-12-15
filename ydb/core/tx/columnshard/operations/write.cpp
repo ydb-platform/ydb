@@ -78,8 +78,13 @@ void TWriteOperation::CommitOnComplete(TColumnShard& owner) const {
     }
 }
 
-void TWriteOperation::OnWriteFinish(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds,
-    const std::vector<ui64>& portionIds, const bool ephemeralFlag) {
+void TWriteOperation::PrepareImmediate() {
+    Y_ABORT_UNLESS(Status == EOperationStatus::Started);
+    Status = EOperationStatus::Prepared;
+}
+
+void TWriteOperation::PrepareAndPersist(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds,
+    const std::vector<ui64>& portionIds, std::optional<NOlap::TSnapshot> noTxCommitSnapshot) {
     Y_ABORT_UNLESS(Status == EOperationStatus::Started);
     YDB_LOG_VERIFY(insertWriteIds.size() == portionIds.size(),
         {"insertWriteIds", insertWriteIds.size()},
@@ -87,10 +92,7 @@ void TWriteOperation::OnWriteFinish(NTabletFlatExecutor::TTransactionContext& tx
     Status = EOperationStatus::Prepared;
     InsertWriteIds = insertWriteIds;
     PortionIds = portionIds;
-
-    if (ephemeralFlag) {
-        return;
-    }
+    NoTxCommitSnapshot = noTxCommitSnapshot;
 
     NIceDb::TNiceDb db(txc.DB);
     NKikimrTxColumnShard::TInternalOperationData proto;
@@ -112,6 +114,9 @@ void TWriteOperation::ToProto(NKikimrTxColumnShard::TInternalOperationData& prot
     for (auto&& portionId : PortionIds) {
         proto.AddPortionIds(portionId);
     }
+    if (NoTxCommitSnapshot) {
+        NoTxCommitSnapshot->SerializeToProto(*proto.MutableNoTxCommitSnapshot());
+    }
     proto.SetModificationType((ui32)ModificationType);
     proto.SetWritePortions(true);
     proto.SetIsBulk(IsBulk());
@@ -131,6 +136,11 @@ void TWriteOperation::FromProto(const NKikimrTxColumnShard::TInternalOperationDa
     YDB_LOG_VERIFY(PathId.InternalPathId);
     if (proto.HasSchemeShardLocalPathId()) {   //TODO remove this check in 25.3
         PathId.SchemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(proto);
+    }
+    if (proto.HasNoTxCommitSnapshot()) {
+        NoTxCommitSnapshot = NOlap::TSnapshot::Zero();
+        NoTxCommitSnapshot->DeserializeFromProto(proto.GetNoTxCommitSnapshot()).Validate();
+        Behaviour = EOperationBehaviour::NoTxWrite;
     }
     if (proto.HasModificationType()) {
         ModificationType = (NEvWrite::EModificationType)proto.GetModificationType();

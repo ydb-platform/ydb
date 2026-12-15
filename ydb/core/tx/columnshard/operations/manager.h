@@ -234,20 +234,6 @@ public:
         return GetOperationVerified(it->second);
     }
 
-    void LinkInsertWriteIdToOperationWriteId(const std::vector<TInsertWriteId>& insertions, const TOperationWriteId operationId) {
-        const auto op = GetOperationVerified(operationId);
-        YDB_LOG_VERIFY(op->GetInsertWriteIds() == insertions,
-            {"operationData", JoinSeq(", ", op->GetInsertWriteIds())},
-            {"expected", JoinSeq(", ", insertions)});
-        for (auto&& i : insertions) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
-                {"event", "add_write_id_to_operation_id"},
-                {"writeId", i},
-                {"operationId", operationId});
-            InsertWriteIdToOpWriteId.emplace(i, operationId);
-        }
-    }
-
     bool Load(NTabletFlatExecutor::TTransactionContext& txc);
     std::vector<NOlap::TPortionAddress> GetUncommittedPortionAddresses() const;
 
@@ -274,11 +260,13 @@ public:
     }
 
     void CommitTransactionOnExecute(
-        TColumnShard& owner, const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot);
+        TColumnShard& owner, ui64 txId, ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot);
     void CommitTransactionOnComplete(TColumnShard& owner, const ui64 txId, const ui64 lockId);
     void LinkTransactionOnExecute(TLockFeatures& lock, NTabletFlatExecutor::TTransactionContext& txc);
     void LinkTransactionOnComplete(const ui64 lockId, const ui64 txId);
-    void AbortTransactionOnExecute(TColumnShard& owner, const ui64 txId, const ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc);
+    void AbortTransactionOnExecute(TColumnShard& owner, ui64 txId, ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc);
+    // The caller must have already transitioned the lock to Aborting.
+    void DoAbortTransactionOnExecute(TColumnShard& owner, const ui64 txId, const ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc);
     void AbortTransactionOnComplete(TColumnShard& owner, const ui64 txId, const ui64 lockId);
 
     void BreakConflictingTxs(const TLockFeatures& lock);
@@ -316,6 +304,9 @@ public:
 
     TWriteOperation::TPtr CreateWriteOperation(const TUnifiedPathId& pathId, const ui64 lockId, const ui64 cookie,
         const std::optional<ui32> granuleShardingVersionId, const NEvWrite::EModificationType mType, const bool isBulk);
+    void PrepareAndPersistOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner,
+        const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds,
+        std::optional<NOlap::TSnapshot> noTxCommitSnapshot);
 
     TLockFeatures& GetOrCreateLock(const ui64 lockId, const ui64 generationId) {
         return LockFeatures.try_emplace(lockId, lockId, generationId).first->second;
@@ -346,6 +337,7 @@ public:
 
 private:
     TOperationWriteId BuildNextOperationWriteId();
+    void RegisterInsertWriteIds(const TWriteOperation& owner);
     void RemoveOperationOnExecute(const TWriteOperation::TPtr& op, NTabletFlatExecutor::TTransactionContext& txc);
     void RemoveOperationOnComplete(const TWriteOperation::TPtr& op);
     void OnTransactionFinishOnExecute(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId,

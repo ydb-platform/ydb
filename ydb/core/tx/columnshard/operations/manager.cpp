@@ -65,7 +65,7 @@ bool TOperationsManager::Load(NTabletFlatExecutor::TTransactionContext& txc) {
                 {"operationId", operation->GetWriteId()});
             YDB_LOG_VERIFY(operation->GetStatus() != EOperationStatus::Draft);
             YDB_LOG_VERIFY(Operations.emplace(operation->GetWriteId(), operation).second);
-            LinkInsertWriteIdToOperationWriteId(operation->GetInsertWriteIds(), operation->GetWriteId());
+            RegisterInsertWriteIds(*operation);
 
             auto& lock = GetOrCreateLock(lockId, 0);
             lock.AddWriteOperation(operation);
@@ -191,8 +191,9 @@ void TOperationsManager::BreakUnplannedLocksForTable(TColumnShard& owner, const 
 }
 
 void TOperationsManager::CommitTransactionOnExecute(
-    TColumnShard& owner, const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) {
-    auto& lock = GetLockFeaturesForTxVerified(txId);
+    TColumnShard& owner, ui64 txId, ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) {
+    auto& lock = GetLockVerified(lockId);
+    YDB_LOG_VERIFY(txId ? GetLockForTxVerified(txId) == lockId : !lock.IsTxIdAssigned());
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
         {"commitTxId", txId},
         {"commitLockId", lock.GetLockId()});
@@ -223,6 +224,14 @@ void TOperationsManager::CommitTransactionOnComplete(TColumnShard& owner, const 
 }
 
 void TOperationsManager::AbortTransactionOnExecute(
+    TColumnShard& owner, const ui64 txId, const ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc) {
+    auto& lock = GetLockVerified(lockId);
+    lock.SetNeedsAborting();
+    lock.SetAborting();
+    DoAbortTransactionOnExecute(owner, txId, lockId, txc);
+}
+
+void TOperationsManager::DoAbortTransactionOnExecute(
     TColumnShard& owner, const ui64 txId, const ui64 lockId, NTabletFlatExecutor::TTransactionContext& txc) {
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
         {"txId", txId},
@@ -336,6 +345,22 @@ TWriteOperation::TPtr TOperationsManager::CreateWriteOperation(const TUnifiedPat
     YDB_LOG_VERIFY(Operations.emplace(operation->GetWriteId(), operation).second);
     GetLockVerified(operation->GetLockId()).AddWriteOperation(operation);
     return operation;
+}
+
+void TOperationsManager::PrepareAndPersistOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner,
+    const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds, std::optional<NOlap::TSnapshot> noTxCommitSnapshot) {
+    owner.PrepareAndPersist(txc, insertWriteIds, portionIds, noTxCommitSnapshot);
+    RegisterInsertWriteIds(owner);
+}
+
+void TOperationsManager::RegisterInsertWriteIds(const TWriteOperation& owner) {
+    for (const auto insertWriteId : owner.GetInsertWriteIds()) {
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
+            {"event", "add_write_id_to_operation_id"},
+            {"writeId", insertWriteId},
+            {"operationId", owner.GetWriteId()});
+        InsertWriteIdToOpWriteId.emplace(insertWriteId, owner.GetWriteId());
+    }
 }
 
 TConclusion<EOperationBehaviour> TOperationsManager::GetBehaviour(const NEvents::TDataEvents::TEvWrite& evWrite) {

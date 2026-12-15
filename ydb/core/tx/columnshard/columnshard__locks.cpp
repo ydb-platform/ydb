@@ -14,7 +14,8 @@ public:
     }
 
     virtual bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        Self->GetOperationsManager().AbortTransactionOnExecute(*Self, 0, LockId, txc);
+        // MaybeAbortTransaction() marks the lock as Aborting before scheduling this transaction to prevent duplicate aborts.
+        Self->GetOperationsManager().DoAbortTransactionOnExecute(*Self, 0, LockId, txc);
         return true;
     }
 

@@ -217,6 +217,7 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     friend class TWriteBase;
     friend class TWriteWithLock;
     friend class TNoTxWrite;
+    friend class TQueuedNoTxWrite;
     friend class TTxBlobsWritingFailed;
     friend class TTxReadBase;
     friend class TTxRead;

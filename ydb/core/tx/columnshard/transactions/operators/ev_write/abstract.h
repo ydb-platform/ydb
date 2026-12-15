@@ -103,12 +103,9 @@ public:
             {"lockId", LockId},
             {"broken", IsTxBroken()});
         if (IsTxBroken()) {
-            auto& lock = owner.GetOperationsManager().GetLockVerified(GetLockId());
-            lock.SetNeedsAborting();
-            lock.SetAborting();
             owner.GetOperationsManager().AbortTransactionOnExecute(owner, GetTxId(), GetLockId(), txc);
         } else {
-            owner.GetOperationsManager().CommitTransactionOnExecute(owner, GetTxId(), txc, version);
+            owner.GetOperationsManager().CommitTransactionOnExecute(owner, GetTxId(), GetLockId(), txc, version);
         }
         return true;
     }
@@ -135,7 +132,7 @@ public:
     }
 
     virtual bool ExecuteOnAbort(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) override {
-        owner.GetOperationsManager().AbortTransactionOnExecute(owner, GetTxId(), GetLockId(), txc);
+        owner.GetOperationsManager().DoAbortTransactionOnExecute(owner, GetTxId(), GetLockId(), txc);
         return true;
     }
 

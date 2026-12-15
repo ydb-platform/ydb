@@ -3,6 +3,7 @@ import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/long_tx_service.proto";
 import "ydb/core/protos/subdomains.proto";
 import "ydb/core/protos/tx.proto";
+import "ydb/core/tx/columnshard/common/protos/snapshot.proto";
 import "ydb/library/formats/arrow/protos/fields.proto";
 
 package NKikimrTxColumnShard;
@@ -380,6 +381,7 @@ message TInternalOperationData {
     optional bool IsBulk = 5;
     optional uint64 SchemeShardLocalPathId = 6;
     repeated uint64 PortionIds = 7;
+    optional NKikimrColumnShardProto.TSnapshot NoTxCommitSnapshot = 8;
 }
 
 // Sent by columnshard when some overload reason stopped being relevant

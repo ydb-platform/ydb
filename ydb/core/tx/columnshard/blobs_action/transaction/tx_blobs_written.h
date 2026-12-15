@@ -37,34 +37,40 @@ public:
 
 struct TPendingWriteReply {
     std::unique_ptr<NEvents::TDataEvents::TEvWriteResult> Event;
-    TActorId Recipient;
-    ui64 Cookie;
+    std::shared_ptr<NEvWrite::TWriteMeta> Meta;
 
     void Send(const TActorContext& ctx) {
-        ctx.Send(Recipient, Event.release(), 0, Cookie);
+        ctx.Send(Meta->GetSource(), Event.release(), 0, Meta->GetCookie());
     }
 };
+
+struct TWriteCompletionStats;
 
 class TWriteBase {
 protected:
     TColumnShard* const Self;
     TInsertedPortions PortionsToInsert;
-
-private:
     ui64 BytesReservedInOverloadManager = 0;
     const ui32 WritesCount;
     TInstant StartTime;
     TDuration TransactionTime;
 
     std::vector<TPendingWriteReply> PendingReplies;
+
+private:
     virtual void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) = 0;
-    virtual void InstallPortions() = 0;
     virtual void FinishOperation(const TWriteOperation& op) = 0;
 
 protected:
     std::unique_ptr<TTxBlobsWritingFailed> FailedWrite;
+    void PrepareWriteOperation(
+        NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner, std::optional<NOlap::TSnapshot> noTxCommitSnapshot = {});
+    void InstallUncommittedPortions(const TWriteOperation& owner);
     bool RecordWriteForReadLocks(const TWriteResult& result, const TWriteOperation& op);
     void AddWriteReply(const TWriteResult& result, const TWriteOperation& op, std::unique_ptr<NEvents::TDataEvents::TEvWriteResult> reply);
+    void ReleaseWriteBytesAndCount();
+    void SendReplies(const TActorContext& ctx);
+    void FinishWrites(const TWriteCompletionStats& stats);
 
 public:
     TWriteBase(TColumnShard* self, TInsertedPortions&& portionsToInsert, TInstant startTime);
@@ -75,26 +81,44 @@ public:
     }
 
     void Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx);
-    void Complete(const TActorContext& ctx);
+    virtual void Complete(const TActorContext& ctx) = 0;
 };
 
 class TWriteWithLock final: public TWriteBase {
     void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
-    void InstallPortions() override;
     void FinishOperation(const TWriteOperation& op) override;
 
 public:
     using TWriteBase::TWriteBase;
+    void Complete(const TActorContext& ctx) override;
 };
 
 class TNoTxWrite final: public TWriteBase {
+    TWriteOperation::TPtr QueuedBatchOwner;
+
     void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
-    void Fail(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx, EWriteFailReason reason, const TString& message);
-    void InstallPortions() override;
+    void PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot);
+    void CompleteEnqueue(const TActorContext& ctx);
+    void FailOnUnavailableTable(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx);
+    void InstallCommittedPortions();
     void FinishOperation(const TWriteOperation& op) override;
 
 public:
     using TWriteBase::TWriteBase;
+    void Complete(const TActorContext& ctx) override;
+};
+
+class TQueuedNoTxWrite {
+    const TOperationWriteId OwnerId;
+    std::vector<TPendingWriteReply> Replies;
+    const TInstant StartTime;
+    TDuration TransactionTime;
+    bool Aborted = false;
+
+public:
+    TQueuedNoTxWrite(TOperationWriteId ownerId, std::vector<TPendingWriteReply>&& replies, TInstant startTime);
+    void Execute(TColumnShard& shard, const NOlap::TSnapshot& snapshot, NTabletFlatExecutor::TTransactionContext& txc);
+    void Complete(TColumnShard& shard, const TActorContext& ctx);
 };
 
 class TTxBlobsWritingFailed: public TExtendedTransactionBase {

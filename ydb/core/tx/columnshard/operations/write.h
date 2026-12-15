@@ -54,6 +54,8 @@ enum class EOperationBehaviour: ui32 {
 
 class TWriteOperation: public TMonitoringObjectsCounter<TWriteOperation> {
 private:
+    friend class TOperationsManager;
+
     YDB_READONLY(TString, Identifier, TGUID::CreateTimebased().AsGuidString());
     YDB_READONLY_DEF(TUnifiedPathId, PathId);
     YDB_READONLY(EOperationStatus, Status, EOperationStatus::Draft);
@@ -63,6 +65,7 @@ private:
     YDB_READONLY(ui64, Cookie, 0);
     YDB_READONLY_DEF(std::vector<TInsertWriteId>, InsertWriteIds);
     YDB_READONLY_DEF(std::vector<ui64>, PortionIds);
+    YDB_READONLY_DEF(std::optional<NOlap::TSnapshot>, NoTxCommitSnapshot);
     YDB_ACCESSOR(EOperationBehaviour, Behaviour, EOperationBehaviour::Undefined);
     YDB_ACCESSOR_DEF(std::optional<TMonotonic>, Deadline);
     YDB_READONLY_DEF(std::optional<ui32>, GranuleShardingVersionId);
@@ -70,8 +73,15 @@ private:
     YDB_READONLY_FLAG(Bulk, false);
     const std::shared_ptr<NOlap::TActivityChecker> Activity = std::make_shared<NOlap::TActivityChecker>();
 
+    void PrepareAndPersist(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds,
+        const std::vector<ui64>& portionIds, std::optional<NOlap::TSnapshot> noTxCommitSnapshot);
+
 public:
     using TPtr = std::shared_ptr<TWriteOperation>;
+
+    ui64 GetErrorReplyTxId(const NEvWrite::TWriteMeta& request) const {
+        return Behaviour == EOperationBehaviour::NoTxWrite ? request.GetTxId() : LockId;
+    }
 
     void StopWriting(const TString& errorMessage) const {
         Activity->StopWriting(errorMessage);
@@ -84,8 +94,7 @@ public:
     void Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NActors::TActorId& source,
         const NOlap::TWritingContext& context, const std::shared_ptr<NLWTrace::TOrbit>& orbit, const ui64 txId,
         const TMonotonic orbitStartInstant);
-    void OnWriteFinish(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds,
-        const std::vector<ui64>& portionIds, const bool ephemeralFlag);
+    void PrepareImmediate();
     void CommitOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) const;
     void CommitOnComplete(TColumnShard& owner) const;
     void AbortOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) const;

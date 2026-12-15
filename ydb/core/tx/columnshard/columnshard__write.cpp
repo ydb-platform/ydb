@@ -145,7 +145,7 @@ void TColumnShard::Handle(TEvPrivate::TEvWriteBlobsResult::TPtr& ev, const TActo
         const TString errorMessage = ev->Get()->GetErrorMessage() ? ev->Get()->GetErrorMessage() : "put data fails";
         NColumnShard::TrackWriteFailed(writeMeta, "write_blob_result", ToString(ev->Get()->GetWriteResultStatus()), errorMessage);
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(
-            TabletID(), operation->GetLockId(), ev->Get()->GetWriteResultStatus(), errorMessage);
+            TabletID(), operation->GetErrorReplyTxId(writeMeta), ev->Get()->GetWriteResultStatus(), errorMessage);
         ctx.Send(writeMeta.GetSource(), result.release(), 0, operation->GetCookie());
         Counters.GetCSCounters().OnFailedWriteResponse(EWriteFailReason::PutBlob);
         wBuffer.RemoveData(aggr, StoragesManager->GetInsertOperator());
@@ -669,7 +669,7 @@ void TColumnShard::FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const 
     TrackWriteFailed(writeMeta, "wait_loaded_portions", ToString(status), reason);
     writeMeta.OnStage(NEvWrite::EWriteStage::Replied);
     ctx.Send(writeMeta.GetSource(),
-        NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), operation->GetLockId(), status, reason).release(), 0,
+        NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), operation->GetErrorReplyTxId(writeMeta), status, reason).release(), 0,
         operation->GetCookie());
     writeMeta.OnStage(NEvWrite::EWriteStage::Aborted);
     FinishFailedWrite(*operation);

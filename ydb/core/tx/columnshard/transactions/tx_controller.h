@@ -9,6 +9,7 @@
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
+#include <map>
 #include <optional>
 #include <set>
 
@@ -20,6 +21,7 @@ namespace NKikimr::NColumnShard {
 
 class TColumnShard;
 class TSnapshotOrdering;
+class TQueuedNoTxWrite;
 
 struct TBasicTxInfo {
     const NKikimrTxColumnShard::ETransactionKind TxKind;
@@ -491,7 +493,8 @@ private:
     const TSnapshotOrdering& SnapshotOrdering;
     std::set<TPlanQueueItem> DeadlineQueue;
     std::set<NOlap::TSnapshot> PlanQueue;
-    std::set<NOlap::TSnapshot> NoTxQueue;
+    // A null entry prevents later transactions from overtaking a NoTx write until its portions are installed in Complete().
+    std::map<NOlap::TSnapshot, std::shared_ptr<TQueuedNoTxWrite>> NoTxQueue;
     std::set<NOlap::TSnapshot> RunningPlannedTxs;
     std::set<NOlap::TSnapshot> RunningNoTxWrites;
     TTxProgressCounters Counters;
@@ -560,9 +563,10 @@ public:
     bool CompleteOnCancel(const ui64 txId, const TActorContext& ctx);
 
     std::optional<TNextTx> GetNextTxToExecute() const override;
-    void QueueNoTxWrite(const NOlap::TSnapshot& snapshot);
+    void ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot);
+    void QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write);
     void StartPlannedTx(const NOlap::TSnapshot& snapshot);
-    void StartNoTxWrite(const NOlap::TSnapshot& snapshot);
+    std::shared_ptr<TQueuedNoTxWrite> TryStartNoTxWrite(const NOlap::TSnapshot& snapshot);
     void CompletePlannedTx(const NOlap::TSnapshot& snapshot);
     void CompleteNoTxWrite(const NOlap::TSnapshot& snapshot);
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);

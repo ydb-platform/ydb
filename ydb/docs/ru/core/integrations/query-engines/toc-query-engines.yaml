@@ -1,3 +1,13 @@
 items:
 - name: Apache Spark™
   href: spark.md
+- name: Apache Flink
+  items:
+  - name: Обзор
+    href: flink/index.md
+  - name: Быстрый старт
+    href: flink/quickstart.md
+  - name: Примеры
+    href: flink/examples.md
+  - name: Справочник
+    href: flink/reference.md

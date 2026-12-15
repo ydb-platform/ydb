@@ -355,11 +355,6 @@ protected:
 };
 
 class TYqlSetItemNode final: public TYqlSelectLikeNode, private TYqlSetItemArgs {
-    struct TProjectionItem {
-        TNodePtr Term;
-        bool IsAliasSynthetic = false;
-    };
-
 public:
     explicit TYqlSetItemNode(TYqlSetItemArgs&& args)
         : TYqlSelectLikeNode(args.Position)
@@ -368,9 +363,7 @@ public:
     }
 
     bool DoInit(TContext& ctx, ISource* src) override {
-        auto projection = InitProjection(ctx, src);
-
-        if (!projection ||
+        if (!InitProjection(ctx, src) ||
             !InitWithout(ctx) ||
             !InitSource(ctx, src) ||
             (Where && !Where->GetRef().Init(ctx, src)) ||
@@ -385,14 +378,7 @@ public:
         }
 
         TNodePtr item = Y();
-        {
-            TNodePtr items = BuildYqlResultItems(*projection, ctx);
-            if (!items) {
-                return false;
-            }
-
-            item->Add(Q(Y(Q("result"), Q(std::move(items)))));
-        }
+        item->Add(Q(Y(Q("result"), Q(BuildYqlResultItems(ctx)))));
 
         if (Without) {
             TNodePtr setting = Y(Q("without"), Q(BuildWithoutColumns(Without->Columns)));
@@ -496,19 +482,6 @@ public:
         return std::exchange(Offset, Nothing());
     }
 
-    TMaybe<TVector<TString>> Columns() const {
-        TVector<TString> columns(Reserve(Projection.size()));
-        for (const auto& term : Projection) {
-            if (term->IsAsterisk()) {
-                return Nothing();
-            }
-
-            columns.emplace_back(term->GetLabel());
-        }
-
-        return columns;
-    }
-
 private:
     bool InitWithout(TContext& ctx) const {
         if (!Without || !IsJoin()) {
@@ -534,40 +507,16 @@ private:
         return columns;
     }
 
-    TMaybe<TVector<TProjectionItem>> InitProjection(TContext& ctx, ISource* src) const {
+    bool InitProjection(TContext& ctx, ISource* src) const {
         YQL_ENSURE(!Projection.empty());
-        return InitTerms(ctx, src, Projection);
-    }
-
-    TMaybe<TVector<TProjectionItem>>
-    InitTerms(TContext& ctx, ISource* src, const TVector<TNodePtr>& terms) const {
-        THashSet<TString> used = UsedLabels(terms);
-
-        TVector<TProjectionItem> items(Reserve(terms.size()));
-        for (size_t i = 0; i < terms.size(); ++i) {
-            const TNodePtr& term = terms[i];
-
-            if (term->IsAsterisk()) {
-                items.push_back({.Term = term});
-                continue;
+        for (const auto& term : Projection) {
+            if (!term->IsAsterisk() && term->GetLabel().empty()) {
+                if (auto alias = ColumnAlias(term)) {
+                    term->SetLabel(*alias);
+                }
             }
-
-            auto [label, isSyntheticA] = TermAlias(term, i, used);
-            used.emplace(label);
-
-            term->SetLabel(label);
-
-            items.push_back({
-                .Term = term,
-                .IsAliasSynthetic = isSyntheticA,
-            });
         }
-
-        if (!::NSQLTranslationV1::Init(ctx, src, terms)) {
-            return Nothing();
-        }
-
-        return items;
+        return NSQLTranslationV1::Init(ctx, src, Projection);
     }
 
     bool InitSource(TContext& ctx, ISource* src) const {
@@ -650,42 +599,17 @@ private:
         return true;
     }
 
-    THashSet<TString> UsedLabels(const TVector<TNodePtr>& terms) const {
-        THashSet<TString> used(terms.size());
-        for (const TNodePtr& term : terms) {
-            used.emplace(term->GetLabel());
-        }
-        return used;
-    }
-
-    std::pair<TString, /*isSynthetic=*/bool>
-    TermAlias(const TNodePtr& term, size_t i, const THashSet<TString>& used) const {
-        if (const TString& label = term->GetLabel(); !label.empty()) {
-            return {label, false};
-        }
-
-        if (TMaybe<TString> alias = ColumnAlias(term)) {
-            return {std::move(*alias), false};
-        }
-
-        for (;; ++i) {
-            TString alias = TStringBuilder() << "column" << i;
-            if (!used.contains(alias)) {
-                return {alias, true};
-            }
-        }
-    }
-
-    TNodePtr BuildYqlResultItems(const TVector<TProjectionItem>& projection, TContext& ctx) const {
+    TNodePtr BuildYqlResultItems(TContext& ctx) const {
         TNodePtr items = Y();
-        for (const auto& [term, isSynthetic] : projection) {
-            items->Add(BuildYqlResultItem(isSynthetic, term, ctx));
+        for (const auto& term : Projection) {
+            items->Add(BuildYqlResultItem(term, ctx));
         }
         return items;
     }
 
-    TNodePtr BuildYqlResultItem(bool isSynthetic, TNodePtr term, TContext& ctx) const {
-        const TString name = term->GetLabel();
+    TNodePtr BuildYqlResultItem(TNodePtr term, TContext& ctx) const {
+        const TString& name = term->GetLabel();
+        const bool isSynthetic = name.empty() && !term->IsAsterisk();
         const bool isImplicitlyLabeled = term->IsImplicitLabel();
 
         TNodePtr nameAtom = BuildQuotedAtom(Pos_, name);
@@ -1094,12 +1018,15 @@ public:
         return GetSingleSetItem().ExtractOffset();
     }
 
-    TMaybe<TVector<TString>> Columns() const {
-        YQL_ENSURE(!SetItems.empty());
-        if (1 < SetItems.size()) {
-            return Nothing();
+    bool HasStarInProjection() const {
+        for (const auto& arm : SetItems) {
+            for (const auto& term : arm.Projection) {
+                if (term->IsAsterisk()) {
+                    return true;
+                }
+            }
         }
-        return GetSingleSetItem().Columns();
+        return false;
     }
 
     const TYqlSelectArgs& Args() const {
@@ -1157,33 +1084,33 @@ public:
         {
             block->Add(Y("let", "output", Source_));
 
-            if (!IsOrdered()) {
-                block->Add(Y("let", "output", Y("Unordered", "output")));
-            }
-
-            block->Add(Y("let", "result_sink",
-                         Y("DataSink", Q("result"))));
-
             TNodePtr options = Y();
             options->Add(Q(Y(Q("type"))));
             options->Add(Q(Y(Q("autoref"))));
 
-            if (!IsOrdered()) {
+            const bool ordered = IsOrdered();
+            if (!ordered) {
                 options->Add(Q(Y(Q("unordered"))));
             }
 
-            if (auto columns = Columns()) {
-                TNodePtr list = Y();
-                for (TString& column : *columns) {
-                    TNodePtr columnAtom = BuildQuotedAtom(Pos_, column);
-                    list = L(std::move(list), std::move(columnAtom));
+            TNodePtr settings = Q(std::move(options));
+
+            if (const auto* select = dynamic_cast<const TYqlSelectNode*>(Source_.Get())) {
+                TNodePtr writeOptions = Y("YqlSelectWriteOptions", "output", std::move(settings));
+                if (select->HasStarInProjection()) {
+                    writeOptions->Add(Q("has_star"));
                 }
 
-                options->Add(Q(Y(Q("columns"), Q(std::move(list)))));
+                block->Add(Y("let", "result_options", std::move(writeOptions)));
+                settings = BuildAtom(GetPos(), "result_options", NYql::TAstNodeFlags::Default);
             }
 
+            if (!ordered) {
+                block->Add(Y("let", "output", Y("Unordered", "output")));
+            }
+            block->Add(Y("let", "result_sink", Y("DataSink", Q("result"))));
             block->Add(Y("let", "world",
-                         Y("Write!", "world", "result_sink", Y("Key"), "output", Q(options))));
+                         Y("Write!", "world", "result_sink", Y("Key"), "output", std::move(settings))));
 
             block->Add(Y("return", Y("Commit!", "world", "result_sink")));
         }
@@ -1208,14 +1135,6 @@ private:
         }
 
         return false;
-    }
-
-    TMaybe<TVector<TString>> Columns() const {
-        if (const auto* select = dynamic_cast<const TYqlSelectNode*>(Source_.Get())) {
-            return select->Columns();
-        }
-
-        return Nothing();
     }
 
     TNodePtr Source_;

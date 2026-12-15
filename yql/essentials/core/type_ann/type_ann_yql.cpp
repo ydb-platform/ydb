@@ -2,6 +2,7 @@
 
 #include "type_ann_columnorder.h"
 #include "type_ann_list.h"
+#include "type_ann_yql_projection.h"
 
 #include <yql/essentials/core/issue/yql_issue.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -471,16 +472,13 @@ TVector<TYqlResultItemLabel> YqlSetItemLabels(const TExprNode::TPtr& input) {
 
         TString name(label->Content());
 
-        bool isSynthetic = (3 < item->ChildrenSize() &&
-                            HasSetting(*item->Child(2), "synthetic"));
-
         bool isShadowingWarning = (3 < item->ChildrenSize() &&
                                    HasSetting(*item->Child(2), "warnShadow"));
 
         TYqlResultItemLabel x;
         x.Position = label->Pos();
         x.Content = std::move(name);
-        x.IsSynthetic = isSynthetic;
+        x.IsSynthetic = IsYqlSyntheticResultItem(*item);
         x.IsShadowingWarning = isShadowingWarning;
 
         labels.emplace_back(std::move(x));
@@ -744,6 +742,101 @@ IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(
     }
 
     return IGraphTransformer::TStatus::Ok;
+}
+
+IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
+    const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx)
+{
+    if (!EnsureMinMaxArgsCount(*input, 2, 3, ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    const auto& select = input->Head();
+    auto& settings = *input->Child(1);
+    output = input->ChildPtr(1);
+    if (settings.GetTypeAnn() && settings.GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        return IGraphTransformer::TStatus::Repeat;
+    }
+    if (!EnsureTuple(settings, ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    const bool hasStar = input->ChildrenSize() == 3;
+    if (hasStar) {
+        const auto& flag = input->Tail();
+        bool isUniversal;
+        if (!EnsureAtomOrUniversal(flag, ctx.Expr, isUniversal)) {
+            return IGraphTransformer::TStatus::Error;
+        }
+        if (isUniversal) {
+            return IGraphTransformer::TStatus::Repeat;
+        }
+        if (flag.Content() != "has_star") {
+            ctx.Expr.AddError(TIssue(flag.Pos(ctx.Expr), "Expected has_star"));
+            return IGraphTransformer::TStatus::Error;
+        }
+    }
+    if (!select.IsCallable("YqlSelect") || !select.GetTypeAnn() ||
+        select.GetTypeAnn()->GetKind() != ETypeAnnotationKind::List) {
+        return IGraphTransformer::TStatus::Repeat;
+    }
+
+    const auto* itemType = select.GetTypeAnn()->Cast<TListExprType>()->GetItemType();
+    if (itemType->GetKind() != ETypeAnnotationKind::Struct) {
+        return IGraphTransformer::TStatus::Repeat;
+    }
+    const auto& arms = GetSetting(select.Head(), "set_items")->Tail();
+    const bool singleArm = arms.ChildrenSize() == 1;
+    if (!singleArm && ctx.Types.PositionalUnionAll) {
+        // Positional set operations inherit the first arm's resolved column order.
+        const auto order = ctx.Types.LookupColumnOrder(select);
+        if (order && !std::ranges::is_sorted(*order, {}, &TColumnOrder::TOrderedItem::PhysicalName)) {
+            auto columns = MakeAtomList(input->Pos(), order->GetPhysicalNames(), ctx.Expr);
+            output = AddSetting(settings, input->Pos(), "columns", std::move(columns), ctx.Expr);
+        }
+        return IGraphTransformer::TStatus::Repeat;
+    }
+
+    // A rewritten star may now consist entirely of scalar result items.
+    if (hasStar) {
+        return IGraphTransformer::TStatus::Repeat;
+    }
+
+    const auto pos = input->Pos();
+    const auto autoHint = ctx.Expr.NewList(pos, {ctx.Expr.NewAtom(pos, "auto")});
+    TExprNode::TListType columns;
+    THashSet<TStringBuf> named;
+    size_t mergedUnnamed = 0;
+    for (const auto& arm : arms.Children()) {
+        const auto result = GetSetting(arm->Head(), "result");
+        if (!result) {
+            return IGraphTransformer::TStatus::Repeat;
+        }
+        size_t armUnnamed = 0;
+        for (const auto& item : result->Tail().Children()) {
+            if (!item->Head().IsAtom()) {
+                return IGraphTransformer::TStatus::Repeat;
+            }
+            if (IsYqlSyntheticResultItem(*item)) {
+                // TColumns::Merge matches unnamed slots by their ordinal within each arm.
+                if (++armUnnamed > mergedUnnamed) {
+                    mergedUnnamed = armUnnamed;
+                    columns.push_back(autoHint);
+                }
+            } else if (singleArm || named.insert(item->Head().Content()).second) {
+                columns.push_back(item->HeadPtr());
+            }
+        }
+    }
+
+    if (!singleArm && !mergedUnnamed) {
+        const auto& row = *itemType->Cast<TStructExprType>();
+        if (columns.size() != row.GetSize() || IsSortedBy(columns, [](const auto& col) { return col->Content(); }) ||
+            AnyOf(named, [&](TStringBuf name) { return !row.FindItem(name); })) {
+            return IGraphTransformer::TStatus::Repeat;
+        }
+    }
+
+    output = AddSetting(settings, pos, "columns", ctx.Expr.NewList(pos, std::move(columns)), ctx.Expr);
+    return IGraphTransformer::TStatus::Repeat;
 }
 
 IGraphTransformer::TStatus InferYqlInferUnionType(

@@ -8,6 +8,7 @@ import os
 import textwrap
 import time
 import unittest
+import uuid
 import urllib.request
 import tarfile
 from library.python import resource
@@ -157,6 +158,7 @@ class Workload(unittest.TestCase):
         self.num_workers = num_workers
         self.duration = duration
         self.source_writer = source_writer
+        self.topic_names = []
         self.tmp_dirs = []
         self.archive_path = "https://storage.yandexcloud.net/ydb-ci/kafka/jdk-linux-x86_64.yandex.tgz"
         self.jar_path = "https://storage.yandexcloud.net/ydb-ci/kafka/e2e-kafka-api-tests-1.0-with-parameter-choice.jar"
@@ -216,7 +218,9 @@ class Workload(unittest.TestCase):
                 ("0", "0", False),
             ]
         checkerConsumer = "targetCheckerConsumer"
-        stream_consumers = [f"workload-consumer-{i}" for i in range(len(testOptions))]
+        # Each Kafka Streams application owns offsets and an internal changelog in the database.
+        attempt_id = uuid.uuid4().hex
+        stream_consumers = [f"streams-{attempt_id}-{i}" for i in range(len(testOptions))]
         self.create_topic(
             self.test_topic_path,
             list(dict.fromkeys(
@@ -243,6 +247,7 @@ class Workload(unittest.TestCase):
             for i, parameters in enumerate(testOptions):
                 use_transactions, use_idempotence, _ = parameters
                 targetTopicName = target_topic_names[i]
+                self.topic_names.append(f"{stream_consumers[i]}-state-store-changelog")
                 for j in range(self.num_workers):
                     label = (
                         f"target={targetTopicName}, worker={j}, "
@@ -256,7 +261,7 @@ class Workload(unittest.TestCase):
                         f"streams-store-{i * self.num_workers + j}",
                         self.test_topic_path,
                         targetTopicName,
-                        f"workload-consumer-{i}",
+                        stream_consumers[i],
                         use_transactions,
                         use_idempotence,
                     ], start_new_session=True)))
@@ -804,7 +809,18 @@ class Workload(unittest.TestCase):
             consumers=consumers,
             min_active_partitions=SOURCE_TOPIC_PARTITIONS,
         )
+        self.topic_names.append(topic)
         self.wait_topic_ready(topic, SOURCE_TOPIC_PARTITIONS)
+
+    def drop_topics(self):
+        errors = []
+        for topic in self.topic_names:
+            try:
+                self.driver.topic_client.drop_topic(topic)
+            except ydb.Error as error:
+                errors.append(f"{topic}: {error}")
+        if errors:
+            raise RuntimeError("Failed to drop Kafka topics: " + "; ".join(errors))
 
     def wait_topic_ready(self, topic: str, min_partitions: int, timeout=30):
         deadline = time.time() + timeout

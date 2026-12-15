@@ -16,7 +16,8 @@ class PackageJson(object):
     PEER_DEP_KEY = "peerDependencies"
     OPT_DEP_KEY = "optionalDependencies"
     PNPM_OVERRIDES_KEY = "pnpm.overrides"
-    DEP_KEYS = (DEP_KEY, DEV_DEP_KEY, PEER_DEP_KEY, OPT_DEP_KEY, PNPM_OVERRIDES_KEY)
+    DEPENDENCY_SECTIONS = (DEP_KEY, DEV_DEP_KEY, PEER_DEP_KEY, OPT_DEP_KEY)
+    DEP_KEYS = (*DEPENDENCY_SECTIONS, PNPM_OVERRIDES_KEY)
 
     WORKSPACE_SCHEMA = "workspace:"
 
@@ -47,6 +48,27 @@ class PackageJson(object):
             self.data = json.loads(content)
             indent = re.search(rb'^[ \t]+(?=")', content, re.MULTILINE)
             self.indent = indent.group().decode('ascii') if indent else "  "
+
+        for name, specifier in self._dependency_specs_for_validation():
+            if isinstance(specifier, str) and specifier.startswith("link:"):
+                raise ValueError(
+                    f"{self.path}: dependency {name!r} uses unsupported protocol in {specifier!r}. "
+                    "Use workspace: for an Arcadia workspace dependency."
+                )
+
+    def _dependency_specs_for_validation(self):
+        yield from self.dependencies_iter()
+        extensions = self.data.get("pnpm", {}).get("packageExtensions")
+        if not isinstance(extensions, dict):
+            return
+        for selector, extension in extensions.items():
+            if not isinstance(extension, dict):
+                continue
+            for section in self.DEPENDENCY_SECTIONS:
+                dependencies = extension.get(section)
+                if isinstance(dependencies, dict):
+                    for name, specifier in dependencies.items():
+                        yield f"pnpm.packageExtensions[{selector}].{section}.{name}", specifier
 
     def write(self, path=None):
         """

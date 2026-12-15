@@ -424,10 +424,15 @@ void TBlocksDirtyMap::FlushFinished(
     // this one is pending, so the response is never taken for a later request.
     auto finish = [&](TPBufferKey pBufferKey) -> TInflightInfo*
     {
-        if (!transports || !transports->RemoveRange(pBufferKey)) {
-            // A duplicate or an unknown response.
-            return nullptr;
-        }
+        // Every key of a response comes from a flush hint, and MakeFlushHint
+        // registered its Sync.
+        const bool registered =
+            transports && transports->RemoveRange(pBufferKey);
+        Y_ABORT_UNLESS(
+            registered,
+            "A flush response without a pending Sync: %s to %s",
+            pBufferKey.Print().c_str(),
+            PrintHostIndex(destination).c_str());
         auto item = Inflight.GetValue(pBufferKey);
         if (!item || !item->Value.GetInflightFlushes().Get(destination)) {
             return nullptr;

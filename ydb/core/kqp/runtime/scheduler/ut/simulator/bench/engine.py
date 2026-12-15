@@ -110,11 +110,11 @@ class SimClient:
             count_call=False,
         )
 
-    def query(self, qid: int, pool_id: str, extended_pct: float = 80.0, initial_demand: int = 0) -> None:
-        self.exec(f"query {qid} {pool_id} {extended_pct:g} {initial_demand}", count_call=False)
+    def query(self, qid: int, pool_id: str, elastic_pct: float = 80.0, initial_demand: int = 0) -> None:
+        self.exec(f"query {qid} {pool_id} {elastic_pct:g} {initial_demand}", count_call=False)
 
-    def default_mem(self, qid: int, extended_pct: float = 80.0) -> None:
-        self.exec(f"default_mem {qid} {extended_pct:g}", count_call=False)
+    def default_mem(self, qid: int, elastic_pct: float = 80.0) -> None:
+        self.exec(f"default_mem {qid} {elastic_pct:g}", count_call=False)
 
     def query_end(self, qid: int) -> list[int]:
         _, woken = self.exec(f"query_end {qid}", count_call=False)
@@ -223,8 +223,57 @@ class QueryOutcome:
     irreversible_spill: bool = False
     cpu_throttled_count: int = 0
     cpu_delay_us: int = 0
+    spill_delay_us: int = 0
     work_done: int = 0
     work_total: int = 0
+
+
+def _weighted_max_min(budget: int, weights_and_caps: dict[object, tuple[float, int]]) -> dict[object, int]:
+    """Oracle weighted max-min fair-share water-filling across active consumers."""
+    alloc: dict[object, int] = {k: 0 for k in weights_and_caps}
+    active = {k for k, (w, cap) in weights_and_caps.items() if w > 0 and cap > 0}
+    rem = max(0, budget)
+    while active and rem > 0:
+        w_sum = sum(weights_and_caps[k][0] for k in active)
+        if w_sum <= 0:
+            break
+        progressed = False
+        capped_now: set[object] = set()
+        shares: dict[object, int] = {}
+        for k in active:
+            w, cap = weights_and_caps[k]
+            need = cap - alloc[k]
+            raw = int(rem * (w / w_sum))
+            if raw >= need:
+                shares[k] = need
+                capped_now.add(k)
+            else:
+                shares[k] = raw
+        if capped_now:
+            for k in capped_now:
+                alloc[k] += shares[k]
+                rem -= shares[k]
+                progressed = True
+            active -= capped_now
+        else:
+            # No consumer hit its cap: distribute remaining budget proportionally (+ rounding remainder).
+            distributed = 0
+            ordered = sorted(active, key=lambda x: str(x))
+            for k in ordered:
+                give = min(weights_and_caps[k][1] - alloc[k], shares[k])
+                alloc[k] += give
+                distributed += give
+            rem -= distributed
+            for k in ordered:
+                if rem <= 0:
+                    break
+                if alloc[k] < weights_and_caps[k][1]:
+                    alloc[k] += 1
+                    rem -= 1
+            break
+        if not progressed:
+            break
+    return alloc
 
 
 @dataclass
@@ -250,6 +299,8 @@ class ScenarioMetrics:
     avg_utilization: float
     peak_utilization: float
     scheduler_calls: int
+    avg_completion_ms: float = 0.0
+    timed_out_queries: int = 0
     extra: dict[str, object] = field(default_factory=dict)
     outcomes: dict[int, QueryOutcome] = field(default_factory=dict)
 
@@ -279,6 +330,9 @@ class DiscreteEventSim:
         self._heap: list[tuple[int, int, Callable[[], None]]] = []
         self._stop_us = 0
         self.pool_weights: dict[str, float] = {}
+        self.pool_limits: dict[str, int] = {}
+        self.active_agents: dict[int, "BaseQueryAgent"] = {}
+        self.active_default_bursts: dict[int, int] = {}
         self.outcomes: dict[int, QueryOutcome] = {}
         self.samples: list[Sample] = []
         self._task_wake_handlers: dict[int, Callable[[], None]] = {}
@@ -311,6 +365,7 @@ class DiscreteEventSim:
         self.client.pool(pool_id, mem_limit, weight, cpu_limit, cpu_guarantee)
         if pool_id != "default":
             self.pool_weights[pool_id] = weight
+            self.pool_limits[pool_id] = mem_limit
 
     def set_limits(self, cpu: int, mem_bytes: int) -> None:
         self.total_cpu = cpu
@@ -342,24 +397,60 @@ class DiscreteEventSim:
             if handler is not None:
                 self.schedule(self.now_us, handler)
 
-    def is_spill_premature(self, qid: int, extended_pct: float, requested_bytes: int = 0) -> bool:
-        """True if the query is forced to spill while its own share still had room.
+    def oracle_query_share(self, qid: int) -> int:
+        """Independent oracle entitled fair-share ceiling for qid.
 
-        - On shrink (requested_bytes == 0): usage is strictly below own extended share.
-        - On optional growth refusal (requested_bytes > 0): usage + requested_bytes fits
-          within own extended share, meaning refusal came from a parent/root limit.
+        Computes weighted max-min fair-share from active consumers' true physical
+        working-set demands and configured pool weights/limits (rather than reading
+        back the scheduler's own query_share output, avoiding Goodhart's Law).
         """
-        qs = self.client.qstate().get(qid)
-        if not qs:
+        target_agent = self.active_agents.get(qid)
+        if target_agent is None:
+            return 0
+
+        default_usage = sum(self.active_default_bursts.values()) + sum(
+            a.usage for a in self.active_agents.values() if a.pool == "default"
+        )
+        if target_agent.pool == "default":
+            other_default = max(0, default_usage - target_agent.usage)
+            return max(0, self.total_memory - other_default)
+
+        named_budget = max(0, self.total_memory - default_usage)
+        pools_to_agents: dict[str, list[BaseQueryAgent]] = {}
+        for a in self.active_agents.values():
+            if a.pool != "default":
+                pools_to_agents.setdefault(a.pool, []).append(a)
+
+        pool_specs: dict[object, tuple[float, int]] = {}
+        for pid, agents in pools_to_agents.items():
+            raw_limit = self.pool_limits.get(pid, -1)
+            pool_limit = self.total_memory if raw_limit < 0 else min(self.total_memory, raw_limit)
+            if pid == target_agent.pool:
+                # Entitled ceiling for qid's pool when qid wants up to pool_limit.
+                cap = pool_limit
+            else:
+                cap = min(pool_limit, sum(a.oracle_demand for a in agents))
+            pool_specs[pid] = (self.pool_weights.get(pid, 1.0), cap)
+
+        pool_shares = _weighted_max_min(named_budget, pool_specs)
+        my_pool_share = pool_shares.get(target_agent.pool, 0)
+
+        query_specs: dict[object, tuple[float, int]] = {}
+        for a in pools_to_agents.get(target_agent.pool, ()):
+            q_cap = my_pool_share if a.qid == qid else min(my_pool_share, a.oracle_demand)
+            query_specs[a.qid] = (1.0, q_cap)
+        return _weighted_max_min(my_pool_share, query_specs).get(qid, 0)
+
+    def is_spill_premature(self, qid: int, elastic_pct: float, requested_bytes: int = 0) -> bool:
+        """True if qid is forced to spill while within the elastic part of its oracle fair-share."""
+        agent = self.active_agents.get(qid)
+        if agent is None:
             return False
-        q_share = int(qs["query_share"])
-        usage = int(qs["usage"])
-        if q_share < 0:  # Infinity
-            return True
-        extended_share = int(q_share * extended_pct / 100.0)
+        oracle_share = self.oracle_query_share(qid)
+        elastic_share = int(oracle_share * elastic_pct / 100.0)
         if requested_bytes > 0:
-            return usage + requested_bytes <= extended_share
-        return usage < extended_share
+            return agent.usage + requested_bytes <= elastic_share
+        return agent.usage < elastic_share
 
     def _periodic_update(self) -> None:
         woken = self.client.update()
@@ -409,9 +500,16 @@ class DiscreteEventSim:
         premature_spill_bytes = 0
         irreversible_spills = 0
 
+        completed_latencies_ms: list[float] = []
+        timed_out_queries = 0
+
         for out in self.outcomes.values():
             ooms, total = oom_by_class.get(out.op_class, (0, 0))
             oom_by_class[out.op_class] = (ooms + (1 if out.status == "oom" else 0), total + 1)
+            if out.status == "completed" and out.end_us is not None:
+                completed_latencies_ms.append((out.end_us - out.start_us) / 1000.0)
+            elif out.status == "timeout":
+                timed_out_queries += 1
             total_spill_count += out.total_spill_count
             total_spill_bytes += out.total_spill_bytes
             premature_spill_count += out.premature_spill_count
@@ -452,6 +550,10 @@ class DiscreteEventSim:
 
         avg_util = sum(util_samples) / len(util_samples) if util_samples else 0.0
         fairness = sum(jain_samples) / len(jain_samples) if jain_samples else 1.0
+        avg_completion_ms = (
+            sum(completed_latencies_ms) / len(completed_latencies_ms)
+            if completed_latencies_ms else 0.0
+        )
 
         return ScenarioMetrics(
             name=name,
@@ -467,6 +569,8 @@ class DiscreteEventSim:
             avg_utilization=avg_util,
             peak_utilization=peak_util,
             scheduler_calls=self.client.scheduler_calls,
+            avg_completion_ms=avg_completion_ms,
+            timed_out_queries=timed_out_queries,
             extra=extra or {},
             outcomes=dict(self.outcomes),
         )
@@ -480,6 +584,10 @@ class DiscreteEventSim:
 class BaseQueryAgent:
     """Common lifecycle helper for query-backed actors in the simulation."""
 
+    # Effective NVMe spill write + read-back bandwidth used to charge virtual I/O time.
+    DEFAULT_SPILL_BW_BYTES_PER_SEC = 2048 * MiB
+    REACTIVE_RETRY_US = 10 * MS
+
     def __init__(
         self,
         sim: DiscreteEventSim,
@@ -487,7 +595,8 @@ class BaseQueryAgent:
         pool: str,
         op_class: str,
         *,
-        extended_pct: float = 80.0,
+        elastic_pct: float = 80.0,
+        extended_pct: Optional[float] = None,
         min_mem: int = 8 * MiB,
         initial_demand: int = 0,
         declared_demand: Optional[int] = None,
@@ -495,12 +604,13 @@ class BaseQueryAgent:
         step_period_us: int = 50 * MS,
         use_cpu_task: bool = False,
         cpu_quantum_us: int = 20 * MS,
+        spill_bw_bytes_per_sec: int = DEFAULT_SPILL_BW_BYTES_PER_SEC,
     ):
         self.sim = sim
         self.qid = qid
         self.pool = pool
         self.op_class = op_class
-        self.extended_pct = extended_pct
+        self.elastic_pct = extended_pct if extended_pct is not None else elastic_pct
         self.min_mem = min_mem
         self.initial_demand = initial_demand
         self.declared_demand = declared_demand if declared_demand is not None else initial_demand
@@ -508,6 +618,7 @@ class BaseQueryAgent:
         self.step_period_us = step_period_us
         self.use_cpu_task = use_cpu_task
         self.cpu_quantum_us = cpu_quantum_us
+        self.spill_bw_bytes_per_sec = spill_bw_bytes_per_sec
 
         self.usage = 0
         self.done_steps = 0
@@ -515,7 +626,13 @@ class BaseQueryAgent:
         self.tid = qid * 100 + 1
         self._task_throttled = False
         self._task_timer_seq = 0
+        self._step_spill_delay_us = 0
         self.outcome: Optional[QueryOutcome] = None
+
+    @property
+    def oracle_demand(self) -> int:
+        """True physical working-set demand of this operator (independent of declared_demand)."""
+        return max(self.usage, self.min_mem, self.declared_demand)
 
     def start(self) -> None:
         self.alive = True
@@ -527,7 +644,8 @@ class BaseQueryAgent:
             work_total=self.work_steps,
         )
         self.sim.outcomes[self.qid] = self.outcome
-        self.sim.client.query(self.qid, self.pool, self.extended_pct, self.initial_demand)
+        self.sim.active_agents[self.qid] = self
+        self.sim.client.query(self.qid, self.pool, self.elastic_pct, self.initial_demand)
         if self.declared_demand > 0:
             self.sim.client.demand(self.qid, self.declared_demand)
         if self.use_cpu_task:
@@ -600,19 +718,27 @@ class BaseQueryAgent:
         if self.done_steps >= self.work_steps:
             self._complete()
             return
-        self.on_step()
+        self._step_spill_delay_us = 0
+        progressed = self.on_step()
         if not self.alive:
             return
-        self.done_steps += 1
         assert self.outcome is not None
+        if progressed:
+            self.done_steps += 1
         self.outcome.work_done = self.done_steps
         self.outcome.peak_usage = max(self.outcome.peak_usage, self.usage)
         if self.done_steps >= self.work_steps:
-            self._complete()
+            if self._step_spill_delay_us > 0:
+                self.sim.schedule_after(self._step_spill_delay_us, self._complete)
+            else:
+                self._complete()
+        elif progressed:
+            self._schedule_next_work(self.step_period_us + self._step_spill_delay_us)
         else:
-            self._schedule_next_work(self.step_period_us)
+            # Pure reactive shrink / backpressure stall: costs virtual time without advancing input progress.
+            self._schedule_next_work(max(self.REACTIVE_RETRY_US, self._step_spill_delay_us))
 
-    def on_step(self) -> None:
+    def on_step(self) -> bool:
         raise NotImplementedError
 
     def _record_spill(self, spilled_bytes: int, *, premature: bool) -> None:
@@ -622,6 +748,10 @@ class BaseQueryAgent:
         if premature:
             self.outcome.premature_spill_count += 1
             self.outcome.premature_spill_bytes += spilled_bytes
+        if self.spill_bw_bytes_per_sec > 0 and spilled_bytes > 0:
+            io_us = max(1 * MS, int(spilled_bytes * SEC / self.spill_bw_bytes_per_sec))
+            self._step_spill_delay_us += io_us
+            self.outcome.spill_delay_us += io_us
 
     def _free_mem(self, bytes_: int) -> int:
         actual = min(bytes_, max(0, self.usage - self.min_mem))
@@ -632,6 +762,7 @@ class BaseQueryAgent:
 
     def _fail_oom(self) -> None:
         self.alive = False
+        self.sim.active_agents.pop(self.qid, None)
         assert self.outcome is not None
         self.outcome.status = "oom"
         self.outcome.end_us = self.sim.now_us
@@ -642,7 +773,10 @@ class BaseQueryAgent:
         self.usage = 0
 
     def _complete(self) -> None:
+        if not self.alive:
+            return
         self.alive = False
+        self.sim.active_agents.pop(self.qid, None)
         assert self.outcome is not None
         self.outcome.status = "completed"
         self.outcome.end_us = self.sim.now_us
@@ -672,24 +806,29 @@ class NobleV2Query(BaseQueryAgent):
         self.target_bytes = target_bytes
         self.spill_rate_bytes = spill_rate_bytes
 
-    def on_step(self) -> None:
+    @property
+    def oracle_demand(self) -> int:
+        return max(self.usage, self.min_mem, self.target_bytes)
+
+    def on_step(self) -> bool:
         avail = self.sim.client.avail(self.qid)
         if avail < 0 and self.usage > self.min_mem:
-            premature = self.sim.is_spill_premature(self.qid, self.extended_pct)
+            premature = self.sim.is_spill_premature(self.qid, self.elastic_pct)
             to_free = min(self.spill_rate_bytes, -avail)
             freed = self._free_mem(to_free)
             if freed > 0:
                 self._record_spill(freed, premature=premature)
-            return
+            return False
 
         if self.usage < self.target_bytes:
             grow = min(self.chunk_bytes, self.target_bytes - self.usage)
             if self.sim.client.mem(self.qid, grow, optional=True):
                 self.usage += grow
             else:
-                # Could not grow in RAM -> spill this incoming chunk to disk.
-                premature = self.sim.is_spill_premature(self.qid, self.extended_pct, requested_bytes=grow)
+                # Could not grow in RAM -> spill this incoming chunk inline to disk.
+                premature = self.sim.is_spill_premature(self.qid, self.elastic_pct, requested_bytes=grow)
                 self._record_spill(grow, premature=premature)
+        return True
 
 
 class SemiNobleQuery(BaseQueryAgent):
@@ -719,16 +858,20 @@ class SemiNobleQuery(BaseQueryAgent):
         self.flush_fraction = flush_fraction
         self.in_spilling_mode = False
 
-    def on_step(self) -> None:
+    @property
+    def oracle_demand(self) -> int:
+        return max(self.usage, self.min_mem, self.target_bytes)
+
+    def on_step(self) -> bool:
         if self.in_spilling_mode:
-            # Already irreversibly spilling: every remaining step spills its chunk.
+            # Already irreversibly spilling: every remaining step spills its chunk to disk.
             self._record_spill(self.chunk_bytes, premature=False)
-            return
+            return True
 
         avail = self.sim.client.avail(self.qid)
         if avail < 0 and self.usage > self.min_mem:
             self._trigger_spill()
-            return
+            return False
 
         if self.usage < self.target_bytes:
             grow = min(self.chunk_bytes, self.target_bytes - self.usage)
@@ -737,15 +880,18 @@ class SemiNobleQuery(BaseQueryAgent):
                 # Prod TDqMemoryQuota checks avail on growth callback -> YellowZone
                 if self.sim.client.avail(self.qid) < 0:
                     self._trigger_spill()
+                return True
             else:
                 # Mandatory allocation refused -> try emergency spill, OOM if nothing to spill.
                 if self.usage > self.min_mem:
                     self._trigger_spill()
-                else:
-                    self._fail_oom()
+                    return False
+                self._fail_oom()
+                return False
+        return True
 
     def _trigger_spill(self) -> None:
-        premature = self.sim.is_spill_premature(self.qid, self.extended_pct)
+        premature = self.sim.is_spill_premature(self.qid, self.elastic_pct)
         if self.irreversible:
             self.in_spilling_mode = True
             assert self.outcome is not None
@@ -759,7 +905,13 @@ class SemiNobleQuery(BaseQueryAgent):
 
 
 class TransportQuery(BaseQueryAgent):
-    """Class 3: Streaming channel buffers (updates ExtraDemand, backpressures on avail < 0)."""
+    """Class 3: Streaming channel buffers modeling TChannelQuotaManager.
+
+    Maintains prepaid quota in step_bytes increments, combines local prepaid
+    AvailableQuota with scheduler availability, backpressures on combined
+    avail < 0, and only returns excess steps when AvailableQuota exceeds
+    free_threshold_steps * step_bytes + min_mem (10 * step + DataMemoryLimit).
+    """
 
     def __init__(
         self,
@@ -770,36 +922,61 @@ class TransportQuery(BaseQueryAgent):
         step_bytes: int = 8 * MiB,
         max_inflight: int = 128 * MiB,
         cold_inflight: int = 16 * MiB,
+        free_threshold_steps: int = 10,
         **kwargs,
     ):
         super().__init__(sim, qid, pool, "transport", **kwargs)
         self.step_bytes = step_bytes
         self.max_inflight = max_inflight
         self.cold_inflight = cold_inflight
+        self.free_threshold_steps = free_threshold_steps
+        self.inflight = self.min_mem
         self.backpressured_steps = 0
 
-    def on_step(self) -> None:
-        avail = self.sim.client.avail(self.qid)
-        if avail < 0:
-            self.backpressured_steps += 1
-            if self.usage > self.cold_inflight:
-                freed = self._free_mem(min(self.step_bytes, self.usage - self.cold_inflight))
-                if freed > 0:
-                    self.sim.client.demand(self.qid, self.usage)
-            return
+    @property
+    def oracle_demand(self) -> int:
+        return max(self.usage, self.min_mem, self.max_inflight)
 
-        if self.usage < self.max_inflight:
-            grow = min(self.step_bytes, self.max_inflight - self.usage)
-            self.sim.client.demand(self.qid, self.usage + grow)
-            if self.sim.client.mem(self.qid, grow, optional=False):
-                self.usage += grow
+    def _drain_excess_quota(self) -> None:
+        threshold = self.free_threshold_steps * self.step_bytes + self.min_mem
+        available_quota = self.usage - self.inflight
+        while available_quota > threshold and self.usage - self.step_bytes >= self.min_mem:
+            self.sim.client.free(self.qid, self.step_bytes)
+            self.usage -= self.step_bytes
+            self.sim.client.demand(self.qid, max(self.declared_demand, self.usage))
+            available_quota -= self.step_bytes
+
+    def on_step(self) -> bool:
+        available_quota = max(0, self.usage - self.inflight)
+        sched_avail = self.sim.client.avail(self.qid)
+        combined_avail = available_quota + sched_avail if sched_avail < 0 else max(available_quota, sched_avail)
+        if combined_avail < 0:
+            self.backpressured_steps += 1
+            if self.inflight > self.cold_inflight:
+                self.inflight -= min(self.step_bytes, self.inflight - self.cold_inflight)
+                self._drain_excess_quota()
+            return False
+
+        if self.inflight < self.max_inflight:
+            grow = min(self.step_bytes, self.max_inflight - self.inflight)
+            if self.inflight + grow > self.usage:
+                deficit = self.inflight + grow - self.usage
+                alloc = ((deficit + self.step_bytes - 1) // self.step_bytes) * self.step_bytes
+                self.sim.client.demand(self.qid, max(self.declared_demand, self.usage + alloc))
+                if self.sim.client.mem(self.qid, alloc, optional=False):
+                    self.usage += alloc
+                    self.inflight += grow
+                else:
+                    self.backpressured_steps += 1
+                    self.sim.client.demand(self.qid, max(self.declared_demand, self.usage))
+                    return False
             else:
-                self.backpressured_steps += 1
-                self.sim.client.demand(self.qid, self.usage)
+                self.inflight += grow
+        return True
 
 
 class BoundedBufferQuery(BaseQueryAgent):
-    """Class 4: Self-bounded sawtooth flusher (grows to mem_limit, flushes, repeats)."""
+    """Class 4: Self-bounded sawtooth flusher (grows to buffer_limit, flushes, repeats)."""
 
     def __init__(
         self,
@@ -815,14 +992,19 @@ class BoundedBufferQuery(BaseQueryAgent):
         self.chunk_bytes = chunk_bytes
         self.buffer_limit = buffer_limit
 
-    def on_step(self) -> None:
+    @property
+    def oracle_demand(self) -> int:
+        return max(self.usage, self.min_mem, self.buffer_limit)
+
+    def on_step(self) -> bool:
         if self.usage + self.chunk_bytes > self.buffer_limit:
             self._free_mem(self.usage - self.min_mem)
-            return
+            return True
         if self.sim.client.mem(self.qid, self.chunk_bytes, optional=False):
             self.usage += self.chunk_bytes
-        else:
-            self._fail_oom()
+            return True
+        self._fail_oom()
+        return False
 
 
 class NegligentQuery(BaseQueryAgent):
@@ -854,10 +1036,14 @@ class NegligentQuery(BaseQueryAgent):
         self.rehash_every_steps = rehash_every_steps
         self.force_spike = force_spike
 
-    def on_step(self) -> None:
+    @property
+    def oracle_demand(self) -> int:
+        return max(self.usage, self.min_mem, self.target_bytes)
+
+    def on_step(self) -> bool:
         if self.profile == "plateau":
             if self.usage >= self.target_bytes:
-                return
+                return True
             grow = min(self.chunk_bytes, self.target_bytes - self.usage)
         elif self.profile == "rehash":
             if self.done_steps > 0 and self.done_steps % self.rehash_every_steps == 0:
@@ -868,15 +1054,17 @@ class NegligentQuery(BaseQueryAgent):
             grow = min(self.chunk_bytes, max(0, self.target_bytes - self.usage))
 
         if grow <= 0:
-            return
+            return True
 
         if self.force_spike:
             self.sim.client.force_mem(self.qid, grow)
             self.usage += grow
-        elif self.sim.client.mem(self.qid, grow, optional=False):
+            return True
+        if self.sim.client.mem(self.qid, grow, optional=False):
             self.usage += grow
-        else:
-            self._fail_oom()
+            return True
+        self._fail_oom()
+        return False
 
 
 class DefaultPoolBurst:
@@ -889,14 +1077,15 @@ class DefaultPoolBurst:
         *,
         burst_bytes: int = 300 * MiB,
         hold_us: int = 500 * MS,
-        extended_pct: float = 80.0,
+        elastic_pct: float = 80.0,
+        extended_pct: Optional[float] = None,
         use_query_node: bool = False,
     ):
         self.sim = sim
         self.qid = qid
         self.burst_bytes = burst_bytes
         self.hold_us = hold_us
-        self.extended_pct = extended_pct
+        self.elastic_pct = extended_pct if extended_pct is not None else elastic_pct
         self.use_query_node = use_query_node
 
     def start(self) -> None:
@@ -909,12 +1098,13 @@ class DefaultPoolBurst:
         )
         self.sim.outcomes[self.qid] = outcome
         if self.use_query_node:
-            self.sim.client.query(self.qid, "default", self.extended_pct, 0)
+            self.sim.client.query(self.qid, "default", self.elastic_pct, 0)
         else:
-            self.sim.client.default_mem(self.qid, self.extended_pct)
+            self.sim.client.default_mem(self.qid, self.elastic_pct)
 
         if self.sim.client.mem(self.qid, self.burst_bytes, optional=False):
             outcome.peak_usage = self.burst_bytes
+            self.sim.active_default_bursts[self.qid] = self.burst_bytes
             self.sim.schedule_after(self.hold_us, lambda: self._finish(outcome))
         else:
             outcome.status = "oom"
@@ -922,6 +1112,7 @@ class DefaultPoolBurst:
             self.sim.client.query_end(self.qid)
 
     def _finish(self, outcome: QueryOutcome) -> None:
+        self.sim.active_default_bursts.pop(self.qid, None)
         outcome.status = "completed"
         outcome.work_done = 1
         outcome.end_us = self.sim.now_us

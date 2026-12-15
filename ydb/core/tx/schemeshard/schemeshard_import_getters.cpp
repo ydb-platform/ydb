@@ -784,12 +784,15 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         Schedule(ColumnExpressionAttemptDeadline - now, new TEvColumnExpressionTimeout(++ColumnExpressionCookie));
 
         const auto& tenant = AppData()->TenantName;
-        if (!std::exchange(DiscoverColumnExpressionService, false) &&
+        const bool forceDiscovery = std::exchange(DiscoverColumnExpressionService, false);
+        if (!forceDiscovery &&
             (CanonizePath(tenant) == Database || (tenant.empty() && SplitPath(Database).size() == 1)))
         {
             return SendColumnExpressionRequest(SelfId().NodeId(), Database);
         }
-        ColumnExpressionDiscoverer = Register(CreateDiscoverer(NKqp::MakeKqpResourceExchangeBoardPath, Database, SelfId()));
+        const auto preferredLocalService = forceDiscovery ? TActorId{} : NKqp::MakeKqpCompileServiceID(SelfId().NodeId());
+        ColumnExpressionDiscoverer = Register(CreateDiscoverer(NKqp::MakeKqpResourceExchangeBoardPath,
+            Database, SelfId(), preferredLocalService));
     }
 
     void SendColumnExpressionRequest(ui32 node, const TString& computeDatabase) {
@@ -811,6 +814,9 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
         ColumnExpressionDiscoverer = {};
         const auto& discovered = *ev->Get();
+        if (discovered.LocalNodeId) {
+            return SendColumnExpressionRequest(discovered.LocalNodeId, discovered.Database);
+        }
         if (discovered.InfoEntries.empty()) {
             return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No KQP node found for import database");
         }

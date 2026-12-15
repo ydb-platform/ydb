@@ -47,6 +47,23 @@ namespace NActors {
         static TVector<const char*> Reasons;
     };
 
+    // Interconnect session implementation that carries a connection: TInterconnectSessionTCP (v1) or
+    // TInterconnectSessionTCPv2 (v2, io_uring data plane).
+    enum class EInterconnectSessionVersion : ui8 {
+        None,
+        V1,
+        V2,
+    };
+
+    inline TStringBuf ToStringBuf(EInterconnectSessionVersion version) {
+        switch (version) {
+            case EInterconnectSessionVersion::None: return {};
+            case EInterconnectSessionVersion::V1: return "v1";
+            case EInterconnectSessionVersion::V2: return "v2";
+        }
+        return {};
+    }
+
     struct TProgramInfo {
         ui64 PID = 0;
         ui64 StartTime = 0;

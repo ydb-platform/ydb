@@ -94,14 +94,45 @@ namespace NInterconnect {
                 return res;
             }
 
+            static void OutputSessionVersion(IOutputStream& str, EInterconnectSessionVersion version) {
+                switch (version) {
+                    case EInterconnectSessionVersion::None:
+                        break;
+                    case EInterconnectSessionVersion::V1:
+                        str << "<span class='label label-default' title='Interconnect v1'>v1</span>";
+                        break;
+                    case EInterconnectSessionVersion::V2:
+                        str << "<span class='label label-success' title='Interconnect v2 (io_uring)'>v2</span>";
+                        break;
+                }
+            }
+
             TString GenerateHtml() {
                 TStringStream str;
                 HTML(str) {
+                    ui32 connectedV1 = 0;
+                    ui32 connectedV2 = 0;
+                    ui32 notConnected = 0;
+                    for (const auto& [nodeId, info] : Stats) {
+                        if (!info.Connected) {
+                            ++notConnected;
+                        } else if (info.SessionVersion == EInterconnectSessionVersion::V2) {
+                            ++connectedV2;
+                        } else {
+                            ++connectedV1;
+                        }
+                    }
+                    str << "<p>Connected peers: <strong>" << connectedV1 + connectedV2 << "</strong> (";
+                    OutputSessionVersion(str, EInterconnectSessionVersion::V1);
+                    str << " " << connectedV1 << ", ";
+                    OutputSessionVersion(str, EInterconnectSessionVersion::V2);
+                    str << " " << connectedV2 << "), not connected: " << notConnected << "</p>";
                     TABLE_CLASS("table-sortable table") {
                         TABLEHEAD() {
                             TABLER() {
                                 TABLEH() { str << "Peer node id"; }
                                 TABLEH() { str << "State"; }
+                                TABLEH() { str << "Session"; }
                                 TABLEH() { str << "Ping"; }
                                 TABLEH() { str << "Clock skew"; }
                                 TABLEH() { str << "Scope id"; }
@@ -123,6 +154,7 @@ namespace NInterconnect {
                                 TABLER() {
                                     TABLED() { str << "<a href='" << kv.second.Path << "'>" << kv.first << "</a>"; }
                                     TABLED() { str << kv.second.State; }
+                                    TABLED() { OutputSessionVersion(str, kv.second.SessionVersion); }
                                     TABLED() {
                                         if (kv.second.Ping != TDuration::Zero()) {
                                             str << kv.second.Ping;
@@ -177,6 +209,7 @@ namespace NInterconnect {
 
                     auto id = [](const auto& x) { return x; };
                     auto toString = [](const auto& x) { return x.ToString(); };
+                    auto versionToString = [](EInterconnectSessionVersion x) { return TString(ToStringBuf(x)); };
 
 #define JSON(NAME, FUN) item[#NAME] = FUN(info.NAME);
                     JSON(Path, id)
@@ -195,6 +228,7 @@ namespace NInterconnect {
                     JSON(ClockSkew, id)
                     JSON(Encryption, id)
                     JSON(Compression, id)
+                    JSON(SessionVersion, versionToString)
 #undef JSON
 
                     json[ToString(nodeId)] = item;

@@ -2085,12 +2085,23 @@ public:
         if (domainId) {
             out << "<tr><td><span id='alert-placeholder' class='glyphicon' style='height:14px'></span>" << "Tenant:" << "</td>";
             TDomainInfo* domainInfo = Self->FindDomain(domainId);
+            out << "<td style='white-space:nowrap'><a id='tenant-path' style='font-family:monospace;vertical-align:middle' href='"
+                << "?TabletID=" << domainId.GetSchemeShard()
+                << "&amp;Page=PathInfo"
+                << "&amp;OwnerPathId=" << domainId.GetSchemeShard()
+                << "&amp;LocalPathId=" << domainId.GetPathId() << "'>";
             if (domainInfo && domainInfo->Path) {
-                out << "<td>" << domainInfo->Path << "</td>";
+                out << EncodeHtmlPcdata(domainInfo->Path);
             } else {
-                out << "<td>" << domainId << "</td>";
+                out << domainId;
             }
-            out << "<td></tr>";
+            out << "</a>";
+            if (domainInfo && domainInfo->Path.StartsWith('/')) {
+                out << " <button type='button' class='btn btn-link btn-xs' title='Copy tenant path' aria-label='Copy tenant path' onclick='copyTenantPath()'>"
+                       "<svg aria-hidden='true' style='display:block' width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5'>"
+                       "<path d='M4 10H2V2h8v2'/><rect x='5.5' y='5.5' width='8' height='9' rx='1'/></svg></button>";
+            }
+            out << "</td></tr>";
         }
 
         out << "<tr><td>" << "Nodes:" << "</td><td id='aliveNodes'>" << aliveNodes << "</td></tr>";
@@ -2146,7 +2157,7 @@ public:
 
         out << "<details id='named_resources' style='margin-bottom:10px'"
             << (Self->NamedResourceRegistry.GetKnownNames().empty() ? " hidden" : "") << ">"
-            << "<summary>Named resources</summary><table class='simple-table1'>"
+            << "<summary style='display:list-item'>Named resources</summary><table class='simple-table1'>"
                "<thead><tr><th>Named resource</th><th>Balance mode</th><th>Total</th><th>Transferable</th>"
                "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr></thead>"
                "<tbody id='named_resource_rows'></tbody></table></details>";
@@ -2552,6 +2563,27 @@ $('.container')
     .toggleClass('container container-fluid')
     .css('padding-left', '1%')
     .css('padding-right', '1%');
+
+async function copyTenantPath() {
+    const link = document.getElementById('tenant-path');
+    if (navigator.clipboard) {
+        try {
+            await navigator.clipboard.writeText(link.textContent);
+            return;
+        } catch {
+            // Fall back to copying the selected text if the clipboard permission is denied.
+        }
+    }
+
+    const range = document.createRange();
+    range.selectNodeContents(link);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (document.execCommand('copy')) {
+        selection.removeAllRanges();
+    }
+}
 
 function refreshReassignGroups(types, status) {
     if (types) {
@@ -3058,7 +3090,8 @@ function kickNode(element, nodeId) {
 
 // node monitoring through the mon proxy, it needs neither the node's host nor its port
 function nodeMonitoringLink(node) {
-    return '<a href="/node/' + node.Id + '/">' + node.Name + '</a>';
+    const href = window.location.pathname.replace(/\/(?:node\/\d+\/)?tablets\/app(?:\/secure)?\/?$/, '/node/' + node.Id + '/internal');
+    return $('<a>', {href, text: node.Name})[0].outerHTML;
 }
 
 function drainNode(element, nodeId) {

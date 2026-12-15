@@ -247,6 +247,7 @@ class YdbQueue(object):
         self.copies_dir = os.path.join(self.working_dir, 'copies')
         self.table_name = table_name if table_name is not None else self.table_name_with_timestamp()
         self.queries = {}
+        self._last_missing_write_table = None
         self.pool = pool
         self.driver = driver
         self.stats = stats
@@ -316,6 +317,8 @@ class YdbQueue(object):
                 if len(issues) == 1 and issues[0].message == propagate_bad_request and not issues[0].issues:
                     raise
             self.stats.save_event(event_kind, e.status)
+            if event_kind == EventKind.WRITE and isinstance(e, ydb.SchemeError):
+                self._refresh_write_table()
             return None
         except Exception as e:
             # print(f'{event_kind}: produced an unxpected error {e}')
@@ -346,11 +349,24 @@ class YdbQueue(object):
             self.copies_dir, response, switch=False
         )
 
+    def _refresh_write_table(self):
+        # Another worker may already have rotated and dropped this table.
+        # Check once per table between regular directory scans.
+        if self.table_name == self._last_missing_write_table:
+            return
+        failed_table = self.table_name
+        try:
+            self.list_working_dir()
+        except ydb.Error as error:
+            print(f"Could not refresh queue after a write to {failed_table}: {error}")
+        self._last_missing_write_table = failed_table
+
     def list_working_dir(self):
         response = self.driver.scheme_client.list_directory(self.working_dir, settings=self.ops)
         self.process_dir_content(
             self.working_dir, response, switch=True,
         )
+        self._last_missing_write_table = None
 
     def generate_alter_column_id(self):
         val = random.randint(1, 100000)

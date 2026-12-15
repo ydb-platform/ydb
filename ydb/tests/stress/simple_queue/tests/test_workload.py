@@ -45,6 +45,23 @@ class TestYdbWorkload(StressFixture):
             result = pool.execute_with_retries(f"SELECT COUNT(*) AS n FROM `{queue.table_name}`")
             assert result[0].rows[0].n == 1
 
+    def test_write_after_queue_rotation(self):
+        stats = WorkloadStats(*EventKind.list())
+        with InstrumentedQuerySessionPool(self.driver, size=1) as pool:
+            queue = YdbQueue(0, self.database, stats, self.driver, pool, "row", False, blob_min_size=8)
+            old_table = queue.table_name
+            new_table = old_table + "_next"
+            queue.prepare_new_queue(new_table)
+            pool.execute_with_retries(f"DROP TABLE `{old_table}`")
+
+            queue.write()
+            queue.write()
+
+            assert stats.by_events_stats[EventKind.WRITE]["Scheme_error"].get() == 1
+            assert stats.by_events_stats[EventKind.WRITE]["Success"].get() == 1
+            result = pool.execute_with_retries(f"SELECT COUNT(*) AS n FROM `{new_table}`")
+            assert result[0].rows[0].n == 1
+
     def test_column_compaction(self):
         stats = WorkloadStats(*EventKind.list())
         with InstrumentedQuerySessionPool(self.driver, size=1) as pool:

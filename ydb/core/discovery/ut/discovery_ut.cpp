@@ -1,10 +1,105 @@
 #include <ydb/core/discovery/discovery.h>
+#include <ydb/core/base/path.h>
+#include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NDiscovery {
+
+Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
+    Y_UNIT_TEST(SelectsComputeDatabase) {
+        NActors::TTestActorRuntime runtime;
+        TAppPrepare app(TAppPrepare::TLightweightTag{});
+        app.AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("Root").Release());
+        runtime.Initialize(app.Unwrap());
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto scheme = runtime.AllocateEdgeActor();
+        const auto board = runtime.AllocateEdgeActor();
+        const auto replica = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeSchemeCacheID(), scheme);
+        runtime.RegisterService(MakeStateStorageProxyID(), board);
+
+        using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        using TMode = NKikimrSubDomains::EServerlessComputeResourcesMode;
+        const TString tenant = "/Root/Tenant";
+        const TString shared = "/Root/Shared";
+        const TPathId tenantId(1, 2);
+        const TPathId sharedId(1, 3);
+
+        const auto reply = [&](TEvNavigate::TPtr& ev, const TString& database, TNavigate::EKind kind,
+            const TPathId& domain, const TPathId& resources, TMode mode = TMode::EServerlessComputeResourcesModeUnspecified)
+        {
+            auto& request = ev->Get()->Request;
+            auto& entry = request->ResultSet.front();
+            entry.Status = TNavigate::EStatus::Ok;
+            entry.Kind = kind;
+            entry.Path = SplitPath(database);
+            entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(domain, resources);
+            if (mode != TMode::EServerlessComputeResourcesModeUnspecified) {
+                entry.DomainInfo->ServerlessComputeResourcesMode = mode;
+            }
+            runtime.Send(ev->Sender, scheme, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
+        };
+
+        struct TScenario {
+            TMode Mode;
+            bool NoPublisher = false;
+        };
+        const TVector<TScenario> modes = {
+            {TMode::EServerlessComputeResourcesModeUnspecified},
+            {TMode::EServerlessComputeResourcesModeShared},
+            {TMode::EServerlessComputeResourcesModeExclusive},
+            {TMode::EServerlessComputeResourcesModeUnspecified, true},
+        };
+        for (const auto& [mode, noPublisher] : modes) {
+            const bool legacy = mode == TMode::EServerlessComputeResourcesModeUnspecified;
+            const bool useShared = mode == TMode::EServerlessComputeResourcesModeShared;
+            const auto& expected = useShared ? shared : tenant;
+            runtime.Register(CreateDiscoverer(&MakeEndpointsBoardPath, tenant, edge));
+            auto navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
+            UNIT_ASSERT_VALUES_EQUAL(CanonizePath(navigate->Get()->Request->ResultSet.front().Path), tenant);
+            UNIT_ASSERT(!navigate->Get()->Request->ResultSet.front().SyncVersion);
+            reply(navigate, tenant, legacy ? TNavigate::KindSubdomain : TNavigate::KindExtSubdomain,
+                tenantId, legacy ? tenantId : sharedId, mode);
+            if (useShared) {
+                navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
+                UNIT_ASSERT_VALUES_EQUAL(navigate->Get()->Request->ResultSet.front().TableId.PathId, sharedId);
+                reply(navigate, shared, TNavigate::KindExtSubdomain, sharedId, sharedId);
+            }
+
+            const auto resolve = runtime.GrabEdgeEvent<TEvStateStorage::TEvResolveBoard>(board);
+            auto resolved = MakeHolder<TEvStateStorage::TEvResolveReplicasList>();
+            resolved->ClusterStateGeneration = 1;
+            resolved->ClusterStateGuid = 1;
+            resolved->ReplicaGroups.push_back({{replica}, false, ERingGroupState::PRIMARY});
+            runtime.Send(resolve->Sender, board, resolved.Release());
+
+            const auto lookup = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaBoardLookup>(replica);
+            const auto& record = lookup->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetPath(), MakeEndpointsBoardPath(expected));
+            auto info = MakeHolder<TEvStateStorage::TEvReplicaBoardInfo>(
+                record.GetPath(), noPublisher, record.GetClusterStateGeneration(), record.GetClusterStateGuid());
+            if (!noPublisher) {
+                NActors::ActorIdToProto(edge, info->Record.AddInfo()->MutableOwner());
+            }
+            runtime.Send(new NActors::IEventHandle(lookup->Sender, replica, info.Release(), 0, lookup->Cookie));
+
+            if (noPublisher) {
+                const auto error = runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge);
+                UNIT_ASSERT(error->Get()->Status == TEvDiscovery::TEvError::RESOLVE_ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(error->Get()->Error,
+                    TStringBuilder() << "Compute nodes are unavailable for database '" << tenant << "'");
+                continue;
+            }
+            const auto data = runtime.GrabEdgeEvent<TEvDiscovery::TEvDiscoveryData>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(data->Get()->Database, expected);
+            UNIT_ASSERT(data->Get()->InfoEntries.contains(edge));
+        }
+    }
+}
 
 Y_UNIT_TEST_SUITE(DiscoveryCache) {
     Y_UNIT_TEST(ResetOnlyParkedPolls) {

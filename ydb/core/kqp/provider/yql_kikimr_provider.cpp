@@ -350,6 +350,28 @@ std::optional<TString> TKikimrTablesData::GetTempTablePath(const TStringBuf& tab
     return std::nullopt;
 }
 
+const TTypeAnnotationNode* MakeKikimrColumnType(const NKikimr::NScheme::TTypeInfo& typeInfo,
+    bool notNull, TExprContext& ctx, std::optional<TStringBuf> ordinaryTypeName)
+{
+    const TTypeAnnotationNode* type;
+    switch (typeInfo.GetTypeId()) {
+        case NKikimr::NScheme::NTypeIds::Pg:
+            return ctx.MakeType<TPgExprType>(NKikimr::NPg::PgTypeIdFromTypeDesc(typeInfo.GetPgTypeDesc()));
+        case NKikimr::NScheme::NTypeIds::Decimal: {
+            const auto& decimal = typeInfo.GetDecimalType();
+            type = ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal,
+                ToString(decimal.GetPrecision()), ToString(decimal.GetScale()));
+            break;
+        }
+        default:
+            type = ctx.MakeType<TDataExprType>(ordinaryTypeName
+                ? NKikimr::NUdf::GetDataSlot(*ordinaryTypeName)
+                : NKikimr::NUdf::GetDataSlot(typeInfo.GetTypeId()));
+            break;
+    }
+    return notNull ? type : ctx.MakeType<TOptionalExprType>(type);
+}
+
 bool TKikimrTableDescription::Load(TExprContext& ctx, bool withSystemColumns) {
     ColumnTypes.clear();
     DefaultExpressionLambdas.clear();
@@ -357,27 +379,7 @@ bool TKikimrTableDescription::Load(TExprContext& ctx, bool withSystemColumns) {
     TVector<const TItemExprType*> items;
     for (auto pair : Metadata->Columns) {
         auto& column = pair.second;
-        const TTypeAnnotationNode *type;
-        switch (column.TypeInfo.GetTypeId()) {
-        case NKikimr::NScheme::NTypeIds::Pg: {
-            type = ctx.MakeType<TPgExprType>(NKikimr::NPg::PgTypeIdFromTypeDesc(column.TypeInfo.GetPgTypeDesc()));
-            break;
-        }
-        case NKikimr::NScheme::NTypeIds::Decimal: {
-            const NKikimr::NScheme::TDecimalType& decimal = column.TypeInfo.GetDecimalType();
-            type = ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal, ToString(decimal.GetPrecision()), ToString(decimal.GetScale()));
-            if (!column.NotNull)
-                type = ctx.MakeType<TOptionalExprType>(type);
-            break;
-        }
-        default: {
-            type = ctx.MakeType<TDataExprType>(NKikimr::NUdf::GetDataSlot(column.Type));
-            if (!column.NotNull)
-                type = ctx.MakeType<TOptionalExprType>(type);
-            break;
-        }
-        }
-
+        const auto* type = MakeKikimrColumnType(column.TypeInfo, column.NotNull, ctx, column.Type);
 
         items.push_back(ctx.MakeType<TItemExprType>(column.Name, type));
 

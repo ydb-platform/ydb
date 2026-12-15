@@ -1807,6 +1807,7 @@ public:
     THashMap<TString, TImportInfo::TPtr> ImportsByUid;
     TSet<std::pair<TInstant, ui64>> ImportsByTime;
     THashMap<TTxId, std::pair<ui64, ui32>> TxIdToImport;
+    std::shared_ptr<const TImportDatabaseCheck> ImportDatabaseCheck;
     THashSet<TActorId> RunningImportSchemeGetters;
     THashSet<TActorId> RunningImportSchemeQueryExecutors;
     THashSet<TActorId> RunningImportKesusRestorers;

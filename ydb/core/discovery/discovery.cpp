@@ -685,6 +685,8 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult> SchemeCacheResponse;
 
+    TString LookupDatabase;
+    TActorId BoardLookup;
     bool ResolveResources = false;
     ui64 LookupCookie = 0;
 
@@ -716,7 +718,7 @@ public:
     }
 
     void Bootstrap() {
-        if (!IsLongPoll()) {
+        if (CacheId && !IsLongPoll()) {
             Lookup(Database);
         }
         Navigate(Database);
@@ -729,8 +731,28 @@ public:
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
             hFunc(TEvDiscovery::TEvError, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            hFunc(TEvStateStorage::TEvBoardInfo, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
+    }
+
+    void PassAway() override {
+        if (BoardLookup) {
+            Send(BoardLookup, new TEvents::TEvPoisonPill());
+        }
+        TActorBootstrapped<TDiscoverer>::PassAway();
+    }
+
+    void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
+        if (ev->Sender != BoardLookup) {
+            return;
+        }
+
+        BoardLookup = {};
+        LookupResponse = MakeHolder<TEvDiscovery::TEvDiscoveryData>();
+        LookupResponse->Status = ev->Get()->Status;
+        LookupResponse->InfoEntries = std::move(ev->Get()->InfoEntries);
+        MaybeReply();
     }
 
     void Handle(TEvDiscovery::TEvError::TPtr& ev) {
@@ -801,41 +823,23 @@ public:
                 "Requested path is not database name"));
         }
 
-        auto info = entry.DomainInfo;
+        const auto& info = *entry.DomainInfo;
         if (IsLongPoll() && !ResolveResources) {
-            Poll.DatabaseId = info->DomainKey;
+            Poll.DatabaseId = info.DomainKey;
         }
-        if (NeedResolveResources(info)) {
+        const auto& computeDomain = info.GetComputeDomainKey();
+        if (computeDomain != info.DomainKey) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
-                {"domainKey", info->DomainKey},
-                {"resourcesDomainKey", info->ResourcesDomainKey});
+                {"domainKey", info.DomainKey},
+                {"resourcesDomainKey", computeDomain});
 
-            Navigate(info->ResourcesDomainKey);
+            Navigate(computeDomain);
             ResolveResources = true;
-        } else if (ResolveResources || IsLongPoll()) {
+        } else if (!CacheId || ResolveResources || IsLongPoll()) {
             Lookup(CanonizePath(entry.Path));
         }
 
         MaybeReply();
-    }
-
-    static bool NeedResolveResources(TIntrusivePtr<NSchemeCache::TDomainInfo> domainInfo) {
-        if (!domainInfo->IsServerless()) {
-            return false;
-        }
-
-        if (domainInfo->ServerlessComputeResourcesMode.Empty()) {
-            return true;
-        }
-
-        switch (*domainInfo->ServerlessComputeResourcesMode) {
-            case NKikimrSubDomains::EServerlessComputeResourcesModeExclusive:
-                return false;
-            case NKikimrSubDomains::EServerlessComputeResourcesModeShared:
-                return true;
-            default:
-                return true;
-        }
     }
 
     void MaybeReply() {
@@ -846,10 +850,15 @@ public:
         if (LookupResponse->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Lookup error",
                 {"status", ui64(LookupResponse->Status)});
+            if (!CacheId) {
+                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
+                    TStringBuilder() << "Compute nodes are unavailable for database '" << LookupDatabase << "'"));
+            }
             return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
                 "Database nodes resolve failed with no certain result"));
         }
 
+        LookupResponse->Database = LookupDatabase;
         Reply(LookupResponse.Release());
     }
 
@@ -876,6 +885,13 @@ public:
         }
 
         const auto reqPath = MakeLookupPath(database);
+        LookupDatabase = std::move(database);
+        LookupResponse.Reset();
+
+        if (!CacheId) {
+            BoardLookup = Register(CreateBoardLookupActor(reqPath, SelfId(), EBoardLookupMode::Second));
+            return;
+        }
 
         NDiscoveryPrivate::TPendingPoll pending;
         if (!Poll.SnapshotHash.empty()) {
@@ -883,7 +899,6 @@ public:
             pending = ActivePoll;
         }
         Send(CacheId, new NDiscoveryPrivate::TEvPrivate::TEvRequest(reqPath, ReturnSerializedMessage, std::move(pending)), 0, ++LookupCookie);
-        LookupResponse.Reset();
     }
 
     static void FillNavigateKey(const TString& path, NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
@@ -921,6 +936,10 @@ IActor* CreateDiscoverer(
         const TActorId& replyTo,
         const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll) {
     return new TDiscoverer(f, database, returnSerializedMessage, replyTo, cacheId, std::move(poll));
+}
+
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo) {
+    return CreateDiscoverer(std::move(f), database, false, replyTo, {});
 }
 
 IActor* CreateDiscoveryCache(const TString& endpointId, const TMaybe<TActorId>& nameserviceActorId) {

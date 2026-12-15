@@ -5291,6 +5291,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         item.Table = table;
                     }
 
+                    if (rowset.HaveValue<Schema::ImportItems::ValidatedTableColumns>()) {
+                        Y_ABORT_UNLESS(ParseFromStringNoSizeLimit(item.ValidatedTableColumns.ConstructInPlace(),
+                            rowset.GetValue<Schema::ImportItems::ValidatedTableColumns>()));
+                    }
+
                     if (rowset.HaveValue<Schema::ImportItems::CreationQuery>()) {
                         item.CreationQuery = rowset.GetValue<Schema::ImportItems::CreationQuery>();
                     }

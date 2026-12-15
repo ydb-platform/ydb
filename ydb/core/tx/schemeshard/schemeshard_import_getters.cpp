@@ -12,15 +12,20 @@
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/discovery/discovery.h>
 #include <ydb/core/kesus/tablet/quoter_resource_tree.h>
 #include <ydb/core/kesus/tablet/semaphore_limits.h>
+#include <ydb/core/kqp/common/compilation/column_expressions.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/wrappers/retry_policy.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/backup/proto/proto.h>
+#include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
 #include <ydb/public/api/protos/ydb_import.pb.h>
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
@@ -29,6 +34,7 @@
 #include <library/cpp/json/json_reader.h>
 
 #include <util/generic/hash_set.h>
+#include <util/random/random.h>
 #include <util/stream/file.h>
 #include <util/system/fs.h>
 #include <util/folder/path.h>
@@ -315,8 +321,21 @@ protected:
     const TStringBuf StoragePrefix;
 };
 
-// Downloads scheme-related objects from S3
+// Downloads scheme-related objects from backup storage.
 class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
+    using TValidationRequest = NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest;
+
+    struct TEvColumnExpressionTimeout : TEventLocal<TEvColumnExpressionTimeout, TEvents::ES_PRIVATE> {
+        explicit TEvColumnExpressionTimeout(ui64 cookie)
+            : Cookie(cookie)
+        {}
+
+        const ui64 Cookie;
+    };
+
+    static constexpr auto ColumnExpressionValidationTimeout = TDuration::Minutes(3);
+    static constexpr auto ColumnExpressionValidationRetryDelay = TDuration::Seconds(3);
+
     static TString GetItemSource(const TImportInfo& importInfo, ui32 itemIdx) {
         TString srcPrefix = importInfo.GetItemSrcPrefix(itemIdx);
 
@@ -700,18 +719,177 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << SchemeKey << ": unsupported scheme object type");
         }
 
-        auto nextStep = [this]() {
-            if (NeedDownloadPermissions) {
-                StartDownloadingPermissions();
-            } else {
-                StartDownloadingAdditionalObjects();
-            }
-        };
+        auto nextStep = [this]() { ValidateColumnExpressions(); };
 
         if (NeedValidateChecksums) {
             StartValidatingChecksum(SchemeKey, content, nextStep);
         } else {
             nextStep();
+        }
+    }
+
+    bool IsCurrentSchemeGetter() const {
+        return ImportInfo->State == TImportInfo::EState::Waiting
+            && ImportInfo->Items.at(ItemIdx).SchemeGetter == SelfId();
+    }
+
+    bool CheckColumnExpressionDatabase() {
+        const auto check = DatabaseCheck.lock();
+        if (!check) {
+            PassAway();
+            return false;
+        }
+        if ((*check)(ImportInfo->DomainPathId)) {
+            return true;
+        }
+        Reply(Ydb::StatusIds::SCHEME_ERROR, "Import database no longer exists");
+        return false;
+    }
+
+    void ValidateColumnExpressions() {
+        if (ColumnExpressionService || ColumnExpressionDiscoverer || !IsCurrentSchemeGetter()) {
+            return;
+        }
+        const auto& table = ImportInfo->Items.at(ItemIdx).Table;
+        if (!table || table->store_type() == Ydb::Table::STORE_TYPE_COLUMN || !HasColumnExpressions(table->columns())) {
+            return DownloadSchemeDependencies();
+        }
+        if (!CheckColumnExpressionDatabase()) {
+            return;
+        }
+
+        NKikimrSchemeOp::TTableDescription schema;
+        Ydb::StatusIds::StatusCode status;
+        TString error;
+        if (!FillColumnDescription(schema, table->columns(), status, error, /*allowExpressions=*/true)) {
+            return Reply(status, error);
+        }
+
+        const auto now = TActivationContext::Now();
+        if (!ColumnExpressionValidationDeadline) {
+            ColumnExpressionValidationDeadline = now + ColumnExpressionValidationTimeout;
+        }
+        if (now >= ColumnExpressionValidationDeadline) {
+            return Reply(Ydb::StatusIds::TIMEOUT, "Column expression validation ran out of time");
+        }
+
+        ColumnExpressionAttemptDeadline = Min(ColumnExpressionValidationDeadline, now + TDuration::Minutes(1));
+        ColumnExpressionRequest = MakeHolder<TValidationRequest>(schema, ColumnExpressionAttemptDeadline);
+        ColumnExpressionRequest->Record.SetLogicalDatabase(Database);
+        Become(&TThis::StateValidateColumnExpressions);
+        Schedule(ColumnExpressionAttemptDeadline - now, new TEvColumnExpressionTimeout(++ColumnExpressionCookie));
+
+        const auto& tenant = AppData()->TenantName;
+        if (!std::exchange(DiscoverColumnExpressionService, false) &&
+            (CanonizePath(tenant) == Database || (tenant.empty() && SplitPath(Database).size() == 1)))
+        {
+            return SendColumnExpressionRequest(SelfId().NodeId(), Database);
+        }
+        ColumnExpressionDiscoverer = Register(CreateDiscoverer(NKqp::MakeKqpResourceExchangeBoardPath, Database, SelfId()));
+    }
+
+    void SendColumnExpressionRequest(ui32 node, const TString& computeDatabase) {
+        if (!IsCurrentSchemeGetter() || !CheckColumnExpressionDatabase()) {
+            return;
+        }
+        if (TActivationContext::Now() >= ColumnExpressionAttemptDeadline) {
+            return RetryColumnExpressions(Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
+        }
+        ColumnExpressionService = node == SelfId().NodeId() ? NKqp::MakeKqpCompileServiceID(node)
+                                                            : NKqp::MakeKqpColumnExpressionValidationID(node);
+        ColumnExpressionRequest->Record.SetExpectedComputeDatabase(computeDatabase);
+        Send(ColumnExpressionService, ColumnExpressionRequest.Release(), IEventHandle::FlagTrackDelivery, ColumnExpressionCookie);
+    }
+
+    void HandleColumnExpressionDiscovery(TEvDiscovery::TEvDiscoveryData::TPtr& ev) {
+        if (ev->Sender != ColumnExpressionDiscoverer) {
+            return;
+        }
+        ColumnExpressionDiscoverer = {};
+        const auto& discovered = *ev->Get();
+        if (discovered.InfoEntries.empty()) {
+            return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No KQP node found for import database");
+        }
+        const auto node = std::next(discovered.InfoEntries.begin(), RandomNumber(discovered.InfoEntries.size()))->first.NodeId();
+        SendColumnExpressionRequest(node, discovered.Database);
+    }
+
+    void HandleColumnExpressionDiscovery(TEvDiscovery::TEvError::TPtr& ev) {
+        if (ev->Sender == ColumnExpressionDiscoverer) {
+            ColumnExpressionDiscoverer = {};
+            RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, ev->Get()->Error);
+        }
+    }
+
+    void HandleColumnExpressionUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ColumnExpressionService && ev->Cookie == ColumnExpressionCookie && ev->Get()->SourceType == TValidationRequest::EventType) {
+            DiscoverColumnExpressionService = ColumnExpressionService.NodeId() == SelfId().NodeId();
+            RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "Cannot deliver column expression validation request");
+        }
+    }
+
+    void HandleColumnExpressionTimeout(TEvColumnExpressionTimeout::TPtr& ev) {
+        if (ev->Get()->Cookie == ColumnExpressionCookie && (ColumnExpressionService || ColumnExpressionDiscoverer)) {
+            RetryColumnExpressions(Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
+        }
+    }
+
+    void HandleColumnExpressions(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse::TPtr& ev) {
+        if (!ColumnExpressionService || ev->Cookie != ColumnExpressionCookie || !IsCurrentSchemeGetter()) {
+            return;
+        }
+        const bool local = ColumnExpressionService.NodeId() == SelfId().NodeId();
+
+        const auto& result = ev->Get()->Record;
+        if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            DiscoverColumnExpressionService = local && result.GetStatus() == Ydb::StatusIds::UNAVAILABLE;
+            return RetryColumnExpressions(result.GetStatus(), NYql::IssuesFromMessageAsString(result.GetIssues()));
+        }
+        if (TActivationContext::Now() >= ColumnExpressionAttemptDeadline || !result.HasResult()) {
+            return RetryColumnExpressions(Ydb::StatusIds::UNAVAILABLE, "No validation result before the deadline");
+        }
+        ColumnExpressionService = {};
+        if (!CheckColumnExpressionDatabase()) {
+            return;
+        }
+
+        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = result.GetResult();
+        DownloadSchemeDependencies();
+    }
+
+    void RetryColumnExpressions(Ydb::StatusIds::StatusCode status, const TString& error) {
+        StopColumnExpressionValidation();
+        if (!IsCurrentSchemeGetter() || !CheckColumnExpressionDatabase()) {
+            return;
+        }
+        if (!NKqp::IsRetryableColumnExpressionValidationStatus(status)) {
+            return Reply(status, error);
+        }
+        if (TActivationContext::Now() + ColumnExpressionValidationRetryDelay < ColumnExpressionValidationDeadline) {
+            Schedule(ColumnExpressionValidationRetryDelay, new TEvents::TEvWakeup());
+            return;
+        }
+        Reply(status, TStringBuilder() << "Column expression validation ran out of time: " << error);
+    }
+
+    void StopColumnExpressionValidation() {
+        if (auto discoverer = std::exchange(ColumnExpressionDiscoverer, {})) {
+            Send(discoverer, new TEvents::TEvPoisonPill);
+        }
+        ColumnExpressionService = {};
+        ColumnExpressionRequest.Reset();
+    }
+
+    void PassAway() override {
+        StopColumnExpressionValidation();
+        TGetterFromS3<TSchemeGetter>::PassAway();
+    }
+
+    void DownloadSchemeDependencies() {
+        if (NeedDownloadPermissions) {
+            StartDownloadingPermissions();
+        } else {
+            StartDownloadingAdditionalObjects();
         }
     }
 
@@ -1271,11 +1449,14 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
 public:
-    explicit TSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv)
+    explicit TSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
+        TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<const TImportDatabaseCheck> databaseCheck)
         : TGetterFromS3<TSchemeGetter>(TGetterSettings::FromImportInfo(importInfo, std::move(iv)))
         , ImportInfo(std::move(importInfo))
         , ReplyTo(replyTo)
         , ItemIdx(itemIdx)
+        , Database(std::move(database))
+        , DatabaseCheck(std::move(databaseCheck))
         , MetadataKey(MetadataKeyFromSettings(*ImportInfo, itemIdx))
         , SchemeKey(SchemeKeyFromSettings(*ImportInfo, itemIdx, "scheme.pb"))
         , PermissionsKey(PermissionsKeyFromSettings(*ImportInfo, itemIdx))
@@ -1316,6 +1497,18 @@ public:
             hFunc(TEvExternalStorage::TEvGetObjectResponse, HandlePermissions);
 
             sFunc(TEvents::TEvWakeup, DownloadPermissions);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    STATEFN(StateValidateColumnExpressions) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse, HandleColumnExpressions);
+            hFunc(TEvDiscovery::TEvDiscoveryData, HandleColumnExpressionDiscovery);
+            hFunc(TEvDiscovery::TEvError, HandleColumnExpressionDiscovery);
+            hFunc(TEvents::TEvUndelivered, HandleColumnExpressionUndelivery);
+            hFunc(TEvColumnExpressionTimeout, HandleColumnExpressionTimeout);
+            sFunc(TEvents::TEvWakeup, ValidateColumnExpressions);
             sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }
@@ -1365,6 +1558,15 @@ private:
     TImportInfo::TPtr ImportInfo;
     const TActorId ReplyTo;
     const ui32 ItemIdx;
+    const TString Database;
+    const std::weak_ptr<const TImportDatabaseCheck> DatabaseCheck;
+    THolder<TValidationRequest> ColumnExpressionRequest;
+    TActorId ColumnExpressionDiscoverer;
+    TActorId ColumnExpressionService;
+    TInstant ColumnExpressionValidationDeadline;
+    TInstant ColumnExpressionAttemptDeadline;
+    ui64 ColumnExpressionCookie = 0;
+    bool DiscoverColumnExpressionService = false;
 
     const TString MetadataKey;
     TString SchemeKey;
@@ -2008,8 +2210,10 @@ public:
     }
 };
 
-IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv) {
-    return new TSchemeGetter(replyTo, std::move(importInfo), itemIdx, std::move(iv));
+IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
+    TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<const TImportDatabaseCheck> databaseCheck)
+{
+    return new TSchemeGetter(replyTo, std::move(importInfo), itemIdx, std::move(iv), std::move(database), std::move(databaseCheck));
 }
 
 IActor* CreateSchemaMappingGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo) {

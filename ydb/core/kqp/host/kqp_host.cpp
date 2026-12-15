@@ -68,6 +68,23 @@ using namespace NYql::NCommon;
 using namespace NYql::NNodes;
 using namespace NThreading;
 
+void InitKqpCompilationContexts(TExprContext& expr, TTypeAnnotationContext& types,
+    const TKikimrConfiguration& config, const IModuleResolver::TPtr& modules,
+    const NMiniKQL::IFunctionRegistry* registry)
+{
+    expr.NodesAllocationLimit = config._KqpExprNodesAllocationLimit.Get().GetRef();
+    expr.StringsAllocationLimit = config._KqpExprStringsAllocationLimit.Get().GetRef();
+
+    types.LangVer = config.GetDefaultLangVer();
+    types.BackportMode = config.GetYqlBackportMode();
+    types.Modules = modules;
+    if (registry) {
+        types.UdfResolver = CreateSimpleUdfResolver(registry);
+    }
+    types.UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable{}, nullptr, nullptr);
+    types.JsonQueryReturnsJsonDocument = true;
+}
+
 namespace {
 
 void FillColumnMeta(const NKqpProto::TKqpPhyQuery& phyQuery, IKqpHost::TQueryResult& queryResult) {
@@ -1356,9 +1373,7 @@ public:
 
         SessionCtx = MakeIntrusive<TKikimrSessionContext>(FuncRegistry, config, TAppData::TimeProvider, TAppData::RandomProvider, userToken, nullptr, userRequestContext);
 
-        TypesCtx->LangVer = config->GetDefaultLangVer();
         TypesCtx->LayersRegistryFactory = NLayers::MakeLayersRegistry;
-        TypesCtx->BackportMode = config->GetYqlBackportMode();
         SessionCtx->SetDatabase(database);
         SessionCtx->SetDatabaseId(Gateway->GetDatabaseId());
         SessionCtx->SetCluster(cluster);
@@ -2372,8 +2387,7 @@ private:
         }
         KqpRunner = CreateKqpRunner(Gateway, Cluster, TypesCtx, SessionCtx, TransformCtx, *FuncRegistry, ActorSystem, UsePessimisticLocks);
 
-        ExprCtx->NodesAllocationLimit = SessionCtx->Config()._KqpExprNodesAllocationLimit.Get().GetRef();
-        ExprCtx->StringsAllocationLimit = SessionCtx->Config()._KqpExprStringsAllocationLimit.Get().GetRef();
+        InitKqpCompilationContexts(*ExprCtx, *TypesCtx, SessionCtx->Config(), ModuleResolver, FuncRegistry);
 
         THashSet<TString> providerNames {
             TString(KikimrProviderName),
@@ -2450,12 +2464,8 @@ private:
             TypesCtx->StreamLookupJoin = Config->GetEnableDqSourceStreamLookupJoin();
         }
 
-        TypesCtx->UdfResolver = CreateSimpleUdfResolver(FuncRegistry);
         TypesCtx->TimeProvider = TAppData::TimeProvider;
         TypesCtx->RandomProvider = TAppData::RandomProvider;
-        TypesCtx->Modules = ModuleResolver;
-        TypesCtx->UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable(), nullptr, nullptr);
-        TypesCtx->JsonQueryReturnsJsonDocument = true;
         TypesCtx->ArrowResolver = MakeSimpleArrowResolver(*FuncRegistry);
 
         // Result provider

@@ -54,6 +54,8 @@ struct TEvDiscovery {
         TString CachedMessage;
         TString CachedMessageSsl;
 
+        // The database whose board was used, which can be a shared resources database.
+        TString Database;
         TMap<TActorId, TEvStateStorage::TBoardInfoEntry> InfoEntries; // OwnerId -> Payload
         TBridgeInfo::TPtr BridgeInfo;
         TEvStateStorage::TEvBoardInfo::EStatus Status;
@@ -121,7 +123,7 @@ public:
 using TLookupPathFunc = std::function<TString(const TString&)>;
 
 // Reply with:
-// - in case of success: TEvStateStorage::TEvBoardInfo
+// - in case of success: TEvDiscovery::TEvDiscoveryData
 // - otherwise: TEvDiscovery::TEvError
 IActor* CreateDiscoverer(
     TLookupPathFunc f,
@@ -129,6 +131,12 @@ IActor* CreateDiscoverer(
     bool returnSerializedMessage,
     const TActorId& replyTo,
     const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll = {});
+
+// One-shot node lookup using the same board mode as a discovery cache snapshot.
+// Legacy subdomains use their own board to preserve database settings and require
+// local publishers for remote delivery. An unavailable board returns retryable
+// RESOLVE_ERROR naming the selected database.
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo);
 
 bool IsDiscoveryLongPollingEnabled();
 

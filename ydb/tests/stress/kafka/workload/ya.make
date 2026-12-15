@@ -10,7 +10,6 @@ BUNDLE(
 
 RESOURCE(
     ydb_cli ydb_cli
-    KafkaTopicsReady.java KafkaTopicsReady.java
 )
 
 PEERDIR(

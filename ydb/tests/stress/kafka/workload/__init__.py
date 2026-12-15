@@ -2,7 +2,6 @@ from collections import defaultdict
 from contextlib import ExitStack
 import shutil
 import subprocess
-import tempfile
 import signal
 import stat
 import os
@@ -245,15 +244,6 @@ class Workload(unittest.TestCase):
 
         try:
             bootstrap = self.kafka_bootstrap()
-            # YDB DescribeTopic can succeed before the Kafka brokers advertise the partition leaders.
-            with tempfile.TemporaryDirectory() as metadata_dir:
-                source = os.path.join(metadata_dir, "KafkaTopicsReady.java")
-                with open(source, "wb") as out:
-                    out.write(resource.find("KafkaTopicsReady.java"))
-                subprocess.run([
-                    java_path, "--class-path", jar_file_path, source, bootstrap,
-                    str(SOURCE_TOPIC_PARTITIONS), self.test_topic_path, *target_topic_names,
-                ], check=True, timeout=60)
             for i, parameters in enumerate(testOptions):
                 use_transactions, use_idempotence, _ = parameters
                 targetTopicName = target_topic_names[i]

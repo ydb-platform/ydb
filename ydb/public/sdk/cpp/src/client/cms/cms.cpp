@@ -46,6 +46,7 @@ namespace {
 
     template <class TUnit, class TProto>
     void SerializeUnits(const std::vector<TUnit>& units, google::protobuf::RepeatedPtrField<TProto>& proto) {
+        proto.Clear();
         for (const auto& unit : units) {
             SerializeUnit(unit, *proto.Add());
         }
@@ -74,6 +75,7 @@ namespace {
             out.clear_resources_kind();
         }
 
+        out.clear_schema_operation_quotas();
         for (const auto& quota : schemaQuotas.LeakyBucketQuotas) {
             auto protoQuota = out.mutable_schema_operation_quotas()->add_leaky_bucket_quotas();
             protoQuota->set_bucket_seconds(quota.BucketSeconds);
@@ -82,8 +84,11 @@ namespace {
 
         if (dbQuotas) {
             dbQuotas->SerializeTo(*out.mutable_database_quotas());
+        } else {
+            out.clear_database_quotas();
         }
 
+        out.clear_scale_recommender_policies();
         for (const auto& policy : scaleRecommenderPolicies.Policies) {
             auto* protoPolicy = out.mutable_scale_recommender_policies()->add_policies();
             if (std::holds_alternative<NCms::TTargetTrackingPolicy>(policy.Policy)) {
@@ -167,6 +172,11 @@ TDatabaseQuotas::TDatabaseQuotas(const Ydb::Cms::DatabaseQuotas& proto)
     if (!proto.GetReflection()->GetUnknownFields(proto).empty()) {
         SourceProto_ = std::make_shared<Ydb::Cms::DatabaseQuotas>(proto);
     }
+}
+
+bool TDatabaseQuotas::HasValues() const {
+    return SourceProto_ || DataSizeHardQuota || DataSizeSoftQuota || DataStreamShardsQuota
+        || DataStreamReservedStorageQuota || TtlMinRunInternalSeconds || !StorageQuotas.empty();
 }
 
 void TDatabaseQuotas::SerializeTo(Ydb::Cms::DatabaseQuotas& proto) const {
@@ -325,6 +335,7 @@ TAlterDatabaseSettings::TAlterDatabaseSettings(const Ydb::Cms::AlterDatabaseRequ
     , StorageUnitsToRemove_(request.storage_units_to_remove().begin(), request.storage_units_to_remove().end())
     , IdempotencyKey_(request.idempotency_key())
     , ExpectedGeneration_(request.generation())
+    , SourceProto_(std::make_shared<Ydb::Cms::AlterDatabaseRequest>(request))
 {
     if (request.has_database_quotas()) {
         DatabaseQuotas_.emplace(request.database_quotas());
@@ -332,13 +343,21 @@ TAlterDatabaseSettings::TAlterDatabaseSettings(const Ydb::Cms::AlterDatabaseRequ
 }
 
 void TAlterDatabaseSettings::SerializeTo(Ydb::Cms::AlterDatabaseRequest& request) const {
+    if (SourceProto_) {
+        auto changes = *SourceProto_;
+        changes.set_path(request.path());
+        changes.set_allocated_operation_params(request.release_operation_params());
+        request.Swap(&changes);
+    }
     SerializeUnits(StorageUnitsToAdd_, *request.mutable_storage_units_to_add());
     SerializeUnits(StorageUnitsToRemove_, *request.mutable_storage_units_to_remove());
+    request.clear_database_quotas();
     if (DatabaseQuotas_) {
         DatabaseQuotas_->SerializeTo(*request.mutable_database_quotas());
     }
     request.set_idempotency_key(IdempotencyKey_);
     request.set_generation(ExpectedGeneration_);
+    request.clear_alter_attributes();
     for (const auto& [name, value] : AlterAttributes_) {
         (*request.mutable_alter_attributes())[name] = value;
     }
@@ -355,19 +374,12 @@ TCreateDatabaseSettings::TCreateDatabaseSettings(const Ydb::Cms::CreateDatabaseR
     if (request.has_options()) {
         Options_.emplace(request.options());
     }
-    switch (request.resources_kind_case()) {
-        case Ydb::Cms::CreateDatabaseRequest::kResources:
-            ResourcesKind_ = TResources(request.resources());
-            break;
-        case Ydb::Cms::CreateDatabaseRequest::kSharedResources:
-            ResourcesKind_ = TSharedResources(request.shared_resources());
-            break;
-        case Ydb::Cms::CreateDatabaseRequest::kServerlessResources:
-            ResourcesKind_ = request.serverless_resources();
-            break;
-        case Ydb::Cms::CreateDatabaseRequest::RESOURCES_KIND_NOT_SET:
-            ResourcesKind_ = std::monostate();
-            break;
+    if (request.has_resources()) {
+        ResourcesKind_ = TResources(request.resources());
+    } else if (request.has_shared_resources()) {
+        ResourcesKind_ = TSharedResources(request.shared_resources());
+    } else if (request.has_serverless_resources()) {
+        ResourcesKind_ = request.serverless_resources();
     }
 }
 
@@ -378,14 +390,14 @@ TCreateDatabaseSettings& TCreateDatabaseSettings::DatabaseQuotas(const TDatabase
 }
 
 void TCreateDatabaseSettings::SerializeTo(Ydb::Cms::CreateDatabaseRequest& request) const {
-    const auto& quotas = DatabaseQuotas_;
-    const bool hasQuotas = HasDatabaseQuotas_ || quotas.DataSizeHardQuota || quotas.DataSizeSoftQuota
-        || quotas.DataStreamShardsQuota || quotas.DataStreamReservedStorageQuota
-        || quotas.TtlMinRunInternalSeconds || !quotas.StorageQuotas.empty();
-    SerializeToImpl(ResourcesKind_, SchemaOperationQuotas_, hasQuotas ? &quotas : nullptr, ScaleRecommenderPolicies_, request);
+    const bool hasQuotas = HasDatabaseQuotas_ || DatabaseQuotas_.HasValues();
+    SerializeToImpl(ResourcesKind_, SchemaOperationQuotas_, hasQuotas ? &DatabaseQuotas_ : nullptr, ScaleRecommenderPolicies_, request);
     if (Options_) {
         Options_->SerializeTo(*request.mutable_options());
+    } else {
+        request.clear_options();
     }
+    request.clear_attributes();
     for (const auto& [name, value] : Attributes_) {
         (*request.mutable_attributes())[name] = value;
     }
@@ -519,7 +531,8 @@ public:
         auto promise = NThreading::NewPromise<TDescribeDatabaseOptionsResult>();
         auto extractor = [promise](google::protobuf::Any* any, TPlainStatus status) mutable {
             Ydb::Cms::DescribeDatabaseOptionsResult result;
-            if (status.Ok() && (!any || !any->UnpackTo(&result))) {
+            const auto& payload = any ? *any : google::protobuf::Any::default_instance();
+            if (status.Ok() && !payload.UnpackTo(&result)) {
                 status.Status = EStatus::CLIENT_INTERNAL_ERROR;
                 status.Issues.AddIssue(NIssue::TIssue("Invalid DescribeDatabaseOptions response"));
             }

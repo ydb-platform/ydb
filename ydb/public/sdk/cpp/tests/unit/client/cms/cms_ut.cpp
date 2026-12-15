@@ -12,7 +12,7 @@ namespace {
 
 class TCmsService : public Ydb::Cms::V1::CmsService::Service {
 public:
-    enum class EOptions { Success, Missing, Malformed, Denied };
+    enum class EOptions { Success, Missing, Malformed, Denied, Unavailable };
 
     explicit TCmsService(EOptions options)
         : Options(options)
@@ -36,7 +36,9 @@ public:
         auto& op = *response->mutable_operation();
         op.set_ready(true);
         op.set_status(Ydb::StatusIds::SUCCESS);
-        if (Options == EOptions::Denied) {
+        if (Options == EOptions::Unavailable) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "CMS unavailable");
+        } else if (Options == EOptions::Denied) {
             op.set_status(Ydb::StatusIds::UNAUTHORIZED);
             op.add_issues()->set_message("Access denied");
         } else if (Options == EOptions::Malformed) {
@@ -105,6 +107,13 @@ Y_UNIT_TEST_SUITE(CmsDatabase) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Access denied");
     }
 
+    Y_UNIT_TEST(DescribeOptionsPreservesTransportError) {
+        TFixture f(TCmsService::EOptions::Unavailable);
+        const auto result = f.Client.DescribeDatabaseOptions().GetValueSync();
+        UNIT_ASSERT_C(result.IsTransportError(), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "CMS unavailable");
+    }
+
     Y_UNIT_TEST(RemoveUsesTargetPathAndReturnsOperationStatus) {
         TFixture f;
         UNIT_ASSERT(f.Client.RemoveDatabase("/Root/orders").GetValueSync().IsSuccess());
@@ -158,11 +167,111 @@ Y_UNIT_TEST_SUITE(CmsDatabase) {
         UNIT_ASSERT(result.has_database_quotas());
         UNIT_ASSERT_VALUES_EQUAL(result.database_quotas().data_size_hard_quota(), 0);
 
+        input.Clear();
+        TCreateDatabaseSettings(input).SerializeTo(result);
+        UNIT_ASSERT(result.resources_kind_case() == Ydb::Cms::CreateDatabaseRequest::RESOURCES_KIND_NOT_SET);
+        UNIT_ASSERT(!result.has_database_quotas());
+    }
+
+    Y_UNIT_TEST(CreateIncludesIndividualQuotaOverrides) {
+        for (auto field : {&TDatabaseQuotas::DataSizeHardQuota, &TDatabaseQuotas::DataSizeSoftQuota,
+                           &TDatabaseQuotas::DataStreamShardsQuota, &TDatabaseQuotas::DataStreamReservedStorageQuota}) {
+            TCreateDatabaseSettings settings;
+            settings.DatabaseQuotas_.*field = 123;
+            Ydb::Cms::CreateDatabaseRequest request;
+            settings.SerializeTo(request);
+            UNIT_ASSERT_VALUES_EQUAL(TDatabaseQuotas(request.database_quotas()).*field, 123);
+        }
+        TCreateDatabaseSettings settings;
+        settings.DatabaseQuotas_.TtlMinRunInternalSeconds = 120;
+        Ydb::Cms::CreateDatabaseRequest request;
+        settings.SerializeTo(request);
+        UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().ttl_min_run_internal_seconds(), 120);
+    }
+
+    Y_UNIT_TEST(CreateFromStatusIncludesStorageQuota) {
+        Ydb::Cms::GetDatabaseStatusResult proto;
+        proto.set_state(Ydb::Cms::GetDatabaseStatusResult::RUNNING);
+        proto.set_path("/Root/orders");
+        auto* storage = proto.mutable_database_quotas()->add_storage_quotas();
+        storage->set_unit_kind("ssd");
+        storage->set_data_size_hard_quota(100);
+        TGetDatabaseStatusResult status(TStatus(EStatus::SUCCESS, {}), proto);
+        UNIT_ASSERT(status.GetState() == EState::Running);
+
+        Ydb::Cms::CreateDatabaseRequest copy;
+        status.SerializeTo(copy);
+        UNIT_ASSERT_VALUES_EQUAL(copy.path(), proto.path());
+        UNIT_ASSERT_VALUES_EQUAL(copy.database_quotas().SerializeAsString(), proto.database_quotas().SerializeAsString());
+
+        TCreateDatabaseSettings settings;
+        settings.DatabaseQuotas_ = status.GetDatabaseQuotas();
+        Ydb::Cms::CreateDatabaseRequest request;
+        settings.SerializeTo(request);
+        UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().storage_quotas(0).unit_kind(), "ssd");
+        UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().storage_quotas(0).data_size_hard_quota(), 100);
+    }
+
+    Y_UNIT_TEST(CreatePreservesUnknownOnlyQuotaFromStatus) {
+        Ydb::Cms::GetDatabaseStatusResult proto;
+        auto* quota = proto.mutable_database_quotas();
+        quota->GetReflection()->MutableUnknownFields(quota)->AddVarint(99, 42);
+        TGetDatabaseStatusResult status(TStatus(EStatus::SUCCESS, {}), proto);
+
         TCreateDatabaseSettings direct;
-        direct.DatabaseQuotas_.DataSizeSoftQuota = 123;
-        result.Clear();
+        direct.DatabaseQuotas_ = status.GetDatabaseQuotas();
+        Ydb::Cms::CreateDatabaseRequest result;
         direct.SerializeTo(result);
-        UNIT_ASSERT_VALUES_EQUAL(result.database_quotas().data_size_soft_quota(), 123);
+        UNIT_ASSERT(result.has_database_quotas());
+        UNIT_ASSERT_VALUES_EQUAL(result.database_quotas().SerializeAsString(), quota->SerializeAsString());
+    }
+
+    Y_UNIT_TEST(AlterPreservesUnmodeledChangesButNotOriginalTargetOrOperationParams) {
+        Ydb::Cms::AlterDatabaseRequest input;
+        input.set_path("/Root/source");
+        input.mutable_operation_params()->mutable_operation_timeout()->set_seconds(10);
+        input.set_idempotency_key("quota-change");
+        input.mutable_schema_operation_quotas()->add_leaky_bucket_quotas()->set_bucket_size(10);
+        input.mutable_scale_recommender_policies()->add_policies()->mutable_target_tracking_policy()
+            ->set_average_cpu_utilization_percent(60);
+        input.add_computational_units_to_add()->set_count(3);
+        input.add_computational_units_to_remove()->set_count(1);
+        input.add_computational_units_to_register()->set_host("host-01");
+        input.add_computational_units_to_deregister()->set_host("host-02");
+        input.GetReflection()->MutableUnknownFields(&input)->AddVarint(99, 123);
+
+        TAlterDatabaseSettings settings(input);
+        input.clear_path();
+        input.clear_operation_params();
+        Ydb::Cms::AlterDatabaseRequest result;
+        settings.SerializeTo(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.SerializeAsString(), input.SerializeAsString());
+
+        result.set_path("/Root/target");
+        result.mutable_operation_params()->mutable_operation_timeout()->set_seconds(3);
+        settings.ExpectedGeneration(7).SerializeTo(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.path(), "/Root/target");
+        UNIT_ASSERT_VALUES_EQUAL(result.operation_params().operation_timeout().seconds(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(result.generation(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(result.computational_units_to_add_size(), 1);
+    }
+
+    Y_UNIT_TEST(AlterReplacesStorageChangesWhenReusingRequest) {
+        Ydb::Cms::AlterDatabaseRequest request;
+        request.set_path("/Root/orders");
+        request.add_storage_units_to_add()->set_count(1);
+        request.add_storage_units_to_remove()->set_count(2);
+        request.mutable_database_quotas()->set_data_size_hard_quota(100);
+        (*request.mutable_alter_attributes())["obsolete"] = "value";
+        TAlterDatabaseSettings settings(request);
+        settings.ExpectedGeneration(7).DatabaseQuotas(std::nullopt).AlterAttributes({}).SerializeTo(request);
+        UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_add_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_remove_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_remove(0).count(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(request.generation(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(request.path(), "/Root/orders");
+        UNIT_ASSERT(!request.has_database_quotas());
+        UNIT_ASSERT(request.alter_attributes().empty());
     }
 
     Y_UNIT_TEST(AlterStorageDoesNotResetQuotas) {

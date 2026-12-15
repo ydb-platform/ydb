@@ -145,6 +145,9 @@ struct TDatabaseQuotas {
     std::vector<TStorageQuotas> StorageQuotas;
 
 private:
+    friend struct TCreateDatabaseSettings;
+    bool HasValues() const;
+
     // Keep unrecognized fields on read-modify-write updates of an existing quota.
     std::shared_ptr<const Ydb::Cms::DatabaseQuotas> SourceProto_;
 };
@@ -248,7 +251,8 @@ private:
 
 struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseSettings> {
     TAlterDatabaseSettings() = default;
-    // Reads storage changes, quotas, attributes, generation and idempotency key.
+    // Preserves all changes, including those without a corresponding SDK setting.
+    // The target path and operation parameters come from the destination request.
     explicit TAlterDatabaseSettings(const Ydb::Cms::AlterDatabaseRequest& request);
 
     // Fills AlterDatabaseRequest proto from this settings
@@ -262,6 +266,9 @@ struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseS
     FLUENT_SETTING(std::string, IdempotencyKey);
     // A nonzero value guards the update against concurrent changes.
     FLUENT_SETTING_DEFAULT(std::uint64_t, ExpectedGeneration, 0);
+
+private:
+    std::shared_ptr<const Ydb::Cms::AlterDatabaseRequest> SourceProto_;
 };
 
 struct TRemoveDatabaseSettings : public TOperationRequestSettings<TRemoveDatabaseSettings> {};

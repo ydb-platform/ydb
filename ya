@@ -46,33 +46,33 @@ REGISTRY_ENDPOINT = os.environ.get("YA_REGISTRY_ENDPOINT", "https://devtools-reg
 PLATFORM_MAP = {
     "data": {
         "win32": {
-            "md5": "7e6ea51b14413d626334d7acf3d4b48a",
+            "md5": "73d62b9dd8b42f113535ced00f1e1928",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14515900045"
+                f"{REGISTRY_ENDPOINT}/14530728877"
             ]
         },
         "darwin": {
-            "md5": "3178fe7fd12641fc3271c0123b296001",
+            "md5": "7e306b9db556794d148bc1dc6d9796f2",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14515899210"
+                f"{REGISTRY_ENDPOINT}/14530725295"
             ]
         },
         "darwin-arm64": {
-            "md5": "b5b3f76ec1295534ad45c93cced50a7c",
+            "md5": "05eb6d3ad0d8b323cb4744962ca410b6",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14515898292"
+                f"{REGISTRY_ENDPOINT}/14530721429"
             ]
         },
         "linux-aarch64": {
-            "md5": "6017143a9b53524332ce0afb3815cedb",
+            "md5": "870fef47328cf768f30dad9b30afd856",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14515897301"
+                f"{REGISTRY_ENDPOINT}/14530717938"
             ]
         },
         "linux": {
-            "md5": "83bddc7e516915ee4467c4122ccad3dd",
+            "md5": "12f03861706fbe8feee493e1dc3f219d",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14515900952"
+                f"{REGISTRY_ENDPOINT}/14530732443"
             ]
         }
     }

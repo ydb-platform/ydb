@@ -2819,6 +2819,110 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         WaitReady(executor, initialReady);
     }
 
+    // A host removed after its PBuffer connected is no longer a quorum member.
+    Y_UNIT_TEST_F(
+        ShouldNotCountHostRemovedAfterConnectInPBufferQuorum,
+        TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        // PBuffers 0, 4 and 5 connect at once and make the quorum; DDisks 4
+        // and 5 lock, one short of the quorum.
+        TVector<TStorageTransportMock::TConnectPromise> pendingDDisks;
+        TVector<TStorageTransportMock::TConnectPromise> pendingPBuffers;
+        for (ui32 host = 0; host + 2 < hostCount; ++host) {
+            pendingDDisks.push_back(transportPtr->SetPendingConnect(
+                EConnectionType::DDisk,
+                ddisks[host]));
+            if (host != 0) {
+                pendingPBuffers.push_back(transportPtr->SetPendingConnect(
+                    EConnectionType::PBuffer,
+                    pbuffers[host]));
+            }
+        }
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(0, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        // DDisk 1 completes the locked quorum, but only two live PBuffers are
+        // connected.
+        pendingDDisks[1].SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        // PBuffer 1.
+        pendingPBuffers[0].SetValue(TStorageTransportMock::MakeConnectResult());
+        WaitReady(executor, initialReady);
+    }
+
+    // A host removed after its DDisk locked is no longer a quorum member.
+    Y_UNIT_TEST_F(ShouldNotCountHostRemovedAfterLockInLockedQuorum, TDBGFixture)
+    {
+        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+        const auto ddisks = MakeDDiskIds(100, hostCount);
+        const auto pbuffers = MakeDDiskIds(200, hostCount);
+
+        // DDisks 0, 4 and 5 lock at once and make the quorum; PBuffers 4 and
+        // 5 connect, one short of the quorum.
+        TVector<TStorageTransportMock::TConnectPromise> pendingDDisks;
+        TVector<TStorageTransportMock::TConnectPromise> pendingPBuffers;
+        for (ui32 host = 0; host + 2 < hostCount; ++host) {
+            if (host != 0) {
+                pendingDDisks.push_back(transportPtr->SetPendingConnect(
+                    EConnectionType::DDisk,
+                    ddisks[host]));
+            }
+            pendingPBuffers.push_back(transportPtr->SetPendingConnect(
+                EConnectionType::PBuffer,
+                pbuffers[host]));
+        }
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->OnRemoveHostSucceeded(0, 1);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        // PBuffer 1 completes the PBuffer quorum, but only two live DDisks are
+        // locked.
+        pendingPBuffers[1].SetValue(TStorageTransportMock::MakeConnectResult());
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!initialReady.HasValue());
+
+        // DDisk 1.
+        pendingDDisks[0].SetValue(TStorageTransportMock::MakeConnectResult());
+        WaitReady(executor, initialReady);
+    }
+
     // A reconnect scheduled before another host reports a blocked generation
     // must not connect the stale generation again.
     Y_UNIT_TEST_F(ShouldNotRunScheduledReconnectAfterBlocked, TDBGFixture)

@@ -2078,8 +2078,11 @@ bool TDirectBlockGroup::HasPBufferQuorum() const
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     size_t sessionsEstablishedCount = 0;
-    for (const auto& c: Connections.GetPBuffers()) {
-        if (c.IsConnected()) {
+    for (THostIndex h = 0; h < Connections.GetSlotCount(); ++h) {
+        // A host removed after it connected is no longer a quorum member.
+        if (!Connections.IsSlotDead(h) &&
+            Connections.GetPBuffer(h).IsConnected())
+        {
             ++sessionsEstablishedCount;
         }
     }
@@ -2091,8 +2094,11 @@ bool TDirectBlockGroup::HasLockedQuorum() const
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     size_t lockedCount = 0;
-    for (const auto& c: Connections.GetDDisks()) {
-        if (c.SessionState == EDDiskSessionState::Locked) {
+    for (THostIndex h = 0; h < Connections.GetSlotCount(); ++h) {
+        // A host removed after it locked is no longer a quorum member.
+        if (!Connections.IsSlotDead(h) &&
+            Connections.GetDDisk(h).SessionState == EDDiskSessionState::Locked)
+        {
             ++lockedCount;
         }
     }

@@ -44,6 +44,19 @@ using TTargetToDescribe = std::variant<TTableToDescribe, TTopicToDescribe>;
 // Source statistics are optional: a stats request gets the available results after this time.
 constexpr auto DescribeStatsTimeout = TDuration::Seconds(5);
 
+bool HasStats(const TDescribeResult::TTargetResult& result) {
+    return std::visit([](const auto& x) { return x.has_value(); }, result);
+}
+
+void MergeStats(TDescribeResult::TResult& to, const TDescribeResult::TResult& from) {
+    for (const auto& [id, stats] : from) {
+        auto it = to.find(id);
+        if (HasStats(stats) && (it == to.end() || !HasStats(it->second))) {
+            to.insert_or_assign(id, stats);
+        }
+    }
+}
+
 class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Reply() {
         // The next round starts at the first target sent after the first batch (or never sent) without fresh stats.
@@ -54,13 +67,39 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
                 it = Targets.begin();
             }
             const auto* result = Result.FindPtr(it->first);
-            if (i >= MaxInflight && (!result || !std::visit([](const auto& x) { return x.has_value(); }, *result))) {
+            if (i >= MaxInflight && (!result || !HasStats(*result))) {
                 cursor = it->first;
                 break;
             }
         }
+        MergeStats(Result, Carried);
         Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, cursor, std::move(Result)));
         PassAway();
+    }
+
+    void Handle(TEvPrivate::TEvJoinTargetDescriber::TPtr& ev) {
+        // Fresh replies take precedence; an earlier round's stats fill the gaps.
+        for (const auto& [id, stats] : ev->Get()->Stats) {
+            if (HasStats(stats)) {
+                Carried.insert_or_assign(id, stats);
+            }
+        }
+        if (ev->Get()->Deadline < DeadlineAt) {
+            Waiters.push_back(ev->Get()->Waiter);
+            Schedule(ev->Get()->Deadline - TActivationContext::Now(), new TEvents::TEvWakeup(Waiters.size()));
+        }
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        const auto tag = ev->Get()->Tag;
+        if (!tag) {
+            return Reply();
+        }
+        // A waiter out of time gets the stats collected so far.
+        auto result = Result;
+        MergeStats(result, Carried);
+        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Waiters.at(tag - 1), ReplicationId, Revision, std::nullopt,
+            std::move(result), true));
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
@@ -165,7 +204,8 @@ public:
             ui64 revision,
             ui64 cursor,
             TInstant deadline,
-            TMap<ui64, TTargetToDescribe>&& targets)
+            TMap<ui64, TTargetToDescribe>&& targets,
+            TDescribeResult::TResult&& carried)
         : Sender(sender)
         , Parent(parent)
         , ReplicationId(rid)
@@ -174,6 +214,7 @@ public:
         , Cursor(cursor)
         , DeadlineAt(deadline)
         , Targets(std::move(targets))
+        , Carried(std::move(carried))
         , LogPrefix(CreateActorLogPrefix("TargetDescriber", ReplicationId))
     {
     }
@@ -201,7 +242,8 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeConsumerResponse, Handle);
-            sFunc(TEvents::TEvWakeup, Reply);
+            hFunc(TEvPrivate::TEvJoinTargetDescriber, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, Reply);
         }
     }
@@ -215,6 +257,7 @@ private:
     const ui64 Cursor;
     const TInstant DeadlineAt;
     const TMap<ui64, TTargetToDescribe> Targets;
+    TDescribeResult::TResult Carried;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr ui32 MaxInflight = 32;
@@ -223,6 +266,7 @@ private:
     ui32 Inflight = 0;
     ui32 Sent = 0;
     TEvPrivate::TEvDescribeTargetsResult::TResult Result;
+    TVector<TActorId> Waiters;
 
 }; // TTargetDescriber
 
@@ -232,7 +276,7 @@ class TController::TTxDescribeReplication: public TTxBase {
     const TActorId Sender;
     TEvController::TEvDescribeReplication::TPtr PubEv;
     // Carried from the caller's first request through replays.
-    const std::optional<TInstant> Deadline;
+    const std::optional<TDescribeStatsCarry> Carry;
     TEvPrivate::TEvDescribeTargetsResult::TPtr PrivEv;
     TReplication::TPtr Replication;
     THolder<TEvController::TEvDescribeReplicationResult> Result;
@@ -295,11 +339,11 @@ class TController::TTxDescribeReplication: public TTxBase {
 
 public:
     explicit TTxDescribeReplication(TController* self, TEvController::TEvDescribeReplication::TPtr& ev,
-            std::optional<TInstant> deadline)
+            std::optional<TDescribeStatsCarry> carry)
         : TTxBase("TxDescribeReplication", self)
         , Sender(ev->Sender)
         , PubEv(ev)
-        , Deadline(deadline)
+        , Carry(std::move(carry))
     {
     }
 
@@ -381,6 +425,10 @@ public:
             Result = MakeHolder<TEvController::TEvDescribeReplicationResult>();
             Result->Record.SetStatus(NKikimrReplication::TEvDescribeReplicationResult::NOT_FOUND);
             return true;
+        }
+
+        if (PrivEv->Get()->Partial) {
+            return DescribeReplication(Replication, false, true);
         }
 
         Replication->RemoveTargetDescriber(PrivEv->Sender);
@@ -575,8 +623,21 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        if (Result) {
-            TVector<std::pair<TEvController::TEvDescribeReplication::TPtr, TInstant>> queued;
+        if (Result && PrivEv && PrivEv->Get()->Partial) {
+            // Answer only a caller still waiting: the round's final result may have answered it already.
+            if (auto* info = Self->TargetDescriberInfos.FindPtr(PrivEv->Sender)) {
+                if (auto it = ::Find(info->Waiters, Sender); it != info->Waiters.end()) {
+                    info->Waiters.erase(it);
+                    ctx.Send(Sender, Result.Release());
+                } else if (auto it = FindIf(info->Queued, [this](const auto& x) { return x.first->Sender == Sender; });
+                    it != info->Queued.end())
+                {
+                    info->Queued.erase(it);
+                    ctx.Send(Sender, Result.Release());
+                }
+            }
+        } else if (Result) {
+            TVector<std::pair<TEvController::TEvDescribeReplication::TPtr, TDescribeStatsCarry>> queued;
             if (PrivEv) {
                 if (auto it = Self->TargetDescriberInfos.find(PrivEv->Sender); it != Self->TargetDescriberInfos.end()) {
                     for (const auto& waiter : it->second.Waiters) {
@@ -588,39 +649,55 @@ public:
                     Self->TargetDescriberInfos.erase(it);
                 }
             }
-            for (auto& [ev, deadline] : queued) {
-                if (deadline <= ctx.Now()) {
+            std::shared_ptr<const TDescribeResult::TResult> stats;
+            for (auto& [ev, carry] : queued) {
+                if (carry.Deadline <= ctx.Now()) {
                     // Out of time: answer with this round's stats instead of starting another round.
                     auto result = MakeHolder<TEvController::TEvDescribeReplicationResult>();
                     result->Record.CopyFrom(Result->Record);
                     ctx.Send(ev->Sender, result.Release());
-                } else {
-                    Self->RunTxDescribeReplication(ev, ctx, deadline);
+                    continue;
                 }
+                // Keep this round's stats for the replay: active scan progress is not cached.
+                if (!stats) {
+                    stats = std::make_shared<const TDescribeResult::TResult>(PrivEv->Get()->Result);
+                }
+                Self->RunTxDescribeReplication(ev, ctx, TDescribeStatsCarry{carry.Deadline, PrivEv->Get()->Revision, stats});
             }
             ctx.Send(Sender, Result.Release());
         } else if (TargetsToDescribe) {
             Y_ABORT_UNLESS(Replication);
-            const auto deadline = Deadline.value_or(ctx.Now() + DescribeStatsTimeout);
+            const auto revision = Replication->GetCredentialsRevision();
+            auto carry = Carry.value_or(TDescribeStatsCarry{.Deadline = ctx.Now() + DescribeStatsTimeout});
+            auto stats = [&] {
+                return carry.Stats && carry.Revision == revision ? *carry.Stats : TDescribeResult::TResult();
+            };
             // Concurrent stats requests share a running describer that covers their targets.
             for (const auto& describer : Replication->GetTargetDescribers()) {
                 auto* info = Self->TargetDescriberInfos.FindPtr(describer);
-                if (info && info->Revision == Replication->GetCredentialsRevision()
+                if (info && info->Revision == revision
                     && AllOf(TargetsToDescribe, [info](const auto& x) { return info->Targets.contains(x.first); }))
                 {
                     info->Waiters.push_back(Sender);
+                    // A replayed caller may have less time than the describer: it enforces the caller's deadline.
+                    if (Carry) {
+                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline, stats()));
+                    }
                     return;
                 }
             }
             // One describer per replication bounds its source requests: retry once the running one finishes.
             for (const auto& describer : Replication->GetTargetDescribers()) {
                 if (auto* info = Self->TargetDescriberInfos.FindPtr(describer)) {
-                    info->Queued.emplace_back(std::move(PubEv), deadline);
+                    if (Carry) {
+                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline, stats()));
+                    }
+                    info->Queued.emplace_back(std::move(PubEv), std::move(carry));
                     return;
                 }
             }
 
-            TTargetDescriberInfo info{.Revision = Replication->GetCredentialsRevision()};
+            TTargetDescriberInfo info{.Revision = revision};
             for (const auto& [tid, _] : TargetsToDescribe) {
                 info.Targets.insert(tid);
             }
@@ -629,10 +706,11 @@ public:
                 ctx.SelfID,
                 Replication->GetId(),
                 Replication->GetYdbProxy(),
-                Replication->GetCredentialsRevision(),
+                revision,
                 Replication->GetTargetDescriberCursor(),
-                deadline,
-                std::move(TargetsToDescribe)));
+                carry.Deadline,
+                std::move(TargetsToDescribe),
+                stats()));
             Replication->AddTargetDescriber(describer);
             Self->TargetDescriberInfos.emplace(describer, std::move(info));
         }
@@ -641,9 +719,9 @@ public:
 }; // TTxDescribeReplication
 
 void TController::RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx,
-        std::optional<TInstant> deadline)
+        std::optional<TDescribeStatsCarry> carry)
 {
-    Execute(new TTxDescribeReplication(this, ev, deadline), ctx);
+    Execute(new TTxDescribeReplication(this, ev, std::move(carry)), ctx);
 }
 
 void TController::RunTxDescribeReplication(TEvPrivate::TEvDescribeTargetsResult::TPtr& ev, const TActorContext& ctx) {

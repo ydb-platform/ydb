@@ -36,6 +36,7 @@
 #include <util/generic/set.h>
 #include <util/stream/fwd.h>
 
+#include <memory>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
@@ -314,8 +315,14 @@ private:
     void RunTxAlterReplication(TEvController::TEvAlterReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDropReplication(TEvController::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDropReplication(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
+    struct TDescribeStatsCarry {
+        TInstant Deadline;
+        // Stats from the caller's earlier round, valid for that source revision only.
+        ui64 Revision = 0;
+        std::shared_ptr<const TEvPrivate::TEvDescribeTargetsResult::TResult> Stats;
+    };
     void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx,
-        std::optional<TInstant> deadline = std::nullopt);
+        std::optional<TDescribeStatsCarry> carry = std::nullopt);
     void RunTxDescribeReplication(TEvPrivate::TEvDescribeTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDiscoveryTargetsResult(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
@@ -404,8 +411,11 @@ private:
         return replication;
     }
 
+public:
     TReplication::TPtr Find(ui64 id) const;
     TReplication::TPtr Find(const TPathId& pathId) const;
+
+private:
     TReplication::TPtr GetSingle() const;
     void Remove(ui64 id);
 
@@ -423,7 +433,7 @@ private:
         // Stats requesters attached to the describer, besides its own sender.
         TVector<TActorId> Waiters;
         // Stats requests replayed when the describer finishes, with their callers' deadlines.
-        TVector<std::pair<TEvController::TEvDescribeReplication::TPtr, TInstant>> Queued;
+        TVector<std::pair<TEvController::TEvDescribeReplication::TPtr, TDescribeStatsCarry>> Queued;
     };
     THashMap<TActorId, TTargetDescriberInfo> TargetDescriberInfos;
 

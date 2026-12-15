@@ -239,19 +239,29 @@ TString TEvPrivate::TEvRemoveWorker::ToString() const {
 }
 
 TEvPrivate::TEvDescribeTargetsResult::TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
-        std::optional<ui64> cursor, TResult&& result)
+        std::optional<ui64> cursor, TResult&& result, bool partial)
     : Sender(sender)
     , ReplicationId(rid)
     , Revision(revision)
     , Cursor(cursor)
     , Result(std::move(result))
+    , Partial(partial)
 {
 }
 
 TString TEvPrivate::TEvDescribeTargetsResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {"
         << " ReplicationId: " << ReplicationId
+        << " Partial: " << Partial
     << " }";
+}
+
+TEvPrivate::TEvJoinTargetDescriber::TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline,
+        TEvDescribeTargetsResult::TResult&& stats)
+    : Waiter(waiter)
+    , Deadline(deadline)
+    , Stats(std::move(stats))
+{
 }
 
 TEvPrivate::TEvSchemaRoundResult::TEvSchemaRoundResult(ui64 rid, ui64 roundId)

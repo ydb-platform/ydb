@@ -53,6 +53,7 @@ struct TEvPrivate {
         EvRetryCommit,
         EvSchemaRoundResult,
         EvRunSchemaSyncRound,
+        EvJoinTargetDescriber,
 
         EvEnd,
     };
@@ -332,10 +333,21 @@ struct TEvPrivate {
         // Target the next round starts from, if it should move.
         const std::optional<ui64> Cursor;
         TResult Result;
+        // Stats collected so far for a waiter out of time; the describer keeps running.
+        const bool Partial;
 
         explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
-            std::optional<ui64> cursor, TResult&& result);
+            std::optional<ui64> cursor, TResult&& result, bool partial = false);
         TString ToString() const override;
+    };
+
+    struct TEvJoinTargetDescriber: public TEventLocal<TEvJoinTargetDescriber, EvJoinTargetDescriber> {
+        const TActorId Waiter;
+        const TInstant Deadline;
+        // The waiter's stats from an earlier round of the describer's source revision.
+        TEvDescribeTargetsResult::TResult Stats;
+
+        explicit TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline, TEvDescribeTargetsResult::TResult&& stats);
     };
 
     struct TEvRequestCreateStream: public TEventLocal<TEvRequestCreateStream, EvRequestCreateStream> {

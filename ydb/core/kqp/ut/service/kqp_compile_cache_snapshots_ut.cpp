@@ -1,4 +1,5 @@
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
@@ -206,10 +207,8 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
     Y_UNIT_TEST(ReusesFragmentsOnlyWithinOneCacheGeneration) {
         TPreCboFixture f(true);
         auto setEnabled = [&](bool enabled) {
-            auto event = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
-            event->Record.MutableConfig()->MutableFeatureFlags()->SetEnableKqpPeepholeCache(enabled);
-            f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, event.Release()));
-            UNIT_ASSERT(f.Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(f.Edge, TDuration::Seconds(30)));
+            f.Runtime.GetAppData().FeatureFlags.SetEnableKqpPeepholeCache(enabled);
+            f.Runtime.Send(f.ServiceActor, f.Edge, new TEvFeatureFlags::TEvChanged());
         };
         setEnabled(true);
 
@@ -241,7 +240,7 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
         UNIT_ASSERT(lastFragment.expired());
 
         // Two different queries in the new generation share exactly the same fragment.
-        f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id > 1;");
+        f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id > 1;", /*prepare=*/false, /*keepInCache=*/false);
         const auto uid = f.Receive(false)->Uid;
         const auto fresh = lastFragment.lock();
         UNIT_ASSERT(fresh);

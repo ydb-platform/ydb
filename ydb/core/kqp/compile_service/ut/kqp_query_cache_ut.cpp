@@ -1,6 +1,7 @@
 #include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
@@ -224,23 +225,20 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         UNIT_ASSERT(!peepholes[1].expired());
         UNIT_ASSERT_EQUAL(compile("SELECT 1;", true, true), first);
 
-        // A result rejected for caching releases its publication payload without evicting the live entry.
+        // A one-off query still publishes its fragment and evicts the previous 40 MiB entry.
         compile("SELECT 3;", false, false);
         UNIT_ASSERT_VALUES_EQUAL(peepholes.size(), 3);
-        UNIT_ASSERT(peepholes[2].expired());
-        UNIT_ASSERT(!peepholes[1].expired());
+        UNIT_ASSERT(peepholes[1].expired());
+        UNIT_ASSERT(!peepholes[2].expired());
 
-        auto reconfigure = [&](bool peephole) {
-            auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
-            *notification->Record.MutableConfig()->MutableFeatureFlags() = settings.AppConfig.GetFeatureFlags();
-            notification->Record.MutableConfig()->MutableFeatureFlags()->SetEnableKqpPeepholeCache(peephole);
-            runtime.Send(new IEventHandle(service, edge, notification.Release()));
-            UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge, TDuration::Seconds(30)));
+        auto reconfigure = [&](bool enabled) {
+            runtime.GetAppData().FeatureFlags.SetEnableKqpPeepholeCache(enabled);
+            runtime.Send(serviceActor, edge, new TEvFeatureFlags::TEvChanged());
         };
 
-        // A feature-flags-only update retires the cache without resetting TableServiceConfig.
         reconfigure(false);
-        UNIT_ASSERT(peepholes[1].expired());
+        UNIT_ASSERT(peepholes[2].expired());
+        UNIT_ASSERT_EQUAL(compile("SELECT 1;", true, true), first);
         compile("SELECT 4;", true, false);
         UNIT_ASSERT_VALUES_EQUAL(peepholes.size(), 4);
         UNIT_ASSERT(peepholes[3].expired());
@@ -250,6 +248,12 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         compile("SELECT 5;", true, false);
         UNIT_ASSERT_VALUES_EQUAL(peepholes.size(), 5);
         UNIT_ASSERT(!peepholes[4].expired());
+
+        // Removing the table service section restores its defaults and invalidates both caches.
+        runtime.Send(serviceActor, edge, new NConsole::TEvConsole::TEvConfigNotificationRequest());
+        UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge, TDuration::Seconds(30)));
+        UNIT_ASSERT(peepholes[4].expired());
+        compile("SELECT 1;", true, false);
     }
 
     Y_UNIT_TEST_TWIN(EntriesAndIndexes, V2) {

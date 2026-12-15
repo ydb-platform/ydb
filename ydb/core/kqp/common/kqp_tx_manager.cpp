@@ -571,8 +571,7 @@ public:
     }
 
     void Reattached(ui64 shardId) override {
-        auto& shardInfo = ShardsInfo.at(shardId);
-        shardInfo.Reattaching = false;
+        GetReattachState(shardId).ReattachInfo.Reattaching = false;
     }
 
     void SetRestarting(ui64 shardId) override {
@@ -582,13 +581,23 @@ public:
 
     bool ShouldReattach(ui64 shardId, TInstant now, bool notDelivered) override {
         auto& shardInfo = ShardsInfo.at(shardId);
+        auto& state = shardInfo.ReattachState;
         const bool restarted = std::exchange(shardInfo.Restarting, false);
-        // notDelivered == false means the pipe broke after forwarding, so the shard may
-        // well have applied the write and has to be asked what happened to it.
-        if (notDelivered && !restarted && !shardInfo.Reattaching) {
+        // Only row tablets register shard metadata. ColumnShard has no attach handler
+        // and a topic tablet can resend a completion the writer already received.
+        if (!ShardMetas.contains(shardId)) {
             return false;
         }
-        return ::NKikimr::NKqp::ShouldReattach(now, shardInfo.ReattachState.ReattachInfo);
+        // A failed attach does not rule out delivery of the original write.
+        if (notDelivered && !restarted && !state.ReattachInfo.Reattaching) {
+            return false;
+        }
+        if (!::NKikimr::NKqp::ShouldReattach(now, state.ReattachInfo)) {
+            return false;
+        }
+        // Ignore the previous pipe's reply even during the retry delay.
+        ++state.Cookie;
+        return true;
     }
 
     TReattachState& GetReattachState(ui64 shardId) override {
@@ -1025,7 +1034,6 @@ private:
         THashSet<TStringBuf> Pathes;
 
         bool Restarting = false;
-        bool Reattaching = false;
         TReattachState ReattachState;
 
         // All QuerySpanIds of queries that wrote to this shard in insertion order.

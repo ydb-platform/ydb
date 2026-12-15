@@ -54,8 +54,9 @@ private:
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
-            const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0)
-        : TSchemaSyncEnv(true, flags, sourceSetup, "/Root/src", {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds)
+            const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
+            const TString& srcRoot = "/Root/src")
+        : TSchemaSyncEnv(true, flags, sourceSetup, srcRoot, {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds)
     {
     }
 
@@ -616,6 +617,42 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         auto result = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(edge, TDuration::Seconds(60));
         UNIT_ASSERT_C(result, "Timed out waiting for the replication drop");
         env.WaitFor([&] { return !env.DstExists(DstTopic); }, "mirror dropped with the replication");
+    }
+
+    // A split seen while the last PAUSE detach waits for a tx id must not cancel the detach.
+    Y_UNIT_TEST(SplitDuringPauseDetachWaitsForTheDetach) {
+        const TString srcTopic = "/Root/src/d/topic";
+        TTopicSyncEnv env({}, TSchemaSyncEnv::TopicFlags(), "root@builtin", 0, "/Root/src/d");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().HasRoundIssue(); }, "failed first round");
+
+        // The table stays undescribed: the first walk is partial and the rounds go on during PAUSE.
+        auto& source = env.Source.GetRuntime();
+        auto armed = std::make_shared<std::atomic<bool>>(true);
+        source.RegisterService(MakeTxProxyID(), source.Register(
+            new TDescribeGate(source.GetLocalServiceId(MakeTxProxyID()), "/Root/src/d/t2", armed)));
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/d/t2` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.CreateTopic(env.Source, srcTopic);
+        env.WaitFor([&] { return !env.MirrorConsumer(DstTopic).empty(); }, "topic mirrored");
+        UNIT_ASSERT(!env.Describe().GetSchemaSync().GetInitialRoundDone());
+
+        const auto held = env.AllocateHeldCount->load();
+        env.HoldAllocateTxId(true);
+        Y_DEFER { env.HoldAllocateTxId(false); };
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'PAUSED');");
+        env.WaitFor([&] { return env.AllocateHeldCount->load() > held; }, "detach held");
+
+        env.SplitSourcePartition(srcTopic, 0);
+        const auto split = TInstant::Now();
+        // A walk that read the topic before the split may finish after it: wait for the next one too.
+        env.WaitFor([&] { return env.WalkedAfter(split); }, "post-split walk");
+        const auto walked = TInstant::Now();
+        env.WaitFor([&] { return env.WalkedAfter(walked); }, "walk started after the split");
+        UNIT_ASSERT_C(!env.TargetIssue(DstTopic).Contains("Source topic cannot be followed"), env.TargetIssue(DstTopic));
+
+        env.HoldAllocateTxId(false);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.WaitFor([&] { return env.MirrorConsumer(DstTopic).empty(); }, "mirror detached");
     }
 
     Y_UNIT_TEST(SplitFailsReplicationUnderStrictPolicy) {

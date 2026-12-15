@@ -35,36 +35,6 @@ bool StoredSchemaSync(TSchemaSyncEnv& env) {
         .GetPathDescription().GetReplicationDescription().GetConfig().GetSchemaSync().GetEnabled();
 }
 
-// Forwards everything to the source tx proxy; while armed, answers the describe of one path as unavailable.
-class TDescribeGate: public TActor<TDescribeGate> {
-public:
-    TDescribeGate(const TActorId& proxy, const TString& path, std::shared_ptr<std::atomic<bool>> armed)
-        : TActor(&TThis::StateWork)
-        , Proxy(proxy)
-        , Path(path)
-        , Armed(std::move(armed))
-    {
-    }
-
-    STATEFN(StateWork) {
-        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Armed->load()
-            && ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.GetDescribePath().GetPath() == Path)
-        {
-            auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
-            result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
-            result->Record.SetPath(Path);
-            Send(ev->Sender, result.Release());
-            return;
-        }
-        TActivationContext::Forward(ev, Proxy);
-    }
-
-private:
-    const TActorId Proxy;
-    const TString Path;
-    std::shared_ptr<std::atomic<bool>> Armed;
-};
-
 void AlterSourceEndpoint(TSchemaSyncEnv& env) {
     NKikimrSchemeOp::TReplicationDescription source;
     source.MutableConfig()->MutableSrcConnectionParams()->SetEndpoint(TSchemaSyncEnv::UnreachableEndpoint);

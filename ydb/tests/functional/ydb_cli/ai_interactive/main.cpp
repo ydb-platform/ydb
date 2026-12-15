@@ -1,4 +1,3 @@
-#include <ydb/apps/ydb/commands/ydb_root.h>
 #include <ydb/public/lib/ydb_cli/commands/interactive/common/interactive_config.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_root_common.h>
 
@@ -69,21 +68,17 @@ void SetupAiPresets() {
 }
 
 int NewTestClient(int argc, char** argv) {
-    NYdb::NConsoleClient::TClientSettings settings;
+    auto settings = MakeYdbClientSettings();
     settings.EnableSsl = false;
-    settings.UseAccessToken = true;
     settings.UseDefaultTokenFile = true;
-    settings.UseIamAuth = true;
-    settings.UseStaticCredentials = true;
     settings.UseExportToYt = true;
-    settings.UseOauth2TokenExchange = true;
     settings.MentionUserAccount = true;
     settings.EnableAiInteractive = true;
     settings.YdbDir = ".ydb";
 
     SetupAiPresets();
 
-    auto commandsRoot = MakeHolder<TClientCommandRoot>(std::filesystem::path(argv[0]).stem().string(), settings);
+    auto commandsRoot = MakeHolder<TClientCommandRootCommon>(std::filesystem::path(argv[0]).stem().string(), settings);
     commandsRoot->Opts.SetTitle("YDB client");
     TClientCommand::TConfig config(argc, argv);
     return commandsRoot->Process(config);

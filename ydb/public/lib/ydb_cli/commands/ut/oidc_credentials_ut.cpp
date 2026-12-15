@@ -1,9 +1,11 @@
 #include <ydb/public/lib/ydb_cli/commands/ydb_root_common.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_workload.h>
 #include <ydb/public/lib/ydb_cli/common/oidc.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/iam/iam.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/system/tempfile.h>
 
 namespace NYdb::NConsoleClient {
 namespace {
@@ -11,6 +13,7 @@ namespace {
 class TTestRoot : public TClientCommandRootCommon {
 public:
     explicit TTestRoot(const TClientSettings& settings);
+    using TClientCommandRootCommon::FillConfig;
     using TClientCommandRootCommon::SetCredentialsGetter;
 };
 
@@ -80,6 +83,37 @@ Y_UNIT_TEST_SUITE(TOidcCommandCredentials) {
         UNIT_ASSERT_VALUES_EQUAL(factory->CreateProvider()->GetAuthInfo(), "Bearer oidc-token");
         config.SecurityToken = "legacy-token";
         UNIT_ASSERT_VALUES_EQUAL(config.CredentialsGetter(config)->CreateProvider()->GetAuthInfo(), "legacy-token");
+    }
+
+    Y_UNIT_TEST(CommonRootPreservesIamPriorityOverOidc) {
+        TTestRoot root(MakeYdbClientSettings());
+        char name[] = "ydb";
+        char* args[] = {name, nullptr};
+        TClientCommand::TConfig config(1, args);
+        root.FillConfig(config);
+        UNIT_ASSERT(config.UseIamAuth);
+        UNIT_ASSERT_VALUES_EQUAL(config.IamEndpoint, TString(NIam::DEFAULT_ENDPOINT));
+        ConfigureOidc(config);
+
+        // Compare factories without requesting any tokens.
+        const auto identity = [&] { return config.CredentialsGetter(config)->GetClientIdentity(); };
+        const auto oidc = identity();
+        const TString key = R"({"id":"test","service_account_id":"test","public_key":"dummy","private_key":"dummy"})";
+        TTempFileHandle file;
+        file.Write(key.data(), key.size());
+        config.SaKeyFile = file.Name();
+        const auto fromFile = identity();
+        UNIT_ASSERT(fromFile != oidc);
+        config.SaKeyParams = key;
+        config.SaKeyFile = "unused";
+        UNIT_ASSERT(identity() == fromFile);
+
+        config.UseMetadataCredentials = true;
+        UNIT_ASSERT(identity() == CreateIamCredentialsProviderFactory()->GetClientIdentity());
+        config.YCToken = "test-oauth";
+        UNIT_ASSERT(identity() == CreateIamOAuthCredentialsProviderFactory({{}, "test-oauth"})->GetClientIdentity());
+        config.SecurityToken = "explicit-token";
+        UNIT_ASSERT(identity() == CreateOAuthCredentialsProviderFactory("explicit-token")->GetClientIdentity());
     }
 
     Y_UNIT_TEST(WorkloadDriversReusePreparedCredentialsFactory) {

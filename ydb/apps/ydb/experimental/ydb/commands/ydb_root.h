@@ -1,11 +1,11 @@
 #pragma once
 
-#include <ydb/apps/ydb/commands/ydb_root.h>
+#include <ydb/public/lib/ydb_cli/commands/ydb_root_common.h>
 
 namespace NYdb {
 namespace NConsoleClient {
 
-class TClientCommandInternalRoot : public TClientCommandRoot
+class TClientCommandInternalRoot : public TClientCommandRootCommon
 {
 public:
     TClientCommandInternalRoot(const TString& name, const TClientSettings& settings);

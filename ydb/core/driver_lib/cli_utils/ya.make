@@ -65,6 +65,7 @@ PEERDIR(
     ydb/public/api/grpc/draft
     ydb/public/lib/deprecated/client
     ydb/public/sdk/cpp/src/client/driver
+    ydb/public/lib/ydb_cli/commands
     ydb/public/lib/ydb_cli/commands/ydb_discovery
 )
 

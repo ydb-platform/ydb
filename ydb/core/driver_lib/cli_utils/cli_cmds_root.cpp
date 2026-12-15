@@ -1,6 +1,7 @@
 #include "cli.h"
 #include "cli_cmds.h"
 #include "cli_cmds_standalone.h"
+#include <ydb/public/lib/ydb_cli/commands/ydb_embedded.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_service_discovery.h> // for NConsoleClient::TCommandWhoAmI
 #include <ydb/core/driver_lib/run/factories.h>
 #include <ydb/core/driver_lib/version/version.h>
@@ -54,9 +55,7 @@ public:
     {
         // Visible commands
         AddClientCommandServer(*this, factories);
-        if (factories->CreateEmbeddedClientCommand) {
-            AddCommand(factories->CreateEmbeddedClientCommand());
-        }
+        AddCommand(std::make_unique<TEmbeddedYdbClientCommand>());
         AddCommand(std::make_unique<TClientCommandAdmin>());
         AddCommand(std::make_unique<TClientCommandDb>());
         AddCommand(std::make_unique<TClientCommandCms>());
@@ -136,8 +135,7 @@ public:
         stream << Endl << Endl
             << colors.BoldColor() << "Quick start" << colors.OldColor() << ":" << Endl
             << "  Start server:  " << programName << " server [server options...]" << Endl
-            << "  Manage YDB:    " << programName
-            << (SubCommands.contains("client") ? " client [options...] <subcommand>" : " -s <host[:port]> <subcommand> [options]") << Endl
+            << "  Manage YDB:    " << programName << " client [options...] <subcommand>" << Endl
             << Endl
             << colors.BoldColor() << "Subcommands" << colors.OldColor() << ":" << Endl;
         RenderCommandDescription(stream, config.HelpCommandVerbosityLevel > 1, colors, BEGIN, "", true);
@@ -185,7 +183,7 @@ public:
 
     void Parse(TConfig& config) override {
         const auto& args = config.ParseResult->GetFreeArgs();
-        if (!args.empty() && args.front() == "client" && SubCommands.contains("client")) {
+        if (!args.empty() && args.front() == "client") {
             // Let the embedded CLI resolve its own profiles, credentials and endpoint.
             if (config.ParseResult->GetFreeArgsPos() != 1) {
                 throw TMisuseException() << "Specify YDB CLI options after 'client'.";

@@ -20,7 +20,6 @@ PEERDIR(
     library/cpp/protobuf/json
     library/cpp/protobuf/util
     library/cpp/threading/future
-    ydb/apps/ydb/commands
     ydb/library/workload/imdb
     ydb/public/api/protos
     ydb/public/lib/fq

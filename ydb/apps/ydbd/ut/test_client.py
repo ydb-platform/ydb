@@ -31,6 +31,15 @@ def test_client_help_uses_invoked_binary():
     assert "─ scheme " in help_text
 
 
+def test_client_uses_default_topic_codecs():
+    result = _run("client", "topic", "write", "--help")
+    assert result.returncode == 0, result.stderr
+    help_text = result.stdout + result.stderr
+    for codec in ("RAW", "ZSTD", "GZIP"):
+        assert codec in help_text
+    assert "LZOP" not in help_text
+
+
 def test_client_connection_is_independent_of_legacy_options(tmp_path):
     profile = tmp_path / "config.yaml"
     profile.write_text("{}")

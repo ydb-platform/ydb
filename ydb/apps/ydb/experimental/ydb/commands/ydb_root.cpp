@@ -7,29 +7,20 @@ namespace NYdb {
 namespace NConsoleClient {
 
 TClientCommandInternalRoot::TClientCommandInternalRoot(const TString& name, const TClientSettings& settings)
-    : TClientCommandRoot(name, settings)
+    : TClientCommandRootCommon(name, settings)
 {
     AddCommand(std::make_unique<TCommandExperimental>());
 }
 
 void TClientCommandInternalRoot::Config(TConfig& config) {
-    TClientCommandRoot::Config(config);
+    TClientCommandRootCommon::Config(config);
     config.Opts->AddLongOption("y-scope", "Scope in which the commands will be executed")
         .RequiredArgument("SCOPE")
         .StoreResult(&config.YScope);
 }
 
 int NewInternalClient(int argc, char** argv) {
-    NYdb::NConsoleClient::TClientSettings settings;
-    settings.EnableSsl = true;
-    settings.UseAccessToken = true;
-    settings.UseDefaultTokenFile = false;
-    settings.UseIamAuth = true;
-    settings.UseStaticCredentials = true;
-    settings.UseOauth2TokenExchange = true;
-    settings.UseExportToYt = false;
-    settings.MentionUserAccount = false;
-    settings.YdbDir = "ydb";
+    auto settings = MakeYdbClientSettings();
 
     settings.BuildInfoProvider = []() -> NYdb::NConsoleClient::TYdbCliBuildInfo {
         return {"ydb-experimental", "0.0.0"};

@@ -200,23 +200,27 @@ struct TPreCboFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
-    Y_UNIT_TEST(ReusesFragmentsOnlyWithinOneCacheGeneration) {
-        TPreCboFixture f(true);
+    Y_UNIT_TEST(FragmentPublicationAndInvalidation) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableFeatureFlags()->SetEnableKqpPeepholeCache(true);
+        TPreCboFixture f(settings);
         auto setEnabled = [&](bool enabled) {
             f.Runtime.GetAppData().FeatureFlags.SetEnableKqpPeepholeCache(enabled);
             f.Runtime.Send(f.ServiceActor, f.Edge, new TEvFeatureFlags::TEvChanged());
         };
-        setEnabled(true);
-
-        struct TFragment : TPeepholeResult {
-            ui64 ByteSize() const override { return 1; }
+        auto sendOneOff = [&] {
+            f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id > 1;", /*prepare=*/false, /*keepInCache=*/false);
         };
+
+        // Two fragments exceed the service's 64 MiB budget.
+        struct TFragment : TPeepholeResult {
+            ui64 ByteSize() const override { return 40ull << 20; }
+        };
+        TString key = "first";
         TVector<bool> hits;
         std::weak_ptr<const TPeepholeResult> lastFragment;
         f.RboHook = [&](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
-            Y_ENSURE(input.PeepholeLookup, "Peephole lookup did not reach new RBO");
-            const TString key = "shared-fragment";
-            auto fragment = input.PeepholeLookup->Find(key);
+            auto fragment = input.PeepholeLookup ? input.PeepholeLookup->Find(key) : nullptr;
             hits.push_back(bool(fragment));
             if (!fragment) {
                 fragment = std::make_shared<TFragment>();
@@ -225,25 +229,60 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
             lastFragment = fragment;
         };
 
-        // Hold an unpublished fragment across a cache restart.
         f.Send();
+        const auto firstPlan = f.Receive(false);
+        const auto firstFragment = lastFragment;
+        UNIT_ASSERT(!firstFragment.expired());
+
+        // The rejected result must leave the shared key empty and the existing fragment live.
+        key = "shared";
+        sendOneOff();
         f.Hold();
-        UNIT_ASSERT(!lastFragment.expired());
+        f.ReleaseUncacheable();
+        f.Receive(false);
+        UNIT_ASSERT(lastFragment.expired());
+        UNIT_ASSERT(!firstFragment.expired());
+
+        // The same SQL now returns a cacheable result, still with KeepInCache=false.
+        sendOneOff();
+        const auto producerUid = f.Receive(false)->Uid;
+        const auto shared = lastFragment;
+        UNIT_ASSERT(!shared.expired());
+        UNIT_ASSERT(firstFragment.expired());
+        f.Send("root@builtin", nullptr, "SELECT name FROM `/Root/foo` WHERE id > 1;");
+        UNIT_ASSERT_VALUES_UNEQUAL(f.Receive(false)->Uid, producerUid);
+        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, false, true}));
+        UNIT_ASSERT_EQUAL(lastFragment.lock(), shared.lock());
+
+        // Hold one response across a flag restart. Other queries can finish while it is held.
+        key = "pending";
+        sendOneOff();
+        f.Hold();
+        const auto pending = lastFragment;
+        UNIT_ASSERT(!pending.expired());
         setEnabled(false);
+        UNIT_ASSERT(shared.expired());
+        f.Send();
+        UNIT_ASSERT_EQUAL(f.Receive(true), firstPlan);
+        f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id = 42;");
+        f.Receive(false);
+        UNIT_ASSERT(lastFragment.expired());
         setEnabled(true);
         f.Release();
         f.Receive(false);
-        UNIT_ASSERT(lastFragment.expired());
+        UNIT_ASSERT(pending.expired());
 
-        // Two different queries in the new generation share exactly the same fragment.
-        f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id > 1;", /*prepare=*/false, /*keepInCache=*/false);
-        const auto uid = f.Receive(false)->Uid;
-        const auto fresh = lastFragment.lock();
-        UNIT_ASSERT(fresh);
-        f.Send("root@builtin", nullptr, "SELECT name FROM `/Root/foo` WHERE id > 1;");
-        UNIT_ASSERT_VALUES_UNEQUAL(f.Receive(false)->Uid, uid);
-        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, true}));
-        UNIT_ASSERT_EQUAL(lastFragment.lock(), fresh);
+        sendOneOff();
+        f.Receive(false);
+        UNIT_ASSERT(!hits.back());
+        UNIT_ASSERT(!lastFragment.expired());
+
+        // Removing the table service section invalidates both the fragment and the cached plan.
+        f.Runtime.Send(f.ServiceActor, f.Edge, new NConsole::TEvConsole::TEvConfigNotificationRequest());
+        UNIT_ASSERT(f.Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(f.Edge, TDuration::Seconds(30)));
+        UNIT_ASSERT(lastFragment.expired());
+        f.Send();
+        f.Receive(false);
     }
 }
 

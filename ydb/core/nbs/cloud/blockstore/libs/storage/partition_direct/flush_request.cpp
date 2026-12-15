@@ -101,7 +101,8 @@ TFlushRequestExecutor::GetFuture() const
 }
 
 NThreading::TFuture<TFlushRequestExecutor::TResponse>
-TFlushRequestExecutor::GetTransportFuture() const {
+TFlushRequestExecutor::GetTransportFuture() const
+{
     return TransportPromise.GetFuture();
 }
 

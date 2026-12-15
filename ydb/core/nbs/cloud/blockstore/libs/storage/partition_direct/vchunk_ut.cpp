@@ -99,8 +99,7 @@ public:
         : BlockSize(blockSize)
         , PayloadByLsn(std::move(payloadByLsn))
         , Blocks(DirectBlockGroupHostCount, TString(BlockSize, '\0'))
-    {
-    }
+    {}
 
     NThreading::TFuture<TDBGFlushResponse> OnSync(
         THostIndex destination,
@@ -119,12 +118,14 @@ public:
         return future;
     }
 
-    size_t GetCallCount() const {
+    size_t GetCallCount() const
+    {
         auto guard = TGuard(Lock);
         return Calls.size();
     }
 
-    TCall GetCall(size_t index) const {
+    TCall GetCall(size_t index) const
+    {
         auto guard = TGuard(Lock);
         Y_ABORT_UNLESS(index < Calls.size());
         return Calls[index];
@@ -132,7 +133,8 @@ public:
 
     // Must be invoked on the executor thread, as the direct block group does
     // when it completes a request.
-    void Complete(size_t index) {
+    void Complete(size_t index)
+    {
         NThreading::TPromise<TDBGFlushResponse> promise;
         TDBGFlushResponse response;
         {
@@ -151,13 +153,15 @@ public:
         promise.SetValue(std::move(response));
     }
 
-    TString GetBlock(THostIndex host) const {
+    TString GetBlock(THostIndex host) const
+    {
         auto guard = TGuard(Lock);
         return Blocks[host];
     }
 
     // Indexes of the requests that carry the record and are not completed.
-    TVector<size_t> GetPendingCalls(ui64 lsn) const {
+    TVector<size_t> GetPendingCalls(ui64 lsn) const
+    {
         auto guard = TGuard(Lock);
         TVector<size_t> result;
         for (size_t i = 0; i < Calls.size(); ++i) {
@@ -179,7 +183,8 @@ private:
     TVector<TString> Blocks;
 };
 
-TString DescribeBlock(const TString& block) {
+TString DescribeBlock(const TString& block)
+{
     auto isAll = [&block](char c)
     {
         return std::all_of(
@@ -188,8 +193,8 @@ TString DescribeBlock(const TString& block) {
             [c](char x) { return x == c; });
     };
     return TStringBuilder()
-        << "bytes=" << block.size() << " allA=" << int(isAll('A'))
-        << " allB=" << int(isAll('B'));
+           << "bytes=" << block.size() << " allA=" << int(isAll('A'))
+           << " allB=" << int(isAll('B'));
 }
 
 }   // namespace
@@ -2102,9 +2107,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         const auto keyB = MakeKey(200);
         const auto range = TBlockRange16::WithLength(10, 1);
 
-        TFlushDDiskModel ddisks(
-            BlockSize,
-            {{keyA.Lsn, 'A'}, {keyB.Lsn, 'B'}});
+        TFlushDDiskModel ddisks(BlockSize, {{keyA.Lsn, 'A'}, {keyB.Lsn, 'B'}});
         DirectBlockGroup->SyncWithPBufferHandler = [&]   //
             (ui32 vChunkIndex,
              THostIndex pbufferHostIndex,
@@ -2260,7 +2263,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             UNIT_ASSERT_C(
                 block == expected,
                 "DDisk " << static_cast<ui32>(host) << " must hold B, got "
-                    << DescribeBlock(block));
+                         << DescribeBlock(block));
         }
     }
 }

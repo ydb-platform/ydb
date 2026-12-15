@@ -873,7 +873,8 @@ void TVChunk::DoFlush(bool force)
     }
 }
 
-void TVChunk::OnFlushReply(const TFlushRequestExecutor::TResponse& response) {
+void TVChunk::OnFlushReply(const TFlushRequestExecutor::TResponse& response)
+{
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     LOG_DEBUG(

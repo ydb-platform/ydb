@@ -683,14 +683,14 @@ private:
             {"item", item.ToString(itemIdx)},
         );
 
-        if (!Self->ImportDatabaseCheck) {
+        if (!Self->ImportSchemeGetterContext) {
             // Getters share SchemeShard's mailbox. Resolve the current path because rollback can replace it.
-            Self->ImportDatabaseCheck = std::make_shared<const TImportDatabaseCheck>([schemeShard = Self](TPathId databaseId) {
+            Self->ImportSchemeGetterContext = std::make_shared<TImportSchemeGetterContext>([schemeShard = Self](TPathId databaseId) {
                 return ResolveImportDatabase(schemeShard, databaseId).Defined();
             });
         }
         item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(
-            Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, database->PathString(), Self->ImportDatabaseCheck));
+            Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, database->PathString(), Self->ImportSchemeGetterContext));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
     }
 

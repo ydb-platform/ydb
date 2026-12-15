@@ -73,7 +73,7 @@ private:
 }; // TListObjectsInS3ExportGetterFallback
 
 IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
-    TMaybe<NBackup::TEncryptionIV>, TString, std::weak_ptr<const TImportDatabaseCheck>)
+    TMaybe<NBackup::TEncryptionIV>, TString, std::weak_ptr<TImportSchemeGetterContext>)
 {
     return new TSchemeGetterFallback(replyTo, std::move(importInfo), itemIdx);
 }

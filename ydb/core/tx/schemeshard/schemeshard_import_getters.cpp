@@ -733,17 +733,17 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             && ImportInfo->Items.at(ItemIdx).SchemeGetter == SelfId();
     }
 
-    bool CheckColumnExpressionDatabase() {
-        const auto check = DatabaseCheck.lock();
-        if (!check) {
+    std::shared_ptr<TImportSchemeGetterContext> CheckColumnExpressionDatabase() {
+        auto context = GetterContext.lock();
+        if (!context) {
             PassAway();
-            return false;
+            return {};
         }
-        if ((*check)(ImportInfo->DomainPathId)) {
-            return true;
+        if (context->CheckDatabase(ImportInfo->DomainPathId)) {
+            return context;
         }
         Reply(Ydb::StatusIds::SCHEME_ERROR, "Import database no longer exists");
-        return false;
+        return {};
     }
 
     void ValidateColumnExpressions() {
@@ -754,7 +754,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         if (!table || table->store_type() == Ydb::Table::STORE_TYPE_COLUMN || !HasColumnExpressions(table->columns())) {
             return DownloadSchemeDependencies();
         }
-        if (!CheckColumnExpressionDatabase()) {
+        const auto context = CheckColumnExpressionDatabase();
+        if (!context) {
+            return;
+        }
+        Become(&TThis::StateValidateColumnExpressions);
+        if (!context->AcquireValidation(ValidationSlot, SelfId())) {
             return;
         }
 
@@ -776,7 +781,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         ColumnExpressionAttemptDeadline = Min(ColumnExpressionValidationDeadline, now + TDuration::Minutes(1));
         ColumnExpressionRequest = MakeHolder<TValidationRequest>(schema, ColumnExpressionAttemptDeadline);
         ColumnExpressionRequest->Record.SetLogicalDatabase(Database);
-        Become(&TThis::StateValidateColumnExpressions);
         Schedule(ColumnExpressionAttemptDeadline - now, new TEvColumnExpressionTimeout(++ColumnExpressionCookie));
 
         const auto& tenant = AppData()->TenantName;
@@ -854,6 +858,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
         ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = result.GetResult();
+        ReleaseColumnExpressionSlot();
         DownloadSchemeDependencies();
     }
 
@@ -880,8 +885,17 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         ColumnExpressionRequest.Reset();
     }
 
+    void ReleaseColumnExpressionSlot() {
+        if (auto context = GetterContext.lock()) {
+            if (const auto next = context->ReleaseValidation(ValidationSlot)) {
+                Send(next, new TEvents::TEvWakeup());
+            }
+        }
+    }
+
     void PassAway() override {
         StopColumnExpressionValidation();
+        ReleaseColumnExpressionSlot();
         TGetterFromS3<TSchemeGetter>::PassAway();
     }
 
@@ -1450,13 +1464,13 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
 public:
     explicit TSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
-        TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<const TImportDatabaseCheck> databaseCheck)
+        TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<TImportSchemeGetterContext> getterContext)
         : TGetterFromS3<TSchemeGetter>(TGetterSettings::FromImportInfo(importInfo, std::move(iv)))
         , ImportInfo(std::move(importInfo))
         , ReplyTo(replyTo)
         , ItemIdx(itemIdx)
         , Database(std::move(database))
-        , DatabaseCheck(std::move(databaseCheck))
+        , GetterContext(std::move(getterContext))
         , MetadataKey(MetadataKeyFromSettings(*ImportInfo, itemIdx))
         , SchemeKey(SchemeKeyFromSettings(*ImportInfo, itemIdx, "scheme.pb"))
         , PermissionsKey(PermissionsKeyFromSettings(*ImportInfo, itemIdx))
@@ -1559,7 +1573,8 @@ private:
     const TActorId ReplyTo;
     const ui32 ItemIdx;
     const TString Database;
-    const std::weak_ptr<const TImportDatabaseCheck> DatabaseCheck;
+    const std::weak_ptr<TImportSchemeGetterContext> GetterContext;
+    TImportSchemeGetterContext::TValidationSlot ValidationSlot;
     THolder<TValidationRequest> ColumnExpressionRequest;
     TActorId ColumnExpressionDiscoverer;
     TActorId ColumnExpressionService;
@@ -2211,9 +2226,9 @@ public:
 };
 
 IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
-    TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<const TImportDatabaseCheck> databaseCheck)
+    TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<TImportSchemeGetterContext> getterContext)
 {
-    return new TSchemeGetter(replyTo, std::move(importInfo), itemIdx, std::move(iv), std::move(database), std::move(databaseCheck));
+    return new TSchemeGetter(replyTo, std::move(importInfo), itemIdx, std::move(iv), std::move(database), std::move(getterContext));
 }
 
 IActor* CreateSchemaMappingGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo) {

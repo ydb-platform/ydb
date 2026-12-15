@@ -28,6 +28,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
+#include <ydb/core/tx/schemeshard/schemeshard_import_getters.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
@@ -4430,6 +4431,68 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
         env.TestWaitNotification(runtime, importId);
         UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), "uses CurrentLanguageVersion");
+    }
+
+    Y_UNIT_TEST(ImportsShareColumnExpressionValidationLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        constexpr ui32 limit = TImportSchemeGetterContext::MaxConcurrentValidations;
+        constexpr ui32 tables = limit + 2;
+
+        THashMap<TString, TString> objects;
+        TVector<NKikimrImport::TCreateImportRequest> imports(2);
+        for (auto& request : imports) {
+            auto* settings = request.MutableImportFromS3Settings();
+            settings->set_endpoint(TStringBuilder() << "localhost:" << port);
+            settings->set_scheme(Ydb::Import::ImportFromS3Settings::HTTP);
+        }
+        for (ui32 i = 0; i < tables; ++i) {
+            const TString name = TStringBuilder() << "Table" << i;
+            for (auto& [file, contents] : ColumnExpressionBackup()) {
+                objects.emplace(TStringBuilder() << '/' << name << file, std::move(contents));
+            }
+            auto* item = imports[i % imports.size()].MutableImportFromS3Settings()->add_items();
+            item->set_source_prefix(name);
+            item->set_destination_path(TStringBuilder() << "/MyRoot/" << name);
+        }
+        TS3Mock s3(std::move(objects), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        THashSet<TString> schemes;
+        auto schemeDownloads = runtime.AddObserver<NWrappers::NExternalStorage::TEvGetObjectResponse>([&](const auto& ev) {
+            const auto& response = *ev->Get();
+            if (response.IsSuccess() && response.Key && response.Key->EndsWith("/scheme.pb")) {
+                schemes.insert(*response.Key);
+            }
+        });
+        ui32 sent = 0;
+        auto requests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto&) {
+            ++sent;
+        });
+        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime);
+        constexpr ui64 firstImport = 100;
+        for (ui32 i = 0; i < imports.size(); ++i) {
+            TestImport(runtime, firstImport + i, "/MyRoot", imports[i].DebugString());
+        }
+
+        runtime.WaitFor("downloaded schemas and admitted validations", [&] {
+            return schemes.size() == tables && replies.size() >= limit;
+        });
+        runtime.SimulateSleep(TDuration::MilliSeconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(sent, limit);
+
+        replies.Unblock(1);
+        runtime.WaitFor("next column expression validation", [&] { return sent > limit; });
+        UNIT_ASSERT_VALUES_EQUAL(sent, limit + 1);
+        replies.Stop().Unblock();
+        for (ui32 i = 0; i < imports.size(); ++i) {
+            env.TestWaitNotification(runtime, firstImport + i);
+            TestGetImport(runtime, firstImport + i, "/MyRoot");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(sent, tables);
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationRetriesAfterOverload, CancelBeforeRetry) {

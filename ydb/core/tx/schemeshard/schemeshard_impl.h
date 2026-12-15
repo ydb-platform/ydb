@@ -78,6 +78,8 @@
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
 
+#include <memory>
+
 namespace NKikimr::NSchemeShard::NBackground {
 struct TEvListRequest;
 }
@@ -105,6 +107,7 @@ struct TIncrementalRestoreState;
 struct TIndexBuildInfo;
 struct TSetColumnConstraintOperationInfo;
 struct TIndexBuildShardStatus;
+class TImportSchemeGetterContext;
 
 class TSchemeShard
     : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TSchemeShard>>
@@ -1807,7 +1810,7 @@ public:
     THashMap<TString, TImportInfo::TPtr> ImportsByUid;
     TSet<std::pair<TInstant, ui64>> ImportsByTime;
     THashMap<TTxId, std::pair<ui64, ui32>> TxIdToImport;
-    std::shared_ptr<const TImportDatabaseCheck> ImportDatabaseCheck;
+    std::shared_ptr<TImportSchemeGetterContext> ImportSchemeGetterContext;
     THashSet<TActorId> RunningImportSchemeGetters;
     THashSet<TActorId> RunningImportSchemeQueryExecutors;
     THashSet<TActorId> RunningImportKesusRestorers;

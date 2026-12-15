@@ -399,21 +399,17 @@ void TBlocksDirtyMap::FlushFinished(
 
     const THostIndex destination = route.DestinationHostIndex;
 
+    // Retires the Sync of the record and returns the record if the response
+    // belongs to its current request. A record drops the request when the
+    // host gets disabled. The other records of the Sync stay in flight until
+    // they are processed, so a range sync does not start in between.
     TVector<TBlockRange16> finishedRanges;
-    for (const auto* keys: {&flushOk, &flushFailed}) {
-        for (TPBufferKey pBufferKey: *keys) {
-            if (auto range =
-                    ExtractInflightFlushTransport(destination, pBufferKey))
-            {
-                finishedRanges.push_back(*range);
-            }
-        }
-    }
-
-    // A record may have dropped the request when the host was disabled. Such
-    // a response does not belong to the record's current request, if any.
-    auto getRequested = [&](TPBufferKey pBufferKey) -> TInflightInfo*
+    auto finish = [&](TPBufferKey pBufferKey) -> TInflightInfo*
     {
+        if (auto range = ExtractInflightFlushTransport(destination, pBufferKey))
+        {
+            finishedRanges.push_back(*range);
+        }
         if (DisabledHosts.Get(destination)) {
             return nullptr;
         }
@@ -432,13 +428,13 @@ void TBlocksDirtyMap::FlushFinished(
     };
 
     for (TPBufferKey pBufferKey: flushOk) {
-        if (auto* inflight = getRequested(pBufferKey)) {
+        if (auto* inflight = finish(pBufferKey)) {
             inflight->ConfirmFlush(destination);
         }
     }
 
     for (TPBufferKey pBufferKey: flushFailed) {
-        if (auto* inflight = getRequested(pBufferKey)) {
+        if (auto* inflight = finish(pBufferKey)) {
             inflight->FlushFailed(destination);
         }
     }

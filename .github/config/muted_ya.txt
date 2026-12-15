@@ -39,7 +39,6 @@ ydb/services/ydb/backup_ut EncryptedExportTest.EncryptedExportAndImportWithLarge
 ydb/tests/fq/generic/analytics py3test.sole chunk
 ydb/tests/fq/restarts test_insert_restarts.py.TestS3.test_atomic_upload_commit[v1-client0]
 ydb/tests/fq/yds test_disposition.py.TestDisposition.test_disposition_time_ago[v1-mvp_external_ydb_endpoint0]
-ydb/tests/fq/yds test_watermarks.py.TestWatermarks.test_watermarks[no_shared]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
 ydb/tests/functional/bridge test_skipper.py.TestSkipperLiveStorageFailure.test_storage_error_candidate_is_not_promoted
 ydb/tests/functional/bridge test_state_storage_selfheal.py.TestBridgeStateStorageSelfHealWithoutLocalSpare.test_does_not_borrow_nodes_from_another_pile[full-reconfiguration]

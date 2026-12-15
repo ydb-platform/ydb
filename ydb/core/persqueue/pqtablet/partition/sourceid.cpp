@@ -757,8 +757,13 @@ TMaybe<TSchemaChangeInfo> TSchemaChangeEmitter::CanEmit() const {
 
     if (!NewSourceIdsWithSchemaChange.empty()) {
         // got quorum, mixed state
-        if (Storage.SourceIdsBySchemaChange.begin()->first < SourceIdsBySchemaChange.begin()->first) {
-            return GetFromStorage(Storage.SourceIdsBySchemaChange.begin());
+        auto it = Storage.SourceIdsBySchemaChange.begin();
+        while (it != Storage.SourceIdsBySchemaChange.end() && IsAdvancedInBatch(it)) {
+            ++it;
+        }
+
+        if (it != Storage.SourceIdsBySchemaChange.end() && it->first < SourceIdsBySchemaChange.begin()->first) {
+            return GetFromStorage(it);
         } else {
             return GetFromDiff(SourceIdsBySchemaChange.begin());
         }
@@ -817,6 +822,17 @@ TMaybe<TSchemaChangeInfo> TSchemaChangeEmitter::GetFromDiff(TSourceIdsBySchemaCh
 
     YDB_LOG_ENSURE(SchemaChanges.contains(someSourceId));
     return SchemaChanges.at(someSourceId);
+}
+
+bool TSchemaChangeEmitter::IsAdvancedInBatch(TSourceIdsBySchemaChange::const_iterator it) const {
+    const auto& [version, sourceIds] = *it;
+    for (const auto& sourceId : sourceIds) {
+        if (!SchemaChanges.contains(sourceId) || SchemaChanges.at(sourceId).Version <= version) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 }

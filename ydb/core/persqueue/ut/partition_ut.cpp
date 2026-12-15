@@ -439,6 +439,7 @@ protected:
     void RegisterChildBySplit(const NKikimrPQ::TPartitionKeyRange& childRange);
     void RegisterMessageGroup(ui64 cookie, const TString& sourceId);
     void SendSchemaChangeWrite(ui64 cookie, const TString& sourceId, ui64 seqNo, const TRowVersion& version);
+    void SendSchemaChangeWrites(ui64 cookie, const TVector<std::pair<TString, ui64>>& seqNoBySourceId, const TRowVersion& version);
     i64 RequestMaxSeqNo(ui64 cookie, const TString& sourceId);
 
     // OldPlanStep*: partition meta ahead of commit (stale SerializedTx persist before TEvTxDone).
@@ -1472,14 +1473,20 @@ void TPartitionFixture::RegisterMessageGroup(ui64 cookie, const TString& sourceI
 
 void TPartitionFixture::SendSchemaChangeWrite(ui64 cookie, const TString& sourceId, ui64 seqNo, const TRowVersion& version)
 {
-    TEvPQ::TEvWrite::TMsg schemaChange{};
-    schemaChange.SourceId = sourceId;
-    schemaChange.SeqNo = seqNo;
-    schemaChange.TotalParts = 1;
-    schemaChange.Data = "schema change";
-    schemaChange.SchemaChangeVersion = version;
+    SendSchemaChangeWrites(cookie, {{sourceId, seqNo}}, version);
+}
+
+void TPartitionFixture::SendSchemaChangeWrites(ui64 cookie, const TVector<std::pair<TString, ui64>>& seqNoBySourceId, const TRowVersion& version)
+{
     TVector<TEvPQ::TEvWrite::TMsg> msgs;
-    msgs.push_back(std::move(schemaChange));
+    for (const auto& [sourceId, seqNo] : seqNoBySourceId) {
+        auto& schemaChange = msgs.emplace_back();
+        schemaChange.SourceId = sourceId;
+        schemaChange.SeqNo = seqNo;
+        schemaChange.TotalParts = 1;
+        schemaChange.Data = "schema change";
+        schemaChange.SchemaChangeVersion = version;
+    }
     SendEvent(new TEvPQ::TEvWrite(cookie, 0, "", Nothing(), std::move(msgs), true, std::nullopt,
         TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked));
 }
@@ -3916,6 +3923,29 @@ Y_UNIT_TEST_F(ShouldAnswerRetriedSchemaChangeAsAlreadyWrittenWhenItWasReleasedBe
     // then
     WaitProxyResponse({.Cookie = 1, .AlreadyWritten = true, .SeqNo = 5});
     UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(2, "ds1"), 5);
+}
+
+Y_UNIT_TEST_F(ShouldEmitSchemaChangeWhenAdvancedAndNewSourcesSendItInOneBatch, TPartitionFixture)
+{
+    // given
+    auto* partition = CreatePartition();
+    RegisterMessageGroup(1, "ds1");
+    SendSchemaChangeWrite(2, "ds1", 1, TRowVersion(100, 0));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 2, .SeqNo = 1});
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 1);
+    RegisterMessageGroup(3, "ds2");
+
+    // when
+    SendSchemaChangeWrites(4, {{"ds1", 2}, {"ds2", 1}}, TRowVersion(200, 0));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+
+    // then
+    WaitProxyResponse({.Cookie = 4, .SeqNo = 2});
+    WaitProxyResponse({.Cookie = 4, .SeqNo = 1});
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 2);
 }
 
 Y_UNIT_TEST_F(ReplicationDataSentOnlyForSessionStartAndChangedOffsets, TPartitionFixture)

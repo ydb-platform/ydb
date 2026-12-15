@@ -4763,6 +4763,62 @@ Y_UNIT_TEST(StorageSerialization_WAL_NewHeadMovedAndRetiredInOneBatch) {
     loaded.AssertEquals(utils);
 }
 
+// The previous ApplyWAL unlinks a fast message before it deletes an earlier slow one of the same
+// group. Such a batch is persisted as a snapshot. A slow prefix alone, or several explicit slow
+// deletions behind a live offset, stay writable as a WAL.
+Y_UNIT_TEST(CrossZoneFifoRetentionIsIncompatibleWithPreviousReader) {
+    auto prepare = [](TUtils& utils) {
+        const auto now = utils.TimeProvider->Now();
+        utils.Storage.SetRetentionPeriod(TDuration::Seconds(5));
+        UNIT_ASSERT(utils.Storage.AddMessage(0, true, 99, now));
+        UNIT_ASSERT(utils.Commit(0));
+        utils.Storage.Compact();
+        Y_UNUSED(utils.Storage.ExtractBatch());
+        return now;
+    };
+
+    {
+        TUtils utils;
+        const auto now = prepare(utils);
+        UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, now + TDuration::Seconds(30)));
+        UNIT_ASSERT(utils.Storage.AddMessage(2, true, 1, now));
+        UNIT_ASSERT(utils.Storage.AddMessage(4, true, 3, now + TDuration::Seconds(30)));
+        UNIT_ASSERT(utils.Storage.AddMessage(5, true, 1, now));
+        utils.AssertSlowZone({1, 2});
+        utils.TimeProvider->Tick(TDuration::Seconds(6));
+        utils.Storage.ProccessDeadlines();
+        utils.Storage.Compact();
+        UNIT_ASSERT(utils.Storage.ExtractBatch().IncompatibleWithPreviousReader());
+    }
+    {
+        // Offsets 2 and 4 of one group are deleted around the live offset 3, so the earlier
+        // deletion is a slow prefix and the later one is explicit.
+        TUtils utils;
+        const auto now = prepare(utils);
+        UNIT_ASSERT(utils.Storage.AddMessage(1, true, 1, now));
+        UNIT_ASSERT(utils.Storage.AddMessage(2, true, 2, now + TDuration::Seconds(30)));
+        UNIT_ASSERT(utils.Storage.AddMessage(3, true, 1, now));
+        UNIT_ASSERT(utils.Storage.AddMessage(5, true, 3, now + TDuration::Seconds(30)));
+        utils.AssertSlowZone({1, 2, 3});
+        utils.TimeProvider->Tick(TDuration::Seconds(6));
+        utils.Storage.ProccessDeadlines();
+        utils.Storage.Compact();
+        UNIT_ASSERT(utils.Storage.ExtractBatch().IncompatibleWithPreviousReader());
+    }
+    {
+        TUtils utils;
+        const auto now = prepare(utils);
+        UNIT_ASSERT(utils.Storage.AddMessage(1, true, 1, now));
+        UNIT_ASSERT(utils.Storage.AddMessage(2, true, 1, now));
+        UNIT_ASSERT(utils.Storage.AddMessage(4, true, 2, now + TDuration::Seconds(30)));
+        utils.AssertSlowZone({1, 2});
+        utils.TimeProvider->Tick(TDuration::Seconds(6));
+        utils.Storage.ProccessDeadlines();
+        utils.Storage.Compact();
+        UNIT_ASSERT(!utils.Storage.ExtractBatch().IncompatibleWithPreviousReader());
+    }
+}
+
 // An older version could move a FIFO tail to the DLQ. Replay drops that status, and must not put the
 // offset back into the DLQ index: switching the policy to delete would commit it before redelivery.
 Y_UNIT_TEST(WalReplayDropsDlqIndexOfDemotedFifoTail) {

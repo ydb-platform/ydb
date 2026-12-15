@@ -910,7 +910,10 @@ void TConsumerActor::Persist() {
         }
     };
 
-    auto withWAL = HasSnapshot && Storage->GetMessageCount() > 32 && !batch.GetPurged();
+    // A batch that deletes a slow FIFO message and a later message of the same group cannot be
+    // replayed by the previous ApplyWAL: it unlinks the later message while the slow one is still the head.
+    auto withWAL = HasSnapshot && Storage->GetMessageCount() > 32 && !batch.GetPurged()
+        && !batch.IncompatibleWithPreviousReader();
     if (withWAL) {
         auto key = MakeWALKey(PartitionId, Config.GetName(), ++LastWALIndex);
 

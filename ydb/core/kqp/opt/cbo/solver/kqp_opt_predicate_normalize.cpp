@@ -1,8 +1,10 @@
 #include "kqp_opt_predicate_normalize.h"
 #include "kqp_opt_stat.h"
 
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
+#include <yql/essentials/public/decimal/yql_decimal.h>
 
 using namespace NYql;
 using namespace NYql::NNodes;
@@ -24,12 +26,6 @@ TMaybe<TString> IsAttribute(const TExprBase& input) {
         return IsAttribute(ifPresent.Cast().Optional());
     } else if (auto just = input.Maybe<TCoJust>()) {
         return IsAttribute(just.Cast().Input());
-    } else if (input.Ptr()->IsCallable("PgCast")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsAttribute(child);
-    } else if (input.Ptr()->IsCallable("FromPg") || input.Ptr()->IsCallable("ToPg")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsAttribute(child);
     } else if (auto exists = input.Maybe<TCoExists>()) {
         auto child = TExprBase(input.Ptr()->ChildRef(0));
         return IsAttribute(child);
@@ -43,6 +39,99 @@ TMaybe<TString> IsAttribute(const TExprBase& input) {
         }
     }
     return Nothing();
+}
+
+namespace {
+
+const TTypeAnnotationNode* StripOptional(const TTypeAnnotationNode* type) {
+    while (type && type->GetKind() == ETypeAnnotationKind::Optional) {
+        type = type->Cast<TOptionalExprType>()->GetItemType();
+    }
+    return type;
+}
+
+int DateGranularity(EDataSlot slot) {
+    switch (slot) {
+        case EDataSlot::Date:
+        case EDataSlot::Date32:
+            return 0;
+        case EDataSlot::Datetime:
+        case EDataSlot::Datetime64:
+            return 1;
+        case EDataSlot::Timestamp:
+        case EDataSlot::Timestamp64:
+            return 2;
+        default:
+            return -1;
+    }
+}
+
+bool IsDistinctPreservingCast(const TTypeAnnotationNode* from, const TTypeAnnotationNode* to) {
+    from = StripOptional(from);
+    to = StripOptional(to);
+    if (!from || !to || from == to) {
+        return true;
+    }
+    if (from->GetKind() != ETypeAnnotationKind::Data || to->GetKind() != ETypeAnnotationKind::Data) {
+        return false;
+    }
+
+    const auto src = from->Cast<TDataExprType>()->GetSlot();
+    const auto dst = to->Cast<TDataExprType>()->GetSlot();
+    const auto srcSize = NUdf::GetDataTypeInfo(src).FixedSize;
+    const auto dstSize = NUdf::GetDataTypeInfo(dst).FixedSize;
+    const auto isInteger = [](EDataSlot slot) { return IsDataTypeIntegral(slot) || IsDataTypeInterval(slot); };
+
+    // Decimal types differ by their parameters: a cast that drops a digit rounds or overflows to infinity
+    if (src == EDataSlot::Decimal || dst == EDataSlot::Decimal) {
+        ui8 fromPrecision = 0, fromScale = 0, toPrecision = 0, toScale = 0;
+        return GetDecimalParams(from, fromPrecision, fromScale) && GetDecimalParams(to, toPrecision, toScale)
+            && toScale >= fromScale && toPrecision - toScale >= fromPrecision - fromScale;
+    }
+    if (src == dst) {
+        return true;
+    }
+    // SafeCast returns NULL on overflow instead of wrapping, so the surviving values stay distinct
+    if (isInteger(src) && isInteger(dst)) {
+        return true;
+    }
+    // exact while the integer fits the mantissa
+    if (isInteger(src) && IsDataTypeFloat(dst)) {
+        return srcSize * 2 <= dstSize;
+    }
+    if (IsDataTypeFloat(src) && IsDataTypeFloat(dst)) {
+        return srcSize <= dstSize;
+    }
+    if (const int srcGrain = DateGranularity(src), dstGrain = DateGranularity(dst); srcGrain >= 0 && dstGrain >= 0) {
+        return srcGrain <= dstGrain;
+    }
+    const auto isString = [](EDataSlot slot) { return slot == EDataSlot::String || slot == EDataSlot::Utf8; };
+    return isString(src) && isString(dst);
+}
+
+} // anonymous namespace
+
+bool PreservesDistinctValues(const TExprBase& input) {
+    if (auto cast = input.Maybe<TCoSafeCast>()) {
+        const auto value = cast.Cast().Value();
+        return IsDistinctPreservingCast(value.Ref().GetTypeAnn(), input.Ref().GetTypeAnn()) && PreservesDistinctValues(value);
+    } else if (auto ifPresent = input.Maybe<TCoIfPresent>()) {
+        return PreservesDistinctValues(ifPresent.Cast().Optional());
+    } else if (auto just = input.Maybe<TCoJust>()) {
+        return PreservesDistinctValues(just.Cast().Input());
+    } else if (auto exists = input.Maybe<TCoExists>()) {
+        return PreservesDistinctValues(exists.Cast().Optional());
+    }
+    return true;
+}
+
+bool GetDecimalParams(const TTypeAnnotationNode* type, ui8& precision, ui8& scale) {
+    type = StripOptional(type);
+    if (!type || type->GetKind() != ETypeAnnotationKind::Data || type->Cast<TDataExprType>()->GetSlot() != EDataSlot::Decimal) {
+        return false;
+    }
+    const auto* params = type->Cast<TDataExprParamsType>();
+    return TryFromString(params->GetParamOne(), precision) && TryFromString(params->GetParamTwo(), scale);
 }
 
 // Returns an opposite predicate.
@@ -115,17 +204,6 @@ using namespace NPredicateTree;
 
 namespace {
 
-THashSet<TString> PgComparisonSigns = {"<", "<=", ">", ">=", "=", "<>", "!="};
-
-THashMap<TString, EInequalityPredicateType> StringToComparisonOperatorMap{
-    {"<", EInequalityPredicateType::Less},
-    {"<=", EInequalityPredicateType::LessOrEqual},
-    {">", EInequalityPredicateType::Greater},
-    {">=", EInequalityPredicateType::GreaterOrEqual},
-    {"=", EInequalityPredicateType::Equal},
-    {"<>", EInequalityPredicateType::NotEqual},
-    {"!=", EInequalityPredicateType::NotEqual}};
-
 TMaybe<TCoMember> IsMember(const TExprBase& input) {
     if (auto member = input.Maybe<TCoMember>()) {
         return member.Cast();
@@ -135,12 +213,6 @@ TMaybe<TCoMember> IsMember(const TExprBase& input) {
         return IsMember(ifPresent.Cast().Optional());
     } else if (auto just = input.Maybe<TCoJust>()) {
         return IsMember(just.Cast().Input());
-    } else if (input.Ptr()->IsCallable("PgCast")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsMember(child);
-    } else if (input.Ptr()->IsCallable("FromPg") || input.Ptr()->IsCallable("ToPg")) {
-        auto child = TExprBase(input.Ptr()->ChildRef(0));
-        return IsMember(child);
     } else if (auto exists = input.Maybe<TCoExists>()) {
         auto child = TExprBase(input.Ptr()->ChildRef(0));
         return IsMember(child);
@@ -219,6 +291,34 @@ TMaybe<EValueParseClass> GetValueParseClass(const TExprBase& input) {
     return GetValueParseClass(type->Cast<TDataExprType>()->GetName());
 }
 
+// Decimal literals compare exactly as scaled integers: through double, values beyond 2^53 collapse into one point.
+// Nothing for inf, nan and exponent forms, which compare correctly through double.
+static TMaybe<i8> CompareDecimalLiterals(const TString& left, const TString& right) {
+    const auto fractionDigits = [](const TString& value) -> TMaybe<ui8> {
+        if (value.find_first_of("eE") != TString::npos) {
+            return Nothing();
+        }
+        const auto dot = value.find('.');
+        const size_t digits = dot == TString::npos ? 0 : value.size() - dot - 1;
+        if (digits > NYql::NDecimal::MaxPrecision) {
+            return Nothing();
+        }
+        return static_cast<ui8>(digits);
+    };
+    const auto leftScale = fractionDigits(left);
+    const auto rightScale = fractionDigits(right);
+    if (!leftScale || !rightScale) {
+        return Nothing();
+    }
+    const ui8 scale = std::max(*leftScale, *rightScale);
+    const auto l = NYql::NDecimal::FromString(left, NYql::NDecimal::MaxPrecision, scale);
+    const auto r = NYql::NDecimal::FromString(right, NYql::NDecimal::MaxPrecision, scale);
+    if (!NYql::NDecimal::IsNormal(l) || !NYql::NDecimal::IsNormal(r)) {
+        return Nothing();
+    }
+    return (l < r) ? -1 : (l > r) ? 1 : 0;
+}
+
 i8 CompareValuesImpl(const TString& left, const TString& right, const TString columnType) {
     if (columnType == "Bool") {
         ui8 l = FromString<bool>(left);
@@ -261,6 +361,11 @@ i8 CompareValuesImpl(const TString& left, const TString& right, const TString co
         float r = FromString<float>(right);
         return (l < r) ? -1 : (l > r) ? 1 : 0;
     } else if (columnType == "Double" || columnType.StartsWith("Decimal")) {
+        if (columnType.StartsWith("Decimal")) {
+            if (const auto result = CompareDecimalLiterals(left, right)) {
+                return *result;
+            }
+        }
         double l = FromString<double>(left);
         double r = FromString<double>(right);
         return (l < r) ? -1 : (l > r) ? 1 : 0;
@@ -359,6 +464,7 @@ TStringBuf ToString(EPredicateKind kind) {
         case EPredicateKind::NonAttribute: return "NonAttribute";
         case EPredicateKind::NonConstant: return "NonConstant";
         case EPredicateKind::Parameter: return "Parameter";
+        case EPredicateKind::ParameterSet: return "ParameterSet";
         case EPredicateKind::MergedRanges: return "MergedRanges";
         case EPredicateKind::NullCheck: return "NullCheck";
         case EPredicateKind::Unknown: return "Unknown";
@@ -511,6 +617,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::CreateLeafNode(
 
     TString ref = attribute.GetRef();
     node->Attribute = ref;
+    node->DistinctPreserved = PreservesDistinctValues(*attributeExpr);
 
     size_t dotPos = ref.find('.');
     if (dotPos != TString::npos) {
@@ -531,18 +638,14 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::CreateLeafNode(
     return node;
 }
 
-void TPredicateTreeBuilder::CollectColumnStatsUsedMember(const TExprBase& attribute, bool equality) {
+void TPredicateTreeBuilder::CollectColumnStatsUsedMember(const TExprBase& attribute, ui32 predicateType) {
     // statistics to request are collected only while none are available
     if (!CollectColumnsStatUsedMembers || (Stats && Stats->ColumnStatistics)) {
         return;
     }
 
     if (auto maybeMember = IsMember(attribute)) {
-        if (equality) {
-            ColumnStatsUsedMembers.AddEquality(maybeMember.GetRef());
-        } else {
-            ColumnStatsUsedMembers.AddInequality(maybeMember.GetRef());
-        }
+        ColumnStatsUsedMembers.Data.emplace_back(maybeMember.GetRef(), predicateType);
     }
 }
 
@@ -656,7 +759,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertInequalityToRange(
 
     // NOT is already applied to the sign
     std::shared_ptr<TTreeNode> node = CreateLeafNode(EPredicateKind::Comparison, leftPtr, rightPtr, inequalitySign);
-    CollectColumnStatsUsedMember(*leftPtr, /*equality=*/false);
+    CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EInequality);
 
     TMaybe<TString> literal = ExtractLiteral(*rightPtr);
     if (literal.Defined()) {
@@ -708,6 +811,8 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
 
     // the value side depends on parameters
     if ((leftConst && rightConst) || (!leftConst && !rightConst)) {
+        CollectColumnStatsUsedMember(leftAttr.Defined() ? left : right,
+            TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EParameterEquality);
         return CreateLeafNode(EPredicateKind::Parameter, &left, &right, EInequalityPredicateType::Equal, underNot);
     }
 
@@ -720,6 +825,9 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
     }
 
     if (underNot) {
+        // estimated as the domain minus a point, which needs the point statistics
+        CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EEquality);
+
         // converting not equality into two ranges (col < x) OR (col > x)
         auto node = std::make_shared<TTreeNode>();
         node->Operator = ELogicalOperator::Or;
@@ -744,7 +852,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
             ConstantMembers.push_back(maybeMember.GetRef());
         }
     }
-    CollectColumnStatsUsedMember(*leftPtr, /*equality=*/true);
+    CollectColumnStatsUsedMember(*leftPtr, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EEquality);
 
     TMaybe<TString> literal = ExtractLiteral(*rightPtr);
     if (literal.Defined()) {
@@ -971,6 +1079,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::Normalize(const std::shared_pt
         merged->Column = leaves.front()->Column;
         merged->ColumnType = leaves.front()->ColumnType;
         merged->TableAlias = leaves.front()->TableAlias;
+        merged->DistinctPreserved = AllOf(leaves, [](const auto& leaf) { return leaf->DistinctPreserved; });
 
         if (node->Operator == ELogicalOperator::And) {
             // an empty intersection leaves no ranges, i.e. zero selectivity
@@ -1021,7 +1130,6 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
     }
 
     else if (
-        input.Ptr()->IsCallable("FromPg") ||
         input.Ptr()->IsCallable("Exists") ||
         input.Ptr()->IsCallable("AssumeStrict") ||
         input.Ptr()->IsCallable("Apply") ||
@@ -1108,21 +1216,6 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
         return ConvertInequalityToRange(left, right, underNot, collectMembers, EInequalityPredicateType::GreaterOrEqual);
     }
 
-    // Process Pg operators
-    else if (input.Ptr()->IsCallable("PgResolvedOp") && PgComparisonSigns.contains(input.Ptr()->ChildPtr(0)->Content())) {
-        auto left = TExprBase(input.Ptr()->ChildPtr(2));
-        auto right = TExprBase(input.Ptr()->ChildPtr(3));
-
-        EInequalityPredicateType compareSign = StringToComparisonOperatorMap[input.Ptr()->ChildPtr(0)->Content()];
-        if (compareSign == EInequalityPredicateType::Equal) {
-            return ConvertEqualityToRange(left, right, underNot, !underNot && collectMembers);
-        } else if (compareSign == EInequalityPredicateType::NotEqual) {
-            return ConvertEqualityToRange(left, right, !underNot, underNot && collectMembers);
-        } else {
-            return ConvertInequalityToRange(left, right, underNot, collectMembers, compareSign);
-        }
-    }
-
     // Process string predicates (Find, LIKE %value%)
     else if(input.Ptr()->IsCallable("Find") || input.Ptr()->IsCallable("StringContains")) {
         auto left = TExprBase(input.Ptr()->ChildRef(0));
@@ -1157,6 +1250,11 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ComputeImpl(
         auto list = input.Ptr()->ChildPtr(0);
         if (list != nullptr) {
             TExprBase left = TExprBase(input.Ptr()->ChildPtr(1)); // left is always column
+            // the children of a list parameter are its name and type, not elements
+            if (list->IsCallable("Parameter")) {
+                CollectColumnStatsUsedMember(left, TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember::EParameterEquality);
+                return CreateLeafNode(EPredicateKind::ParameterSet, &left, nullptr, EInequalityPredicateType::Equal, underNot);
+            }
             return ProcessSetPredicate(left, list, underNot, false);
         }
     }

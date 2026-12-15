@@ -4868,6 +4868,67 @@ Y_UNIT_TEST_SUITE(TStoragePoolsQuotasTest) {
         check("NoQuotas", "MODE_STORAGE_POOL_KINDS", {});
     }
 
+    Y_UNIT_TEST(NoQuotaUsageInExternalSubDomainStub) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        const auto checkParentHasNoQuotaUsage = [&](const TString& debugHint) {
+            TestDescribeResult(DescribePath(runtime, TTestTxConfig::SchemeShard, "/MyRoot/SomeDatabase"), {
+                NLs::PathExist,
+                [=] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
+                    const auto& desc = record.GetPathDescription().GetDomainDescription();
+                    UNIT_ASSERT_C(!desc.HasDiskSpaceQuotaUsage(),
+                        debugHint << ", parent schemeshard's description:\n" << desc.DebugString()
+                    );
+                }
+            });
+        };
+
+        // declared only: the tenant schemeshard is not allocated yet, nothing enforces the quotas
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+                Name: "SomeDatabase"
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+        checkParentHasNoQuotaUsage(DEBUG_HINT);
+
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+                Name: "SomeDatabase"
+                ExternalSchemeShard: true
+                PlanResolution: 50
+                Coordinators: 1
+                Mediators: 1
+                TimeCastBucketsPerMediator: 2
+                StoragePools {
+                    Name: "pool"
+                    Kind: "pool_kind"
+                }
+                DatabaseQuotas {
+                    data_size_hard_quota: 200
+                }
+            )"
+        );
+        env.TestWaitNotification(runtime, txId);
+        checkParentHasNoQuotaUsage(DEBUG_HINT);
+
+        // the tenant schemeshard reports the quotas it enforces
+        ui64 tenantSchemeShard = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/SomeDatabase"), {
+            NLs::ExtractTenantSchemeshard(&tenantSchemeShard)
+        });
+        UNIT_ASSERT(tenantSchemeShard && tenantSchemeShard != TTestTxConfig::SchemeShard);
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SomeDatabase"), {
+            [] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
+                const auto& desc = record.GetPathDescription().GetDomainDescription();
+                UNIT_ASSERT_C(desc.HasDiskSpaceQuotaUsage(), desc.DebugString());
+                const auto& entries = desc.GetDiskSpaceQuotaUsage().GetEntries();
+                UNIT_ASSERT_VALUES_EQUAL_C(entries.size(), 1, desc.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(entries[0].GetHardQuota(), 200, desc.DebugString());
+            }
+        });
+    }
+
 #undef DEBUG_HINT
 
 }

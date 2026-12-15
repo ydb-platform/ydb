@@ -555,6 +555,17 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
             "Serialized operation requires 54 bytes, exceeding DataShardMaxWritePayloadBytes of 53");
     }
 
+    Y_UNIT_TEST(DefaultMapKeepsInputPositionsWithoutALookupMatch) {
+        const TVector<NKikimrKqp::TKqpColumnMetadataProto> input{
+            MakeColumn("key", 1, NScheme::NTypeIds::Uint64),
+            MakeColumn("d", 2, NScheme::NTypeIds::Uint64),
+            MakeColumn("p", 3, NScheme::NTypeIds::Uint64),
+        };
+        const TVector<NKikimrKqp::TKqpColumnMetadataProto> lookup{input[2], input[1]};
+        UNIT_ASSERT_VALUES_EQUAL(BuildDefaultMap({"key"}, input, lookup), (std::vector<ui32>{0, 0, 0}));
+        UNIT_ASSERT_VALUES_EQUAL(BuildDefaultMap({"d"}, input, lookup), (std::vector<ui32>{0, 4, 0}));
+    }
+
     Y_UNIT_TEST_F(ReroutePreservesOversizedRow, TAncestorsControllerFixture) {
         const TString value(9 * 1024 * 1024, 'x');
         for (const bool enableWriteSeqNum : {false, true}) {
@@ -605,13 +616,16 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
 
     Y_UNIT_TEST_F(RetryAndUnsentReroutesPreserveAncestors, TAncestorsControllerFixture) {
         WriteRound(10, 100, 0);
+        UNIT_ASSERT(!Controller->HasInFlightBatches());
         auto initial = Capture(1);
         Check(*initial, 0, {}, 1, {10});
+        UNIT_ASSERT(Controller->HasInFlightBatches());
         auto retry = Capture(1);
         Check(*retry, 0, {}, 1, {10});
 
         SetPartitions({{2, std::nullopt}});
         Reroute();
+        UNIT_ASSERT(Controller->HasInFlightBatches());
         // Nothing is sent to 2, but it must still appear in the routing history.
         SetPartitions({{3, std::nullopt}});
         Reroute();
@@ -621,6 +635,7 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
         Check(*Capture(3), 0, {1, 2}, 1, {10});
 
         Controller->OnMessageAcknowledged(3, Controller->GetMessageMetadata(3)->Cookie);
+        UNIT_ASSERT(!Controller->HasInFlightBatches());
         WriteRound(20, 200, 1);
         // Rerouted WSNs never allocate positions in the destination's current chain.
         Check(*Capture(3), 0, {}, 1, {20});
@@ -714,10 +729,13 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
 
         Reroute();
         UNIT_ASSERT(IsSupersededWriteResult(oldMetadata.Cookie, Controller->GetMessageMetadata(2)));
+        UNIT_ASSERT(Controller->HasInFlightBatches());
         auto ev = Capture(2);
         UNIT_ASSERT_VALUES_EQUAL(ev->Record.OperationsSize(), 2);
         Check(*ev, 0, {1}, 1, {10});
         Check(*ev, 1, {}, 1, {20});
+        Controller->OnMessageAcknowledged(2, Controller->GetMessageMetadata(2)->Cookie);
+        UNIT_ASSERT(!Controller->HasInFlightBatches());
     }
 
     Y_UNIT_TEST_F(PartitioningChangeFlushesUsingSourceRange, TAncestorsControllerFixture) {
@@ -739,6 +757,10 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
         UNIT_ASSERT_VALUES_EQUAL(shard3->Record.OperationsSize(), 2);
         Check(*shard3, 0, {1}, 1, {});
         Check(*shard3, 1, {}, 1, {60});
+        Controller->OnMessageAcknowledged(2, Controller->GetMessageMetadata(2)->Cookie);
+        UNIT_ASSERT(Controller->HasInFlightBatches());
+        Controller->OnMessageAcknowledged(3, Controller->GetMessageMetadata(3)->Cookie);
+        UNIT_ASSERT(!Controller->HasInFlightBatches());
     }
 
     Y_UNIT_TEST(ReturningResumesOneRowAtATime) {

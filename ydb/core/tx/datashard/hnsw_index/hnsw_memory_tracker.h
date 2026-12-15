@@ -32,11 +32,13 @@ namespace NKikimr::NDataShard {
         ui64 GetUsed(ui64 owner) const noexcept;
         THashMap<ui64, ui64> GetUsageByOwner() const;
         bool TryAcquire(ui64 bytes, ui64 owner = 0, bool requestOnFailure = true);
+        bool TryAcquireOptional(ui64 bytes, ui64 owner);
         void Release(ui64 bytes, ui64 owner = 0) noexcept;
         void ResetDemand(ui64 owner = 0);
 
     private:
         static ui64 SaturatingAdd(ui64 a, ui64 b);
+        bool TryAcquireLocked(ui64 bytes, ui64 owner, bool requestOnFailure);
         void Report();
         ui64 GetRequiredBytes() const;
         ui64 GetAdmissionDeficit(ui64 available, ui64 excludedOwner) const;

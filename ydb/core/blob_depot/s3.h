@@ -90,19 +90,18 @@ namespace NKikimr::NBlobDepot {
         class TTxPublishCoolingPack;
 
         using TPack = TCoolingIndex::TPack;
+        using TPackOutcome = TCoolingIndex::TPackOutcome;
         ui32 UploadPutsInFlight = 0;
         THashSet<TS3ObjectKey> CoolingObjectsInFlight;
         THashMap<TActorId, std::pair<TS3Locator, TPack>> ActiveUploaders;
 
-        TBackoff CoolingBackoff{TDuration::MilliSeconds(100), TDuration::Seconds(60)};
-        TMonotonic CoolingBackoffUntil;
         bool CoolingRunScheduled = false;
         TWakeupTimer CoolingTimer;
         void ScheduleCooling(TMonotonic when);
         void HandleCoolingWakeup(TAutoPtr<IEventHandle> ev);
         void HandleUploadResult(TAutoPtr<IEventHandle> ev);
         void RunCooling();
-        void FinishCoolingPack(TS3Locator locator, const TPack& pack, const TEvUploadResult *failure = nullptr);
+        void FinishCoolingPack(TS3Locator locator, const TPack& pack, const TPackOutcome& outcome = {});
         bool CanCollectScannedObject(const TS3Locator& locator) const;
 
     private: ///////////////////////////////////////////////////////////////////////////////////////////////////////////

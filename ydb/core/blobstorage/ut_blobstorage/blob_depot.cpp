@@ -1,6 +1,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/scheme_cache_stub.h>
+#include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/blob_depot/events.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet.h>
@@ -1423,17 +1424,6 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         return result->Get()->Responses[0].Buffer.ConvertToString();
     }
 
-    NKikimrMiniKQL::TResult RunTabletLocalQuery(TEnvironmentSetup& env, ui64 tabletId, const TString& program) {
-        auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
-        request->Record.MutableProgram()->MutableProgram()->SetText(program);
-        const auto sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
-        env.Runtime->SendToPipe(tabletId, sender, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
-        const auto response = env.WaitForEdgeActorEvent<TEvTablet::TEvLocalMKQLResponse>(sender);
-        const auto& record = response->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NKikimrProto::OK, record.GetMiniKQLErrors());
-        return record.GetExecutionEngineEvaluatedResponse();
-    }
-
     Y_UNIT_TEST(VirtualGroupRetriesHiveDeletion) {
         TEnvironmentSetup env(MakeCoolingTestSettings(false));
         const ui32 group = CreateS3VirtualGroup(env, "retire-after-hive");
@@ -1591,6 +1581,119 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         PutToS3VirtualGroup(env, reader, group, TLogoBlobID(100500, 1, 2, 0, 8, 0), "new-data");
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT(requestedCredit);
+    }
+
+    Y_UNIT_TEST(S3CredentialsStayInConfigurationAndOutOfOperationLogs) {
+        const auto registry = NMiniKQL::CreateFunctionRegistry(NMiniKQL::CreateBuiltinRegistry());
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        for (const ui32 node : env.Runtime->GetNodes()) {
+            env.Runtime->GetNode(node)->AppData->FunctionRegistry = registry.Get();
+        }
+        const TString bucket = "history-bucket";
+        const TString access = "history-access-key";
+        const TString secret = "history-secret-key";
+        auto backend = MakeS3Settings(bucket);
+        backend.MutableSettings()->SetAccessKey(access);
+        backend.MutableSettings()->SetSecretKey(secret);
+        backend.MutableSettings()->MutableSecretableSecretKey()->MutableValue()->SetData("history-inline-key");
+        auto* storage = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>();
+        const auto previousKey = storage->GetSecretKey();
+        Y_DEFER { storage->SetSecretKey(previousKey); };
+        storage->SetSecretKey(secret);
+        const auto group = CreateS3VirtualGroup(env, backend);
+        backend.SetMetricsPushIntervalMs(12345);
+        ReconfigureS3Group(env, backend);
+
+        const auto current = RunTabletLocalQuery(env, env.TabletId, Sprintf(R"(
+            ((let key '('('ID (Uint32 '%u))))
+             (return (AsList (SetResult 'row (SelectRow 'Group key '('BlobDepotConfig))))))
+        )", group)).GetValue().SerializeAsString();
+        UNIT_ASSERT(current.Contains(access) && current.Contains(secret) && current.Contains("history-inline-key"));
+
+        const auto index = RunTabletLocalQuery(env, env.TabletId, R"(
+            ((let key '('('FixedKey (Bool 'true))))
+             (return (AsList (SetResult 'row (SelectRow 'State key '('NextOperationLogIndex))))))
+        )").GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0).GetOptional().GetUint64() - 1;
+        const auto logged = RunTabletLocalQuery(env, env.TabletId, Sprintf(R"(
+            ((let key '('('Index (Uint64 '%s))))
+             (return (AsList (SetResult 'row (SelectRow 'OperationLog key '('Request))))))
+        )", ToString(index).c_str())).GetValue().SerializeAsString();
+        auto checkRedacted = [&](const TString& value) {
+            UNIT_ASSERT(value.Contains(bucket));
+            UNIT_ASSERT(!value.Contains(access) && !value.Contains(secret) && !value.Contains("history-inline-key"));
+        };
+        checkRedacted(logged);
+
+        // A database upgraded from an earlier version can still have unredacted history.
+        NKikimrBlobStorage::TConfigRequest oldRequest;
+        *oldRequest.AddCommand()->MutableReconfigureVirtualGroup()->MutableS3BackendSettings() = backend;
+        RunTabletLocalQuery(env, env.TabletId, Sprintf(R"(
+            ((return (AsList (UpdateRow 'OperationLog '('('Index (Uint64 '%s)))
+                '('('Request (String 'x"%s")))))))
+        )", ToString(index).c_str(), HexEncode(oldRequest.SerializeAsString()).c_str()));
+        for (const auto* page : {"OperationLog", "OperationLogEntry"}) {
+            const auto edge = env.Runtime->AllocateEdgeActor(1);
+            auto* request = new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=" << page << "&RowIndex=" << index);
+            env.Runtime->SendToPipe(env.TabletId, edge, request, 0, TTestActorSystem::GetPipeConfigWithRetries());
+            const auto result = env.WaitForEdgeActorEvent<NMon::TEvRemoteHttpInfoRes>(edge, true,
+                env.Runtime->GetClock() + TDuration::Seconds(10));
+            UNIT_ASSERT(result);
+            checkRedacted(result->Get()->Html);
+        }
+    }
+
+    Y_UNIT_TEST(PartialS3UpdateRestartsVirtualGroupWithItsExistingNamespace) {
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        const TString bucket = "update-group-s3";
+        auto settings = MakeS3Settings(bucket, nullptr, "prefix");
+        auto* storage = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>();
+        const auto previousKey = storage->GetSecretKey();
+        Y_DEFER { storage->SetSecretKey(previousKey); };
+        settings.MutableSettings()->SetAccessKey("initial-access");
+        settings.MutableSettings()->SetSecretKey("initial-secret");
+        storage->SetSecretKey("initial-secret");
+        const auto id = CreateS3VirtualGroup(env, settings);
+        const auto edge = env.Runtime->AllocateEdgeActor(1);
+        const auto agent = ConnectToVirtualGroupAgent(env, edge, id);
+        const TLogoBlobID before(100500, 1, 1, 0, 4, 0);
+        PutToS3VirtualGroup(env, edge, id, before, "data");
+
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* cmd = request.AddCommand()->MutableUpdateBlobDepotS3();
+        cmd->SetVirtualGroupName("vg");
+        auto* update = cmd->MutableUpdate();
+        update->MutableCredentials()->SetAccessKey("group-access");
+        update->MutableCredentials()->SetSecretKey("group-secret");
+        auto* route = update->MutableRoute()->MutableSettings();
+        route->SetEndpoint("fake.fake");
+        route->SetRegion("updated-region");
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        cmd->SetConfirmS3RouteChange(true);
+        route->SetBucket("different-bucket");
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        route->ClearBucket();
+
+        bool reconnected = false;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobDepot::EvRegisterAgentResult && ev->GetRecipientRewrite() == agent) {
+                const auto& backend = ev->Get<TEvBlobDepot::TEvRegisterAgentResult>()->Record.GetS3BackendSettings();
+                UNIT_ASSERT(backend.GetSettings().GetSecretKey() == "group-secret");
+                UNIT_ASSERT_VALUES_EQUAL(backend.GetSettings().GetBucket(), bucket);
+                UNIT_ASSERT_VALUES_EQUAL(backend.GetSettings().GetObjectKeyPattern(), "prefix");
+                UNIT_ASSERT_VALUES_EQUAL(backend.GetSettings().GetRegion(), "updated-region");
+                UNIT_ASSERT(backend.HasSyncMode());
+                reconnected = true;
+            }
+            return true;
+        };
+        storage->SetSecretKey("group-secret");
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        WaitForS3Condition(env, [&] { return reconnected; });
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, id, before), "data");
+        const TLogoBlobID after(100500, 1, 2, 0, 3, 0);
+        PutToS3VirtualGroup(env, edge, id, after, "new");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, id, after), "new");
     }
 
     Y_UNIT_TEST(AsyncS3ConfirmedRouteChangePreservesPublishedData) {
@@ -1917,6 +2020,32 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, group, id, 0, 0, true), "ack-data");
     }
 
+    Y_UNIT_TEST(S3WrongBucketDoesNotDeleteForeignObjects) {
+        using namespace NWrappers::NExternalStorage;
+        TEnvironmentSetup env(MakeCoolingTestSettings(false));
+        const auto group = CreateS3VirtualGroup(env, "source", nullptr, "archive");
+        const auto edge = env.Runtime->AllocateEdgeActor(1);
+        const TLogoBlobID id(100500, 1, 1, 0, 8, 0);
+        PutToS3VirtualGroup(env, edge, group, id, "original");
+
+        auto& foreign = Singleton<TFakeExternalStorage>()->MutableBucket("foreign");
+        const TString key = TS3Locator{.Generation = 1, .KeyId = 2}.MakeObjectName("archive/vg");
+        foreign.PutObject(key, "foreign-data");
+        for (bool confirm : {false, true}) {
+            for (const auto& settings : {MakeS3Settings("foreign", nullptr, "archive"),
+                    MakeS3Settings("source", nullptr, "another"), MakeS3Settings("source")}) {
+                const auto result = TryReconfigureS3Group(env, settings, confirm);
+                UNIT_ASSERT(!result.GetSuccess());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetErrorDescription(), "S3 bucket or key prefix");
+            }
+        }
+
+        RebootBlobDepotTablet(env, WaitForS3VirtualGroup(env, group));
+        const auto reader = env.Runtime->AllocateEdgeActor(2);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, group, id), "original");
+        UNIT_ASSERT_VALUES_EQUAL(foreign.GetObject(key).value(), "foreign-data");
+    }
+
     Y_UNIT_TEST(ClearingS3SettingsDisablesBackend) {
         TEnvironmentSetup env(MakeCoolingTestSettings());
         const TString bucket = "misspelled-bucket";
@@ -1944,32 +2073,144 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         ReconfigureS3Group(env, disabled);
     }
 
+    void ReattachS3Group(TEnvironmentSetup& env, const NKikimrBlobDepot::TS3BackendSettings& settings) {
+        bool attached = false;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvNodeWardenAcquireBlobDepotS3Router) {
+                const auto& msg = *ev->Get<NStorage::TEvNodeWardenAcquireBlobDepotS3Router>();
+                attached |= msg.Settings.GetSettings().GetBucket() == settings.GetSettings().GetBucket();
+            }
+            return true;
+        };
+        ReconfigureS3Group(env, settings);
+        WaitForS3Condition(env, [&] { return attached; });
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(S3DestinationCorrectionRequiresTabletConfirmation) {
+        TEnvironmentSetup env(MakeCoolingTestSettings(false));
+        const auto group = CreateS3VirtualGroup(env, "misspelled");
+        const auto corrected = MakeS3Settings("correct", nullptr, "archive");
+        UNIT_ASSERT(!TryReconfigureS3Group(env, corrected).GetSuccess());
+
+        // A tablet predating the empty check acknowledges removal without confirming that S3 is unused.
+        size_t replies = 0;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobDepot::EvApplyConfigResult) {
+                auto& record = ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record;
+                UNIT_ASSERT(record.GetS3Empty());
+                if (++replies == 1) {
+                    record.ClearS3Empty();
+                }
+            }
+            return true;
+        };
+        ReconfigureS3Group(env, {});
+        WaitForS3Condition(env, [&] { return replies == 1; });
+        UNIT_ASSERT(!TryReconfigureS3Group(env, corrected).GetSuccess());
+
+        ReconfigureS3Group(env, {});
+        WaitForS3Condition(env, [&] { return replies == 2; });
+        env.Runtime->FilterFunction = {};
+        ReattachS3Group(env, corrected);
+        const auto edge = env.Runtime->AllocateEdgeActor(1);
+        const TLogoBlobID id(100500, 1, 1, 0, 8, 0);
+        PutToS3VirtualGroup(env, edge, group, id, "new-data");
+        const auto& bucket = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>()->GetBucket("correct");
+        UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
+        UNIT_ASSERT(bucket.GetObjectKeys().front().StartsWith("archive/vg/"));
+    }
+
+    void DetachS3WithPendingWork(TEnvironmentSetup& env) {
+        bool checked = false;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobDepot::EvApplyConfigResult) {
+                const auto& record = ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record;
+                UNIT_ASSERT(record.HasS3Empty() && !record.GetS3Empty());
+                checked = true;
+            }
+            return true;
+        };
+        ReconfigureS3Group(env, {});
+        WaitForS3Condition(env, [&] { return checked; });
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST_TWIN(DetachedS3KeepsDestination, unfinishedPut) {
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        NKikimrBlobDepot::TS3BackendSettings::TAsyncMode async;
+        async.SetTargetObjectBytes(8);
+        const auto settings = MakeS3Settings("source", &async, "archive");
+        const auto group = CreateS3VirtualGroup(env, settings);
+        const auto edge = env.Runtime->AllocateEdgeActor(1);
+        const TLogoBlobID id(100500, 1, 1, 0, 8, 0);
+        if (unfinishedPut) {
+            DelayCoolingPut(env, edge, group, id, "original");
+        } else {
+            PutToS3VirtualGroup(env, edge, group, id, "original");
+            WaitForPublishedS3Range(env, edge, group, id, id);
+        }
+
+        DetachS3WithPendingWork(env);
+        if (unfinishedPut) {
+            UNIT_ASSERT_VALUES_EQUAL(GetUnfinishedPutWatchCount(env, WaitForS3VirtualGroup(env, group)), 1);
+        }
+        env.RebootTablet(MakeBSControllerID());
+        UNIT_ASSERT(!TryReconfigureS3Group(env, MakeS3Settings("other", &async, "archive"), true).GetSuccess());
+        UNIT_ASSERT(!TryReconfigureS3Group(env, MakeS3Settings("source", &async), true).GetSuccess());
+        auto rerouted = settings;
+        rerouted.MutableSettings()->SetRegion("another-region");
+        UNIT_ASSERT(!TryReconfigureS3Group(env, rerouted).GetSuccess());
+        ReattachS3Group(env, settings);
+        const auto reader = env.Runtime->AllocateEdgeActor(2);
+        WaitForPublishedS3Range(env, reader, group, id, id);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, group, id), "original");
+    }
+
+    Y_UNIT_TEST(DetachedS3KeepsDestinationUntilTrashIsCollected) {
+        using namespace NWrappers::NExternalStorage;
+        TEnvironmentSetup env(MakeCoolingTestSettings(false));
+        const auto group = CreateS3VirtualGroup(env, "source");
+        const auto edge = env.Runtime->AllocateEdgeActor(1);
+        const TLogoBlobID id(100500, 1, 1, 0, 8, 0);
+        PutToS3VirtualGroup(env, edge, group, id, "original");
+        bool deleting = false;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvDeleteObjectRequest::EventType) {
+                deleting = true;
+                return false;
+            }
+            return true;
+        };
+        CollectS3GroupThrough(env, edge, group, id);
+        WaitForS3Condition(env, [&] { return deleting; });
+        DetachS3WithPendingWork(env);
+        UNIT_ASSERT(!TryReconfigureS3Group(env, MakeS3Settings("foreign")).GetSuccess());
+        ReconfigureS3Group(env, MakeS3Settings("source"));
+        const auto& source = Singleton<TFakeExternalStorage>()->GetBucket("source");
+        WaitForS3Condition(env, [&] { return !source.GetSize(); });
+    }
+
     Y_UNIT_TEST(AsyncS3AppliesLatestBackendConfiguration) {
         using namespace NWrappers::NExternalStorage;
         TEnvironmentSetup env(MakeCoolingTestSettings());
         NKikimrBlobDepot::TS3BackendSettings::TAsyncMode async;
         async.SetTargetObjectBytes(8);
-        const TString source = "s3-config-source";
-        const TString destination = "s3-config-destination";
-        const auto group = CreateS3VirtualGroup(env, source, &async);
+        const TString bucket = "s3-config-source";
+        const auto group = CreateS3VirtualGroup(env, bucket, &async, "archive");
         const auto tablet = WaitForS3VirtualGroup(env, group);
         const auto edge = env.Runtime->AllocateEdgeActor(1);
         const TLogoBlobID id(100500, 1, 1, 0, 8, 0);
         PutToS3VirtualGroup(env, edge, group, id, "original");
-        const auto resolved = WaitForPublishedS3Range(env, edge, group, id, id);
+        WaitForPublishedS3Range(env, edge, group, id, id);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, group, id), "original");
-        auto* storage = Singleton<TFakeExternalStorage>();
-        const auto& oldBucket = storage->GetBucket(source);
-        UNIT_ASSERT_VALUES_EQUAL(oldBucket.GetSize(), 1);
-        const TString key = oldBucket.GetObjectKeys().front();
-        const auto locator = TS3Locator::FromProto(resolved.GetResolvedKeys(0).GetValueChain(0).GetS3Locator());
-        const TString newKey = locator.MakeObjectName("migrated/vg");
-        storage->MutableBucket(destination).PutObject(newKey, *oldBucket.GetObject(key));
-
-        auto settings = MakeS3Settings(destination, &async, "migrated");
+        const auto& source = Singleton<TFakeExternalStorage>()->GetBucket(bucket);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetSize(), 1);
+        const TString key = source.GetObjectKeys().front();
+        auto settings = MakeS3Settings(bucket, &async, "/archive//");
         settings.MutableSettings()->SetRegion("destination-region");
         bool acquired = false;
-        bool readNewKey = false;
+        bool readOriginalKey = false;
         std::unique_ptr<IEventHandle> earlierConfig;
         ui32 configNode = 0;
         env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
@@ -1979,28 +2220,30 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
                 return false;
             } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvNodeWardenAcquireBlobDepotS3Router) {
                 const auto& msg = *ev->Get<NStorage::TEvNodeWardenAcquireBlobDepotS3Router>();
-                acquired |= msg.TabletId == tablet && msg.Settings.GetSettings().GetBucket() == destination &&
+                acquired |= msg.TabletId == tablet && msg.Settings.GetSettings().GetBucket() == bucket &&
                     msg.Settings.GetSettings().GetRegion() == "destination-region";
             } else if (ev->GetTypeRewrite() == TEvGetObjectRequest::EventType) {
-                readNewKey |= TStringBuf(ev->Get<TEvGetObjectRequest>()->GetRequest().GetKey().c_str()) == newKey;
+                readOriginalKey |= TStringBuf(ev->Get<TEvGetObjectRequest>()->GetRequest().GetKey().c_str()) == key;
             }
             return true;
         };
         // The earlier credential rotation is already committed at BSC, but has not reached the tablet yet.
-        auto credentials = MakeS3Settings(source, &async);
+        auto credentials = MakeS3Settings(bucket, &async, "archive");
         credentials.MutableSettings()->SetAccessKey("rotated");
         ReconfigureS3Group(env, credentials);
         WaitForS3Condition(env, [&] { return bool(earlierConfig); });
-        ReconfigureS3Group(env, settings);
+        const auto confirmed = TryReconfigureS3Group(env, settings, true /*confirmRouteChange*/);
+        UNIT_ASSERT_C(confirmed.GetSuccess(), confirmed.GetErrorDescription());
         env.Runtime->Send(std::move(earlierConfig), configNode);
         WaitForS3Condition(env, [&] { return acquired; });
         const auto reader = env.Runtime->AllocateEdgeActor(2);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, group, id), "original");
-        UNIT_ASSERT(readNewKey);
+        UNIT_ASSERT(readOriginalKey);
         env.Runtime->FilterFunction = {};
     }
 
     Y_UNIT_TEST(AsyncS3PacksAndRepacks) {
+        using namespace NWrappers::NExternalStorage;
         TEnvironmentSetup env(MakeCoolingTestSettings());
         NKikimrBlobDepot::TS3BackendSettings::TAsyncMode async;
         async.SetTargetObjectBytes(16);
@@ -2039,7 +2282,26 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
         UNIT_ASSERT(bucket.GetObject(objects.front())); // Exactly 50% is still live.
 
+        // Stall the first repack read at router ingress and let the next uploader retry it.
+        const auto tablet = WaitForS3VirtualGroup(env, groupId);
+        Aws::Http::ContinueRequestHandler canContinue;
+        env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvGetObjectRequest::EventType && IsBlobDepotRouterRequest(*env.Runtime, *ev, tablet)) {
+                const auto& get = *ev->Get<TEvGetObjectRequest>();
+                const auto context = std::dynamic_pointer_cast<TS3GetContext>(get.GetRequestContext());
+                UNIT_ASSERT(context && context->Source == TS3GetContext::ESource::Cooling);
+                const auto now = env.Runtime->GetNode(node)->ActorSystem->Monotonic();
+                UNIT_ASSERT_VALUES_EQUAL(context->Deadline - now, TDuration::Minutes(2));
+                canContinue = get.GetRequest().GetContinueRequestHandler();
+                UNIT_ASSERT(canContinue && canContinue(nullptr));
+                return false;
+            }
+            return true;
+        };
         CollectS3GroupThrough(env, writer, groupId, middle);
+        WaitForS3Condition(env, [&] { return bool(canContinue); });
+        env.Runtime->FilterFunction = {};
+        WaitForS3Condition(env, [&] { return !canContinue(nullptr); }, TDuration::Minutes(3));
         WaitForS3Condition(env, [&] { return bucket.GetSize() == 1 && !bucket.GetObject(objects.front()); });
         const auto compacted = bucket.GetObjectKeys();
         UNIT_ASSERT_VALUES_EQUAL(compacted.size(), 1);
@@ -2683,6 +2945,59 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(*object, TString(numBlobs, 'x'));
     }
 
+    Y_UNIT_TEST_TWIN(AsyncS3SourceTimeoutsDoNotStarveHealthyKeys, proxyDeadline) {
+        using namespace NWrappers::NExternalStorage;
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        NKikimrBlobDepot::TS3BackendSettings::TAsyncMode async;
+        async.SetTargetObjectBytes(8);
+        const TString bucketName = "async-source-timeouts";
+        const ui32 groupId = CreateS3VirtualGroup(env, bucketName, &async);
+        const ui64 tabletId = WaitForS3VirtualGroup(env, groupId);
+        const auto& bucket = Singleton<TFakeExternalStorage>()->GetBucket(bucketName);
+        auto& runtime = *env.Runtime;
+        const auto writer = runtime.AllocateEdgeActor(1);
+        const TLogoBlobID first(100500, 1, 1, 0, 4, 0);
+        const TLogoBlobID second(100500, 1, 2, 0, 4, 0);
+        const TLogoBlobID healthy(100500, 1, 3, 0, 2, 0);
+
+        // Stall both reads in the first pack, including any retries, but let the smaller blob through.
+        THashSet<TLogoBlobID> stalled;
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+                auto& get = *ev->Get<TEvBlobStorage::TEvGet>();
+                if (get.GetHandleClass == NKikimrBlobStorage::EGetHandleClass::LowRead && get.QuerySize == 1 &&
+                        get.Queries[0].Id.TabletID() == tabletId && get.Queries[0].Size == first.BlobSize()) {
+                    stalled.insert(get.Queries[0].Id);
+                    if (proxyDeadline) {
+                        // Let the proxy deadline reach the uploader just before its own wakeup.
+                        auto result = get.MakeErrorResponse(NKikimrProto::DEADLINE, "source timeout",
+                            TGroupId::FromValue(GroupIDFromBlobStorageProxyID(ev->Recipient)));
+                        runtime.Schedule(get.Deadline - runtime.GetClock() - TDuration::MilliSeconds(1),
+                            new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nullptr, nodeId);
+                    }
+                    return false;
+                }
+            }
+            return true;
+        };
+        PutToS3VirtualGroup(env, writer, groupId, first, "abcd");
+        PutToS3VirtualGroup(env, writer, groupId, second, "efgh");
+        WaitForS3Condition(env, [&] { return stalled.size() == 2; });
+        PutToS3VirtualGroup(env, writer, groupId, healthy, "ok");
+
+        WaitForS3Condition(env, [&] { return bucket.GetSize() == 1; }, TDuration::Minutes(3));
+        const auto object = bucket.GetObject(bucket.GetObjectKeys().front());
+        UNIT_ASSERT(object);
+        UNIT_ASSERT_VALUES_EQUAL(*object, "ok");
+
+        runtime.FilterFunction = {};
+        const auto reader = runtime.AllocateEdgeActor(2);
+        WaitForPublishedS3Range(env, reader, groupId, first, healthy);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, first), "abcd");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, second), "efgh");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, healthy), "ok");
+    }
+
     Y_UNIT_TEST(AsyncS3KeepsSourceBackoffThroughKeepUpdates) {
         using namespace NWrappers::NExternalStorage;
 
@@ -2968,6 +3283,35 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             WaitForS3Condition(Env, [&] { return !bucket.GetObject(Key); });
         }
     };
+
+    Y_UNIT_TEST(DetachedS3KeepsDestinationForLatePutScan) {
+        using namespace NWrappers::NExternalStorage;
+        TRetriedCoolingPut f;
+        f.DeliverReply();
+        WaitForPublishedS3Range(f.Env, f.Edge, f.Group, f.Id, f.Id);
+        const auto tablet = WaitForS3VirtualGroup(f.Env, f.Group);
+        CollectS3GroupThrough(f.Env, f.Edge, f.Group, f.Id);
+
+        // Hold the first reconciliation scan after the last exact-key watch retires.
+        bool scanning = false;
+        f.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvListObjectsRequest::EventType && IsBlobDepotRouterRequest(*f.Env.Runtime, *ev, tablet)) {
+                scanning = true;
+                return false;
+            }
+            return true;
+        };
+        WaitForS3Condition(f.Env, [&] { return scanning; }, TDuration::Minutes(65));
+        UNIT_ASSERT_VALUES_EQUAL(GetUnfinishedPutWatchCount(f.Env, tablet), 0);
+        auto& source = Singleton<TFakeExternalStorage>()->MutableBucket(f.BucketName);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetSize(), 0);
+        DetachS3WithPendingWork(f.Env);
+        UNIT_ASSERT(!TryReconfigureS3Group(f.Env, MakeS3Settings("foreign")).GetSuccess());
+
+        source.PutObject(f.Key, "abcdefgh");
+        ReconfigureS3Group(f.Env, MakeS3Settings(f.BucketName));
+        WaitForS3Condition(f.Env, [&] { return !source.GetObject(f.Key); });
+    }
 
     Y_UNIT_TEST(AsyncS3WatchesRetriedPutAfterFailedPublication) {
         TRetriedCoolingPut f;
@@ -3303,6 +3647,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
 
         bool switchedToHotWrites = false;
         bool removed = false;
+        bool empty = false;
         bool reassigned = false;
         ui32 s3Reads = 0;
         runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
@@ -3318,6 +3663,8 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
                     return false;
                 }
                 reassigned = s3.GetSettings().GetBucket() == newBucket;
+            } else if (ev->GetTypeRewrite() == TEvBlobDepot::EvApplyConfigResult) {
+                empty |= ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record.GetS3Empty();
             } else if (ev->GetTypeRewrite() == TEvGetObjectRequest::EventType) {
                 ++s3Reads;
             }
@@ -3330,7 +3677,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         WaitForS3Condition(env, [&] { return !source.GetObject(keys.front()); });
         const auto disable = TryReconfigureS3Group(env, NKikimrBlobDepot::TS3BackendSettings{});
         UNIT_ASSERT_C(disable.GetSuccess(), disable.GetErrorDescription());
-        WaitForS3Condition(env, [&] { return removed; });
+        WaitForS3Condition(env, [&] { return removed && empty; });
         ReconfigureS3Group(env, MakeS3Settings(newBucket, &async));
         WaitForS3Condition(env, [&] { return reassigned; });
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, group, id), data);
@@ -3642,6 +3989,57 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
 
         storage.Clear(); // the object disappears from S3
         UNIT_ASSERT_VALUES_EQUAL(CheckS3VirtualGroupIntegrity(env, edge, groupId, id), NKikimrProto::ERROR);
+    }
+
+    Y_UNIT_TEST_TWIN(S3ReadAfterSettingsRemoval, checkIntegrity) {
+        TEnvironmentSetup env(MakeCoolingTestSettings(false));
+        auto& runtime = *env.Runtime;
+        const TString bucketName = "detached-read";
+        const auto group = CreateS3VirtualGroup(env, bucketName);
+        const auto edge = runtime.AllocateEdgeActor(1);
+        const auto agent = ConnectToVirtualGroupAgent(env, edge, group);
+        const TString data = "stored in S3";
+        const TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        PutToS3VirtualGroup(env, edge, group, id, data);
+        const auto& bucket = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>()->GetBucket(bucketName);
+        UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
+        const auto key = bucket.GetObjectKeys().front();
+
+        using TResult = std::conditional_t<checkIntegrity, TEvBlobStorage::TEvCheckIntegrityResult, TEvBlobStorage::TEvRangeResult>;
+        bool hasS3 = true;
+        ui32 replies = 0;
+        runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == agent && ev->GetTypeRewrite() == TEvBlobDepot::EvRegisterAgentResult) {
+                hasS3 = ev->Get<TEvBlobDepot::TEvRegisterAgentResult>()->Record.HasS3BackendSettings();
+            } else if (ev->Recipient == edge && ev->GetTypeRewrite() == TResult::EventType) {
+                ++replies;
+            }
+            return true;
+        };
+        ReconfigureS3Group(env, {});
+        WaitForS3Condition(env, [&] { return !hasS3; });
+
+        const auto deadline = runtime.GetClock() + TDuration::Seconds(10);
+        runtime.WrapInActorContext(edge, [&] {
+            if constexpr (checkIntegrity) {
+                SendToBSProxy(edge, group, new TEvBlobStorage::TEvCheckIntegrity(id, deadline, NKikimrBlobStorage::FastRead));
+            } else {
+                SendToBSProxy(edge, group, new TEvBlobStorage::TEvRange(id.TabletID(), id, id, false, deadline, false));
+            }
+        });
+        const auto result = env.WaitForEdgeActorEvent<TResult>(edge, false, deadline);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::ERROR, result->Get()->ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->ErrorReason, "S3 route changed before read");
+        UNIT_ASSERT_VALUES_EQUAL(ConnectToVirtualGroupAgent(env, edge, group), agent);
+        UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
+        UNIT_ASSERT(bucket.GetObject(key) == data);
+
+        ReconfigureS3Group(env, MakeS3Settings(bucketName));
+        WaitForS3Condition(env, [&] { return hasS3; });
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, group, id), data);
+        runtime.FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(replies, 1);
     }
 
     // the range query ends with error as soon as one of its S3 reads fails; the other reads complete after that, and

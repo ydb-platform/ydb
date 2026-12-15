@@ -9,6 +9,7 @@
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/wrappers/abstract.h>
@@ -344,8 +345,9 @@ TActorId MakeStallingRouter(TTestActorRuntime& runtime, TStallingS3Server& serve
     return runtime.Register(CreateBlobDepotS3Router(std::move(settings), 12345));
 }
 
-void SendRouterGet(TTestActorRuntime& runtime, TActorId router, TActorId sender, TString key, TDuration timeout) {
-    auto context = std::make_shared<TS3GetContext>(runtime.GetCurrentMonotonicTime() + timeout);
+void SendRouterGet(TTestActorRuntime& runtime, TActorId router, TActorId sender, TString key, TDuration timeout,
+        TS3GetContext::ESource source = TS3GetContext::ESource::Agent) {
+    auto context = std::make_shared<TS3GetContext>(runtime.GetCurrentMonotonicTime() + timeout, source);
     auto request = Aws::S3::Model::GetObjectRequest().WithBucket("test-bucket").WithKey(std::move(key)).WithRange("bytes=0-3");
     runtime.Send(new IEventHandle(router, sender,
         new NWrappers::NExternalStorage::TEvGetObjectRequest(request, std::move(context))), 0, true);
@@ -694,6 +696,43 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         storage.Stop();
         WaitReal(runtime, [&] { return live->Done.load(); });
         UNIT_ASSERT_C(live->Ok.load(), live->Error);
+    }
+
+    Y_UNIT_TEST(CoolingGetSlotsSurviveRouterReplacementAndLeaveAgentSlotsFree) {
+        using namespace NWrappers::NExternalStorage;
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.GetAppData(0).Icb->CreateConfigControls(true);
+        TControlBoard::SetValue(1, runtime.GetAppData(0).Icb->BlobDepotControls.S3MaxGetsInFlight);
+        NKikimrBlobDepot::TS3BackendSettings settings;
+        settings.MutableSettings()->SetEndpoint("fake.fake");
+        settings.MutableSettings()->SetBucket("test-bucket");
+        settings.MutableAsyncMode()->SetUploadPutsInFlight(1);
+        const auto router = runtime.Register(CreateBlobDepotS3Router(settings, 12345));
+        const auto replacement = runtime.Register(CreateBlobDepotS3Router(settings, 12345));
+        const auto edge = runtime.AllocateEdgeActor();
+
+        // Hold the forwarded requests with their SDK callbacks and physical slots.
+        TBlockEvents<TEvGetObjectRequest> held(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() != router && ev->GetRecipientRewrite() != replacement;
+        });
+        const auto timeout = TDuration::Minutes(1);
+        const auto wait = TDuration::Seconds(1);
+        for (size_t i = 0; i < MaxCoolingReadsPerUploader; ++i) {
+            SendRouterGet(runtime, router, edge, "held", timeout, TS3GetContext::ESource::Cooling);
+        }
+        runtime.WaitFor("cooling reads forwarded", [&] { return held.size() == MaxCoolingReadsPerUploader; }, wait);
+        SendRouterGet(runtime, replacement, edge, "excess", timeout, TS3GetContext::ESource::Cooling);
+        const auto rejected = runtime.GrabEdgeEvent<TEvGetObjectResponse>(edge, wait);
+        UNIT_ASSERT(rejected && !rejected->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->GetError().GetMessage().c_str(), "too many outstanding S3 cooling reads");
+
+        SendRouterGet(runtime, replacement, edge, "agent", timeout);
+        runtime.WaitFor("agent read forwarded", [&] { return held.size() == MaxCoolingReadsPerUploader + 1; }, wait);
+        held.Unblock(1);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvGetObjectResponse>(edge, wait));
+        SendRouterGet(runtime, replacement, edge, "retry", timeout, TS3GetContext::ESource::Cooling);
+        runtime.WaitFor("cooling slot reused", [&] { return held.size() == MaxCoolingReadsPerUploader + 1; }, wait);
     }
 
     Y_UNIT_TEST(IdleCoolingPutReleasesPhysicalSlotWithZeroSdkTimeouts) {

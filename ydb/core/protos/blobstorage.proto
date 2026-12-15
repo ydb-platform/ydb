@@ -34,6 +34,8 @@ message TVDiskCostSettings {
     optional uint64 ReadBlockSize = 4;
     optional uint64 WriteBlockSize = 5;
     optional uint32 MinHugeBlobInBytes = 6;
+    // This VDisk uses live cutoff feedback, including while a pool reset is being applied.
+    optional bool UsesPerPoolHugeBlobSize = 7;
 };
 
 message TWindowFeedback {
@@ -350,6 +352,8 @@ message TEvVMultiPut {
     optional bool NotifyIfNotReady = 4;
     optional uint64 Cookie = 5;
     optional NKikimrBlobStorage.EPutHandleClass HandleClass = 6;
+    // The sender's per-pool cutoff can change in flight. These items may finish inline up to 512 KiB on disk.
+    optional bool UsesPerPoolHugeBlobSize = 7;
     optional TMsgQoS MsgQoS = 10;
     optional TTimestamps Timestamps = 23;
 }
@@ -1205,6 +1209,7 @@ message TNodeWardenServiceSet {
         // Set when the storage pool overrides the global knob, including 0. Absent means inherit. NodeWarden
         // latches it when the VDisk starts.
         optional uint32 VDiskHeapAllocatorNumLeadingDisks = 13;
+        optional uint32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 14; // pool override, including zero
     }
 
     message TReplBrokerConfig {

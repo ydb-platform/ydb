@@ -162,6 +162,9 @@ message TEvWrite {
     // truncate, so that transaction is not aborted by its own statement. Note this is unrelated
     // to LockTxId above, which would instead make the operation's own effects uncommitted.
     repeated uint64 PreserveLockTxIds = 14;
+
+    optional string DatabaseId = 15;
+    optional string PoolId = 16;
 }
 
 message TEvWriteResult {

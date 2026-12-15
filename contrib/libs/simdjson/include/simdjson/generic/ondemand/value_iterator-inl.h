@@ -11,9 +11,32 @@
 #include "simdjson/generic/ondemand/raw_json_string-inl.h"
 #endif // SIMDJSON_CONDITIONAL_INCLUDE
 
+#include <cstring> // std::memset (zeroing the root-number scratch padding)
+
 namespace simdjson {
 namespace SIMDJSON_IMPLEMENTATION {
 namespace ondemand {
+
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+simdjson_inline bool raw_json_string_is_quote_terminated(const uint8_t *json, uint32_t max_len) noexcept {
+  bool escaping{false};
+  for (uint32_t i = 1; i < max_len; i++) {
+    switch (json[i]) {
+      case '"':
+        if (!escaping) { return true; }
+        escaping = false;
+        break;
+      case '\\':
+        escaping = !escaping;
+        break;
+      default:
+        escaping = false;
+        break;
+    }
+  }
+  return false;
+}
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
 
 simdjson_inline value_iterator::value_iterator(
   json_iterator *json_iter,
@@ -36,15 +59,28 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::start
 simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::started_object() noexcept {
   assert_at_container_start();
 #if SIMDJSON_DEVELOPMENT_CHECKS
+  // The development checks record the start of every open container in a
+  // buffer of max_depth() entries: a document nested deeper than that is
+  // rejected, as the DOM parser does.
+  if (size_t(_depth) >= _json_iter->parser->max_depth()) { return report_error(DEPTH_ERROR, "Exceeded max depth!"); }
   _json_iter->set_start_position(_depth, start_position());
 #endif
-  if (*_json_iter->peek() == '}') {
+  // skip_child() relies on a started object beginning with a key.
+  const uint8_t *first = _json_iter->peek();
+  if (simdjson_likely(*first == '"')) { return true; }
+  if (*first == '}') {
     logger::log_value(*_json_iter, "empty object");
     _json_iter->return_current_and_advance();
     SIMDJSON_TRY(end_container());
     return false;
   }
-  return true;
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  if (_json_iter->allow_incomplete_json() && _json_iter->end_position() - _json_iter->position() <= 1) {
+    return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "Object cut before its first key");
+  }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  abandon();
+  return report_error(TAPE_ERROR, "Object does not start with a key");
 }
 
 simdjson_warn_unused simdjson_inline error_code value_iterator::check_root_object() noexcept {
@@ -62,13 +98,15 @@ simdjson_warn_unused simdjson_inline error_code value_iterator::check_root_objec
       _json_iter->abandon();
       return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "missing } at end");
     }
-    // If the last character is } *and* the first gibberish character is also '}'
-    // then on-demand could accidentally go over. So we need additional checks.
+    // If the last character is } *and* the first gibberish character is '}', ']' or ','
+    // then on-demand could accidentally go over: an unclosed inner container reads it
+    // as its end or as a separator. So we need additional checks.
     // https://github.com/simdjson/simdjson/issues/1834
     // Checking that the document is balanced requires a full scan which is potentially
     // expensive, but it only happens in edge cases where the first padding character is
-    // a closing bracket.
-    if ((*_json_iter->peek(_json_iter->end_position()) == '}') && (!_json_iter->balanced())) {
+    // a closing bracket or a comma.
+    const uint8_t after_end = *_json_iter->peek(_json_iter->end_position());
+    if ((after_end == '}' || after_end == ']' || after_end == ',') && (!_json_iter->balanced())) {
       _json_iter->abandon();
       // The exact error would require more work. It will typically be an unclosed object.
       return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "the document is unbalanced");
@@ -104,8 +142,22 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::has_n
     case ',':
       return true;
     default:
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+      if (_json_iter->allow_incomplete_json() && _json_iter->position() > _json_iter->end_position()) {
+        return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "Container cut at the end of an incomplete document");
+      }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
       return report_error(TAPE_ERROR, "Missing comma between object fields");
   }
+}
+
+simdjson_inline bool value_iterator::key_matches(raw_json_string actual_key, std::string_view key) const noexcept {
+  // A key known at compile time to hold no quote cannot run past actual_key:
+  // the usual comparison is then exact, and the cheapest.
+  if (raw_json_string::is_known_free_from_quote(key)) { return actual_key.unsafe_is_equal(key); }
+  // Otherwise, the colon we just checked bounds actual_key, so that a key
+  // holding an unescaped quote cannot match the JSON after it.
+  return actual_key.unsafe_is_equal_key(key, _json_iter->peek(-1));
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_field_raw(const std::string_view key) noexcept {
@@ -157,7 +209,7 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
   //    ```
   //
   } else {
-    if ((error = skip_child() )) { abandon(); return error; }
+    if ((error = skip_field_child() )) { abandon(); return error; }
     if ((error = has_next_field().get(has_value) )) { abandon(); return error; }
 #if SIMDJSON_DEVELOPMENT_CHECKS
     if (_json_iter->start_position(_depth) != start_position()) { return OUT_OF_ORDER_ITERATION; }
@@ -166,8 +218,6 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
   while (has_value) {
     // Get the key and colon, stopping at the value.
     raw_json_string actual_key;
-    // size_t max_key_length = _json_iter->peek_length() - 2; // -2 for the two quotes
-    // Note: _json_iter->peek_length() - 2 might overflow if _json_iter->peek_length() < 2.
     // field_key() advances the pointer and checks that '"' is found (corresponding to a key).
     // The depth is left unchanged by field_key().
     if ((error = field_key().get(actual_key) )) { abandon(); return error; };
@@ -175,14 +225,7 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
     // key and the value. It will also increment the depth by one.
     if ((error = field_value() )) { abandon(); return error; }
     // If it matches, stop and return
-    // We could do it this way if we wanted to allow arbitrary
-    // key content (including escaped quotes).
-    //if (actual_key.unsafe_is_equal(max_key_length, key)) {
-    // Instead we do the following which may trigger buffer overruns if the
-    // user provides an adversarial key (containing a well placed unescaped quote
-    // character and being longer than the number of bytes remaining in the JSON
-    // input).
-    if (actual_key.unsafe_is_equal(key)) {
+    if (key_matches(actual_key, key)) {
       logger::log_event(*this, "match", key, -2);
       // If we return here, then we return while pointing at the ':' that we just checked.
       return true;
@@ -190,9 +233,9 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
 
     // No match: skip the value and see if , or } is next
     logger::log_event(*this, "no match", key, -2);
-    // The call to skip_child is meant to skip over the value corresponding to the key.
-    // After skip_child(), we are right before the next comma (',') or the final brace ('}').
-    SIMDJSON_TRY( skip_child() ); // Skip the value entirely
+    // The call to skip_field_value is meant to skip over the value corresponding to the key.
+    // After skip_field_value(), we are right before the next comma (',') or the final brace ('}').
+    if ((error = skip_field_value() )) { _json_iter->_depth = 0; return error; }
     // The has_next_field() advances the pointer and check that either ',' or '}' is found.
     // It returns true if ',' is found, false otherwise. If anything other than ',' or '}' is found,
     // then we are in error and we abort.
@@ -272,7 +315,7 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
     // If someone queried a key but they not did access the value, then we are left pointing
     // at the ':' and we need to move forward through the value... If the value was
     // processed then skip_child() does not move the iterator (but may adjust the depth).
-    if ((error = skip_child() )) { abandon(); return error; }
+    if ((error = skip_field_child() )) { abandon(); return error; }
     search_start = _json_iter->position();
     if ((error = has_next_field().get(has_value) )) { abandon(); return error; }
 #if SIMDJSON_DEVELOPMENT_CHECKS
@@ -299,8 +342,6 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
 
     // Get the key and colon, stopping at the value.
     raw_json_string actual_key;
-    // size_t max_key_length = _json_iter->peek_length() - 2; // -2 for the two quotes
-    // Note: _json_iter->peek_length() - 2 might overflow if _json_iter->peek_length() < 2.
     // field_key() advances the pointer and checks that '"' is found (corresponding to a key).
     // The depth is left unchanged by field_key().
     if ((error = field_key().get(actual_key) )) { abandon(); return error; };
@@ -309,14 +350,7 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
     if ((error = field_value() )) { abandon(); return error; }
 
     // If it matches, stop and return
-    // We could do it this way if we wanted to allow arbitrary
-    // key content (including escaped quotes).
-    // if (actual_key.unsafe_is_equal(max_key_length, key)) {
-    // Instead we do the following which may trigger buffer overruns if the
-    // user provides an adversarial key (containing a well placed unescaped quote
-    // character and being longer than the number of bytes remaining in the JSON
-    // input).
-    if (actual_key.unsafe_is_equal(key)) {
+    if (key_matches(actual_key, key)) {
       logger::log_event(*this, "match", key, -2);
       // If we return here, then we return while pointing at the ':' that we just checked.
       return true;
@@ -324,9 +358,9 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
 
     // No match: skip the value and see if , or } is next
     logger::log_event(*this, "no match", key, -2);
-    // The call to skip_child is meant to skip over the value corresponding to the key.
-    // After skip_child(), we are right before the next comma (',') or the final brace ('}').
-    SIMDJSON_TRY( skip_child() );
+    // The call to skip_field_value is meant to skip over the value corresponding to the key.
+    // After skip_field_value(), we are right before the next comma (',') or the final brace ('}').
+    if ((error = skip_field_value() )) { _json_iter->_depth = 0; return error; }
     // The has_next_field() advances the pointer and check that either ',' or '}' is found.
     // It returns true if ',' is found, false otherwise. If anything other than ',' or '}' is found,
     // then we are in error and we abort.
@@ -349,8 +383,6 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
 
     // Get the key and colon, stopping at the value.
     raw_json_string actual_key;
-    // size_t max_key_length = _json_iter->peek_length() - 2; // -2 for the two quotes
-    // Note: _json_iter->peek_length() - 2 might overflow if _json_iter->peek_length() < 2.
     // field_key() advances the pointer and checks that '"' is found (corresponding to a key).
     // The depth is left unchanged by field_key().
     error = field_key().get(actual_key); SIMDJSON_ASSUME(!error);
@@ -359,14 +391,7 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
     error = field_value(); SIMDJSON_ASSUME(!error);
 
     // If it matches, stop and return
-    // We could do it this way if we wanted to allow arbitrary
-    // key content (including escaped quotes).
-    // if (actual_key.unsafe_is_equal(max_key_length, key)) {
-    // Instead we do the following which may trigger buffer overruns if the
-    // user provides an adversarial key (containing a well placed unescaped quote
-    // character and being longer than the number of bytes remaining in the JSON
-    // input).
-    if (actual_key.unsafe_is_equal(key)) {
+    if (key_matches(actual_key, key)) {
       logger::log_event(*this, "match", key, -2);
       // If we return here, then we return while pointing at the ':' that we just checked.
       return true;
@@ -374,9 +399,9 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::find_
 
     // No match: skip the value and see if , or } is next
     logger::log_event(*this, "no match", key, -2);
-    // The call to skip_child is meant to skip over the value corresponding to the key.
-    // After skip_child(), we are right before the next comma (',') or the final brace ('}').
-    SIMDJSON_TRY( skip_child() );
+    // The call to skip_field_value is meant to skip over the value corresponding to the key.
+    // After skip_field_value(), we are right before the next comma (',') or the final brace ('}').
+    if ((error = skip_field_value() )) { _json_iter->_depth = 0; return error; }
     // If we reached the end of the key-value pair we started from, then we know
     // that the key is not there so we return false. We are either right before
     // the next comma or the final brace.
@@ -402,9 +427,33 @@ simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iter
   return raw_json_string(key);
 }
 
+simdjson_warn_unused simdjson_inline error_code value_iterator::field_key_with_length(raw_json_string &key, std::size_t &len) noexcept {
+  assert_at_next();
+
+  const uint8_t *k = _json_iter->return_current_and_advance();
+  if (*(k++) != '"') { return report_error(TAPE_ERROR, "Object key is not a string"); }
+  // After return_current_and_advance(), the current token is the ':' that follows
+  // the key. The closing quote sits just before it (only JSON whitespace may
+  // intervene), so step back from the ':' to the closing quote to get the length.
+  // In minified JSON this is a single back-step.
+  const char *q = reinterpret_cast<const char *>(_json_iter->peek());
+  do { --q; } while (*q != '"');
+  key = raw_json_string(k);
+  len = static_cast<std::size_t>(q - reinterpret_cast<const char *>(k));
+  return SUCCESS;
+}
+
 simdjson_warn_unused simdjson_inline error_code value_iterator::field_value() noexcept {
   assert_at_next();
 
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  // An incomplete document may end with a key, possibly cut before its closing
+  // quote. The next token is then the end-of-input sentinel, which points at the
+  // byte past the input: it must not be taken for the colon.
+  if (_json_iter->allow_incomplete_json() && _json_iter->at_end()) {
+    return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "Missing colon at the end of an incomplete document");
+  }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
   if (*_json_iter->return_current_and_advance() != ':') { return report_error(TAPE_ERROR, "Missing colon in object field"); }
   _json_iter->descend_to(depth()+1);
   return SUCCESS;
@@ -429,6 +478,10 @@ inline std::string value_iterator::to_string() const noexcept {
 
 simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::started_array() noexcept {
   assert_at_container_start();
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  // See started_object().
+  if (size_t(_depth) >= _json_iter->parser->max_depth()) { return report_error(DEPTH_ERROR, "Exceeded max depth!"); }
+#endif
   if (*_json_iter->peek() == ']') {
     logger::log_value(*_json_iter, "empty array");
     _json_iter->return_current_and_advance();
@@ -457,13 +510,15 @@ simdjson_warn_unused simdjson_inline error_code value_iterator::check_root_array
       _json_iter->abandon();
       return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "missing ] at end");
     }
-    // If the last character is ] *and* the first gibberish character is also ']'
-    // then on-demand could accidentally go over. So we need additional checks.
+    // If the last character is ] *and* the first gibberish character is ']', '}' or ','
+    // then on-demand could accidentally go over: an unclosed inner container reads it
+    // as its end or as a separator. So we need additional checks.
     // https://github.com/simdjson/simdjson/issues/1834
     // Checking that the document is balanced requires a full scan which is potentially
     // expensive, but it only happens in edge cases where the first padding character is
-    // a closing bracket.
-    if ((*_json_iter->peek(_json_iter->end_position()) == ']') && (!_json_iter->balanced())) {
+    // a closing bracket or a comma.
+    const uint8_t after_end = *_json_iter->peek(_json_iter->end_position());
+    if ((after_end == '}' || after_end == ']' || after_end == ',') && (!_json_iter->balanced())) {
       _json_iter->abandon();
       // The exact error would require more work. It will typically be an unclosed array.
       return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "the document is unbalanced");
@@ -491,6 +546,11 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::has_n
       _json_iter->descend_to(depth()+1);
       return true;
     default:
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+      if (_json_iter->allow_incomplete_json() && _json_iter->position() > _json_iter->end_position()) {
+        return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "Container cut at the end of an incomplete document");
+      }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
       return report_error(TAPE_ERROR, "Missing comma between array elements");
   }
 }
@@ -510,26 +570,37 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::parse
 }
 
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_string(bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_string(string_type& receiver, bool allow_replacement) noexcept {
-  std::string_view content;
-  // Save the string buffer location so that we can restore it after get_string
-  auto saved_string_buf_loc = _json_iter->string_buf_loc();
-  auto err = get_string(allow_replacement).get(content);
-  if (err) { return err; }
-  receiver = content;
-  // Restore the string buffer location, effectively discarding any temporary string storage
-  _json_iter->string_buf_loc() = saved_string_buf_loc;
-  return SUCCESS;
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
+  raw_json_string raw;
+  SIMDJSON_TRY( get_raw_json_string().get(raw) );
+  return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_wobbly_string() noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_raw_json_string().unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_raw_json_string() noexcept {
   auto json = peek_scalar("string");
   if (*json != '"') { return incorrect_type_error("Not a string"); }
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  if (_json_iter->allow_incomplete_json()) {
+    const size_t remaining_input_length = _json_iter->remaining_input_length(json);
+    if (!raw_json_string_is_quote_terminated(json, uint32_t(remaining_input_length))) {
+      return STRING_ERROR;
+    }
+  }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
   advance_scalar("string");
   return raw_json_string(json+1);
 }
@@ -561,6 +632,16 @@ simdjson_warn_unused simdjson_inline simdjson_result<double> value_iterator::get
 simdjson_warn_unused simdjson_inline simdjson_result<double> value_iterator::get_double_in_string() noexcept {
   auto result = numberparsing::parse_double_in_string(peek_non_root_scalar("double"));
   if(result.error() == SUCCESS) { advance_non_root_scalar("double"); }
+  return result;
+}
+simdjson_warn_unused simdjson_inline simdjson_result<float> value_iterator::get_float() noexcept {
+  auto result = numberparsing::parse_float(peek_non_root_scalar("float"));
+  if(result.error() == SUCCESS) { advance_non_root_scalar("float"); }
+  return result;
+}
+simdjson_warn_unused simdjson_inline simdjson_result<float> value_iterator::get_float_in_string() noexcept {
+  auto result = numberparsing::parse_float_in_string(peek_non_root_scalar("float"));
+  if(result.error() == SUCCESS) { advance_non_root_scalar("float"); }
   return result;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::get_bool() noexcept {
@@ -615,8 +696,10 @@ simdjson_inline simdjson_result<SIMDJSON_IMPLEMENTATION::number_type> value_iter
   // Per https://www.exploringbinary.com/maximum-number-of-decimal-digits-in-binary-floating-point-numbers/,
   // 1074 is the maximum number of significant fractional digits. Add 8 more digits for the biggest
   // number: -0.<fraction>e-308.
-  uint8_t tmpbuf[1074+8+1+1];
-  tmpbuf[1074+8+1] = '\0'; // make sure that buffer is always null terminated.
+  // +SIMDJSON_PADDING: the digit scan reads up to 7 bytes past the terminator.
+  simdjson_indeterminate uint8_t tmpbuf[1074+8+1+1+SIMDJSON_PADDING];
+  // Null terminate, and zero the padding as allocate_padded_buffer does.
+  std::memset(tmpbuf+1074+8+1, 0, 1+SIMDJSON_PADDING);
   if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 1074+8+1)) {
     if(numberparsing::check_if_integer(json, max_len)) {
       if (check_trailing && !_json_iter->is_single_token()) { return TRAILING_CONTENT; }
@@ -637,8 +720,10 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   // 1074 is the maximum number of significant fractional digits. Add 8 more digits for the biggest
   // number: -0.<fraction>e-308.
   // NOTE: the current approach doesn't work for very big integer numbers containing more than 1074 digits.
-  uint8_t tmpbuf[1074+8+1+1];
-  tmpbuf[1074+8+1] = '\0'; // make sure that buffer is always null terminated.
+  // +SIMDJSON_PADDING: the digit scan reads up to 7 bytes past the terminator.
+  simdjson_indeterminate uint8_t tmpbuf[1074+8+1+1+SIMDJSON_PADDING];
+  // Null terminate, and zero the padding as allocate_padded_buffer does.
+  std::memset(tmpbuf+1074+8+1, 0, 1+SIMDJSON_PADDING);
   if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 1074+8+1)) {
     if(numberparsing::check_if_integer(json, max_len)) {
       if (check_trailing && !_json_iter->is_single_token()) { return TRAILING_CONTENT; }
@@ -656,27 +741,39 @@ simdjson_inline simdjson_result<number> value_iterator::get_root_number(bool che
   return num;
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_string(bool check_trailing, bool allow_replacement) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape(json_iter(), allow_replacement);
 }
 template <typename string_type>
 simdjson_warn_unused simdjson_inline error_code value_iterator::get_root_string(string_type& receiver, bool check_trailing, bool allow_replacement) noexcept {
-  std::string_view content;
-  // Save the string buffer location so that we can restore it after get_string
-  auto saved_string_buf_loc = _json_iter->string_buf_loc();
-  auto err = get_root_string(check_trailing, allow_replacement).get(content);
-  if (err) { return err; }
-  receiver = content;
-  // Restore the string buffer location, effectively discarding any temporary string storage
-  _json_iter->string_buf_loc() = saved_string_buf_loc;
-  return SUCCESS;
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
+  raw_json_string raw;
+  SIMDJSON_TRY( get_root_raw_json_string(check_trailing).get(raw) );
+  return _json_iter->unescape(raw, receiver, allow_replacement);
 }
 simdjson_warn_unused simdjson_inline simdjson_result<std::string_view> value_iterator::get_root_wobbly_string(bool check_trailing) noexcept {
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  if (!is_at_start()) { return OUT_OF_ORDER_ITERATION; }
+#endif
   return get_root_raw_json_string(check_trailing).unescape_wobbly(json_iter());
 }
 simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iterator::get_root_raw_json_string(bool check_trailing) noexcept {
   auto json = peek_scalar("string");
   if (*json != '"') { return incorrect_type_error("Not a string"); }
   if (check_trailing && !_json_iter->is_single_token()) { return TRAILING_CONTENT; }
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  if (_json_iter->allow_incomplete_json()) {
+    const size_t remaining_input_length = _json_iter->remaining_input_length(json);
+    const uint32_t max_len = remaining_input_length < peek_root_length() ? uint32_t(remaining_input_length) : peek_root_length();
+    if (!raw_json_string_is_quote_terminated(json, max_len)) {
+      return STRING_ERROR;
+    }
+  }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
   advance_scalar("string");
   return raw_json_string(json+1);
 }
@@ -699,10 +796,10 @@ simdjson_warn_unused simdjson_inline simdjson_result<uint64_t> value_iterator::g
 simdjson_warn_unused simdjson_inline simdjson_result<uint64_t> value_iterator::get_root_uint64_in_string(bool check_trailing) noexcept {
   auto max_len = peek_root_length();
   auto json = peek_root_scalar("uint64");
-  uint8_t tmpbuf[20+1+1]{}; // <20 digits> is the longest possible unsigned integer
-  tmpbuf[20+1] = '\0'; // make sure that buffer is always null terminated.
-  if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 20+1)) {
-    logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 20 characters");
+  uint8_t tmpbuf[20+2+1]{}; // "<20 digits>" is the longest possible unsigned integer
+  tmpbuf[20+2] = '\0'; // make sure that buffer is always null terminated.
+  if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 20+2)) {
+    logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 22 characters");
     return NUMBER_ERROR;
   }
   auto result = numberparsing::parse_unsigned_in_string(tmpbuf);
@@ -715,7 +812,7 @@ simdjson_warn_unused simdjson_inline simdjson_result<uint64_t> value_iterator::g
 simdjson_warn_unused simdjson_inline simdjson_result<int64_t> value_iterator::get_root_int64(bool check_trailing) noexcept {
   auto max_len = peek_root_length();
   auto json = peek_root_scalar("int64");
-  uint8_t tmpbuf[20+1+1]; // -<19 digits> is the longest possible integer
+  simdjson_indeterminate uint8_t tmpbuf[20+1+1]; // -<19 digits> is the longest possible integer
   tmpbuf[20+1] = '\0'; // make sure that buffer is always null terminated.
   if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 20+1)) {
     logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 20 characters");
@@ -732,10 +829,10 @@ simdjson_warn_unused simdjson_inline simdjson_result<int64_t> value_iterator::ge
 simdjson_warn_unused simdjson_inline simdjson_result<int64_t> value_iterator::get_root_int64_in_string(bool check_trailing) noexcept {
   auto max_len = peek_root_length();
   auto json = peek_root_scalar("int64");
-  uint8_t tmpbuf[20+1+1]; // -<19 digits> is the longest possible integer
-  tmpbuf[20+1] = '\0'; // make sure that buffer is always null terminated.
-  if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 20+1)) {
-    logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 20 characters");
+  simdjson_indeterminate uint8_t tmpbuf[20+2+1]; // "-<19 digits>" is the longest possible integer
+  tmpbuf[20+2] = '\0'; // make sure that buffer is always null terminated.
+  if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 20+2)) {
+    logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 22 characters");
     return NUMBER_ERROR;
   }
 
@@ -752,8 +849,10 @@ simdjson_warn_unused simdjson_inline simdjson_result<double> value_iterator::get
   // Per https://www.exploringbinary.com/maximum-number-of-decimal-digits-in-binary-floating-point-numbers/,
   // 1074 is the maximum number of significant fractional digits. Add 8 more digits for the biggest
   // number: -0.<fraction>e-308.
-  uint8_t tmpbuf[1074+8+1+1]; // +1 for null termination.
-  tmpbuf[1074+8+1] = '\0'; // make sure that buffer is always null terminated.
+  // +SIMDJSON_PADDING: the digit scan reads up to 7 bytes past the terminator.
+  simdjson_indeterminate uint8_t tmpbuf[1074+8+1+1+SIMDJSON_PADDING]; // +1 for null termination.
+  // Null terminate, and zero the padding as allocate_padded_buffer does.
+  std::memset(tmpbuf+1074+8+1, 0, 1+SIMDJSON_PADDING);
   if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 1074+8+1)) {
     logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 1082 characters");
     return NUMBER_ERROR;
@@ -772,8 +871,10 @@ simdjson_warn_unused simdjson_inline simdjson_result<double> value_iterator::get
   // Per https://www.exploringbinary.com/maximum-number-of-decimal-digits-in-binary-floating-point-numbers/,
   // 1074 is the maximum number of significant fractional digits. Add 8 more digits for the biggest
   // number: -0.<fraction>e-308.
-  uint8_t tmpbuf[1074+8+1+1]; // +1 for null termination.
-  tmpbuf[1074+8+1] = '\0'; // make sure that buffer is always null terminated.
+  // +SIMDJSON_PADDING: the digit scan reads up to 7 bytes past the terminator.
+  simdjson_indeterminate uint8_t tmpbuf[1074+8+1+1+SIMDJSON_PADDING]; // +1 for null termination.
+  // Null terminate, and zero the padding as allocate_padded_buffer does.
+  std::memset(tmpbuf+1074+8+1, 0, 1+SIMDJSON_PADDING);
   if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 1074+8+1)) {
     logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 1082 characters");
     return NUMBER_ERROR;
@@ -786,6 +887,47 @@ simdjson_warn_unused simdjson_inline simdjson_result<double> value_iterator::get
   return result;
 }
 
+simdjson_warn_unused simdjson_inline simdjson_result<float> value_iterator::get_root_float(bool check_trailing) noexcept {
+  auto max_len = peek_root_length();
+  auto json = peek_root_scalar("float");
+  // We use the same buffer size as get_root_double: the number of significant
+  // digits that matter is smaller for binary32, but the JSON document may still
+  // spell out a long number that we must parse (and round) faithfully.
+  // +SIMDJSON_PADDING: the digit scan reads up to 7 bytes past the terminator.
+  simdjson_indeterminate uint8_t tmpbuf[1074+8+1+1+SIMDJSON_PADDING]; // +1 for null termination.
+  // Null terminate, and zero the padding as allocate_padded_buffer does.
+  std::memset(tmpbuf+1074+8+1, 0, 1+SIMDJSON_PADDING);
+  if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 1074+8+1)) {
+    logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 1082 characters");
+    return NUMBER_ERROR;
+  }
+  auto result = numberparsing::parse_float(tmpbuf);
+  if(result.error() == SUCCESS) {
+    if (check_trailing && !_json_iter->is_single_token()) { return TRAILING_CONTENT; }
+    advance_root_scalar("float");
+  }
+  return result;
+}
+
+simdjson_warn_unused simdjson_inline simdjson_result<float> value_iterator::get_root_float_in_string(bool check_trailing) noexcept {
+  auto max_len = peek_root_length();
+  auto json = peek_root_scalar("float");
+  // +SIMDJSON_PADDING: the digit scan reads up to 7 bytes past the terminator.
+  simdjson_indeterminate uint8_t tmpbuf[1074+8+1+1+SIMDJSON_PADDING]; // +1 for null termination.
+  // Null terminate, and zero the padding as allocate_padded_buffer does.
+  std::memset(tmpbuf+1074+8+1, 0, 1+SIMDJSON_PADDING);
+  if (!_json_iter->copy_to_buffer(json, max_len, tmpbuf, 1074+8+1)) {
+    logger::log_error(*_json_iter, start_position(), depth(), "Root number more than 1082 characters");
+    return NUMBER_ERROR;
+  }
+  auto result = numberparsing::parse_float_in_string(tmpbuf);
+  if(result.error() == SUCCESS) {
+    if (check_trailing && !_json_iter->is_single_token()) { return TRAILING_CONTENT; }
+    advance_root_scalar("float");
+  }
+  return result;
+}
+
 simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::get_root_bool(bool check_trailing) noexcept {
   auto max_len = peek_root_length();
   auto json = peek_root_scalar("bool");
@@ -794,7 +936,7 @@ simdjson_warn_unused simdjson_inline simdjson_result<bool> value_iterator::get_r
   // "true" and "false" are 4 and 5 characters long, respectively.
   bool value_true = (max_len >= 4 && !atomparsing::str4ncmp(json, "true") &&
   (max_len == 4 || jsoncharutils::is_structural_or_whitespace(json[4])));
-  bool value_false = (max_len >= 5 && !atomparsing::str4ncmp(json, "false") &&
+  bool value_false = (max_len >= 5 && !atomparsing::str4ncmp(json, "fals") && json[4] == 'e' &&
   (max_len == 5 || jsoncharutils::is_structural_or_whitespace(json[5])));
   if(value_true == false && value_false == false) { return incorrect_type_error("Not a boolean"); }
   if (check_trailing && !_json_iter->is_single_token()) { return TRAILING_CONTENT; }
@@ -814,6 +956,23 @@ simdjson_inline simdjson_result<bool> value_iterator::is_root_null(bool check_tr
     return incorrect_type_error("Not a null but starts with n");
   }
   return result;
+}
+
+simdjson_warn_unused simdjson_inline error_code value_iterator::skip_child(token_position child_start) noexcept {
+  if (_json_iter->depth() <= depth()) { return SUCCESS; }
+  if (_json_iter->position() == child_start) { return _json_iter->skip_value(depth()); }
+  return _json_iter->skip_partial(depth());
+}
+
+simdjson_warn_unused simdjson_inline error_code value_iterator::skip_field_child() noexcept {
+  if (_json_iter->depth() <= depth()) { return SUCCESS; }
+  if (_json_iter->depth() == depth() + 1 && *_json_iter->peek(-1) == ':') { return _json_iter->skip_value(depth()); }
+  return _json_iter->skip_partial(depth());
+}
+
+simdjson_warn_unused simdjson_inline error_code value_iterator::skip_field_value() noexcept {
+  SIMDJSON_ASSUME( _json_iter->_depth == _depth + 1 );
+  return _json_iter->skip_value(depth());
 }
 
 simdjson_warn_unused simdjson_inline error_code value_iterator::skip_child() noexcept {
@@ -875,6 +1034,13 @@ simdjson_inline const uint8_t *value_iterator::peek_start() const noexcept {
   return _json_iter->peek(start_position());
 }
 simdjson_inline uint32_t value_iterator::peek_start_length() const noexcept {
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  if (_json_iter->allow_incomplete_json()) {
+    const uint32_t length = _json_iter->peek_length(start_position());
+    const size_t remaining_input_length = _json_iter->remaining_input_length(peek_start());
+    return remaining_input_length < length ? uint32_t(remaining_input_length) : length;
+  }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
   return _json_iter->peek_length(start_position());
 }
 simdjson_inline uint32_t value_iterator::peek_root_length() const noexcept {
@@ -938,6 +1104,12 @@ simdjson_inline const uint8_t *value_iterator::peek_root_scalar(const char *type
 }
 simdjson_inline const uint8_t *value_iterator::peek_non_root_scalar(const char *type) noexcept {
   logger::log_value(*_json_iter, start_position(), depth(), type);
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  if (_json_iter->allow_incomplete_json()) {
+    if (is_at_start()) { assert_at_non_root_start(); }
+    return _json_iter->scalar_within_input(peek_start());
+  }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
   if (!is_at_start()) { return peek_start(); }
 
   assert_at_non_root_start();
@@ -1014,6 +1186,21 @@ simdjson_inline void value_iterator::move_at_container_start() noexcept {
   _json_iter->token.set_position(_start_position + 1);
 }
 
+simdjson_inline void value_iterator::reenter_at(token_position position, depth_t depth) noexcept {
+  // Unlike reenter_child(), this does not require the live depth to be
+  // exactly one level shallower than depth, nor does it validate against
+  // the parser's per-depth container-start bookkeeping: neither holds in
+  // general for a caller-supplied snapshot (see object_position). What
+  // must still always hold, regardless of what was captured or how far
+  // the live iterator has since moved, is that position and depth are
+  // themselves sane values -- this is the same bound reenter_child()
+  // itself applies unconditionally.
+  SIMDJSON_ASSUME(position != nullptr);
+  SIMDJSON_ASSUME(depth >= 1 && depth < INT32_MAX);
+  _json_iter->_depth = depth;
+  _json_iter->token.set_position(position);
+}
+
 simdjson_inline simdjson_result<bool> value_iterator::reset_array() noexcept {
   if(error()) { return error(); }
   move_at_container_start();
@@ -1039,7 +1226,12 @@ inline void value_iterator::assert_at_root() const noexcept {
 
 inline void value_iterator::assert_at_non_root_start() const noexcept {
   assert_at_start();
-  SIMDJSON_ASSUME( _depth > 1 );
+  // The value is usually inside an array or object (depth > 1), but a root
+  // array or object obtained with document::get_value() is a value at depth 1.
+  // Scalar getters may be called on it: they see the leading '[' or '{' and
+  // fail (INCORRECT_TYPE, or NUMBER_ERROR for get_number() and friends)
+  // without advancing the iterator.
+  SIMDJSON_ASSUME( _depth > 0 );
 }
 
 inline void value_iterator::assert_is_valid() const noexcept {
@@ -1059,6 +1251,9 @@ simdjson_inline simdjson_result<json_type> value_iterator::type() const noexcept
     case '"':
       return json_type::string;
     case 'n':
+#if SIMDJSON_ENABLE_NAN_INF
+      if (atomparsing::is_valid_nan_atom(peek_start(), peek_start_length())) { return json_type::number; }
+#endif
       return json_type::null;
     case 't': case 'f':
       return json_type::boolean;
@@ -1066,6 +1261,14 @@ simdjson_inline simdjson_result<json_type> value_iterator::type() const noexcept
     case '0': case '1': case '2': case '3': case '4':
     case '5': case '6': case '7': case '8': case '9':
       return json_type::number;
+#if SIMDJSON_ENABLE_NAN_INF
+    case 'N':
+      if (atomparsing::is_valid_nan_atom(peek_start(), peek_start_length())) { return json_type::number; }
+      return json_type::unknown;
+    case 'I': case 'i':
+      if (atomparsing::is_valid_inf_atom(peek_start(), peek_start_length())) { return json_type::number; }
+      return json_type::unknown;
+#endif
     default:
       return json_type::unknown;
   }

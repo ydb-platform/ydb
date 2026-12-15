@@ -18,12 +18,12 @@ namespace NKikimr {
 
         using TContType = TOrderedLevelSegments;
 
-        const TOrderedLevelSegments *All;
+        TIntrusiveConstPtr<TOrderedLevelSegments> All;
         TCrossSegIt CrossSegIt;
         TSegIt CurSegIt;
 
-        TReadIterator(const THullCtxPtr &hullCtx, const TOrderedLevelSegments *orderedLevelSegment)
-            : All(orderedLevelSegment)
+        TReadIterator(const THullCtxPtr& hullCtx, TIntrusiveConstPtr<TOrderedLevelSegments> segments)
+            : All(std::move(segments))
             , CrossSegIt()
             , CurSegIt()
         {
@@ -40,32 +40,13 @@ namespace NKikimr {
         }
 
         void Next() {
-            Y_DEBUG_ABORT_UNLESS(CrossSegIt != All->Segments.end());
             CurSegIt.Next();
-            if (!CurSegIt.Valid()) {
-                ++CrossSegIt;
-                if (CrossSegIt == All->Segments.end()) {
-                    // dead end
-                    CurSegIt = {};
-                } else {
-                    CurSegIt = TSegIt((*CrossSegIt).Get());
-                    CurSegIt.SeekToFirst();
-                }
-            }
+            AdjustSegment<true>();
         }
 
         void Prev() {
             CurSegIt.Prev();
-            if (!CurSegIt.Valid()) {
-                if (CrossSegIt == All->Segments.begin()) {
-                    // dead end
-                    CurSegIt = {};
-                } else {
-                    --CrossSegIt;
-                    CurSegIt = TSegIt((*CrossSegIt).Get());
-                    CurSegIt.SeekToLast();
-                }
-            }
+            AdjustSegment<false>();
         }
 
         void SeekToFirst() {
@@ -112,15 +93,15 @@ namespace NKikimr {
             CurSegIt.Seek(key);
         }
 
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
-            Y_DEBUG_ABORT_UNLESS(Valid());
-            CurSegIt.template PutToMerger<TRecordMerger>(merger);
+        template <bool Forward = true, class TRecordMerger>
+        void PutToMergerAndAdvance(TRecordMerger* merger) {
+            CurSegIt.template PutToMergerAndAdvance<Forward>(merger);
+            AdjustSegment<Forward>();
         }
 
-        template <class THeap>
-        void PutToHeap(THeap& heap) {
-            heap.Add(this);
+        void DumpAll(IOutputStream& str) const {
+            str << "=== Ordered Level ===\n";
+            All->DumpAll(str);
         }
 
         const TLevelSegment *GetCurSstPtr() const {
@@ -141,6 +122,29 @@ namespace NKikimr {
 
         const TDiskPart *GetOutbound() const {
             return CurSegIt.GetOutbound();
+        }
+
+    private:
+        template <bool Forward>
+        void AdjustSegment() {
+            if (CurSegIt.Valid()) {
+                return;
+            }
+            if constexpr (Forward) {
+                if (++CrossSegIt == All->Segments.end()) {
+                    CurSegIt = {};
+                    return;
+                }
+                CurSegIt = TSegIt(CrossSegIt->Get());
+                CurSegIt.SeekToFirst();
+            } else {
+                if (CrossSegIt == All->Segments.begin()) {
+                    CurSegIt = {};
+                    return;
+                }
+                CurSegIt = TSegIt((--CrossSegIt)->Get());
+                CurSegIt.SeekToLast();
+            }
         }
     };
 

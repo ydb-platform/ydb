@@ -97,8 +97,7 @@ namespace NKikimr::NStorage {
         return Register(new TReaderActor(std::move(paths), cookie));
     }
 
-    void TDistributedConfigKeeper::WriteConfig(TString path, NKikimrBlobStorage::TPDiskMetadataRecord record,
-            ui64 cookie) {
+    void TDistributedConfigKeeper::WriteConfig(std::unique_ptr<TEvNodeWardenWriteMetadata> request, ui64 cookie) {
         class TWriterActor : public TActorBootstrapped<TWriterActor> {
             const TString Path;
             std::unique_ptr<TEvNodeWardenWriteMetadata> Request;
@@ -106,9 +105,9 @@ namespace NKikimr::NStorage {
             TActorId ParentId;
 
         public:
-            TWriterActor(TString path, NKikimrBlobStorage::TPDiskMetadataRecord record, ui64 cookie)
-                : Path(std::move(path))
-                , Request(std::make_unique<TEvNodeWardenWriteMetadata>(Path, std::move(record)))
+            TWriterActor(std::unique_ptr<TEvNodeWardenWriteMetadata> request, ui64 cookie)
+                : Path(request->Path)
+                , Request(std::move(request))
                 , Cookie(cookie)
             {}
 
@@ -133,9 +132,10 @@ namespace NKikimr::NStorage {
                     {"outcome", ev->Get()->Outcome},
                     {"guid", ev->Get()->Guid});
 
+                auto& result = *ev->Get();
                 auto response = std::make_unique<TEvPrivate::TEvStorageConfigStored>();
-                response->StatusPerPath.emplace_back(Path, ev->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK,
-                    ev->Get()->Guid);
+                response->StatusPerPath.push_back({Path, result.Outcome == NPDisk::EPDiskMetadataOutcome::OK,
+                    result.Guid, result.Rejected, std::move(result.Record), result.CheckpointRetry});
                 Send(ParentId, response.release(), 0, Cookie);
                 PassAway();
             }
@@ -144,7 +144,7 @@ namespace NKikimr::NStorage {
                 hFunc(TEvNodeWardenWriteMetadataResult, Handle);
             )
         };
-        Register(new TWriterActor(std::move(path), std::move(record), cookie));
+        Register(new TWriterActor(std::move(request), cookie));
     }
 
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent) {
@@ -204,57 +204,176 @@ namespace NKikimr::NStorage {
         return CalculateFingerprint(config) == config.GetFingerprint();
     }
 
-    bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
-            const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config) {
-        const auto validBallot = [](const auto& b) {
-            const auto& id = b.GetRootId();
-            const auto root = ActorIdFromProto(id);
-            return b.GetRound() && id.IsInitialized() && root && !root.IsService();
-        };
-        const auto order = [](const auto& b) { return std::pair{b.GetRound(), ActorIdFromProto(b.GetRootId())}; };
-        const auto& base = record.GetCommittedStorageConfig();
-        if (!validBallot(ballot) || !base.GetGeneration() || !TDistributedConfigKeeper::CheckFingerprint(base)
-                || !record.GetCommitPendingFingerprint().empty()) {
+    bool CanPersistVotingConfig(const NKikimrBlobStorage::TPDiskMetadataRecord& current,
+            const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool checkpoint) {
+        const auto& base = current.GetCommittedStorageConfig();
+        if (HasConfigBallot(update) || !base.GetGeneration() || !TDistributedConfigKeeper::CheckFingerprint(base)) {
             return false;
         }
-        const auto isSuccessor = [&](const auto& next) {
-            return next.GetGeneration() > base.GetGeneration()
-                && TStorageConfigMeta(next.GetPrevConfig()) == TStorageConfigMeta(base)
-                && TDistributedConfigKeeper::CheckFingerprint(next);
-        };
+        const auto& published = update.GetCommittedStorageConfig();
+        if (checkpoint) {
+            return TStorageConfigMeta(base) == TStorageConfigMeta(published) ||
+                (IsVotingConfig(published) && base.GetGeneration() < published.GetGeneration()
+                    && current.GetProposedStorageConfig().GetGeneration() <= published.GetGeneration()
+                    && base.GetSelfAssemblyUUID() == published.GetSelfAssemblyUUID() && base.GetClusterUUID() == published.GetClusterUUID());
+        }
+        return TStorageConfigMeta(base) == TStorageConfigMeta(published)
+            && (TStorageConfigMeta(update.GetProposedStorageConfig().GetPrevConfig()) == TStorageConfigMeta(base)
+                || TStorageConfigMeta(update.GetProposedStorageConfig()) == TStorageConfigMeta(base));
+    }
+
+    bool IsValidConfigBallot(const NKikimrBlobStorage::TConfigBallot& ballot) {
+        const auto& id = ballot.GetRootId();
+        const auto root = ActorIdFromProto(id);
+        return ballot.GetRound() && id.IsInitialized() && root && !root.IsService();
+    }
+
+    namespace {
+        bool CanAdvanceCheckpoint(const NKikimrBlobStorage::TStorageConfig& next, const NKikimrBlobStorage::TStorageConfig& base) {
+            const auto& parent = next.GetPrevConfig();
+            return !parent.GetFingerprint().empty() && parent.GetGeneration() < next.GetGeneration()
+                && (parent.GetGeneration() > base.GetGeneration() || TStorageConfigMeta(parent) == TStorageConfigMeta(base));
+        }
+
+        bool ConfirmsAcceptedValue(const NKikimrBlobStorage::TStorageConfig& checkpoint,
+                const NKikimrBlobStorage::TStorageConfig& accepted) {
+            const TStorageConfigMeta value(accepted);
+            return value == TStorageConfigMeta(checkpoint) || value == TStorageConfigMeta(checkpoint.GetPrevConfig());
+        }
+    }
+
+    bool IsValidConfigBallotRecord(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        const auto& base = record.GetCommittedStorageConfig();
         const auto& proposed = record.GetProposedStorageConfig();
-        const auto promised = order(record.GetPromisedBallot());
-        const auto requested = order(ballot);
-        if ((record.HasPromisedBallot() && !validBallot(record.GetPromisedBallot())) || requested < promised) {
+        const bool pending = !record.GetCommitPendingFingerprint().empty();
+        if (!base.GetGeneration() || !TDistributedConfigKeeper::CheckFingerprint(base)
+                || (pending && (!record.HasAcceptedBallot() || record.GetCommitPendingFingerprint() != proposed.GetFingerprint()))
+                || (record.HasPromisedBallot() && !IsValidConfigBallot(record.GetPromisedBallot()))) {
             return false;
         }
         if (record.HasAcceptedBallot()) {
-            if (!validBallot(record.GetAcceptedBallot()) || order(record.GetAcceptedBallot()) > promised || !isSuccessor(proposed)) {
-                return false;
-            }
-        } else if (record.HasProposedStorageConfig() && (proposed.GetGeneration() > base.GetGeneration()
-                || !TDistributedConfigKeeper::CheckFingerprint(proposed)
-                || (proposed.GetGeneration() == base.GetGeneration() && proposed.GetFingerprint() != base.GetFingerprint()))) {
+            return IsValidConfigBallot(record.GetAcceptedBallot())
+                && ConfigBallotOrder(record.GetAcceptedBallot()) <= ConfigBallotOrder(record.GetPromisedBallot())
+                && TDistributedConfigKeeper::CheckFingerprint(proposed)
+                && CanAdvanceCheckpoint(proposed, base)
+                && (pending || TStorageConfigMeta(proposed.GetPrevConfig()) == TStorageConfigMeta(base));
+        }
+        return !record.HasProposedStorageConfig() || (proposed.GetGeneration() <= base.GetGeneration()
+            && TDistributedConfigKeeper::CheckFingerprint(proposed)
+            && (proposed.GetGeneration() < base.GetGeneration() || proposed.GetFingerprint() == base.GetFingerprint()));
+    }
+
+    ui64 GetHigherPromisedRound(const NKikimrBlobStorage::TPDiskMetadataRecord& record,
+            const NKikimrBlobStorage::TConfigBallot& ballot) {
+        const auto& promised = record.GetPromisedBallot();
+        return IsValidConfigBallot(promised) && ConfigBallotOrder(promised) > ConfigBallotOrder(ballot) ? promised.GetRound() : 0;
+    }
+
+    bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+            const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config, bool commit,
+            const std::optional<TString>& votingCluster) {
+        const auto& base = record.GetCommittedStorageConfig();
+        if (votingCluster && (!IsVotingConfig(base) || base.GetSelfAssemblyUUID() != *votingCluster || (config
+                && (config->GetSelfAssemblyUUID() != *votingCluster || config->GetClusterUUID() != base.GetClusterUUID())))) {
+            return false;
+        }
+        const auto promised = ConfigBallotOrder(record.GetPromisedBallot());
+        const auto requested = ConfigBallotOrder(ballot);
+        if (!IsValidConfigBallot(ballot) || requested < promised || !IsValidConfigBallotRecord(record)) {
             return false;
         }
         if (!config) {
+            if (commit) {
+                return false;
+            }
             record.MutablePromisedBallot()->CopyFrom(ballot);
             return true;
         }
-        if (requested != promised || !isSuccessor(*config)
-                || (record.HasAcceptedBallot() && requested == order(record.GetAcceptedBallot())
-                    && proposed.GetFingerprint() != config->GetFingerprint())) {
+        if (requested != promised || !TDistributedConfigKeeper::CheckFingerprint(*config)) {
             return false;
         }
+        const auto& accepted = record.GetProposedStorageConfig();
+        const bool sameAccepted = record.HasAcceptedBallot() && TStorageConfigMeta(accepted) == TStorageConfigMeta(*config);
+        const bool pending = !record.GetCommitPendingFingerprint().empty();
+        const bool sameRound = record.HasAcceptedBallot() && requested == ConfigBallotOrder(record.GetAcceptedBallot());
+        if (commit) {
+            if (TStorageConfigMeta(base) == TStorageConfigMeta(*config)) {
+                return true;
+            }
+            if (!sameAccepted) {
+                if (!CanAdvanceCheckpoint(*config, pending ? accepted : base)
+                        || (sameRound && TStorageConfigMeta(config->GetPrevConfig()) == TStorageConfigMeta(accepted.GetPrevConfig()))) {
+                    return false;
+                }
+                record.MutableProposedStorageConfig()->CopyFrom(*config);
+                record.MutableAcceptedBallot()->CopyFrom(ballot);
+            }
+            record.SetCommitPendingFingerprint(config->GetFingerprint());
+            return true;
+        }
+        if (!sameAccepted) {
+            const auto& parent = pending ? accepted : base;
+            if (config->GetGeneration() <= parent.GetGeneration() || TStorageConfigMeta(config->GetPrevConfig()) != TStorageConfigMeta(parent)
+                    || (!pending && sameRound)) {
+                return false;
+            }
+            if (pending) {
+                record.MutableCommittedStorageConfig()->Swap(record.MutableProposedStorageConfig());
+                record.ClearCommitPendingFingerprint();
+            }
+            record.MutableProposedStorageConfig()->CopyFrom(*config);
+        }
         record.MutableAcceptedBallot()->CopyFrom(ballot);
-        record.MutableProposedStorageConfig()->CopyFrom(*config);
+        return true;
+    }
+
+    bool ApplyConfigCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+            const NKikimrBlobStorage::TStorageConfig& config) {
+        const auto& base = record.GetCommittedStorageConfig();
+        if (!record.HasPromisedBallot() || !IsValidConfigBallotRecord(record) || !config.GetGeneration()
+                || base.GetSelfAssemblyUUID() != config.GetSelfAssemblyUUID() || base.GetClusterUUID() != config.GetClusterUUID()
+                || !TDistributedConfigKeeper::CheckFingerprint(config)) {
+            return false;
+        }
+        if (config.GetGeneration() <= base.GetGeneration()) {
+            return config.GetGeneration() < base.GetGeneration() || config.GetFingerprint() == base.GetFingerprint();
+        }
+        if (!CanAdvanceCheckpoint(config, base)) {
+            return false;
+        }
+        if (record.HasAcceptedBallot() && !ConfirmsAcceptedValue(config, record.GetProposedStorageConfig())) {
+            return false;
+        }
+        record.MutableCommittedStorageConfig()->CopyFrom(config);
+        record.ClearAcceptedBallot();
+        record.ClearProposedStorageConfig();
+        record.ClearCommitPendingFingerprint();
+        return true;
+    }
+
+    bool TDistributedConfigKeeper::TPersistQueueItem::CanBeReplacedBy(const TPersistQueueItem& next) const {
+        if (Cookie || next.Cookie || MayConfirmAccept) {
+            return false;
+        }
+        const auto& current = Metadata->GetCommittedStorageConfig();
+        const auto& latest = next.Metadata->GetCommittedStorageConfig();
+        if (latest.GetGeneration() <= current.GetGeneration() && TStorageConfigMeta(current) != TStorageConfigMeta(latest)) {
+            return false;
+        }
+        if (Metadata->HasAcceptedBallot()) {
+            const auto& accepted = Metadata->GetProposedStorageConfig();
+            if (ConfirmsAcceptedValue(current, accepted) && !ConfirmsAcceptedValue(latest, accepted)) {
+                return false;
+            }
+        }
         return true;
     }
 
     void TDistributedConfigKeeper::StartPersistWrite(const TString& path) {
-        auto& item = PersistQ.at(path).front();
+        const auto& item = PersistQ.at(path).front();
         PathsToRetry.erase(path);
-        WriteConfig(path, std::move(item.Metadata), item.Cookie);
+        auto request = std::make_unique<TEvNodeWardenWriteMetadata>(path, item.Metadata, !item.Cookie);
+        WriteConfig(std::move(request), item.Cookie);
     }
 
     ui64 TDistributedConfigKeeper::PersistConfig(TPersistCallback callback, const std::vector<TString>& drives) {
@@ -275,7 +394,7 @@ namespace NKikimr::NStorage {
         for (const TString& path : paths) {
             if (const auto it = MetadataByPath.find(path); it != MetadataByPath.end()) {
                 auto& metadata = it->second;
-                if (HasConfigBallot(metadata)) {
+                if (cookie && HasConfigBallot(metadata)) {
                     continue;
                 }
                 const auto& proposed = metadata.GetProposedStorageConfig();
@@ -285,14 +404,17 @@ namespace NKikimr::NStorage {
                     metadata.ClearCommitPendingFingerprint();
                 }
                 auto& queue = PersistQ[path];
-                if (!cookie && queue.size() > 1 && !queue.back().Cookie) {
-                    // Keep the latest not-started committed save on this side of a proposal barrier.
-                    queue.back().Metadata = metadata;
-                } else {
-                    auto& item = queue.emplace_back();
-                    item.Metadata = metadata;
-                    item.Cookie = cookie;
+                if (cookie && !queue.empty() && queue.front().Retrying) {
+                    continue;
                 }
+                TPersistQueueItem item{.Metadata = std::make_shared<const NKikimrBlobStorage::TPDiskMetadataRecord>(metadata), .Cookie = cookie};
+                const auto pending = PendingAcceptParents.find(path);
+                item.MayConfirmAccept = !cookie && pending != PendingAcceptParents.end()
+                    && metadata.GetCommittedStorageConfig().GetGeneration() > pending->second;
+                while (queue.size() > 1 && queue.back().CanBeReplacedBy(item)) {
+                    queue.pop_back();
+                }
+                queue.push_back(std::move(item));
                 if (operation) {
                     ++operation->RepliesPending;
                 }
@@ -320,16 +442,17 @@ namespace NKikimr::NStorage {
         PersistOperations.erase(it);
 
         for (auto& [path, queue] : PersistQ) {
-            // The front may still physically write, so retain it and fence its late result by cookie.
             const auto firstPending = std::next(queue.begin());
             queue.erase(std::remove_if(firstPending, queue.end(), [cookie](const auto& item) {
                 return item.Cookie == cookie;
             }), queue.end());
 
-            // Removing a proposal barrier may expose two pending committed saves; keep the newer one.
             for (size_t index = 1; index + 1 < queue.size(); ) {
-                if (!queue[index].Cookie && !queue[index + 1].Cookie) {
+                if (queue[index].CanBeReplacedBy(queue[index + 1])) {
                     queue.erase(queue.begin() + index);
+                    if (index > 1) {
+                        --index;
+                    }
                 } else {
                     ++index;
                 }
@@ -345,22 +468,50 @@ namespace NKikimr::NStorage {
         ui32 numOk = 0;
         ui32 numError = 0;
         TDuration passed;
-        for (const auto& [path, status, guid] : ev->Get()->StatusPerPath) {
-            ++(status ? numOk : numError);
+        for (auto& result : ev->Get()->StatusPerPath) {
+            const auto& path = result.Path;
+            ++(result.Ok ? numOk : numError);
             const auto it = PersistQ.find(path);
-            Y_ABORT_UNLESS(it != PersistQ.end() && !it->second.empty());
+            Y_ABORT_UNLESS(it != PersistQ.end());
             auto& queue = it->second;
-            Y_ABORT_UNLESS(queue.front().Cookie == ev->Cookie);
+            Y_ABORT_UNLESS(!queue.empty() && queue.front().Cookie == ev->Cookie);
             passed = Max(passed, TDuration::Seconds(queue.front().Timer.Passed()));
+            const auto& metadata = *queue.front().Metadata;
+            const bool confirmsVote = queue.front().Retrying || queue.front().MayConfirmAccept || (metadata.HasAcceptedBallot() &&
+                ConfirmsAcceptedValue(metadata.GetCommittedStorageConfig(), metadata.GetProposedStorageConfig()));
+            if (!ev->Cookie && !result.Ok && !result.Rejected && (result.CheckpointRetry == ECheckpointRetry::RetryAccepted ||
+                    (result.CheckpointRetry == ECheckpointRetry::Uncertain && confirmsVote))) {
+                queue.front().Retrying = true;
+                std::erase_if(queue, [&](const TPersistQueueItem& item) {
+                    if (!item.Cookie) {
+                        return false;
+                    }
+                    auto& operation = PersistOperations.at(item.Cookie);
+                    Y_ABORT_UNLESS(operation.RepliesPending);
+                    if (!--operation.RepliesPending) {
+                        Send(SelfId(), new TEvPrivate::TEvStorageConfigStored, 0, item.Cookie);
+                    }
+                    return true;
+                });
+                PathsToRetry.insert(path);
+                continue;
+            }
             queue.pop_front();
             if (!queue.empty()) {
                 StartPersistWrite(path);
             } else {
                 PersistQ.erase(it);
-                if (status) {
+                if (result.Ok || (!ev->Cookie && (result.Rejected || result.CheckpointRetry == ECheckpointRetry::Superseded))) {
                     PathsToRetry.erase(path);
                 } else {
                     PathsToRetry.insert(path);
+                }
+                if (result.Ok && result.Checkpoint) {
+                    auto disk = MetadataByPath.find(path);
+                    if (disk != MetadataByPath.end() && TStorageConfigMeta(disk->second.GetCommittedStorageConfig())
+                            == TStorageConfigMeta(result.Checkpoint->GetCommittedStorageConfig())) {
+                        disk->second = std::move(*result.Checkpoint);
+                    }
                 }
             }
         }
@@ -398,7 +549,17 @@ namespace NKikimr::NStorage {
 
     void TDistributedConfigKeeper::HandleRetryPersistConfig() {
         PersistRetryScheduled = false;
-        PersistConfig({}, {PathsToRetry.begin(), PathsToRetry.end()});
+        std::vector<TString> drives;
+        for (const TString& path : std::exchange(PathsToRetry, {})) {
+            if (PersistQ.contains(path)) {
+                StartPersistWrite(path);
+            } else {
+                drives.push_back(path);
+            }
+        }
+        if (!drives.empty()) {
+            PersistConfig({}, drives);
+        }
     }
 
     void TDistributedConfigKeeper::Handle(TEvPrivate::TEvStorageConfigLoaded::TPtr ev) {
@@ -408,6 +569,15 @@ namespace NKikimr::NStorage {
             {"marker", "NWDC32"},
             {"cookie", ev->Cookie},
             {"numItemsRead", msg.MetadataPerPath.size()});
+
+        // the node refuses the beats of the roots of the configs older than the ones found before it reports them, and
+        // even when the records of the drives get dropped at start (see distconf_lease.cpp)
+        for (const auto& item : msg.MetadataPerPath) {
+            const auto& m = std::get<1>(item);
+            LoadedConfigGeneration = Max(LoadedConfigGeneration, m.GetCommittedStorageConfig().GetGeneration(),
+                m.GetProposedStorageConfig().GetGeneration());
+        }
+
         if (ev->Cookie) {
             if (const auto it = ScatterTasks.find(ev->Cookie); it != ScatterTasks.end()
                     && !it->second.LocalContributionExpired) {

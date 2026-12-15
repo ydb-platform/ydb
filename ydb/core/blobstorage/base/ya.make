@@ -8,6 +8,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/protos
     ydb/library/actors/util
+    ydb/library/protobuf_printer
 )
 
 SRCS(

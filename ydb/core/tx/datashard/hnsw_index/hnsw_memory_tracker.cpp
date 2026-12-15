@@ -80,6 +80,18 @@ namespace NKikimr::NDataShard {
 
     bool THnswCacheMemoryTracker::TryAcquire(ui64 bytes, ui64 owner, bool requestOnFailure) {
         std::lock_guard guard(Mutex);
+        return TryAcquireLocked(bytes, owner, requestOnFailure);
+    }
+
+    bool THnswCacheMemoryTracker::TryAcquireOptional(ui64 bytes, ui64 owner) {
+        std::lock_guard guard(Mutex);
+        if (Used > Limit || bytes > Limit - Used || GetAdmissionDeficit(Limit - Used - bytes, owner)) {
+            return false;
+        }
+        return TryAcquireLocked(bytes, owner, false);
+    }
+
+    bool THnswCacheMemoryTracker::TryAcquireLocked(ui64 bytes, ui64 owner, bool requestOnFailure) {
         if (const auto* account = Accounts.FindPtr(owner); account && account->Retiring) {
             return false;
         }

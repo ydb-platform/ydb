@@ -1,6 +1,7 @@
 #include "distconf_invoke.h"
 #include "distconf_selfheal.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/nodestate.h>
 #include <ydb/core/config/validation/validators.h>
@@ -17,12 +18,32 @@ namespace NKikimr::NStorage {
         bool result = true;
         std::unordered_set<ui32> usedNodes;
 
+        const bool enableRingIndexSelection = AppData()->FeatureFlags.GetEnableStateStorageSelfHealRingIndexSelection();
+        const auto setSelectionPolicy = [&](const auto& current, auto& recommended) {
+            // Disabling automatic adoption must preserve the policy of already migrated piles.
+            std::unordered_set<ui32> migratedPiles;
+            for (const auto& group : current.GetRingGroups()) {
+                if (group.GetUseRingIndexForNodeSelection()) {
+                    migratedPiles.insert(group.GetBridgePileId());
+                }
+            }
+            for (auto& group : *recommended.MutableRingGroups()) {
+                if (enableRingIndexSelection || current.GetRing().GetUseRingIndexForNodeSelection()
+                        || migratedPiles.contains(group.GetBridgePileId())) {
+                    group.SetUseRingIndexForNodeSelection(true);
+                }
+            }
+        };
+
 #define GENERATE_CONFIG(NAME) \
     { \
         const auto& allowedNodes = selfManagement.Get##NAME##SelfHealAllowedNodes(); \
         const std::unordered_set<ui32> nodesToUse(allowedNodes.begin(), allowedNodes.end()); \
         const bool automaticManagement = selfManagement.GetAutomatic##NAME##Management(); \
         result &= Self->GenerateStateStorageConfig(currentConfig->Mutable##NAME##Config(), config, usedNodes, nodesToUse, &config.Get##NAME##Config(), automaticManagement, overrideReplicasInRingCount, overrideRingsCount, replicasSpecificVolume); \
+        if (automaticManagement) { \
+            setSelectionPolicy(config.Get##NAME##Config(), *currentConfig->Mutable##NAME##Config()); \
+        } \
         if (pileupReplicas) { \
             usedNodes.clear(); \
         } \
@@ -128,14 +149,16 @@ namespace NKikimr::NStorage {
         // A regular Sentinel push also satisfies the current root's refresh.
         Self->CancelStateStorageSelfHealRefresh();
         Self->SelfHealNodesState.clear();
-        for (auto node : cmd.GetNodesState()) {
+        for (const auto& node : cmd.GetNodesState()) {
             Self->SelfHealNodesState[node.GetNodeId()] = node.GetState();
         }
-        if (cmd.GetEnableSelfHealStateStorage()) {
-            SelfHealStateStorage(cmd.GetWaitForConfigStep(), true, cmd.GetPileupReplicas(), cmd.GetOverrideReplicasInRingCount(), cmd.GetOverrideRingsCount(), cmd.GetReplicasSpecificVolume());
-        } else {
-            Finish(TResult::OK, std::nullopt);
+        if (!cmd.GetEnableSelfHealStateStorage()) {
+            return Finish(TResult::OK, std::nullopt);
         }
+        if (Self->UsesConfigBallot(*Self->StorageConfig) && !Self->HasPreparedBallot()) {
+            return PrepareConfigBallot();
+        }
+        SelfHealStateStorage(cmd.GetWaitForConfigStep(), true, cmd.GetPileupReplicas(), cmd.GetOverrideReplicasInRingCount(), cmd.GetOverrideRingsCount(), cmd.GetReplicasSpecificVolume());
     }
 
     void TInvokeRequestHandlerActor::SelfHealStateStorage(const TQuery::TSelfHealStateStorage& cmd) {
@@ -229,7 +252,7 @@ namespace NKikimr::NStorage {
             for (ui32 ringGroupIdx : xrange(oldSSInfo->RingGroups.size())) {
                 auto& oldRg = oldSSInfo->RingGroups[ringGroupIdx];
                 auto& newRg = newSSInfo->RingGroups[ringGroupIdx];
-                if (oldRg.NToSelect != newRg.NToSelect || oldRg.Rings.size() != newRg.Rings.size()) {
+                if (!oldRg.SameSelectionParameters(newRg)) {
                     return ReconfigType::FULL;
                 }
                 for (ui32 j : xrange(oldRg.Rings.size())) {

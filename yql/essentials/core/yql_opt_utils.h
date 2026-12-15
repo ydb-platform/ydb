@@ -136,6 +136,9 @@ template <bool Bool>
 TExprNode::TPtr MakeBool(TPositionHandle position, TExprContext& ctx);
 TExprNode::TPtr MakePgBool(TPositionHandle position, bool value, TExprContext& ctx);
 TExprNode::TPtr MakeIdentityLambda(TPositionHandle position, TExprContext& ctx);
+TExprNode::TPtr MakeFirstRowFlatMap(const TExprNode::TPtr& handler, TExprContext& ctx);
+TExprNode::TPtr MakeSingleGroupChopper(const TExprNode::TPtr& handler, TExprContext& ctx);
+TExprNode::TPtr MakeNonEmptyLMapHandler(const TExprNode::TPtr& handler, TExprContext& ctx);
 TExprNode::TPtr ExpandTraitsDefaultLambda(const TExprNode& lambda, TExprNode::TPtr finishType, TExprContext& ctx);
 
 constexpr std::initializer_list<std::string_view> SkippableCallables = {
@@ -195,6 +198,7 @@ bool HasDependsOn(const TExprNode::TPtr& node, const TExprNode::TPtr& arg);
 TExprNode::TPtr KeepSortedConstraint(TExprNode::TPtr node, const TSortedConstraintNode* sorted, const TTypeAnnotationNode* rowType, TExprContext& ctx);
 TExprNode::TPtr MakeSortByConstraint(TExprNode::TPtr node, const TSortedConstraintNode* sorted, const TTypeAnnotationNode* rowType, TExprContext& ctx);
 TExprNode::TPtr KeepConstraints(TExprNode::TPtr node, const TExprNode& src, TExprContext& ctx);
+TExprNode::TPtr PreserveConstraints(TExprNode::TPtr result, const TExprNode& source, TExprContext& ctx);
 TExprNode::TPtr KeepUniqueDistinct(TExprNode::TPtr node, const TExprNode& src, TExprContext& ctx);
 bool HasMissingWorlds(const TExprNode::TPtr& node, const TExprNode& src, const TTypeAnnotationContext& types);
 TExprNode::TPtr KeepWorld(TExprNode::TPtr node, const TExprNode& src, TExprContext& ctx, const TTypeAnnotationContext& types);

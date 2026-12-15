@@ -7,6 +7,7 @@
 
 #include <util/stream/null.h>
 
+#include <algorithm>
 #include <tuple>
 
 // change to Cerr if you want logging
@@ -559,31 +560,39 @@ namespace NKikimr {
             }
         };
 
+        template <class TKey, class TMemRec, class TIterator>
+        auto ScanFrom(TIterator& it) {
+            TVersionMerger<TKey, TMemRec> merger;
+            while (it.Valid()) {
+                it.PutToMergerAndAdvance(&merger);
+            }
+            return merger.Versions;
+        }
+
         template <bool Forward, class TKey, class TMemRec>
         auto Scan(const THullCtxPtr& hullCtx, const TFreshDataSnapshot<TKey, TMemRec>& snap, const TKey& seek) {
             using TSnapshot = TFreshDataSnapshot<TKey, TMemRec>;
             using TIterator = std::conditional_t<Forward, typename TSnapshot::TForwardIterator,
                 typename TSnapshot::TBackwardIterator>;
-            TVersionMerger<TKey, TMemRec> merger;
             TIterator it(hullCtx, &snap);
             it.Seek(seek);
-            while (it.Valid()) {
-                it.PutToMerger(&merger);
-                if constexpr (Forward) {
-                    it.Next();
-                } else {
-                    it.Prev();
-                }
-            }
-            return merger.Versions;
+            return ScanFrom<TKey, TMemRec>(it);
         }
 
         struct TLogoBlobFreshFixture {
             TTestContexts Contexts;
             THullCtxPtr HullCtx = Contexts.GetHullCtx();
             NMonitoring::TDynamicCounters::TCounterPtr IndexBytes = HullCtx->VCtx->FreshIndex.GetCounter();
-            TFreshData<TKeyLogoBlob, TMemRecLogoBlob> Fresh{Contexts.GetLevelIndexSettings(),
-                CreateDefaultTimeProvider(), Arena};
+            TFreshData<TKeyLogoBlob, TMemRecLogoBlob> Fresh;
+
+            const TLevelIndexSettings& ConfigureFresh(bool enableBTree) {
+                HullCtx->VCfg->UseFreshLogoBlobBTree = enableBTree;
+                return Contexts.GetLevelIndexSettings();
+            }
+
+            explicit TLogoBlobFreshFixture(bool enableBTree)
+                : Fresh(ConfigureFresh(enableBTree), CreateDefaultTimeProvider(), Arena)
+            {}
 
             i64 RetireFresh() {
                 UNIT_ASSERT(Fresh.NeedsCompaction(0, true));
@@ -595,23 +604,34 @@ namespace NKikimr {
             }
         };
 
-        struct TInlineReader {
+        struct TLogoBlobDataMerger {
+            using TPayload = std::tuple<TKeyLogoBlob, ui64, TString>;
             TBlobStorageGroupType GroupType;
-            TString Bytes;
+            TVector<TPayload> Payloads;
 
             static constexpr bool HaveToMergeData() { return true; }
 
             void AddFromFresh(const TMemRecLogoBlob& rec, const TRope* data, const TKeyLogoBlob& key, ui64 lsn) {
-                UNIT_ASSERT(data);
-                UNIT_ASSERT_VALUES_EQUAL(lsn, 1);
-                const TDiskBlob blob(data, rec.GetLocalParts(GroupType), GroupType, key.LogoBlobID());
-                TRope holder;
-                Bytes = blob.GetPart(0, &holder).ConvertToString();
+                if (rec.GetType() == TBlobType::MemBlob) {
+                    UNIT_ASSERT(data);
+                    const TDiskBlob blob(data, rec.GetLocalParts(GroupType), GroupType, key.LogoBlobID());
+                    TRope holder;
+                    Payloads.emplace_back(key, lsn, blob.GetPart(0, &holder).ConvertToString());
+                } else {
+                    UNIT_ASSERT(!data);
+                    Payloads.emplace_back(key, lsn, TString());
+                }
             }
         };
 
-        Y_UNIT_TEST(LogoBlobVisibilityAndReclamation) {
-            TLogoBlobFreshFixture env;
+        void CheckLogoBlobVisibilityAndReclamation(bool enableBTree) {
+            TLogoBlobFreshFixture env(enableBTree);
+            const auto checkBackend = [&] {
+                TStringStream html;
+                env.Fresh.OutputHtml(html);
+                UNIT_ASSERT_STRING_CONTAINS(html.Str(), enableBTree ? "B+ tree" : "SkipList");
+            };
+            checkBackend();
             const auto& groupType = env.HullCtx->VCtx->Top->GType;
             const auto dataBytes = env.HullCtx->VCtx->FreshData.GetCounter();
             const i64 dataBaseline = dataBytes->Val();
@@ -625,8 +645,8 @@ namespace NKikimr {
             const TKeyLogoBlob prefixGap(TLogoBlobID(15, 1, 1, 0, 4096, 0));
             const auto localPart = NMatrix::TVectorType::MakeOneHot(0, groupType.TotalPartCount());
             const TIngress firstIngress = TIngress().ReplaceLocal(groupType, localPart);
-            TIngress secondIngress = firstIngress;
-            secondIngress.SetKeep(TIngress::IngressMode(groupType), CollectModeKeep);
+            TIngress keepIngress;
+            keepIngress.SetKeep(TIngress::IngressMode(groupType), CollectModeKeep);
             const ui32 partSize = groupType.PartSize(TLogoBlobID(first, 1));
             const TString original(partSize, 'a');
             env.Fresh.PutLogoBlobWithData(1, firstKey, 1, firstIngress, TRope(original), std::nullopt);
@@ -640,11 +660,13 @@ namespace NKikimr {
             hugeRec.SetHugeBlob(hugeLocation);
             env.Fresh.Put(fillerCount + 2, hugeKey, hugeRec);
             auto a = env.Fresh.GetSnapshot(EFreshSnapshot::Index);
-            auto data = env.Fresh.GetSnapshot();
+            auto firstData = env.Fresh.GetSnapshot();
 
             const ui64 secondLsn = fillerCount + 3;
-            env.Fresh.PutLogoBlobWithData(secondLsn, firstKey, 1, secondIngress, TRope(TString(partSize, 'b')), std::nullopt);
+            const TMemRecLogoBlob keepRec(keepIngress);
+            env.Fresh.Put(secondLsn, firstKey, keepRec);
             auto b = env.Fresh.GetSnapshot(EFreshSnapshot::Index);
+            auto secondData = env.Fresh.GetSnapshot();
             auto bCopy = b;
             b.Destroy();
             b = std::move(bCopy);
@@ -656,6 +678,10 @@ namespace NKikimr {
             UNIT_ASSERT_EQUAL(std::get<0>(newerRecords.front()), laterKey);
             UNIT_ASSERT_VALUES_EQUAL(std::get<1>(newerRecords.front()), secondLsn + 1);
             newer.Destroy();
+            for (ui32 i = 0; i < 128; ++i) {
+                const TKeyLogoBlob key(TLogoBlobID(30 + i % 4, 1, 1 + i / 4, 0, 1, 0));
+                env.Fresh.Put(secondLsn + 2 + i, key, TMemRecLogoBlob());
+            }
 
             const auto scanBoth = [&](const auto& snap) {
                 return std::pair{Scan<true>(env.HullCtx, snap, firstKey), Scan<false>(env.HullCtx, snap, TKeyLogoBlob::Inf())};
@@ -666,9 +692,7 @@ namespace NKikimr {
             const ui32 storedSize = partSize + TDiskBlob::GetBlobHeaderSize(env.HullCtx->VCfg->BlobHeaderMode);
             inlineRec.SetMemBlob(0, storedSize);
             const auto firstVersion = std::tuple(firstKey, ui64(1), Describe(inlineRec));
-            TMemRecLogoBlob secondRec(secondIngress);
-            secondRec.SetMemBlob(0, storedSize);
-            const auto secondVersion = std::tuple(firstKey, secondLsn, Describe(secondRec));
+            const auto secondVersion = std::tuple(firstKey, secondLsn, Describe(keepRec));
             const auto hugeVersion = std::tuple(hugeKey, ui64(fillerCount + 2), Describe(hugeRec));
             UNIT_ASSERT_VALUES_EQUAL(beforeA.first.size(), fillerCount + 2);
             UNIT_ASSERT_VALUES_EQUAL(beforeB.first.size(), fillerCount + 3);
@@ -682,39 +706,62 @@ namespace NKikimr {
 
             UNIT_ASSERT(env.Fresh.NeedsCompaction(0, true));
             auto old = env.Fresh.FindSegmentForCompaction();
+            TSet<TDiskPart> hugeBlobs;
+            old->GetHugeBlobs(hugeBlobs);
+            UNIT_ASSERT_EQUAL(hugeBlobs, (TSet<TDiskPart>{hugeLocation}));
+            hugeBlobs.clear();
+            env.Fresh.ForEachHugeBlob([&](const TDiskPart& part) { hugeBlobs.insert(part); });
+            UNIT_ASSERT_EQUAL(hugeBlobs, (TSet<TDiskPart>{hugeLocation}));
+            TSet<TChunkIdx> ownedChunks;
+            env.Fresh.GetOwnedChunks(ownedChunks);
+            UNIT_ASSERT_EQUAL(ownedChunks, (TSet<TChunkIdx>{hugeLocation.ChunkIdx}));
             env.Fresh.CompactionSstCreated(std::move(old));
             UNIT_ASSERT_VALUES_EQUAL(env.Fresh.GetFirstLsnToKeep(), 1);
             env.Fresh.CompactionFinished();
             UNIT_ASSERT_VALUES_EQUAL(env.Fresh.GetFirstLsnToKeep(), Max<ui64>());
             UNIT_ASSERT(!env.Fresh.CompactionInProgress());
+            checkBackend();
 
             const i64 retainedData = dataBytes->Val() - dataBaseline;
-            const i64 skipListBytes = env.IndexBytes->Val() - indexBaseline;
-            UNIT_ASSERT_VALUES_EQUAL(retainedData, partSize * 3);
-            {
-                TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator reader(env.HullCtx, &data);
+            const i64 liveIndexBytes = env.IndexBytes->Val() - indexBaseline;
+            UNIT_ASSERT_VALUES_EQUAL(retainedData, partSize * 2);
+            using TSnapshot = TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>;
+            const auto readFirstKey = [&](auto& reader) {
                 reader.Seek(firstKey);
-                TInlineReader payload{groupType, {}};
-                reader.PutToMerger(&payload);
-                UNIT_ASSERT_VALUES_EQUAL(payload.Bytes, original);
+                UNIT_ASSERT(reader.Valid());
+                TLogoBlobDataMerger merger{groupType, {}};
+                reader.PutToMergerAndAdvance(&merger);
+                return merger.Payloads;
+            };
+            const TVector<TLogoBlobDataMerger::TPayload> firstPayload{std::tuple(firstKey, ui64(1), original)};
+            auto bothPayloads = firstPayload;
+            bothPayloads.emplace_back(firstKey, secondLsn, TString());
+            for (const auto* snapshot : {&firstData, &secondData}) {
+                const auto& expected = snapshot == &firstData ? firstPayload : bothPayloads;
+                TSnapshot::TForwardIterator forward(env.HullCtx, snapshot);
+                TSnapshot::TBackwardIterator backward(env.HullCtx, snapshot);
+                UNIT_ASSERT_EQUAL(readFirstKey(forward), expected);
+                UNIT_ASSERT_EQUAL(readFirstKey(backward), expected);
             }
 
             i64 overlapIndexBytes;
             {
-                TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator pinned(env.HullCtx, &a);
+                TSnapshot::TForwardIterator pinned(env.HullCtx, &a);
                 pinned.Seek(TKeyLogoBlob::First());
                 auto pinnedCopy = pinned;
-                data.Destroy();
+                firstData.Destroy();
+                UNIT_ASSERT_VALUES_EQUAL(dataBytes->Val() - dataBaseline, retainedData);
+                secondData.Destroy();
                 overlapIndexBytes = env.IndexBytes->Val() - indexBaseline;
                 UNIT_ASSERT_VALUES_EQUAL(dataBytes->Val(), dataBaseline);
                 const auto packedA = scanBoth(a);
                 UNIT_ASSERT_EQUAL(packedA, beforeA);
                 UNIT_ASSERT_EQUAL(scanBoth(b), beforeB);
 
-                // Reuse a cached skiplist position for an inline record after the ropes are gone.
+                // Reuse a cached position for an inline record after the ropes are gone.
                 pinnedCopy.Seek(firstKey);
                 TVersionMerger<TKeyLogoBlob, TMemRecLogoBlob> cached;
-                pinnedCopy.PutToMerger(&cached);
+                pinnedCopy.PutToMergerAndAdvance(&cached);
                 UNIT_ASSERT_VALUES_EQUAL(cached.Versions.size(), 1);
                 UNIT_ASSERT_EQUAL(cached.Versions.front(), packedA.first.front());
                 const auto packed = Scan<true>(env.HullCtx, a, prefixGap);
@@ -726,20 +773,186 @@ namespace NKikimr {
             }
 
             const i64 packedBytes = env.IndexBytes->Val() - indexBaseline;
-            UNIT_ASSERT_VALUES_EQUAL(overlapIndexBytes, skipListBytes + packedBytes);
-            UNIT_ASSERT(packedBytes < skipListBytes);
+            UNIT_ASSERT_VALUES_EQUAL(overlapIndexBytes, liveIndexBytes + packedBytes);
+            UNIT_ASSERT_LT(packedBytes, liveIndexBytes);
             UNIT_ASSERT_EQUAL(scanBoth(b), beforeB);
             Cerr << "Retired fresh bytes with shared prefixes (" << fillerCount + 3 << " versions, 2 runs)"
-                << " before conversion " << skipListBytes + retainedData
+                << " before conversion " << liveIndexBytes + retainedData
                 << ", overlapping indexes " << overlapIndexBytes << ", packed " << packedBytes << Endl;
             a.Destroy();
             b.Destroy();
             UNIT_ASSERT_VALUES_EQUAL(env.IndexBytes->Val(), indexBaseline);
         }
 
+        Y_UNIT_TEST(ExactLookupStopsAtInvisibleTail) {
+            using TData = TFreshIndexAndData<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TSnap = TFreshIndexAndDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>;
+            auto key = [](ui32 step) { return TKeyLogoBlob(TLogoBlobID(10, 1, step, 0, 1, 0)); };
+            for (bool btree : {false, true}) {
+                TTestContexts ctx;
+                const auto hull = ctx.GetHullCtx();
+                hull->VCfg->UseFreshLogoBlobBTree = btree;
+                auto data = MakeIntrusive<TData>(hull, Arena);
+                data->Put(1, key(1), TMemRecLogoBlob());
+                data->Put(2, key(1), TMemRecLogoBlob());
+                TSnap snap(data, EFreshSnapshot::Data);
+                for (ui32 i = 2; i < 2048; ++i) {
+                    data->Put(i + 1, key(i), TMemRecLogoBlob());
+                }
+
+                TSnap::TForwardIterator raw(hull, &snap);
+                for (size_t hit = 0; hit < 2; ++hit) {
+                    TVersionMerger<TKeyLogoBlob, TMemRecLogoBlob> merger;
+                    UNIT_ASSERT(raw.PutExactToMerger(key(1), &merger));
+                    UNIT_ASSERT_VALUES_EQUAL(merger.Versions.size(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(std::get<1>(merger.Versions[0]), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(std::get<1>(merger.Versions[1]), 2);
+                    UNIT_ASSERT(raw.Valid() && raw.GetCurKey() == key(2));
+                    UNIT_ASSERT(!raw.PutExactToMerger(key(2), &merger));
+                    UNIT_ASSERT_VALUES_EQUAL(merger.Versions.size(), 2);
+                }
+            }
+        }
+
+        Y_UNIT_TEST(LogoBlobVisibilityAndReclamation) {
+            CheckLogoBlobVisibilityAndReclamation(false);
+        }
+
+        Y_UNIT_TEST(LogoBlobVisibilityAndReclamationBTree) {
+            CheckLogoBlobVisibilityAndReclamation(true);
+        }
+
+        void CheckLogoBlobCursorsAcrossWrites(bool enableBTree) {
+            using TSnapshot = TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TVersion = TVersionMerger<TKeyLogoBlob, TMemRecLogoBlob>::TVersion;
+            TLogoBlobFreshFixture env(enableBTree);
+            const auto groupType = env.HullCtx->VCtx->Top->GType;
+            const auto makeKey = [](ui32 stream, ui32 step, ui32 cookie = 0) {
+                return TKeyLogoBlob(TLogoBlobID(100 + stream / 4, 1, step, stream % 4, 1, cookie));
+            };
+            const auto pivot = makeKey(3, 31);
+            const auto gap = makeKey(3, 30);
+            TIngress keep;
+            keep.SetKeep(TIngress::IngressMode(groupType), CollectModeKeep);
+            const TMemRecLogoBlob keepRec(keep);
+            const TMemRecLogoBlob memRec;
+            TVector<TVersion> records;
+            ui64 lsn = 0;
+            const auto put = [&](const TKeyLogoBlob& key, const TMemRecLogoBlob& rec) {
+                env.Fresh.Put(++lsn, key, rec);
+                records.emplace_back(key, lsn, Describe(rec));
+            };
+            const auto expected = [&](bool forward, const TKeyLogoBlob& seek, ui64 cutoff) {
+                TVector<TVersion> result;
+                for (const auto& record : records) {
+                    const auto& key = std::get<0>(record);
+                    if (std::get<1>(record) <= cutoff && (forward ? seek <= key : key <= seek)) {
+                        result.push_back(record);
+                    }
+                }
+                std::sort(result.begin(), result.end(), [forward](const TVersion& a, const TVersion& b) {
+                    const auto& left = std::get<0>(a);
+                    const auto& right = std::get<0>(b);
+                    if (left == right) {
+                        return std::get<1>(a) < std::get<1>(b);
+                    }
+                    return forward ? left < right : right < left;
+                });
+                return result;
+            };
+
+            constexpr ui32 streams = 8;
+            for (ui32 step = 1; step <= 63; step += 2) {
+                for (ui32 stream = 0; stream < streams; ++stream) {
+                    put(makeKey(stream, step), memRec);
+                }
+            }
+            put(makeKey(3, 31, 1), keepRec);
+            // These versions span multiple leaves between neighboring blob IDs.
+            for (ui32 i = 0; i < 64; ++i) {
+                put(pivot, keepRec);
+            }
+            env.Fresh.Put(lsn, pivot, memRec);
+            auto snap = env.Fresh.GetSnapshot(EFreshSnapshot::Index);
+            const ui64 cutoff = lsn;
+            std::optional<TSnapshot::TForwardIterator> forward(std::in_place, env.HullCtx, &snap);
+            std::optional<TSnapshot::TBackwardIterator> backward(std::in_place, env.HullCtx, &snap);
+            forward->Seek(gap);
+            backward->Seek(pivot);
+            UNIT_ASSERT_EQUAL(forward->GetCurKey(), pivot);
+            UNIT_ASSERT_EQUAL(backward->GetCurKey(), pivot);
+            auto forwardCopy = *forward;
+            auto backwardCopy = *backward;
+
+            put(gap, memRec);
+            put(pivot, memRec);
+            forward->Seek(makeKey(7, 63));
+            backward->Prev();
+            forward.reset();
+            backward.reset();
+            for (ui32 step = 65; step <= 511; step += 2) {
+                for (ui32 stream = 0; stream < streams; ++stream) {
+                    put(makeKey(stream, step), memRec);
+                }
+            }
+            put(makeKey(0, 2), keepRec);
+
+            auto forwardCached = forwardCopy;
+            const auto forwardVersions = ScanFrom<TKeyLogoBlob, TMemRecLogoBlob>(forwardCopy);
+            const auto backwardVersions = ScanFrom<TKeyLogoBlob, TMemRecLogoBlob>(backwardCopy);
+            UNIT_ASSERT_EQUAL(forwardVersions, expected(true, gap, cutoff));
+            UNIT_ASSERT_EQUAL(backwardVersions, expected(false, pivot, cutoff));
+            forwardCached.Seek(pivot);
+            const auto cachedVersions = ScanFrom<TKeyLogoBlob, TMemRecLogoBlob>(forwardCached);
+            UNIT_ASSERT_EQUAL(cachedVersions, forwardVersions);
+            UNIT_ASSERT_EQUAL(Scan<false>(env.HullCtx, snap, gap), expected(false, gap, cutoff));
+            UNIT_ASSERT(Scan<false>(env.HullCtx, snap, TKeyLogoBlob::First()).empty());
+            UNIT_ASSERT(Scan<true>(env.HullCtx, snap, TKeyLogoBlob::Inf()).empty());
+
+            auto latest = env.Fresh.GetSnapshot(EFreshSnapshot::Index);
+            UNIT_ASSERT_EQUAL(Scan<true>(env.HullCtx, latest, TKeyLogoBlob::First()),
+                expected(true, TKeyLogoBlob::First(), lsn));
+            UNIT_ASSERT_EQUAL(Scan<false>(env.HullCtx, latest, TKeyLogoBlob::Inf()),
+                expected(false, TKeyLogoBlob::Inf(), lsn));
+        }
+
+        Y_UNIT_TEST(LogoBlobCursorsAcrossWrites) {
+            CheckLogoBlobCursorsAcrossWrites(false);
+            CheckLogoBlobCursorsAcrossWrites(true);
+        }
+
+        Y_UNIT_TEST(LogoBlobExactDuplicate) {
+            using TIndex = TFreshIndex<TKeyLogoBlob, TMemRecLogoBlob>;
+            TTestContexts contexts;
+            const auto vctx = contexts.GetVCtx();
+            const TKeyLogoBlob key(TLogoBlobID(1, 1, 1, 0, 1, 0));
+            const TMemRecLogoBlob original;
+            TIngress keep;
+            keep.SetKeep(TIngress::IngressMode(vctx->Top->GType), CollectModeKeep);
+            const TMemRecLogoBlob updated(keep);
+            for (const bool enableBTree : {false, true}) {
+                TIndex index(vctx, enableBTree);
+                UNIT_ASSERT(index.Insert(TIndex::TIdxKey(1, key, original)));
+                UNIT_ASSERT(!index.Insert(TIndex::TIdxKey(1, key, updated)));
+                UNIT_ASSERT(index.Insert(TIndex::TIdxKey(2, key, updated)));
+                TIndex::TIterator(&index).Visit([&](auto& cursor) {
+                    cursor.Seek(key);
+                    UNIT_ASSERT(cursor.Valid());
+                    UNIT_ASSERT_VALUES_EQUAL(cursor.GetLsn(), 1);
+                    UNIT_ASSERT_EQUAL(Describe(cursor.GetMemRec()), Describe(original));
+                    cursor.Next();
+                    UNIT_ASSERT(cursor.Valid());
+                    UNIT_ASSERT_VALUES_EQUAL(cursor.GetLsn(), 2);
+                    UNIT_ASSERT_EQUAL(Describe(cursor.GetMemRec()), Describe(updated));
+                    cursor.Next();
+                    UNIT_ASSERT(!cursor.Valid());
+                });
+            }
+        }
+
         Y_UNIT_TEST(PackedBytesExcludePostCutoffTail) {
-            auto packedBytes = [](ui32 tail) {
-                TLogoBlobFreshFixture env;
+            auto packedBytes = [](bool enableBTree, ui32 tail) {
+                TLogoBlobFreshFixture env(enableBTree);
                 const i64 indexBaseline = env.IndexBytes->Val();
 
                 for (ui32 i = 1; i <= 32; ++i) {
@@ -757,14 +970,16 @@ namespace NKikimr {
                 UNIT_ASSERT_LT(env.RetireFresh(), 0);
                 return env.IndexBytes->Val() - indexBaseline;
             };
-            const i64 withoutTail = packedBytes(0);
-            UNIT_ASSERT_GT(withoutTail, 0);
-            UNIT_ASSERT_VALUES_EQUAL(packedBytes(2048), withoutTail);
+            for (const bool enableBTree : {false, true}) {
+                const i64 withoutTail = packedBytes(enableBTree, 0);
+                UNIT_ASSERT_GT(withoutTail, 0);
+                UNIT_ASSERT_VALUES_EQUAL(packedBytes(enableBTree, 2048), withoutTail);
+            }
         }
 
-        Y_UNIT_TEST(PackingBudgetCoversPinnedSkipList) {
+        void CheckPackingBudgetCoversPinnedIndex(bool enableBTree) {
             using NFreshSegment::TIndexPackingReservation;
-            TLogoBlobFreshFixture env;
+            TLogoBlobFreshFixture env(enableBTree);
             const TKeyLogoBlob key(TLogoBlobID(1, 1, 1, 0, 1, 0));
             const TMemRecLogoBlob memRec;
 
@@ -801,9 +1016,14 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(Scan<true>(env.HullCtx, both, key).size(), 2);
         }
 
+        Y_UNIT_TEST(PackingBudgetCoversPinnedIndex) {
+            CheckPackingBudgetCoversPinnedIndex(false);
+            CheckPackingBudgetCoversPinnedIndex(true);
+        }
+
         Y_UNIT_TEST(PackingScanLimitIncludesPostCutoffNodes) {
-            auto retire = [](size_t nodes) {
-                TLogoBlobFreshFixture env;
+            auto retire = [](bool enableBTree, size_t nodes) {
+                TLogoBlobFreshFixture env(enableBTree);
                 const TKeyLogoBlob key(TLogoBlobID(1, 1, 1, 0, 1, 0));
                 const TMemRecLogoBlob memRec;
                 env.Fresh.Put(1, key, memRec);
@@ -818,17 +1038,20 @@ namespace NKikimr {
                 UNIT_ASSERT_EQUAL(visible.front(), std::tuple(key, ui64(1), Describe(memRec)));
                 return delta;
             };
-            UNIT_ASSERT_LT(retire(NFreshSegment::MaxIndexPackingNodes), 0);
-            UNIT_ASSERT_VALUES_EQUAL(retire(NFreshSegment::MaxIndexPackingNodes + 1), 0);
+            for (const bool enableBTree : {false, true}) {
+                UNIT_ASSERT_LT(retire(enableBTree, NFreshSegment::MaxIndexPackingNodes), 0);
+                UNIT_ASSERT_VALUES_EQUAL(retire(enableBTree, NFreshSegment::MaxIndexPackingNodes + 1), 0);
+            }
         }
 
-        Y_UNIT_TEST(PinnedLookupDoesNotPackRetiredIndex) {
-            TLogoBlobFreshFixture env;
+        void CheckPinnedLookupDoesNotPackRetiredIndex(bool enableBTree) {
+            TLogoBlobFreshFixture env(enableBTree);
             const i64 indexBaseline = env.IndexBytes->Val();
 
             const TKeyLogoBlob firstKey(TLogoBlobID(1, 1, 1, 0, 1, 0));
-            const TKeyLogoBlob laterKey(TLogoBlobID(1, 1, 2, 0, 1, 0));
-            const TKeyLogoBlob appendixKey(TLogoBlobID(1, 1, 3, 0, 1, 0));
+            const TKeyLogoBlob lateKey(TLogoBlobID(1, 1, 2, 0, 1, 0));
+            const TKeyLogoBlob laterKey(TLogoBlobID(1, 1, 3, 0, 1, 0));
+            const TKeyLogoBlob appendixKey(TLogoBlobID(1, 1, 4, 0, 1, 0));
             const TMemRecLogoBlob memRec;
             auto appendix = std::make_shared<TFreshAppendix<TKeyLogoBlob, TMemRecLogoBlob>>(env.HullCtx->VCtx->FreshIndex);
             appendix->Add(appendixKey, memRec);
@@ -844,12 +1067,13 @@ namespace NKikimr {
                 TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator lookup(env.HullCtx, &snap);
                 lookup.Seek(TKeyLogoBlob::First());
                 snap.ReleaseIndexRegistrations();
+                env.Fresh.Put(5, lateKey, memRec);
 
                 UNIT_ASSERT_VALUES_EQUAL(env.RetireFresh(), 0);
 
                 TVersionMerger<TKeyLogoBlob, TMemRecLogoBlob> merger;
-                for (lookup.Seek(firstKey); lookup.Valid(); lookup.Next()) {
-                    lookup.PutToMerger(&merger);
+                for (lookup.Seek(firstKey); lookup.Valid();) {
+                    lookup.PutToMergerAndAdvance(&merger);
                 }
                 UNIT_ASSERT_VALUES_EQUAL(merger.Versions.size(), 2);
                 UNIT_ASSERT_EQUAL(merger.Versions[0], std::tuple(firstKey, ui64(2), Describe(memRec)));
@@ -860,11 +1084,16 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(env.IndexBytes->Val(), indexBaseline);
         }
 
-        Y_UNIT_TEST(AppendixOnlySnapshotDoesNotPinSkipList) {
-            TLogoBlobFreshFixture env;
+        Y_UNIT_TEST(PinnedLookupDoesNotPackRetiredIndex) {
+            CheckPinnedLookupDoesNotPackRetiredIndex(false);
+            CheckPinnedLookupDoesNotPackRetiredIndex(true);
+        }
+
+        void CheckAppendixOnlySnapshotDoesNotPinIndex(bool enableBTree) {
+            TLogoBlobFreshFixture env(enableBTree);
             const i64 indexBaseline = env.IndexBytes->Val();
             const TKeyLogoBlob appendixKey(TLogoBlobID(1, 1, 1, 0, 1, 0));
-            const TKeyLogoBlob skipListKey(TLogoBlobID(1, 1, 2, 0, 1, 0));
+            const TKeyLogoBlob mutableIndexKey(TLogoBlobID(1, 1, 2, 0, 1, 0));
             auto appendix = std::make_shared<TFreshAppendix<TKeyLogoBlob, TMemRecLogoBlob>>(env.HullCtx->VCtx->FreshIndex);
             appendix->Add(appendixKey, TMemRecLogoBlob());
             env.Fresh.PutAppendix(std::move(appendix), 1, 1);
@@ -872,7 +1101,7 @@ namespace NKikimr {
             const i64 indexWithAppendix = env.IndexBytes->Val();
             auto snap = env.Fresh.GetSnapshot(EFreshSnapshot::Index);
 
-            env.Fresh.Put(2, skipListKey, TMemRecLogoBlob());
+            env.Fresh.Put(2, mutableIndexKey, TMemRecLogoBlob());
             {
                 TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator pinned(env.HullCtx, &snap);
                 pinned.Seek(appendixKey);
@@ -884,11 +1113,16 @@ namespace NKikimr {
                 pinned.Next();
                 UNIT_ASSERT(!pinned.Valid());
             }
-            const auto reverse = Scan<false>(env.HullCtx, snap, skipListKey);
+            const auto reverse = Scan<false>(env.HullCtx, snap, mutableIndexKey);
             UNIT_ASSERT_VALUES_EQUAL(reverse.size(), 1);
             UNIT_ASSERT_EQUAL(std::get<0>(reverse.front()), appendixKey);
             snap.Destroy();
             UNIT_ASSERT_VALUES_EQUAL(env.IndexBytes->Val(), indexBaseline);
+        }
+
+        Y_UNIT_TEST(AppendixOnlySnapshotDoesNotPinIndex) {
+            CheckAppendixOnlySnapshotDoesNotPinIndex(false);
+            CheckAppendixOnlySnapshotDoesNotPinIndex(true);
         }
 
         template <class TKey, class TMemRec>

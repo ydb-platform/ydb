@@ -114,7 +114,12 @@ protected:
     bool UseWorkerPool_;
     TLangVersion LangVer_;
     NYql::TRuntimeSettings::TConstPtr RuntimeSettings_;
-    TVector<THolder<IWorker>> WorkerPool_;
+    struct TDestroyWorker {
+        static void Destroy(TWorker* worker) noexcept {
+            worker->Destroy();
+        }
+    };
+    TVector<THolder<TWorker, TDestroyWorker>> WorkerPool_;
     const TString IssueReportTarget_;
     bool RemoveUnsupportedPragmas_;
 
@@ -133,7 +138,7 @@ public:
     TString GetCompiledProgram() override;
 
 protected:
-    void ReturnWorker(IWorker* worker) override;
+    void ReturnWorker(TWorker* worker) override;
 
 private:
     void HandleInternalSettings(const TInternalProgramSettings& settings);

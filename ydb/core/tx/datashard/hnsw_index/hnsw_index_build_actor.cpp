@@ -47,12 +47,14 @@ namespace NKikimr::NDataShard {
         THnswIndexBuildWorker(const Ydb::Table::VectorIndexSettings& settings,
             std::vector<std::pair<TString, TString>> rows, std::shared_ptr<void> reservation,
             ui64 budget, THnswIndexBuildCallback callback, bool allowEmpty,
-            std::shared_ptr<std::atomic<bool>> cancelled, std::function<void(ui64)> reduceReservation)
+            std::shared_ptr<std::atomic<bool>> cancelled, std::function<void(ui64)> reduceReservation,
+            std::shared_ptr<void> byteL2Reservation)
             : TActorWithExceptionHandler(NKikimrServices::TActivity::DATASHARD_READ_SCAN)
             , Settings(settings), Rows(std::move(rows)), Reservation(std::move(reservation))
             , Budget(budget), Callback(std::move(callback)), AllowEmpty(allowEmpty)
             , Cancelled(cancelled ? std::move(cancelled) : std::make_shared<std::atomic<bool>>(false))
             , ReduceReservation(std::move(reduceReservation))
+            , ByteL2Reservation(std::move(byteL2Reservation))
         {}
 
         ~THnswIndexBuildWorker() {
@@ -68,14 +70,17 @@ namespace NKikimr::NDataShard {
             const bool added = HnswBuildPool().AddFunc([
                 target = std::weak_ptr<TBuildCompletionTarget>(Target), cancelled = Cancelled,
                 settings = Settings, rows = std::move(Rows), reservation = std::move(Reservation),
-                budget = Budget, allowEmpty = AllowEmpty, reduce = std::move(ReduceReservation)]() mutable {
+                budget = Budget, allowEmpty = AllowEmpty, reduce = std::move(ReduceReservation),
+                byteL2Reservation = std::move(ByteL2Reservation)]() mutable {
                 THnswIndexBuildResult result;
                 try {
-                    auto index = THnswIndex::Build(settings, rows, budget, result.Error, allowEmpty, cancelled.get());
+                    const bool includeLosslessL2 = !byteL2Reservation;
+                    auto index = THnswIndex::Build(settings, rows, budget, result.Error, allowEmpty,
+                        cancelled.get(), std::move(byteL2Reservation));
                     rows.clear();
                     rows.shrink_to_fit();
                     if (index && !cancelled->load(std::memory_order_relaxed)) {
-                        if (reduce) { reduce(index->EstimatedMemoryBytes()); }
+                        if (reduce) { reduce(index->EstimatedMemoryBytes(includeLosslessL2)); }
                         result.MemoryReservation = reservation;
                         if (reservation) {
                             index->SetGraphReservation(reservation, /*deferDeletion=*/true);
@@ -136,6 +141,7 @@ namespace NKikimr::NDataShard {
         bool AllowEmpty;
         std::shared_ptr<std::atomic<bool>> Cancelled;
         std::function<void(ui64)> ReduceReservation;
+        std::shared_ptr<void> ByteL2Reservation;
         std::shared_ptr<TBuildCompletionTarget> Target;
         bool Completed = false;
     };
@@ -143,9 +149,10 @@ namespace NKikimr::NDataShard {
     IActor* CreateHnswIndexBuildWorker(const Ydb::Table::VectorIndexSettings& settings,
         std::vector<std::pair<TString, TString>> rows, std::shared_ptr<void> reservation,
         ui64 budget, THnswIndexBuildCallback callback, bool allowEmpty,
-        std::shared_ptr<std::atomic<bool>> cancelled, std::function<void(ui64)> reduceReservation) {
+        std::shared_ptr<std::atomic<bool>> cancelled, std::function<void(ui64)> reduceReservation,
+        std::shared_ptr<void> byteL2Reservation) {
         return new THnswIndexBuildWorker(settings, std::move(rows), std::move(reservation), budget,
-            std::move(callback), allowEmpty, std::move(cancelled), std::move(reduceReservation));
+            std::move(callback), allowEmpty, std::move(cancelled), std::move(reduceReservation), std::move(byteL2Reservation));
     }
 
     // Retains the existing friendship with TDataShard while adapting the common
@@ -158,7 +165,8 @@ namespace NKikimr::NDataShard {
                               std::vector<std::pair<TString, TString>> keysAndVectors,
                               std::shared_ptr<void> memoryReservation,
                               ui64 maxMemoryBytes, TRowVersion baseVersion, ui64 buildToken, bool allowEmpty, TPathId indexId, ui64 memoryOwner,
-                              std::shared_ptr<std::atomic<bool>> cancelled, std::function<void(ui64)> reduceReservation) {
+                              std::shared_ptr<std::atomic<bool>> cancelled, std::function<void(ui64)> reduceReservation,
+                              std::shared_ptr<void> byteL2Reservation) {
             return CreateHnswIndexBuildWorker(settings, std::move(keysAndVectors),
                                               std::move(memoryReservation), maxMemoryBytes,
                                               [replyTo, localTid, indexId, memoryOwner, vectorColumnTag, rowCountAtBuild, settings, baseVersion, buildToken](THnswIndexBuildResult&& buildResult, const TActorContext& ctx) mutable {
@@ -175,7 +183,7 @@ namespace NKikimr::NDataShard {
                                                   result->MemoryReservation = std::move(buildResult.MemoryReservation);
                                                   result->Error = std::move(buildResult.Error);
                                                   ctx.Send(replyTo, result.Release());
-                                              }, allowEmpty, std::move(cancelled), std::move(reduceReservation));
+                                              }, allowEmpty, std::move(cancelled), std::move(reduceReservation), std::move(byteL2Reservation));
         }
     };
 
@@ -185,10 +193,13 @@ namespace NKikimr::NDataShard {
                                       std::vector<std::pair<TString, TString>> keysAndVectors,
                                       std::shared_ptr<void> memoryReservation,
                                       ui64 maxMemoryBytes, TRowVersion baseVersion, ui64 buildToken, bool allowEmpty, TPathId indexId, ui64 memoryOwner,
-                              std::shared_ptr<std::atomic<bool>> cancelled, std::function<void(ui64)> reduceReservation) {
+                              std::shared_ptr<std::atomic<bool>> cancelled, std::function<void(ui64)> reduceReservation,
+                              std::shared_ptr<void> byteL2Reservation) {
         return THnswIndexBuildActor::Create(replyTo, localTid, vectorColumnTag,
                                             rowCountAtBuild, settings, std::move(keysAndVectors),
-                                            std::move(memoryReservation), maxMemoryBytes, baseVersion, buildToken, allowEmpty, indexId, memoryOwner, std::move(cancelled), std::move(reduceReservation));
+                                            std::move(memoryReservation), maxMemoryBytes, baseVersion, buildToken,
+                                            allowEmpty, indexId, memoryOwner, std::move(cancelled),
+                                            std::move(reduceReservation), std::move(byteL2Reservation));
     }
 
     void TDataShard::Handle(TEvPrivate::TEvHnswSnapshotFinished::TPtr& ev, const TActorContext& ctx) {
@@ -196,6 +207,14 @@ namespace NKikimr::NDataShard {
         auto* entry = FindHnswIndexEntry(scanned.LocalTid, scanned.IndexId);
         const bool current = IsHnswBuildCurrent(scanned.LocalTid, scanned.BuildToken, scanned.IndexId);
         if (entry && entry->BuildToken == scanned.BuildToken) { entry->ScanId = 0; }
+        if (current && scanned.Result.MemoryExhausted) {
+            // Reclaim optional storage before trying the replacement scan again.
+            for (const auto& view : entry->Generations) {
+                if (auto graph = view.lock()) {
+                    graph->ReleaseLosslessL2Bytes();
+                }
+            }
+        }
         if (!current || IsFollower() || IsStopping() || State != TShardState::Ready
                 || !AppData()->FeatureFlags.GetEnableHnswIndex() || !scanned.Result.Success) {
             auto result = MakeHolder<TEvPrivate::TEvHnswIndexBuildResult>();
@@ -212,7 +231,8 @@ namespace NKikimr::NDataShard {
         auto* worker = CreateHnswIndexBuildActor(SelfId(), scanned.LocalTid, entry->VectorColumnTag,
             input.Rows.size(), entry->Settings, std::move(input.Rows), std::move(input.MemoryReservation),
             input.ReservedBytes, entry->BuildVersion, scanned.BuildToken, input.AllowEmpty,
-            scanned.IndexId, scanned.MemoryOwner, entry->CancelBuild, std::move(input.ReduceReservation));
+            scanned.IndexId, scanned.MemoryOwner, entry->CancelBuild,
+            std::move(input.ReduceReservation), std::move(input.ByteL2Reservation));
         const auto actor = TActivationContext::Register(worker, SelfId(), TMailboxType::HTSwap, AppData()->BatchPoolId);
         entry->BuildActor = actor;
         Actors.insert(actor);

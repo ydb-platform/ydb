@@ -57,7 +57,8 @@ namespace NKikimr::NBlobDepot {
         YDB_LOG_DEBUG("TEvRegisterAgentResult",
             {"marker", "BDA06"},
             {"agentId", LogId},
-            {"msg", msg});
+            {"generation", msg.GetGeneration()},
+            {"hasS3Backend", msg.HasS3BackendSettings()});
         if (!msg.HasS3BackendSettings()) {
             ReleaseS3Wrapper();
         }
@@ -256,6 +257,7 @@ namespace NKikimr::NBlobDepot {
                 query->EndWithError(NKikimrProto::TRYLATER_SIZE, "hot write credit queue size limit exceeded");
                 return false;
             }
+            query->LimitHotWriteCreditWait();
             query->HotWriteCreditNeeded = bytes;
             query->HotWriteCreditFailOnSlowDown = failOnSlowDown;
             HotWriteCreditQueueBytes += waiterBytes;
@@ -292,9 +294,7 @@ namespace NKikimr::NBlobDepot {
                     ev->Record.SetEpoch(HotWriteCreditEpoch);
                     ev->Record.SetReturnBytes(std::exchange(HotWriteCreditAvailable, 0));
                     ev->Record.SetMinBytes(query->HotWriteCreditNeeded);
-                    if (const TInstant deadline = query->GetDeadline(); deadline != TInstant::Max()) {
-                        ev->Record.SetDeadlineUs(deadline.MicroSeconds());
-                    }
+                    ev->Record.SetDeadlineUs(query->GetDeadline().MicroSeconds());
                     ev->Record.SetFailOnSlowDown(query->HotWriteCreditFailOnSlowDown);
                     HotWriteCreditInFlight = true;
                     Issue(std::move(ev), this, std::make_shared<THotWriteCreditContext>(query->GetQueryNumber()));

@@ -9,6 +9,7 @@
 #include <yt/yql/providers/yt/common/yql_configuration.h>
 #include <yt/yql/providers/yt/lib/expr_traits/yql_expr_traits.h>
 #include <yt/yql/providers/yt/lib/hash/yql_hash_builder.h>
+#include <yt/yql/providers/yt/lib/yt_rpc_helpers/dq_writer_options.h>
 #include <yt/yql/providers/yt/provider/yql_yt_helpers.h>
 #include <yt/yql/providers/yt/provider/yql_yt_layers_integration.h>
 #include <yt/yql/providers/yt/provider/phy_opt/yql_yt_phy_opt_helper.h>
@@ -20,6 +21,7 @@
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_execution.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/ast/yql_ast.h>
 
@@ -883,6 +885,7 @@ private:
                 type = NCommon::TypeToYsonNode(rowSpec.GetExtendedType(ctx));
             }
 
+            const bool useRpcWriter = config->UseRPCWriterInDQ.Get(clusterStr).GetOrElse(DEFAULT_USE_RPC_WRITER_IN_DQ);
             // These settings will be passed to YT peephole callback from DQ
             auto settings = Build<TCoNameValueTupleList>(ctx, delegatedNode->Pos())
                 .Add()
@@ -916,6 +919,10 @@ private:
                 .Add()
                     .Name().Value("yt_tx", TNodeFlags::Default).Build()
                     .Value<TCoAtom>().Value(GetGuidAsString(*realTable.TransactionId_), TNodeFlags::Default).Build()
+                .Build()
+                .Add()
+                    .Name().Value("yt_dq_writer_options", TNodeFlags::Default).Build()
+                    .Value<TCoAtom>().Value(NDqs::SerializeDqWriterOptions(useRpcWriter)).Build()
                 .Build()
                 .Done().Ptr();
 

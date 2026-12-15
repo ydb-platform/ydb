@@ -576,7 +576,7 @@ series, Id: 1, title: IT Crowd, Release date: 2006-02-03
 
 ## Чтение полного результата через Query Service {#full-result}
 
-При переносе кода с Table Service на Query Service проверьте, где возникает ошибка. В синхронном Python SDK 3.31.2 сессия, которую возвращает `driver.table_client.session().create()`, не поддерживает контекстный менеджер. Попытка открыть её через `with` вызывает `TypeError` до отправки запроса. При явном управлении сессией вызовите `session.delete()` в блоке `finally`. Если запрос уже отправлен через `transaction(...).execute(...)`, SDK может вернуть `TruncatedResponseError` при [усечении результата](../../../concepts/limits-ydb.md#query) сервером.
+При переносе кода с Table Service на Query Service проверьте, где возникает ошибка. В синхронном Python SDK сессия, которую возвращает `driver.table_client.session().create()`, не поддерживает контекстный менеджер. Попытка открыть её через `with` вызывает `TypeError` до отправки запроса. При явном управлении сессией вызовите `session.delete()` в блоке `finally`. Если запрос уже отправлен через `transaction(...).execute(...)`, SDK может вернуть `TruncatedResponseError` при [усечении результата](../../../concepts/limits-ydb.md#query) сервером.
 
 Если результат помещается в память, выполните запрос через `QuerySessionPool.execute_with_retries()` и прочитайте строки из всех наборов результата. В примере порядок строк задан в `ORDER BY`.
 

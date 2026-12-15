@@ -3,6 +3,9 @@ RECURSE(
     cli_config_base
     cli_utils
     federated_query
+    kqp
     run
+    service_initializer
     version
+    workload_manager
 )

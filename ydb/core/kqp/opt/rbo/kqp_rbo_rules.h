@@ -45,6 +45,15 @@ class TExtractJoinExpressionsRule : public IRule {
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+class TEliminateZeroLimitRule final: public IRule {
+public:
+    TEliminateZeroLimitRule()
+        : IRule("Eliminate zero limit", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireLiveness) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Rewrites scalar subplans into cross join plans
  */
@@ -578,7 +587,8 @@ class TPullUpMapOverCBORule : public ISimplifiedRule {
  */
 class TOptimizeCBOTreeRule : public ISimplifiedRule {
   public:
-    TOptimizeCBOTreeRule() : ISimplifiedRule("Optimize CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireStatistics) {}
+    TOptimizeCBOTreeRule()
+        : ISimplifiedRule("Optimize CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireStatistics) {}
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;

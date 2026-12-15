@@ -73,6 +73,46 @@ struct TCoverageFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
+    Y_UNIT_TEST_TWIN(BigSerialValuesAndReturning, Indexed) {
+        TCoverageFixture f(true);
+        f.Schema(TString("CREATE TABLE `/Root/t` (id BigSerial NOT NULL, value String, ")
+            + (Indexed ? "INDEX by_value GLOBAL ON (value), " : "") + "PRIMARY KEY(id));");
+        f.Check("INSERT INTO `/Root/t` (value) VALUES ('first') RETURNING id, value;", "[[1;[\"first\"]]]");
+        f.Check("INSERT INTO `/Root/t` (id, value) VALUES (100, 'explicit') RETURNING id;", "[[100]]");
+        f.Check("INSERT INTO `/Root/t` (value) SELECT value FROM `/Root/t` WHERE id < 0 RETURNING id;", "[]");
+        f.Check("INSERT INTO `/Root/t` (value) VALUES ('second') RETURNING id;", "[[2]]");
+        f.Run("INSERT INTO `/Root/t` (value) VALUES ('third'), ('fourth');", true);
+        f.Check("SELECT id FROM `/Root/t` ORDER BY id;", "[[1];[2];[3];[4];[100]]");
+        if (Indexed) {
+            // VIEW reads still use the legacy frontend; the writes above must be native.
+            const auto result = f.Run("SELECT id FROM `/Root/t` VIEW by_value WHERE value = 'second';");
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
+            CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[2]]");
+        }
+    }
+
+    Y_UNIT_TEST(BigSerialInsertSelectKeepsSemiJoinAtCbo4) {
+        TCoverageFixture f(true);
+        f.Schema(
+            "CREATE TABLE movements (id Int64 NOT NULL, emp String, amount Int32, PRIMARY KEY(id));"
+            "CREATE TABLE employees (emp String NOT NULL, dept String, PRIMARY KEY(emp));"
+            "CREATE TABLE rules (id Int64 NOT NULL, emp String, dept String, PRIMARY KEY(id));"
+            "CREATE TABLE totals (id BigSerial NOT NULL, emp String, total Int32, PRIMARY KEY(id));");
+        f.Run("UPSERT INTO movements (id, emp, amount) VALUES (1,'a1',10), (2,'a2',20), (3,'a3',30);", true);
+        f.Run("UPSERT INTO employees (emp, dept) VALUES ('a1','d1'), ('a2','d2'), ('a3','d3');", true);
+        f.Run("UPSERT INTO rules (id, emp, dept) VALUES (1,'a1','d1'), (2,'a2','df'), (3,'af','d2'), (4,'a3','d3');", true);
+        const auto before = GetNewRBOCompileCounters(f.Kikimr);
+        f.Run("PRAGMA ydb.CostBasedOptimizationLevel = '4'; "
+            "INSERT INTO totals (emp, total) SELECT m.emp AS emp, m.amount AS total "
+            "FROM movements AS m INNER JOIN employees AS e ON m.emp = e.emp "
+            "LEFT SEMI JOIN rules AS r ON e.emp = r.emp AND e.dept = r.dept;", true);
+        const auto after = GetNewRBOCompileCounters(f.Kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 1);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+        f.Check("SELECT emp, total FROM totals ORDER BY emp;", "[[[\"a1\"];[10]];[[\"a3\"];[30]]]");
+        f.Check("SELECT COUNT(DISTINCT id) FROM totals;", "[[2u]]");
+    }
+
     Y_UNIT_TEST(StoredRandomGeneratedSchemaUsesFallback) {
         NJson::TJsonValue fixtures;
         NJson::ReadJsonTree(TIFStream(SRC_("data/schema_fallback.json")).ReadAll(), &fixtures, true);

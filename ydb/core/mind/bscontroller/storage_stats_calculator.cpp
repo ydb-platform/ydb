@@ -137,9 +137,8 @@ public:
         }
 
         for (auto& entry : storageStats) {
-            TSet<TBlobStorageController::TStoragePoolInfo::TPDiskFilter> filters;
-            TStringInput s(entry.GetPDiskFilterData());
-            Load(&s, filters);
+            using TPlacementFilters = TBlobStorageController::TStoragePoolInfo::TPlacementFilters;
+            const TPlacementFilters filters = TPlacementFilters::Deserialize(entry.GetPDiskFilterData());
 
             const TBlobStorageGroupType erasureType(TBlobStorageGroupType::ErasureSpeciesByName(entry.GetErasureSpecies()));
             const ui32 currentGroupsCreated = entry.GetCurrentGroupsCreated();
@@ -180,7 +179,7 @@ private:
     TStats CalculateStats(
             TBlobStorageGroupType erasureType,
             ui32 currentGroupsCreated,
-            const TSet<TBlobStorageController::TStoragePoolInfo::TPDiskFilter>& filters,
+            const TBlobStorageController::TStoragePoolInfo::TPlacementFilters& filters,
             const std::vector<const TPDiskEntry*>& pdisks,
             bool considerDriveStatus,
             bool considerDecommitStatus,
@@ -193,36 +192,34 @@ private:
             if (!location) {
                 continue;
             }
-            for (const auto& filter : filters) {
-                const auto sharedWithOs = pdisk.HasSharedWithOs() ? MakeMaybe(pdisk.GetSharedWithOs()) : Nothing();
-                const auto readCentric = pdisk.HasReadCentric() ? MakeMaybe(pdisk.GetReadCentric()) : Nothing();
-                if (filter.MatchPDisk(pdisk.GetCategory(), sharedWithOs, readCentric, *location)) {
-                    const bool usable = (!considerDriveStatus || !pdisk.HasStatusV2() || pdisk.GetStatusV2() == "ACTIVE") &&
-                            (!considerDecommitStatus || !pdisk.HasDecommitStatus() || pdisk.GetDecommitStatus() == "DECOMMIT_NONE") &&
-                            (!considerMaintenanceStatus || !pdisk.HasMaintenanceStatus() || pdisk.GetMaintenanceStatus() == "NO_REQUEST");
-                    const bool ok = mapper.RegisterPDisk({
-                        .PDiskId = pdiskId,
-                        .Location = *location,
-                        .Usable = usable,
-                        .NumActiveSlots = pdisk.GetNumActiveSlots(),
-                        .NumActiveUnits = NumActiveUnits.at(pdiskId),
-                        .ExpectedSlotCount = pdisk.GetExpectedSlotCount(), // either inferred or user-defined
-                        .SlotSizeInUnits = pdisk.GetSlotSizeInUnits(), // either inferred or user-defined
-                        .SlotSizeInBytes = pdisk.GetExpectedSlotSize(), // either inferred or user-defined, 0 if not set
-                        .Groups = {},
-                        .SpaceAvailable = 0,
-                        .Operational = true,
-                        .Decommitted = false, // this flag applies only to group reconfiguration
-                        .CapacityUnits = pdisk.GetExpectedSlotSize()
-                            ? TGroupMapper::CalculateCapacityUnits(
-                                pdisk.HasUserChunkPoolSize() ? std::make_optional(pdisk.GetUserChunkPoolSize()) : std::nullopt,
-                                pdisk.HasEnforcedDynamicSlotSize() ? std::make_optional(pdisk.GetEnforcedDynamicSlotSize()) : std::nullopt)
-                            : std::nullopt,
-                    });
-                    Y_ABORT_UNLESS(ok);
-                    break;
-                }
+            const TMaybe<bool> sharedWithOs = pdisk.HasSharedWithOs() ? MakeMaybe(pdisk.GetSharedWithOs()) : Nothing();
+            const TMaybe<bool> readCentric = pdisk.HasReadCentric() ? MakeMaybe(pdisk.GetReadCentric()) : Nothing();
+            if (!filters.Matches(pdisk.GetCategory(), sharedWithOs, readCentric, *location)) {
+                continue;
             }
+            const bool usable = (!considerDriveStatus || !pdisk.HasStatusV2() || pdisk.GetStatusV2() == "ACTIVE") &&
+                    (!considerDecommitStatus || !pdisk.HasDecommitStatus() || pdisk.GetDecommitStatus() == "DECOMMIT_NONE") &&
+                    (!considerMaintenanceStatus || !pdisk.HasMaintenanceStatus() || pdisk.GetMaintenanceStatus() == "NO_REQUEST");
+            const bool ok = mapper.RegisterPDisk({
+                .PDiskId = pdiskId,
+                .Location = *location,
+                .Usable = usable,
+                .NumActiveSlots = pdisk.GetNumActiveSlots(),
+                .NumActiveUnits = NumActiveUnits.at(pdiskId),
+                .ExpectedSlotCount = pdisk.GetExpectedSlotCount(), // either inferred or user-defined
+                .SlotSizeInUnits = pdisk.GetSlotSizeInUnits(), // either inferred or user-defined
+                .SlotSizeInBytes = pdisk.GetExpectedSlotSize(), // either inferred or user-defined, 0 if not set
+                .Groups = {},
+                .SpaceAvailable = 0,
+                .Operational = true,
+                .Decommitted = false, // this flag applies only to group reconfiguration
+                .CapacityUnits = pdisk.GetExpectedSlotSize()
+                    ? TGroupMapper::CalculateCapacityUnits(
+                        pdisk.HasUserChunkPoolSize() ? std::make_optional(pdisk.GetUserChunkPoolSize()) : std::nullopt,
+                        pdisk.HasEnforcedDynamicSlotSize() ? std::make_optional(pdisk.GetEnforcedDynamicSlotSize()) : std::nullopt)
+                    : std::nullopt,
+            });
+            Y_ABORT_UNLESS(ok);
         }
 
         // calculate number of groups we can create without accounting reserve

@@ -215,14 +215,56 @@ TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext) {
     return MakeSqsRequestEndpoint(request.Host, request.Headers, tlsSecure);
 }
 
-TString ParseDatabasePathFromRequestUrl(TStringBuf url) {
-    const TStringBuf path = url.Before('?');
-    // AWS Java SDK v1 posts QueueUrl operations to the queue URL path
-    // (/v1/<len>//<database>/...), not to the database endpoint.
-    if (auto parsed = NSqsTopic::ParseQueueUrlPath(path); parsed.has_value()) {
-        return parsed->Database;
+namespace {
+
+struct TQueueRequestTarget {
+    TString Path;
+    TString Database;
+};
+
+TMaybe<TQueueRequestTarget> AcceptQueuePath(TString path) {
+    auto parsed = NSqsTopic::ParseQueueUrlPath(path);
+    if (!parsed.has_value() || !parsed->Database.StartsWith('/')) {
+        return {};
     }
-    return CanonizePath(TString{path});
+    return TQueueRequestTarget{std::move(path), std::move(parsed->Database)};
+}
+
+// Raw path first, so a literal percent in a field (consumer "c%31") keeps its length.
+// The SDK transport only rewrites "//" to "/%2F"; that is the other form we accept.
+TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
+    const TString raw{url.Before('?')};
+    if (auto parsed = AcceptQueuePath(raw)) {
+        return parsed;
+    }
+    TString restored = NSqsTopic::UndoJavaSdkDoubleSlash(raw);
+    if (restored == raw) {
+        return {};
+    }
+    return AcceptQueuePath(std::move(restored));
+}
+
+} // namespace
+
+TString QueueUrlPathFromRequestTarget(TStringBuf url) {
+    if (auto target = TryParseQueueRequestTarget(url)) {
+        return target->Path;
+    }
+    return {};
+}
+
+TString ParseDatabasePathFromRequestUrl(TStringBuf url, bool interpretQueueTarget) {
+    const TStringBuf rawPath = url.Before('?');
+    if (interpretQueueTarget) {
+        if (auto target = TryParseQueueRequestTarget(url)) {
+            return target->Database;
+        }
+    }
+    return CanonizePath(TString{rawPath});
+}
+
+TString ParseDatabasePathFromRequestUrl(TStringBuf url) {
+    return ParseDatabasePathFromRequestUrl(url, true);
 }
 
 } // namespace NKikimr::NHttpProxy

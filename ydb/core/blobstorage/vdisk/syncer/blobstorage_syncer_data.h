@@ -69,6 +69,9 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         struct TPeerGuidInfo {
             NKikimrBlobStorage::TSyncGuidInfo Info;
+            // load the Final GUID from the recovery log at startup
+            // update it when queuing a peer GUID commit on a writable VDisk
+            ui64 FinalGuidForReply = 0;
 
             void Serialize(NKikimrVDiskData::TSyncerVDiskEntry &pb) const;
             void Parse(const NKikimrVDiskData::TSyncerVDiskEntry &pb);

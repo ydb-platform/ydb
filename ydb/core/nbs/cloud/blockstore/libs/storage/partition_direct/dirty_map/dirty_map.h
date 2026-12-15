@@ -51,9 +51,11 @@ public:
         ui16 blockCount);
     ~TBlocksDirtyMap() override;
 
-    // Called each time a record is queued for flush or erase. The owner
-    // schedules the work: the release of a lock or of a range sync that
-    // queues a record has no other notification.
+    // Called each time a record is newly queued for flush or erase, for
+    // example by a PBuffer lock release, a host enabled again, the restore or
+    // a belated write. The owner schedules the work. Records that a flush or
+    // erase pass postpones and queues again do not call it: the owner retries
+    // them while they stay queued.
     void SetWorkQueuedCallback(std::function<void()> callback);
 
     // Existing DDisks retain their Behind state; newly added DDisks start

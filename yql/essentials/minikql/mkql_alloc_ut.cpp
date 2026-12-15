@@ -152,7 +152,7 @@ Y_UNIT_TEST(NestedScopesAndDelayedFree) {
         inner.Acquire();
         void* innerMemory = MKQLAllocWithSize(32, EMemorySubPool::Default);
         inner.Release();
-        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &outer.Ref());
         inner.Acquire();
         MKQLFreeWithSize(innerMemory, 32, EMemorySubPool::Default);
         inner.Release();
@@ -168,7 +168,7 @@ Y_UNIT_TEST(ForwardToOuterAllocator) {
     {
         TScopedAlloc inner(__LOCATION__, probe.MakeApi());
         UNIT_ASSERT(!inner.UsesNativeParent());
-        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &inner.Ref());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &inner.Ref());
         for (const auto pool : {EMemorySubPool::Default, EMemorySubPool::Temporary}) {
             void* memory = MKQLAllocWithSize(32, pool);
             UNIT_ASSERT(outer.GetUsed() > 0);
@@ -176,7 +176,7 @@ Y_UNIT_TEST(ForwardToOuterAllocator) {
             MKQLFreeWithSize(memory, 32, pool);
         }
     }
-    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &outer.Ref());
     UNIT_ASSERT_VALUES_EQUAL(probe.Frees[0], 1);
     UNIT_ASSERT_VALUES_EQUAL(probe.Frees[1], 1);
 }
@@ -186,11 +186,11 @@ Y_UNIT_TEST(ChainedScopeKeepsCurrentAllocator) {
     TScopedAlloc child(__LOCATION__, MakeAllocatorApi(outer), TAlignedPagePoolCounters(), /*initiallyAcquired=*/false);
     UNIT_ASSERT(child.UsesNativeParent());
     child.Acquire();
-    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &outer.Ref());
     child.Acquire();
     child.Release();
     child.Release();
-    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &outer.Ref());
 }
 
 Y_UNIT_TEST(AllocationCallbacksUseCurrentTls) {
@@ -232,9 +232,9 @@ Y_UNIT_TEST(DestroyChildInsideAnotherWorker) {
     {
         TScopedAlloc second(__LOCATION__);
         child.Reset();
-        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &second.Ref());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &second.Ref());
     }
-    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &first.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &first.Ref());
 }
 
 Y_UNIT_TEST(RejectMissingScopeCallbacks) {

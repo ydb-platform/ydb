@@ -42,9 +42,9 @@ public:
     }
 
     void RegisterTablets(TLocalConfig* localConfig, const TAppData* appData) override {
-        localConfig->TabletClassInfo.emplace(TTabletTypes::ColumnShard,
-                                             new TTabletSetupInfo(&CreateColumnShard, TMailboxType::ReadAsFilled, appData->UserPoolId,
-                                                                  TMailboxType::ReadAsFilled, appData->SystemPoolId));
+        localConfig->TabletClassInfo.emplace(
+            TTabletTypes::ColumnShard, new TTabletSetupInfo(&CreateColumnShard, TMailboxType::ReadAsFilled, appData->UserPoolId,
+                                           TMailboxType::ReadAsFilled, appData->SystemPoolId));
     }
 
     void InitializeServices(TActorSystemSetup* setup, const TAppData* appData) override {
@@ -67,7 +67,6 @@ public:
 };
 
 void TColumnShardServiceInitializer::InitializeBlobCache(TActorSystemSetup* setup, const TAppData* appData) {
-
     TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
     TIntrusivePtr<::NMonitoring::TDynamicCounters> blobCacheGroup = tabletGroup->GetSubgroup("type", "BLOB_CACHE");
 
@@ -77,8 +76,8 @@ void TColumnShardServiceInitializer::InitializeBlobCache(TActorSystemSetup* setu
 }
 
 void TColumnShardServiceInitializer::InitializePortionsMetadataCache(TActorSystemSetup* setup, const TAppData* appData) {
-    const auto serviceConfig = NOlap::NGeneralCache::BuildCacheConfig("portions metadata cache", Config.GetPortionsMetadataCache(),
-        appData->FeatureFlags.GetEnableCsGeneralCacheConsumerWeights(), true);
+    const auto serviceConfig = NOlap::NGeneralCache::BuildCacheConfig(
+        "portions metadata cache", Config.GetPortionsMetadataCache(), appData->FeatureFlags.GetEnableCsGeneralCacheConsumerWeights(), true);
 
     TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
     TIntrusivePtr<::NMonitoring::TDynamicCounters> conveyorGroup = tabletGroup->GetSubgroup("type", "TX_GENERAL_CACHE_PORTIONS_METADATA");
@@ -91,17 +90,16 @@ void TColumnShardServiceInitializer::InitializePortionsMetadataCache(TActorSyste
 }
 
 void TColumnShardServiceInitializer::InitializeColumnDataCache(TActorSystemSetup* setup, const TAppData* appData) {
-    const auto serviceConfig = NOlap::NGeneralCache::BuildCacheConfig("column data cache", Config.GetColumnDataCache(),
-        appData->FeatureFlags.GetEnableCsGeneralCacheConsumerWeights(), false);
+    const auto serviceConfig = NOlap::NGeneralCache::BuildCacheConfig(
+        "column data cache", Config.GetColumnDataCache(), appData->FeatureFlags.GetEnableCsGeneralCacheConsumerWeights(), false);
 
     TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
     TIntrusivePtr<::NMonitoring::TDynamicCounters> conveyorGroup = tabletGroup->GetSubgroup("type", "TX_GENERAL_CACHE_COLUMN_DATA");
 
     auto service = NGeneralCache::CreateService<NOlap::NGeneralCache::TColumnDataCachePolicy>(serviceConfig, conveyorGroup);
 
-    setup->LocalServices.push_back(
-        std::make_pair(NGeneralCache::TServiceOperator<NOlap::NGeneralCache::TColumnDataCachePolicy>::MakeServiceId(NodeId),
-            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
+    setup->LocalServices.push_back(std::make_pair(NGeneralCache::TServiceOperator<NOlap::NGeneralCache::TColumnDataCachePolicy>::MakeServiceId(
+                                                      NodeId), TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
 }
 
 void TColumnShardServiceInitializer::InitializeOverloadManager(TActorSystemSetup* setup, const TAppData* appData) {
@@ -109,7 +107,8 @@ void TColumnShardServiceInitializer::InitializeOverloadManager(TActorSystemSetup
     TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "CS_OVERLOAD_MANAGER");
 
     setup->LocalServices.push_back(std::make_pair(NColumnShard::NOverload::TOverloadManagerServiceOperator::MakeServiceId(),
-        TActorSetupCmd(NColumnShard::NOverload::TOverloadManagerServiceOperator::CreateService(countersGroup), TMailboxType::HTSwap, appData->UserPoolId)));
+        TActorSetupCmd(
+            NColumnShard::NOverload::TOverloadManagerServiceOperator::CreateService(countersGroup), TMailboxType::HTSwap, appData->UserPoolId)));
 }
 
 void TColumnShardServiceInitializer::InitializeFlowControlManager(TActorSystemSetup* setup, const TAppData* appData) {
@@ -117,13 +116,14 @@ void TColumnShardServiceInitializer::InitializeFlowControlManager(TActorSystemSe
         NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::BuildCountersGroup(appData->Counters);
 
     setup->LocalServices.push_back(std::make_pair(NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::MakeServiceId(NodeId),
-        TActorSetupCmd(NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::CreateService(countersGroup), TMailboxType::HTSwap, appData->UserPoolId)));
+        TActorSetupCmd(NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::CreateService(countersGroup), TMailboxType::HTSwap,
+            appData->UserPoolId)));
 }
 
-} // namespace
+}   // namespace
 
 TIntrusivePtr<IServiceInitializer> CreateColumnShardServiceInitializer(const TServiceInitializerContext& context) {
     return new TColumnShardServiceInitializer(context);
 }
 
-} // namespace NKikimr
+}   // namespace NKikimr

@@ -6,4 +6,4 @@ namespace NKikimr {
 
 TIntrusivePtr<IServiceInitializer> CreateColumnShardServiceInitializer(const TServiceInitializerContext& context);
 
-} // namespace NKikimr
+}   // namespace NKikimr

@@ -6,6 +6,7 @@
 #include <ydb/core/tx/conveyor_composite/common/config/config.h>
 #include <ydb/core/tx/conveyor_composite/service/service.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
+
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/log.h>
 
@@ -169,8 +170,7 @@ void TCompositeConveyorInitializer::InitializeServices(NActors::TActorSystemSetu
         const auto registerService = [&](const ui32 poolId, bool useBatchPool) {
             auto poolConveyorGroup = conveyorGroup->GetSubgroup("actor_system_pool_id", ::ToString(poolId));
             auto service = NConveyorComposite::CreateService(*serviceConfig, poolConveyorGroup);
-            setup->LocalServices.push_back(std::make_pair(
-                NConveyorComposite::TServiceOperator::MakeServiceId(NodeId, useBatchPool),
+            setup->LocalServices.push_back(std::make_pair(NConveyorComposite::TServiceOperator::MakeServiceId(NodeId, useBatchPool),
                 TActorSetupCmd(service, TMailboxType::HTSwap, poolId)));
         };
 
@@ -179,16 +179,14 @@ void TCompositeConveyorInitializer::InitializeServices(NActors::TActorSystemSetu
     }
 }
 
-} // namespace
+}   // namespace
 
 TIntrusivePtr<IServiceInitializer> CreateConveyorServiceInitializer(const TServiceInitializerContext& context) {
-    if (!context.ServicesMask.EnableCompConveyor &&
-        !context.ServicesMask.EnableInsertConveyor &&
-        !context.ServicesMask.EnableScanConveyor)
+    if (!context.ServicesMask.EnableCompConveyor && !context.ServicesMask.EnableInsertConveyor && !context.ServicesMask.EnableScanConveyor)
     {
         return nullptr;
     }
     return new TCompositeConveyorInitializer(context);
 }
 
-} // namespace NKikimr
+}   // namespace NKikimr

@@ -86,7 +86,9 @@ ui32 TargetDstState(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
 }
 
 // Drops the source table and fails its destination drop until the target is left in Error.
+// The real drop waits for a tx id until the caller releases HoldAllocateTxId.
 void FailDstDrop(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
+    env.HoldAllocateTxId(true);
     env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
     const auto deadline = TInstant::Now() + TDuration::Seconds(60);
     for (ui32 i = 0;; ++i) {
@@ -95,6 +97,7 @@ void FailDstDrop(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
         ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
             new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
         if (i % 20 == 0 && TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Error)) {
+            UNIT_ASSERT(DstExists(env, "/Root/dst/t"));
             return;
         }
         UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for target in error");
@@ -335,8 +338,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
-        // The real drop may still win the race: then the retry finds no path, which is a success too.
         FailDstDrop(env, rid, tid);
+        env.HoldAllocateTxId(false);
 
         env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
             << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
@@ -363,6 +366,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         UNIT_ASSERT_VALUES_EQUAL(TargetDstState(env, rid, tid), static_cast<ui32>(TReplication::EDstState::Error));
         // Let the last scheduled round fire: nothing else wakes the replication up.
         Sleep(TDuration::Seconds(4));
+        env.HoldAllocateTxId(false);
 
         env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
             << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
@@ -415,6 +419,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         FailDstDrop(env, rid, tid);
+        env.HoldAllocateTxId(false);
 
         auto& runtime = env.Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
@@ -451,20 +456,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         // Rounds far enough apart that none retries the drop before PAUSE stops them.
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
 
-        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
-        // Stream gone, then a failed destination drop: the target stays in Error. Answer as soon as t is Removing.
-        const auto deadline = TInstant::Now() + TDuration::Seconds(60);
-        for (ui32 i = 0;; ++i) {
-            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
-            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
-            if (i % 20 == 0 && TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Error)) {
-                break;
-            }
-            UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for target in error");
-            Sleep(TDuration::MilliSeconds(5));
-        }
+        FailDstDrop(env, rid, tid);
         UNIT_ASSERT(IsDropping(env));
 
         NKikimrSchemeOp::TReplicationDescription pause;

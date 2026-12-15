@@ -473,7 +473,12 @@ void TOpEmptySource::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Y_UNUSED(ctx);
     Y_UNUSED(planProps);
     Props.Metadata = TRBOMetadata();
-    Props.Metadata->LogicalCard = Input ? ELogicalCardinality::ZeroOrMore : ELogicalCardinality::One;
+    // No input supplies one empty struct. A typed List with only its type supplies no rows.
+    if (!Input) {
+        Props.Metadata->LogicalCard = ELogicalCardinality::One;
+    } else if (Input->IsCallable("List") && Input->ChildrenSize() == 1) {
+        Props.Metadata->LogicalCard = ELogicalCardinality::Zero;
+    }
 }
 
 /***
@@ -484,8 +489,9 @@ void TOpEmptySource::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) 
     Y_UNUSED(planProps);
     Y_ENSURE(Props.Metadata.has_value());
     Props.Statistics = TRBOStatistics();
-    Props.Statistics->ERows = 1.0;
-    Props.Statistics->EBytes = 1.0;
+    const bool empty = Props.Metadata->LogicalCard == ELogicalCardinality::Zero;
+    Props.Statistics->ERows = empty ? 0.0 : 1.0;
+    Props.Statistics->EBytes = empty ? 0.0 : 1.0;
     Props.Cost = 0.0;
 }
 

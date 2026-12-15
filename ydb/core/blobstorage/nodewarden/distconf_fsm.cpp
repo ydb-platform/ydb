@@ -32,10 +32,14 @@ namespace NKikimr::NStorage {
     void TDistributedConfigKeeper::UpdateQuorums() {
         // update quorum flags, if something has changed
         if (!std::exchange(QuorumValid, true)) {
-            std::vector<TNodeIdentifier> connected = GetConnectedNodes();
-
             // recalculate global and local pile quorums
             Y_ABORT_UNLESS(StorageConfig);
+            if (UsesConfigBallot(*StorageConfig)) {
+                GlobalQuorum = HasConnectedNodeQuorum(*StorageConfig);
+                ConnectedUnsyncedPiles.clear();
+                return;
+            }
+            auto connected = GetConnectedNodes();
             GlobalQuorum = HasNodeQuorum(*StorageConfig, connected, TBridgePileId(), *Cfg, nullptr, true);
 
             // recalculate unsynced piles' quorum too
@@ -116,7 +120,7 @@ namespace NKikimr::NStorage {
         if (Halted) {
             return; // the halted keeper neither binds nor takes the scepter
         }
-        if (RootProbe && (HasStaticGroupConfig() || !AllNodeIds.contains(RootProbe->NodeId)
+        if (RootProbe && ((HasStaticGroupConfig() && !ConfigRecoveryRequired) || !AllNodeIds.contains(RootProbe->NodeId)
                           || AllBoundNodes.contains(AllNodeIds.at(RootProbe->NodeId)))) {
             AbortRootProbe();
         }
@@ -306,7 +310,17 @@ namespace NKikimr::NStorage {
 
     bool TDistributedConfigKeeper::HasConnectedNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config,
             TBridgePileId pileId) const {
-        std::vector<TNodeIdentifier> connected = GetConnectedNodes();
+        if (UsesConfigBallot(config) && VotingLayout.GetGeneration() >= config.GetGeneration()) {
+            const size_t connectedVoters = std::ranges::count_if(VotingLayout.GetDisks(), [&](const auto& disk) {
+                return AllBoundNodes.contains(TNodeIdentifier(disk.GetNodeId()));
+            });
+            const bool majority = connectedVoters * 2 > VotingLayout.DisksSize();
+            if (majority || VotingLayout.GetGeneration() == config.GetGeneration()) {
+                return majority;
+            }
+            // A transfer may still need the old voters to finish.
+        }
+        auto connected = GetConnectedNodes();
         return HasNodeQuorum(config, connected, pileId, *Cfg, nullptr, true);
     }
 
@@ -513,6 +527,25 @@ namespace NKikimr::NStorage {
             }
         }
 
+        if (nodeQuorum && !configQuorum && !IsBridged() && !UsesConfigBallot(*StorageConfig)
+                && StorageConfig->GetGeneration() && maxSeenGeneration > StorageConfig->GetGeneration()) {
+            const TDiskConfigInfo* activation = nullptr;
+            for (const auto& [meta, info] : persistentConfigs) {
+                if (meta.GetGeneration() == maxSeenGeneration && !info.HavingDisksCommitted.empty()) {
+                    if (activation) {
+                        return {.ErrorReason = "Conflicting committed configurations"};
+                    }
+                    activation = &info;
+                }
+            }
+            if (activation && UsesConfigBallot(activation->Config)
+                    && activation->Config.GetClusterUUID() == StorageConfig->GetClusterUUID()
+                    && activation->Config.GetSelfAssemblyUUID() == StorageConfig->GetSelfAssemblyUUID()
+                    && !ValidateConfig(activation->Config)
+                    && HasVoterMajority(GetConfigVoters(activation->Config), activation->HavingDisksCommitted)) {
+                return {.RecoveredConfig = activation->Config};
+            }
+        }
         if (!nodeQuorum || !configQuorum) {
             return {.ErrorReason = TStringBuilder() << "no quorum for CollectConfigs:" << err.Str()};
         }
@@ -976,6 +1009,7 @@ namespace NKikimr::NStorage {
         request->SetSupportsDataCenterQuorum(true);
         if (proposition.Ballot) {
             *request->MutableBallot() = *proposition.Ballot;
+            *task.MutableVotingLayout() = GetConfigVoters(proposition.Committing ? proposition.StorageConfig : *proposition.Base);
         }
         IssueScatterTask(TScatterTaskOriginFsm{}, std::move(task), targets);
     }
@@ -1005,16 +1039,22 @@ namespace NKikimr::NStorage {
         }
         const bool advancesConflict = IsConflictingGenerationAdvance(proposition);
         const bool startCommit = !proposition.Committing && (proposition.Ballot || RequiresCommitBarrier(proposition.StorageConfig));
-        const auto *previous = !proposition.Ballot && !proposition.Committing && proposition.MindPrev
-            ? proposition.Base.get() : nullptr;
+        const auto hasQuorum = [&](TStringStream& err) {
+            if (!proposition.Ballot) {
+                const auto *previous = !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr;
+                return HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(), *Cfg, previous, &err);
+            }
+            return proposition.Committing
+                ? HasCommitQuorum(proposition.StorageConfig, successfulDisks, *Cfg, &err)
+                : HasVoterMajority(GetConfigVoters(*proposition.Base), successfulDisks, &err);
+        };
         if (!IsPropositionCurrent(proposition) || (proposition.Ballot && (!Scepter || Binding
                 || TStorageConfigMeta(*StorageConfig) != TStorageConfigMeta(*proposition.RootConfigAtStart)))) {
             finishWithError("Configuration changed while proposing; configuration recovery is required");
             ScheduleConfigRecovery();
         } else if (startCommit && ShouldYieldToFailover(proposition.ActorId)) {
             finishWithError("Configuration change interrupted by queued failover");
-        } else if (TStringStream err; (!proposition.Ballot || !successfulDisks.empty())
-                && HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(), *Cfg, previous, &err)
+        } else if (TStringStream err; hasQuorum(err)
                 && (proposition.Committing || HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err))) {
             // the config is applied, or gets its commit started, once the leases of the grants it retires have run out;
             // a failover queued meanwhile waits too, as it would have to recover the proposition having the quorum anyway
@@ -1047,7 +1087,9 @@ namespace NKikimr::NStorage {
                 ConfigRecoveryRequired = false;
             }
             ApplyCommittedStorageConfig(proposition.StorageConfig);
-            if (proposition.Ballot && UsesConfigBallot(proposition.StorageConfig)) {
+            if (proposition.Ballot && UsesConfigBallot(proposition.StorageConfig)
+                    && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()
+                    && std::ranges::equal(GetConfigVoters(*proposition.Base).GetDisks(), VotingLayout.GetDisks(), SameConfigVoter)) {
                 PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig)});
             }
 
@@ -1254,7 +1296,19 @@ namespace NKikimr::NStorage {
                 break;
 
             case TEvScatter::kCollectConfigs: {
-                task.ConfigReaderActor = ReadConfig(GetDrives(*StorageConfig), cookie);
+                auto drives = GetDrives(*StorageConfig);
+                if (task.Request.HasVotingLayout()) {
+                    const auto& targets = task.Request.GetVotingLayout().GetDisks();
+                    std::erase_if(drives, [&](const auto& path) {
+                        return std::ranges::none_of(targets, [&](const auto& disk) {
+                            return SelfNode == TNodeIdentifier(disk.GetNodeId()) && path == disk.GetPath();
+                        });
+                    });
+                    if (drives.empty()) {
+                        break;
+                    }
+                }
+                task.ConfigReaderActor = ReadConfig(std::move(drives), cookie);
                 ++task.AsyncOperationsPending;
                 break;
             }
@@ -1832,7 +1886,7 @@ namespace NKikimr::NStorage {
             TNodeIdentifier node(nodeProto);
             const auto it = currentNodes.find(node.NodeId());
             const bool isAdded = it == currentNodes.end();
-            if (isAdded) {
+            if (isAdded && !voting) {
                 addedNodes.push_back(node);
             }
             if (isAdded || it->second != node) {

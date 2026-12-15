@@ -4,6 +4,7 @@
 #include <ydb/library/actors/interconnect/ut/lib/session_debug.h>
 #include <ydb/library/actors/interconnect/ut/lib/test_events.h>
 #include <ydb/library/actors/interconnect/uring_context.h>
+#include <ydb/library/actors/interconnect/events/events.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -23,6 +24,8 @@
 #include <atomic>
 #include <cstring>
 #include <optional>
+
+#include <poll.h>
 
 // Session-level coverage of ICv2 stream compression: negotiation as seen in the session diagnostics, compressed
 // round trips through the real engine, and the latency-first send scheduling observed through LWTrace IO probes.
@@ -300,6 +303,8 @@ namespace {
         ui32 MaxSerializeWindowSize = 0;
         TDuration DeadPeer = TDuration::Seconds(2);
         TTestICCluster::TLocationProvider Locations;
+        TTestICCluster::TTrafficInterrupterSettings *TrafficInterrupter = nullptr;
+        bool UseTls = false;
     };
 
     std::unique_ptr<TTestICCluster> MakeCluster(const TClusterOptions& opts, ui32 numNodes = 2) {
@@ -330,8 +335,11 @@ namespace {
                 settings.V2.MaxSerializeWindowSize = opts.MaxSerializeWindowSize;
             }
         };
-        return std::make_unique<TTestICCluster>(numNodes, TChannelsConfig(), /*tiSettings=*/nullptr,
-            /*loggerSettings=*/nullptr, TTestICCluster::EMPTY, TTestICCluster::TCheckerFactory{}, opts.DeadPeer,
+        const auto flags = opts.UseTls
+            ? TTestICCluster::Flags(TTestICCluster::USE_TLS | TTestICCluster::DISABLE_RDMA)
+            : TTestICCluster::EMPTY;
+        return std::make_unique<TTestICCluster>(numNodes, TChannelsConfig(), opts.TrafficInterrupter,
+            /*loggerSettings=*/nullptr, flags, TTestICCluster::TCheckerFactory{}, opts.DeadPeer,
             TNode::DefaultInflight(), customizer, TNode::TLogBackendFactory{}, /*numThreads=*/1, TVector<ui32>{0},
             opts.Locations);
     }
@@ -504,8 +512,9 @@ namespace {
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // round trips
 
-    void RunCompressedRoundTrip(EMode mode, EPayloadKind kind, const TString& name) {
+    void RunCompressedRoundTrip(EMode mode, EPayloadKind kind, const TString& name, bool useTls = false) {
         TClusterOptions opts;
+        opts.UseTls = useTls;
         opts.Node1.CompressXdc = opts.Node2.CompressXdc = mode == EMode::MainXdc;
         TLoadTrace trace;
         auto cluster = MakeCluster(opts);
@@ -672,6 +681,11 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         RunCompressedRoundTrip(EMode::MainXdc, EPayloadKind::Repetitive, "RoundTripMainXdcRepetitive");
     }
 
+    Y_UNIT_TEST(RoundTripMainXdcRepetitiveTls) {
+        SKIP_WITHOUT_URING();
+        RunCompressedRoundTrip(EMode::MainXdc, EPayloadKind::Repetitive, "RoundTripMainXdcRepetitiveTls", true);
+    }
+
     Y_UNIT_TEST(RoundTripMainXdcIncompressible) {
         SKIP_WITHOUT_URING();
         RunCompressedRoundTrip(EMode::MainXdc, EPayloadKind::Incompressible, "RoundTripMainXdcIncompressible");
@@ -772,6 +786,167 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         UNIT_ASSERT_VALUES_EQUAL(GetSessionRowValue(page, "SessionID").value(), moved->SessionId);
         for (const auto& peer : peers[source]) {
             FinishLoad(peer.Load, TDuration::Seconds(60), "compressed load across shard handoff");
+        }
+    }
+
+    Y_UNIT_TEST(TlsSessionWithBlockedWriteMigratesAndTimesOut) {
+        SKIP_WITHOUT_URING();
+        NTesting::TScopedEnvironment shards("YDB_IC_V2_SHARDS", "2");
+        TTestICCluster::TTrafficInterrupterSettings interrupter{
+            .RejectingTrafficTimeout = TDuration::Zero(),
+            .BandWidth = 0.0,
+            .Disconnect = false,
+        };
+        TClusterOptions opts;
+        opts.UseTls = true;
+        opts.Node1 = opts.Node2 = ZstdNode(true);
+        opts.TcpSocketBufferSize = 8192;
+        opts.DeadPeer = TDuration::Seconds(5);
+        opts.TrafficInterrupter = &interrupter;
+        auto cluster = MakeCluster(opts, 4);
+        constexpr ui32 me = 4; // outgoing sessions from the highest node id do not send ping requests
+
+        struct TPeer {
+            ui32 Node;
+            ui64 Handle;
+            TRunningLoad Load;
+            TConnectionMonitorActor *Monitor;
+            size_t DisconnectsBefore = 0;
+        };
+        // Three connections guarantee two on one shard; load both so either balancer candidate is backpressured.
+        std::array<TVector<TPeer>, 2> peers;
+        for (ui32 peer : {1u, 2u, 3u}) {
+            Establish(*cluster, me, peer);
+            AssertMode(*cluster, me, peer, EMode::MainXdc);
+            const TString page = GetSessionPage(*cluster, me, peer);
+            auto *monitor = new TConnectionMonitorActor(peer);
+            cluster->RegisterActor(monitor, me);
+            peers.at(GetRowCounter(page, "OwnerShard")).push_back({
+                .Node = peer, .Handle = GetRowCounter(page, "EngineHandle"), .Monitor = monitor});
+        }
+        const ui32 source = peers[0].size() >= 2 ? 0 : 1;
+
+        NLWTrace::TManager trace(*Singleton<NLWTrace::TProbeRegistry>(), true);
+        NLWTrace::TQuery query;
+        query.SetPerThreadLogSize(8192);
+        for (const char *operation : {"tls-poll-submit", "tls-retry-submit", "migrate-start", "migrate-complete"}) {
+            auto *block = query.AddBlocks();
+            block->MutableProbeDesc()->SetProvider("INTERCONNECT_V2_PROVIDER");
+            block->MutableProbeDesc()->SetName("IO");
+            auto *op = block->MutablePredicate()->AddOperators();
+            op->SetType(NLWTrace::OT_EQ);
+            op->AddArgument()->SetParam("operation");
+            op->AddArgument()->SetValue(operation);
+            block->AddAction()->MutableLogAction()->SetLogTimestamp(true);
+            if (TStringBuf(operation) == "tls-poll-submit") {
+                auto *events = block->MutablePredicate()->AddOperators();
+                events->SetType(NLWTrace::OT_EQ);
+                events->AddArgument()->SetParam("resultOrSize");
+                events->AddArgument()->SetValue(ToString(POLLOUT));
+                block->AddAction()->MutableSleepAction()->SetNanoSeconds(50'000'000);
+            }
+        }
+        trace.New("tls-migration", query);
+
+        const TRequestShape shape{
+            .InlineSize = 16 * 1024 * 1024,
+            .RopeSize = 16 * 1024 * 1024,
+            .Kind = EPayloadKind::Incompressible,
+        };
+        for (auto& peer : peers[source]) {
+            peer.Load = StartLoad(*cluster, me, peer.Node, shape, 1, 1, 1);
+        }
+        for (ui32 node = 1; node <= 4; ++node) {
+            cluster->StartBlackhole(node);
+        }
+        for (auto& peer : peers[source]) {
+            peer.DisconnectsBefore = peer.Monitor->Disconnects();
+        }
+
+        WaitFor(TDuration::Seconds(30), [&] {
+            const auto records = TLoadTrace::ReadIo(trace, "tls-migration");
+            return AllOf(peers[source], [&](const TPeer& peer) {
+                return AnyOf(records, [&](const TIoRecord& r) {
+                    return r.Session == peer.Handle && r.Operation == "tls-poll-submit" && r.Size == POLLOUT;
+                });
+            });
+        }, "TLS writes are waiting for socket readiness");
+
+        // Wait until no successful write follows either readiness poll; after that a silent peer cannot unblock them.
+        std::array<TInstant, 5> pollSince{};
+        WaitFor(TDuration::Seconds(30), [&] {
+            const auto records = TLoadTrace::ReadIo(trace, "tls-migration");
+            for (const auto& peer : peers[source]) {
+                std::optional<TIoRecord> last;
+                for (const auto& r : records) {
+                    if (r.Session == peer.Handle && (r.Operation == "tls-retry-submit"
+                            || (r.Operation == "tls-poll-submit" && r.Size == POLLOUT))) {
+                        last = r;
+                    }
+                }
+                auto& since = pollSince[peer.Node];
+                if (!last || last->Operation != "tls-poll-submit") {
+                    since = {};
+                    return false;
+                }
+                if (!since.GetValue()) {
+                    since = TInstant::Now();
+                }
+                if (TInstant::Now() - since < TDuration::MilliSeconds(100)) {
+                    return false;
+                }
+            }
+            return true;
+        }, "TLS readiness polls remain pending");
+
+        // Delayed monitoring commands keep only the source shard busy until the balancer selects a session.
+        NLWTrace::TQuery sourceLoad;
+        sourceLoad.SetPerThreadLogSize(1024);
+        auto *command = sourceLoad.AddBlocks();
+        command->MutableProbeDesc()->SetProvider("INTERCONNECT_V2_PROVIDER");
+        command->MutableProbeDesc()->SetName("Command");
+        auto *type = command->MutablePredicate()->AddOperators();
+        type->SetType(NLWTrace::OT_EQ);
+        type->AddArgument()->SetParam("type");
+        type->AddArgument()->SetValue(ToString(static_cast<ui32>(ENetwork::EvUringMonRequest)));
+        command->AddAction()->MutableLogAction()->SetLogTimestamp(true);
+        command->AddAction()->MutableSleepAction()->SetNanoSeconds(50'000'000);
+        trace.New("source-load", sourceLoad);
+
+        const TPeer *moved = nullptr;
+        i64 pendingWrites = 0;
+        WaitFor(TDuration::Seconds(30), [&] {
+            for (const auto& peer : peers[source]) {
+                GetSessionPage(*cluster, me, peer.Node);
+            }
+            const auto records = TLoadTrace::ReadIo(trace, "tls-migration");
+            for (const auto& peer : peers[source]) {
+                const auto it = std::ranges::find_if(records, [&](const TIoRecord& r) {
+                    return r.Session == peer.Handle && r.Operation == "migrate-start";
+                });
+                if (it != records.end()) {
+                    moved = &peer;
+                    pendingWrites = it->Size;
+                    return true;
+                }
+            }
+            return false;
+        }, "balancer selected a TLS session");
+        UNIT_ASSERT_GT(pendingWrites, 0);
+        WaitFor(TDuration::Seconds(30), [&] {
+            const auto records = TLoadTrace::ReadIo(trace, "tls-migration");
+            return AnyOf(records, [&](const TIoRecord& r) {
+                return r.Session == moved->Handle && r.Operation == "migrate-complete";
+            });
+        }, "TLS session with a blocked write completed its shard handoff");
+        trace.Stop("tls-migration");
+        trace.Stop("source-load");
+
+        WaitFor(opts.DeadPeer + TDuration::Seconds(20), [&] {
+            return moved->Monitor->Disconnects() > moved->DisconnectsBefore;
+        }, "dead peer detected after migrating a blocked TLS write");
+        for (ui32 node = 1; node <= 4; ++node) {
+            cluster->StopBlackhole(node);
         }
     }
 #endif

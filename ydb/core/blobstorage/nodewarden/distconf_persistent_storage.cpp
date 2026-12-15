@@ -1,4 +1,5 @@
 #include "distconf.h"
+#include "distconf_quorum.h"
 #include <google/protobuf/util/json_util.h>
 
 #include <library/cpp/openssl/crypto/sha.h>
@@ -290,7 +291,10 @@ namespace NKikimr::NStorage {
             record.MutablePromisedBallot()->CopyFrom(ballot);
             return true;
         }
-        if (requested != promised || !TDistributedConfigKeeper::CheckFingerprint(*config)) {
+        if (!votingCluster && requested != promised) {
+            return false;
+        }
+        if (!TDistributedConfigKeeper::CheckFingerprint(*config)) {
             return false;
         }
         const auto& accepted = record.GetProposedStorageConfig();
@@ -299,6 +303,7 @@ namespace NKikimr::NStorage {
         const bool sameRound = record.HasAcceptedBallot() && requested == ConfigBallotOrder(record.GetAcceptedBallot());
         if (commit) {
             if (TStorageConfigMeta(base) == TStorageConfigMeta(*config)) {
+                record.MutablePromisedBallot()->CopyFrom(ballot);
                 return true;
             }
             if (!sameAccepted) {
@@ -309,6 +314,7 @@ namespace NKikimr::NStorage {
                 record.MutableProposedStorageConfig()->CopyFrom(*config);
                 record.MutableAcceptedBallot()->CopyFrom(ballot);
             }
+            record.MutablePromisedBallot()->CopyFrom(ballot);
             record.SetCommitPendingFingerprint(config->GetFingerprint());
             return true;
         }
@@ -324,6 +330,8 @@ namespace NKikimr::NStorage {
             }
             record.MutableProposedStorageConfig()->CopyFrom(*config);
         }
+        // The Accept quorum may include a voter that missed Prepare.
+        record.MutablePromisedBallot()->CopyFrom(ballot);
         record.MutableAcceptedBallot()->CopyFrom(ballot);
         return true;
     }
@@ -343,6 +351,36 @@ namespace NKikimr::NStorage {
             return false;
         }
         if (record.HasAcceptedBallot() && !ConfirmsAcceptedValue(config, record.GetProposedStorageConfig())) {
+            return false;
+        }
+        record.MutableCommittedStorageConfig()->CopyFrom(config);
+        record.ClearAcceptedBallot();
+        record.ClearProposedStorageConfig();
+        record.ClearCommitPendingFingerprint();
+        return true;
+    }
+
+    bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+            const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path) {
+        if (!IsVotingConfig(config) || !TDistributedConfigKeeper::CheckFingerprint(config)) {
+            return false;
+        }
+        const auto voters = GetConfigVoters(config);
+        if (!voters.DisksSize() || std::ranges::any_of(voters.GetDisks(), [&](const auto& disk) {
+                return disk.GetNodeId().GetNodeId() == nodeId && disk.GetPath() == path;
+            })) {
+            return false;
+        }
+        if (record.HasCommittedStorageConfig()) {
+            const auto& base = record.GetCommittedStorageConfig();
+            // A fresh decision can supersede a minority vote, but not a pending commit.
+            const auto& decided = record.GetCommitPendingFingerprint().empty() ? base : record.GetProposedStorageConfig();
+            if (!IsVotingConfig(base) || !record.HasPromisedBallot() || !record.HasAcceptedBallot()
+                    || !IsValidConfigBallotRecord(record) || !CanAdvanceCheckpoint(config, decided)
+                    || base.GetSelfAssemblyUUID() != config.GetSelfAssemblyUUID() || base.GetClusterUUID() != config.GetClusterUUID()) {
+                return false;
+            }
+        } else if (HasConfigBallot(record) || record.HasProposedStorageConfig()) {
             return false;
         }
         record.MutableCommittedStorageConfig()->CopyFrom(config);
@@ -599,6 +637,11 @@ namespace NKikimr::NStorage {
                 }
 
                 for (const auto& [path, m, guid] : msg.MetadataPerPath) {
+                    if (task.Request.HasVotingLayout() && (!SelfManagementEnabled || !LocalCommittedStorageConfig
+                            || !UsesConfigBallot(*LocalCommittedStorageConfig) || !IsValidConfigBallotRecord(m)
+                            || m.HasAcceptedBallot())) {
+                        continue; // the spare cannot accept a transfer yet
+                    }
                     auto addConfig = [&, path = path, guid = guid](const auto& config, auto func, auto& set) {
                         auto& ptr = set[config];
                         if (!ptr) {
@@ -688,6 +731,9 @@ namespace NKikimr::NStorage {
             } else {
                 // apply locally committed storage configuration if any, or else apply startup YAML config
                 ApplyStorageConfig(*(LocalCommittedStorageConfig ?: BaseConfig));
+                for (const auto& [path, record] : MetadataByPath) {
+                    ObservePendingCommit(record);
+                }
 
                 if (LocalCommittedStorageConfig) { // write back committed configuration to all drives that do not have it
                     std::vector<TString> drivesToWrite = GetDrives(*LocalCommittedStorageConfig);

@@ -560,6 +560,11 @@ void TVChunk::OnCopyProgress(ui64 totalBytes)
     MaybeStartPersist();
 }
 
+void TVChunk::OnWorkQueued()
+{
+    ScheduleCleaningUp();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
@@ -586,13 +591,7 @@ void TVChunk::DoStart()
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     DirectBlockGroup->Register(weak_from_this());
-    BlocksDirtyMap->SetWorkQueuedCallback(
-        [weakSelf = weak_from_this()]()
-        {
-            if (auto self = weakSelf.lock()) {
-                self->ScheduleCleaningUp();
-            }
-        });
+    BlocksDirtyMap->SetClient(weak_from_this());
 
     LOG_DEBUG(
         *ActorSystem,

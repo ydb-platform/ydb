@@ -1,5 +1,7 @@
 #pragma once
 
+#include "public.h"
+
 #include "ddisk_state.h"
 #include "hints.h"
 #include "inflight_info.h"
@@ -19,12 +21,26 @@
 #include <util/generic/set.h>
 #include <util/generic/vector.h>
 
-#include <functional>
 #include <memory>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 class TVChunkConfig;
+
+////////////////////////////////////////////////////////////////////////////////
+
+// The owner of a dirty map. It runs the flush and erase work that the dirty
+// map queues.
+struct IDirtyMapClient
+{
+    virtual ~IDirtyMapClient() = default;
+
+    // Called each time an event queues a record for flush or erase, for
+    // example a PBuffer lock release, a host enabled again, the restore or a
+    // belated write. Records that a flush or erase pass postpones and queues
+    // again cause no call: the client retries them while they stay queued.
+    virtual void OnWorkQueued() = 0;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -51,12 +67,9 @@ public:
         ui16 blockCount);
     ~TBlocksDirtyMap() override;
 
-    // Called each time an event queues a record for flush or erase, for
-    // example a PBuffer lock release, a host enabled again, the restore or a
-    // belated write. The owner schedules the work. Records that a flush or
-    // erase pass postpones and queues again do not call it: the owner retries
-    // them while they stay queued.
-    void SetWorkQueuedCallback(std::function<void()> callback);
+    // Sets the client that is notified about queued work. A dirty map
+    // without a client notifies nobody.
+    void SetClient(IDirtyMapClientWeakPtr client);
 
     // Existing DDisks retain their Behind state; newly added DDisks start
     // with full Behind only when the VChunk is touched.
@@ -252,16 +265,6 @@ private:
         const TInflightInfo& inflight,
         THostMask ddisks);
 
-    // Returns whether a Sync sent to the DDisk over the range is pending.
-    [[nodiscard]] bool HasInflightFlush(
-        THostIndex host,
-        TBlockRange16 range) const;
-    void NotifyWorkQueued();
-    // Starts the range syncs of the DDisk that no pending Sync holds back any
-    // more. The records that a completed Sync held back stay queued for flush
-    // and need no notification.
-    void StartUnblockedRangeSyncs(THostIndex host);
-
     [[nodiscard]] bool HasOlderUnflushedOverlap(
         TPBufferKey pBufferKey,
         TBlockRange16 range);
@@ -269,6 +272,17 @@ private:
     [[nodiscard]] bool HasOlderOverlap(
         TPBufferKey pBufferKey,
         TBlockRange16 range);
+
+    // Returns whether a Sync sent to the DDisk over the range is pending.
+    [[nodiscard]] bool HasInflightFlush(
+        THostIndex host,
+        TBlockRange16 range) const;
+    // Starts the range syncs of the DDisk that no pending Sync holds back any
+    // more. The records that a completed Sync held back stay queued for flush
+    // and need no notification.
+    void StartUnblockedRangeSyncs(THostIndex host);
+    // Tells the client that an event queued a record for flush or erase.
+    void NotifyWorkQueued();
 
     [[nodiscard]] bool CheckEraseAbility(
         TBlockRange16 range,
@@ -328,7 +342,7 @@ private:
     TVector<std::unique_ptr<TInflightFlushTransportMap>>
         InflightFlushTransports;
 
-    std::function<void()> WorkQueued;
+    IDirtyMapClientWeakPtr Client;
 
     // DDisks freshness state.
     TVector<TDDiskState> DDiskStates;

@@ -705,8 +705,16 @@ public:
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
         const auto start = Runtime.GetCurrentTime();
         Reply(NYdb::EStatus::UNAUTHORIZED);
+        Regrant();
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
         UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
+    }
+
+    // A retry gives the permission back and asks for it again.
+    void Regrant() {
+        Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelDropStream>(Parent);
+        Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
+        Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
     }
 
     void CheckAmbiguousAbsence() {
@@ -727,6 +735,7 @@ public:
             const auto start = Runtime.GetCurrentTime();
             Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
                 NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(status, {}), parent, std::move(children))));
+            Regrant();
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
             UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
         }
@@ -1070,6 +1079,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TConsumerRemovalFixture test("20");
         test.DescribeTopic(20);
         test.Deny();
+        test.Regrant();
         test.DescribeTopic(40);
         test.DescribePath(40);
         test.CheckFinished();

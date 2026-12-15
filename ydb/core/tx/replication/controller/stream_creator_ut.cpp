@@ -52,6 +52,27 @@ Y_UNIT_TEST_SUITE(ReplicationTestEnv) {
 Y_UNIT_TEST_SUITE(StreamCreator) {
     using namespace NTestHelpers;
 
+    // Grants every permission request like the controller would: a retry gives the permission back and asks again.
+    class TPermissionGranter: public TActor<TPermissionGranter> {
+    public:
+        explicit TPermissionGranter(const TActorId& edge)
+            : TActor(&TThis::StateWork)
+            , Edge(edge)
+        {
+        }
+
+        STFUNC(StateWork) {
+            if (ev->GetTypeRewrite() == TEvPrivate::TEvRequestCreateStream::EventType) {
+                Send(ev->Sender, new TEvPrivate::TEvAllowCreateStream());
+            } else {
+                TActivationContext::Forward(ev, Edge);
+            }
+        }
+
+    private:
+        const TActorId Edge;
+    };
+
     Y_UNIT_TEST(TargetStreamPathsAreCanonical) {
         const NKikimrReplication::TReplicationConfig config;
         TReplication replication(1, TPathId(1, 1), config, "/Root");
@@ -150,8 +171,9 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             ev.Reset();
         });
 
+        const auto startedAt = runtime.GetCurrentTime();
         creator = runtime.Register(CreateStreamCreator({
-            .Parent = env.GetSender(),
+            .Parent = runtime.Register(new TPermissionGranter(env.GetSender())),
             .Proxy = env.GetYdbProxy(),
             .ReplicationId = 1,
             .TargetId = 1,
@@ -163,9 +185,6 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .ResolvedTimestamps = TDuration::Seconds(10),
         }));
         runtime.EnableScheduleForActor(creator);
-        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender(), TDuration::Seconds(30)));
-        const auto startedAt = runtime.GetCurrentTime();
-        runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         // Real SDK requests progress independently of simulated time. The test
         // runner's wall-clock timeout bounds these waits.
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
@@ -296,7 +315,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         });
 
         creator = runtime.Register(CreateStreamCreator({
-            .Parent = env.GetSender(),
+            .Parent = runtime.Register(new TPermissionGranter(env.GetSender())),
             .Proxy = env.GetYdbProxy(),
             .ReplicationId = 1,
             .TargetId = 1,
@@ -308,10 +327,6 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .ResolvedTimestamps = std::nullopt,
         }));
         runtime.EnableScheduleForActor(creator);
-        const auto request = runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(
-            env.GetSender(), TDuration::Seconds(30));
-        UNIT_ASSERT(request);
-        runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         runtime.WaitFor("first proxy response to stream creator", [&] { return firstResponseType != 0; },
             TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(firstResponseType, TEvYdbProxy::TEvAlterTableResponse::EventType);
@@ -655,7 +670,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Result.GetIssues().ToString(), "__omit_backup");
 
         const auto creator = runtime.Register(CreateStreamCreator({
-            .Parent = env.GetSender(),
+            .Parent = runtime.Register(new TPermissionGranter(env.GetSender())),
             .Proxy = env.GetYdbProxy(),
             .ReplicationId = 1,
             .TargetId = 1,
@@ -667,8 +682,6 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .ResolvedTimestamps = std::nullopt,
         }));
         runtime.EnableScheduleForActor(creator);
-        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender()));
-        runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(rejectedRequests, 1); // only the explicit probe; the controller uses the legacy marker
@@ -1146,6 +1159,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                     original = proto.DebugString();
                     setup.Runtime.GetAppData().ReplicationConfig.SetEnableOmitBackupAttribute(!enabled);
                     setup.Reply<TEvYdbProxy::TEvAlterTableResponse>(request->Cookie, NYdb::EStatus::UNAVAILABLE);
+                    UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
+                    setup.Allow();
                 } else {
                     UNIT_ASSERT_VALUES_EQUAL(proto.DebugString(), original);
                     setup.Reply<TEvYdbProxy::TEvAlterTableResponse>(request->Cookie, NYdb::EStatus::BAD_REQUEST);
@@ -1153,6 +1168,21 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             }
             setup.Finish(NYdb::EStatus::BAD_REQUEST);
         }
+    }
+
+    Y_UNIT_TEST(RetryReleasesPermissionAndReplaysOperation) {
+        TStreamSetup setup;
+        const auto consumer = setup.CreateConsumer();
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(consumer->Cookie, NYdb::EStatus::UNAVAILABLE);
+        UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
+        setup.Allow();
+        const auto replay = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(TStreamSetup::Settings(replay).AddConsumers_.size(), 1);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(replay->Cookie);
+        setup.VerifyConsumer();
+        const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
+        setup.Finish();
     }
 
     Y_UNIT_TEST(FiniteAvailabilityBeforeShortRetention) {

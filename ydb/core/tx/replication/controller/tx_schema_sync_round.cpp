@@ -96,8 +96,7 @@ public:
         if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
-            if (state.NotReplicated != result.NotReplicated) {
-                state.NotReplicated = result.NotReplicated;
+            if (SetNotReplicated(state, result.NotReplicated)) {
                 PersistNotReplicated(db, rid, state.NotReplicated);
             }
             state.NotReplicatedCount = result.NotReplicated.size();
@@ -884,7 +883,9 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     // The last walk's topics that are not replicated stay listed as rows with their reasons.
     THashSet<TString> keptPaths;
     for (const auto& [_, object] : kept) {
-        keptPaths.insert(object.SrcPath);
+        if (object.Kind == TReplication::ETargetKind::Topic) {
+            keptPaths.insert(object.SrcPath);
+        }
     }
     for (const auto& entry : state.NotReplicated) {
         if (!entry.Topic || !keptPaths.insert(entry.Path).second) {

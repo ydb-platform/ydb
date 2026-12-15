@@ -449,6 +449,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.WaitFor([&] { return !DstExists(env, TSchemaSyncEnv::ReplicationPath); }, "replication dropped");
     }
 
+    // A table kept at DONE for its skipped index does not hide a skipped topic that the last walk saw at its path.
+    Y_UNIT_TEST(DoneKeepsTopicAtPathOfKeptTable) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {
+            "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));"});
+        env.CreateTopic(env.Source, "/Root/src/topic");
+        env.WaitFor([&] {
+            return env.Describe().GetSchemaSync().NotReplicatedDetailsSize() == 2 && env.ScanConfirmedTargets() == 1;
+        }, "index and topic listed, scan confirmed");
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+
+        // Stands in for a topic that replaced the table between two walks: the table row is still in the catalog.
+        const auto rows = env.LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SchemaObjects key '('('SrcPath (Utf8 '"/Root/src/topic"))))))
+        ))", env.GetReplicationId(), rows.GetList(0).GetStruct(0).GetOptional().GetUint64()));
+        env.RebootController();
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                env.RebootController();
+            }
+            const auto desc = env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 2, desc.ShortDebugString());
+            const auto table = FindObject(env, "/Root/src/topic", TObject::OBJECT_STATE_ACTIVE);
+            UNIT_ASSERT_C(table.has_value(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL((int)table->GetKind(), (int)TObject::OBJECT_KIND_TABLE);
+            const auto topic = FindObject(env, "/Root/src/topic", TObject::OBJECT_STATE_BLOCKED);
+            UNIT_ASSERT_C(topic.has_value(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL((int)topic->GetKind(), (int)TObject::OBJECT_KIND_TOPIC);
+            UNIT_ASSERT_VALUES_EQUAL(topic->GetIssue(), "Not replicated: Topics are not followed");
+        }
+    }
+
     // Index scans are confirmed like table scans; DONE keeps a table whose index scan is not confirmed.
     Y_UNIT_TEST(DoneListsTableWithUnconfirmedIndexScan) {
         using TObject = NKikimrReplication::TSchemaSyncState;

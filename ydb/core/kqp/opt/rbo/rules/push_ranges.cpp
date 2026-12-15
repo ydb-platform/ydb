@@ -993,21 +993,21 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         // The read stays a full scan of the main table, but its predicate may still pin the leading key columns of an index,
         // e.g. a constant column every index starts with. A lookup join can probe that index by those constants followed by
         // its join keys, so the cost-based lookup join selection gets the point prefixes, kept on the read without ranges.
-        if (winnerIdx == 0 && !forcedIndexMeta && allPointPrefixes && IsCostBasedLookupJoinSelectionEnabled(kqpCtx)
+
+        const bool lookupJoinCanUsePrefixes = allPointPrefixes && IsCostBasedLookupJoinSelectionEnabled(kqpCtx)
+            && kqpCtx.Config->IsAutoIndexSelectionForIndexLookupJoinEnabled()
+            && kqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin() && (kqpCtx.IsDataQuery() || kqpCtx.IsGenericQuery());
+
+        if (winnerIdx == 0 && !forcedIndexMeta && lookupJoinCanUsePrefixes
             && read->GetTableStorageType() == NYql::EStorageType::RowStorage && !pointPrefixes.empty()) {
-            TOpRead::TRangeInfo prefixesOnly{
+            // Annotated in place and the input returned: the plan, its types and metadata do not change
+            read->RangeInfo = TOpRead::TRangeInfo {
                 .KeyColumns = mainMeta.KeyColumnNames,
                 .PointPrefixes = std::move(pointPrefixes),
                 .MainTable = mainMeta.Name,
             };
-            // OriginalPredicate stays as it was: the filter above still applies the whole predicate and its selectivity.
-            auto newRead = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable,
-                                                  read->OlapFilterLambda, read->Limit, std::move(prefixesOnly), read->OriginalPredicate,
-                                                  read->SortDir, read->Props, read->Pos, read->RequireSortedRead);
-            newRead->ForcePrimary = read->ForcePrimary;
-            newRead->ForceIndex = read->ForceIndex;
-            return MakeIntrusive<TOpFilter>(newRead, filter->Pos, filter->Props, filter->GetFilterExpression(), filter->PartiallyPushedDown);
         }
+
         return input;
     }
 

@@ -8,6 +8,14 @@ When using `BulkUpsert` to insert data into [columnar tables](../../concepts/dat
 
 {% endnote %}
 
+## Updating some columns in an existing row {#partial-updates}
+
+In {{ ydb-short-name }} 26.3.1.31, `BulkUpsert` on a row table preserves omitted column values in an existing row. For a columnar table, provide a value for every column. You can pass an explicit `NULL` for a nullable column. If you omit such a column from `BulkUpsertColumns`, the synchronous Python SDK 3.31.2 raises `SchemeError` with the message `All columns are required during BulkUpsert for column table`. The existing row retains its previous values.
+
+To update specific fields in an existing row in a columnar table, run [`UPDATE`](../../yql/reference/syntax/update.md) through Query Service. Specify the fields to change in `SET` and filter by primary key in `WHERE`. The row retains all other field values.
+
+## Examples {#examples}
+
 Below are code examples that use the built‑in {{ ydb-short-name }} SDK bulk upsert facilities:
 
 {% list tabs %}

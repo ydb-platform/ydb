@@ -159,7 +159,7 @@ namespace NActors {
             TPoolsMask mask = 0;
             for (const auto& pa : AllowedPools) {
                 if (pa.PoolId < MaxPools) {
-                    mask &= (1ull << pa.PoolId);
+                    mask |= (1ull << pa.PoolId);
                 }
             }
             return mask;

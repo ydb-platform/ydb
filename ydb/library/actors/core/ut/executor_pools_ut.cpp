@@ -307,6 +307,14 @@ Y_UNIT_TEST_SUITE(ExecutorPoolsTests) {
         }
     }
 
+    Y_UNIT_TEST(CpuAllocationMaskIncludesAllowedPools) {
+        TCpuAllocation allocation{};
+        UNIT_ASSERT_VALUES_EQUAL(allocation.GetPoolsMask(), 0ull);
+
+        allocation.AllowedPools = {{1}, {3}, {3}, {MaxPools}};
+        UNIT_ASSERT_VALUES_EQUAL(allocation.GetPoolsMask(), (1ull << 1) | (1ull << 3));
+    }
+
     Y_UNIT_TEST(ReceiveActivationForEachRevolvingCounter) {
         std::unique_ptr<IExecutorPool> pool = std::make_unique<TBasicExecutorPool>(TBasicExecutorPoolConfig{
             .Threads = 1

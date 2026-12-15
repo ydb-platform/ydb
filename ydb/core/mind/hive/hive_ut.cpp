@@ -8665,6 +8665,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         blocked.Stop().Unblock();
     }
 
+    NKikimrHive::TTabletInfo GetHiveTabletInfo(
+            TTestActorRuntime& runtime, ui64 hiveTablet, ui64 tabletId, const TActorId& sender, bool returnChannelHistory = false) {
+        runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo({
+            .TabletId = tabletId,
+            .ReturnChannelHistory = returnChannelHistory,
+        }), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(sender);
+        UNIT_ASSERT(response);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.TabletsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetTablets(0).GetTabletID(), tabletId);
+        return record.GetTablets(0);
+    }
+
     Y_UNIT_TEST(TestReassignTabletsWithExternalBoot) {
         TTestBasicRuntime runtime(2, false);
         Setup(runtime, true, 3);

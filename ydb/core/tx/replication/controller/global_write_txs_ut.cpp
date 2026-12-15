@@ -235,6 +235,21 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.begin()->first.To, Version(30));
     }
 
+    Y_UNIT_TEST(ShouldExtendWriteTxToCommitOnlyDownWhenPendingVersionsAreLowerAndHigher) {
+        // given
+        auto writeTxs = MakeWriteTxs(5, {1, 2});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {}, 0, TRowVersion::Min());
+
+        // when
+        writeTxs.ExtendWriteTxToCommitDown(Pending({Version(10), Version(40)}));
+
+        // then
+        const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.begin()->first.From, Version(10));
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.begin()->first.To, Version(30));
+    }
+
     Y_UNIT_TEST(ShouldAssignLaterWriteTxWhenIndexBuildExists) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});

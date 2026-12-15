@@ -5517,25 +5517,35 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
             siblingWorker.ReplicationId(), siblingWorker.TargetId()));
-        SendHeartbeat(env, controllerId, barrierWorker, TRowVersion(50, 0));
-        SendHeartbeat(env, controllerId, siblingWorker, TRowVersion(50, 0));
         DescribeReplication(env, info);
-
-        // Allocate the later source interval first, making its write ID
-        // numerically smaller than the earlier interval's ID.
-        const auto laterResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(19000, 0)}));
-        const auto laterTxId = laterResult->Get()->Record.GetVersionTxIds(0).GetTxId();
-        const auto earlierResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
-        const auto earlierTxId = earlierResult->Get()->Record.GetVersionTxIds(0).GetTxId();
-        UNIT_ASSERT(laterTxId);
-        UNIT_ASSERT(earlierTxId);
-        UNIT_ASSERT_VALUES_UNEQUAL(laterTxId, earlierTxId);
 
         const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
         runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto firstResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto firstTxId = firstResult->Get()->Record.GetVersionTxIds(0).GetTxId();
+        SendHeartbeat(env, controllerId, barrierWorker, TRowVersion(10000, 0));
+        SendHeartbeat(env, controllerId, siblingWorker, TRowVersion(10000, 0));
+        const auto firstCommit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        auto firstSuccess = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        firstSuccess->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(firstCommit->Sender, env.GetSender(), firstSuccess.Release(), 0, firstTxId));
+        UNIT_ASSERT(WaitFor([&] {
+            return DescribeReplication(env, info)->Get()->Record.GetTransactions().assigned_size() == 0;
+        }));
+
+        // Allocate the later source interval first, making its write ID
+        // numerically smaller than the earlier interval's ID.
+        const auto laterResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(29000, 0)}));
+        const auto laterTxId = laterResult->Get()->Record.GetVersionTxIds(0).GetTxId();
+        const auto earlierResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
+        const auto earlierTxId = earlierResult->Get()->Record.GetVersionTxIds(0).GetTxId();
+        UNIT_ASSERT(laterTxId);
+        UNIT_ASSERT(earlierTxId);
+        UNIT_ASSERT_VALUES_UNEQUAL(laterTxId, earlierTxId);
 
         const auto schema = MakeSchemaChange();
         env.SendAsync(controllerId, MakeSchemaChangeReport(barrierWorker, schema));
@@ -5557,7 +5567,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         RequestPause(env, info, 2000);
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
 
-        const auto assignedVersion = TRowVersion(20000, 0);
+        const auto assignedVersion = TRowVersion(30000, 0);
         SendHeartbeat(env, controllerId, barrierWorker, assignedVersion);
         SendHeartbeat(env, controllerId, siblingWorker, assignedVersion);
 
@@ -6572,6 +6582,23 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), laggingTxId);
         UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), 2);
         runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    Y_UNIT_TEST(ShouldJoinFirstWriteTxWhenLowerVersionArrivesAfterHeartbeatQuorum) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 25000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(10000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(30000, 0));
+        DescribeReplication(env, info);
+
+        // when
+        const auto lowerTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(lowerTxId, scanTxId);
     }
 }
 

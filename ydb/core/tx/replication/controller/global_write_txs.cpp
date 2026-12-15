@@ -144,6 +144,18 @@ TWriteTxAssignment TGlobalWriteTxs::AssignSharedWriteTx(const TPendingWriteVersi
     return result;
 }
 
+void TGlobalWriteTxs::ExtendWriteTxToCommitDown(const TPendingWriteVersions& pendingVersions) {
+    if (AssignedTxIds.empty() || pendingVersions.empty()) {
+        return;
+    }
+
+    const auto& range = AssignedTxIds.begin()->first;
+    const auto& version = pendingVersions.begin()->first;
+    if (version < range.From) {
+        ExtendWriteTx(range.To, version);
+    }
+}
+
 std::optional<TAssignedWriteTx> TGlobalWriteTxs::AssignIndexWriteTx(
     const TRowVersion& version,
     const TRowVersion& joinVersion,

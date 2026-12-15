@@ -53,10 +53,18 @@ size_t TController::CountHeartbeatParticipants() const {
     });
 }
 
+bool TController::IsBeforeFirstInitialScanCommit(const TReplication& replication) const {
+    return replication.GetConfig().GetInitialScan() && !CommittingTxId && IndexBuilds.empty()
+        && CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) == TRowVersion::Min();
+}
+
+bool TController::MayBeProposedBeforeRestart(const TAssignedWriteTx& writeTx) const {
+    return RestartedBeforeFirstCommit && !WorkersByHeartbeat.empty()
+        && WorkersByHeartbeat.begin()->first >= writeTx.Version;
+}
+
 bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const {
-    if (!replication.GetConfig().GetInitialScan() || CommittingTxId || !IndexBuilds.empty()
-        || CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) != TRowVersion::Min())
-    {
+    if (!IsBeforeFirstInitialScanCommit(replication)) {
         return false;
     }
 
@@ -78,13 +86,23 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
     }
 
     const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
-    const bool mayBeProposed = RestartedBeforeFirstCommit && earliest && !WorkersByHeartbeat.empty()
-        && WorkersByHeartbeat.begin()->first >= earliest->Version;
+    const bool mayBeProposed = earliest && MayBeProposedBeforeRestart(*earliest);
     return !mayBeProposed || AnyOf(targets, [&](const auto* target) {
         return AllOf(target->GetWorkers(), [&](ui64 workerId) {
             return !WorkersWithHeartbeat.contains(TWorkerId(replication.GetId(), target->GetId(), workerId));
         });
     });
+}
+
+bool TController::ShouldJoinFirstWriteTx(const TReplication& replication) const {
+    const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
+    if (!earliest || !IsBeforeFirstInitialScanCommit(replication) || MayBeProposedBeforeRestart(*earliest)) {
+        return false;
+    }
+
+    return CountIf(replication.GetTargets(), [](const auto* target) {
+        return target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
+    }) >= 2;
 }
 
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {

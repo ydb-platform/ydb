@@ -11080,6 +11080,13 @@
             "uri": "https://{canondata_backend}/1597364/1b74bb05fc5b59f34584c9d093d475bc1362f956/resource.tar.gz#test_sql2yql.test_select_yql-named_node_subquery_in_chain_/sql.yql"
         }
     ],
+    "test_sql2yql.test[select_yql-named_node_subquery_order_by]": [
+        {
+            "checksum": "55b62837aa77dc229e0d037fd1f54dce",
+            "size": 5729,
+            "uri": "https://{canondata_backend}/1600758/d23baacd90eb065509e97560ba69ee32b8d8d030/resource.tar.gz#test_sql2yql.test_select_yql-named_node_subquery_order_by_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[select_yql-named_node_subquery_scalar]": [
         {
             "checksum": "7fdbe743f9c5a7a97c97ad2830ab7869",
@@ -11316,6 +11323,13 @@
             "checksum": "99fcd3f27c52d9962de8662a1028f20c",
             "size": 1506,
             "uri": "https://{canondata_backend}/1597364/1b74bb05fc5b59f34584c9d093d475bc1362f956/resource.tar.gz#test_sql2yql.test_select_yql-select_op_precedence_union_intersect_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-select_op_result_column_order]": [
+        {
+            "checksum": "61f68c9fe5033302bda118580cf50594",
+            "size": 1771,
+            "uri": "https://{canondata_backend}/1925842/d64a10c374eb08fb998bc9a9c3a47f4e7d0b63d6/resource.tar.gz#test_sql2yql.test_select_yql-select_op_result_column_order_/sql.yql"
         }
     ],
     "test_sql2yql.test[select_yql-select_op_union_all]": [
@@ -20457,6 +20471,11 @@
             "uri": "file://test_sql_format.test_select_yql-named_node_subquery_in_chain_/formatted.sql"
         }
     ],
+    "test_sql_format.test[select_yql-named_node_subquery_order_by]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-named_node_subquery_order_by_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[select_yql-named_node_subquery_scalar]": [
         {
             "uri": "file://test_sql_format.test_select_yql-named_node_subquery_scalar_/formatted.sql"
@@ -20625,6 +20644,11 @@
     "test_sql_format.test[select_yql-select_op_precedence_union_intersect]": [
         {
             "uri": "file://test_sql_format.test_select_yql-select_op_precedence_union_intersect_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-select_op_result_column_order]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-select_op_result_column_order_/formatted.sql"
         }
     ],
     "test_sql_format.test[select_yql-select_op_union_all]": [

@@ -3,6 +3,8 @@
 #include "context.h"
 #include "source.h"
 
+#include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/overloaded.h>
 #include <util/generic/scope.h>
 #include <util/stream/output.h>
@@ -1337,6 +1339,47 @@ TSourcePtr ToTableExpression(TYqlSource source) {
 
 TNodePtr ToTableExpression(TNodePtr source) {
     return ToTableExpression(TYqlSource{.Node = std::move(source)});
+}
+
+bool HasUnprojectedOrderByColumn(const TNodePtr& source) {
+    const auto* select = dynamic_cast<const TYqlSelectNode*>(source.Get());
+    if (!select || select->Args().SetItems.size() != 1 || select->Args().Limit || select->Args().Offset) {
+        return false;
+    }
+
+    const auto& item = select->Args().SetItems.front();
+    if (!item.OrderBy) {
+        return false;
+    }
+
+    THashSet<TString> projected;
+    for (const auto& term : item.Projection) {
+        if (term->IsAsterisk()) {
+            return false;
+        }
+        if (term->GetLabel()) {
+            projected.insert(term->GetLabel());
+        } else if (const auto* column = term->GetColumnName()) {
+            projected.insert(*column);
+            if (const auto* source = term->GetSourceName(); source && *source) {
+                projected.insert(DotJoin(*source, *column));
+            }
+        } else {
+            return false;
+        }
+    }
+
+    return AnyOf(item.OrderBy->Keys, [&](const auto& key) {
+        const auto* column = key->OrderExpr->GetColumnName();
+        if (!column) {
+            return false;
+        }
+        // ToTableExpression replaces the original source alias.
+        if (const auto* qualifier = key->OrderExpr->GetSourceName(); qualifier && *qualifier) {
+            return true;
+        }
+        return !projected.contains(*column) && !key->OrderExpr->CanBeType();
+    });
 }
 
 TYqlSelectArgs DestructYqlSelect(TNodePtr node) {

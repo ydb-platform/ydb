@@ -796,7 +796,8 @@ IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
     }
 
     // A rewritten star may now consist entirely of scalar result items.
-    if (hasStar) {
+    // Legacy also wraps a set operation with a top-level ORDER BY in SELECT *.
+    if (hasStar || (!ctx.Types.PositionalUnionAll && HasSetting(select.Head(), "sort"))) {
         return IGraphTransformer::TStatus::Repeat;
     }
 

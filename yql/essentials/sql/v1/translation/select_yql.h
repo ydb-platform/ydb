@@ -155,6 +155,8 @@ TSourcePtr ToTableExpression(TYqlSource source);
 
 TNodePtr ToTableExpression(TNodePtr source);
 
+bool HasUnprojectedOrderByColumn(const TNodePtr& source);
+
 TYqlSelectArgs DestructYqlSelect(TNodePtr node);
 
 TNodePtr BuildYqlTableRef(TPosition position, TYqlTableRefArgs&& args);

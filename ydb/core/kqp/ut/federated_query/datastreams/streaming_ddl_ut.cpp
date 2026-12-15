@@ -15,6 +15,7 @@
 #include <ydb/public/lib/ydb_cli/commands/interactive/common/json_utils.h>
 
 #include <fmt/format.h>
+#include <util/system/sanitizers.h>
 
 #include <random>
 
@@ -4416,9 +4417,13 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(CreateStreamingQueryUnderTimeout, TStreamingWithSchemaSecretsTestFixture) {
+        // CREATE uses the ordinary query timeout. Give it time to start the stream under sanitizers,
+        // then check that the stream outlives both defaults.
+        constexpr ui32 timeoutSeconds = NSan::PlainOrUnderSanitizer(3u, 15u);
+        constexpr auto observationPeriod = TDuration::Seconds(timeoutSeconds + 2);
         auto& config = *SetupAppConfig().MutableQueryServiceConfig();
-        config.SetQueryTimeoutDefaultSeconds(3);
-        config.SetScriptOperationTimeoutDefaultSeconds(3);
+        config.SetQueryTimeoutDefaultSeconds(timeoutSeconds);
+        config.SetScriptOperationTimeoutDefaultSeconds(timeoutSeconds);
 
         constexpr char inputTopicName[] = "createStreamingQueryUnderTimeoutInputTopic";
         constexpr char outputTopicName[] = "createStreamingQueryUnderTimeoutOutputTopic";
@@ -4441,11 +4446,11 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             "output_topic"_a = outputTopicName
         ));
         CheckScriptExecutionsCount(1, 1);
-        Sleep(TDuration::Seconds(5));
+        Sleep(observationPeriod);
 
         WriteTopicMessage(inputTopicName, "data1");
         ReadTopicMessage(outputTopicName, "data1");
-        Sleep(TDuration::Seconds(5));
+        Sleep(observationPeriod);
 
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
         const auto& result = ExecQuery("SELECT RetryCount FROM `.sys/streaming_queries`");

@@ -12,7 +12,6 @@ directory's `linters.make.inc`. Coverage applies to the listed subtrees.
 
 | Team | Enabled scope | Style | Configuration |
 | --- | --- | --- | --- |
-| Driver initializers | `ydb/core/driver_lib/columnshard`, `ydb/core/driver_lib/conveyor` | Common | [.github/config/cpp_format/.clang-format](../../config/cpp_format/.clang-format) |
 | CS (`@ydb-platform/cs`) | `ydb/core/tx/columnshard` | Common | [.github/config/cpp_format/.clang-format](../../config/cpp_format/.clang-format) |
 | NBS (`@ydb-platform/nbs_yandex`) | `ydb/core/nbs` | Own | [ydb/core/nbs/.clang-format](../../../ydb/core/nbs/.clang-format) |
 | FQ (`@ydb-platform/fq`) | 63 FQ roots listed in [autoincludes.json](../../../build/internal/conf/autoincludes.json) | Common | [.github/config/cpp_format/.clang-format](../../config/cpp_format/.clang-format) |

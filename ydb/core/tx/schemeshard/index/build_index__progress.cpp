@@ -1819,6 +1819,7 @@ private:
             auto* settings = ev->Record.MutableColumnBuildSettings();
             buildInfo.SerializeToProto(Self, settings);
             if (buildInfo.IsBuildGeneratedColumn()) {
+                buildInfo.Shards.at(shardIdx).ReceivedMetering = TMeteringStatsHelper::ZeroValue();
                 settings->mutable_column(0)->SetGeneratedProgram(buildInfo.BuildColumns.front().GeneratedProgram);
             }
         } else {
@@ -4700,6 +4701,41 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         auto stats = GetMeteringStats();
+        if constexpr (std::is_same_v<TEvResponse, TEvDataShard::TEvBuildIndexProgressResponse>) {
+            if (buildInfo.IsBuildGeneratedColumn() && record.HasMeteringStats()
+                && record.GetStatus() != NKikimrIndexBuilder::ABORTED)
+            {
+                const auto& received = record.GetMeteringStats();
+                auto& previous = shardStatus.ReceivedMetering;
+                const bool stale = received.GetUploadRows() < previous.GetUploadRows()
+                    || received.GetUploadBytes() < previous.GetUploadBytes()
+                    || received.GetReadRows() < previous.GetReadRows()
+                    || received.GetReadBytes() < previous.GetReadBytes()
+                    || received.GetCpuTimeUs() < previous.GetCpuTimeUs();
+                if (stale) {
+                    stats = TMeteringStatsHelper::ZeroValue();
+                } else {
+                    stats = received - previous;
+                    previous = received;
+                    UpdateLastKeyAck(shardStatus, buildInfo, record.GetLastKeyAck());
+                }
+            } else if (buildInfo.IsBuildGeneratedColumn() && record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::IN_PROGRESS
+                && shardStatus.LastKeyAck && !record.GetLastKeyAck().empty())
+            {
+                const auto& tableInfo = *Self->Tables.at(GetShardsPath(Self, buildInfo)->PathId);
+                std::vector<NScheme::TTypeInfo> keyTypes;
+                for (const auto keyId : tableInfo.KeyColumnIds) {
+                    keyTypes.emplace_back(tableInfo.Columns.at(keyId).PType);
+                }
+                const TSerializedCellVec next(record.GetLastKeyAck());
+                const TSerializedCellVec previous(shardStatus.LastKeyAck);
+                if (CompareBorders<true, true>(next.GetCells(), previous.GetCells(), true, true, keyTypes) <= 0) {
+                    // The persisted key and counters commit together. Replayed acknowledgements add no usage.
+                    return true;
+                }
+            }
+        }
+
         shardStatus.Processed += stats;
         buildInfo.Processed += stats;
 
@@ -5202,13 +5238,15 @@ struct TSchemeShard::TIndexBuilder::TTxReplyProgress: public TTxShardReply<TEvDa
     }
 
     void HandleProgress(NIceDb::TNiceDb&, TIndexBuildShardStatus& shardStatus, TIndexBuildInfo& buildInfo) override {
-        UpdateLastKeyAck(shardStatus, buildInfo, Response->Get()->Record.GetLastKeyAck());
+        const auto& record = Response->Get()->Record;
+        if (!buildInfo.IsBuildGeneratedColumn() || !record.HasMeteringStats()) {
+            UpdateLastKeyAck(shardStatus, buildInfo, record.GetLastKeyAck());
+        }
     }
 
     TMeteringStats GetMeteringStats() const override {
         auto& record = Response->Get()->Record;
-        // secondary index reads and writes almost the same amount of data
-        // do not count them separately for simplicity
+        // Older senders and ordinary indexes retain the historical equal read/write estimate.
         TMeteringStats result;
         result.SetUploadRows(record.GetRowsDelta());
         result.SetUploadBytes(record.GetBytesDelta());

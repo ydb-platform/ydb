@@ -213,7 +213,7 @@ private:
                 }
 
                 ResultBytes += rowBytes;
-                Result->Rows.push_back({std::move(row.Key), std::exchange(PendingValue, {})});
+                Result->Rows.push_back({std::move(row.Key), std::exchange(PendingValue, {}), row.ReadBytes});
                 ++NextRow;
                 if (NextRow < Batch->Rows.size() &&
                     (++rows == MaxRowsPerTurn || TActivationContext::Monotonic() >= deadline))

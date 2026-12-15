@@ -1,6 +1,8 @@
 #pragma once
 
 #include "scan_common.h"
+
+#include <optional>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
 
@@ -44,6 +46,14 @@ public:
         return RowCellBytes;
     }
 
+    const std::optional<ui64>& GetReadBytes() const {
+        return ReadBytes;
+    }
+
+    void AddReadBytes(ui64 bytes) {
+        ReadBytes = ReadBytes.value_or(0) + bytes;
+    }
+
     void FlushTo(TBufferData& other) {
         Y_ENSURE(this != &other);
         Y_ENSURE(other.IsEmpty());
@@ -54,6 +64,7 @@ public:
         }
         other.BufferBytes = std::exchange(BufferBytes, 0);
         other.RowCellBytes = std::exchange(RowCellBytes, 0);
+        other.ReadBytes = std::exchange(ReadBytes, {});
         other.LastKey = std::exchange(LastKey, {});
     }
 
@@ -62,6 +73,7 @@ public:
         UpdateBufferBytes(-static_cast<i64>(BufferBytes));
         BufferBytes = 0;
         RowCellBytes = 0;
+        ReadBytes.reset();
         LastKey = {};
     }
 
@@ -101,6 +113,7 @@ private:
     std::shared_ptr<NTxProxy::TUploadRows> Rows;
     ui64 BufferBytes = 0;
     ui64 RowCellBytes = 0;
+    std::optional<ui64> ReadBytes;
     TSerializedCellVec LastKey;
 };
 

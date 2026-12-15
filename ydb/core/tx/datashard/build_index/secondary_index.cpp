@@ -140,6 +140,7 @@ protected:
     TBufferData ReadBuf;
     TBufferData WriteBuf;
     TSerializedCellVec LastUploadedKey;
+    NKikimrIndexBuilder::TMeteringStats AcknowledgedMetering;
 
     TActorId Uploader;
     ui32 RetryCount = 0;
@@ -279,6 +280,14 @@ public:
 
         UploadStatusToMessage(progress->Record);
 
+        if (ColumnBuild && progress->Record.GetStatus() != NKikimrIndexBuilder::ABORTED) {
+            // Durable terminal replies repair missing or reordered transient progress.
+            progress->Record.MutableMeteringStats()->CopyFrom(AcknowledgedMetering);
+            if (!LastUploadedKey.GetBuffer().empty()) {
+                progress->Record.SetLastKeyAck(LastUploadedKey.GetBuffer());
+            }
+        }
+
         if (progress->Record.GetStatus() == NKikimrIndexBuilder::DONE) {
             YDB_LOG_NOTICE("Scan completed successfully",
                 {"debug", Debug()},
@@ -365,6 +374,11 @@ protected:
             {"uploaderActorId", Uploader},
             {"senderActorId", ev->Sender});
 
+        // A completed or retried generated upload may deliver its response again.
+        if (ColumnBuild && Uploader != ev->Sender) {
+            return;
+        }
+
         if (Uploader) {
             Y_ENSURE(Uploader == ev->Sender,
                        "Mismatch"
@@ -394,6 +408,13 @@ protected:
             progress->Record.SetRowsDelta(WriteBuf.GetRows());
             // TODO: use GetRowCellBytes method?
             progress->Record.SetBytesDelta(WriteBuf.GetBufferBytes());
+            if (const auto& readBytes = WriteBuf.GetReadBytes()) {
+                AcknowledgedMetering.SetUploadRows(AcknowledgedMetering.GetUploadRows() + WriteBuf.GetRows());
+                AcknowledgedMetering.SetUploadBytes(AcknowledgedMetering.GetUploadBytes() + WriteBuf.GetBufferBytes());
+                AcknowledgedMetering.SetReadRows(AcknowledgedMetering.GetReadRows() + WriteBuf.GetRows());
+                AcknowledgedMetering.SetReadBytes(AcknowledgedMetering.GetReadBytes() + *readBytes);
+                progress->Record.MutableMeteringStats()->CopyFrom(AcknowledgedMetering);
+            }
             WriteBuf.Clear();
 
             progress->Record.SetStatus(NKikimrIndexBuilder::EBuildStatus::IN_PROGRESS);
@@ -725,7 +746,7 @@ private:
             GeneratedInput = MakeHolder<TEvGeneratedColumn::TEvEvaluateBatch>();
             GeneratedInput->Reservation = GeneratedReservation;
         }
-        GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec(cells)});
+        GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec(cells), bytes});
         GeneratedInputBytes += bytes;
         if (!GeneratedBatchInFlight && (GeneratedInputBytes == limit
             || GeneratedInput->Rows.size() >= GeneratedConfig.GetMaxEvaluationBatchRows()))
@@ -801,7 +822,10 @@ private:
             *QueuedResultBytesCounter -= bytes;
             const auto key = row.Key.GetCells();
             const TSerializedCellVec value(row.Value);
-            if (FeedImpl([&] { ReadBuf.AddRow(key, value.GetCells(), std::move(row.Value), key); }) == EScan::Sleep) {
+            if (FeedImpl([&] {
+                ReadBuf.AddRow(key, value.GetCells(), std::move(row.Value), key);
+                ReadBuf.AddReadBytes(row.ReadBytes);
+            }) == EScan::Sleep) {
                 return;
             }
         }

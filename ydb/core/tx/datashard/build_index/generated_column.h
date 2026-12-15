@@ -31,11 +31,13 @@ struct TEvGeneratedColumn {
     struct TInputRow {
         TSerializedCellVec Key;
         TSerializedCellVec Cells;
+        ui64 ReadBytes = 0;
     };
 
     struct TOutputRow {
         TSerializedCellVec Key;
         TString Value;
+        ui64 ReadBytes = 0;
     };
 
     struct TEvEvaluateBatch : TEventLocal<TEvEvaluateBatch, EvEvaluateBatch> {

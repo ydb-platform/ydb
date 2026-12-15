@@ -2299,6 +2299,80 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         }
     }
 
+    // The flush requests time out and the vchunk is destroyed while their
+    // Syncs are still pending. The late responses must be dropped.
+    Y_UNIT_TEST_F(
+        ShouldDropLateFlushResponseAfterVChunkIsDestroyed,
+        TBaseFixture)
+    {
+        Init();
+
+        DirectBlockGroup->Oracle.FlushRequestTimeout = TDuration::Seconds(5);
+
+        const auto key = MakeKey(100);
+        const auto range = TBlockRange16::WithLength(10, 1);
+
+        TFlushDDiskModel ddisks(BlockSize, {{key.Lsn, 'A'}});
+        ddisks.HandleSyncsOf(*DirectBlockGroup);
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            1,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+
+        const auto executor = DirectBlockGroup->GetExecutor();
+        DrainExecutor(executor);
+
+        RunOnExecutor(
+            executor,
+            [&]()
+            {
+                auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
+                const auto hosts = THostMask::MakeAll(3);
+                dirtyMap.RegisterInflightWrite(key, range);
+                dirtyMap.WriteFinished(
+                    key,
+                    range,
+                    MakeAnsweredHosts(hosts, hosts));
+                InvokeFlush(*vchunk);
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
+
+        // Every flush request times out.
+        RunScheduledTasks().GetValue(TDuration::Seconds(10));
+        DrainExecutor(executor);
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+        const std::weak_ptr<TVChunk> weakVChunk = vchunk;
+        vchunk.reset();
+        DrainExecutor(executor);
+        UNIT_ASSERT(weakVChunk.expired());
+
+        RunOnExecutor(
+            executor,
+            [&]()
+            {
+                for (size_t i = 0; i < 3; ++i) {
+                    ddisks.Complete(i);
+                }
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+        DrainExecutor(executor);
+    }
+
     // A record is postponed by a DDisk range lock, as a data copier takes
     // it, while the cleanup runs. The lock is released by a copier that no
     // longer exists, and nothing else happens in the vchunk. The record must

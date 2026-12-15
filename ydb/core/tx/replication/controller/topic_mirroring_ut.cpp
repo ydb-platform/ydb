@@ -1444,6 +1444,68 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             ? NKikimrPQ::TPQTabletConfig::CAN_SPLIT : NKikimrPQ::TPQTabletConfig::DISABLED));
     }
 
+    // A partition increase refused by a quota is reported instead of retried forever.
+    Y_UNIT_TEST(PartitionIncreaseOverQuotaIsReported) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto allocator = runtime.AllocateEdgeActor();
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeTxProxyID(), allocator);
+
+        const TPathId destination(1, 2);
+        TTopicMirrorSettings mirror;
+        mirror.Config->SetConsumer("mirror");
+        const auto alterer = runtime.Register(CreateDstTopicAlterer({
+            .Parent = parent,
+            .SchemeShardId = destination.OwnerId,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = destination,
+            .DesiredState = TReplication::EState::Ready,
+            .PartitionCount = 4,
+        }, std::move(mirror)));
+        runtime.EnableScheduleForActor(alterer);
+
+        ui64 txId = 100;
+        const auto attempt = [&](const TString& reason) {
+            runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
+            NTxProxy::TTxProxyServices services;
+            services.LeaderPipeCache = pipeCache;
+            runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(++txId, services, {}));
+
+            const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            response->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            response->Record.SetPath("/Root/topic");
+            auto& description = *response->Record.MutablePathDescription();
+            description.MutableSelf()->SetName("topic");
+            auto* topic = description.MutablePersQueueGroup();
+            topic->SetTotalGroupCount(1);
+            topic->AddPartitions()->SetPartitionId(0);
+            topic->MutablePQTabletConfig()->SetReplicationSourceConsumer("mirror");
+            runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
+
+            const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            const auto& proposal = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction&>(*next->Get()->Ev);
+            UNIT_ASSERT_VALUES_EQUAL(proposal.Record.GetTransaction(0).GetAlterPersQueueGroup().GetTotalGroupCount(), 4);
+            runtime.Send(new IEventHandle(alterer, pipeCache, new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
+                NKikimrScheme::StatusResourceExhausted, txId, destination.OwnerId, reason)));
+        };
+
+        // A full SchemeShard in-flight limit clears by waiting: keep retrying past the quota cap.
+        for (ui32 i = 0; i <= 30; ++i) {
+            attempt("the limit of operations with tx type TxAlterPQGroup has been exceeded, limit: 10");
+        }
+        for (ui32 i = 0; i <= 30; ++i) {
+            attempt("data stream shards limit exceeded, limit: 1");
+        }
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(parent);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusResourceExhausted);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "data stream shards limit exceeded");
+    }
+
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {
         TTopicMirroringFixture test("[::1]");
         test.CheckSwitchoverClaim(PausedOwner);

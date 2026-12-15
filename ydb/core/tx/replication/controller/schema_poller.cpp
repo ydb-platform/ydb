@@ -267,6 +267,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     Result->NotReplicated.push_back(src);
                     break;
                 }
+                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))) {
+                    if (KnownKinds.contains(src)) {
+                        // The listing shows a new creation at a followed path: retire the old target, join nothing.
+                        ReplacedPaths.insert(src);
+                    }
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
                 if (MirrorError) {
                     YDB_LOG_INFO("Topic not replicated",
                         {"path", src},

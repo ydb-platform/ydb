@@ -131,6 +131,87 @@ Y_UNIT_TEST_SUITE(DBase) {
         UNIT_ASSERT(subset->Flatten.size() == 3 && subset->Frozen.size() == 3);
     }
 
+    Y_UNIT_TEST(SelectSkipsBlobPayloads)
+    {
+        constexpr ui32 Table = 1;
+        constexpr TTag Key = 1;
+        constexpr TTag Value = 2;
+        constexpr ui32 ValueGroup = 1;
+
+        TAlter alter;
+        alter.AddTable("table", Table)
+            .AddColumn(Table, "key", Key, ETypes::Uint32, false, false)
+            .AddColumn(Table, "value", Value, ETypes::String, false, false)
+            .AddColumnToKey(Table, Key)
+            .AddFamily(Table, ValueGroup, TScheme::DefaultRoom)
+            .AddColumnToFamily(Table, Value, ValueGroup);
+
+        TDbExec db;
+        db.Begin().Apply(*alter.Flush()).Commit();
+
+        const TString outer(32, 'o');
+        const TString external(128, 'e');
+        NPage::TConf conf;
+        conf.Groups.resize(2);
+        conf.SmallEdge = 16;
+        conf.LargeEdge = 64;
+        auto part = TPartCook(db->GetRowScheme(Table), conf).AddN(1_u32, outer).AddN(2_u32, external).Finish().Lone();
+        db->Merge(Table, {part, nullptr, part->Slices});
+
+        struct TBlobTrackingEnv : TTestEnv {
+            TResult Locate(const TPart* part, ui64 ref, ELargeObj lob) override {
+                Located.push_back(lob);
+                return TTestEnv::Locate(part, ref, lob);
+            }
+
+            const TSharedData* TryGetPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override {
+                if (groupId.Index == ValueGroup && !ValuePageLoaded) {
+                    ValuePageRequested = true;
+                    return nullptr;
+                }
+                return TTestEnv::TryGetPage(part, location, groupId);
+            }
+
+            TVector<ELargeObj> Located;
+            bool ValuePageLoaded = true;
+            bool ValuePageRequested = false;
+        } env;
+
+        const TTxStamp stamp(1, 100);
+        db->Begin(stamp, env);
+        const auto select = [&](ui32 key, TRowState& row) {
+            const TRawTypeValue cell(&key, sizeof(key), ETypes::Uint32);
+            return db->Select(Table, {&cell, 1}, {Value}, row);
+        };
+
+        // Ordinary reads confirm both payloads are available and use Locate.
+        TRowState load;
+        UNIT_ASSERT_VALUES_EQUAL(select(1, load), EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(load.Get(0).AsBuf(), outer);
+        UNIT_ASSERT_VALUES_EQUAL(select(2, load), EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(load.Get(0).AsBuf(), external);
+        UNIT_ASSERT_VALUES_EQUAL(env.Located, (TVector<ELargeObj>{ELargeObj::Outer, ELargeObj::Extern}));
+
+        env.Located.clear();
+        TRowState skip(0, TRowState::EBlobPayloads::Skip);
+        UNIT_ASSERT_VALUES_EQUAL(select(1, skip), EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(ECellOp(skip.GetCellOp(0)), ECellOp::Set);
+        UNIT_ASSERT_VALUES_EQUAL(select(2, skip), EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(ECellOp(skip.GetCellOp(0)), ECellOp::Set);
+        UNIT_ASSERT_C(env.Located.empty(), "Skip must not call Locate for available blob payloads");
+
+        env.ValuePageLoaded = false;
+        UNIT_ASSERT_VALUES_EQUAL(select(1, skip), EReady::Page);
+        UNIT_ASSERT(env.ValuePageRequested);
+        UNIT_ASSERT(env.Located.empty());
+
+        env.ValuePageLoaded = true;
+        UNIT_ASSERT_VALUES_EQUAL(select(1, skip), EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(ECellOp(skip.GetCellOp(0)), ECellOp::Set);
+        UNIT_ASSERT(env.Located.empty());
+        db->Commit(stamp, false);
+    }
+
     Y_UNIT_TEST(Defaults)
     {
         TDbExec me;
@@ -1170,6 +1251,24 @@ Y_UNIT_TEST_SUITE(DBase) {
         // Savepoint seq nums don't affect visibility yet
         me.To(40).Select(table1).NoKeyN(1_u64).NoKeyN(2_u64);
         me.To(41).ReadTx(123).Select(table1).HasN(1_u64, 21_u64, 22_u64).HasN(2_u64, 23_u64, 10005_u64);
+    }
+
+    Y_UNIT_TEST(CompactColumnResetAcrossSavepointSeqNums) {
+        TDbExec me;
+        const ui32 table = 1;
+        const ui64 txId = 123;
+
+        me.Begin().Apply(*MakeAlter(table).Flush()).Commit();
+        me.Begin();
+        me.WriteTx(txId, 1).PutN(table, "key", 11_u64, "keep");
+        me.WriteTx(txId, 2).PutN(table, "key", ECellOp::Reset);
+        me.Commit();
+
+        me.Snap(table).Compact(table, true /* final */);
+        me.ReadTx(txId).Select(table).HasN("key", ECellOp::Reset, "keep");
+
+        me.Begin().CommitTx(table, txId).Commit();
+        me.Select(table).HasN("key", 77_u64, "keep");
     }
 
     Y_UNIT_TEST(ReplayNewTable) {

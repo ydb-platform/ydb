@@ -382,7 +382,7 @@ public:
                 }
                 if (auto* cdc = TTargetCdcTopic::Cast(target); cdc && cdc->PrepareForceDone(ctx)) {
                     db.Table<Schema::Targets>().Key(Replication->GetId(), target->GetId()).Update(
-                        NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()),
+                        NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()),
                         NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                         NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
                 }

@@ -4,5 +4,7 @@ RECURSE(
     cli_utils
     federated_query
     run
+    service_initializer
     version
+    workload_manager
 )

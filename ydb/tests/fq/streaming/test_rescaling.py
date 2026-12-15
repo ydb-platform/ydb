@@ -4,6 +4,7 @@ import time
 from typing import Callable
 
 import pytest
+import ydb
 
 from ydb.tests.fq.streaming_common.common import Kikimr, StreamingTestBase, counter_nodes
 from ydb.tests.library.common.wait_for import wait_for
@@ -518,9 +519,15 @@ class TestRescaling(StreamingTestBase):
             self._wait_reader_count(kikimr, query_name, expected_readers_before)
             assert expected_readers_before == 1, expected_readers_before
             self._stop_query(kikimr, query_name)
-            client.driver.topic_client.alter_topic(
-                self.input_topic,
-                set_min_active_partitions=partitions_count,
+            # Discovery can still contain slots removed by a preceding rescaling test.
+            retry_settings = ydb.RetrySettings(idempotent=True)
+            retry_settings.retry_internal_error = False
+            ydb.retry_operation_sync(
+                lambda: client.driver.topic_client.alter_topic(
+                    self.input_topic,
+                    set_min_active_partitions=partitions_count,
+                ),
+                retry_settings=retry_settings,
             )
             self._resume_query(kikimr, query_name, expected_readers_before, expect_growth=True)
 

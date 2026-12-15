@@ -1,6 +1,8 @@
 #include "export/export.h"
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
+#include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/run/main.h>
+#include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/security/ticket_parser.h>
 #include <ydb/core/security/token_manager/token_manager.h>
 #include <ydb/core/sys_view/factory.h>
@@ -33,6 +35,15 @@ int main(int argc, char **argv) {
     factories->FederatedQueryGrpcServicesFactory.reset(NKikimr::CreateFederatedQueryGrpcServicesFactory());
     factories->ConfigSwissKnife = NKikimr::NYamlConfig::CreateDefaultConfigSwissKnife();
     factories->TransferWriterFactory = std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
+
+    factories->ServiceInitializerFactories = {
+        NKikimr::CreateWorkloadManagerServiceInitializer,
+        NKikimr::CreateFederatedQueryServiceInitializerFactory({
+            .PqCmConnections = factories->PqCmConnections,
+            .FolderServiceFactory = factories->FolderServiceFactory,
+            .AdditionalComputationNodeFactories = factories->AdditionalComputationNodeFactories,
+        }),
+    };
 
     return ParameterizedMain(argc, argv, std::move(factories));
 }

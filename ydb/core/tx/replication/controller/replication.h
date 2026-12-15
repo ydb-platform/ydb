@@ -1,6 +1,5 @@
 #pragma once
 
-#include "schema_sync.h"
 #include "sys_params.h"
 
 #include <ydb/core/base/defs.h>
@@ -25,6 +24,7 @@ namespace NKikimrReplication {
 namespace NKikimr::NReplication::NController {
 
 class TTargetCdcTopic;
+struct TSchemaSyncState;
 
 class TReplication: public TSimpleRefCount<TReplication> {
 public:
@@ -141,6 +141,12 @@ public:
         virtual void UpdateConfig(const NKikimrReplication::TReplicationConfig&) = 0;
 
         virtual TString GetSrcIndexPath() const = 0;
+
+        // Kind-specific behaviour, so shared code does not switch on the kind.
+        virtual bool HasOwnershipMark() const = 0; // a destination at our path can be probed for ownership
+        virtual bool RunsWorkers() const = 0;
+        virtual bool CreatesDstWhilePaused() const = 0;
+        virtual bool CleansDstBeforeStream() const = 0; // on removal the destination goes before the source stream
 
     protected:
         virtual IActor* CreateWorkerRegistar(const TActorContext& ctx) const = 0;

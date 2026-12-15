@@ -197,16 +197,28 @@ bool TTargetCdcTopic::OnDstAltered(const TActorContext& ctx) {
 
 IActor* TTargetCdcTopic::MakeStreamRemover(const TActorContext& ctx) const {
     const auto* replication = GetReplication();
-    return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), GetId(), GetKind(), GetCanonicalSourceTopicPath(), GetStreamConsumerName());
+    return CreateStreamRemover({
+        .Parent = ctx.SelfID,
+        .Proxy = replication->GetYdbProxy(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = GetId(),
+        .Kind = GetKind(),
+        .SrcPath = GetCanonicalSourceTopicPath(),
+        .StreamName = GetStreamConsumerName(),
+    });
 }
 
 bool TTargetCdcTopic::CanDetachWithoutStream() const {
     return GetReplication()->GetState() != TReplication::EState::Removing && TBase::CanDetachWithoutStream();
 }
 
-TCdc& TTargetCdcTopic::GetCdc() { return *Cdc; }
-const TCdc& TTargetCdcTopic::GetCdc() const { return *Cdc; }
+TCdc& TTargetCdcTopic::GetCdc() {
+    return *Cdc;
+}
+
+const TCdc& TTargetCdcTopic::GetCdc() const {
+    return *Cdc;
+}
 
 bool TTargetCdcTopic::IsExpectedDstCreator(const TActorId& actor) const {
     return (HandoffActor && HandoffActor == actor) || TBase::IsExpectedDstCreator(actor);

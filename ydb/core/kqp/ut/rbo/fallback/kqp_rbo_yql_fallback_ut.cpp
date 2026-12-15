@@ -676,6 +676,42 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }, {{1, 0}, {0, 1}, {0, 1}}, {true, true, true}, NQuery::EExecMode::Execute);
     }
 
+    Y_UNIT_TEST_TWIN(GroupedDistinctFallsBackForDiscardedStruct, ColumnStore) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(true);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        TString schema = R"(
+            CREATE TABLE `/Root/t` (
+                k Int64 NOT NULL, b Int64 NOT NULL, c Int64,
+                PRIMARY KEY (k, b)
+            )
+        )";
+        if (ColumnStore) {
+            schema += " WITH (STORE = COLUMN)";
+        }
+        auto created = session.ExecuteQuery(schema, NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto inserted = session.ExecuteQuery("UPSERT INTO `/Root/t` (k, b, c) VALUES (9, 1, 0), (9, 2, -1)",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        // Both groups project ({v: 9}, 1), even though the outer query only reads x.
+        auto result = session.ExecuteQuery(R"(
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT AsStruct(t.k AS v) AS s, t.b + SUM(t.c) AS x
+                FROM `/Root/t` AS t GROUP BY t.k, t.b
+            ) AS q WHERE q.x = 1;
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_C(HasFallbackIssue(result.GetIssues()), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "New RBO cannot hash all projected columns for grouped SELECT DISTINCT");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1u]]");
+    }
+
     Y_UNIT_TEST_TWIN(SysViewNodes, NewRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);

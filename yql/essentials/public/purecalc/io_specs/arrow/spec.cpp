@@ -62,7 +62,7 @@ public:
  */
 class TArrowInputConverter {
 protected:
-    IWorker* Worker_;
+    TWorker* Worker_;
     TVector<ui32> DatumToMemberIDMap_;
     size_t BatchLengthID_;
 
@@ -70,7 +70,7 @@ public:
     explicit TArrowInputConverter(
         const TArrowInputSpec& inputSpec,
         ui32 index,
-        IWorker* worker)
+        TWorker* worker)
         : Worker_(worker)
     {
         const NYT::TNode& inputSchema = inputSpec.GetSchema(index);
@@ -127,7 +127,7 @@ protected:
 public:
     explicit TArrowOutputConverter(
         const TArrowOutputSpec& outputSpec,
-        IWorker* worker)
+        TWorker* worker)
         : UntrackBatch_(outputSpec.UntrackBatches())
     {
         Batch_.Reset(new arrow::compute::ExecBatch);
@@ -205,7 +205,7 @@ public:
         const TArrowInputSpec& inputSpec,
         ui32 index,
         THolder<IArrowIStream> underlying,
-        IWorker* worker)
+        TWorker* worker)
         : Underlying_(std::move(underlying))
         , Converter_(inputSpec, index, worker)
         , Allocator_(worker->GetAllocatorHandle())
@@ -270,7 +270,7 @@ public:
         auto allocatorGuard = WorkerHolder_->BindAllocator();
         TUnboxedValue value;
 
-        if (!WorkerHolder_->GetOutputIterator().Next(value)) {
+        if (!WorkerHolder_->Next(value)) {
             Converter_.Finish();
             WorkerHolder_->CheckState(true);
             return TOutputSpecTraits<TArrowOutputSpec>::StreamSentinel;
@@ -301,7 +301,7 @@ public:
         auto allocatorGuard = WorkerHolder_->BindAllocator();
         TUnboxedValue value;
 
-        auto status = WorkerHolder_->GetOutput().Fetch(value);
+        auto status = WorkerHolder_->Fetch(value);
         YQL_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
 
         if (status == EFetchStatus::Finish) {
@@ -367,7 +367,7 @@ public:
 class TArrowPushRelayImpl: public IConsumer<const TUnboxedValue*> {
 private:
     THolder<IConsumer<OutputItemType>> Underlying_;
-    IWorker* Worker_;
+    TWorker* Worker_;
     TArrowOutputConverter Converter_;
 
 public:

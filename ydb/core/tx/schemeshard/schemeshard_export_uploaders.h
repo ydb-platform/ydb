@@ -5,6 +5,7 @@
 #include <ydb/library/actors/core/actor.h>
 
 namespace NKikimrSchemeOp {
+    enum EPathType : int;
     class TExportMetadata;
 }
 
@@ -25,6 +26,7 @@ NActors::IActor* CreateExportCompletionUploader(NActors::TActorId schemeShard, u
 
 template <typename TSettings>
 NActors::IActor* CreateSchemeUploader(NActors::TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
+    NKikimrSchemeOp::EPathType sourcePathType,
     const TSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 );

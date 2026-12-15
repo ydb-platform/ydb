@@ -131,6 +131,71 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT_VALUES_EQUAL(replication->GetCdcChildren(2).front()->GetId(), 5);
     }
 
+    Y_UNIT_TEST(IamResourceIdAfterAlter) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Source");
+        auto& iam = *params.MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+
+        const auto check = [&](auto change, const TString& expectedId) {
+            auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+            // A resolved secret has both the reference and its runtime value.
+            replication->UpdateSecret("resolved");
+            replication->UpdateResourceId("cloud");
+            auto next = config;
+            change(*next.MutableSrcConnectionParams());
+            replication->SetConfig(std::move(next));
+            const auto& updated = replication->GetConfig().GetSrcConnectionParams().GetIamCredentials();
+            UNIT_ASSERT_VALUES_EQUAL(updated.HasResourceId(), !expectedId.empty());
+            UNIT_ASSERT_VALUES_EQUAL(replication->IsCredentialsReady(), !expectedId.empty());
+            UNIT_ASSERT_VALUES_EQUAL(updated.GetResourceId(), expectedId);
+        };
+        check([](auto&) {}, "cloud");
+        check([](auto& p) { p.SetEndpoint("other:2135"); }, "");
+        check([](auto& p) { p.SetDatabase("/Other"); }, "");
+        check([](auto& p) { p.SetEnableSsl(true); }, "");
+        check([](auto& p) { p.SetCaCert("other"); }, "");
+        check([](auto& p) { p.MutableIamCredentials()->SetServiceAccountId("other"); }, "");
+        check([](auto& p) { p.MutableIamCredentials()->MutableInitialToken()->SetTokenSecretName("/Root/other"); }, "");
+
+        iam.MutableInitialToken()->ClearTokenSecretName();
+        iam.MutableInitialToken()->SetToken("resolved");
+        check([](auto&) {}, "cloud");
+        check([](auto& p) { p.MutableIamCredentials()->MutableInitialToken()->SetToken("other"); }, "");
+    }
+
+    Y_UNIT_TEST(IamResourceIdStaysUnresolvedAcrossAlters) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Source");
+        auto& iam = *params.MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+        iam.SetResourceId("original-cloud");
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+
+        // Older SchemeShards send the original ID on both the source change and resume.
+        params.SetEndpoint("other:2135");
+        const auto apply = [&] {
+            auto next = config;
+            replication->SetConfig(std::move(next));
+        };
+        apply();
+        UNIT_ASSERT(!replication->IsCredentialsReady());
+        apply();
+        UNIT_ASSERT(!replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().HasResourceId());
+        UNIT_ASSERT(!replication->IsCredentialsReady());
+
+        replication->UpdateResourceId("new-cloud");
+        apply();
+        UNIT_ASSERT(replication->IsCredentialsReady());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().GetResourceId(), "new-cloud");
+    }
+
     Y_UNIT_TEST(InitialScanIsImmutable) {
         NKikimrReplication::TReplicationConfig config;
         config.SetInitialScan(false);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "replication.h"
+
 #include <ydb/core/base/defs.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 
@@ -30,6 +32,7 @@ struct TSchemaRoundRequest {
     struct TKnown {
         TString SrcPath;
         TString Identity;
+        TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
     };
 
     TVector<std::pair<TString, TString>> Roots; // src, dst
@@ -41,6 +44,11 @@ struct TSchemaRoundRequest {
     std::optional<ui64> KnownVersion;
     bool WalkDue = true;
     ui32 MaxInflight = 32;
+    // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
+    bool FollowTopics = false;
+    bool JoinNewTopics = true; // EnableTopicReplication off: keep following known topics, join no new ones
+    bool RowConsistency = true;
+    TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
     TPathId CdcOwner;
     ui64 DiscoveryRevision = 0;
     bool HasCdcTargets = false;

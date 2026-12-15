@@ -393,3 +393,55 @@ Y_UNIT_TEST_SUITE(GrpcConfigurationInitializer) {
         UNIT_ASSERT(!runner.IsGrpcEnabled());
     }
 }
+
+Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
+    using namespace NKikimr;
+
+    class TRunner : public TKikimrRunner {
+    public:
+        explicit TRunner(std::shared_ptr<TModuleFactories> factories)
+            : TKikimrRunner(std::move(factories))
+        {
+            AppData.Reset(new TAppData(0, 0, 0, 0, {}, nullptr, nullptr, nullptr, nullptr));
+            AppData->Counters = Counters;
+        }
+
+        using TKikimrRunner::CreateServiceInitializersList;
+
+        const TAppData& GetAppData() const {
+            return *AppData;
+        }
+    };
+
+    Y_UNIT_TEST(LegacyDefaultsPrepareWorkloadManagerGateway) {
+        for (bool withFactories : {false, true}) {
+            TRunner runner(withFactories ? std::make_shared<TModuleFactories>() : nullptr);
+            NKikimrConfig::TAppConfig config;
+            TKikimrRunConfig runConfig(config);
+            runConfig.ServicesMask.DisableAll();
+            auto initializers = runner.CreateServiceInitializersList(runConfig, runConfig.ServicesMask);
+            UNIT_ASSERT(runner.GetAppData().WorkloadManagerGateway);
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitFactoriesReplaceDefaultsAndKeepOrder) {
+        auto factories = std::make_shared<TModuleFactories>();
+        TVector<ui32> calls;
+        auto makeFactory = [&](ui32 id) {
+            return [&, id](const TServiceInitializerContext& context) -> TIntrusivePtr<IServiceInitializer> {
+                UNIT_ASSERT_VALUES_EQUAL(context.NodeId, 42);
+                UNIT_ASSERT(context.ActorSystemInfo);
+                calls.push_back(id);
+                return nullptr;
+            };
+        };
+        factories->ServiceInitializerFactories = {makeFactory(1), makeFactory(2)};
+        TRunner runner(factories);
+        NKikimrConfig::TAppConfig config;
+        TKikimrRunConfig runConfig(config, 42);
+        runConfig.ServicesMask.DisableAll();
+        auto initializers = runner.CreateServiceInitializersList(runConfig, runConfig.ServicesMask);
+        UNIT_ASSERT_VALUES_EQUAL(calls, (TVector<ui32>{1, 2}));
+        UNIT_ASSERT(!runner.GetAppData().WorkloadManagerGateway);
+    }
+}

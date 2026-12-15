@@ -32,7 +32,7 @@ void AddCdcTargets(TReplication& replication, const TEvPrivate::TEvDiscoveryTarg
             NIceDb::TUpdate<TControllerSchema::Targets::Kind>(TReplication::ETargetKind::CdcTopic),
             NIceDb::TUpdate<TControllerSchema::Targets::SrcPath>(config->GetSrcPath()),
             NIceDb::TUpdate<TControllerSchema::Targets::DstPath>(config->GetDstPath()),
-            NIceDb::TUpdate<TControllerSchema::Targets::Cdc>(cdc.SerializeAsString()));
+            NIceDb::TUpdate<TControllerSchema::Targets::CdcState>(cdc.SerializeAsString()));
     }
 }
 

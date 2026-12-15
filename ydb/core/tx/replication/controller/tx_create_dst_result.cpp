@@ -84,7 +84,7 @@ public:
 
             cdc->Shutdown(ctx);
             db.Table<Schema::Targets>().Key(rid, tid).Update(
-                NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()));
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
         } else if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
@@ -126,7 +126,7 @@ public:
                 {"pathId", Ev->Get()->DstPathId});
         } else if (cdc && Ev->Get()->ManagedStreamAbsent && cdc->FinishAbsentStream(ctx)) {
             db.Table<Schema::Targets>().Key(rid, tid).Update(
-                NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()));
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
         } else {
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(TStringBuilder() << "Create dst error"

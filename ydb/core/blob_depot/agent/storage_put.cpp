@@ -197,6 +197,11 @@ namespace NKikimr::NBlobDepot {
                     ReservedHotWriteBytes = charge;
                     ConnectionInstanceOnStart = Agent.ConnectionInstance;
                     commitItem->SetHotWriteCreditEpoch(Agent.HotWriteCreditEpoch);
+                    // Once admitted, the write and commit use the caller's original deadline.
+                    if (Request.Deadline == TInstant::Max()) {
+                        Deadline = TInstant::Max();
+                        DeadlineMonotonic = TMonotonic::Max();
+                    }
                 }
                 auto *locator = commitItem->MutableBlobLocator();
                 BlobSeqId.ToProto(locator->MutableBlobSeqId());

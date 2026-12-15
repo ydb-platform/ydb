@@ -6,6 +6,7 @@
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -27,7 +28,7 @@ constexpr const char* kTopic = "topic";
 constexpr ui64 kWakeupRegular = 1;
 constexpr ui64 kWakeupProcessing = 2;
 
-NKikimrPQ::TPQTabletConfig MakeTopicConfig() {
+NKikimrPQ::TPQTabletConfig MakeTopicConfig(bool keepMessageOrder) {
     NKikimrPQ::TPQTabletConfig config;
     config.SetTopicName(kTopic);
     config.SetTopicPath("/Root/topic");
@@ -40,16 +41,16 @@ NKikimrPQ::TPQTabletConfig MakeTopicConfig() {
     auto* consumer = config.AddConsumers();
     consumer->SetName(kConsumer);
     consumer->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP);
-    consumer->SetKeepMessageOrder(false);
+    consumer->SetKeepMessageOrder(keepMessageOrder);
     consumer->SetGeneration(1);
     return config;
 }
 
-NKikimrPQ::TPQTabletConfig::TConsumer MakeConsumerConfig() {
+NKikimrPQ::TPQTabletConfig::TConsumer MakeConsumerConfig(bool keepMessageOrder) {
     NKikimrPQ::TPQTabletConfig::TConsumer consumer;
     consumer.SetName(kConsumer);
     consumer.SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP);
-    consumer.SetKeepMessageOrder(false);
+    consumer.SetKeepMessageOrder(keepMessageOrder);
     consumer.SetGeneration(1);
     return consumer;
 }
@@ -90,6 +91,41 @@ THolder<TEvPersQueue::TEvResponse> MakeFetchResponse(ui64 firstOffset, ui64 coun
     return response;
 }
 
+struct TFetchedMessage {
+    ui64 Offset = 0;
+    TInstant WriteTimestamp;
+    TString MessageGroupId;
+    ui32 DelaySeconds = 0;
+};
+
+THolder<TEvPersQueue::TEvResponse> MakeFetchResponse(const std::vector<TFetchedMessage>& messages) {
+    auto response = MakeHolder<TEvPersQueue::TEvResponse>();
+    response->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
+    response->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
+
+    for (const auto& message : messages) {
+        NKikimrPQClient::TDataChunk chunk;
+        chunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
+        if (message.MessageGroupId) {
+            auto* meta = chunk.AddMessageMeta();
+            meta->set_key(TString{MESSAGE_ATTRIBUTE_KEY});
+            meta->set_value(message.MessageGroupId);
+        }
+        if (message.DelaySeconds) {
+            auto* meta = chunk.AddMessageMeta();
+            meta->set_key(TString{MESSAGE_ATTRIBUTE_DELAY_SECONDS});
+            meta->set_value(ToString(message.DelaySeconds));
+        }
+
+        auto* result = response->Record.MutablePartitionResponse()->MutableCmdReadResult()->AddResult();
+        result->SetOffset(message.Offset);
+        result->SetLogicalMessageCount(1);
+        result->SetWriteTimestampMS(message.WriteTimestamp.MilliSeconds());
+        result->SetData(chunk.SerializeAsString());
+    }
+    return response;
+}
+
 class TIgnorePipeCacheActor : public TActorBootstrapped<TIgnorePipeCacheActor> {
 public:
     void Bootstrap() {
@@ -112,11 +148,15 @@ struct TConsumerEnv {
     ui32 RegularWakeupsAllowed = 0;
     bool DropProcessingWakeups = false;
 
-    TConsumerEnv()
+    explicit TConsumerEnv(bool keepMessageOrder = false, std::optional<TDuration> retentionPeriod = std::nullopt)
         : Runtime(1, false)
         , Counters(new NMonitoring::TDynamicCounters())
     {
         Runtime.Initialize(TAppPrepare().Unwrap());
+        if (retentionPeriod) {
+            // The simulated clock starts near the epoch, where the retention deadline underflows.
+            Runtime.UpdateCurrentTime(TInstant::Seconds(1761034384));
+        }
         Runtime.SetScheduledLimit(10000);
         Runtime.SetLogPriority(NKikimrServices::PQ_MLP_CONSUMER, NLog::PRI_DEBUG);
 
@@ -153,9 +193,9 @@ struct TConsumerEnv {
             0,
             Partition,
             1,
-            MakeTopicConfig(),
-            MakeConsumerConfig(),
-            std::nullopt,
+            MakeTopicConfig(keepMessageOrder),
+            MakeConsumerConfig(keepMessageOrder),
+            retentionPeriod,
             0,
             Counters
         ));
@@ -554,6 +594,32 @@ Y_UNIT_TEST(StaleProcessingInWriteThenKvPersistsCommit) {
 
     env.SendCommit(0);
     env.AssertQueueStillProcessesAfterCommit(0, 1);
+}
+
+// The consumer actor must not deliver or crash on a FIFO group whose head expired
+// by retention while the next message of the group is still delayed.
+Y_UNIT_TEST(FifoReadDelayedMessageAfterRetentionExpiredHead) {
+    TConsumerEnv env(true, TDuration::Seconds(10));
+    const auto writeTimestamp = env.Now();
+
+    env.Runtime.Send(new IEventHandle(env.Consumer, env.Tablet, new TEvPQ::TEvEndOffsetChanged(2)));
+    auto fetch = env.Runtime.GrabEdgeEvent<TEvPersQueue::TEvRequest>(TDuration::Seconds(5));
+    UNIT_ASSERT(fetch);
+    env.Runtime.Send(new IEventHandle(env.Consumer, env.Tablet, MakeFetchResponse({
+        {.Offset = 0, .WriteTimestamp = writeTimestamp - TDuration::Seconds(5), .MessageGroupId = "group"},
+        {.Offset = 1, .WriteTimestamp = writeTimestamp, .MessageGroupId = "group", .DelaySeconds = 60},
+    }).Release()));
+    env.ReplyKvWrite();
+    env.AssertStatus(0, TStorage::EMessageStatus::Unprocessed);
+    env.AssertStatus(1, TStorage::EMessageStatus::Delayed);
+
+    env.Runtime.SimulateSleep(TDuration::Seconds(6));
+
+    env.SendRead(TDuration::Zero(), TDuration::Seconds(30));
+    auto response = env.Runtime.GrabEdgeEvent<TEvPQ::TEvMLPReadResponse>(TDuration::Seconds(5));
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.MessageSize(), 0);
+    env.AssertStatus(1, TStorage::EMessageStatus::Delayed);
 }
 
 } // Y_UNIT_TEST_SUITE(TMLPConsumerWakeupTests)

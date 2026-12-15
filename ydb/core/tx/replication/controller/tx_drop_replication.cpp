@@ -144,7 +144,7 @@ public:
                     continue;
                 }
                 db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::Cdc>(child->GetCdc().SerializeAsString()));
+                    NIceDb::TUpdate<Schema::Targets::CdcState>(child->GetCdc().SerializeAsString()));
             } else if ((!record.GetCascade() && !Replication->GetCdcChildren(tid).empty())
                 || (record.GetCascade() && child))
             {

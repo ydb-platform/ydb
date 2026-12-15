@@ -306,4 +306,6 @@ enum EMLPConsumerLabeledCounters {
     METRIC_PURGED_COUNT = 6                                       [(LabeledCounterOpts) = {Name: "" AggrFunc : EAF_SUM SVName: "topic.purged_messages"}];
 
     METRIC_INFLIGHT_MESSAGE_GROUP_COUNT = 7                       [(LabeledCounterOpts) = {Name: "" AggrFunc : EAF_SUM SVName: "topic.inflight.message_groups"}];
+
+    METRIC_MESSAGE_COUNT = 8                                      [(LabeledCounterOpts) = {Name: "" AggrFunc : EAF_SUM SVName: "topic.messages_count"}];
 }

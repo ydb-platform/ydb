@@ -369,20 +369,21 @@ void TStorage::DropReceiveAttemptsBehindHead() {
 
     std::vector<TString> drop;
     for (auto& [receiveAttemptId, attempt] : ReceiveAttempts_) {
-        std::vector<ui64> kept;
-        kept.reserve(attempt.Offsets.size());
+        size_t kept = 0;
         for (ui64 offset : attempt.Offsets) {
             auto [message, _] = GetMessageInt(offset);
-            if (message && IsBehindHeadOfOrderedGroup(offset, *message)) {
+            // A hole or a commit must not keep the attempt on the replay path: Read would
+            // return nothing and renew the expiry instead of falling through to Next.
+            if (!message || message->GetStatus() == EMessageStatus::Committed
+                || IsBehindHeadOfOrderedGroup(offset, *message)) {
                 continue;
             }
-            kept.push_back(offset);
+            attempt.Offsets[kept++] = offset;
         }
-        if (kept.size() != attempt.Offsets.size()) {
-            attempt.Offsets = std::move(kept);
-        }
-        if (attempt.Offsets.empty()) {
+        if (kept == 0) {
             drop.push_back(receiveAttemptId);
+        } else if (kept != attempt.Offsets.size()) {
+            attempt.Offsets.resize(kept);
         }
     }
     for (const auto& receiveAttemptId : drop) {
@@ -1733,6 +1734,11 @@ void TStorage::MoveBaseDeadline(TInstant newBaseDeadline, TInstant newBaseWriteT
 
     BaseDeadline = newBaseDeadline;
     BaseWriteTimestamp = newBaseWriteTimestamp;
+}
+
+void TStorage::FinishInitialization() {
+    DropReceiveAttemptsBehindHead();
+    InitMetrics();
 }
 
 void TStorage::UpdateFirstUncommittedOffset() {

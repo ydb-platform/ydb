@@ -19,6 +19,9 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/zstd
+    library/cpp/json
+    library/cpp/string_utils/base64
     library/cpp/threading/local_executor
     ydb/core/kqp
     ydb/core/kqp/ut/common

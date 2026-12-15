@@ -2970,6 +2970,8 @@ Y_UNIT_TEST_SUITE(SqlParsingOnly) {
                 CHANGEFEED feedName WITH (
                     MODE = 'KEYS_ONLY',
                     FORMAT = 'json',
+                    COMPRESSION = 'zstd',
+                    COMPRESSION_LEVEL = 7,
                     INITIAL_SCAN = TRUE,
                     VIRTUAL_TIMESTAMPS = FALSE,
                     BARRIERS_INTERVAL = Interval("PT1S"),
@@ -2989,6 +2991,8 @@ Y_UNIT_TEST_SUITE(SqlParsingOnly) {
                 UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("KEYS_ONLY"));
                 UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("format"));
                 UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("json"));
+                UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression"));
+                UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression_level"));
                 UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("initial_scan"));
                 UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("true"));
                 UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("virtual_timestamps"));
@@ -3005,6 +3009,61 @@ Y_UNIT_TEST_SUITE(SqlParsingOnly) {
         TWordCountHive elementStat = { {TString("Write"), 0} };
         VerifyProgram(res, elementStat, verifyLine);
 
+        UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+    }
+
+    Y_UNIT_TEST(ChangefeedCompressionParsing) {
+        auto parse = [](TStringBuf settings) {
+            return SqlToYql(TStringBuilder() << R"(
+                USE plato;
+                CREATE TABLE tableName (
+                    Key Uint32, PRIMARY KEY (Key),
+                    CHANGEFEED feedName WITH (
+                        MODE = 'UPDATES',
+                        FORMAT = 'JSON',
+            )" << settings << R"(
+                    )
+                );
+            )");
+        };
+
+        auto result = parse("COMPRESSION_LEVEL = 7");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+        result = parse("COMPRESSION = 'NONE', COMPRESSION_LEVEL = 7");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+        result = parse("COMPRESSION = 'LZ4'");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    }
+
+    Y_UNIT_TEST(ChangefeedCompressionSettingsAreInAst) {
+        const auto result = SqlToYql(R"(
+            USE plato;
+            CREATE TABLE tableName (
+                Key Uint32,
+                PRIMARY KEY (Key),
+                CHANGEFEED feedName WITH (
+                    MODE = 'UPDATES',
+                    FORMAT = 'JSON',
+                    COMPRESSION = 'zstd',
+                    COMPRESSION_LEVEL = 9
+                )
+            );
+        )");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+        TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
+            if (word == "Write") {
+                UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression"));
+                UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("zstd"));
+                UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression_level"));
+                UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("9"));
+            }
+        };
+
+        TWordCountHive elementStat = {{TString("Write"), 0}};
+        VerifyProgram(result, elementStat, verifyLine);
         UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
     }
 

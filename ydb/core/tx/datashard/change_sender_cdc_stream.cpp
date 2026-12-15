@@ -278,6 +278,8 @@ public:
             .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
             .VirtualTimestamps = stream.VirtualTimestamps,
             .ShardId = DataShard.TabletId,
+            .Compression = stream.Compression,
+            .CompressionLevel = stream.CompressionLevel,
         }))
     {
     }

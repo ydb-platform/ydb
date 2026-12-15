@@ -326,6 +326,7 @@ struct TUserTable : public TThrRefBase {
         using EMode = NKikimrSchemeOp::ECdcStreamMode;
         using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
         using EState = NKikimrSchemeOp::ECdcStreamState;
+        using ECompression = NKikimrSchemeOp::ECdcStreamCompression;
 
         TString Name;
         EMode Mode;
@@ -335,6 +336,8 @@ struct TUserTable : public TThrRefBase {
         TDuration ResolvedTimestampsInterval;
         bool SchemaChanges = false;
         TMaybe<TString> AwsRegion;
+        ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
+        i32 CompressionLevel = 0;
 
         TCdcStream() = default;
 
@@ -346,6 +349,8 @@ struct TUserTable : public TThrRefBase {
             , VirtualTimestamps(streamDesc.GetVirtualTimestamps())
             , ResolvedTimestampsInterval(TDuration::MilliSeconds(streamDesc.GetResolvedTimestampsIntervalMs()))
             , SchemaChanges(streamDesc.GetSchemaChanges())
+            , Compression(streamDesc.GetCompression())
+            , CompressionLevel(streamDesc.HasCompressionLevel() ? streamDesc.GetCompressionLevel() : 0)
         {
             if (const auto& awsRegion = streamDesc.GetAwsRegion()) {
                 AwsRegion = awsRegion;

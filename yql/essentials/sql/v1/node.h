@@ -1226,6 +1226,8 @@ namespace NSQLTranslationV1 {
 
         TNodePtr Mode;
         TNodePtr Format;
+        TNodePtr Compression;
+        TNodePtr CompressionLevel;
         TNodePtr InitialScan;
         TNodePtr VirtualTimestamps;
         TNodePtr BarriersInterval;

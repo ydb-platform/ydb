@@ -212,6 +212,18 @@ message ChangefeedFormat {
     }
 }
 
+message ChangefeedCompression {
+    message Zstd {
+        // ZSTD compression level. If unspecified, level 3 is used.
+        optional int32 level = 1 [(Ydb.value) = "[1; 22]"];
+    }
+
+    oneof codec {
+        google.protobuf.Empty none = 1;
+        Zstd zstd = 2;
+    }
+}
+
 message Changefeed {
     // Name of the feed
     string name = 1;
@@ -235,6 +247,8 @@ message Changefeed {
     Topic.PartitioningSettings topic_partitioning_settings = 10;
     // Emit schema change events or not
     bool schema_changes = 11;
+    // Compression applied to change records. Resolved timestamp messages remain uncompressed.
+    ChangefeedCompression compression = 14;
 }
 
 message ChangefeedDescription {
@@ -278,6 +292,8 @@ message ChangefeedDescription {
     InitialScanProgress initial_scan_progress = 9;
     // State of emitting of schema change events
     bool schema_changes = 10;
+    // Compression applied to change records. Resolved timestamp messages remain uncompressed.
+    ChangefeedCompression compression = 13;
 }
 
 message StoragePool {

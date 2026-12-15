@@ -50,13 +50,6 @@ struct IReadyQueue
         const TInflightInfo& inflight,
         EQueueType queueType) = 0;
 
-    // Notifies that a flush request to the specified host stopped being
-    // in-flight. The request may have completed successfully, failed, or been
-    // dropped because the host was disabled.
-    virtual void InflightFlushFinished(
-        const TInflightInfo& inflight,
-        THostIndex host) = 0;
-
     // Notifies of flushes completion to DDisks.
     virtual void FlushCompleted(
         const TInflightInfo& inflight,
@@ -166,6 +159,8 @@ public:
     void ConfirmFlush(THostIndex host);
     void FlushFailed(THostIndex host);
     [[nodiscard]] THostMask GetInflightFlushes() const;
+    // Whether some desired enabled DDisk has no flush requested yet.
+    [[nodiscard]] bool NeedsFlushRequest() const;
 
     void RequestErase(THostIndex host);
     void ConfirmErase(THostIndex host);

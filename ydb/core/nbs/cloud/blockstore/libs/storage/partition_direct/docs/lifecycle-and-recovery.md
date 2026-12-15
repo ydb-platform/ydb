@@ -100,6 +100,10 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
 3. At least three desired, enabled DDisks must be available. Flush targets
    **all** desired enabled DDisks, which may be more than the initial three.
 4. Overlapping DDisk reads or range synchronization postpone the flush.
+   A Sync to a DDisk that has not completed yet postpones every other
+   flush of an overlapping range to that DDisk, and its range
+   synchronization, until it completes: DDisk allows only one active Sync
+   per block set.
 5. The source is preferably the confirmed PB at the destination's host
    position; otherwise another confirmed PB is used. The same position is
    a logical pairing, not a physical locality guarantee.
@@ -107,8 +111,10 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
    confirms and at least three confirmations exist. A failure clears that
    destination's requested bit and requeues the record. A request timeout
    is reported as a failure, but the bit stays set until the transport
-   request completes: the DDisk may still apply that Sync, and DDisk allows
-   only one active Sync per block set.
+   request completes, because the DDisk may still apply that Sync. When a
+   destination is disabled, its requested bits are dropped at once; a late
+   response of such a Sync is ignored, and the records it postponed are
+   requeued when it completes.
 7. PB locks postpone erase. Erase also waits for durable behind state
    when the record overlaps a tracked outdated range.
 

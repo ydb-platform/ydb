@@ -203,7 +203,6 @@ void TInflightInfo::ConfirmFlush(THostIndex host)
     Y_ABORT_UNLESS(!FlushConfirmed.Get(host));
 
     FlushConfirmed.Set(host);
-    ReadyQueue->InflightFlushFinished(*this, host);
     MaybeAdvanceToFlushed();
 }
 
@@ -219,12 +218,19 @@ void TInflightInfo::FlushFailed(THostIndex host)
 
     FlushRequested.Reset(host);
     ReadyQueue->Register(*this, IReadyQueue::EQueueType::Flush);
-    ReadyQueue->InflightFlushFinished(*this, host);
 }
 
 THostMask TInflightInfo::GetInflightFlushes() const
 {
     return FlushRequested.Exclude(FlushConfirmed);
+}
+
+bool TInflightInfo::NeedsFlushRequest() const
+{
+    if (State != EState::PBufferWritten && State != EState::PBufferFlushing) {
+        return false;
+    }
+    return !DesiredDDisks.Exclude(Disabled).Exclude(FlushRequested).Empty();
 }
 
 void TInflightInfo::RequestErase(THostIndex host)
@@ -324,8 +330,6 @@ void TInflightInfo::UpdateHosts(
         case EState::PBufferFlushing: {
             // Just update DesiredDDisks and Disabled.
             const auto unavailableDDisks = disabled.Union(removed);
-            const auto droppedFlushes =
-                GetInflightFlushes().LogicalAnd(unavailableDDisks);
 
             DesiredDDisks = DesiredDDisks.Union(added).Exclude(removed);
             Disabled = disabled;
@@ -337,10 +341,6 @@ void TInflightInfo::UpdateHosts(
             if (!notRequestsFlushes.Empty()) {
                 // New desired added. Will flush to it.
                 ReadyQueue->Register(*this, IReadyQueue::EQueueType::Flush);
-            }
-
-            for (const auto host: droppedFlushes) {
-                ReadyQueue->InflightFlushFinished(*this, host);
             }
 
             MaybeAdvanceToFlushed();

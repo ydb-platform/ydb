@@ -15,8 +15,8 @@
 #include <library/cpp/threading/future/core/future.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/deque.h>
 #include <util/generic/hash_set.h>
-#include <util/generic/map.h>
 #include <util/generic/set.h>
 #include <util/generic/vector.h>
 
@@ -124,9 +124,6 @@ public:
     void UnRegister(
         const TInflightInfo& inflight,
         EQueueType queueType) override;
-    void InflightFlushFinished(
-        const TInflightInfo& inflight,
-        THostIndex host) override;
     void FlushCompleted(
         const TInflightInfo& inflight,
         THostMask ddisks) override;
@@ -213,9 +210,15 @@ private:
     using TInflightDDiskSyncMap =
         TBlockRangeMap<ui64, TInflightDDiskSync, TBlockRange16>;
 
-    using TFlushTransportKey = std::pair<THostIndex, TPBufferKey>;
+    struct TInflightFlushTransport
+    {
+        // The record dropped the request when the DDisk was disabled or
+        // removed, so the response does not belong to the record.
+        bool Orphaned = false;
+    };
+
     using TInflightFlushTransportMap =
-        TBlockRangeMap<ui64, THostIndex, TBlockRange16>;
+        TBlockRangeMap<TPBufferKey, TInflightFlushTransport, TBlockRange16>;
 
     void ResizeHosts(size_t newHostCount);
 
@@ -235,17 +238,14 @@ private:
         THostMask ddisks);
 
     // Returns whether a Sync sent to the DDisk over the range is pending.
-    [[nodiscard]] bool HasInflightFlush(THostIndex host, TBlockRange16 range);
-    void AddInflightFlushTransport(
+    [[nodiscard]] bool HasInflightFlush(
         THostIndex host,
-        TPBufferKey pBufferKey,
-        TBlockRange16 range);
-    // Returns the range of the completed Sync, if it was pending.
-    [[nodiscard]] std::optional<TBlockRange16> ExtractInflightFlushTransport(
-        THostIndex host,
-        TPBufferKey pBufferKey);
+        TBlockRange16 range) const;
+    // Marks the pending Syncs to disabled or removed DDisks orphaned.
+    void OrphanFlushTransports();
+    // Queues the records that waited for the completed Sync and starts the
+    // range syncs it held back.
     void OnFlushTransportFinished(THostIndex host, TBlockRange16 range);
-    void MaybeStartRangeSyncs(THostIndex host, TBlockRange16 range);
 
     [[nodiscard]] bool HasOlderUnflushedOverlap(
         TPBufferKey pBufferKey,
@@ -304,13 +304,13 @@ private:
     ui64 InflightDDiskSyncIdGenerator = 0;
     TInflightDDiskSyncMap InflightDDiskSyncMap;
 
-    // Sync requests sent to DDisks and not completed yet. A record forgets
-    // its flush request when the destination gets disabled, but the DDisk
-    // may still apply that Sync. No other Sync over the range is sent to the
-    // DDisk, and no range sync of the DDisk starts, until it completes.
-    ui64 InflightFlushTransportIdGenerator = 0;
-    TInflightFlushTransportMap InflightFlushTransports;
-    TMap<TFlushTransportKey, ui64> InflightFlushTransportIds;
+    // Per DDisk, the flush Syncs sent to it and not completed yet. They tell
+    // whether a flush is in flight; the requested bits of a record only track
+    // its flush progress. A record drops its request when the DDisk gets
+    // disabled, but the DDisk may still apply that Sync. No other Sync over
+    // the range is sent to the DDisk, and no range sync of the DDisk starts,
+    // until it completes.
+    TDeque<TInflightFlushTransportMap> InflightFlushTransports;
 
     // DDisks freshness state.
     TVector<TDDiskState> DDiskStates;

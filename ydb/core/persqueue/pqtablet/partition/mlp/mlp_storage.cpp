@@ -909,11 +909,11 @@ void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessa
         UpdateMessageGroupToNextMessage(offset, message);
         return;
     }
-
     TSingleMessageGroupIdInfo* ptr = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
     AFL_ENSURE(ptr != nullptr)("offset", offset)("messageGroupIdHash", message.MessageGroupIdHash);
-    if (offset != ptr->FirstOffset && message.GetStatus() == EMessageStatus::Delayed) {
-        // the delay of a message in the middle of the group has expired; the group state is defined by previous messages
+    if (offset != ptr->FirstOffset
+        && (message.GetStatus() == EMessageStatus::Delayed || newStatus == EMessageStatus::Delayed)) {
+        // a non-head delay starts or ends; the group state is defined by the head
         return;
     }
     ptr->Locked.FillFromStatus(newStatus);

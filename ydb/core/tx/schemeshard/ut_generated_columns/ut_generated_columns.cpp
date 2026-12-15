@@ -1,5 +1,6 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/protos/counters_schemeshard.pb.h>
@@ -42,6 +43,55 @@ void EnableGeneratedColumns(TTestActorRuntime& runtime) {
     runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
     runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
     runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedVirtual(true);
+}
+
+void CheckGeneratedBuildMetadata(TTestActorRuntime& runtime, ui64 buildId, const TString& text,
+    const TString& dependency, bool terminal)
+{
+    auto* ss = dynamic_cast<TSchemeShard*>(runtime.FindActor(ResolveTablet(runtime, TTestTxConfig::SchemeShard)));
+    UNIT_ASSERT(ss);
+    const auto& column = ss->IndexBuilds.at(TIndexBuildId(buildId))->BuildColumns.front();
+    UNIT_ASSERT_VALUES_EQUAL(column.GeneratedProgram.empty(), terminal);
+    const auto persisted = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"((
+        (let range '('('Id (Null) (Void)) '('ColumnNo (Null) (Void))))
+        (return (AsList (SetResult 'Result
+            (SelectRange 'BuildColumnOperationSettings range '('Id 'GeneratedProgram 'DefaultFromExpression) '()))))
+    ))");
+    const auto rows = NClient::TValue::Create(persisted)[0]["List"];
+    UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[0]["Id"]), buildId);
+    UNIT_ASSERT_VALUES_EQUAL(TString(rows[0]["GeneratedProgram"]).empty(), terminal);
+    NKikimrSchemeOp::TDefaultExpressionColumnDescription persistedExpression;
+    UNIT_ASSERT(persistedExpression.ParseFromString(TString(rows[0]["DefaultFromExpression"])));
+    UNIT_ASSERT_VALUES_EQUAL(persistedExpression.GetExprText(), text);
+    UNIT_ASSERT(column.DefaultFromExpression);
+    const auto get = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+    const auto list = TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
+    UNIT_ASSERT_VALUES_EQUAL(list.EntriesSize(), 1);
+    for (const auto* build : {&get.GetIndexBuild(), &list.GetEntries(0)}) {
+        const auto& operation = build->GetSettings().column_build_operation();
+        UNIT_ASSERT_VALUES_EQUAL(operation.GetBuildIndexId(), buildId);
+        UNIT_ASSERT_VALUES_EQUAL(operation.GetTable(), "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(operation.column_size(), 1);
+        const auto& actual = operation.column(0);
+        UNIT_ASSERT_C(actual.has_default_from_expression(), actual.DebugString());
+        const auto& expression = actual.default_from_expression();
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), text);
+        UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), dependency);
+        UNIT_ASSERT(expression.GetStored());
+        UNIT_ASSERT(!expression.HasWritable());
+        UNIT_ASSERT(!expression.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetColumnName(), "g");
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetColumnId(), column.ColumnId);
+        UNIT_ASSERT(actual.HasColumnId());
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetNotNull(), column.NotNull);
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetFamily(), column.FamilyName);
+        UNIT_ASSERT_VALUES_EQUAL(int(actual.default_from_literal().type().type_id()), int(Ydb::Type::INT32));
+        UNIT_ASSERT(!actual.default_from_literal().has_value());
+        UNIT_ASSERT(!actual.HasGeneratedProgram());
+        UNIT_ASSERT(!actual.has_default_from_sequence());
+    }
 }
 
 void CreateTableWithVirtualColumn(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId, const TString& tableName,
@@ -1860,11 +1910,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "g", "a + 1", true, {"a"});
         const auto building = GetDataShardTableDescription(runtime, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(FindDataShardColumn(building, "g")->GetBuildIndexId(), buildId);
+        CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", false);
         RebootTablet(runtime, RestartDataShard ? shard : TTestTxConfig::SchemeShard, sender);
+        CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", false);
         scans.Stop().Unblock();
         env.TestWaitNotification(runtime, buildId);
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
+        CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", true);
         const auto after = DescribePath(runtime, "/MyRoot/Table");
         CheckGeneratedColumn(after, "g", "a + 1", true, {"a"});
         UNIT_ASSERT(!FindColumn(after, "g")->GetIsBuildInProgress());
@@ -2623,6 +2678,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Cancel
             ? Ydb::Table::IndexBuildState::STATE_CANCELLED : Ydb::Table::IndexBuildState::STATE_REJECTED, build.DebugString());
+        CheckGeneratedBuildMetadata(runtime, buildId, expr, "key", true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        CheckGeneratedBuildMetadata(runtime, buildId, expr, "key", true);
         const auto after = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT(!FindColumn(after, "g"));
     }

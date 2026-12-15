@@ -215,6 +215,48 @@ class TestAsyncReplication(TestAsyncReplicationBase):
         self.do_test_async_replication(table_name, pk_types, all_types, index, ttl, unique, sync)
 
 
+class TestColumnExpressionsBase(TestAsyncReplicationBase):
+    columns = {
+        "d": "d Uint64 DEFAULT RandomNumber(1) * 0ul + 42ul",
+        "v": "v Uint64 GENERATED ALWAYS AS (value + 20ul) VIRTUAL",
+        "s": "s Uint64 GENERATED ALWAYS AS (value + 10ul) STORED",
+    }
+
+    @classmethod
+    def get_extra_feature_flags(cls):
+        return super().get_extra_feature_flags() + [
+            "enable_default_from_expression",
+            "enable_generated_stored",
+            "enable_generated_virtual",
+        ]
+
+    def create_table_with_expressions(self, cluster, table, expressions):
+        definitions = ["key Uint64", "value Uint64"] + [self.columns[name] for name in expressions]
+        cluster.query(f"CREATE TABLE `{table}` ({', '.join(definitions)}, PRIMARY KEY (key))")
+        if "d" in expressions:
+            cluster.query(f"INSERT INTO `{table}` (key, value, d) VALUES (1, 7, 77)")
+        else:
+            cluster.query(f"INSERT INTO `{table}` (key, value) VALUES (1, 7)")
+        cluster.query(f"INSERT INTO `{table}` (key, value) VALUES (2, 8)")
+
+    @staticmethod
+    def select_rows(cluster, table, expressions):
+        columns = ["key", "value", *expressions]
+        rows = cluster.query(f"SELECT {', '.join(columns)} FROM `{table}` ORDER BY key")
+        return [tuple(row[name] for name in columns) for row in rows]
+
+    def check_new_row(self, cluster, table, expressions):
+        generated_and_default = {"d": 42, "s": 19, "v": 29}
+        expected = (3, 9, *(generated_and_default[name] for name in expressions))
+        assert self.select_rows(cluster, table, expressions)[-1] == expected
+        if "s" in expressions or "v" in expressions:
+            generated = "s" if "s" in expressions else "v"
+            with pytest.raises(ydb.issues.Error, match="(?i)generated column"):
+                cluster.query(f"ALTER TABLE `{table}` ALTER COLUMN {generated} SET DEFAULT 5ul")
+            with pytest.raises(ydb.issues.Error, match="(?i)used by generated column"):
+                cluster.query(f"ALTER TABLE `{table}` DROP COLUMN value")
+
+
 class TestAsyncReplicationSchemaChanges(TestAsyncReplicationBase):
     @classmethod
     def get_extra_feature_flags(cls):

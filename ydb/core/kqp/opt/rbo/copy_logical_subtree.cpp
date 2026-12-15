@@ -4,7 +4,6 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 
 namespace NKikimr::NKqp {
-namespace {
 
 bool IsRepeatable(const TExprNode::TPtr& expression) {
     return !expression || !FindNode(expression, [](const TExprNode::TPtr& node) {
@@ -12,6 +11,11 @@ bool IsRepeatable(const TExprNode::TPtr& expression) {
             || node->IsCallable({"Udf", "ScriptUdf", "SqlCall"});
     });
 }
+
+namespace {
+
+// Without it the operator overload below would hide the expression overload from the calls in this namespace.
+using NKikimr::NKqp::IsRepeatable;
 
 bool CanDuplicateAggregation(const TOpAggregate& aggregate) {
     // Deliberately ignore input types and reduction-order differences.

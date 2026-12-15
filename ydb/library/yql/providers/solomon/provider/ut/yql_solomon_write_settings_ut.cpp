@@ -27,7 +27,7 @@ struct TWriteSettingsFixture {
 
     bool Set(const TString& name, const TMaybe<TString>& value, TString& error) {
         return State->Configuration->Dispatch(
-            NCommon::ALL_CLUSTERS, name, value, NCommon::TSettingDispatcher::EStage::STATIC, [&](const TString& message, bool isError) {
+            NCommon::ALL_CLUSTERS, name, value, TSolomonConfiguration::EStage::STATIC, [&](const TString& message, bool isError) {
                 if (isError) {
                     error = message;
                 }

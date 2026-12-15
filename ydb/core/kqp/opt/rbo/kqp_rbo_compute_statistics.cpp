@@ -544,6 +544,10 @@ void TOpRead::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Statistics = TRBOStatistics();
     Props.Statistics->ERows = tableData.Metadata->RecordsCount;
     Props.Statistics->EBytes = tableData.Metadata->DataSize;
+    if (Props.Statistics->ERows == 0 || Props.Statistics->EBytes == 0) {
+        Props.Statistics->ERows = 1000;
+        Props.Statistics->EBytes = 100000;
+    }
     Props.Cost = 0.0; // Cost remains zero regardless of read type
 
     auto overrideStats = ctx.KqpCtx.GetOverrideStatistics();

@@ -16,43 +16,6 @@ namespace {
 const TString SrcTopic = "/Root/src/topic";
 const TString DstTopic = "/Root/dst/topic";
 
-// Forwards everything to the tx proxy; holds TEvAllocateTxId while closed.
-class TTxProxyGate: public TActor<TTxProxyGate> {
-public:
-    static constexpr ui64 ReleaseTag = 0x7a11;
-
-    TTxProxyGate(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed,
-            std::shared_ptr<std::atomic<ui32>> held)
-        : TActor(&TThis::StateWork)
-        , Proxy(proxy)
-        , Closed(std::move(closed))
-        , HeldCount(std::move(held))
-    {
-    }
-
-    STATEFN(StateWork) {
-        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
-            for (auto& event : Held) {
-                TActivationContext::Forward(event, Proxy);
-            }
-            Held.clear();
-            return;
-        }
-        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvAllocateTxId && Closed->load()) {
-            Held.push_back(ev);
-            ++*HeldCount;
-            return;
-        }
-        TActivationContext::Forward(ev, Proxy);
-    }
-
-private:
-    const TActorId Proxy;
-    std::shared_ptr<std::atomic<bool>> Closed;
-    std::shared_ptr<std::atomic<ui32>> HeldCount;
-    TVector<TAutoPtr<IEventHandle>> Held;
-};
-
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
@@ -96,21 +59,6 @@ public:
         AlterTopic(Source, path, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(count, count));
     }
 
-    // Destination tx id allocations wait at the gate while held.
-    void HoldAllocateTxId(bool hold) {
-        auto& runtime = Destination.GetRuntime();
-        if (!TxProxyGate) {
-            const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
-            TxProxyGate = runtime.Register(new TTxProxyGate(proxy, AllocateHeld, AllocateHeldCount));
-            runtime.RegisterService(MakeTxProxyID(), TxProxyGate);
-        }
-        AllocateHeld->store(hold);
-        if (!hold) {
-            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
-        }
-    }
-
     TString ReplicationIssue() {
         const auto desc = Describe();
         if (!desc.GetState().HasError()) {
@@ -122,10 +70,6 @@ public:
         }
         return issues;
     }
-
-    std::shared_ptr<std::atomic<bool>> AllocateHeld = std::make_shared<std::atomic<bool>>(false);
-    std::shared_ptr<std::atomic<ui32>> AllocateHeldCount = std::make_shared<std::atomic<ui32>>(0);
-    TActorId TxProxyGate;
 
     TVector<TString> Consumers(const TString& path) {
         const auto desc = DescribeTopic(Source, path);

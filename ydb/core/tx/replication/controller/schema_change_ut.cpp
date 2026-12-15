@@ -1820,7 +1820,13 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
             UNIT_ASSERT(!resolved->Get()->Record.GetConnectionParams().GetOAuthToken().HasToken());
             NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
             UNIT_ASSERT(statsRequested);
-            UNIT_ASSERT(described);
+            // Stats can time out in simulated time while the SDK is still opening
+            // a session. Bound the wait for the source RPC in wall time.
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            runtime.WaitFor("source DescribeTable with replacement credentials", [&] {
+                return described || TInstant::Now() >= deadline;
+            });
+            UNIT_ASSERT_C(described, "Source did not receive DescribeTable within 30 seconds");
         }
         // A duplicate error after successful resolution must not undo it.
         UNIT_ASSERT(!credentials.Deliver(info, 1, false)->Get()->Record.GetState().HasError());

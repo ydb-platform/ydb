@@ -156,14 +156,16 @@ the node of the DDisk stays connected. The effects:
 
 - While that DDisk is enabled, a record over the range cannot finish
   flushing, and newer overlapping records wait behind it. Their PB
-  records are kept.
+  records are kept, so every further write to the range adds to the PB
+  usage.
 - While the host of that DDisk is disabled, records complete their flush
   on the remaining DDisks if at least three of them are enabled. The
   range stays blocked on that DDisk after the host returns.
 - If that DDisk is fresh, its range synchronization stops at the chunk
   that contains the range, and the DDisk stays fresh. While the
   synchronization of that chunk waits to start, no record that overlaps
-  the chunk is flushed to any DDisk (gate 4).
+  the chunk is flushed to any DDisk (gate 4), and their PB records are
+  kept as well.
 - While the copier of that DDisk waits, a stop of the vChunk does not
   complete, and neither does a partition deletion, which waits for it.
   This holds for any running copier; see the copier description below.

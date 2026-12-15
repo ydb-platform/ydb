@@ -29,8 +29,16 @@
 * `TOPIC_AUTO_PARTITIONING`: [Topic autopartitioning mode](../../../../concepts/cdc.md#topic-partitions):
     * `ENABLED` – An [autopartitioned topic](../../../../concepts/topic.md#autopartitioning) will be created for this changefeed. The number of partitions in such a topic increases automatically as the table update rate increases. Topic autopartitioning parameters [can be configured](../alter-topic.md#alter-topic).
     * `DISABLED` – A topic without [autopartitioning](../../../../concepts/topic.md#autopartitioning) will be created for this changefeed. This is the default value.
+
+{% note warning %}
+
+Topic autopartitioning is an experimental feature available only when the `enable_topic_autopartitioning_for_cdc` feature flag is enabled in the [feature_flags](../../../../reference/configuration/index.md#feature_flags) section of the cluster configuration. The flag is disabled by default, and creating a changefeed with `TOPIC_AUTO_PARTITIONING = 'ENABLED'` will fail with an error.
+
+{% endnote %}
+
 * `TOPIC_MIN_ACTIVE_PARTITIONS`: [The initial number of topic partitions](../../../../concepts/cdc.md#topic-partitions). By default, the initial number of topic partitions is equal to the number of table partitions. For autopartitioned topics, the number of partitions increases automatically as the table update rate increases.
 * `INITIAL_SCAN`: Enables/disables [initial table scan](../../../../concepts/cdc.md#initial-scan). Disabled by default.
+
 {% if audience == "tech" %}
 * `AWS_REGION`: Value to be written to the `awsRegion` field. Used only with the `DYNAMODB_STREAMS_JSON` format.
 {% endif %}

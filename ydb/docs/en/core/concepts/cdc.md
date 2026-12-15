@@ -16,6 +16,13 @@ When adding, updating, or deleting a table row, CDC generates a change record by
 ## Limitations {#restrictions}
 
 * The number of topic partitions is fixed as of changefeed creation and remains unchanged (unlike tables, topics are not elastic).
+
+{% note info %}
+
+An experimental [topic autopartitioning](#topic-partitions) capability is available when the `enable_topic_autopartitioning_for_cdc` feature flag is enabled in the [feature_flags](../reference/configuration/index.md#feature_flags) section of the cluster configuration.
+
+{% endnote %}
+
 * Changefeeds support records of the following types of operations:
 
   * Updates: overwriting the values of the specified columns. Query example: [UPDATE](../yql/reference/syntax/update.md).

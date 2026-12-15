@@ -58,7 +58,12 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
     i64 Count(TEnv& env, const TString& from) {
         NYdb::NTable::TTableClient client(env.GetDriver());
         for (int attempt = 0; attempt < 10; ++attempt) {
-            auto session = client.CreateSession().GetValueSync().GetSession();
+            auto created = client.CreateSession().GetValueSync();
+            if (!created.IsSuccess()) {
+                Sleep(TDuration::MilliSeconds(200));
+                continue;
+            }
+            auto session = created.GetSession();
             const auto result = session.ExecuteDataQuery(TStringBuilder() << "SELECT COUNT(*) FROM " << from << ";",
                 NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
             if (result.IsSuccess()) {

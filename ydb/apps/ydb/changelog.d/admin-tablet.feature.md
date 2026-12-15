@@ -1,1 +1,1 @@
-Added `ydb admin tablet restart` and `ydb admin tablet execute` to restart a tablet or run a MiniKQL program by tablet ID. Use `--program` or `--file` to supply the program and `--dry-run` to test it without committing changes.
+Added `ydb admin tablet restart` and `ydb admin tablet execute` to restart a tablet or run a MiniKQL program by tablet ID. Use `--program` or `--file` to supply the program. With `--dry-run`, the server only compiles the program; it does not execute it or return a result.

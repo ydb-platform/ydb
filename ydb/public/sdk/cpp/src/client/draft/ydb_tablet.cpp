@@ -13,13 +13,14 @@ namespace NYdb::inline Dev::NTablet {
         // Unlike ReassignTablets, these RPCs put status and issues directly in the response.
         template <class TResponse>
         TStatus ReadTabletStatus(const TResponse* response, TPlainStatus status) {
+            const auto& reply = response ? *response : TResponse::default_instance();
             if (status.Ok()) {
-                if (response) {
-                    status.Status = static_cast<EStatus>(response->status());
-                    NIssue::IssuesFromMessage(response->issues(), status.Issues);
-                } else {
+                NIssue::IssuesFromMessage(reply.issues(), status.Issues);
+                if (reply.status() == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED) {
                     status.Status = EStatus::CLIENT_INTERNAL_ERROR;
-                    status.Issues.AddIssue(NIssue::TIssue("Empty tablet service response"));
+                    status.Issues.AddIssue(NIssue::TIssue("Missing status in tablet service response"));
+                } else {
+                    status.Status = static_cast<EStatus>(reply.status());
                 }
             }
             return TStatus(std::move(status));
@@ -85,7 +86,7 @@ namespace NYdb::inline Dev::NTablet {
             auto extract = [promise](Ydb::Tablet::ExecuteTabletMiniKQLResponse* response, TPlainStatus status) mutable {
                 auto resultStatus = ReadTabletStatus(response, std::move(status));
                 std::optional<TValue> result;
-                if (resultStatus.IsSuccess() && response && response->has_result()) {
+                if (response && resultStatus.IsSuccess() && response->has_result()) {
                     auto& value = *response->mutable_result();
                     result.emplace(TType(std::move(*value.mutable_type())), std::move(*value.mutable_value()));
                 }

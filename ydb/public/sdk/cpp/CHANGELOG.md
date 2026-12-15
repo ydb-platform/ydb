@@ -4,7 +4,7 @@
 
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
-* Added draft `TTabletClient::RestartTablet()` and `TTabletClient::ExecuteTabletMiniKQL()` for tablet administration.
+* Added draft `TTabletClient::RestartTablet()` and `TTabletClient::ExecuteTabletMiniKQL()` for tablet administration. With `DryRun(true)`, the server only compiles the MiniKQL program; it does not execute it or return a result.
 
 ## v3.30.0
 

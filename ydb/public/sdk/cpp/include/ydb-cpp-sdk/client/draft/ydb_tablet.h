@@ -19,7 +19,7 @@ namespace NYdb::inline Dev::NTablet {
 
     struct TExecuteTabletMiniKQLSettings: public TSimpleRequestSettings<TExecuteTabletMiniKQLSettings> {
         FLUENT_SETTING_OPTIONAL(TParams, Parameters);
-        // Execute the program without committing its changes.
+        // Compile the program without executing it or returning a result.
         FLUENT_SETTING_DEFAULT(bool, DryRun, false);
     };
 

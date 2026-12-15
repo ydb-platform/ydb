@@ -11,6 +11,8 @@
 #include <util/string/builder.h>
 #include <util/system/tempfile.h>
 
+#include <limits>
+
 namespace NYdb::NConsoleClient {
 namespace {
 
@@ -107,6 +109,43 @@ Y_UNIT_TEST_SUITE(TabletCli) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Service.ExecuteRequest.tablet_id(), 123);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Service.ExecuteRequest.program(), "example program");
         UNIT_ASSERT(!fixture.Service.ExecuteRequest.dry_run());
+    }
+
+    Y_UNIT_TEST(ExecuteWithNonFiniteNumbers) {
+        TTabletFixture fixture;
+        auto* result = fixture.Service.ExecuteResponse.mutable_result();
+        auto* tuple = result->mutable_type()->mutable_tuple_type();
+        constexpr double inf = std::numeric_limits<double>::infinity();
+        for (const double value : {1.5, std::numeric_limits<double>::quiet_NaN(), inf, -inf}) {
+            tuple->add_elements()->set_type_id(Ydb::Type::FLOAT);
+            result->mutable_value()->add_items()->set_float_value(static_cast<float>(value));
+            tuple->add_elements()->set_type_id(Ydb::Type::DOUBLE);
+            result->mutable_value()->add_items()->set_double_value(value);
+        }
+        const auto output = RunTablet({"execute", "123", "--program", "example program"}, fixture.Port);
+        UNIT_ASSERT_VALUES_EQUAL(output, "[1.5,1.5,\"nan\",\"nan\",\"inf\",\"inf\",\"-inf\",\"-inf\"]\n");
+    }
+
+    Y_UNIT_TEST(ExecuteWithNestedVoidAndVariant) {
+        TTabletFixture fixture;
+        auto* result = fixture.Service.ExecuteResponse.mutable_result();
+        auto* type = result->mutable_type()->mutable_struct_type();
+        auto* x = type->add_members();
+        x->set_name("x");
+        x->mutable_type()->set_void_type(google::protobuf::NULL_VALUE);
+        result->mutable_value()->add_items();
+
+        auto* y = type->add_members();
+        y->set_name("y");
+        auto* alternatives = y->mutable_type()->mutable_variant_type()->mutable_tuple_items();
+        alternatives->add_elements()->set_type_id(Ydb::Type::UTF8);
+        alternatives->add_elements()->set_type_id(Ydb::Type::UINT32);
+        auto* variant = result->mutable_value()->add_items();
+        variant->set_variant_index(1);
+        variant->mutable_nested_value()->set_uint32_value(42);
+
+        const auto output = RunTablet({"execute", "123", "--program", "example program"}, fixture.Port);
+        UNIT_ASSERT_VALUES_EQUAL(output, "{\"x\":\"Void\",\"y\":[1,42]}\n");
     }
 
     Y_UNIT_TEST(ExecuteFromFileWithDryRun) {

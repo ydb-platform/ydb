@@ -72,12 +72,12 @@ Y_UNIT_TEST_SUITE(TabletClient) {
         response.mutable_result()->mutable_value()->set_uint64_value(42);
         const auto params = TParamsBuilder().AddParam("id").Uint64(42).Build().Build();
         const auto result = fixture.Client.ExecuteTabletMiniKQL(123, "program",
-            TExecuteTabletMiniKQLSettings().DryRun(true).Parameters(params)).GetValueSync();
+            TExecuteTabletMiniKQLSettings().Parameters(params)).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const auto& request = fixture.Service.ExecuteRequest;
         UNIT_ASSERT_VALUES_EQUAL(request.tablet_id(), 123);
         UNIT_ASSERT_VALUES_EQUAL(request.program(), "program");
-        UNIT_ASSERT(request.dry_run());
+        UNIT_ASSERT(!request.dry_run());
         const auto& param = request.parameters().at("id");
         UNIT_ASSERT(param.type().type_id() == Ydb::Type::UINT64);
         UNIT_ASSERT_VALUES_EQUAL(param.value().uint64_value(), 42);
@@ -85,14 +85,29 @@ Y_UNIT_TEST_SUITE(TabletClient) {
         UNIT_ASSERT_VALUES_EQUAL(TValueParser(*result.GetResult()).GetUint64(), 42);
     }
 
-    Y_UNIT_TEST(ExecuteWithoutResult) {
+    Y_UNIT_TEST(DryRunWithoutResult) {
         TFixture fixture;
         fixture.Service.ExecuteResponse.set_status(Ydb::StatusIds::SUCCESS);
-        const auto result = fixture.Client.ExecuteTabletMiniKQL(123, "program").GetValueSync();
+        const auto result = fixture.Client.ExecuteTabletMiniKQL(123, "program",
+            TExecuteTabletMiniKQLSettings().DryRun(true)).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT(!result.GetResult());
-        UNIT_ASSERT(!fixture.Service.ExecuteRequest.dry_run());
+        UNIT_ASSERT(fixture.Service.ExecuteRequest.dry_run());
         UNIT_ASSERT(fixture.Service.ExecuteRequest.parameters().empty());
+    }
+
+    Y_UNIT_TEST(MissingResponseStatus) {
+        TFixture fixture;
+        const auto status = fixture.Client.RestartTablet(123).GetValueSync();
+        UNIT_ASSERT(status.GetStatus() == EStatus::CLIENT_INTERNAL_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(status.GetIssues().ToString(), "Missing status");
+
+        fixture.Service.ExecuteResponse.add_issues()->set_message("server diagnostic");
+        const auto result = fixture.Client.ExecuteTabletMiniKQL(123, "program").GetValueSync();
+        UNIT_ASSERT(result.GetStatus() == EStatus::CLIENT_INTERNAL_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "server diagnostic");
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Missing status");
+        UNIT_ASSERT(!result.GetResult());
     }
 
     Y_UNIT_TEST(ServerErrors) {

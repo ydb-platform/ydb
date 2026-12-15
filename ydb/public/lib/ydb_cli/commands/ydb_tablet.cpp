@@ -64,7 +64,8 @@ public:
         config.Opts->AddLongOption("file", "Read the MiniKQL program from a file instead")
             .RequiredArgument("PATH").StoreResult(&File);
         config.Opts->MutuallyExclusive("program", "file");
-        config.Opts->AddLongOption("dry-run", "Test without applying changes").StoreTrue(&DryRun);
+        config.Opts->AddLongOption("dry-run", "Compile the program without executing it or returning a result")
+            .StoreTrue(&DryRun);
     }
 
     void Parse(TConfig& config) override {
@@ -83,7 +84,10 @@ public:
         auto result = client.ExecuteTabletMiniKQL(TabletId, std::string(Program), settings).ExtractValueSync();
         NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
         if (result.GetResult()) {
-            Cout << FormatValueJson(*result.GetResult(), EBinaryStringEncoding::Unicode) << Endl;
+            NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE);
+            writer.SetWriteNanAsString();
+            FormatValueJson(*result.GetResult(), writer, EBinaryStringEncoding::Unicode);
+            Cout << writer.Str() << Endl;
         }
         return EXIT_SUCCESS;
     }

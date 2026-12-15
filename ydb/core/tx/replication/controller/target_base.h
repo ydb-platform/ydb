@@ -75,8 +75,8 @@ public:
 
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
-    const std::optional<TReplication::TFinalScanProgress>& GetFinalScanProgress() const override;
-    void SetFinalScanProgress(const TReplication::TFinalScanProgress& value) override;
+    const TReplication::TFinalScanProgress* GetFinalScanProgress(ui64 revision) const override;
+    void SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) override;
 
     std::optional<bool> GetStreamSchemaChanges() const override;
     void SetStreamSchemaChanges(bool value) override;
@@ -117,7 +117,7 @@ private:
     TString StreamName;
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
-    std::optional<TReplication::TFinalScanProgress> FinalScanProgress;
+    std::optional<std::pair<ui64, TReplication::TFinalScanProgress>> FinalScanProgress;
     std::optional<bool> StreamSchemaChanges;
     TString Issue;
     TVector<TString> NotReplicatedIndexes;

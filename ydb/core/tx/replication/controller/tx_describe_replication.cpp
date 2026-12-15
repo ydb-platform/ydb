@@ -18,6 +18,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/string/builder.h>
+#include <util/generic/map.h>
 
 #include <variant>
 
@@ -42,7 +43,11 @@ using TTargetToDescribe = std::variant<TTableToDescribe, TTopicToDescribe>;
 
 class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Reply() {
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, std::move(Result)));
+        std::optional<ui64> unsent;
+        if (Sent < Targets.size()) {
+            unsent = (Next == Targets.end() ? Targets.begin() : Next)->first;
+        }
+        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, unsent, std::move(Result)));
         PassAway();
     }
 
@@ -120,8 +125,11 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     }
 
     void SendRequests() {
-        for (; Inflight < MaxInflight && Next != Targets.end(); ++Next, ++Inflight) {
-            const auto& [id, target] = *Next;
+        for (; Inflight < MaxInflight && Sent < Targets.size(); ++Inflight, ++Sent) {
+            if (Next == Targets.end()) {
+                Next = Targets.begin();
+            }
+            const auto& [id, target] = *Next++;
             if (const auto* topic = std::get_if<TTopicToDescribe>(&target)) {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeConsumerRequest(topic->SrcPath, topic->Consumer,
                     NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true).Deadline(Deadline)), 0, id);
@@ -142,11 +150,15 @@ public:
             const TActorId& parent,
             ui64 rid,
             const TActorId& proxy,
-            THashMap<ui64, TTargetToDescribe>&& targets)
+            ui64 revision,
+            ui64 cursor,
+            TMap<ui64, TTargetToDescribe>&& targets)
         : Sender(sender)
         , Parent(parent)
         , ReplicationId(rid)
         , YdbProxy(proxy)
+        , Revision(revision)
+        , Cursor(cursor)
         , Targets(std::move(targets))
         , LogPrefix(CreateActorLogPrefix("TargetDescriber", ReplicationId))
     {
@@ -163,7 +175,8 @@ public:
         constexpr auto timeout = TDuration::Seconds(5);
         Deadline = NYdb::TDeadline::AfterDuration(timeout);
         Schedule(timeout, new TEvents::TEvWakeup());
-        Next = Targets.begin();
+        // Start where the previous round stopped, so a timeout cannot starve the same targets.
+        Next = Targets.lower_bound(Cursor);
         SendRequests();
         Become(&TThis::StateWork);
     }
@@ -184,13 +197,16 @@ private:
     const TActorId Parent;
     const ui64 ReplicationId;
     const TActorId YdbProxy;
-    const THashMap<ui64, TTargetToDescribe> Targets;
+    const ui64 Revision;
+    const ui64 Cursor;
+    const TMap<ui64, TTargetToDescribe> Targets;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr ui32 MaxInflight = 32;
     NYdb::TDeadline Deadline;
-    THashMap<ui64, TTargetToDescribe>::const_iterator Next;
+    TMap<ui64, TTargetToDescribe>::const_iterator Next;
     ui32 Inflight = 0;
+    ui32 Sent = 0;
     TEvPrivate::TEvDescribeTargetsResult::TResult Result;
 
 }; // TTargetDescriber
@@ -203,7 +219,7 @@ class TController::TTxDescribeReplication: public TTxBase {
     TEvPrivate::TEvDescribeTargetsResult::TPtr PrivEv;
     TReplication::TPtr Replication;
     THolder<TEvController::TEvDescribeReplicationResult> Result;
-    THashMap<ui64, TTargetToDescribe> TargetsToDescribe;
+    TMap<ui64, TTargetToDescribe> TargetsToDescribe;
 
     using TInitialScanProgress = NYdb::NTable::TChangefeedDescription::TInitialScanProgress;
 
@@ -220,16 +236,18 @@ class TController::TTxDescribeReplication: public TTxBase {
     }
 
     static std::optional<TInitialScanProgress> GetScanProgress(
+            const TReplication& replication,
             TReplication::ITarget& target,
-            const TDescribeResult::TTargetResult* stats)
+            const TDescribeResult* result)
     {
-        if (const auto& cached = target.GetFinalScanProgress()) {
+        if (const auto* cached = target.GetFinalScanProgress(replication.GetCredentialsRevision())) {
             if (!*cached) {
                 return std::nullopt;
             }
             return TInitialScanProgress((*cached)->first, (*cached)->second);
         }
 
+        const auto* stats = result ? result->Result.FindPtr(target.GetId()) : nullptr;
         const auto* table = stats ? std::get_if<TDescribeResult::TTableResult>(stats) : nullptr;
         if (!table || !*table) {
             return std::nullopt;
@@ -249,7 +267,8 @@ class TController::TTxDescribeReplication: public TTxBase {
             && EqualToOneOf(cf->GetState(), NYdb::NTable::EChangefeedState::Enabled, NYdb::NTable::EChangefeedState::Disabled)
             && (!progress || progress->GetPartsCompleted() >= progress->GetPartsTotal()))
         {
-            target.SetFinalScanProgress(progress
+            // Keyed by the describer's revision: a reply from a replaced source is never used.
+            target.SetFinalScanProgress(result->Revision, progress
                 ? std::make_optional(std::make_pair(progress->GetPartsTotal(), progress->GetPartsCompleted()))
                 : std::nullopt);
         }
@@ -315,7 +334,9 @@ public:
 
                 if (CanDescribeMirror(*Replication, *target)) {
                     TargetsToDescribe.emplace(tid, TTopicToDescribe{target->GetSrcPath(), target->GetStreamConsumerName()});
-                } else if (NeedsTableDescribe(target->GetKind()) && !target->GetFinalScanProgress()) {
+                } else if (NeedsTableDescribe(target->GetKind())
+                    && !target->GetFinalScanProgress(Replication->GetCredentialsRevision()))
+                {
                     TargetsToDescribe.emplace(tid, TTableToDescribe{target->GetSrcPath()});
                 }
             }
@@ -344,6 +365,9 @@ public:
         }
 
         Replication->RemoveTargetDescriber(PrivEv->Sender);
+        if (const auto unsent = PrivEv->Get()->Unsent) {
+            Replication->SetTargetDescriberCursor(*unsent);
+        }
         return DescribeReplication(Replication, false, true);
     }
 
@@ -486,7 +510,7 @@ public:
                 }
             } else if (includeScanProgress && NeedsTableDescribe(target->GetKind())) {
                 hasTableTarget = true;
-                const auto progress = GetScanProgress(*target, stats);
+                const auto progress = GetScanProgress(*replication, *target, PrivEv ? PrivEv->Get() : nullptr);
                 if (!progress) {
                     totalScanProgress.reset();
                     continue;
@@ -534,29 +558,43 @@ public:
 
         if (Result) {
             if (PrivEv) {
-                if (auto it = Self->TargetDescriberWaiters.find(PrivEv->Sender); it != Self->TargetDescriberWaiters.end()) {
-                    for (const auto& waiter : it->second) {
+                if (auto it = Self->TargetDescriberInfos.find(PrivEv->Sender); it != Self->TargetDescriberInfos.end()) {
+                    for (const auto& waiter : it->second.Waiters) {
                         auto result = MakeHolder<TEvController::TEvDescribeReplicationResult>();
                         result->Record.CopyFrom(Result->Record);
                         ctx.Send(waiter, result.Release());
                     }
-                    Self->TargetDescriberWaiters.erase(it);
+                    Self->TargetDescriberInfos.erase(it);
                 }
             }
             ctx.Send(Sender, Result.Release());
         } else if (TargetsToDescribe) {
             Y_ABORT_UNLESS(Replication);
-            // Concurrent stats requests share the replication's running describer.
-            if (const auto describer = Replication->GetTargetDescriber()) {
-                Self->TargetDescriberWaiters[describer].push_back(Sender);
-            } else {
-                Replication->AddTargetDescriber(ctx.Register(new TTargetDescriber(
-                    Sender,
-                    ctx.SelfID,
-                    Replication->GetId(),
-                    Replication->GetYdbProxy(),
-                    std::move(TargetsToDescribe))));
+            // Concurrent stats requests share a running describer that covers their targets.
+            for (const auto& describer : Replication->GetTargetDescribers()) {
+                auto* info = Self->TargetDescriberInfos.FindPtr(describer);
+                if (info && info->Revision == Replication->GetCredentialsRevision()
+                    && AllOf(TargetsToDescribe, [info](const auto& x) { return info->Targets.contains(x.first); }))
+                {
+                    info->Waiters.push_back(Sender);
+                    return;
+                }
             }
+
+            TTargetDescriberInfo info{.Revision = Replication->GetCredentialsRevision()};
+            for (const auto& [tid, _] : TargetsToDescribe) {
+                info.Targets.insert(tid);
+            }
+            const auto describer = ctx.Register(new TTargetDescriber(
+                Sender,
+                ctx.SelfID,
+                Replication->GetId(),
+                Replication->GetYdbProxy(),
+                Replication->GetCredentialsRevision(),
+                Replication->GetTargetDescriberCursor(),
+                std::move(TargetsToDescribe)));
+            Replication->AddTargetDescriber(describer);
+            Self->TargetDescriberInfos.emplace(describer, std::move(info));
         }
     }
 

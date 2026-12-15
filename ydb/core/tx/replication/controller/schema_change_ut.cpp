@@ -1122,7 +1122,8 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             }
         });
         const auto info = StartReplication(env, targetCount);
-        runtime.WaitFor("source stream setup", [&] { return streams.size() == targetCount; }, TDuration::Seconds(60));
+        runtime.WaitFor("source stream setup", [&] { return streams.size() == targetCount; },
+            TDuration::Seconds(60) * targetCount);
         return info;
     }
 
@@ -1508,10 +1509,11 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             return result->Get()->Record.GetTargets(0).GetInitialScanProgress();
         };
 
-        // The source still reports a finished changefeed under the stream name.
+        // The source still reports a finished changefeed under the stream name, but an Error stream is not cached.
         UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
         const auto before = requests;
-        UNIT_ASSERT(before > 0);
 
         // A config ALTER retries the failed stream in place: Error -> Creating -> Ready.
         RequestConfigUpdate(env, info, 160);
@@ -1523,6 +1525,190 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
         UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
         UNIT_ASSERT_VALUES_EQUAL(requests, before + 2);
+    }
+
+    void ReplyDescribeTable(TTestActorRuntime& runtime, TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev,
+        const TString& stream, ui32 completed)
+    {
+        Ydb::Table::DescribeTableResult table;
+        if (stream) {
+            auto& changefeed = *table.add_changefeeds();
+            changefeed.set_name(stream);
+            changefeed.set_state(completed == 4
+                ? Ydb::Table::ChangefeedDescription::STATE_ENABLED
+                : Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+            changefeed.mutable_initial_scan_progress()->set_parts_total(4);
+            changefeed.mutable_initial_scan_progress()->set_parts_completed(completed);
+        }
+        runtime.Send(new IEventHandle(
+            ev->Sender,
+            ev->GetRecipientRewrite(),
+            new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
+                std::move(table),
+                NYdb::NTable::TDescribeTableSettings()),
+            0,
+            ev->Cookie));
+        ev.Reset();
+    }
+
+    Y_UNIT_TEST_TWIN(SourceChangeInvalidatesFinalScanProgress, InFlight) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartPausedReplicationWithSourceStreams(env);
+        const auto stream = DescribeReplication(env, info)->Get()->Record.GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+        ui32 requests = 0;
+        bool sameSource = true;
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
+            [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
+                if (IsDescriberRequest(runtime, ev->Sender)) {
+                    ++requests;
+                    // The new source has no such changefeed.
+                    ReplyDescribeTable(runtime, ev, sameSource ? stream : TString(), 4);
+                }
+            });
+        auto progress = [&] {
+            const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+                env.GetSender(),
+                TDuration::Seconds(10));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.TargetsSize(), 1);
+            const auto& target = result->Get()->Record.GetTargets(0);
+            return target.HasInitialScanProgress() ? i32(target.GetInitialScanProgress()) : -1;
+        };
+
+        bool hold = InFlight;
+        TAutoPtr<IEventHandle> held;
+        auto holder = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (hold && ev->HasEvent() && dynamic_cast<TEvPrivate::TEvDescribeTargetsResult*>(ev->GetBase())) {
+                held = ev.Release();
+                hold = false;
+            }
+        });
+        env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+        if (InFlight) {
+            // The old source's answer is still on its way to the controller.
+            runtime.WaitFor("describe result", [&] { return bool(held); }, TDuration::Seconds(30));
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
+            env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+            UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+
+        sameSource = false;
+        const auto altered = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId,
+            MakeAlterReplicationRequest(info, 161, true));
+        UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        if (InFlight) {
+            runtime.Send(held.Release());
+            UNIT_ASSERT_VALUES_EQUAL(progress(), 100);
+        }
+
+        i32 last = 100;
+        for (ui32 i = 0; i < 50 && requests == 1; ++i) {
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+            last = progress();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
+        UNIT_ASSERT_VALUES_EQUAL(last, -1);
+    }
+
+    Y_UNIT_TEST(TimedOutRoundDoesNotStarveTargets) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        constexpr ui32 targets = 33;
+        // One more target than the describer's in-flight cap; their periodic timers exceed the default limit.
+        runtime.SetScheduledLimit(1'000'000);
+        const auto info = StartPausedReplicationWithSourceStreams(env, targets);
+        TVector<ui64> requests;
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
+            [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
+                if (IsDescriberRequest(runtime, ev->Sender)) {
+                    // The source never answers: every round ends at its deadline.
+                    requests.push_back(ev->Cookie);
+                    ev.Reset();
+                }
+            });
+        auto round = [&] {
+            env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+                env.GetSender(),
+                TDuration::Seconds(30)));
+        };
+
+        round();
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), targets - 1);
+        const auto description = DescribeReplication(env, info);
+        std::optional<ui64> missed;
+        for (const auto& target : description->Get()->Record.GetTargets()) {
+            if (!Count(requests, target.GetId())) {
+                missed = target.GetId();
+            }
+        }
+        UNIT_ASSERT(missed);
+
+        round();
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2 * (targets - 1));
+        UNIT_ASSERT_VALUES_EQUAL(requests[targets - 1], *missed);
+    }
+
+    class TDescribeTargetsResultGate: public TDecorator {
+    public:
+        static constexpr ui64 Blocked = 26;
+        static constexpr ui64 Release = 27;
+
+        TDescribeTargetsResultGate(THolder<IActor> actor, TActorId notify)
+            : TDecorator(std::move(actor))
+            , Notify(notify)
+        {}
+
+        bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+            if (!Used && ev->GetTypeRewrite() == TEvPrivate::TEvDescribeTargetsResult::EventType) {
+                Used = true;
+                Pending = std::move(ev);
+                ctx.Send(new IEventHandle(Notify, Pending->Sender, new TEvents::TEvWakeup(Blocked)));
+                return false;
+            }
+            if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Release) {
+                ctx.Send(Pending.Release());
+                return false;
+            }
+            return true;
+        }
+
+    private:
+        const TActorId Notify;
+        bool Used = false;
+        TAutoPtr<IEventHandle> Pending;
+    };
+
+    Y_UNIT_TEST(NewTargetDoesNotJoinRunningDescriber) {
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto gate = InstallControllerGate(env, env.Info.ControllerId, [](THolder<IActor> actor, TActorId notify) {
+            return new TDescribeTargetsResultGate(std::move(actor), notify);
+        });
+        env.SendAsync(env.Info.ControllerId, MakeStatsRequest(env.Info));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
+            TDescribeTargetsResultGate::Blocked);
+
+        // The first describer has not answered yet, and it does not cover the index target.
+        env.StartIndexBuild();
+        env.SendAsync(env.Info.ControllerId, MakeStatsRequest(env.Info));
+        const auto second = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+            env.GetSender(),
+            TDuration::Seconds(30));
+        UNIT_ASSERT(second);
+        UNIT_ASSERT_VALUES_EQUAL(second->Get()->Record.TargetsSize(), 2);
+
+        env.SendAsync(gate, new TEvents::TEvWakeup(TDescribeTargetsResultGate::Release));
+        const auto first = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+            env.GetSender(),
+            TDuration::Seconds(30));
+        UNIT_ASSERT(first);
     }
 }
 

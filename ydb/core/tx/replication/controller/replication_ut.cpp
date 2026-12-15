@@ -247,19 +247,21 @@ Y_UNIT_TEST_SUITE(Replication) {
         auto* target = replication->FindTarget(replication->AddTarget(TReplication::ETargetKind::Table,
             std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica")));
         target->SetStreamState(TReplication::EStreamState::Ready);
-        target->SetFinalScanProgress(std::make_pair(4u, 4u));
+        target->SetFinalScanProgress(0, std::make_pair(4u, 4u));
         target->SetStreamState(TReplication::EStreamState::Ready);
-        UNIT_ASSERT(target->GetFinalScanProgress());
+        UNIT_ASSERT(target->GetFinalScanProgress(0));
+        // Another source connection revision never sees it.
+        UNIT_ASSERT(!target->GetFinalScanProgress(1));
         for (const auto state : {TReplication::EStreamState::Error, TReplication::EStreamState::Creating}) {
             target->SetStreamState(state);
-            UNIT_ASSERT(!target->GetFinalScanProgress());
+            UNIT_ASSERT(!target->GetFinalScanProgress(0));
         }
         target->SetStreamState(TReplication::EStreamState::Ready);
-        UNIT_ASSERT(!target->GetFinalScanProgress());
-        target->SetFinalScanProgress(std::nullopt);
-        UNIT_ASSERT(target->GetFinalScanProgress());
+        UNIT_ASSERT(!target->GetFinalScanProgress(0));
+        target->SetFinalScanProgress(0, std::nullopt);
+        UNIT_ASSERT(target->GetFinalScanProgress(0));
         target->SetStreamState(TReplication::EStreamState::Removing);
-        UNIT_ASSERT(!target->GetFinalScanProgress());
+        UNIT_ASSERT(!target->GetFinalScanProgress(0));
     }
 
     struct TLagSetup {

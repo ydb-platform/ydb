@@ -184,13 +184,13 @@ void TTargetBase::SetStreamState(EStreamState value) {
     }
 }
 
-const std::optional<TReplication::TFinalScanProgress>& TTargetBase::GetFinalScanProgress() const {
-    return FinalScanProgress;
+const TReplication::TFinalScanProgress* TTargetBase::GetFinalScanProgress(ui64 revision) const {
+    return FinalScanProgress && FinalScanProgress->first == revision ? &FinalScanProgress->second : nullptr;
 }
 
-void TTargetBase::SetFinalScanProgress(const TReplication::TFinalScanProgress& value) {
+void TTargetBase::SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) {
     Y_ABORT_UNLESS(StreamState == EStreamState::Ready);
-    FinalScanProgress = value;
+    FinalScanProgress.emplace(revision, value);
 }
 
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {

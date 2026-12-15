@@ -3822,7 +3822,7 @@ Y_UNIT_TEST_F(ShouldPersistLastSchemaChangeSeqNoWhenSchemaChangeWriteIsDeferred,
     UNIT_ASSERT_VALUES_EQUAL(ds1.GetSeqNo(), 0);
 }
 
-Y_UNIT_TEST_F(ShouldNotRewriteDeferredSourcesWhenSchemaChangeIsEmitted, TPartitionFixture)
+Y_UNIT_TEST_F(ShouldPersistLastSchemaChangeSeqNoWhenSchemaChangeIsEmitted, TPartitionFixture)
 {
     // given
     const TRowVersion version(100, 0);
@@ -3841,9 +3841,9 @@ Y_UNIT_TEST_F(ShouldNotRewriteDeferredSourcesWhenSchemaChangeIsEmitted, TPartiti
     // then
     auto write = Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
     UNIT_ASSERT(write);
-    const auto ids = GetWrittenMessageGroupIds(*write, 1);
-    UNIT_ASSERT_C(ids.Contains("ds2"), ids);
-    UNIT_ASSERT_C(!ids.Contains("ds1"), ids);
+    const auto ds2 = GetWrittenMessageGroup(*write, "ds2");
+    UNIT_ASSERT_VALUES_EQUAL(ds2.GetLastSchemaChangeSeqNo(), 7);
+    UNIT_ASSERT_VALUES_EQUAL(ds2.GetSeqNo(), 0);
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitProxyResponse({.Cookie = 3, .SeqNo = 5});
     WaitProxyResponse({.Cookie = 4, .SeqNo = 7});

@@ -43,6 +43,7 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.OffsetsRecove
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.StreamingQueryDdlRetriesUnderSchemeShardRestarts
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase+enableRelativePaths
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase-enableRelativePaths
+ydb/core/kqp/ut/new_parser/fallback KqpNewYqlOptimizerPragma.CostBasedOptimizationLevel+Native
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlOptimizerPragma.InvalidCostBasedOptimizationLevel+Native
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParameterTable.SdkSchemaSelect+Native
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations

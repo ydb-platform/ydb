@@ -101,7 +101,7 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
    **all** desired enabled DDisks, which may be more than the initial three.
 4. Overlapping DDisk reads or range synchronization postpone the flush.
    A pending Sync of an overlapping range postpones the flush to its
-   DDisk; see below.
+   DDisk only; see below. A postponed record stays queued for flush.
 5. The source is preferably the confirmed PB at the destination's host
    position; otherwise another confirmed PB is used. The same position is
    a logical pairing, not a physical locality guarantee.
@@ -120,19 +120,29 @@ Disabling a host drops its unconfirmed requested bits at once and marks
 its pending Syncs orphaned: their responses no longer change the
 records. A pending Sync, orphaned or not, postpones every other Sync of
 an overlapping range to its DDisk and the DDisk's range synchronization:
-DDisk allows only one active Sync per block set. The records it
-postponed are requeued when it completes. Only completion of the
-transport request ends this wait. A DDisk that never answers keeps the
-range blocked on it; once its host is disabled, the record can complete
-its flush on the remaining DDisks if at least three of them are enabled.
+DDisk allows only one active Sync per block set. A record that still
+needs that DDisk is flushed to the other DDisks and stays queued; the
+cleanup pass sends the rest after the pending Sync completes.
+
+Only completion of the transport request ends this wait; the flush
+request timeout ends only the caller's accounting of the request. A Sync
+that never completes keeps its block range blocked on its DDisk: for
+example, its source read never returns because the source node died
+during a cross-node flush. The record then cannot finish flushing and
+newer overlapping records wait behind it. While the host of that DDisk
+is disabled, records complete their flush on the remaining DDisks if at
+least three of them are enabled, but the range on that DDisk stays
+blocked for flushes and range synchronization after the host returns.
+A tablet restart ends the wait: the new generation opens new DDisk
+sessions, and DDisk rejects the rest of a Sync of a replaced session.
 
 Write completion starts flush work. Flush completion starts erase and state
 persistence. The cleanup timer retries small tails when no writes or flushes
 are in flight. Its forced pass still honors read locks, host availability and
 the persist-before-erase condition. While records stay queued for flush or
 erase, the pass schedules the timer again, so a record postponed by a lock, a
-range synchronization or an older record is retried after the blocker is
-released. The dirty map also schedules the timer each time it queues a record
+range synchronization, a pending Sync or an older record is retried after the
+blocker is released. The dirty map also schedules the timer each time it queues a record
 for flush or erase, for example when a PB lock is released, a host is enabled
 again or records are restored.
 

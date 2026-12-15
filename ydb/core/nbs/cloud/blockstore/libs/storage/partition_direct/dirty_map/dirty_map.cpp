@@ -282,7 +282,6 @@ TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
         for (THostIndex destination: DesiredDDisks.Exclude(DisabledHosts)) {
             if (HasInflightFlush(destination, item->Range)) {
                 // A Sync over the range may still be applied by the DDisk.
-                // The record is queued again when that Sync completes.
                 continue;
             }
             const THostIndex source = val.RequestFlush(destination);
@@ -295,6 +294,12 @@ TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
                 const bool added = transports->AddRange(item->Key, item->Range);
                 Y_ABORT_UNLESS(added);
             }
+        }
+
+        if (val.NeedsFlushRequest()) {
+            // A pending Sync holds back a destination. The record stays
+            // queued, like the records postponed above, and is retried.
+            ReadyToFlush.insert(pBufferKey);
         }
     }
 
@@ -1448,16 +1453,6 @@ void TBlocksDirtyMap::OnFlushTransportFinished(
     THostIndex host,
     TBlockRange16 range)
 {
-    Inflight.EnumerateOverlapping(
-        range,
-        [&](TInflightMap::TFindItem& item)
-        {
-            if (item.Value.NeedsFlushRequest()) {
-                Register(item.Value, IReadyQueue::EQueueType::Flush);
-            }
-            return TInflightMap::EEnumerateContinuation::Continue;
-        });
-
     // The triggers are set after the enumeration: a range sync may end
     // as soon as it starts.
     TVector<NThreading::TPromise<void>> triggers;

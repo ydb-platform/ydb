@@ -260,8 +260,8 @@ private:
     // Marks the pending Syncs to disabled or removed DDisks orphaned.
     void OrphanFlushTransports();
     void NotifyWorkQueued();
-    // Queues the records that waited for the completed Sync and starts the
-    // range syncs it held back.
+    // Starts the range syncs that the completed Sync held back. The records
+    // it held back stay queued for flush and need no notification.
     void OnFlushTransportFinished(THostIndex host, TBlockRange16 range);
 
     [[nodiscard]] bool HasOlderUnflushedOverlap(

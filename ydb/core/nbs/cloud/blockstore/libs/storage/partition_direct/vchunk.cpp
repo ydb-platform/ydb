@@ -1233,8 +1233,8 @@ void TVChunk::CleaningUp()
     DoErase(true, TBlocksDirtyMap::EEraseType::Standard);
     DoErase(true, TBlocksDirtyMap::EEraseType::Belated);
     MaybeStartPersist();
-    // Records postponed by a lock, a range sync or an older record stay
-    // queued, and the release of a blocker queues nothing new.
+    // Records postponed by a lock, a range sync, a pending Sync or an older
+    // record stay queued, and the release of a blocker queues nothing new.
     if (!Stopped &&
         (BlocksDirtyMap->NeedFlush() || BlocksDirtyMap->NeedErase()))
     {

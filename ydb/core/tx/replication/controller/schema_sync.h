@@ -70,7 +70,7 @@ struct TSchemaSyncState {
     bool InitialRoundDone = false;
     TString RoundIssue;
     TString SourceDatabaseIdentity; // the source database the objects were seen in; empty: unknown
-    TMap<TString, TString> SourceRootIdentities; // the scope roots, stored while the database identity is unknown
+    TMap<TString, TString> SourceRootIdentities; // the scope roots with a plan step
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TNotReplicatedObject> NotReplicatedObjects; // the last walk's; kept as topic rows at DONE

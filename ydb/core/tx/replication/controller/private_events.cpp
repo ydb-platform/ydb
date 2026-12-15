@@ -318,6 +318,7 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " NotReplicatedObjects [" << JoinSeq(",", NotReplicatedObjects) << "]"
         << " Walked: " << Walked
         << " SourceDatabaseIdentity: " << SourceDatabaseIdentity
+        << " SourceMismatch: " << SourceMismatch
     << " }";
     return out;
 }

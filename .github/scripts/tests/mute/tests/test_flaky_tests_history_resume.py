@@ -43,6 +43,14 @@ class DetermineStartDateTest(unittest.TestCase):
         self.assertEqual(start, override)
         self.assertEqual(end, self.end_date)
 
+    def test_today_already_stored_also_reprocesses_yesterday(self):
+        # A run that finishes after midnight is uploaded with yesterday's timestamp.
+        # Once today is stored, resume must still reopen yesterday.
+        with mock.patch.object(fth, 'get_max_date_from_history', return_value=self.end_date):
+            start, end = self._call(end_date_override=self.end_date)
+        self.assertEqual(start, self.end_date - datetime.timedelta(days=1))
+        self.assertEqual(end, self.end_date)
+
     def test_recent_history_resumes_without_gap(self):
         # Normal steady-state case: last recorded day is yesterday -> resume exactly
         # there (no artificial cold-start-style jump, no gap).

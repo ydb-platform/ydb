@@ -90,11 +90,12 @@ def determine_start_date(ydb_wrapper, test_runs_table, flaky_tests_table, build_
     
     Logic:
     1. If start_date_override is provided, use it (must be <= end_date)
-    2. If history exists, continue from max(date_window) (incremental; no cold-start cap),
-       but never look back further than MAX_RESUME_GAP_DAYS even if collection was
-       paused for a long time — avoids re-creating the unbounded-backfill problem this
-       cold-start rework was meant to fix, at the cost of leaving an un-backfilled gap
-       in the rare case collection was dormant that long.
+    2. If history exists, continue from max(date_window) (incremental; no cold-start cap).
+       If that day is already today, also reopen yesterday: a job still running past
+       midnight uploads those runs only when it finishes. Never look back further than
+       MAX_RESUME_GAP_DAYS even if collection was paused for a long time — avoids
+       re-creating the unbounded-backfill problem this cold-start rework was meant to
+       fix, at the cost of leaving an un-backfilled gap if collection was dormant that long.
     3. If no history, check test_runs_table for min_run_date, capped at DEFAULT_DAYS_BACK
     4. Default cold start to DEFAULT_DAYS_BACK ago from end_date
     """
@@ -115,6 +116,10 @@ def determine_start_date(ydb_wrapper, test_runs_table, flaky_tests_table, build_
         # Incremental resume: continue from the last stored day (do not apply cold-start
         # lookback), capped so a long-dormant branch cannot trigger an unbounded backfill.
         start_date = min(max_date_window, end_date)
+        # A job still running after midnight uploads yesterday only when it finishes.
+        # Once today is stored, resume would skip that day and drop those runs.
+        if start_date >= end_date:
+            start_date = end_date - datetime.timedelta(days=1)
         if start_date < max_resume_start_date:
             print(
                 f'⚠️  Last recorded date_window ({start_date}) is more than {MAX_RESUME_GAP_DAYS} days '

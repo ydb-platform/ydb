@@ -167,6 +167,33 @@ TAutoPtr<TTableIter> TDatabase::IterateRange(ui32 table, const TKeyRange& range,
     return iter;
 }
 
+TAutoPtr<TTableIter> TDatabase::IterateOpenTxs(
+    ui32 table,
+    const TKeyRange& range,
+    TTagsRef tags,
+    const absl::flat_hash_set<ui64>& txIds,
+    const ITransactionObserverPtr& observer) const
+{
+    CheckReadAllowed(table);
+
+    Y_DEBUG_ABORT_UNLESS(!IsAmbiguousRange(range, Require(table)->GetScheme()->Keys->Size()),
+        "%s", IsAmbiguousRangeReason(range, Require(table)->GetScheme()->Keys->Size()));
+
+    const ESeek seek = !range.MinKey || range.MinInclusive ? ESeek::Lower : ESeek::Upper;
+    auto iter = Require(table)->IterateOpenTxs(range.MinKey, tags, Env, seek, txIds, observer);
+
+    if (range.MaxKey) {
+        TCelled maxKey(range.MaxKey, *iter->Scheme->Keys, false);
+        if (range.MaxInclusive) {
+            iter->StopAfter(maxKey);
+        } else {
+            iter->StopBefore(maxKey);
+        }
+    }
+
+    return iter;
+}
+
 TAutoPtr<TTableReverseIter> TDatabase::IterateRangeReverse(ui32 table, const TKeyRange& range, TTagsRef tags,
         TRowVersion snapshot,
         const ITransactionMapPtr& visible,

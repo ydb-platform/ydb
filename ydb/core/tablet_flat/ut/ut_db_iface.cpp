@@ -1385,6 +1385,128 @@ Y_UNIT_TEST_SUITE(DBase) {
         check.To(300000).Is(EReady::Gone);
     }
 
+    Y_UNIT_TEST(ShouldIterateOnlyLayersWithMatchingOpenTxs) {
+        // given
+        TDbExec db;
+        constexpr ui32 table = 1;
+        db.Begin()
+            .Apply(*TAlter()
+                .AddTable("me_1", table)
+                .AddColumn(table, "key", 1, ETypes::Uint64, false, false)
+                .AddColumn(table, "val1", 2, ETypes::Uint64, false, false)
+                .AddColumn(table, "val2", 3, ETypes::Uint64, false, false)
+                .AddColumnToKey(table, 1))
+            .Commit();
+
+        db.Begin().PutN(table, 1_u64, 10_u64, 100_u64).Commit().Snap(table).Compact(table, false);
+        db.Begin().WriteTx(100).PutN(table, 2_u64, 20_u64, 200_u64).Commit().Snap(table).Compact(table, false);
+        db.Begin().WriteTx(300).PutN(table, 4_u64, 40_u64, 400_u64).Commit().Snap(table).Compact(table, false);
+        db.Begin().WriteTx(200).PutN(table, 3_u64, 30_u64, 300_u64).Commit();
+
+        auto subset = db->Subset(table, TEpoch::Max(), { }, { });
+        UNIT_ASSERT_VALUES_EQUAL(subset->Flatten.size(), 3u);
+
+        const TVector<TTag> tags = { 2, 3 };
+        const absl::flat_hash_set<ui64> targetTxs = { 100, 200 };
+        const ui64 resumeKey = 2;
+        const TRawTypeValue resumeKeyCell(&resumeKey, sizeof(resumeKey), ETypes::Uint64);
+        TKeyRange resumeRange;
+        resumeRange.MinKey = { &resumeKeyCell, 1 };
+        resumeRange.MinInclusive = false;
+
+        auto collectKeys = [&](const TKeyRange& range, const absl::flat_hash_set<ui64>& txIds) {
+            TVector<ui64> keys;
+            auto iter = db->IterateOpenTxs(table, range, tags, txIds);
+            while (iter->Next(ENext::Uncommitted) == EReady::Data) {
+                keys.push_back(iter->GetKey().Cells()[0].AsValue<ui64>());
+            }
+            return keys;
+        };
+
+        // when
+        db.Begin();
+        const auto matchedKeys = collectKeys(TKeyRange{}, targetTxs);
+        const auto resumedKeys = collectKeys(resumeRange, targetTxs);
+        const auto emptyKeys = collectKeys(TKeyRange{}, {});
+        db.Commit();
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(matchedKeys, (TVector<ui64>{ 2, 3 }));
+        UNIT_ASSERT_VALUES_EQUAL(resumedKeys, (TVector<ui64>{ 3 }));
+        UNIT_ASSERT(emptyKeys.empty());
+    }
+
+    Y_UNIT_TEST(ShouldNotifyObserverForOpenTxBelowPartialCommittedUpdate) {
+        // given
+        struct TSkipTrackingObserver final : public ITransactionObserver {
+            void OnSkipUncommitted(ui64 txId) override {
+                SkippedTxIds.push_back(txId);
+            }
+
+            void OnSkipCommitted(const TRowVersion&) override {
+            }
+
+            void OnSkipCommitted(const TRowVersion&, ui64) override {
+            }
+
+            void OnApplyCommitted(const TRowVersion&) override {
+            }
+
+            void OnApplyCommitted(const TRowVersion&, ui64) override {
+            }
+
+            TVector<ui64> SkippedTxIds;
+        };
+
+        TDbExec db;
+        constexpr ui32 table = 1;
+        db.Begin()
+            .Apply(*TAlter()
+                .AddTable("me_1", table)
+                .AddColumn(table, "key", 1, ETypes::Uint64, false, false)
+                .AddColumn(table, "val1", 2, ETypes::Uint64, false, false)
+                .AddColumn(table, "val2", 3, ETypes::Uint64, false, false)
+                .AddColumnToKey(table, 1))
+            .Commit();
+
+        db.Begin().WriteTx(100).PutN(table, 2_u64, 20_u64, 200_u64).Commit().Snap(table).Compact(table, false);
+        db.Begin().WriteTx(200).PutN(table, 3_u64, 30_u64, 300_u64).Commit();
+        db.Begin().PutN(table, 2_u64, ECellOp::Empty, 201_u64).Commit();
+
+        const TVector<TTag> tags = { 2, 3 };
+        const absl::flat_hash_set<ui64> targetTxs = { 100, 200 };
+        auto observer = MakeIntrusive<TSkipTrackingObserver>();
+
+        // when
+        db.Begin();
+        auto iter = db->IterateOpenTxs(table, TKeyRange{}, tags, targetTxs, ITransactionObserverPtr(observer.Get()));
+        const auto firstReady = iter->Next(ENext::Uncommitted);
+        const ui64 firstKey = iter->GetKey().Cells()[0].AsValue<ui64>();
+        const bool firstUncommitted = iter->IsUncommitted();
+        const auto skippedAfterFirst = observer->SkippedTxIds;
+
+        const auto secondReady = iter->Next(ENext::Uncommitted);
+        const ui64 secondKey = iter->GetKey().Cells()[0].AsValue<ui64>();
+        const bool secondUncommitted = iter->IsUncommitted();
+        const ui64 secondTxId = iter->GetUncommittedTxId();
+
+        const auto endReady = iter->Next(ENext::Uncommitted);
+        db.Commit();
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(firstReady, EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(firstKey, 2u);
+        UNIT_ASSERT(!firstUncommitted);
+        UNIT_ASSERT_VALUES_EQUAL(skippedAfterFirst, (TVector<ui64>{ 100 }));
+
+        UNIT_ASSERT_VALUES_EQUAL(secondReady, EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(secondKey, 3u);
+        UNIT_ASSERT(secondUncommitted);
+        UNIT_ASSERT_VALUES_EQUAL(secondTxId, 200u);
+
+        UNIT_ASSERT_VALUES_EQUAL(endReady, EReady::Gone);
+    }
+
 }
 
 }

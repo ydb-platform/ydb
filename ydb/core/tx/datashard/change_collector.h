@@ -81,8 +81,16 @@ public:
 enum class EAsyncIndexKeySizePolicy {
     Reject,
     SkipOversizedIntermediateKeys,
+    SkipOversizedKeys,
 };
 
+IDataShardChangeCollector* CreateAsyncIndexChangeCollector(
+        TDataShard& dataShard,
+        IDataShardUserDb& userDb,
+        IDataShardChangeGroupProvider& groupProvider,
+        NTable::TDatabase& db,
+        const TUserTable& table,
+        EAsyncIndexKeySizePolicy indexKeySizePolicy = EAsyncIndexKeySizePolicy::Reject);
 IDataShardChangeCollector* CreateChangeCollector(
         TDataShard& dataShard,
         IDataShardUserDb& userDb,

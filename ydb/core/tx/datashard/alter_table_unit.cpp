@@ -3,7 +3,10 @@
 #include "datashard_locks_db.h"
 #include "datashard_pipeline.h"
 #include "datashard_repl_offsets.h"
+#include "datashard_user_db.h"
 #include "execution_unit_ctors.h"
+
+#include <ydb/core/engine/minikql/minikql_engine_host_counters.h>
 
 #include <utility>
 
@@ -88,6 +91,293 @@ bool HasNewVisibleColumns(const TUserTable& oldTable, const TUserTable& newTable
     }
 
     return false;
+}
+
+class TOpenTxObserver : public NTable::ITransactionObserver {
+public:
+    explicit TOpenTxObserver(const absl::flat_hash_set<ui64>& txIds)
+        : TxIds(txIds)
+    {
+    }
+
+    void Reset() {
+        SawOpenTx = false;
+    }
+
+    bool HasSeenOpenTx() const {
+        return SawOpenTx;
+    }
+
+    void OnSkipUncommitted(ui64 txId) override {
+        if (TxIds.contains(txId)) {
+            SawOpenTx = true;
+        }
+    }
+
+    void OnSkipCommitted(const TRowVersion&) override {
+    }
+
+    void OnSkipCommitted(const TRowVersion&, ui64) override {
+    }
+
+    void OnApplyCommitted(const TRowVersion&) override {
+    }
+
+    void OnApplyCommitted(const TRowVersion&, ui64) override {
+    }
+
+private:
+    const absl::flat_hash_set<ui64>& TxIds;
+    bool SawOpenTx = false;
+};
+
+TVector<NTable::TTag> CollectAsyncIndexTags(const TUserTable& table) {
+    THashSet<NTable::TTag> seenTags;
+    TVector<NTable::TTag> tags;
+    table.ForEachAsyncIndex([&](const auto&, const TUserTable::TTableIndex& index) {
+        for (const NTable::TTag tag : index.KeyColumnIds) {
+            if (seenTags.insert(tag).second) {
+                tags.push_back(tag);
+            }
+        }
+        for (const NTable::TTag tag : index.DataColumnIds) {
+            if (seenTags.insert(tag).second) {
+                tags.push_back(tag);
+            }
+        }
+    });
+    return tags;
+}
+
+bool AreCellsEqual(const TCell& left, const TCell& right) {
+    if (left.IsNull() != right.IsNull()) {
+        return false;
+    }
+    return left.IsNull() || left.AsBuf() == right.AsBuf();
+}
+
+TVector<TRawTypeValue> MakeRawKey(
+    TArrayRef<const TCell> cells,
+    const TVector<NScheme::TTypeInfo>& keyTypes)
+{
+    Y_ENSURE(cells.size() == keyTypes.size());
+    TVector<TRawTypeValue> rawKey(Reserve(cells.size()));
+    for (size_t pos = 0; pos < cells.size(); ++pos) {
+        rawKey.emplace_back(cells[pos].AsRef(), keyTypes[pos].GetTypeId());
+    }
+    return rawKey;
+}
+
+absl::flat_hash_set<ui64> CollectUntrackedOpenTxs(
+    TDataShard& dataShard,
+    const NTable::TDatabase& db,
+    ui32 localTid)
+{
+    absl::flat_hash_set<ui64> openTxs;
+    for (ui64 txId : db.GetOpenTxs(localTid)) {
+        if (dataShard.SysLocksTable().GetLocks().contains(txId)) {
+            continue;
+        }
+        if (dataShard.GetVolatileTxManager().FindByCommitTxId(txId)) {
+            continue;
+        }
+        openTxs.insert(txId);
+    }
+    return openTxs;
+}
+
+void RemoveUntrackedOpenTxsBatch(
+    TDataShard& dataShard,
+    NTable::TDatabase& db,
+    ui32 localTid,
+    const absl::flat_hash_set<ui64>& openTxs)
+{
+    constexpr size_t maxRemovedTxs = 1000;
+    size_t removed = 0;
+    for (ui64 txId : openTxs) {
+        if (removed >= maxRemovedTxs) {
+            break;
+        }
+        db.RemoveTx(localTid, txId);
+        dataShard.AbortHnswIndexChanges(localTid, txId, db);
+        dataShard.GetConflictsCache().GetTableCache(localTid).RemoveUncommittedWrites(txId, db);
+        ++removed;
+    }
+}
+
+enum class EAsyncIndexRevertStatus {
+    NotReady,
+    More,
+    Done,
+};
+
+EAsyncIndexRevertStatus RevertUncommittedAsyncIndexBatch(
+    TDataShard& dataShard,
+    NTabletFlatExecutor::TTransactionContext& txc,
+    const TOperation::TPtr& op,
+    const TPathId& tableId,
+    const TUserTable& table,
+    const absl::flat_hash_set<ui64>& openTxs,
+    TOwnedCellVec& lastKey,
+    const TActorContext& ctx)
+{
+    constexpr size_t maxScannedKeys = 10000;
+    constexpr size_t maxRevertedKeys = 500;
+    constexpr ui64 maxChangeBytes = 4 * 1024 * 1024;
+
+    const TVector<NTable::TTag> indexTags = CollectAsyncIndexTags(table);
+    TVector<TRawTypeValue> minKey;
+    NTable::TKeyRange range;
+    if (!lastKey.empty()) {
+        minKey = MakeRawKey(lastKey, table.KeyColumnTypes);
+        range.MinKey = minKey;
+        range.MinInclusive = false;
+    }
+
+    auto observer = MakeIntrusive<TOpenTxObserver>(openTxs);
+    auto iter = txc.DB.IterateOpenTxs(
+        table.LocalTid, range, indexTags, openTxs, NTable::ITransactionObserverPtr(observer.Get()));
+
+    const TTableId fullTableId(tableId, table.GetTableSchemaVersion());
+    const TRowVersion writeVersion(op->GetStep(), op->GetTxId());
+    NMiniKQL::TEngineHostCounters counters;
+    TDataShardUserDb userDb(dataShard, txc.DB, 0, TRowVersion::Max(), counters, ctx.Now());
+    for (ui64 txId : openTxs) {
+        userDb.AddCommitTxId(fullTableId, txId);
+    }
+
+    TDataShardChangeGroupProvider groupProvider(dataShard, txc.DB, 0);
+    THolder<IDataShardChangeCollector> collector(CreateAsyncIndexChangeCollector(
+        dataShard, userDb, groupProvider, txc.DB, table, EAsyncIndexKeySizePolicy::SkipOversizedKeys));
+    Y_ENSURE(collector);
+
+    const NTable::ITransactionMapPtr volatileTxMap = dataShard.GetVolatileTxManager().GetTxMap();
+    size_t scannedKeys = 0;
+    size_t revertedKeys = 0;
+    size_t collectedCount = 0;
+    ui64 collectedBytes = 0;
+    TOwnedCellVec batchLastKey;
+    bool more = false;
+
+    for (;;) {
+        observer->Reset();
+        auto ready = iter->Next(NTable::ENext::Uncommitted);
+        if (ready == NTable::EReady::Page) {
+            return EAsyncIndexRevertStatus::NotReady;
+        }
+        if (ready == NTable::EReady::Gone) {
+            break;
+        }
+
+        batchLastKey = TOwnedCellVec::Make(iter->GetKey().Cells());
+        ++scannedKeys;
+
+        bool hasOpenTx = false;
+        while (ready == NTable::EReady::Data && iter->IsUncommitted()) {
+            if (openTxs.contains(iter->GetUncommittedTxId())) {
+                hasOpenTx = true;
+                break;
+            }
+            ready = iter->SkipUncommitted();
+        }
+        if (ready == NTable::EReady::Page) {
+            return EAsyncIndexRevertStatus::NotReady;
+        }
+        if (!hasOpenTx && observer->HasSeenOpenTx()) {
+            hasOpenTx = true;
+        }
+
+        if (hasOpenTx) {
+            const TVector<TRawTypeValue> rawKey = MakeRawKey(batchLastKey, table.KeyColumnTypes);
+            NTable::TRowState committedRow;
+            const auto committedReady = txc.DB.Select(
+                table.LocalTid, rawKey, indexTags, committedRow, 0, TRowVersion::Max(), volatileTxMap);
+            if (committedReady == NTable::EReady::Page) {
+                return EAsyncIndexRevertStatus::NotReady;
+            }
+            TOwnedCellVec committedCells;
+            if (committedReady == NTable::EReady::Data) {
+                committedCells = TOwnedCellVec::Make(*committedRow);
+            }
+
+            NTable::TRowState uncommittedRow;
+            const auto uncommittedReady = userDb.SelectRow(fullTableId, rawKey, indexTags, uncommittedRow);
+            if (uncommittedReady == NTable::EReady::Page) {
+                return EAsyncIndexRevertStatus::NotReady;
+            }
+
+            bool same = committedReady == uncommittedReady;
+            if (same && committedReady == NTable::EReady::Data) {
+                for (size_t pos = 0; pos < indexTags.size(); ++pos) {
+                    if (!AreCellsEqual(committedCells[pos], uncommittedRow.Get(pos))) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!same) {
+                bool ok = true;
+                if (committedReady == NTable::EReady::Gone) {
+                    ok = collector->OnUpdate(
+                        fullTableId, table.LocalTid, NTable::ERowOp::Erase, rawKey, {}, writeVersion, nullptr);
+                } else if (uncommittedReady == NTable::EReady::Gone) {
+                    TVector<NTable::TUpdateOp> updates(Reserve(indexTags.size()));
+                    for (size_t pos = 0; pos < indexTags.size(); ++pos) {
+                        const NTable::TTag tag = indexTags[pos];
+                        const auto& column = table.Columns.at(tag);
+                        updates.emplace_back(tag, NTable::ECellOp::Set,
+                            TRawTypeValue(committedCells[pos].AsRef(), column.Type.GetTypeId()));
+                    }
+                    ok = collector->OnUpdate(
+                        fullTableId, table.LocalTid, NTable::ERowOp::Reset, rawKey, updates, writeVersion, nullptr);
+                } else {
+                    TVector<NTable::TUpdateOp> updates;
+                    for (size_t pos = 0; pos < indexTags.size(); ++pos) {
+                        if (AreCellsEqual(committedCells[pos], uncommittedRow.Get(pos))) {
+                            continue;
+                        }
+                        const NTable::TTag tag = indexTags[pos];
+                        const auto& column = table.Columns.at(tag);
+                        updates.emplace_back(tag, NTable::ECellOp::Set,
+                            TRawTypeValue(committedCells[pos].AsRef(), column.Type.GetTypeId()));
+                    }
+                    ok = collector->OnUpdate(
+                        fullTableId, table.LocalTid, NTable::ERowOp::Upsert, rawKey, updates, writeVersion, nullptr);
+                }
+                if (!ok) {
+                    return EAsyncIndexRevertStatus::NotReady;
+                }
+
+                ++revertedKeys;
+                const auto& collected = std::as_const(*collector).GetCollected();
+                for (; collectedCount < collected.size(); ++collectedCount) {
+                    collectedBytes += collected[collectedCount].BodySize;
+                }
+            }
+        }
+
+        if (scannedKeys >= maxScannedKeys || revertedKeys >= maxRevertedKeys || collectedBytes >= maxChangeBytes) {
+            more = true;
+            break;
+        }
+    }
+
+    auto collected = std::move(collector->GetCollected());
+    if (!collected.empty()) {
+        txc.DB.OnPersistent([self = &dataShard, records = std::move(collected)]() mutable {
+            self->EnqueueChangeRecords(std::move(records));
+        });
+    }
+
+    if (more) {
+        lastKey = std::move(batchLastKey);
+        return EAsyncIndexRevertStatus::More;
+    }
+
+    lastKey = {};
+    RemoveUntrackedOpenTxsBatch(dataShard, txc.DB, table.LocalTid, openTxs);
+    return EAsyncIndexRevertStatus::Done;
 }
 
 } // namespace
@@ -204,7 +494,10 @@ public:
 private:
     struct TCleanupContext {
         ui64 TxId = 0;
+        bool OffsetsDone = false;
+        bool AsyncIndexRevertDone = false;
         TReplicationSourceOffsetsDb::TCleanupCursor Cursor;
+        TOwnedCellVec LastAsyncIndexKey;
     };
 
     TCleanupContext Cleanup;
@@ -295,17 +588,49 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
             Cleanup = {.TxId = op->GetTxId()};
         }
 
+        const bool needAsyncIndexRevert =
+            alterTableTx.GetReplicationConfig().GetMode() == TReplicationConfig::REPLICATION_MODE_NONE
+            && oldInfo->HasAsyncIndexes();
+
         DataShard.ReplicatedTables.erase(tableId);
-        TReplicationSourceOffsetsDb rdb(txc);
-        switch (rdb.RemoveTableBatch(tableId, Cleanup.Cursor)) {
-        case TReplicationSourceOffsetsDb::ECleanupStatus::NotReady:
-            return EExecutionStatus::Restart;
-        case TReplicationSourceOffsetsDb::ECleanupStatus::More:
-            return EExecutionStatus::Reschedule;
-        case TReplicationSourceOffsetsDb::ECleanupStatus::Done:
-            Cleanup = {};
-            break;
+        if (!Cleanup.OffsetsDone) {
+            TReplicationSourceOffsetsDb rdb(txc);
+            switch (rdb.RemoveTableBatch(tableId, Cleanup.Cursor)) {
+            case TReplicationSourceOffsetsDb::ECleanupStatus::NotReady:
+                return EExecutionStatus::Restart;
+            case TReplicationSourceOffsetsDb::ECleanupStatus::More:
+                return EExecutionStatus::Reschedule;
+            case TReplicationSourceOffsetsDb::ECleanupStatus::Done:
+                Cleanup.OffsetsDone = true;
+                if (needAsyncIndexRevert && !CollectUntrackedOpenTxs(DataShard, txc.DB, oldInfo->LocalTid).empty()) {
+                    return EExecutionStatus::Reschedule;
+                }
+                break;
+            }
         }
+
+        if (needAsyncIndexRevert) {
+            const auto openTxs = CollectUntrackedOpenTxs(DataShard, txc.DB, oldInfo->LocalTid);
+            if (!openTxs.empty()) {
+                if (Cleanup.AsyncIndexRevertDone) {
+                    RemoveUntrackedOpenTxsBatch(DataShard, txc.DB, oldInfo->LocalTid, openTxs);
+                    return EExecutionStatus::Reschedule;
+                }
+                switch (RevertUncommittedAsyncIndexBatch(
+                    DataShard, txc, op, tableId, *oldInfo, openTxs, Cleanup.LastAsyncIndexKey, ctx))
+                {
+                case EAsyncIndexRevertStatus::NotReady:
+                    return EExecutionStatus::Restart;
+                case EAsyncIndexRevertStatus::More:
+                    return EExecutionStatus::Reschedule;
+                case EAsyncIndexRevertStatus::Done:
+                    Cleanup.AsyncIndexRevertDone = true;
+                    return EExecutionStatus::Reschedule;
+                }
+            }
+        }
+
+        Cleanup = {};
     }
     auto newInfo = DataShard.AlterUserTable(ctx, txc, alterTableTx);
     TDataShardLocksDb locksDb(DataShard, txc);

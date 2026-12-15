@@ -127,8 +127,10 @@ void TCompleteOperationUnit::Complete(TOperation::TPtr op,
         CompleteOperation(op, ctx);
 
     DataShard.SendDelayedAcks(ctx, op->DelayedAcks());
-    if (op->IsSchemeTx())
+    if (op->IsSchemeTx()) {
         DataShard.NotifySchemeshard(ctx, op->GetTxId());
+        DataShard.ResumeDeferredCleanupUncommitted(ctx);
+    }
 
     DataShard.EnqueueChangeRecords(std::move(op->ChangeRecords()));
     DataShard.EmitHeartbeats();

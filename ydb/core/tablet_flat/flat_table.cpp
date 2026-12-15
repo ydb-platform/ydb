@@ -1315,6 +1315,112 @@ TAutoPtr<TTableIter> TTable::Iterate(const TCelled& key, TTagsRef tags, IPages* 
     return dbIter;
 }
 
+namespace {
+
+bool HasMatchingTx(
+    const TMemTable::TTxIdStats& stats,
+    const absl::flat_hash_set<ui64>& txIds)
+{
+    if (stats.size() <= txIds.size()) {
+        for (const auto& entry : stats) {
+            if (txIds.contains(entry.first)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (ui64 txId : txIds) {
+        if (stats.contains(txId)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasMatchingTx(
+    const NPage::TTxIdStatsPage& stats,
+    const absl::flat_hash_set<ui64>& txIds)
+{
+    for (const auto& item : stats.GetItems()) {
+        if (txIds.contains(item.GetTxId())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}
+
+TAutoPtr<TTableIter> TTable::IterateOpenTxs(
+    TRawVals keyRaw,
+    TTagsRef tags,
+    IPages* env,
+    ESeek seek,
+    const absl::flat_hash_set<ui64>& txIds,
+    const ITransactionObserverPtr& observer) const
+{
+    Y_ENSURE(ColdParts.empty(), "Cannot iterate with cold parts");
+
+    const TCelled key(keyRaw, *Scheme->Keys, false);
+    const ui64 limit = seek == ESeek::Exact ? 1 : Max<ui64>();
+
+    TAutoPtr<TTableIter> dbIter(new TTableIter(Scheme.Get(), tags, limit, TRowVersion::Max(),
+            ITransactionMapPtr(CommittedTransactions), observer));
+
+    if (txIds.empty()) {
+        return dbIter;
+    }
+
+    if (Mutable && HasMatchingTx(Mutable->GetTxIdStats(), txIds)) {
+        dbIter->Push(TMemIter::Make(*Mutable, Mutable->Snapshot(), key, seek, Scheme->Keys, &dbIter->Remap, env, EDirection::Forward));
+    }
+
+    if (!RollbackState || !RollbackState->Truncated) {
+        if (MutableBackup && HasMatchingTx(MutableBackup->GetTxIdStats(), txIds)) {
+            dbIter->Push(TMemIter::Make(*MutableBackup, MutableBackup->Immediate(), key, seek, Scheme->Keys, &dbIter->Remap, env, EDirection::Forward));
+        }
+
+        for (auto& frozen : Frozen) {
+            const TMemTable* memTable = frozen.Get();
+            if (HasMatchingTx(memTable->GetTxIdStats(), txIds)) {
+                dbIter->Push(TMemIter::Make(*memTable, memTable->Immediate(), key, seek, Scheme->Keys, &dbIter->Remap, env, EDirection::Forward));
+            }
+        }
+
+        if (Flatten) {
+            TVector<const TPartView*> matchingParts;
+            for (const auto& entry : Flatten) {
+                if (entry.second->TxIdStats && HasMatchingTx(*entry.second->TxIdStats, txIds)) {
+                    matchingParts.push_back(&entry.second);
+                }
+            }
+            if (!matchingParts.empty()) {
+                std::sort(matchingParts.begin(), matchingParts.end(),
+                    [](const TPartView* left, const TPartView* right) {
+                        if (left->Part->Epoch != right->Part->Epoch) {
+                            return left->Part->Epoch < right->Part->Epoch;
+                        }
+                        return left->Part->Label < right->Part->Label;
+                    });
+                auto levels = MakeHolder<TLevels>(Scheme->Keys);
+                for (const TPartView* partView : matchingParts) {
+                    levels->Add(partView->Part, partView->Slices);
+                }
+                const auto* rawLevels = levels.Get();
+                dbIter->SetOwnedLevels(std::move(levels));
+                for (const auto& run : *rawLevels) {
+                    auto iter = MakeHolder<TRunIter>(run, dbIter->Remap.Tags, Scheme->Keys, env);
+                    if (iter->Seek(key, seek) != EReady::Gone) {
+                        dbIter->Push(std::move(iter));
+                    }
+                }
+            }
+        }
+    }
+
+    return dbIter;
+}
+
 TAutoPtr<TTableReverseIter> TTable::IterateReverse(TRawVals key_, TTagsRef tags, IPages* env, ESeek seek,
         TRowVersion snapshot,
         const ITransactionMapPtr& visible,

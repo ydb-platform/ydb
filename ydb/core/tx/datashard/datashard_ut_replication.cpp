@@ -1564,6 +1564,400 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         WaitForContent(server, indexPath, "value = 22, key = 1");
     }
 
+    void AssertNoOpenTxs(TTestActorRuntime& runtime, ui64 shard, const TPathId& pathId) {
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.SendToPipe(shard, sender, new TEvDataShard::TEvGetOpenTxs(pathId), 0, GetPipeConfigWithRetries());
+        const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
+        UNIT_ASSERT(result->Get()->OpenTxs.empty());
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRevertUncommittedAsyncIndexWhenReplicationStops, CompactBeforeDetach) {
+        // given
+        TPortManager portManager;
+        TServerSettings settings(portManager.GetPort(2134));
+        settings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Columns({
+                {"key", "Uint32", true, false},
+                {"value", "Uint32", false, false},
+                {"cover", "Uint32", false, false},
+                {"payload", "Uint32", false, false},
+            })
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {"cover"}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+        using TChangeProto = NKikimrTxDataShard::TEvApplyReplicationChanges::TChange;
+        using TEvResult = NKikimrTxDataShard::TEvApplyReplicationChangesResult;
+
+        const auto makeChange = [](i64 offset, ui64 writeTxId, ui32 key,
+                const TVector<std::pair<ui32, ui32>>& values, bool erase = false)
+        {
+            TChangeProto change;
+            change.SetSourceOffset(offset);
+            change.SetWriteTxId(writeTxId);
+            const TCell keyCell = TCell::Make(key);
+            change.SetKey(TSerializedCellVec::Serialize({&keyCell, 1}));
+            if (erase) {
+                change.MutableErase();
+            } else {
+                auto* upsert = change.MutableUpsert();
+                TVector<TCell> cells;
+                cells.reserve(values.size());
+                for (const auto& [tag, value] : values) {
+                    upsert->AddTags(tag);
+                    cells.push_back(TCell::Make(value));
+                }
+                upsert->SetData(TSerializedCellVec::Serialize(cells));
+            }
+            return change;
+        };
+        const auto applyBatch = [&](const TVector<TChangeProto>& changes) {
+            auto request = MakeHolder<TEvDataShard::TEvApplyReplicationChanges>(tableId.PathId, tableId.SchemaVersion);
+            request->Record.SetSource("source");
+            for (const auto& change : changes) {
+                request->Record.AddChanges()->CopyFrom(change);
+            }
+            const auto replyTo = runtime.AllocateEdgeActor();
+            runtime.SendToPipe(shard, replyTo, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(replyTo);
+            UNIT_ASSERT_C(result->Get()->Record.GetStatus() == TEvResult::STATUS_OK,
+                result->Get()->Record.ShortDebugString());
+        };
+
+        applyBatch({
+            makeChange(0, 123, 1, {{2, 10}, {3, 100}, {4, 1000}}),
+            makeChange(1, 123, 3, {{2, 30}, {3, 300}, {4, 3000}}),
+            makeChange(2, 123, 4, {{2, 40}, {3, 400}, {4, 4000}}),
+            makeChange(3, 123, 5, {{2, 50}, {3, 500}, {4, 5000}}),
+        });
+        CommitWrites(server, {"/Root/table-1"}, 123);
+
+        applyBatch({
+            makeChange(4, 234, 1, {{2, 11}}),
+            makeChange(5, 234, 2, {{2, 20}, {3, 200}, {4, 2000}}),
+            makeChange(6, 234, 3, {}, true),
+            makeChange(7, 345, 1, {{2, 12}}),
+            makeChange(8, 345, 4, {{3, 401}}),
+            makeChange(9, 345, 5, {{4, 5001}}),
+        });
+        WaitForContent(server, indexPath,
+            "value = 12, key = 1, cover = 100\n"
+            "value = 20, key = 2, cover = 200\n"
+            "value = 40, key = 4, cover = 401\n"
+            "value = 50, key = 5, cover = 500");
+
+        if (CompactBeforeDetach) {
+            UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId, false).GetStatus(),
+                NKikimrTxDataShard::TEvCompactTableResult::OK);
+        }
+
+        // when
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+
+        // then
+        AssertNoOpenTxs(runtime, shard, tableId.PathId);
+        WaitForContent(server, indexPath,
+            "value = 10, key = 1, cover = 100\n"
+            "value = 30, key = 3, cover = 300\n"
+            "value = 40, key = 4, cover = 400\n"
+            "value = 50, key = 5, cover = 500");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"),
+            "key = 1, value = 10, cover = 100, payload = 1000\n"
+            "key = 3, value = 30, cover = 300, payload = 3000\n"
+            "key = 4, value = 40, cover = 400, payload = 4000\n"
+            "key = 5, value = 50, cover = 500, payload = 5000\n");
+
+        RebootTablet(runtime, shard, sender);
+        ExecSQL(server, sender,
+            "UPSERT INTO `/Root/table-1` (key, value, cover, payload) VALUES (2, 25, 250, 2500);");
+        WaitForContent(server, indexPath,
+            "value = 10, key = 1, cover = 100\n"
+            "value = 25, key = 2, cover = 250\n"
+            "value = 30, key = 3, cover = 300\n"
+            "value = 40, key = 4, cover = 400\n"
+            "value = 50, key = 5, cover = 500");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRevertUncommittedAsyncIndexAfterSplitAndMergeWhenReplicationStops, Merge) {
+        // given
+        TPortManager portManager;
+        TServerSettings settings(portManager.GetPort(2134));
+        settings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 10},
+            TChange{.Offset = 1, .WriteTxId = 123, .Key = 5, .Value = 50},
+        });
+        CommitWrites(server, {"/Root/table-1"}, 123);
+
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 2, .WriteTxId = 234, .Key = 1, .Value = 11},
+            TChange{.Offset = 3, .WriteTxId = 234, .Key = 2, .Value = 22},
+            TChange{.Offset = 4, .WriteTxId = 234, .Key = 5, .Value = 55},
+            TChange{.Offset = 5, .WriteTxId = 234, .Key = 6, .Value = 66},
+        });
+        WaitForContent(server, indexPath,
+            "value = 11, key = 1\n"
+            "value = 22, key = 2\n"
+            "value = 55, key = 5\n"
+            "value = 66, key = 6");
+
+        SetSplitMergePartCountLimit(&runtime, -1);
+        WaitTxNotification(server, sender, AsyncSplitTable(server, sender, "/Root/table-1", shard, 5));
+
+        auto shards = GetTableShards(server, sender, "/Root/table-1");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
+        if (Merge) {
+            for (ui64 shardId : shards) {
+                CompactTable(runtime, shardId, tableId, true);
+            }
+            WaitTxNotification(server, sender, AsyncMergeTable(server, sender, "/Root/table-1", shards));
+            shards = GetTableShards(server, sender, "/Root/table-1");
+            UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        }
+
+        // when
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+
+        // then
+        for (ui64 shardId : shards) {
+            AssertNoOpenTxs(runtime, shardId, tableId.PathId);
+        }
+        WaitForContent(server, indexPath,
+            "value = 10, key = 1\n"
+            "value = 50, key = 5");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"),
+            "key = 1, value = 10\n"
+            "key = 5, value = 50\n");
+
+        for (ui64 shardId : shards) {
+            RebootTablet(runtime, shardId, sender);
+        }
+        WaitForContent(server, indexPath,
+            "value = 10, key = 1\n"
+            "value = 50, key = 5");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRevertUncommittedAsyncIndexAcrossBatchesAndRebootWhenReplicationStops, RebootDuringDetach) {
+        // given
+        TPortManager portManager;
+        TServerSettings settings(portManager.GetPort(2134));
+        settings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+
+        constexpr ui32 totalKeys = 600;
+        constexpr ui32 applyBatchSize = 100;
+        TStringBuilder expectedUncommittedIndex;
+        for (ui32 batchStart = 1; batchStart <= totalKeys; batchStart += applyBatchSize) {
+            TVector<TChange> batch;
+            batch.reserve(applyBatchSize);
+            for (ui32 key = batchStart; key < batchStart + applyBatchSize && key <= totalKeys; ++key) {
+                const ui32 value = 1000 + key;
+                batch.push_back(TChange{
+                    .Offset = static_cast<i64>(key - 1),
+                    .WriteTxId = 123,
+                    .Key = key,
+                    .Value = value,
+                });
+                if (key > 1) {
+                    expectedUncommittedIndex << "\n";
+                }
+                expectedUncommittedIndex << "value = " << value << ", key = " << key;
+            }
+            ApplyChanges(server, shard, tableId, "source", batch);
+        }
+        WaitForContent(server, indexPath, expectedUncommittedIndex);
+
+        const auto shardActor = ResolveTablet(runtime, shard);
+        auto* dataShard = dynamic_cast<TDataShard*>(runtime.FindActor(shardActor));
+        UNIT_ASSERT(dataShard);
+        const auto executor = dataShard->ExecutorID();
+        TBlockEvents<IEventHandle> activations(runtime, [executor](const IEventHandle::TPtr& event) {
+            return event->GetRecipientRewrite() == executor
+                && event->GetTypeName().Contains("TEvActivateExecution");
+        });
+
+        ui64 enqueuedRevertRecords = 0;
+        auto enqueueObserver = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords>(
+            [&](auto& event) {
+                if (event->Sender == shardActor) {
+                    enqueuedRevertRecords += event->Get()->Records.size();
+                }
+            });
+
+        // when
+        const ui64 alterTxId = AsyncAlterDropReplicationConfig(server, "/Root", "table-1");
+        bool schemaChanged = false;
+        auto schemaObserver = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& event) {
+            if (event->Get()->Record.GetTxId() == alterTxId && event->Get()->Record.GetOrigin() == shard) {
+                schemaChanged = true;
+            }
+        });
+        bool alterCompleted = false;
+        auto completionObserver = runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletionResult>([&](auto& event) {
+            if (event->Get()->Record.GetTxId() == alterTxId) {
+                alterCompleted = true;
+            }
+        });
+        const auto completionSender = runtime.AllocateEdgeActor();
+        auto notification = MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>();
+        notification->Record.SetTxId(alterTxId);
+        runtime.SendToPipe(ChangeStateStorage(SchemeRoot, server->GetSettings().Domain), completionSender,
+            notification.Release(), 0, GetPipeConfigWithRetries());
+
+        for (ui32 attempt = 0; enqueuedRevertRecords == 0 && attempt < 64; ++attempt) {
+            runtime.WaitFor("paused ALTER execution", [&] {
+                return !activations.empty() || enqueuedRevertRecords > 0 || schemaChanged;
+            });
+            if (enqueuedRevertRecords > 0) {
+                break;
+            }
+            UNIT_ASSERT_C(!schemaChanged, "DataShard notified SchemeShard before async index revert finished");
+            activations.Unblock(1);
+            runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        }
+
+        UNIT_ASSERT_C(enqueuedRevertRecords > 0 && enqueuedRevertRecords < totalKeys,
+            "Expected partial async index revert batch, enqueued: " << enqueuedRevertRecords);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_C(!schemaChanged, "DataShard notified SchemeShard with async index revert still running");
+        UNIT_ASSERT_C(!alterCompleted, "SchemeShard completed ALTER with async index revert still running");
+
+        if (RebootDuringDetach) {
+            RebootTablet(runtime, shard, sender);
+            activations.Stop();
+        } else {
+            activations.Stop().Unblock();
+        }
+        auto completed = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvNotifyTxCompletionResult>(completionSender);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(completed->Get()->Record.GetTxId(), alterTxId);
+        UNIT_ASSERT(schemaChanged);
+        AssertNoOpenTxs(runtime, shard, tableId.PathId);
+        WaitForContent(server, indexPath, "");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
+
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 42);");
+        WaitForContent(server, indexPath, "value = 42, key = 1");
+    }
+
+    Y_UNIT_TEST(ShouldRevertOversizedUncommittedAsyncIndexKeyWhenReplicationStops) {
+        // given
+        TPortManager portManager;
+        TServerSettings settings(portManager.GetPort(2134));
+        settings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Columns({
+                {"key", "Uint32", true, false},
+                {"a", "String", false, false},
+                {"b", "String", false, false},
+                {"payload", "String", false, false},
+            })
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_ab", {"a", "b"}, {"payload"}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        const TString indexPath = "/Root/table-1/by_ab/indexImplTable";
+        const TString large(630000, 'L');
+        using TEvResult = NKikimrTxDataShard::TEvApplyReplicationChangesResult;
+
+        const auto applySingle = [&](i64 offset, ui64 writeTxId, ui32 key,
+                const TVector<std::pair<ui32, TString>>& values)
+        {
+            auto request = MakeHolder<TEvDataShard::TEvApplyReplicationChanges>(tableId.PathId, tableId.SchemaVersion);
+            request->Record.SetSource("source");
+            auto* change = request->Record.AddChanges();
+            change->SetSourceOffset(offset);
+            change->SetWriteTxId(writeTxId);
+            const TCell keyCell = TCell::Make(key);
+            change->SetKey(TSerializedCellVec::Serialize({&keyCell, 1}));
+            auto* upsert = change->MutableUpsert();
+            TVector<TCell> cells;
+            cells.reserve(values.size());
+            for (const auto& [tag, value] : values) {
+                upsert->AddTags(tag);
+                cells.emplace_back(value.data(), value.size());
+            }
+            upsert->SetData(TSerializedCellVec::Serialize(cells));
+            const auto replyTo = runtime.AllocateEdgeActor();
+            runtime.SendToPipe(shard, replyTo, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(replyTo);
+            UNIT_ASSERT_C(result->Get()->Record.GetStatus() == TEvResult::STATUS_OK,
+                result->Get()->Record.ShortDebugString());
+        };
+
+        applySingle(0, 100, 1, {{2, "S"}, {3, large}, {4, "committed"}});
+        CommitWrites(server, {"/Root/table-1"}, 100);
+        const TString committedIndex = TStringBuilder() << "a = S, b = " << large << ", key = 1, payload = committed";
+        WaitForContent(server, indexPath, committedIndex);
+
+        applySingle(1, 200, 1, {{2, large}});
+        WaitForContent(server, indexPath, "");
+
+        // when
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+
+        // then
+        AssertNoOpenTxs(runtime, shard, tableId.PathId);
+        WaitForContent(server, indexPath, committedIndex);
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"),
+            TStringBuilder() << "key = 1, a = S, b = " << large << ", payload = committed\n");
+    }
+
     Y_UNIT_TEST(AsyncIndexNewSourceAfterPageFault) {
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));

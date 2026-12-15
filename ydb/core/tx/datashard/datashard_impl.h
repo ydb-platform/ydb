@@ -1685,6 +1685,7 @@ class TDataShard
 
     // Cleanup for bug https://github.com/ydb-platform/ydb/issues/13387
     void CleanupUncommitted(const TActorContext &ctx);
+    void ResumeDeferredCleanupUncommitted(const TActorContext &ctx);
 
     TMaybe<TInstant> GetTxPlanStartTimeAndCleanup(ui64 step);
 
@@ -3778,6 +3779,7 @@ private:
     bool UpdateFollowerReadEdgePending = false;
 
     bool ScheduledPlanPredictedTxs = false;
+    bool DeferredCleanupUncommitted = false;
 
     TVector<THolder<IEventHandle>> DelayedS3UploadRows;
 

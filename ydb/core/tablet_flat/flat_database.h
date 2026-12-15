@@ -105,6 +105,9 @@ public:
             TRowVersion snapshot = TRowVersion::Max(),
             const ITransactionMapPtr& visible = nullptr,
             const ITransactionObserverPtr& observer = nullptr) const;
+    TAutoPtr<TTableIter> IterateOpenTxs(ui32 table, const TKeyRange& range, TTagsRef tags,
+            const absl::flat_hash_set<ui64>& txIds,
+            const ITransactionObserverPtr& observer = nullptr) const;
     TAutoPtr<TTableReverseIter> IterateRangeReverse(ui32 table, const TKeyRange& range, TTagsRef tags,
             TRowVersion snapshot = TRowVersion::Max(),
             const ITransactionMapPtr& visible = nullptr,

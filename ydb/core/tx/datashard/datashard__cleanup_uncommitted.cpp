@@ -28,6 +28,10 @@ public:
                 // Since we don't track them we cannot know whether they leaked or not
                 continue;
             }
+            if (pr.second->HasAsyncIndexes() && Self->Pipeline.HasAlter()) {
+                Self->DeferredCleanupUncommitted = true;
+                continue;
+            }
 
             auto localTid = pr.second->LocalTid;
             if (!txc.DB.GetScheme().GetTableInfo(localTid)) {
@@ -88,7 +92,14 @@ private:
 
 void TDataShard::CleanupUncommitted(const TActorContext& ctx) {
     if (State == TShardState::Ready) {
+        DeferredCleanupUncommitted = false;
         Execute(new TTxCleanupUncommitted(this), ctx);
+    }
+}
+
+void TDataShard::ResumeDeferredCleanupUncommitted(const TActorContext& ctx) {
+    if (DeferredCleanupUncommitted && !Pipeline.HasAlter()) {
+        CleanupUncommitted(ctx);
     }
 }
 

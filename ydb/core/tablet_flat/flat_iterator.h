@@ -255,6 +255,10 @@ public:
 
     void Push(TAutoPtr<TMemIter>);
     void Push(TAutoPtr<TRunIter>);
+    void SetOwnedLevels(THolder<TLevels> levels) {
+        Y_ENSURE(RunIters.empty());
+        OwnedLevels = std::move(levels);
+    }
 
     void StopBefore(TArrayRef<const TCell> key);
     void StopAfter(TArrayRef<const TCell> key);
@@ -395,6 +399,7 @@ private:
 
     EStage Stage = EStage::Seek;
     EReady Ready = EReady::Gone;
+    THolder<TLevels> OwnedLevels;
     THolderVector<TMemIter> MemIters;
     THolderVector<TRunIter> RunIters;
     TOwnedCellVec StopKey;

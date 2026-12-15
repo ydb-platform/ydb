@@ -171,6 +171,10 @@ bool TAsyncIndexChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
             }
 
             if (GetKeySize() > NLimits::MaxWriteKeySize) {
+                if (KeySizePolicy == EAsyncIndexKeySizePolicy::SkipOversizedKeys) {
+                    Clear();
+                    return;
+                }
                 if (KeySizePolicy == EAsyncIndexKeySizePolicy::SkipOversizedIntermediateKeys
                         && rop == ERowOp::Upsert && generateDeletions) {
                     // Replaying a partial update over a newer snapshot can mix

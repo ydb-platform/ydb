@@ -146,6 +146,9 @@ public:
             TRowVersion snapshot,
             const ITransactionMapPtr& visible = nullptr,
             const ITransactionObserverPtr& observer = nullptr) const;
+    TAutoPtr<TTableIter> IterateOpenTxs(TRawVals key, TTagsRef tags, IPages* env, ESeek seek,
+            const absl::flat_hash_set<ui64>& txIds,
+            const ITransactionObserverPtr& observer = nullptr) const;
     TAutoPtr<TTableReverseIter> IterateReverse(TRawVals key, TTagsRef tags, IPages* env, ESeek,
             TRowVersion snapshot,
             const ITransactionMapPtr& visible = nullptr,

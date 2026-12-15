@@ -193,6 +193,23 @@ private:
 
 }; // TChangeCollectorProxy
 
+IDataShardChangeCollector* CreateAsyncIndexChangeCollector(
+        TDataShard& dataShard,
+        IDataShardUserDb& userDb,
+        IDataShardChangeGroupProvider& groupProvider,
+        NTable::TDatabase& db,
+        const TUserTable& table,
+        EAsyncIndexKeySizePolicy indexKeySizePolicy)
+{
+    if (!table.HasAsyncIndexes()) {
+        return nullptr;
+    }
+
+    auto proxy = MakeHolder<TChangeCollectorProxy>(&dataShard, db, groupProvider);
+    proxy->AddUnderlying(MakeHolder<TAsyncIndexChangeCollector>(&dataShard, userDb, *proxy, indexKeySizePolicy));
+    return proxy.Release();
+}
+
 IDataShardChangeCollector* CreateChangeCollector(
         TDataShard& dataShard,
         IDataShardUserDb& userDb,

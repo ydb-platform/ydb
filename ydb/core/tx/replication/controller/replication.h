@@ -242,6 +242,7 @@ public:
     void FinishSchemaRound(TMonotonic now, bool success);
     // A round succeeded on the current source connection: source streams may be created through it.
     void SetSourceVerified();
+    void RevokeSourceVerified(); // another source answered: no source stream is created until a round passes again
     bool IsSourceVerified() const;
     // A deferred alter can bump the revision without ResetCredentials: forget its poller and rerun the round.
     bool DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId);

@@ -53,13 +53,16 @@ public:
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
-        if (result.Success) {
-            Replication->SetSourceVerified();
+        if (result.SourceMismatch) {
+            Replication->RevokeSourceVerified();
         }
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
         {
+            if (result.Success) {
+                Replication->SetSourceVerified();
+            }
             return true;
         }
 
@@ -86,9 +89,20 @@ public:
             return true;
         }
 
-        if (!state.SourceDatabaseIdentity && result.Walked) {
+        if (const auto conflict = AdoptionConflict(result, state)) {
+            YDB_LOG_ERROR_CTX(ctx, "Source identity not adopted", {"rid", rid}, {"conflict", conflict});
+            Replication->RevokeSourceVerified();
+            state.RoundIssue = conflict;
+            PersistSchemaSyncState(db, rid, state);
+            return true;
+        }
+        Replication->SetSourceVerified();
+
+        if (result.Walked) {
+            if (!state.SourceDatabaseIdentity) {
+                state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
+            }
             state.SourceRootIdentities.insert(result.SourceRootIdentities.begin(), result.SourceRootIdentities.end());
-            state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
         }
         if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
@@ -311,6 +325,38 @@ private:
         PersistSchemaObject(db, rid, object);
         db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+    }
+
+    // A catalog filled before any identity was stored (an upgrade) adopts one only from a source holding its objects.
+    static TString AdoptionConflict(const TEvPrivate::TEvSchemaRoundResult& result, const TSchemaSyncState& state) {
+        if (!result.Walked || !state.InitialRoundDone || state.SourceDatabaseIdentity || !state.SourceRootIdentities.empty()
+            || (!result.SourceDatabaseIdentity && result.SourceRootIdentities.empty()))
+        {
+            return {};
+        }
+        THashMap<TString, const TSeenObject*> seenByPath;
+        for (const auto& seen : result.Objects) {
+            seenByPath[seen.SrcPath] = &seen;
+        }
+        bool replicated = false;
+        bool matched = false;
+        for (const auto& [_, object] : state.Objects) {
+            if (object.State != ESchemaObjectState::Active || !object.TargetId) {
+                continue;
+            }
+            replicated = true;
+            const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
+            if (seen && seen->Identity == object.SrcIdentity) {
+                matched = true;
+            } else if (seen && seen->Finished) {
+                return TStringBuilder() << "Source identity not adopted: " << object.SrcPath
+                    << " is another " << ObjectNoun(object) << " than the replicated one";
+            }
+        }
+        if (replicated && !matched) {
+            return "Source identity not adopted: the source holds none of the replicated objects";
+        }
+        return {};
     }
 
     static TStringBuf ObjectNoun(const TSchemaObject& object) {

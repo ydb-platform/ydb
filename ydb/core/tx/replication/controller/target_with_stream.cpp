@@ -278,6 +278,13 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         return;
     }
 
+    const bool sourceUnverified = IsSchemaSync(replication->GetConfig()) && !replication->IsSourceVerified()
+        && replication->GetDesiredState() != TReplication::EState::Done;
+    if (GetStreamState() == EStreamState::Creating && sourceUnverified) {
+        // A queued or retrying create must not reach a source no round has checked on this connection.
+        Reset(StreamCreator);
+    }
+
     // Source setup can return before destination progress, including while the
     // replication is initially PAUSED. Refresh retained source actors first.
     if (replication->GetYdbProxy()) {
@@ -313,9 +320,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
                 ctx.Send(ctx.SelfID, new TEvPrivate::TEvCreateStreamResult(
                     replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::CLIENT_CANCELLED, {})));
             }
-        } else if (!StreamCreator && (!IsSchemaSync(replication->GetConfig()) || replication->IsSourceVerified()
-            || replication->GetDesiredState() == TReplication::EState::Done))
-        {
+        } else if (!StreamCreator && !sourceUnverified) {
             // Schema sync creates source streams once a round has checked the source on this connection.
             StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx));
         }

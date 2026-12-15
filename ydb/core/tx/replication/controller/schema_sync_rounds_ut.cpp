@@ -421,14 +421,24 @@ void SetStoredDatabaseIdentity(TSchemaSyncEnv& env, const TString& identity) {
     ))", env.GetReplicationId(), identity.c_str()));
 }
 
+void ClearStoredRootIdentities(TSchemaSyncEnv& env) {
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'SchemaSync key '('('SourceRootIdentities (Utf8 '""))))))
+    ))", env.GetReplicationId()));
+}
+
 // Rounds before the reboot persist the identity they hold: reboot until the controller loads none.
-void RebootWithoutDatabaseIdentity(TSchemaSyncEnv& env, TStringBuf issue) {
+void RebootWithoutDatabaseIdentity(TSchemaSyncEnv& env, TStringBuf issue, bool roots = false) {
     for (int attempt = 0; attempt < 10; ++attempt) {
         SetStoredDatabaseIdentity(env, "");
+        if (roots) {
+            ClearStoredRootIdentities(env); // as a catalog from before identities were stored
+        }
         env.RebootController();
         bool loaded = false;
         env.WaitFor([&] {
-            loaded = !StoredDatabaseIdentity(env).empty();
+            loaded = !StoredDatabaseIdentity(env).empty() || (roots && !StoredRootIdentities(env).empty());
             return loaded || env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue);
         }, issue);
         if (!loaded) {
@@ -727,6 +737,84 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
         }, "stream created at the source");
         UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    // A queued create must not run once a round shows another object tree at the scope root.
+    Y_UNIT_TEST(SourceMismatchStopsQueuedStreamCreate) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitFor([&] { return StoredRootIdentities(env).Contains("/Root/src="); }, "root identity stored");
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.RmDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source root identity changed: /Root/src"); },
+            "root mismatch");
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(3));
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+    }
+
+    // A catalog without identities (an upgrade) must not adopt a source that conflicts with it.
+    Y_UNIT_TEST(UpgradedCatalogKeepsReplicaOnConflict) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto identity = StoredDatabaseIdentity(env);
+        UNIT_ASSERT(identity);
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        env.Exec(env.Destination, CreateT1);
+        env.Exec(env.Destination, CreateDir);
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        RebootWithoutDatabaseIdentity(env, "Source identity not adopted", true);
+        AssertReplicaKept(env, ids, "Source identity not adopted");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) == identity; }, "own identity adopted");
+    }
+
+    // PAUSED runs no walks; a create waiting for a source check gets a check-only round.
+    Y_UNIT_TEST(PauseWithPendingStreamCreateCompletes) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitRound();
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            return env.Describe().GetState().HasPaused();
+        }, "paused");
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
+        }, "stream created at the source");
     }
 
     // YDBBUGS-1536: rounds that cannot describe the root keep the targets.

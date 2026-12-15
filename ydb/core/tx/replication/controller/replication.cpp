@@ -250,8 +250,16 @@ class TReplication::TImpl: public TLagProvider {
         if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
             return;
         }
+        bool verifyOnly = false;
         if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
-            return;
+            // A paused replication runs no walks, but a stream create still needs its source checked.
+            const bool createWaits = AnyOf(Targets, [](const auto& target) {
+                return target.second->GetStreamState() == EStreamState::Creating;
+            });
+            if (SourceVerifiedRevision == CredentialsRevision || !createWaits) {
+                return;
+            }
+            verifyOnly = true;
         }
 
         const auto monotonic = ctx.Monotonic();
@@ -297,6 +305,7 @@ class TReplication::TImpl: public TLagProvider {
         request.WalkDue = IsWalkDue(now);
         request.VersionWalkAllowed = IsIntervalDue(SchemaSync.LastWalkTime, now,
             TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncMinVersionWalkIntervalSeconds()));
+        request.VerifyOnly = verifyOnly;
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
@@ -987,6 +996,10 @@ void TReplication::FinishSchemaRound(TMonotonic now, bool success) {
 
 void TReplication::SetSourceVerified() {
     Impl->SourceVerifiedRevision = Impl->SchemaPollerRevision;
+}
+
+void TReplication::RevokeSourceVerified() {
+    Impl->SourceVerifiedRevision.reset();
 }
 
 bool TReplication::IsSourceVerified() const {

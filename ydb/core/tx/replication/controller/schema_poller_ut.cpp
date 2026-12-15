@@ -79,6 +79,7 @@ struct TProxyState {
     THashMap<TString, std::pair<ui64, ui64>> CreatedAt; // step, txId of a path's entry; 1:1 when absent
     THashMap<TString, TString> BumpOnList; // listing this dir moves the version of that database
     THashMap<TString, std::pair<TString, std::pair<ui64, ui64>>> SwitchOnList; // listing this dir recreates that path
+    THashMap<TString, std::pair<ui64, ui64>> ListedSelf; // a listing served by another database: its self entry
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
     THashSet<TString> ListedOnce; // full paths gone from their directory after its first listing
@@ -184,8 +185,9 @@ class TMockProxy: public TActor<TMockProxy> {
                 return State->ListedOnce.contains(TString(path) + "/" + TString(child.Name));
             });
         }
+        const auto self = State->ListedSelf.Value(path, State->CreatedAt.Value(path, std::make_pair<ui64, ui64>(1, 1)));
         Reply<TEvYdbProxy::TEvListDirectoryResponse>(ev, TProxyState::Status(NYdb::EStatus::SUCCESS),
-            Entry(path, EType::Directory), std::move(children));
+            Entry(path, EType::Directory, self.first, self.second), std::move(children));
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
@@ -588,6 +590,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             UNIT_ASSERT(!result->Success);
             UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source database identity changed");
             UNIT_ASSERT_STRING_CONTAINS(result->Error, "100:1");
+            UNIT_ASSERT(result->SourceMismatch);
             UNIT_ASSERT(result->Objects.empty());
             UNIT_ASSERT(result->Absent.empty());
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app"), 0);
@@ -605,14 +608,21 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, "");
         UNIT_ASSERT_VALUES_EQUAL(result->SourceRootIdentities.Value("/Root/app", ""), "100:7");
 
-        // A known database identity is the fence: roots are neither checked nor reported.
+        // With a database identity too, the roots are checked: they vouch for the listings below them.
         f.State->CreatedAt["/Root"] = {50, 1};
         auto request = f.Request();
         request.SourceDatabaseIdentity = "50:1";
-        request.SourceRootIdentities = {{"/Root/app", "1:1"}};
+        request.SourceRootIdentities = {{"/Root/app", "100:7"}};
         result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(result->SourceRootIdentities.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result->SourceRootIdentities.Value("/Root/app", ""), "100:7");
+        request = f.Request();
+        request.SourceDatabaseIdentity = "50:1";
+        request.SourceRootIdentities = {{"/Root/app", "1:1"}};
+        result = f.Run(std::move(request));
+        UNIT_ASSERT(!result->Success);
+        UNIT_ASSERT(result->SourceMismatch);
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root identity changed: /Root/app was created at 1:1, now at 100:7");
     }
 
     // YDBBUGS-1535 for a tenant: its root has no plan step, so the scope root is checked.
@@ -678,11 +688,12 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto setup = [](TFixture& f, ui64 sysStep) {
             f.State->Paths["/Root"] = EType::Directory;
             f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->Dirs["/Root"] = {Entry("t", EType::Table, 1, 9)};
             if (sysStep) {
                 f.State->Paths["/Root/.sys"] = EType::Directory;
                 f.State->CreatedAt["/Root/.sys"] = {sysStep, 5};
+                f.State->Dirs["/Root"].push_back(Entry(".sys", EType::Directory, sysStep, 5));
             }
-            f.State->Dirs["/Root"] = {Entry("t", EType::Table, 1, 9)};
             f.State->Tables["/Root/t"] = TableProto(false);
         };
         auto request = [](TFixture& f) {
@@ -695,16 +706,16 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             setup(f, 300);
             auto result = f.Run(request(f));
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, "300:5");
+            UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, ".sys:300:5");
         }
         for (const ui64 sysStep : {400, 0}) {
             TFixture f;
             setup(f, sysStep);
             auto req = request(f);
-            req.SourceDatabaseIdentity = "300:5";
+            req.SourceDatabaseIdentity = ".sys:300:5";
             auto result = f.Run(std::move(req));
             UNIT_ASSERT(!result->Success);
-            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source database identity changed: /Root was created at 300:5");
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source database identity changed: /Root/.sys was created at 300:5");
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root"), 0);
         }
     }
@@ -760,7 +771,178 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             request.SourceRootIdentities = {{"/Root/app", "100:7"}};
             auto result = f.Run(std::move(request));
             UNIT_ASSERT(!result->Success);
-            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root identity changed during the walk: /Root/app was created at 100:7, now at 200:7");
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source listing of /Root/app is from another database: created at 100:7, listed at 200:7");
+        }
+    }
+
+    // A→B→A: describes reach A, listings reach B; checks at both ends of the walk pass, the listings must not.
+    Y_UNIT_TEST(ForeignListingBetweenChecksFailsRound) {
+        auto setup = [](TFixture& f) {
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {100, 1};
+            f.State->CreatedAt["/Root/app"] = {100, 7};
+            f.State->Tables["/Root/app/t"] = TableProto(false);
+            f.State->Tables["/Root/app/sub/t"] = TableProto(false);
+        };
+        auto request = [](TFixture& f, TVector<TSchemaRoundRequest::TKnown> known) {
+            auto request = f.Request(std::move(known));
+            request.SourceDatabaseIdentity = "100:1";
+            request.SourceRootIdentities = {{"/Root/app", "100:7"}};
+            return request;
+        };
+        {
+            // B serves the scope root listing: another table at a known path.
+            TFixture f;
+            setup(f);
+            f.State->ListedSelf["/Root/app"] = {200, 7};
+            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9)};
+            auto result = f.Run(request(f, {{"/Root/app/t", "5"}}));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT(result->SourceMismatch);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source listing of /Root/app is from another database: created at 100:7, listed at 200:7");
+            UNIT_ASSERT(result->Objects.empty());
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 1);
+        }
+        {
+            // B serves a subdirectory listing: the parent listing vouches for the subdirectory.
+            TFixture f;
+            setup(f);
+            f.State->Dirs["/Root/app"] = {Entry("sub", EType::Directory, 100, 8)};
+            f.State->CreatedAt["/Root/app/sub"] = {100, 8};
+            f.State->ListedSelf["/Root/app/sub"] = {200, 8};
+            f.State->Dirs["/Root/app/sub"] = {Entry("t", EType::Table, 1, 9)};
+            auto result = f.Run(request(f, {{"/Root/app/sub/t", "5"}}));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source listing of /Root/app/sub is from another database: created at 100:8, listed at 200:8");
+            UNIT_ASSERT(result->Objects.empty());
+
+            // A's own listing passes.
+            f.State->ListedSelf.clear();
+            f.State->Calls.clear();
+            result = f.Run(request(f, {{"/Root/app/sub/t", "9"}}));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        }
+        {
+            // A tenant root scope: B's listing has its own .sys.
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->Paths["/Root/.sys"] = EType::Directory;
+            f.State->CreatedAt["/Root/.sys"] = {300, 5};
+            f.State->Dirs["/Root"] = {Entry(".sys", EType::Directory, 400, 5), Entry("t", EType::Table, 1, 9)};
+            f.State->Tables["/Root/t"] = TableProto(false);
+            auto req = f.Request({{"/Root/t", "5"}});
+            req.Roots = {{"/Root", "/Dst"}};
+            req.SourceDatabaseIdentity = ".sys:300:5";
+            auto result = f.Run(std::move(req));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source listing of /Root is from another database: /Root/.sys was created at 300:5, now at 400:5");
+            UNIT_ASSERT(result->Objects.empty());
+        }
+    }
+
+    // A first walk that nothing identifies must not hand its objects to the controller.
+    Y_UNIT_TEST(UnidentifiedSourceFailsFirstWalk) {
+        auto setup = [](TFixture& f) {
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->Paths["/Root/.sys"] = EType::Directory;
+            f.State->CreatedAt["/Root/.sys"] = {300, 5};
+            f.State->Dirs["/Root"] = {Entry("t", EType::Table, 1, 9)};
+            f.State->Tables["/Root/t"] = TableProto(false);
+        };
+        auto request = [](TFixture& f) {
+            auto request = f.Request();
+            request.Roots = {{"/Root", "/Dst"}};
+            return request;
+        };
+        {
+            TFixture f;
+            setup(f);
+            f.State->Silent.insert("path:/Root/.sys");
+            auto result = f.Run(request(f));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot identify source database /Root");
+            UNIT_ASSERT(result->Objects.empty());
+        }
+        {
+            TFixture f;
+            setup(f);
+            for (int i = 0; i < 6; ++i) {
+                f.State->Errors["path:/Root/.sys"].push_back(NYdb::EStatus::UNAVAILABLE);
+            }
+            auto result = f.Run(request(f));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot identify source database /Root");
+        }
+        {
+            // No .sys at all is an answer: such a source has no fence (residual).
+            TFixture f;
+            setup(f);
+            f.State->Paths.erase("/Root/.sys");
+            auto result = f.Run(request(f));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, "");
+        }
+    }
+
+    // A domain root can get a plan step on its first ALTER SUBDOMAIN: .sys stays the identity it gave.
+    Y_UNIT_TEST(SysDirIdentityKeptWhenRootGetsStep) {
+        for (const ui64 sysStep : {300, 400}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {500, 1};
+            f.State->Paths["/Root/.sys"] = EType::Directory;
+            f.State->CreatedAt["/Root/.sys"] = {sysStep, 5};
+            auto request = f.Request();
+            request.SourceDatabaseIdentity = ".sys:300:5";
+            auto result = f.Run(std::move(request));
+            if (sysStep == 300) {
+                UNIT_ASSERT_C(result->Success, result->Error);
+                UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, ".sys:300:5");
+            } else {
+                UNIT_ASSERT(!result->Success);
+                UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source database identity changed: /Root/.sys was created at 300:5, now at 400:5");
+            }
+        }
+    }
+
+    // A paused replication checks the stored identities for a waiting stream create, and lists nothing.
+    Y_UNIT_TEST(VerifyOnlyChecksStoredIdentities) {
+        for (const ui64 step : {100, 200}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {step, 1};
+            f.State->Versions["/Root"] = 43;
+            auto request = f.Request({{"/Root/app/t", "5"}});
+            request.SourceDatabaseIdentity = "100:1";
+            request.KnownVersion = 42;
+            request.VerifyOnly = true;
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app"), 0);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/t"), 0);
+            if (step == 100) {
+                UNIT_ASSERT_C(result->Success, result->Error);
+                UNIT_ASSERT(!result->Walked);
+                UNIT_ASSERT(!result->Version);
+            } else {
+                UNIT_ASSERT(!result->Success);
+                UNIT_ASSERT(result->SourceMismatch);
+                UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source database identity changed: /Root was created at 100:1, now at 200:1");
+            }
+        }
+        {
+            TFixture f;
+            f.State->CreatedAt["/Root/app"] = {300, 7};
+            auto request = f.Request();
+            request.SourceRootIdentities = {{"/Root/app", "100:7"}};
+            request.VerifyOnly = true;
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root identity changed: /Root/app was created at 100:7, now at 300:7");
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
         }
     }
 

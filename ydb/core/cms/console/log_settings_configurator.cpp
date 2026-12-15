@@ -49,9 +49,11 @@ public:
                                 const TActorContext &ctx);
 
     static NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-    GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink);
+    GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
+        const NKikimrConfig::TLogConfig_TSink* defaultSink);
 
-    std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink);
+    std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
+        const NKikimrConfig::TLogConfig_TSink* defaultSink);
     void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx);
 
     STFUNC(StateWork) {
@@ -226,7 +228,14 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
 }
 
 NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
+    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
+
+    NKikimrConfig::TLogConfig_TSink effective;
+    if (defaultSink != nullptr) {
+        effective.CopyFrom(*defaultSink);
+    }
+    effective.MergeFrom(sink);
 
     NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
     settings.CollectorUri = effective.GetCollectorUri();
@@ -244,14 +253,22 @@ TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TS
     return settings;
 }
 
-std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
+std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
+    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
 
     auto eventSource = sink.GetSource();
-    auto destination = sink.GetDestination();
+
+    TString destination;
+    if (sink.HasDestination()) {
+        destination = sink.GetDestination();
+    } else if (defaultSink != nullptr && defaultSink->HasDestination()) {
+        destination = defaultSink->GetDestination();
+    }
 
 #define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
              && destination == Class :: GetSinkDestinationName()) {                            \
-        return std::make_shared<Class>(GetSettings(sink));                                     \
+        auto settings = GetSettings(sink, defaultSink);                                        \
+        return std::make_shared<Class>(settings);                                              \
     }
 
     // Common logs to otel
@@ -289,13 +306,7 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
             continue;
         }
 
-        NKikimrConfig::TLogConfig_TSink effectiveSettings;
-        if (defaultSinkPtr != nullptr) {
-            effectiveSettings.CopyFrom(*defaultSinkPtr);
-        }
-        effectiveSettings.MergeFrom(sink);
-
-        auto sinkConfig = effectiveSettings.ShortDebugString();
+        auto sinkConfig = sink.ShortDebugString();
         YDB_LOG_CREATE_CONTEXT({"sinkConfig", sinkConfig});
 
         if (!sink.HasSource()) {
@@ -304,7 +315,7 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
         }
 
         TStringBuilder key;
-        key << sinkConfig;
+        key << sinkConfig << " defaults: " << defaultSinkConfig;
 
         if (keys.contains(key)) {
             YDB_LOG_ERROR("LogSinksConfig: Configuration has duplicate sinks");
@@ -319,7 +330,7 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
             newSinks[key] = it->second;
             oldSinks.erase(it);
         } else {
-            auto sinkPtr = CreateLogSink(effectiveSettings);
+            auto sinkPtr = CreateLogSink(sink, defaultSinkPtr);
             if (sinkPtr != nullptr) {
                 YDB_LOG_INFO("LogSinksConfig: Create sink");
 

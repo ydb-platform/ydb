@@ -2268,7 +2268,7 @@ private:
                         tablesToSLock.erase(std::unique(tablesToSLock.begin(), tablesToSLock.end()), tablesToSLock.end());
                     }
 
-                    auto snapshotTx = entry->GetSnapshotTx(epoch != 0);
+                    auto snapshotTx = entry->GetSnapshotTx(epoch != 0, grp.second.ExecContext->Options_.PassiveExecution());
                     auto snapshotTxId = snapshotTx->GetId();
                     auto snapshotTxIdStr = GetGuidAsString(snapshotTxId);
 

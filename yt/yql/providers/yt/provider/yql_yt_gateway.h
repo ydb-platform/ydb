@@ -222,6 +222,7 @@ public:
         OPTION_FIELD(TVector<TTableReq>, Tables)
         OPTION_FIELD(TYtSettings::TConstPtr, Config)
         OPTION_FIELD_DEFAULT(bool, ReadOnly, false)
+        OPTION_FIELD_DEFAULT(bool, PassiveExecution, false)
         OPTION_FIELD_DEFAULT(ui32, Epoch, 0)
     };
 

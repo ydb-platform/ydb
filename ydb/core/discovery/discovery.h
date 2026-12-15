@@ -54,11 +54,12 @@ struct TEvDiscovery {
         TString CachedMessage;
         TString CachedMessageSsl;
 
-        // The database whose board was used, which can be a shared resources database.
+        // The selected compute database, which can be a shared resources database.
         TString Database;
         TMap<TActorId, TEvStateStorage::TBoardInfoEntry> InfoEntries; // OwnerId -> Payload
         TBridgeInfo::TPtr BridgeInfo;
         TEvStateStorage::TEvBoardInfo::EStatus Status;
+        ui32 LocalNodeId = 0;
     };
 };
 
@@ -137,6 +138,11 @@ IActor* CreateDiscoverer(
 // local publishers for remote delivery. An unavailable board returns retryable
 // RESOLVE_ERROR naming the selected database.
 IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo);
+
+// Prefer a local service when its tenant is the compute database for a serverless request.
+// The local route returns LocalNodeId and the compute database in TEvDiscoveryData.
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo,
+    const TActorId& preferredLocalService);
 
 bool IsDiscoveryLongPollingEnabled();
 

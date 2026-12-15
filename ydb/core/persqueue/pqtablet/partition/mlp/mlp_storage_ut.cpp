@@ -4839,6 +4839,81 @@ Y_UNIT_TEST(WalReplayDropsDlqIndexOfDemotedFifoTail) {
     UNIT_ASSERT_VALUES_EQUAL(next(), 1);
 }
 
+// A legacy receive-attempt names a FIFO tail whose lock replay has dropped. The retry must not lock that tail:
+// it reads the head instead, and a commit of the tail is rejected.
+Y_UNIT_TEST(ReplayOfReceiveAttemptDoesNotRelockDemotedFifoTail) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+    const ui32 group = 7;
+    const TString attemptId = "retry";
+
+    TStorage ordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    ordered.SerializeTo(snapshot);
+    UNIT_ASSERT(ordered.AddMessage(0, true, group, now));
+    UNIT_ASSERT(ordered.AddMessage(1, true, group, now));
+    NKikimrPQ::TMLPStorageWAL addWAL;
+    ordered.ExtractBatch().SerializeTo(addWAL);
+
+    TStorage legacy(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    legacy.SetMaxMessageProcessingCount(100);
+    legacy.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
+    UNIT_ASSERT(legacy.AddMessage(0, true, group, now));
+    UNIT_ASSERT(legacy.AddMessage(1, true, group, now));
+    Y_UNUSED(legacy.ExtractBatch());
+
+    auto readOne = [&](TStorage& storage, const TString& id) {
+        TStorage::TPosition position;
+        absl::flat_hash_set<ui32> skipMessageGroups;
+        return storage.Read(now, now + TDuration::Seconds(30), position, skipMessageGroups, 1, id);
+    };
+    bool lockedTail = false;
+    for (int i = 0; i < 4 && !lockedTail; ++i) {
+        auto messages = readOne(legacy, attemptId);
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+        if (messages.front().Offset == 1) {
+            lockedTail = true;
+            break;
+        }
+        UNIT_ASSERT(legacy.Unlock(messages.front().Offset) == EOperationResult::Success);
+        legacy.ProccessDeadlines();
+    }
+    UNIT_ASSERT(lockedTail);
+
+    NKikimrPQ::TMLPStorageSnapshot legacySnapshot;
+    legacy.SerializeTo(legacySnapshot);
+    NKikimrPQ::TMLPStorageWAL legacyWAL;
+    legacy.ExtractBatch().SerializeTo(legacyWAL);
+    UNIT_ASSERT(!legacyWAL.GetReceiveAttemptUpserts().empty());
+
+    auto expectHeadOnRetry = [&](TStorage& loaded) {
+        loaded.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
+        loaded.InitMetrics();
+        auto [tail, unusedTail] = loaded.GetMessage(1);
+        UNIT_ASSERT(tail != nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(tail->GetStatus(), TStorage::EMessageStatus::Unprocessed);
+
+        auto messages = readOne(loaded, attemptId);
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 0);
+
+        auto [tailAfter, unusedTailAfter] = loaded.GetMessage(1);
+        UNIT_ASSERT(tailAfter != nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(tailAfter->GetStatus(), TStorage::EMessageStatus::Unprocessed);
+        UNIT_ASSERT(loaded.Commit(1) == EOperationResult::NotInFlight);
+    };
+
+    TStorage fromWAL(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    fromWAL.Initialize(snapshot);
+    fromWAL.ApplyWAL(addWAL);
+    fromWAL.ApplyWAL(legacyWAL);
+    expectHeadOnRetry(fromWAL);
+
+    TStorage fromSnapshot(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    fromSnapshot.Initialize(legacySnapshot);
+    expectHeadOnRetry(fromSnapshot);
+}
+
 // The dead letter policy deletes messages of the slow zone whose processing deadline expired. ProccessDeadlines()
 // must not erase them from the slow zone while it iterates over it.
 Y_UNIT_TEST(DeadLetterPolicyDeleteInSlowZoneOnDeadline) {

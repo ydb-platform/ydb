@@ -338,6 +338,12 @@ std::optional<TReadMessage> TStorage::ReadForReplay(ui64 offset, TInstant deadli
         return std::nullopt;
     }
 
+    // A restored attempt may name a FIFO tail whose lock was dropped. Locking it again would
+    // deliver the tail ahead of the head and block the group.
+    if (IsNeverDelivered(offset, *message)) {
+        return std::nullopt;
+    }
+
     switch (message->GetStatus()) {
         case EMessageStatus::Unprocessed: {
             // The message returned to the queue (deadline expired) between reads. Re-lock it,
@@ -360,6 +366,34 @@ std::optional<TReadMessage> TStorage::ReadForReplay(ui64 offset, TInstant deadli
 
 void TStorage::MarkReceiveAttemptOffsetInvalid(ui64 offset) {
     InvalidatedReceiveAttemptOffsets_.insert(offset);
+}
+
+void TStorage::DropReceiveAttemptsBehindHead() {
+    if (!KeepMessageOrder || ReceiveAttempts_.empty()) {
+        return;
+    }
+
+    std::vector<TString> drop;
+    for (auto& [receiveAttemptId, attempt] : ReceiveAttempts_) {
+        std::vector<ui64> kept;
+        kept.reserve(attempt.Offsets.size());
+        for (ui64 offset : attempt.Offsets) {
+            auto [message, _] = GetMessageInt(offset);
+            if (message && IsBehindHeadOfOrderedGroup(offset, *message)) {
+                continue;
+            }
+            kept.push_back(offset);
+        }
+        if (kept.size() != attempt.Offsets.size()) {
+            attempt.Offsets = std::move(kept);
+        }
+        if (attempt.Offsets.empty()) {
+            drop.push_back(receiveAttemptId);
+        }
+    }
+    for (const auto& receiveAttemptId : drop) {
+        ReceiveAttempts_.erase(receiveAttemptId);
+    }
 }
 
 void TStorage::CleanupReceiveAttempts(TInstant now) {

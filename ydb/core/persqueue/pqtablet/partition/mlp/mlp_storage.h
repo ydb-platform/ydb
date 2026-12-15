@@ -372,6 +372,8 @@ private:
 
     std::optional<TReadMessage> ReadForReplay(ui64 offset, TInstant deadline);
     void MarkReceiveAttemptOffsetInvalid(ui64 offset);
+    // A legacy attempt may name a FIFO tail whose lock was dropped. Forget it, or the retry locks the tail again.
+    void DropReceiveAttemptsBehindHead();
     void CleanupReceiveAttempts(TInstant now);
     void ClearReceiveAttempts();
     void RecordReceiveAttemptUpsert(const TString& receiveAttemptId, const TReceiveAttempt& attempt);

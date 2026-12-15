@@ -416,6 +416,7 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
 
     BuildAndLinkMessageGroups();
     RebuildFastZoneCursors();
+    DropReceiveAttemptsBehindHead();
     return true;
 }
 
@@ -689,6 +690,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
     }
 
     RebuildFastZoneCursors();
+    DropReceiveAttemptsBehindHead();
 
     // Reset changes
     Batch = { this };

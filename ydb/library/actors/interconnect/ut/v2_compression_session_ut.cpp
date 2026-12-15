@@ -300,6 +300,7 @@ namespace {
         ui32 MaxSerializeWindowSize = 0;
         TDuration DeadPeer = TDuration::Seconds(2);
         TTestICCluster::TLocationProvider Locations;
+        bool UseTls = false;
     };
 
     std::unique_ptr<TTestICCluster> MakeCluster(const TClusterOptions& opts, ui32 numNodes = 2) {
@@ -330,8 +331,11 @@ namespace {
                 settings.V2.MaxSerializeWindowSize = opts.MaxSerializeWindowSize;
             }
         };
+        const auto flags = opts.UseTls
+            ? TTestICCluster::Flags(TTestICCluster::USE_TLS | TTestICCluster::DISABLE_RDMA)
+            : TTestICCluster::EMPTY;
         return std::make_unique<TTestICCluster>(numNodes, TChannelsConfig(), /*tiSettings=*/nullptr,
-            /*loggerSettings=*/nullptr, TTestICCluster::EMPTY, TTestICCluster::TCheckerFactory{}, opts.DeadPeer,
+            /*loggerSettings=*/nullptr, flags, TTestICCluster::TCheckerFactory{}, opts.DeadPeer,
             TNode::DefaultInflight(), customizer, TNode::TLogBackendFactory{}, /*numThreads=*/1, TVector<ui32>{0},
             opts.Locations);
     }
@@ -504,8 +508,9 @@ namespace {
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // round trips
 
-    void RunCompressedRoundTrip(EMode mode, EPayloadKind kind, const TString& name) {
+    void RunCompressedRoundTrip(EMode mode, EPayloadKind kind, const TString& name, bool useTls = false) {
         TClusterOptions opts;
+        opts.UseTls = useTls;
         opts.Node1.CompressXdc = opts.Node2.CompressXdc = mode == EMode::MainXdc;
         TLoadTrace trace;
         auto cluster = MakeCluster(opts);
@@ -670,6 +675,11 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
     Y_UNIT_TEST(RoundTripMainXdcRepetitive) {
         SKIP_WITHOUT_URING();
         RunCompressedRoundTrip(EMode::MainXdc, EPayloadKind::Repetitive, "RoundTripMainXdcRepetitive");
+    }
+
+    Y_UNIT_TEST(RoundTripMainXdcRepetitiveTls) {
+        SKIP_WITHOUT_URING();
+        RunCompressedRoundTrip(EMode::MainXdc, EPayloadKind::Repetitive, "RoundTripMainXdcRepetitiveTls", true);
     }
 
     Y_UNIT_TEST(RoundTripMainXdcIncompressible) {

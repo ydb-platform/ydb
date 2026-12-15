@@ -22,7 +22,7 @@ namespace NActors {
 
     // A new interconnect session actor. Unlike TInterconnectSessionTCP it:
     //   * does not support session continuation over several consecutive TCP connections;
-    //   * does not support encryption;
+    //   * supports full TLS encryption, but not TLS auth-only mode;
     //   * exposes a thread-safe direct send/receive interface (IDirectSession) to subscribers via
     //     TEvInterconnect::TEvNodeConnected.
     //

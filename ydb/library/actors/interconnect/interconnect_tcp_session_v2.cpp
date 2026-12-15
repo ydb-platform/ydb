@@ -54,8 +54,7 @@ namespace NActors {
 
     void TInterconnectSessionTCPv2::Init(const TSessionParams& params) {
         Params = params;
-        // v2 does not support encryption
-        Y_ABORT_UNLESS(!Params.Encryption);
+        Y_ABORT_UNLESS(!Params.AuthOnly);
         Proxy->Metrics->SetPeerScopeId(Params.PeerScopeId);
         Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V2);
         SetPrefix(YDB_LOG_CREATE_MESSAGE(
@@ -94,9 +93,13 @@ namespace NActors {
         auto onDisconnectCallback = [selfId = SelfId(), as = TActivationContext::ActorSystem()](TDisconnectReason reason) {
             as->Send(selfId, new TEvPrivate::TEvTerminate(reason));
         };
-        SetNonBlock(*Socket, false);
+        // OpenSSL performs nonblocking socket operations on encrypted sessions; plain sessions use io_uring
+        // data operations and can leave the descriptor in blocking mode.
+        if (!Params.Encryption) {
+            SetNonBlock(*Socket, false);
+        }
         const bool useXdc = Params.UseExternalDataChannel && XdcSocket;
-        if (useXdc) {
+        if (useXdc && !Params.Encryption) {
             SetNonBlock(*XdcSocket, false);
         }
         EngineHandle = Proxy->Common->UringEngineV2->Register(Socket, SelfId(), Params.PeerScopeId,
@@ -275,6 +278,7 @@ namespace NActors {
         str << "<table class=\"table\">";
         str << "<tr><td>EngineHandle</td><td>" << EngineHandle << "</td></tr>";
         str << "<tr><td>Subscribers.size()</td><td>" << Subscribers.size() << "</td></tr>";
+        str << "<tr><td>Params.Encryption</td><td>" << Params.Encryption << "</td></tr>";
         str << "<tr><td>Params.UseExternalDataChannel</td><td>" << Params.UseExternalDataChannel << "</td></tr>";
         str << "<tr><td>Params.UseCompressionZstd</td><td>" << Params.UseCompressionZstd << "</td></tr>";
         str << "<tr><td>Params.UseXdcCompression</td><td>" << Params.UseXdcCompression << "</td></tr>";

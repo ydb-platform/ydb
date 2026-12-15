@@ -646,6 +646,10 @@ namespace NInterconnect {
             return WantWrite_;
         }
 
+        bool HasPending() const {
+            return SSL_has_pending(Ssl);
+        }
+
     private:
         template<typename TBuffer, typename TOp>
         ssize_t Operate(TBuffer* buffer, size_t len, TOp&& op, TString *err) {
@@ -741,6 +745,10 @@ namespace NInterconnect {
 
     bool TSecureSocket::WantWrite() const {
         return Impl->WantWrite();
+    }
+
+    bool TSecureSocket::HasPending() const {
+        return Impl->HasPending();
     }
 
     void TSecureSocket::Request(NActors::TPollerToken& token, bool /*read*/, bool /*write*/) {

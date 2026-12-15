@@ -180,10 +180,12 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
         CreateSampleTables(client);
 
         for (const auto [leftAny, rightAny] : {std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+            // Shuffle elimination can give this GraceJoin stage two map connections.
             const TString query = TStringBuilder() << R"(
                 PRAGMA TablePathPrefix='/Root';
                 PRAGMA ydb.UseBlockHashJoin='true';
                 PRAGMA ydb.UseScalarHashJoinFallback='true';
+                PRAGMA ydb.OptShuffleElimination='false';
                 PRAGMA ydb.OptimizerHints='JoinType(L R Shuffle)';
                 $l = SELECT id, AsList(k) AS join_key FROM L WHERE k IS NOT NULL;
                 $r = SELECT id, AsList(k) AS join_key

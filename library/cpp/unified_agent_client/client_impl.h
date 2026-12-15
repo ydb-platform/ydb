@@ -189,6 +189,8 @@ namespace NUnifiedAgent::NPrivate {
             // Pipelined writes may fail before earlier records are acknowledged.
             unsigned Rejections = 0;
             size_t LargestRejectedAdvertisement = 0;
+            // A retry can use a different representation on each stream.
+            size_t GrpcSize = 0;
         };
 
         struct TReceiveLimit {
@@ -209,9 +211,9 @@ namespace NUnifiedAgent::NPrivate {
             }
 
             bool ShouldCompact(const TPendingMessage& message) const {
-                // Even a resumed session may have a different transport limit.
-                // New arrivals share the confirmed limit on the same stream.
-                return Confirmed && (!message.Rejections || !CanProbe(message));
+                // A pending record keeps its retry budget across streams.
+                // Fresh records can only share a confirmed receive limit.
+                return message.Rejections ? !CanProbe(message) : Confirmed;
             }
 
             void Update(TFMaybe<size_t> value, ui64 firstSeqNo) {

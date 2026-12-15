@@ -961,6 +961,7 @@ namespace NUnifiedAgent::NPrivate {
         Y_ABORT_UNLESS(AckSeqNo.Defined());
         TRequestBuilder requestBuilder(target, Client->GetParameters().GrpcMaxMessageSize, ReceiveLimit);
         const auto startIndex = NextIndex - TrimmedCount;
+        size_t grpcBytes = 0;
         for (size_t i = startIndex; i < WriteQueue.size(); ++i) {
             auto& queueItem = WriteQueue[i];
             if (queueItem.Skipped) {
@@ -996,6 +997,12 @@ namespace NUnifiedAgent::NPrivate {
                 break;
             }
 
+            queueItem.GrpcSize = queueItem.Size;
+            if (const auto& deferred = queueItem.Message.DeferredPayload) {
+                const auto& batch = target.GetDataBatch();
+                queueItem.GrpcSize = queueItem.Size - deferred.Size + batch.GetPayload(batch.PayloadSize() - 1).size();
+            }
+            grpcBytes += queueItem.GrpcSize;
             NextIndex++;
         }
         // A skipped head will never receive an ACK. Drain the skipped prefix
@@ -1013,13 +1020,13 @@ namespace NUnifiedAgent::NPrivate {
             ReceiveLimit.StartProbe(target.GetDataBatch().GetSeqNo(0));
         }
         GrpcInflightMessages += messagesCount;
-        GrpcInflightBytes += requestBuilder.GetRequestPayloadSize();
+        GrpcInflightBytes += grpcBytes;
         YLOG_DEBUG(Sprintf("new write batch, [%zu] messages, [%zu] bytes, first seq_no [%" PRIu64 "], serialized size [%zu]",
-                messagesCount, requestBuilder.GetRequestPayloadSize(),
+                messagesCount, grpcBytes,
                 *target.GetDataBatch().GetSeqNo().begin(), requestBuilder.GetSerializedRequestSize()));
         ++Counters->GrpcWriteBatchRequests;
         Counters->GrpcInflightMessages += messagesCount;
-        Counters->GrpcInflightBytes += requestBuilder.GetRequestPayloadSize();
+        Counters->GrpcInflightBytes += grpcBytes;
     }
 
     void TClientSession::Acknowledge(ui64 seqNo) {
@@ -1028,6 +1035,7 @@ namespace NUnifiedAgent::NPrivate {
         size_t bytesCount = 0;
         size_t skippedMessagesCount = 0;
         size_t queueBytes = 0;
+        size_t grpcBytes = 0;
 
         if (AckSeqNo.Defined()) {
             while (!WriteQueue.empty() && ((*AckSeqNo < seqNo) || WriteQueue.front().Skipped)) {
@@ -1037,6 +1045,7 @@ namespace NUnifiedAgent::NPrivate {
                 } else {
                     ++messagesCount;
                     bytesCount += WriteQueue.front().Size;
+                    grpcBytes += WriteQueue.front().GrpcSize;
                 }
                 ++(*AckSeqNo);
                 WriteQueue.pop_front();
@@ -1053,9 +1062,9 @@ namespace NUnifiedAgent::NPrivate {
         Counters->InflightMessages -= (messagesCount + skippedMessagesCount);
         Counters->InflightBytes -= queueBytes;
         Counters->GrpcInflightMessages -= messagesCount;
-        Counters->GrpcInflightBytes -= bytesCount;
+        Counters->GrpcInflightBytes -= grpcBytes;
         GrpcInflightMessages -= messagesCount;
-        GrpcInflightBytes -= bytesCount;
+        GrpcInflightBytes -= grpcBytes;
 
         YLOG_DEBUG(Sprintf("ack [%" PRIu64 "], [%zu] messages, [%zu] bytes", seqNo, messagesCount, bytesCount));
     }
@@ -1128,6 +1137,10 @@ namespace NUnifiedAgent::NPrivate {
                     message.LargestRejectedAdvertisement = Max(message.LargestRejectedAdvertisement, ReceiveLimit.Bytes);
                 }
             }
+        } else {
+            // A disconnect without a size rejection may lead to a different
+            // receiver, even when it resumes the same unacknowledged record.
+            ReceiveLimit.Confirmed = false;
         }
         ActiveGrpcCall = nullptr;
         if (!finishStatus.ok() && finishStatus.error_code() == grpc::StatusCode::ALREADY_EXISTS) {

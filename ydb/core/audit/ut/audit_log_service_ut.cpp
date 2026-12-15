@@ -488,6 +488,23 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_VALUES_EQUAL(NUnifiedAgent::SizeOf(AgentMessage(result)), 400);
     }
 
+    Y_UNIT_TEST(LoggingLoginKeepsSubjectPreviewAndPeerWithShortMarker) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, NKikimrConfig::TAppConfig{});
+        const TString name = "serviceprod" + TString(89, 'a');
+        test.SendAuditLog({
+            {"component", "grpc-login"}, {"operation", "LOGIN"}, {"status", "SUCCESS"},
+            {"subject", name}, {"login_user", name}, {"sanitized_token", TString(320, 'b')},
+            {"remote_address", "192.0.2.1"}, {"database", "/Root"},
+        });
+        const auto compact = test.FormatAgentPayload(180);
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(compact.substr(compact.find('{')), &json));
+        UNIT_ASSERT(!json.Has("subject"));
+        UNIT_ASSERT_VALUES_EQUAL(json["subject_preview"].GetStringSafe(), "serviceprod");
+        UNIT_ASSERT_VALUES_EQUAL(json["remote_address"].GetStringSafe(), "192.0.2.1");
+        UNIT_ASSERT_VALUES_EQUAL(json["truncated_fields"].GetStringSafe(), "...");
+    }
+
     Y_UNIT_TEST(LoggingAnonymousSuccessKeepsSubjectBeforeAttemptedName) {
         struct TCase {
             size_t Limit;

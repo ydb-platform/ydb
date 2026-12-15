@@ -434,15 +434,15 @@ struct TLoginSize {
         it->first = PreviewKey(key);
         const TString value = std::move(it->second);
         it->second.clear();
-        auto base = Measure(fields);
-        if ((!base || base >= Limit) && key == "login_user") {
+        auto prefixBytes = [&] {
+            const auto base = Measure(fields);
+            return base && base < Limit ? Encoder.PrefixBytes(value, Limit - base) : 0;
+        };
+        auto n = prefixBytes();
+        if (!n && (key == "login_user" || key == "subject") && fields.back().second != "...") {
             fields.back().second = "...";
-            base = Measure(fields);
+            n = prefixBytes();
         }
-        if (!base || base >= Limit) {
-            return 0;
-        }
-        const size_t n = Encoder.PrefixBytes(value, Limit - base);
         if (!n) {
             return 0;
         }

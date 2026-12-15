@@ -187,6 +187,7 @@ protected:
             size_t Advertised = 0;
             size_t Enforced = 0;
             TString SessionId = "test";
+            bool DisconnectBeforeAck = false;
         };
         // Each entry describes one connection. The last receiver stays in service.
         TVector<TLimits> Streams{{}};
@@ -219,6 +220,9 @@ protected:
                     return {grpc::StatusCode::RESOURCE_EXHAUSTED,
                         "SERVER: Received message larger than max (" + std::to_string(request.ByteSizeLong())
                             + " vs. " + std::to_string(limits.Enforced) + ")"};
+                }
+                if (limits.DisconnectBeforeAck) {
+                    return {grpc::StatusCode::UNAVAILABLE, "connection lost before ACK"};
                 }
                 PayloadBytes = batch.GetPayload(0).size();
                 SeqNo = batch.GetSeqNo(0);
@@ -256,11 +260,12 @@ protected:
 
     void WaitUntilDrained() {
         const auto deadline = Now() + TDuration::Seconds(10);
-        while (Counters->InflightBytes.Val() && Now() < deadline) {
+        while ((Counters->InflightBytes.Val() || Counters->GrpcInflightBytes.Val()) && Now() < deadline) {
             Sleep(TDuration::MilliSeconds(5));
         }
         EXPECT_EQ(Counters->InflightBytes.Val(), 0);
         EXPECT_EQ(Counters->InflightMessages.Val(), 0);
+        EXPECT_EQ(Counters->GrpcInflightBytes.Val(), 0);
     }
 
     void CheckConsecutiveOversizedRecords() {
@@ -347,6 +352,29 @@ TEST_F(TGrpcSessionTest, RetainedBytesOnlyCountAgainstTheQueueBudget) {
     EXPECT_EQ(Receiver.PayloadBytes.load(), 64u);
 }
 
+TEST_F(TGrpcSessionTest, GrpcInflightBytesTrackTheFormattedPayloadUntilAck) {
+    Receiver.Streams = {{256, 256}};
+    Receiver.DeferFirstAck = true;
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    auto record = MakeDefaultRecordConverter()->Convert(TLogRecord(TLOG_INFO, "", 0));
+    const auto overhead = SizeOf(record);
+    record.DeferredPayload = Deferred(400, [](size_t available) { return TString(available, 'a'); });
+    const auto raw = SizeOf(record);
+    Session->Send(std::move(record));
+    const auto deadline = Now() + TDuration::Seconds(10);
+    while (!Receiver.SeqNo.load() && Now() < deadline) {
+        Sleep(TDuration::MilliSeconds(5));
+    }
+    ASSERT_EQ(Receiver.SeqNo.load(), 1u);
+    EXPECT_LT(Receiver.PayloadBytes.load(), 256u);
+    EXPECT_EQ(Counters->InflightBytes.Val(), raw);
+    EXPECT_EQ(Counters->GrpcInflightBytes.Val(), overhead + Receiver.PayloadBytes.load());
+
+    Session->Send(TClientMessage{"next"});
+    WaitUntilDrained();
+    EXPECT_EQ(Counters->AcknowledgedBytes.Val(), raw + SizeOf(TClientMessage{"next"}));
+}
+
 TEST_F(TGrpcSessionTest, SkippedMessageReleasesItsBudgetWithoutAck) {
     Receiver.Streams = {{.Advertised = 217}};
     ASSERT_NO_FATAL_FAILURE(Start(512));
@@ -409,6 +437,21 @@ TEST_F(TGrpcSessionTest, ResumedSessionCanAcceptTheCompleteRecord) {
         EXPECT_EQ(Counters->AcknowledgedMessages.Val(), i);
     }
     EXPECT_EQ(Counters->GrpcCalls.Val(), 3);
+}
+
+TEST_F(TGrpcSessionTest, UnacknowledgedRetryDoesNotShortenNewRecordsOnReplacementStream) {
+    Receiver.Streams = {{1024, 256}, {1024, 256}, {1024, 256},
+        {.Advertised = 1024, .Enforced = 256, .DisconnectBeforeAck = true}, {1024, 1024}};
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    for (size_t i = 1; i <= 2; ++i) {
+        TClientMessage record{};
+        record.DeferredPayload = Deferred(400, [](size_t available) { return TString(available, 'a'); });
+        Session->Send(std::move(record));
+        WaitUntilDrained();
+        ASSERT_EQ(Counters->AcknowledgedMessages.Val(), i);
+        EXPECT_EQ(Counters->GrpcCalls.Val(), 5);
+    }
+    EXPECT_EQ(Receiver.PayloadBytes.load(), 400u);
 }
 
 TEST_F(TGrpcSessionTest, NewSessionsCannotRenewTheProbeBudget) {

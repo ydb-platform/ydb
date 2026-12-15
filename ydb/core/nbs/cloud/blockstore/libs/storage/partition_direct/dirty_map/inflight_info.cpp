@@ -329,11 +329,12 @@ void TInflightInfo::UpdateHosts(
         }
         case EState::PBufferFlushing: {
             // Just update DesiredDDisks and Disabled.
-            const auto unavailableDDisks = disabled.Union(removed);
-
             DesiredDDisks = DesiredDDisks.Union(added).Exclude(removed);
             Disabled = disabled;
-            FlushRequested = FlushRequested.Exclude(unavailableDDisks);
+            // Unconfirmed requests to disabled hosts are dropped. A confirmed
+            // flush still counts when the host is enabled again.
+            FlushRequested = FlushRequested.Exclude(removed).Exclude(
+                disabled.Exclude(FlushConfirmed));
             FlushConfirmed = FlushConfirmed.Exclude(removed);
 
             auto notRequestsFlushes =

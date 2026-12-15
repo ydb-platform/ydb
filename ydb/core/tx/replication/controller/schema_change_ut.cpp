@@ -1340,17 +1340,17 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         constexpr ui32 targets = 2;
         constexpr ui32 callers = 10;
         const auto info = StartPausedReplicationWithSourceStreams(env, targets);
+        THashMap<ui64, TString> streams;
+        const auto description = DescribeReplication(env, info);
+        for (const auto& target : description->Get()->Record.GetTargets()) {
+            streams.emplace(target.GetId(), target.GetSrcStreamName());
+        }
         ui32 requests = 0;
-        bool hold = true;
-        THashSet<IEventHandle*> released;
         TVector<TAutoPtr<IEventHandle>> held;
         auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
             [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
-                if (released.erase(ev.Get()) || !IsDescriberRequest(runtime, ev->Sender)) {
-                    return;
-                }
-                ++requests;
-                if (hold) {
+                if (IsDescriberRequest(runtime, ev->Sender)) {
+                    ++requests;
                     held.emplace_back(ev.Release());
                 }
             });
@@ -1360,11 +1360,23 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         }
         runtime.WaitFor("describer requests", [&] { return held.size() == targets; }, TDuration::Seconds(30));
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
-        hold = false;
+        // Answer with finished changefeeds: the real source may still be scanning, which is not cached.
         for (auto& ev : held) {
-            released.insert(ev.Get());
-            runtime.Send(ev.Release());
+            Ydb::Table::DescribeTableResult table;
+            auto& changefeed = *table.add_changefeeds();
+            changefeed.set_name(streams.at(ev->Cookie));
+            changefeed.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            runtime.Send(new IEventHandle(
+                ev->Sender,
+                ev->GetRecipientRewrite(),
+                new TEvYdbProxy::TEvDescribeTableResponse(
+                    NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
+                    std::move(table),
+                    NYdb::NTable::TDescribeTableSettings()),
+                0,
+                ev->Cookie));
         }
+        held.clear();
         for (ui32 i = 0; i < callers; ++i) {
             const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
                 env.GetSender(),

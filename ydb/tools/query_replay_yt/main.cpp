@@ -20,6 +20,7 @@
 #include <util/string/split.h>
 #include <util/system/fs.h>
 #include <util/datetime/base.h>
+#include <util/generic/yexception.h>
 #include <exception>
 
 using namespace NActors;
@@ -87,6 +88,7 @@ class TQueryReplayMapper
     ui32 ActorSystemThreadsCount = 5;
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
+    bool UdfLoadFailed = false;
 
 public:
     static TString GetFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) {
@@ -124,7 +126,16 @@ public:
         }
     }
 
-public:
+    // udf_load_failed only when setup load failed and this query misses a UDF.
+    TString ResolveFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status,
+        const TString& message) const {
+        if (UdfLoadFailed && status == TQueryReplayEvents::CompileError
+                && message.Contains("Failed to find UDF function")) {
+            return "udf_load_failed";
+        }
+        return GetFailReason(status);
+    }
+
     TQueryReplayMapper() = default;
 
     Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError);
@@ -147,17 +158,32 @@ public:
         NKikimr::NMiniKQL::TUdfModuleRemappings remappings;
         THashSet<TString> usedUdfPaths;
 
-        for(const auto& [realPath, udfPath]: GetJobFiles(UdfFiles)) {
-            if (usedUdfPaths.insert(udfPath).second) {
-                if (NFs::Exists(udfPath)) {
-                    FunctionRegistry->LoadUdfs(udfPath, remappings, 0);
-                    continue;
-                }
+        auto tryLoadUdf = [&](const TString& path) -> bool {
+            try {
+                FunctionRegistry->LoadUdfs(path, remappings, 0);
+                return true;
+            } catch (const yexception& e) {
+                Cerr << "Failed to load UDF '" << path << "': " << e.what() << Endl;
+                return false;
+            }
+        };
 
-                if (NFs::Exists(realPath)) {
-                    FunctionRegistry->LoadUdfs(realPath, remappings, 0);
-                    continue;
+        for (const auto& [realPath, udfPath] : GetJobFiles(UdfFiles)) {
+            if (!usedUdfPaths.insert(udfPath).second) {
+                continue;
+            }
+            if (NFs::Exists(udfPath)) {
+                if (!tryLoadUdf(udfPath)) {
+                    UdfLoadFailed = true;
                 }
+            } else if (NFs::Exists(realPath)) {
+                if (!tryLoadUdf(realPath)) {
+                    UdfLoadFailed = true;
+                }
+            } else {
+                Cerr << "Failed to load UDF '" << realPath << "': file not found"
+                    << " (also missing as '" << udfPath << "' in job cwd)" << Endl;
+                UdfLoadFailed = true;
             }
         }
 
@@ -217,7 +243,7 @@ public:
 
             auto status = response.Get()->Status;
 
-            TString failReason = GetFailReason(status);
+            TString failReason = ResolveFailReason(status, response.Get()->Message);
 
             if (failReason == "unspecified" || status == TQueryReplayEvents::MissingTableMetadata) {
                 continue;
@@ -254,6 +280,10 @@ public:
 
     void Finish(NYT::TTableWriter<NYT::TNode>*) override {
         ActorSystem->Stop();
+    }
+
+    bool HasUdfLoadFailed() const {
+        return UdfLoadFailed;
     }
 };
 
@@ -328,9 +358,13 @@ int main(int argc, const char** argv) {
         auto result = fakeMapper.RunReplay(std::move(queryJson));
 
         auto status = result.Get()->Status;
-        TString failReason = TQueryReplayMapper::GetFailReason(status);
+        TString failReason = fakeMapper.ResolveFailReason(status, result.Get()->Message);
         Cerr << failReason << Endl;
         Cerr << result.Get()->Message << Endl;
+        if (fakeMapper.HasUdfLoadFailed()) {
+            Cerr << "One or more --udf-file failed to load" << Endl;
+            return EXIT_FAILURE;
+        }
         return 0;
     }
 

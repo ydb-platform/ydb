@@ -42,10 +42,16 @@ constexpr size_t StepCount = 3000;
 //   DDisk range or a range that is being synchronized;
 // - a range sync of a DDisk starts only when the DDisk has no pending Sync over
 //   its range;
-// - a DDisk that is up to date over a range is not offered for a read of the
-//   range while it has a pending Sync there.
+// - a DDisk that the dirty map reports as up to date over a range is not
+//   offered for a read of the range while it has a pending Sync there.
 // After every operation the dirty map checks its own invariants. In the end
 // every blocker is released, and the map must flush and erase all records.
+//
+// The model tracks which Syncs are pending on each DDisk, not the data that
+// the DDisk holds. With the first two checks a DDisk applies the Syncs over a
+// block one at a time and in key order, so a late Sync cannot write an older
+// record over a newer one. Which DDisks are up to date or outdated is taken
+// from the dirty map. The vchunk tests compare the bytes on the DDisks.
 class TFlushModel
 {
     struct TPendingWrite
@@ -403,8 +409,9 @@ private:
         }
     }
 
-    // When no DDisk is up to date over a range, the dirty map offers the
-    // others for a read of it. The model does not judge that choice.
+    // Tells what the dirty map reports. When no DDisk is up to date over a
+    // range, the dirty map offers the others for a read of it. The model does
+    // not judge that choice.
     [[nodiscard]] bool IsUpToDate(THostIndex host, TBlockRange16 range) const
     {
         if (!Config.GetEnabledDDisks().Get(host)) {
@@ -452,8 +459,9 @@ private:
         auto hint = DirtyMap->BeginRangeSync(host, sync->Range);
         sync->SyncId = hint.SyncId;
         hint.ReadyToStart.Subscribe(
-            [this, sync](const NThreading::TFuture<void>&)
+            [this, sync](const NThreading::TFuture<void>& f)
             {
+                Y_UNUSED(f);
                 if (sync->Cancelled) {
                     return;
                 }

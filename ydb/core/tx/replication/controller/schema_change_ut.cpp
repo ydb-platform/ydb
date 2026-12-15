@@ -6543,6 +6543,36 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, proposedTxId);
         runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
+
+    Y_UNIT_TEST(ShouldShareWriteTxWithLaggingWorkerWhenEveryTargetHasHeartbeat) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        auto& runtime = env.GetRuntime();
+        const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
+        const auto lagging = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, index);
+        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(base.ReplicationId(), base.TargetId()));
+        DescribeReplication(env, info);
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        SendHeartbeat(env, info.ControllerId, index, TRowVersion(20000, 0));
+        SendHeartbeat(env, info.ControllerId, base, TRowVersion(20000, 0));
+        DescribeReplication(env, info);
+        const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // when
+        SendHeartbeat(env, info.ControllerId, lagging, TRowVersion(20000, 0));
+
+        // then
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto& writes = commit->Get()->Record.GetTransaction().GetCommitWrites();
+        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), scanTxId);
+        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), laggingTxId);
+        UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), 2);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
 }
 
 Y_UNIT_TEST_SUITE(IndexBuild) {

@@ -78,7 +78,7 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
     }
 
     const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
-    const bool mayBeProposed = earliest && !WorkersByHeartbeat.empty()
+    const bool mayBeProposed = RestartedBeforeFirstCommit && earliest && !WorkersByHeartbeat.empty()
         && WorkersByHeartbeat.begin()->first >= earliest->Version;
     return !mayBeProposed || AnyOf(targets, [&](const auto* target) {
         return AllOf(target->GetWorkers(), [&](ui64 workerId) {
@@ -252,6 +252,7 @@ public:
         }
 
         Self->CommittingTxId = nextWriteTx->WriteTxId;
+        Self->RestartedBeforeFirstCommit = false;
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
         return true;

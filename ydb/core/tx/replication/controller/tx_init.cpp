@@ -6,6 +6,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/split.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -306,6 +307,10 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        Self->RestartedBeforeFirstCommit = !assignedTxIds.empty()
+            && AllOf(Self->CommittedVersions, [](const auto& item) {
+                return item.second == TRowVersion::Min();
+            });
         Self->GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, Self->AllocatedTxIds, std::move(assignedTxIds));
         return true;
     }

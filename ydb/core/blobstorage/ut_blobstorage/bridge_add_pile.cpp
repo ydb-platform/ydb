@@ -7,9 +7,11 @@
 
 #if !defined(KIKIMR_DISABLE_S3_OPS) && !defined(_win_)
 #include <ydb/core/blob_depot/events.h>
+#include <ydb/core/blob_depot/types.h>
 #include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/wrappers/fake_storage.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/library/yaml_config/yaml_config_parser.h>
 #endif
 
@@ -56,9 +58,13 @@ backup:
         return pile;
     }
 
-    void AddBackupPileToConfig(TEnvironmentSetup& env, const TString& bucket) {
+    void AddBackupPileToConfig(TEnvironmentSetup& env, const TString& bucket, const TString& prefix = {}) {
         auto add = [&](YAML::Node& config) {
-            config["bridge_config"]["piles"].push_back(MakeBackupPile("pile_3", bucket));
+            auto pile = MakeBackupPile("pile_3", bucket);
+            if (prefix) {
+                pile["backup"]["s3"]["settings"]["object_key_pattern"] = prefix;
+            }
+            config["bridge_config"]["piles"].push_back(pile);
             AddPileHosts(config, "pile_3", FirstThirdPileNodeId, LastThirdPileNodeId);
         };
         WaitUntil(env, [&] {
@@ -519,10 +525,10 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
         readRecoveredBlob(regularNode, regularMember, GetNodeGroupGeneration(env, regularMember, regularNode));
     }
 
-    Y_UNIT_TEST(BackupPilePreflightChecksDedicatedStorageBeforeAddingAnyGroups) {
+    TEnvironmentSetup::TSettings MakeBackupPreflightSettings(bool enableCooling) {
         TFeatureFlags flags;
-        flags.SetEnableBlobDepotDataCooling(false);
-        TEnvironmentSetup env({
+        flags.SetEnableBlobDepotDataCooling(enableCooling);
+        return {
             .NodeCount = 24,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
             .LocationGenerator = GetBridgedLocation,
@@ -532,7 +538,27 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
             .NumPiles = 2,
             .AutomaticBootstrap = true,
             .InitialConfiguredNodeCount = 16,
-        });
+        };
+    }
+
+    Y_UNIT_TEST_TWIN(BackupPilePreflightChecksPhysicalKeyLength, tooLong) {
+        TEnvironmentSetup env(MakeBackupPreflightSettings(true));
+        // The third pile has index 2. Allow for the longest group ID, incarnation and locator.
+        const NBlobDepot::TS3Locator locator{.Generation = Max<ui32>(), .KeyId = Max<ui64>()};
+        const auto key = locator.MakeObjectName("bridge/4294967295/2/ffffffff-ffffffff-ffffffff-ffffffff");
+        const size_t maxPrefix = 1024 - key.size() - 1;
+        AddBackupPileToConfig(env, "backup-key-length", TString(maxPrefix + tooLong, 'p'));
+        env.Sim(TDuration::Seconds(10));
+
+        // At the limit the preflight proceeds to the next check, for the missing storage pool.
+        ExpectError(AddPile(env, "pile_3"), tooLong
+            ? "must fit in 1024 bytes"
+            : "requires dedicated infrastructure pool backup-local");
+        UNIT_ASSERT_EQUAL(GetPileState(env, 2), NKikimrBridge::TClusterState::INACTIVE);
+    }
+
+    Y_UNIT_TEST(BackupPilePreflightChecksDedicatedStorageBeforeAddingAnyGroups) {
+        TEnvironmentSetup env(MakeBackupPreflightSettings(false));
         AddBackupPileToConfig(env, "backup-preflight");
         env.Sim(TDuration::Seconds(10));
 

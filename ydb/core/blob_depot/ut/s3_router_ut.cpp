@@ -111,8 +111,8 @@ public:
     }
 };
 
-void SetStallingEndpoint(NKikimrSchemeOp::TS3Settings& settings, ui16 port) {
-    settings.SetEndpoint(TStringBuilder() << "127.0.0.1:" << port);
+void SetStallingEndpoint(NKikimrSchemeOp::TS3Settings& settings, const TString& endpoint) {
+    settings.SetEndpoint(endpoint);
     settings.SetScheme(NKikimrSchemeOp::TS3Settings::HTTP);
     settings.SetBucket("test-bucket");
     settings.SetAccessKey("access-key");
@@ -126,7 +126,7 @@ void SetStallingEndpoint(NKikimrSchemeOp::TS3Settings& settings, ui16 port) {
 class TStallingS3Server {
     TInetStreamSocket Listener;
     ui16 Port = 0;
-    const TString Body;
+    const TString Response;
     const TDuration HoldDuration;
     std::atomic<size_t> RequestsReceived{0};
     std::atomic<bool> Stopped{false};
@@ -137,7 +137,18 @@ class TStallingS3Server {
 
 public:
     TStallingS3Server(size_t bodySize, TDuration holdDuration)
-        : Body(bodySize, 'x')
+        : TStallingS3Server(TStringBuilder()
+            << "HTTP/1.1 206 Partial Content\r\n"
+            << "Content-Type: application/octet-stream\r\n"
+            << "Content-Range: bytes 0-" << bodySize - 1 << '/' << bodySize << "\r\n"
+            << "Content-Length: " << bodySize << "\r\n"
+            << "Connection: close\r\n"
+            << "\r\n"
+            << TString(bodySize, 'x'), holdDuration)
+    {}
+
+    TStallingS3Server(TString response, TDuration holdDuration)
+        : Response(std::move(response))
         , HoldDuration(holdDuration)
     {
         SetSockOpt(Listener, SOL_SOCKET, SO_REUSEADDR, 1);
@@ -222,15 +233,7 @@ private:
             Sleep(TDuration::MilliSeconds(50));
         }
 
-        TString response = TStringBuilder()
-            << "HTTP/1.1 206 Partial Content\r\n"
-            << "Content-Type: application/octet-stream\r\n"
-            << "Content-Range: bytes 0-" << Body.size() - 1 << '/' << Body.size() << "\r\n"
-            << "Content-Length: " << Body.size() << "\r\n"
-            << "Connection: close\r\n"
-            << "\r\n"
-            << Body;
-        TStringBuf data = response;
+        TStringBuf data = Response;
         while (!data.empty()) {
             const ssize_t sent = socket.Send(data.data(), data.size());
             if (sent <= 0) {
@@ -294,6 +297,7 @@ struct TGetResult : TThrRefBase {
     std::atomic<bool> Ok{false};
     TMutex Mutex;
     TString Error;
+    int ResponseCode = 0;
 };
 
 class TGetCollector : public TActor<TGetCollector> {
@@ -316,6 +320,7 @@ public:
         if (!ev->Get()->IsSuccess()) {
             TGuard<TMutex> g(Result->Mutex);
             Result->Error = ev->Get()->GetError().GetMessage().c_str();
+            Result->ResponseCode = static_cast<int>(ev->Get()->GetError().GetResponseCode());
         }
         Result->Done.store(true);
     }
@@ -335,11 +340,12 @@ void WaitReal(TTestActorRuntime& runtime, TCondition condition, TDuration timeou
 TActorId MakeStallingRouter(TTestActorRuntime& runtime, TStallingS3Server& server, ui16 balancerPort = 0) {
     NKikimrBlobDepot::TS3BackendSettings settings;
     auto* s3 = settings.MutableSettings();
-    SetStallingEndpoint(*s3, server.GetPort());
     s3->SetExecutorThreadsCount(1);
     if (balancerPort) {
-        s3->SetEndpoint("s3.example.com");
+        SetStallingEndpoint(*s3, "s3.example.com");
         settings.SetBalancerHost(TStringBuilder() << "127.0.0.1:" << balancerPort << '/');
+    } else {
+        SetStallingEndpoint(*s3, TStringBuilder() << "127.0.0.1:" << server.GetPort());
     }
     settings.MutableAsyncMode()->SetUploadPutsInFlight(1);
     return runtime.Register(CreateBlobDepotS3Router(std::move(settings), 12345));
@@ -487,32 +493,45 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
     }
 
     Y_UNIT_TEST(FiveXxTriggersRefresh) {
+        // Use a non-retryable 5xx so the SDK returns the error to the router's reply adapter.
+        TStallingS3Server failing("HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            TDuration::Zero());
+        TStallingS3Server healthy(4, TDuration::Zero());
         TTestActorRuntime runtime;
         runtime.SetUseRealInterconnect();
         runtime.Initialize(TAppPrepare().Unwrap());
 
         const ui16 balancerPort = PickFreePort();
-
-        RegisterBalancer(runtime, balancerPort, new TFakeBalancer({}, "endpoint-A.example.com"));
+        auto* balancer = new TFakeBalancer({}, TStringBuilder() << "127.0.0.1:" << failing.GetPort());
+        RegisterBalancer(runtime, balancerPort, balancer);
 
         NKikimrBlobDepot::TS3BackendSettings settings;
-        settings.MutableSettings()->SetEndpoint("initial-endpoint.example.com");
-        settings.MutableSettings()->SetBucket("test-bucket");
+        SetStallingEndpoint(*settings.MutableSettings(), "s3.example.com");
         settings.SetBalancerHost(TStringBuilder() << "127.0.0.1:" << balancerPort << '/');
         settings.SetBalancerRefreshSecMin(60);
         settings.SetBalancerRefreshSecMax(60);
 
-        TActorId routerId = runtime.Register(CreateBlobDepotS3Router(std::move(settings), 12345));
+        const auto endpoint = std::make_shared<TS3BalancerEndpoint>();
+        const auto started = runtime.GetCurrentMonotonicTime();
+        const auto router = runtime.Register(CreateBlobDepotS3Router(std::move(settings), 12345, endpoint));
+        WaitReal(runtime, [&] { return endpoint->Get().second == failing.GetPort(); });
+        balancer->SetHostname(TStringBuilder() << "127.0.0.1:" << healthy.GetPort());
 
-        // Simulate a 5xx hint that an external code path would normally raise from
-        // the IReplyAdapter when an S3 response carries HTTP 500-599. We use the
-        // same private event type the adapter sends. Since the enum value is
-        // private to the router, we just exercise the public Send-to-self mechanism
-        // by pinging the router with Poison after a short pause; the goal here is
-        // to make sure the router does not crash on out-of-band events.
-        runtime.SimulateSleep(TDuration::Seconds(2));
-        runtime.Send(new IEventHandle(routerId, runtime.AllocateEdgeActor(),
-            new TEvents::TEvPoison()), 0, true);
+        const auto get = [&] {
+            auto result = MakeIntrusive<TGetResult>();
+            const auto collector = runtime.Register(new TGetCollector(result));
+            SendRouterGet(runtime, router, collector, "value", TDuration::Seconds(10));
+            WaitReal(runtime, [&] { return result->Done.load(); });
+            return result;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(get()->ResponseCode, 501);
+        WaitReal(runtime, [&] { return endpoint->Get().second == healthy.GetPort(); });
+        UNIT_ASSERT(runtime.GetCurrentMonotonicTime() - started < TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL(balancer->GetReplies(), 2);
+
+        const auto retry = get();
+        UNIT_ASSERT_C(retry->Ok.load(), retry->Error);
+        UNIT_ASSERT_VALUES_EQUAL(healthy.GetRequestsReceived(), 1);
     }
 
     Y_UNIT_TEST(RejectedRequestGetsErrorResponse) {

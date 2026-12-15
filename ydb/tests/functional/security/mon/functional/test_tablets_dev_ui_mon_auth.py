@@ -354,7 +354,7 @@ def _hive_pages(node_id, tablet_id, domain_ss, domain_path):
         (f'page=DrainNode&node={node_id}&wait=0', 200),
         (f'page=TabletAvailability&node={node_id}&resettype=Dummy', 200),
         ('page=Rebalance', 200),
-        ('page=RebalanceFromScratch', 200),
+        ('page=RebalanceFromScratch', 400),  # missing tenant name confirmation
         ('page=StorageRebalance', 200),
         ('page=ReassignTablet&tablet=all&wait=0', 200),
         (f'page=MoveTablet&tablet={tablet_id}&node={node_id}', 200),

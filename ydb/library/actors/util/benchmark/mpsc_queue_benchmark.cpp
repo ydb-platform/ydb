@@ -245,14 +245,14 @@ void BM_TLockFreeQueue(benchmark::State& state)
     RunMpsc<TLockFreeQueueAdapter>(state);
 }
 
-void MpscArguments(benchmark::Benchmark* benchmark)
+void MpscArguments(benchmark::internal::Benchmark* benchmark)
 {
     for (int producers : {1, 4, 16}) {
         benchmark->Args({producers, ItemsPerProducer});
     }
 }
 
-void PooledFunnelQueueArguments(benchmark::Benchmark* benchmark)
+void PooledFunnelQueueArguments(benchmark::internal::Benchmark* benchmark)
 {
     // The freelist in TPooledFunnelQueue is subject to ABA when multiple
     // producers take entries while the consumer returns entries to the pool.

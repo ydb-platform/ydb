@@ -3,6 +3,7 @@
  * changes only the host list. The second request can move another disk.
  * A lost root stops issuing requests. Its last writes and replies can drain. */
 #define AB 3
+#define AC 5
 #define BC 6
 #define CD 12
 #define DE 24
@@ -96,10 +97,11 @@ inline io(r, d) {
             r.replies = r.replies | BIT(d)
         :: r.phase == ACCEPT && installed[d] == PARENT(r.value) &&
 #ifndef STALE_WRITE
-           promise[d] == r.number ->
+           promise[d] <= r.number ->
 #else
            true ->
 #endif
+            promise[d] = r.number;
             accepted[d] = r.value;
             acceptedBallot[d] = r.number;
             r.votes = r.votes | BIT(d);
@@ -167,7 +169,9 @@ inline advance_old() {
     :: old.phase == PREPARE ->
         if
         :: !old.value -> send_phase(old, ACCEPT, first, AB)
-        :: first == MOVE -> send_phase(old, ACCEPT, MOVE_TWICE, BC)
+        :: !old.value -> send_phase(old, ACCEPT, first, AC)
+        :: !old.value -> send_phase(old, ACCEPT, first, BC)
+        :: old.value == MOVE -> send_phase(old, ACCEPT, MOVE_TWICE, BC)
         :: else -> send_phase(old, ACCEPT, EXPAND_MOVE, BC)
         fi
     :: old.phase == ACCEPT ->

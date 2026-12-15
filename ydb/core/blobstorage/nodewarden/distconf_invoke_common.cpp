@@ -714,7 +714,42 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
-        if (!Self->UsesConfigBallot(*Self->StorageConfig) && (Self->IsBridged() || Self->SelfManagementEnabled) && Self->StorageConfig->GetGeneration()
+        const bool voting = Self->UsesConfigBallot(*Self->StorageConfig);
+        if (voting && !RecoveryProposition) {
+            // Once accepted, a transfer may need this disk to commit. Check the spare
+            // before asking the source group to vote. The read itself is not a vote.
+            const auto source = GetConfigVoters(*Self->StorageConfig);
+            const auto target = GetConfigVoters(*config);
+            TEvScatter check;
+            for (const auto& disk : target.GetDisks()) {
+                if (std::ranges::none_of(source.GetDisks(), [&](const auto& old) { return SameConfigVoter(disk, old); })) {
+                    if (check.HasVotingLayout()) {
+                        throw TExError() << "Cannot add more than one configuration voter at a time";
+                    }
+                    *check.MutableVotingLayout()->AddDisks() = disk;
+                }
+            }
+            if (check.HasVotingLayout()) {
+                check.MutableCollectConfigs()->SetMetadataOnly(true);
+                const auto& disk = check.GetVotingLayout().GetDisks(0);
+                const TStorageConfigMeta base(*Self->StorageConfig);
+                auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
+                return IssueScatterTask(std::move(check), [this, disk, base, config = *config, mindPrev,
+                        savedBase = std::move(savedBase), fromBootstrap](TEvGather* res) mutable {
+                    if (base != TStorageConfigMeta(*Self->StorageConfig) || !Self->HasPreparedBallot()) {
+                        throw TExRace() << "Configuration changed while checking the new voter";
+                    }
+                    for (const auto& group : res->GetCollectConfigs().GetCommittedConfigs()) {
+                        if (TStorageConfigMeta(group.GetConfig()) == base && std::ranges::any_of(group.GetDisks(),
+                                [&](const auto& candidate) { return candidate.HasGuid() && SameConfigVoter(candidate, disk); })) {
+                            return StartPropositionImpl(&config, mindPrev, savedBase ? &*savedBase : nullptr, fromBootstrap);
+                        }
+                    }
+                    throw TExNoQuorum() << "New voter must first persist the current configuration as a spare";
+                });
+            }
+        }
+        if (!voting && (Self->IsBridged() || Self->SelfManagementEnabled) && Self->StorageConfig->GetGeneration()
             && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
             const TStorageConfigMeta base(*Self->StorageConfig);
             auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
@@ -743,11 +778,12 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
         YieldToQueuedFailover();
-        auto connected = Self->GetConnectedNodes();
         const bool voting = Self->UsesConfigBallot(*Self->StorageConfig);
-        if (!(voting && RecoveryProposition) && !HasNodeQuorum(*config, connected, TBridgePileId(), *Self->Cfg, nullptr, !voting)) {
-            // we won't be able to have quorum for this configuration if we start proposing now
-            throw TExNoQuorum() << "No quorum to start propose/commit configuration";
+        if (!voting || !RecoveryProposition) {
+            auto connected = Self->GetConnectedNodes();
+            if (!HasNodeQuorum(*config, connected, TBridgePileId(), *Self->Cfg, nullptr, !voting)) {
+                throw TExNoQuorum() << "No quorum to start propose/commit configuration";
+            }
         }
 
         if (const auto until = RetirePileLeases(*config); TActivationContext::Monotonic() < until) {

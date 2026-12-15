@@ -268,7 +268,6 @@ namespace NKikimr::NStorage {
 
             // there can be cases when config has been edited manually and has greater version than provided by the leader
             const bool advancesLocal = !LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() < config.GetGeneration();
-            const auto previous = LocalCommittedStorageConfig;
             LocalCommittedStorageConfig = CommittedStorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
 
             std::vector<TString> drives;
@@ -295,7 +294,7 @@ namespace NKikimr::NStorage {
                 drives.push_back(path);
             });
             if (!drives.empty()) {
-                PersistConfig({}, drives, previous.get());
+                PersistConfig({}, drives); // persist committed storage config
             }
             if (advancesLocal) {
                 PendingAcceptParents.clear();

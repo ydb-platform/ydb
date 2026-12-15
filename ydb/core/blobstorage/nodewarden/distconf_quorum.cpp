@@ -69,27 +69,26 @@ namespace NKikimr::NStorage {
         return result;
     }
 
-    bool CanInitializeConfigReplica(const NKikimrBlobStorage::TPDiskMetadataRecord& record, ui32 nodeId, const TString& path) {
-        const auto& config = record.GetCommittedStorageConfig();
-        if (!IsVotingConfig(config) || HasConfigBallot(record) || !TDistributedConfigKeeper::CheckFingerprint(config)) {
-            return false;
-        }
-        const auto voters = GetConfigVoters(config);
-        return voters.DisksSize() && std::ranges::none_of(voters.GetDisks(), [&](const auto& disk) {
-            return disk.GetNodeId().GetNodeId() == nodeId && disk.GetPath() == path;
-        });
+    bool SameConfigVoter(const TConfigVoter& lhs, const TConfigVoter& rhs) {
+        return lhs.GetGuid() == rhs.GetGuid() && lhs.GetPath() == rhs.GetPath()
+            && TNodeIdentifier(lhs.GetNodeId()) == TNodeIdentifier(rhs.GetNodeId());
     }
 
-    bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks) {
+    bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks,
+            IOutputStream *out) {
         const size_t count = std::ranges::count_if(voters.GetDisks(), [&](const auto& voter) {
             return std::ranges::find(disks, TSuccessfulDisk{voter.GetNodeId(), voter.GetPath(), voter.GetGuid()}) != disks.end();
         });
-        return 2 * count > voters.DisksSize();
+        const bool majority = 2 * count > voters.DisksSize();
+        if (!majority && out) {
+            *out << " voters:no-quorum:" << count << '/' << voters.DisksSize();
+        }
+        return majority;
     }
 
     bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> disks,
             const TNodeWardenConfig& nwConfig, IOutputStream *out) {
-        return HasVoterMajority(GetConfigVoters(config), disks)
+        return HasVoterMajority(GetConfigVoters(config), disks, out)
             && HasStorageQuorum(config, disks, TBridgePileId(), nwConfig, false, out, "commit").value_or(false);
     }
 
@@ -105,7 +104,7 @@ namespace NKikimr::NStorage {
                     disks.emplace_back(node, voter.GetPath(), voter.GetGuid());
                 }
             }
-            return HasVoterMajority(voters, disks) && (allowConfigQuorum ||
+            return HasVoterMajority(voters, disks, out) && (allowConfigQuorum ||
                 HasStorageQuorum(config, disks, singleBridgePileId, nwConfig, false, out, "target").value_or(false));
         }
         if (allowConfigQuorum) {
@@ -409,7 +408,7 @@ namespace NKikimr::NStorage {
                 singleBridgePileId, nwConfig, false, out, "prev").value_or(true));
     }
 
-    bool HasSameConfigVoters(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs) {
+    bool HasSameConfiguredDrives(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs) {
         const auto voters = [](const auto& config) {
             std::vector<std::tuple<TNodeIdentifier, TString, TString>> result;
             EnumerateConfigDrives(config, 0, [&](const auto& node, const auto& drive) {
@@ -446,10 +445,7 @@ namespace NKikimr::NStorage {
             const auto eligible = GetConfigVoters(installed);
             const size_t before = promises.size();
             for (const auto& disk : group.GetDisks()) {
-                const auto matches = [&](const auto& voter) {
-                    return TNodeIdentifier(disk.GetNodeId()) == TNodeIdentifier(voter.GetNodeId())
-                        && disk.GetPath() == voter.GetPath() && disk.GetGuid() == voter.GetGuid();
-                };
+                const auto matches = [&](const auto& voter) { return SameConfigVoter(disk, voter); };
                 if (disk.HasGuid() && std::ranges::any_of(eligible.GetDisks(), matches)
                         && (std::ranges::any_of(initial.GetDisks(), matches)
                         || std::ranges::any_of(VotingLayout.GetDisks(), matches))

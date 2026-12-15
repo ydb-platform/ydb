@@ -62,9 +62,6 @@ namespace NKikimr::NStorage {
             ++task.AsyncOperationsPending;
             auto request = std::make_unique<TEvNodeWardenWriteMetadata>(path, ballot, config, commit);
             request->Vote->ExpectedGuid = disk.GetGuid();
-            if (commit && TStorageConfigMeta(proposed->GetPrevConfig()) == TStorageConfigMeta(*LocalCommittedStorageConfig)) {
-                request->Vote->NewVoterBase = LocalCommittedStorageConfig;
-            }
             request->Vote->VotingCluster.emplace(LocalCommittedStorageConfig->GetSelfAssemblyUUID());
             Send(warden, request.release(), 0, cookie);
         }

@@ -205,7 +205,7 @@ namespace NKikimr::NStorage {
             if (!current.GetGeneration()) {
                 return "Enable configuration voting after bootstrapping the cluster";
             }
-            if (!IsVotingConfig(current) && !HasSameConfigVoters(current, proposed)) {
+            if (!IsVotingConfig(current) && !HasSameConfiguredDrives(current, proposed)) {
                 return "Enable configuration voting separately from changing the disk list";
             }
             if (!GetConfigVoters(proposed).DisksSize()) {

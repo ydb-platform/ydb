@@ -601,7 +601,9 @@ namespace NKikimr::NStorage {
         RootProbe->SessionId = sessionId;
         auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
         if (HasStaticGroupConfig()) {
-            request->Record.MutableQueryConfig()->SetRequireFresh(true);
+            // Only discover a newer root here. A fresh query would wait for disk
+            // votes and could outlive every probe. Binding delivers the actual checkpoint.
+            request->Record.MutableQueryConfig();
         } else {
             request->Record.MutableQueryWorkingRoot();
         }
@@ -630,7 +632,7 @@ namespace NKikimr::NStorage {
         const auto it = AllNodeIds.find(nodeId);
         const auto& query = record.GetQueryConfig();
         const auto& other = query.GetConfig();
-        const bool newer = UsesConfigBallot(*StorageConfig) && ConfigRecoveryRequired && query.GetFresh()
+        const bool newer = UsesConfigBallot(*StorageConfig) && ConfigRecoveryRequired && query.HasConfig()
             && other.GetGeneration() > StorageConfig->GetGeneration() && UsesConfigBallot(other)
             && other.GetClusterUUID() == StorageConfig->GetClusterUUID()
             && other.GetSelfAssemblyUUID() == StorageConfig->GetSelfAssemblyUUID();

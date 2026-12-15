@@ -26,11 +26,16 @@ namespace NKikimr::NStorage {
         if (!std::exchange(QuorumValid, true)) {
             // recalculate global and local pile quorums
             Y_ABORT_UNLESS(StorageConfig);
-            GlobalQuorum = HasConnectedNodeQuorum(*StorageConfig);
+            if (UsesConfigBallot(*StorageConfig)) {
+                GlobalQuorum = HasConnectedNodeQuorum(*StorageConfig);
+                ConnectedUnsyncedPiles.clear();
+                return;
+            }
+            auto connected = GetConnectedNodes();
+            GlobalQuorum = HasNodeQuorum(*StorageConfig, connected, TBridgePileId(), *Cfg, nullptr, true);
 
             // recalculate unsynced piles' quorum too
             if (BridgeInfo) {
-                auto connected = GetConnectedNodes();
                 ConnectedUnsyncedPiles.clear();
                 for (const auto& pile : BridgeInfo->Piles) {
                     if (pile.State == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1 && HasNodeQuorum(*StorageConfig,
@@ -211,7 +216,6 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::StopRootActivities(const TString& reason) {
-        AbortRootProbe();
         PreparedBallot.reset();
         ConfigPropagationRetryScheduled = false;
         ConfigRecoveryScheduled = false;
@@ -298,15 +302,17 @@ namespace NKikimr::NStorage {
 
     bool TDistributedConfigKeeper::HasConnectedNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config,
             TBridgePileId pileId) const {
-        std::vector<TNodeIdentifier> connected = GetConnectedNodes();
-        if (UsesConfigBallot(config) && VotingLayout.GetGeneration() > config.GetGeneration()) {
+        if (UsesConfigBallot(config) && VotingLayout.GetGeneration() >= config.GetGeneration()) {
             const size_t connectedVoters = std::ranges::count_if(VotingLayout.GetDisks(), [&](const auto& disk) {
                 return AllBoundNodes.contains(TNodeIdentifier(disk.GetNodeId()));
             });
-            if (connectedVoters * 2 > VotingLayout.DisksSize()) {
-                return true;
+            const bool majority = connectedVoters * 2 > VotingLayout.DisksSize();
+            if (majority || VotingLayout.GetGeneration() == config.GetGeneration()) {
+                return majority;
             }
+            // A transfer may still need the old voters to finish.
         }
+        auto connected = GetConnectedNodes();
         return HasNodeQuorum(config, connected, pileId, *Cfg, nullptr, true);
     }
 
@@ -988,7 +994,7 @@ namespace NKikimr::NStorage {
             }
             return proposition.Committing
                 ? HasCommitQuorum(proposition.StorageConfig, successfulDisks, *Cfg, &err)
-                : HasVoterMajority(GetConfigVoters(*proposition.Base), successfulDisks);
+                : HasVoterMajority(GetConfigVoters(*proposition.Base), successfulDisks, &err);
         };
         if (!IsPropositionCurrent(proposition) || (proposition.Ballot && (!Scepter || Binding
                 || TStorageConfigMeta(*StorageConfig) != TStorageConfigMeta(*proposition.RootConfigAtStart)))) {
@@ -1031,11 +1037,7 @@ namespace NKikimr::NStorage {
             ApplyCommittedStorageConfig(proposition.StorageConfig);
             if (proposition.Ballot && UsesConfigBallot(proposition.StorageConfig)
                     && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()
-                    && std::ranges::equal(GetConfigVoters(*proposition.Base).GetDisks(), VotingLayout.GetDisks(),
-                        [](const auto& a, const auto& b) {
-                            return a.GetGuid() == b.GetGuid() && a.GetPath() == b.GetPath()
-                                && TNodeIdentifier(a.GetNodeId()) == TNodeIdentifier(b.GetNodeId());
-                        })) {
+                    && std::ranges::equal(GetConfigVoters(*proposition.Base).GetDisks(), VotingLayout.GetDisks(), SameConfigVoter)) {
                 PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig)});
             }
 
@@ -1233,7 +1235,19 @@ namespace NKikimr::NStorage {
                 break;
 
             case TEvScatter::kCollectConfigs: {
-                task.ConfigReaderActor = ReadConfig(GetDrives(*StorageConfig), cookie);
+                auto drives = GetDrives(*StorageConfig);
+                if (task.Request.HasVotingLayout()) {
+                    const auto& targets = task.Request.GetVotingLayout().GetDisks();
+                    std::erase_if(drives, [&](const auto& path) {
+                        return std::ranges::none_of(targets, [&](const auto& disk) {
+                            return SelfNode == TNodeIdentifier(disk.GetNodeId()) && path == disk.GetPath();
+                        });
+                    });
+                    if (drives.empty()) {
+                        break;
+                    }
+                }
+                task.ConfigReaderActor = ReadConfig(std::move(drives), cookie);
                 ++task.AsyncOperationsPending;
                 break;
             }

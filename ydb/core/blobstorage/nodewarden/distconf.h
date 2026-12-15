@@ -78,7 +78,9 @@ namespace NKikimr::NStorage {
             && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
-    bool CanInitializeConfigReplica(const NKikimrBlobStorage::TPDiskMetadataRecord& record, ui32 nodeId, const TString& path);
+    // The staged record may only be written after the root confirms this exact checkpoint as fresh.
+    bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path);
     bool CanPersistVotingConfig(const NKikimrBlobStorage::TPDiskMetadataRecord& current,
         const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool checkpoint);
 
@@ -419,7 +421,6 @@ namespace NKikimr::NStorage {
             ui64 Cookie = 0;
             bool Retrying = false;
             bool MayConfirmAccept = false;
-            std::optional<ui64> NewVoterGuid = {};
 
             bool CanBeReplacedBy(const TPersistQueueItem& next) const;
         };
@@ -630,8 +631,7 @@ namespace NKikimr::NStorage {
         TActorId ReadConfig(std::vector<TString> paths, ui64 cookie = 0);
         void WriteConfig(std::unique_ptr<TEvNodeWardenWriteMetadata> request, ui64 cookie);
         void StartPersistWrite(const TString& path);
-        ui64 PersistConfig(TPersistCallback callback, const std::vector<TString>& drives,
-            const NKikimrBlobStorage::TStorageConfig* previous = nullptr);
+        ui64 PersistConfig(TPersistCallback callback, const std::vector<TString>& drives);
         void CancelPersistConfig(ui64 cookie);
         void Handle(TEvPrivate::TEvStorageConfigStored::TPtr ev);
         void HandleRetryPersistConfig();

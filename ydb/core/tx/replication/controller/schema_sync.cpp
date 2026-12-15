@@ -128,7 +128,7 @@ bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& mark
     return !IsIn(listed, consumer) && publicName != marked && IsIn(listed, publicName);
 }
 
-bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
+bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicated>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;
     }
@@ -167,18 +167,30 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
             item.SetIssue(object.Issue);
         }
     }
-    for (const auto& path : NotReplicated) {
+    auto add = [&](const TString& path, const TString& reason) {
         out.AddNotReplicated(path);
+        auto& details = *out.AddNotReplicatedDetails();
+        details.SetPath(path);
+        details.SetReason(reason);
+    };
+    for (const auto& entry : NotReplicated) {
+        add(entry.Path, entry.Reason);
     }
     for (const auto& [_, object] : Objects) {
-        for (const auto& name : object.NotReplicatedIndexes) {
-            out.AddNotReplicated(TStringBuilder() << object.SrcPath << "/" << name);
+        for (const auto& index : object.NotReplicatedIndexes) {
+            add(TStringBuilder() << object.SrcPath << "/" << index.Path, index.Reason);
         }
     }
 }
 
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object) {
     using Schema = TControllerSchema;
+    TVector<TString> names;
+    TVector<TString> reasons; // aligned with names
+    for (const auto& index : object.NotReplicatedIndexes) {
+        names.push_back(index.Path);
+        reasons.push_back(index.Reason);
+    }
     db.Table<Schema::SchemaObjects>().Key(rid, object.Id).Update(
         NIceDb::TUpdate<Schema::SchemaObjects::SrcPath>(object.SrcPath),
         NIceDb::TUpdate<Schema::SchemaObjects::DstPath>(object.DstPath),
@@ -187,7 +199,8 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(object.TargetId),
         NIceDb::TUpdate<Schema::SchemaObjects::MissingCount>(object.MissingCount),
         NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue),
-        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", object.NotReplicatedIndexes)),
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", names)),
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedReasons>(JoinSeq("\n", reasons)),
         NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
         NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount),
         NIceDb::TUpdate<Schema::SchemaObjects::RetryAfter>(object.RetryAfter.MicroSeconds()),

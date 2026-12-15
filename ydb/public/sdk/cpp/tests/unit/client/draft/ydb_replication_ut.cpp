@@ -185,6 +185,9 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         object.set_kind(TObject::KIND_TOPIC);
         sync.add_objects()->set_state(TObject::STATE_DROPPING);
         sync.add_not_replicated("/src/a/by_vector");
+        auto& details = *sync.add_not_replicated_details();
+        details.set_path("/src/a/by_vector");
+        details.set_reason("unsupported");
 
         const TDescription desc(proto);
         const auto& schemaSync = desc.GetSchemaSync();
@@ -205,5 +208,8 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT(schemaSync->Objects[1].Kind == TDescription::TSchemaSyncObject::EKind::Unspecified);
         UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicated.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicated[0], "/src/a/by_vector");
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedDetails.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedDetails[0].Path, "/src/a/by_vector");
+        UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedDetails[0].Reason, "unsupported");
     }
 } // Y_UNIT_TEST_SUITE(ReplicationDescription)

@@ -496,6 +496,14 @@ public:
         return count;
     }
 
+    ui32 SchemaObjectRows() {
+        const auto rows = LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        return rows.ListSize();
+    }
+
     ui64 GetReplicationId() {
         const auto result = LocalQuery(R"((
             (let range '('('Id (Null) (Void))))

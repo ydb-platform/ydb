@@ -193,4 +193,18 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         UNIT_ASSERT_C(out.Contains("Pending"), out);
         UNIT_ASSERT_C(out.Contains("Not replicated:\n  app/b/by_vector"), out);
     }
+
+    Y_UNIT_TEST(SchemaSyncNotReplicatedReasons) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto& sync = *proto.mutable_schema_sync();
+        for (const auto& [path, reason] : {std::pair{"/src_db/app/b/by_vector", "unsupported"}, {"/src_db/app/topic", ""}}) {
+            sync.add_not_replicated(path);
+            auto& details = *sync.add_not_replicated_details();
+            details.set_path(path);
+            details.set_reason(reason);
+        }
+
+        const auto out = PrintPretty(std::move(proto));
+        UNIT_ASSERT_C(out.Contains("Not replicated:\n  app/b/by_vector — unsupported\n  app/topic\n"), out);
+    }
 }

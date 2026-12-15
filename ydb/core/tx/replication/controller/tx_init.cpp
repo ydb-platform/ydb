@@ -151,8 +151,15 @@ class TController::TTxInit: public TTxBase {
             object.TargetId = rowset.GetValueOrDefault<Schema::SchemaObjects::TargetId>(0);
             object.MissingCount = rowset.GetValueOrDefault<Schema::SchemaObjects::MissingCount>(0);
             object.Issue = rowset.GetValue<Schema::SchemaObjects::Issue>();
+            TVector<TString> names;
             StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(TString()))
-                .Split('/').SkipEmpty().Collect(&object.NotReplicatedIndexes);
+                .Split('/').SkipEmpty().Collect(&names);
+            TVector<TString> reasons; // an older row has none
+            StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedReasons>(TString()))
+                .Split('\n').Collect(&reasons);
+            for (size_t i = 0; i < names.size(); ++i) {
+                object.NotReplicatedIndexes.push_back({names[i], i < reasons.size() ? reasons[i] : TString()});
+            }
             object.Kind = rowset.GetValueOrDefault<Schema::SchemaObjects::Kind>();
             object.PartitionCount = rowset.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>();
             object.RetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RetryAfter>());

@@ -6,6 +6,8 @@
 #include <util/charset/utf8.h>
 #include <util/generic/size_literals.h>
 
+#include <util/generic/algorithm.h>
+
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
@@ -335,6 +337,80 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
         CheckUnjoinedAtDone(env, "/Root/src/late", TObject::OBJECT_STATE_BLOCKED, reason);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
+    }
+
+    // DONE keeps a table that lacks an index on the replica, with the index and its reason; DROP erases it.
+    Y_UNIT_TEST(DoneKeepsNotReplicatedIndex) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {
+            "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));"});
+        auto checkIndex = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            const auto sync = desc.GetSchemaSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(sync.NotReplicatedDetailsSize(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedDetails(0).GetPath(), "/Root/src/t/by_async");
+            UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedDetails(0).GetReason(), "Async index replication is not enabled");
+        };
+        env.WaitFor([&] {
+            return env.Describe().GetSchemaSync().NotReplicatedDetailsSize() == 1 && env.ScanConfirmedTargets() == 1;
+        }, "index listed, scan confirmed");
+        checkIndex(env.Describe());
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                env.RebootController();
+            }
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(desc.GetState().HasDone(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            const auto object = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_ACTIVE);
+            UNIT_ASSERT_C(object.has_value(), desc.ShortDebugString());
+            UNIT_ASSERT(!object->HasTargetId());
+            checkIndex(desc);
+        }
+
+        // DROP erases the kept row with the replication.
+        UNIT_ASSERT_VALUES_EQUAL(env.SchemaObjectRows(), 1);
+        env.Exec(env.Destination, TStringBuilder() << "DROP ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath << "`;");
+        env.WaitFor([&] { return !DstExists(env, TSchemaSyncEnv::ReplicationPath); }, "replication dropped");
+    }
+
+    // DONE keeps the last walk's topic that is not followed as a row with the reason.
+    Y_UNIT_TEST(DoneKeepsNotFollowedTopic) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.CreateTopic(env.Source, "/Root/src/topic");
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return AnyOf(desc.GetSchemaSync().GetNotReplicatedDetails(), [](const auto& entry) {
+                return entry.GetPath() == "/Root/src/topic" && entry.GetReason() == "Topics are not followed";
+            });
+        }, "topic listed with its reason");
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                env.RebootController();
+            }
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(desc.GetState().HasDone(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            const auto object = FindObject(env, "/Root/src/topic", TObject::OBJECT_STATE_BLOCKED);
+            UNIT_ASSERT_C(object.has_value(), desc.ShortDebugString());
+            UNIT_ASSERT(!object->HasTargetId());
+            UNIT_ASSERT_VALUES_EQUAL((int)object->GetKind(), (int)TObject::OBJECT_KIND_TOPIC);
+            UNIT_ASSERT_VALUES_EQUAL(object->GetIssue(), "Not replicated: Topics are not followed");
+        }
+
+        // DROP erases the kept row with the replication.
+        UNIT_ASSERT_VALUES_EQUAL(env.SchemaObjectRows(), 1);
+        env.Exec(env.Destination, TStringBuilder() << "DROP ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath << "`;");
+        env.WaitFor([&] { return !DstExists(env, TSchemaSyncEnv::ReplicationPath); }, "replication dropped");
     }
 
     // DONE before a round confirmed late's initial scan lists late with the reason; the confirmed t is not listed.

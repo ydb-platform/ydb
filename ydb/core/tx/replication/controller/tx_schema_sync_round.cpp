@@ -418,13 +418,13 @@ private:
         }
         row.PartitionCount = 0; // the destination's count is unknown: TryJoin follows the source one
         if (seen.DstIndexes) {
-            TVector<TString> skipped;
+            TVector<TNotReplicated> skipped;
             for (const auto& index : seen.Indexes) {
                 if (!IsIn(*seen.DstIndexes, index)) {
-                    skipped.push_back(index);
+                    skipped.push_back({index, "Index is missing on the destination table"});
                 }
             }
-            Sort(skipped);
+            SortBy(skipped, [](const auto& index) { return index.Path; });
             SetNotReplicatedIndexes(row, skipped);
         }
         row.State = ESchemaObjectState::Active;
@@ -797,10 +797,13 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
         const auto* target = object.TargetId ? replication.FindTarget(object.TargetId) : nullptr;
         const bool unscanned = target && target->GetKind() == TReplication::ETargetKind::Table
             && replication.GetConfig().GetInitialScan() && !replication.IsInitialScanDone(object.TargetId);
-        if (object.State == ESchemaObjectState::Active && (unscanned || !object.TargetId)) {
-            if (unscanned) {
+        // A table that lacks indexes on the replica is listed with them, unlinked from its target.
+        if (object.State == ESchemaObjectState::Active && (unscanned || !object.TargetId || !object.NotReplicatedIndexes.empty())) {
+            if (object.TargetId) {
                 object.TargetId = 0;
-                object.Issue = TString(notScanned);
+                if (unscanned) {
+                    object.Issue = TString(notScanned);
+                }
                 PersistSchemaObject(db, rid, object);
             }
             kept.emplace(id, std::move(object));
@@ -817,6 +820,16 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
             PersistSchemaObject(db, rid, object);
         }
         kept.emplace(id, std::move(object));
+    }
+    // The last walk's topics that are not replicated stay listed as rows with their reasons.
+    for (const auto& entry : state.NotReplicated) {
+        if (!entry.Topic || AnyOf(kept, [&](const auto& item) { return item.second.SrcPath == entry.Path; })) {
+            continue;
+        }
+        TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.Path, .State = ESchemaObjectState::Blocked,
+            .Issue = TStringBuilder() << "Not replicated: " << entry.Reason, .Kind = TReplication::ETargetKind::Topic};
+        PersistSchemaObject(db, rid, object);
+        kept.emplace(object.Id, std::move(object));
     }
     db.Table<Schema::SchemaSync>().Key(rid).Delete();
     state = {};

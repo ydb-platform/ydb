@@ -422,7 +422,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 return false;
             }
 
-            NotReplicatedIndexes.push_back(name);
+            NotReplicatedIndexes.push_back({name, type == "GlobalAsync"
+                ? TString("Async index replication is not enabled")
+                : TString(TStringBuilder() << "ADD INDEX of type " << type << " is not replicated")});
         }
 
         if (added) {
@@ -686,7 +688,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     void Success() {
         auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
-        Sort(result->NotReplicatedIndexes);
+        SortBy(result->NotReplicatedIndexes, [](const auto& index) { return index.Path; });
         Send(Parent, result.Release());
         PassAway();
     }
@@ -777,7 +779,7 @@ private:
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;
-    TVector<TString> NotReplicatedIndexes;
+    TVector<TNotReplicated> NotReplicatedIndexes;
     TActorId PipeCache;
     NKikimrSchemeOp::TModifyScheme Alter;
     static constexpr auto RetryInterval = TDuration::Seconds(10);

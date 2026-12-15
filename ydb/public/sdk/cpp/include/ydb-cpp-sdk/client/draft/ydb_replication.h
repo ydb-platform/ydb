@@ -201,6 +201,13 @@ public:
         std::vector<TSchemaSyncObject> Objects;
         // Source paths in scope that are not replicated.
         std::vector<std::string> NotReplicated;
+
+        struct TNotReplicatedPath {
+            std::string Path;
+            std::string Reason;
+        };
+        // NotReplicated with reasons; empty from an older server.
+        std::vector<TNotReplicatedPath> NotReplicatedDetails;
     };
 
     struct TItem {

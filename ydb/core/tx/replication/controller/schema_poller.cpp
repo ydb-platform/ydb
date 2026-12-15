@@ -273,7 +273,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             case NYdb::NScheme::ESchemeEntryType::Topic:
             case NYdb::NScheme::ESchemeEntryType::PqGroup: {
                 if (!Request.FollowTopics) {
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicated.push_back({src, "Topics are not followed", true});
                     break;
                 }
                 // A legacy mirror is still described: the round may adopt it, but joins nothing new.
@@ -291,7 +291,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     YDB_LOG_INFO("Topic not replicated",
                         {"path", src},
                         {"reason", MirrorError});
-                    Result->NotReplicated.push_back(src);
+                    Result->NotReplicated.push_back({src, MirrorError, true});
                     break;
                 }
                 if (!SeenObjects.insert(src).second) {
@@ -306,7 +306,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             default:
                 // A nested database (SubDomain) is not entered.
-                Result->NotReplicated.push_back(src);
+                Result->NotReplicated.push_back({src, child.Type == NYdb::NScheme::ESchemeEntryType::SubDomain
+                    ? "Nested database is not entered" : "Object kind is not replicated"});
                 break;
             }
         }
@@ -440,7 +441,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 // A known path is still checked: a topic where a table was is the table gone.
                 Ineligible.insert(req->ObjectIdx);
                 SeenObjects.erase(req->SrcPath);
-                Result->NotReplicated.push_back(req->SrcPath);
+                Result->NotReplicated.push_back({req->SrcPath, error, true});
                 return MaybeDone();
             }
             topic.Issue = error;
@@ -533,7 +534,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
-        Result->NotReplicated.push_back(failed.SrcPath);
+        Result->NotReplicated.push_back({failed.SrcPath, TStringBuilder() << "Cannot describe topic: " << failed.Error, true});
     }
 
     void Vanished(const TRequest& req) {

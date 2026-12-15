@@ -91,8 +91,13 @@ bool TTargetCdcTopic::CanDetachWithoutStream() const {
     return GetReplication()->GetState() != TReplication::EState::Removing && TBase::CanDetachWithoutStream();
 }
 
-TCdc& TTargetCdcTopic::GetCdc() { return *Cdc; }
-const TCdc& TTargetCdcTopic::GetCdc() const { return *Cdc; }
+TCdc& TTargetCdcTopic::GetCdc() {
+    return *Cdc;
+}
+
+const TCdc& TTargetCdcTopic::GetCdc() const {
+    return *Cdc;
+}
 
 bool TTargetCdcTopic::IsExpectedDstCreator(const TActorId& actor) const {
     return (HandoffActor && HandoffActor == actor) || TBase::IsExpectedDstCreator(actor);

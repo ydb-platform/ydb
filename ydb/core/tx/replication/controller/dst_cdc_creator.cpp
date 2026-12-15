@@ -161,7 +161,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
                 path == EPath::Stream ? streamPath : streamPath + "/streamImpl");
         }
         request->Record.MutableOptions()->SetShowPrivateTable(true);
-        request->Record.MutableOptions()->SetReturnPartitioningInfo(true);
+        request->Record.MutableOptions()->SetReturnPartitioningInfo(path == EPath::Topic);
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId), 0, ++RetryGeneration);
         Become(&TThis::StateDescribeCdc);
     }

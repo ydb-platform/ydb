@@ -1523,12 +1523,20 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
     }
 
-    Y_UNIT_TEST(CdcTopicSetupCopiesStorageLimit) {
+    Y_UNIT_TEST(CdcTopicSetupCopiesStorageLimitAndMetricsLevel) {
         NKikimrSchemeOp::TCreateCdcStream definition;
         NKikimrPQ::TPQTabletConfig source;
         constexpr ui64 storageLimitBytes = 8 * 1024 * 1024;
         source.MutablePartitionConfig()->SetStorageLimitBytes(storageLimitBytes);
-        TCdcCreation creation(definition, source);
+        source.SetMetricsLevel(0);
+
+        NKikimrPQ::TPQTabletConfig saved;
+        TCdcCreation creation(definition, saved);
+        TString error;
+        UNIT_ASSERT_C(creation.SetTopicSetup(source, error), error);
+        UNIT_ASSERT(saved.HasMetricsLevel());
+        UNIT_ASSERT_VALUES_EQUAL(saved.GetMetricsLevel(), 0);
+
         NKikimrScheme::TEvDescribeSchemeResult record;
         record.SetPath("/Root/Table/Feed/streamImpl");
 
@@ -1536,6 +1544,15 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         creation.FillTopicSetup(setup, record);
         const auto& config = setup.GetAlterPersQueueGroup().GetPQTabletConfig();
         UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetStorageLimitBytes(), storageLimitBytes);
+        UNIT_ASSERT(config.HasMetricsLevel());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetMetricsLevel(), 0);
+
+        source.ClearMetricsLevel();
+        UNIT_ASSERT_C(creation.SetTopicSetup(source, error), error);
+        UNIT_ASSERT(!saved.HasMetricsLevel());
+        record.MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig()->SetMetricsLevel(1);
+        creation.FillTopicSetup(setup, record);
+        UNIT_ASSERT(!setup.GetAlterPersQueueGroup().GetPQTabletConfig().HasMetricsLevel());
     }
 
     Y_UNIT_TEST(RecoverCdcAttachmentAfterConsumerAlter) {

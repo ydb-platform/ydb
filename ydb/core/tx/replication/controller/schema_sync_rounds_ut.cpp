@@ -425,6 +425,23 @@ void SetStoredDatabaseIdentity(TSchemaSyncEnv& env, const TString& identity) {
     ))", env.GetReplicationId(), identity.c_str()));
 }
 
+// Rounds before the reboot persist the identity they hold: reboot until the controller loads none.
+void RebootWithoutDatabaseIdentity(TSchemaSyncEnv& env, TStringBuf issue) {
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        SetStoredDatabaseIdentity(env, "");
+        env.RebootController();
+        bool loaded = false;
+        env.WaitFor([&] {
+            loaded = !StoredDatabaseIdentity(env).empty();
+            return loaded || env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue);
+        }, issue);
+        if (!loaded) {
+            return;
+        }
+    }
+    UNIT_FAIL("the controller kept loading a database identity");
+}
+
 const TString OwnRow = "INSERT INTO `/Root/src/t1` (key, value) VALUES (1, 'own');";
 const TString OwnRowYson = R"([[[1u];["own"]]])";
 
@@ -670,17 +687,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto ids = TargetsByPath(env.Describe());
         UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
 
-        SetStoredDatabaseIdentity(env, "");
         env.Exec(env.Destination, CreateT1);
         env.Exec(env.Destination, CreateDir);
         env.ExecData(env.Destination, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'foreign');");
         SetStoredEndpoint(env, env.Destination.GetEndpoint());
-        env.RebootController();
+        RebootWithoutDatabaseIdentity(env, "Source root identity changed: /Root/src");
         AssertReplicaKept(env, ids, "Source root identity changed: /Root/src");
         UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), roots);
 
         SetStoredEndpoint(env, env.Source.GetEndpoint());
         AssertRecovered(env, ids);
+    }
+
+    // A stream create resumed after a restart waits for a round that checked the source.
+    Y_UNIT_TEST(ResumedStreamCreateWaitsForSourceCheck) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        UNIT_ASSERT(StoredDatabaseIdentity(env));
+        const auto ids = TargetsByPath(env.Describe());
+
+        env.Exec(env.Destination, CreateT1);
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source database identity changed"); },
+            "identity mismatch");
+        Sleep(TDuration::Seconds(3));
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        env.RebootController();
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
+        }, "stream created at the source");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
     }
 
     // YDBBUGS-1536: rounds that cannot describe the root keep the targets.
@@ -693,9 +743,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
 
         // A database without /Root/src, and no identity to tell it apart.
-        SetStoredDatabaseIdentity(env, "");
         SetStoredEndpoint(env, env.Destination.GetEndpoint());
-        env.RebootController();
+        RebootWithoutDatabaseIdentity(env, "Cannot describe root /Root/src");
         AssertReplicaKept(env, ids, "Cannot describe root /Root/src");
 
         SetStoredEndpoint(env, env.Source.GetEndpoint());

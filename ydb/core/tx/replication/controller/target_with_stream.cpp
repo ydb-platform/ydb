@@ -313,7 +313,10 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
                 ctx.Send(ctx.SelfID, new TEvPrivate::TEvCreateStreamResult(
                     replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::CLIENT_CANCELLED, {})));
             }
-        } else if (!StreamCreator) {
+        } else if (!StreamCreator && (!IsSchemaSync(replication->GetConfig()) || replication->IsSourceVerified()
+            || replication->GetDesiredState() == TReplication::EState::Done))
+        {
+            // Schema sync creates source streams once a round has checked the source on this connection.
             StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx));
         }
         return;

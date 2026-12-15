@@ -220,7 +220,7 @@ class TReplication::TImpl: public TLagProvider {
     // The version alone may skip the walk only when nothing waits for a round's decision.
     bool IsWalkDue(TInstant now) const {
         if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
-            || VersionCoversScope != true || SchemaWalkAgain)
+            || VersionCoversScope != true || SchemaWalkAgain || SourceVerifiedRevision != CredentialsRevision)
         {
             return true;
         }
@@ -686,6 +686,7 @@ private:
     TSchemaSyncState SchemaSync;
     TActorId SchemaPoller;
     ui64 SchemaPollerRevision = 0;
+    std::optional<ui64> SourceVerifiedRevision;
     ui64 SchemaRoundId = 0;
     TMonotonic NextSchemaRound;
     bool SchemaRoundScheduled = false;
@@ -1001,6 +1002,14 @@ void TReplication::FinishSchemaRound(TMonotonic now, bool success) {
     Impl->SchemaPoller = {};
     const auto interval = Impl->SchemaPollInterval();
     Impl->NextSchemaRound = now + (success ? interval : Min(interval, TDuration::Seconds(10)));
+}
+
+void TReplication::SetSourceVerified() {
+    Impl->SourceVerifiedRevision = Impl->SchemaPollerRevision;
+}
+
+bool TReplication::IsSourceVerified() const {
+    return Impl->SourceVerifiedRevision == Impl->CredentialsRevision;
 }
 
 void TReplication::RequestSchemaRound() {

@@ -6,6 +6,7 @@ ydb/core/blobstorage/nodewarden/ut TBlobStorageWardenTest.DiskBallotPreservesVot
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.PartialDiskScopeMarkdown
 ydb/core/blobstorage/ut_blobstorage SpaceCheckForDiskReassign.Basic
 ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.BlobDeletedAfterMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.BlobDeletedBeforeMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CheckIntegrityAfterMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CopyNodataAfterDelete

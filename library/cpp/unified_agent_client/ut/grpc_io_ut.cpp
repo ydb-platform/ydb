@@ -50,7 +50,7 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
 
     NUnifiedAgentProto::Request batch;
     TSession::TReceiveLimit receiver;
-    receiver.Update(300);
+    receiver.Update(300, 1);
     TSession::TRequestBuilder large(batch, 1024, receiver);
     ASSERT_FALSE(large.TryAddMessage(pending, 1).LimitExceeded);
     EXPECT_EQ(batch.GetDataBatch().GetPayload(0).size(), 200u);
@@ -62,7 +62,7 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     for (const size_t limit : {100, 127, 128, 129, 150, 200}) {
         for (const ui64 seqNo : {2ull, 128ull, 123456789012345ull}) {
             NUnifiedAgentProto::Request single;
-            receiver.Update(limit);
+            receiver.Update(limit, seqNo);
             TSession::TRequestBuilder small(single, 1024, receiver);
             ASSERT_FALSE(small.TryAddMessage(pending, seqNo).LimitExceeded);
             const auto& data = single.GetDataBatch();
@@ -79,7 +79,7 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
 
     // Retry after reconnect with a larger receive limit.
     NUnifiedAgentProto::Request retry;
-    receiver.Update(300);
+    receiver.Update(300, 2);
     TSession::TRequestBuilder reconnected(retry, 1024, receiver);
     ASSERT_FALSE(reconnected.TryAddMessage(pending, 2).LimitExceeded);
     EXPECT_EQ(retry.GetDataBatch().GetPayload(0).size(), 200u);
@@ -88,7 +88,7 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     message.Payload = TString(200, 'a');
     EXPECT_EQ(SizeOf(message), pending.Size);
     NUnifiedAgentProto::Request plainRequest;
-    receiver.Update(128);
+    receiver.Update(128, 3);
     TSession::TRequestBuilder plain(plainRequest, 1024, receiver);
     EXPECT_TRUE(plain.TryAddMessage(pending, 3).LimitExceeded);
     EXPECT_EQ(plainRequest.GetDataBatch().PayloadSize(), 0);
@@ -115,7 +115,7 @@ TEST(TGrpcBatch, KeepTheLastKnownReceiveLimitSeparateFromTheRawBudget) {
 
     TSession::TReceiveLimit receiver;
     auto wireSize = [&](TFMaybe<size_t> advertised, ui64 seqNo = 1, bool deferred = true) {
-        receiver.Update(advertised);
+        receiver.Update(advertised, seqNo);
         NUnifiedAgentProto::Request single;
         TSession::TRequestBuilder builder(single, limit, receiver);
         EXPECT_FALSE(builder.TryAddMessage(makeMessage(limit, deferred), seqNo).LimitExceeded);
@@ -141,21 +141,21 @@ TEST(TGrpcBatch, KeepTheLastKnownReceiveLimitSeparateFromTheRawBudget) {
         EXPECT_LE(batch.ByteSizeLong(), limit);
     }
 
-    // Only the repeatedly rejected LOGIN can be shortened. Never apply the
-    // previous receiver's diagnostic to a later record or a plain payload.
+    // Keep the cap while the rejected head is pending. Revalidate it when
+    // starting another stream with new records or sending a plain payload.
     receiver.ObserveRejection(rejected, 1);
     EXPECT_EQ(wireSize(Nothing()), limit);
     EXPECT_EQ(wireSize(Nothing(), 1, false), full);
-    EXPECT_EQ(wireSize(Nothing(), 2), full);
     receiver.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
         "SERVER: Received message larger than max (256 vs. 225)"), 1);
     EXPECT_EQ(wireSize(Nothing()), 225u);
+    EXPECT_EQ(wireSize(Nothing(), 2), full);
     EXPECT_EQ(wireSize(512), full);
 }
 
 TEST(TGrpcBatch, OnlyAReceiveSizeErrorTightensTheWireLimit) {
     NUnifiedAgent::NPrivate::TClientSession::TReceiveLimit limit;
-    limit.Update(512);
+    limit.Update(512, 1);
     limit.ObserveRejection(grpc::Status(grpc::StatusCode::UNAVAILABLE,
         "SERVER: Received message larger than max (313 vs. 294)"), 1);
     for (const auto* error : {"quota exhausted", "CLIENT: Received message larger than max (313 vs. 294)",
@@ -166,10 +166,10 @@ TEST(TGrpcBatch, OnlyAReceiveSizeErrorTightensTheWireLimit) {
     EXPECT_EQ(limit.RetryBytes, Max<size_t>());
     limit.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
         "SERVER: Received message larger than max (313 vs. 294)"), 1);
-    limit.Update(Nothing());
+    limit.Update(Nothing(), 1);
     EXPECT_EQ(limit.Bytes, 512u);
     EXPECT_EQ(limit.RetryBytes, 294u);
-    limit.Update(1024);
+    limit.Update(1024, 2);
     EXPECT_EQ(limit.Bytes, 1024u);
     EXPECT_EQ(limit.RetryBytes, Max<size_t>());
 }
@@ -222,9 +222,12 @@ protected:
     TClientPtr Client;
     TClientSessionPtr Session;
 
-    void Start(size_t maxInflightBytes) {
+    void Start(size_t maxInflightBytes, int receiveLimit = 0) {
         int port = 0;
         grpc::ServerBuilder builder;
+        if (receiveLimit) {
+            builder.SetMaxReceiveMessageSize(receiveLimit);
+        }
         builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
         builder.RegisterService(&Receiver);
         Server = builder.BuildAndStart();
@@ -240,6 +243,29 @@ protected:
         }
         EXPECT_EQ(Counters->InflightBytes.Val(), 0);
         EXPECT_EQ(Counters->InflightMessages.Val(), 0);
+    }
+
+    void CheckConsecutiveOversizedRecords() {
+        constexpr size_t limit = 256 * 1024;
+        ASSERT_NO_FATAL_FAILURE(Start(1024 * 1024, limit));
+        size_t calls = 0;
+        for (size_t i = 1; i <= 2; ++i) {
+            TClientMessage record{};
+            record.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
+                .Size = 300 * 1024, .Format = [](size_t available) { return TString(available, 'a'); },
+            });
+            Session->Send(std::move(record));
+            WaitUntilDrained();
+            ASSERT_EQ(Counters->AcknowledgedMessages.Val(), i);
+            EXPECT_EQ(Receiver.SeqNo.load(), i);
+            EXPECT_GT(Receiver.PayloadBytes.load(), limit - 128);
+            EXPECT_LT(Receiver.PayloadBytes.load(), limit);
+            if (i == 1) {
+                calls = Counters->GrpcCalls.Val();
+            }
+        }
+        EXPECT_EQ(Counters->GrpcCalls.Val(), calls);
+        EXPECT_EQ(Counters->DroppedMessages.Val(), 0);
     }
 
     void TearDown() override {
@@ -281,6 +307,15 @@ TEST_F(TGrpcSessionTest, RetryUnmodifiedRecordOnReplacementReceiver) {
     EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 1);
     EXPECT_EQ(Counters->DroppedMessages.Val(), 0);
     EXPECT_GE(Counters->GrpcCalls.Val(), 2);
+}
+
+TEST_F(TGrpcSessionTest, RepeatedAdvertisementDoesNotOverrideTheReceiveFilter) {
+    Receiver.Advertised = 512 * 1024;
+    CheckConsecutiveOversizedRecords();
+}
+
+TEST_F(TGrpcSessionTest, ReuseMeasuredLimitOnTheSameStream) {
+    CheckConsecutiveOversizedRecords();
 }
 
 TEST(TGrpcBatch, FormattingFailureKeepsTheNextRecord) {

@@ -448,13 +448,20 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
         {"reason", 4, true}, {"login_user_level", 0, true}, {"remote_address", 0, true},
         {"reason", 0, true}, {"detailed_status", 0, true},
     };
-    static constexpr TReduction byName[] = {
+    // Kafka may accept the connection anonymously. Keep the attempted name
+    // if possible, but never let it displace subject={none} on success.
+    const bool anonymousSuccess = !authenticated && AnyOf(parts, [](const auto& field) {
+        return field.first == "status" && field.second == "SUCCESS";
+    });
+    const TReduction byName[] = {
         {"reason", 64, true}, {"reason", 4, true}, {"sanitized_token", 0},
         {"database", 0}, {"login_user_level", 0}, {"reason", 0, true},
-        {"remote_address", 0, true}, {"detailed_status", 0, true}, {"subject", 0, true},
+        {"remote_address", 0, true}, {"detailed_status", 0, true},
+        {anonymousSuccess ? "login_user" : "subject", 0, !anonymousSuccess},
     };
     using TReductions = std::span<const TReduction>;
     const auto reductions = authenticated ? TReductions(bySid) : TReductions(byName);
+    const TStringBuf lastField = anonymousSuccess ? "subject" : identity;
     for (bool allowPrefix : {false, true}) {
         if (partial && !allowPrefix) {
             continue;
@@ -477,7 +484,7 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
                 }
             }
         }
-        if (allowPrefix && Shorten(fields, identity, 0)) {
+        if (allowPrefix && Shorten(fields, lastField, 0)) {
             if (const auto bytes = size.Measure(fields)) {
                 parts = std::move(fields);
                 return bytes;

@@ -863,15 +863,12 @@ namespace NUnifiedAgent::NPrivate {
         }
         auto newSerializedRequestSize = PwTarget->ByteSizeLong();
         const auto newPayloadSize = RequestPayloadSize + message.Size;
-        const auto& currentBatch = Target.GetDataBatch();
-        const bool single = !currentBatch.SeqNoSize();
-        const ui64 firstSeqNo = single ? seqNo : currentBatch.GetSeqNo(0);
-        // A replacement receiver may accept the original message. Split the
-        // rejected batch, but retry each record intact before compacting it.
-        // An inferred limit must never cause an ordinary record to be skipped.
-        const bool retry = firstSeqNo == ReceiveLimit.RetrySeqNo
-            && (!single || (deferred && ReceiveLimit.Repeated));
-        SerializedRequestLimit = retry ? ReceiveLimit.RetryBytes : ReceiveLimit.Bytes;
+        const bool single = !Target.GetDataBatch().SeqNoSize();
+        // Split a rejected batch immediately. After a second rejection use the
+        // measured cap for all deferred records on this stream, including
+        // pipelined writes. Ordinary records are always retried intact.
+        const bool useMeasuredLimit = !single || (deferred && ReceiveLimit.Repeated);
+        SerializedRequestLimit = useMeasuredLimit ? Min(ReceiveLimit.Bytes, ReceiveLimit.RetryBytes) : ReceiveLimit.Bytes;
         const bool exceedsWireLimit = newSerializedRequestSize > SerializedRequestLimit;
         // Flush a non-empty batch before considering a shorter representation.
         if (newPayloadSize > RequestPayloadLimitBytes || (exceedsWireLimit && (!deferred || !single))) {
@@ -1352,7 +1349,6 @@ namespace NUnifiedAgent::NPrivate {
                 if (it != metadata.end()) {
                     limit = FromString<size_t>(TString{it->second.begin(), it->second.end()});
                 }
-                Session.ReceiveLimit.Update(limit);
                 const auto& init = Response.GetInitialized();
                 TFMaybe<ui32> protocolVersion;
                 if (init.has_protocol_version()) {
@@ -1364,6 +1360,7 @@ namespace NUnifiedAgent::NPrivate {
                 }
                 Session.OnGrpcCallInitialized(init.GetSessionId(), init.GetLastSeqNo(), protocolVersion,
                     std::move(bindingToken));
+                Session.ReceiveLimit.Update(limit, *Session.AckSeqNo + 1);
             }
             Initialized_ = true;
             if (!WritePending) {

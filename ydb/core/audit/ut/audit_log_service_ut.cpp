@@ -456,6 +456,27 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_VALUES_EQUAL(NUnifiedAgent::SizeOf(AgentMessage(result)), 400);
     }
 
+    Y_UNIT_TEST_TWIN(LoggingAnonymousSuccessKeepsSubjectBeforeAttemptedName, NameFits) {
+        const size_t limit = NameFits ? 230 : 192;
+        NKikimrConfig::TAppConfig config;
+        auto* ua = config.MutableAuditConfig()->MutableUnifiedAgentBackend();
+        ua->MutableUAClientConfig()->SetGrpcMaxMessageSize(limit);
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
+        const auto result = test.SendAuditLog({
+            {"component", "kafka-login"}, {"operation", "LOGIN"}, {"status", "SUCCESS"},
+            {"subject", "{none}"}, {"login_user", NameFits ? "myserviceaccount" : "bob"}, {"database", "/Root"},
+            {"remote_address", "::1"}, {"sanitized_token", TString(300, 'b')},
+        });
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), limit);
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}");
+        UNIT_ASSERT_STRING_CONTAINS(result, "status=SUCCESS");
+        if (NameFits) {
+            UNIT_ASSERT_STRING_CONTAINS(result, "login_user=myserviceaccount");
+        } else {
+            UNIT_ASSERT(!result.Contains("login_user="));
+        }
+    }
+
     Y_UNIT_TEST_TWIN(LoggingLoginKeepsFailureAtSmallSenderLimit, WithEnvelope) {
         const size_t limit = WithEnvelope ? 256 : 238;
         NKikimrConfig::TAppConfig config;

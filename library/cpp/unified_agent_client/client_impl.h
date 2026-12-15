@@ -194,9 +194,15 @@ namespace NUnifiedAgent::NPrivate {
             ui64 RetrySeqNo = 0;
             bool Repeated = false;
 
-            void Update(TFMaybe<size_t> value) {
+            void Update(TFMaybe<size_t> value, ui64 firstSeqNo) {
                 if (value.Defined()) {
-                    *this = {.Bytes = *value};
+                    Bytes = *value;
+                }
+                // Recheck the transport on a new stream unless it is still
+                // retrying the rejected head. The advertised limit may be
+                // higher than the gRPC receive filter on every connection.
+                if (RetrySeqNo != firstSeqNo || Bytes <= RetryBytes) {
+                    *this = {.Bytes = Bytes};
                 }
             }
 

@@ -2,6 +2,8 @@
 
 #include <ydb/library/actors/core/log.h>
 
+#include <algorithm>
+
 #include <library/cpp/packedtypes/longs.h>
 #include <util/generic/ymath.h>
 
@@ -460,10 +462,9 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         MoveBaseDeadline(newBaseDeadline, newBaseWriteTimestamp);
     }
 
-    auto removeMessage = [this](const TMessage& message) {
-        const auto& messageStatus = message.GetStatus();
-        if (messageStatus == EMessageStatus::DLQ) {
-            DLQMessages.erase(FirstOffset);
+    auto removeMessage = [this](ui64 offset, const TMessage& message) {
+        if (message.GetStatus() == EMessageStatus::DLQ) {
+            DLQMessages.erase(offset);
         }
     };
 
@@ -508,14 +509,49 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         }
     }
 
+    // A group loses messages from its head, so removals from both zones are applied in offset order.
+    // The fast tail of a group can be removed in the same batch as its slow head.
+    std::vector<ui64> slowRemovals;
+    const auto firstSlowOffset = wal.HasSlowFirstOffset() ? wal.GetSlowFirstOffset() : Max<ui64>();
+    for (const auto& [offset, _] : SlowMessages) {
+        if (offset >= firstSlowOffset) {
+            break;
+        }
+        slowRemovals.push_back(offset);
+    }
+    {
+        ui64 offset = 0;
+        for (auto diff : wal.GetDeletedFromSlowZone()) {
+            offset += diff;
+            AFL_ENSURE(SlowMessages.contains(offset))("o", offset);
+            slowRemovals.push_back(offset);
+        }
+    }
+    std::sort(slowRemovals.begin(), slowRemovals.end());
+    slowRemovals.erase(std::unique(slowRemovals.begin(), slowRemovals.end()), slowRemovals.end());
+
+    auto removeFromSlowZone = [&](ui64 offset) {
+        auto it = SlowMessages.find(offset);
+        UpdateMessageGroupForRemovedMessage(offset, it->second);
+        removeMessage(offset, it->second);
+        SlowMessages.erase(it);
+    };
+
+    auto slowRemoval = slowRemovals.begin();
     while (!Messages.empty() && FirstOffset < wal.GetFirstOffset()) {
+        for (; slowRemoval != slowRemovals.end() && *slowRemoval < FirstOffset; ++slowRemoval) {
+            removeFromSlowZone(*slowRemoval);
+        }
         auto& message = Messages.front();
         if (!SlowMessages.contains(FirstOffset)) {
             UpdateMessageGroupForRemovedMessage(FirstOffset, message);
-            removeMessage(message);
+            removeMessage(FirstOffset, message);
         }
         Messages.pop_front();
         ++FirstOffset;
+    }
+    for (; slowRemoval != slowRemovals.end(); ++slowRemoval) {
+        removeFromSlowZone(*slowRemoval);
     }
 
     FirstOffset = wal.GetFirstOffset();
@@ -555,7 +591,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
 
             auto statusChanged = message->Status != msg.Common.Fields.Status;
             if (statusChanged) {
-                removeMessage(*message);
+                removeMessage(offset, *message);
             }
             UpdateMessageGroupOnMessageStatusChange(offset, *message, static_cast<EMessageStatus>(msg.Common.Fields.Status));
             message->Status = msg.Common.Fields.Status;
@@ -567,28 +603,6 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
                 message->LockingTimestampSign = msg.LockingTimestampMilliSecondsDelta < 0;
             }
         }
-    }
-
-    {
-        ui64 offset = 0;
-        for (auto diff : wal.GetDeletedFromSlowZone()) {
-            offset += diff;
-            auto it = SlowMessages.find(offset);
-            AFL_ENSURE(it != SlowMessages.end())("o", offset);
-            UpdateMessageGroupForRemovedMessage(offset, it->second);
-            removeMessage(it->second);
-            SlowMessages.erase(it);
-        }
-    }
-
-    auto firstSlowOffset = wal.HasSlowFirstOffset() ? wal.GetSlowFirstOffset() : Max<ui64>();
-    for (auto it = SlowMessages.begin(); it != SlowMessages.end(); ) {
-        if (it->first >= firstSlowOffset) {
-            break;
-        }
-        UpdateMessageGroupForRemovedMessage(it->first, it->second);
-        removeMessage(it->second);
-        it = SlowMessages.erase(it);
     }
 
     {

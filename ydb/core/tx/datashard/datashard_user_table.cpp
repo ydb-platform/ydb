@@ -129,38 +129,56 @@ void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) 
 }
 
 bool TUserTable::FinishColumnBuilding() {
-    return FinishColumnBuilding(0, Nothing(), EColumnBuildOutcome::Apply);
+    return FinishColumnBuilding(EColumnBuildSelection::AllColumns, 0, 0, EColumnBuildOutcome::Apply);
 }
 
-bool TUserTable::FinishColumnBuilding(ui32 columnId, TMaybe<ui64> buildIndexId, EColumnBuildOutcome outcome) {
+bool TUserTable::FinishUnownedColumnBuilding() {
+    return FinishColumnBuilding(EColumnBuildSelection::ColumnsWithoutBuildOwner, 0, 0, EColumnBuildOutcome::Apply);
+}
+
+bool TUserTable::FinishOwnedColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome) {
+    return FinishColumnBuilding(EColumnBuildSelection::OwnersColumn, columnId, buildIndexId, outcome);
+}
+
+bool TUserTable::FinishColumnBuilding(
+    EColumnBuildSelection selection, ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome)
+{
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
-    bool changed = false;
+    bool metadataChanged = false;
+    bool columnPublishedForCdc = false;
     for (auto& columnDescription : *schema.MutableColumns()) {
-        if ((buildIndexId && columnDescription.GetBuildIndexId() != *buildIndexId)
-            || (columnId && columnDescription.GetId() != columnId))
+        if (selection == EColumnBuildSelection::ColumnsWithoutBuildOwner && columnDescription.GetBuildIndexId()) {
+            continue;
+        }
+        if (selection == EColumnBuildSelection::OwnersColumn
+            && (columnDescription.GetId() != columnId || columnDescription.GetBuildIndexId() != buildIndexId))
         {
             continue;
         }
-        if (columnId) {
-            columnDescription.ClearBuildIndexId();
-            Columns.at(columnId).BuildIndexId = 0;
-        }
-        if (outcome == EColumnBuildOutcome::Apply && columnDescription.GetIsBuildInProgress()) {
+        const bool publish = outcome == EColumnBuildOutcome::Apply && columnDescription.GetIsBuildInProgress();
+        if (publish || selection == EColumnBuildSelection::OwnersColumn) {
             auto& column = Columns.at(columnDescription.GetId());
-            column.IsBuildInProgress = false;
+            if (publish) {
+                column.IsBuildInProgress = false;
+                columnDescription.SetIsBuildInProgress(false);
+                columnPublishedForCdc = true;
+                metadataChanged = true;
+            }
+            // Cancellation releases ownership without publishing the column.
             column.BuildIndexId = 0;
-            columnDescription.SetIsBuildInProgress(false);
-            columnDescription.ClearBuildIndexId();
-            changed = true;
+            if (columnDescription.HasBuildIndexId()) {
+                columnDescription.ClearBuildIndexId();
+                metadataChanged = true;
+            }
         }
     }
 
-    if (changed || columnId) {
+    if (metadataChanged) {
         SetSchema(schema);
     }
-    return changed;
+    return columnPublishedForCdc;
 }
 
 void TUserTable::UpdateLocalHnswIndex(const NKikimrSchemeOp::TTableDescription& description) {

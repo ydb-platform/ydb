@@ -650,8 +650,10 @@ struct TUserTable : public TThrRefBase {
         Cancel,
     };
 
-    bool FinishColumnBuilding();
-    bool FinishColumnBuilding(ui32 columnId, TMaybe<ui64> buildIndexId, EColumnBuildOutcome outcome);
+    // Returns whether a column became visible and requires a CDC schema change.
+    bool FinishColumnBuilding(); // All columns, including columns with a build owner.
+    bool FinishUnownedColumnBuilding();
+    bool FinishOwnedColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome);
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;
@@ -681,6 +683,14 @@ private:
     void Fix_KIKIMR_17222(NTable::TDatabase& db, ui32 tid) const;
 
 private:
+    enum class EColumnBuildSelection {
+        AllColumns,
+        ColumnsWithoutBuildOwner,
+        OwnersColumn,
+    };
+
+    bool FinishColumnBuilding(EColumnBuildSelection selection, ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome);
+
     TString Schema;
     ui64 TableSchemaVersion = 0;
 

@@ -300,6 +300,12 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(column.GetBuildIndexId(), 0u);
             CheckColumnValue("g", TRowVersion::Max(), "g = 10");
             CheckColumnValue("value", Snapshot, "value = 10");
+            const auto snapshots = GetSnapshotCount(Runtime, Shard);
+            RebootTablet(Runtime, Shard, Sender);
+            UNIT_ASSERT_VALUES_EQUAL(ReadShardSchema().SerializeAsString(), ready.SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(Runtime, Shard), snapshots);
+            CheckColumnValue("g", TRowVersion::Max(), "g = 10");
+            CheckColumnValue("value", Snapshot, "value = 10");
         }
 
         static const NKikimrSchemeOp::TColumnDescription& FindBuildColumn(const NKikimrSchemeOp::TTableDescription& schema, ui32 columnId) {
@@ -425,6 +431,9 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         UNIT_ASSERT_GT(planned, 0u);
         UNIT_ASSERT_GT(notified, 0u);
         test.CheckPublishedColumn(validTx);
+        const auto& completed = validTx.GetFinalizeBuildIndex();
+        const ui64 removedSnapshots = bool(completed.GetSnapshotStep()) + bool(completed.GetExtraSnapshotStep());
+        UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(runtime, test.Shard), snapshotsBefore - removedSnapshots);
     }
 
     Y_UNIT_TEST_TWIN(FinalizeGeneratedBuildRejectsChangedPreparedRetry, MismatchedColumn) {
@@ -435,6 +444,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         runtime.WaitFor("generated build finalization proposal", [&] { return !finalization.empty(); }, TDuration::Seconds(30));
 
         const auto before = test.ReadShardSchema();
+        const auto snapshotsBefore = GetSnapshotCount(runtime, test.Shard);
         const auto validProposal = finalization.front()->Get()->Record;
         const auto validTx = ParseSchemeTx(validProposal);
         const auto wrongIdentity = MismatchGeneratedBuildIdentity(validTx, MismatchedColumn);
@@ -484,6 +494,49 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         test.WaitForBuildDone(buildId);
         UNIT_ASSERT_GT(notified, 0u);
         test.CheckPublishedColumn(validTx);
+        const auto& completed = validTx.GetFinalizeBuildIndex();
+        const ui64 removedSnapshots = bool(completed.GetSnapshotStep()) + bool(completed.GetExtraSnapshotStep());
+        UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(runtime, test.Shard), snapshotsBefore - removedSnapshots);
+    }
+
+    Y_UNIT_TEST(GeneratedCancellationFinalizesAfterColumnDrop) {
+        TGeneratedBuildFinalizationTest test;
+        auto& runtime = test.Runtime;
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
+        auto finalization = test.BlockFinalizationProposals();
+        const auto buildId = test.StartBuild();
+        runtime.WaitFor("generated scan before cancellation", [&] { return !scans.empty(); }, TDuration::Seconds(30));
+        CancelAddIndex(test.Server, "/Root", buildId);
+        scans.Stop().Unblock();
+        runtime.WaitFor("generated cancellation finalization", [&] { return !finalization.empty(); }, TDuration::Seconds(30));
+        const auto tx = ParseSchemeTx(finalization.front()->Get()->Record);
+        const auto& finalize = tx.GetFinalizeBuildIndex();
+        UNIT_ASSERT(!finalize.GetOutcome().HasApplyColumn());
+        UNIT_ASSERT_VALUES_EQUAL(finalize.GetBuildIndexId(), buildId);
+        const auto before = test.ReadShardSchema();
+        UNIT_ASSERT(!AnyOf(before.GetColumns(), [&](const auto& column) { return column.GetId() == finalize.GetBuildColumnId(); }));
+        const auto snapshotsBefore = GetSnapshotCount(runtime, test.Shard);
+        finalization.Stop().Unblock();
+        WaitTxNotification(test.Server, test.Sender, buildId);
+        const auto cancelled = test.ReadShardSchema();
+        UNIT_ASSERT_VALUES_EQUAL(cancelled.GetTableSchemaVersion(), finalize.GetTableSchemaVersion());
+        const ui64 removedSnapshots = bool(finalize.GetSnapshotStep()) + bool(finalize.GetExtraSnapshotStep());
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                RebootTablet(runtime, test.Shard, test.Sender);
+            }
+            const auto schema = test.ReadShardSchema();
+            UNIT_ASSERT_VALUES_EQUAL(schema.SerializeAsString(), cancelled.SerializeAsString());
+            UNIT_ASSERT(!AnyOf(schema.GetColumns(), [&](const auto& column) { return column.GetId() == finalize.GetBuildColumnId(); }));
+            UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(runtime, test.Shard), snapshotsBefore - removedSnapshots);
+            test.CheckColumnValue("value", test.Snapshot, "value = 10");
+            for (const auto& original : before.GetColumns()) {
+                if (original.GetId() != finalize.GetBuildColumnId()) {
+                    const auto& unchanged = test.FindBuildColumn(schema, original.GetId());
+                    UNIT_ASSERT_VALUES_EQUAL(unchanged.SerializeAsString(), original.SerializeAsString());
+                }
+            }
+        }
     }
 
     Y_UNIT_TEST(VolatileSnapshotSplit) {

@@ -16,6 +16,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -94,6 +95,49 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
     }
 
     return result;
+}
+
+TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc) {
+    THashSet<TString> building;
+    for (const auto& index : NYdb::TProtoAccessor::GetProto(desc).indexes()) {
+        if (index.status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING) {
+            building.insert(TString{index.name()});
+        }
+    }
+    for (const auto& index : desc.GetIndexDescriptions()) {
+        const TString name{index.GetIndexName()};
+        if (!building.contains(name) || index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+            continue;
+        }
+        const auto indexType = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+            AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+        if (indexType && NTableIndex::HasReplicatedImplTables(*indexType)) {
+            return name;
+        }
+    }
+    return {};
+}
+
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover) {
+    if (!rowConsistency) {
+        return "Topic replication supports row consistency only";
+    }
+    const auto& partitions = description.GetPartitions();
+    if (partitions.empty()) {
+        return "Source topic has no partitions";
+    }
+    if (switchover) {
+        // The creator compares the source graph with the existing destination.
+        return {};
+    }
+    const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
+        return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
+            || !partition.GetParentPartitionIds().empty() || !partition.GetChildPartitionIds().empty();
+    });
+    if (invalidPartition != partitions.end()) {
+        return "Topic replication requires unsplit contiguous partitions";
+    }
+    return {};
 }
 
 class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
@@ -264,8 +308,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"path", path.first});
 
             if (IsReplication()) {
-                TString error;
-                if (!CheckTopic(result.GetTopicDescription(), error)) {
+                const bool row = Config.GetConsistencySettings().GetLevelCase()
+                    == NKikimrReplication::TConsistencySettings::kRow;
+                if (auto error = CheckTopic(row, result.GetTopicDescription(), IsSwitchover(Config))) {
                     return RejectTarget(ev->Cookie, error);
                 }
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,
@@ -289,32 +334,6 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
         Pending.erase(it);
         MaybeReply();
-    }
-
-    bool CheckTopic(const NYdb::NTopic::TTopicDescription& description, TString& error) const {
-        if (Config.GetConsistencySettings().GetLevelCase() != NKikimrReplication::TConsistencySettings::kRow) {
-            error = "Topic replication supports row consistency only";
-            return false;
-        }
-
-        const auto& partitions = description.GetPartitions();
-        if (partitions.empty()) {
-            error = "Source topic has no partitions";
-            return false;
-        }
-        if (IsSwitchover(Config)) {
-            // The creator compares the source graph with the existing destination.
-            return true;
-        }
-        const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
-            return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
-                || !partition.GetParentPartitionIds().empty() || !partition.GetChildPartitionIds().empty();
-        });
-        if (invalidPartition != partitions.end()) {
-            error = "Topic replication requires unsplit contiguous partitions";
-            return false;
-        }
-        return true;
     }
 
     void RejectTarget(ui32 idx, const TString& error) {

@@ -82,7 +82,6 @@ public:
     }
 
     std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, TColumnEngineForLogs& engine);
-    bool TestingLoad(IDbWrapper& db, TColumnEngineForLogs& engine);
 
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& GetDataAccessorsManager() const {
         return DataAccessorsManager;
@@ -278,7 +277,7 @@ public:
     }
 
     void UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& portion);
-    void AddPortionsToOptimizer(const std::vector<std::shared_ptr<TPortionInfo>>& activePortions);
+    void RegisterActivePortions(const std::vector<TPortionInfo::TPtr>& activePortions, bool onLoad);
     // One batch of deferred loading, in the order of the index; returns the committed portions it added
     std::vector<std::shared_ptr<TPortionInfo>> AddPortionsLoadedInBatch(
         const std::vector<std::shared_ptr<TPortionInfo>>& portions, TLoadedKeyRanges&& loadedKeyRanges);

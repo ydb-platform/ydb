@@ -769,6 +769,70 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(ReadStatisticsUseDefaultsForZeroTableEstimates, ColumnStore) {
+        struct TCase {
+            ui64 Rows;
+            ui64 Bytes;
+            double ExpectedRows;
+            double ExpectedBytes;
+        };
+        const TCase cases[] = {
+            {0, 0, 1000, 100000},
+            {0, 4000, 1000, 100000},
+            {10, 0, 1000, 100000},
+            {10, 4000, 10, 4000},
+            {1, 1, 1, 1},
+        };
+        for (const auto& test : cases) {
+            NTests::TIdTestContext f;
+            auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+            table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+            table.Metadata->DoesExist = true;
+            table.Metadata->Kind = ColumnStore ? EKikimrTableKind::Olap : EKikimrTableKind::Datashard;
+            table.Metadata->RecordsCount = test.Rows;
+            table.Metadata->DataSize = test.Bytes;
+            table.Metadata->Columns["key"].Id = 1;
+            auto read = f.Read({f.Id("key")});
+            read->ComputeMetadata(f.RboCtx, f.Props);
+            read->ComputeStatistics(f.RboCtx, f.Props);
+
+            UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, test.ExpectedRows);
+            UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, test.ExpectedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(table.Metadata->RecordsCount, test.Rows);
+            UNIT_ASSERT_VALUES_EQUAL(table.Metadata->DataSize, test.Bytes);
+        }
+    }
+
+    Y_UNIT_TEST(ReadStatisticsDefaultsBeforeAdjustments) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Datashard;
+        table.Metadata->RecordsCount = 0;
+        table.Metadata->DataSize = 0;
+        table.Metadata->Columns["key"].Id = 1;
+        table.Metadata->Columns["value"].Id = 2;
+        auto read = f.Read({f.Id("key")});
+        read->ComputeMetadata(f.RboCtx, f.Props);
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 1000);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 50000);
+
+        read->OriginalPredicate = TExpression(f.ExprCtx.NewLambda(f.Pos,
+            f.ExprCtx.NewArguments(f.Pos, {f.ExprCtx.NewArgument(f.Pos, "row")}),
+            f.ExprCtx.NewCallable(f.Pos, "Bool", {f.ExprCtx.NewAtom(f.Pos, "false")})), &f.ExprCtx, &f.Props);
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 0);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 0);
+
+        read->OriginalPredicate.reset();
+        f.Config->OptOverrideStatistics = R"({"/Root/table": {"n_rows": 0, "byte_size": 84}})";
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 0);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 42);
+    }
+
     Y_UNIT_TEST(GlobalAggregateStatisticsEstimateOneRow) {
         for (const double inputRows : {0.0, 128.0}) {
             NTests::TIdTestContext f;

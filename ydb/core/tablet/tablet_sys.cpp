@@ -1301,7 +1301,8 @@ void TTablet::Handle(TEvTablet::TEvConfirmLeader::TPtr &ev) {
     const auto *x = channelInfo->LatestEntry();
     Y_ABORT_UNLESS(x->FromGeneration <= StateStorageInfo.KnownGeneration);
 
-    SendToBSProxy(ActorContext(), x->GroupID, new TEvBlobStorage::TEvGetBlock(TabletID(), TInstant::Max()), reqId);
+    SendToBSProxy(ActorContext(), x->GroupID, new TEvBlobStorage::TEvGetBlock(TabletID(), TInstant::Max(),
+        msg->LeaseDuration), reqId);
 }
 
 void TTablet::Handle(TEvBlobStorage::TEvGetBlockResult::TPtr &ev) {

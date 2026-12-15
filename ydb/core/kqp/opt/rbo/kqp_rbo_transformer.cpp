@@ -417,12 +417,19 @@ bool TKqpNewRBOTransformer::TryRestoreSnapshot(TExprContext& ctx) {
         return RestoredFromSnapshot;
     }
     SnapshotChecked = true;
-    if (!KqpCtx.PreCboSnapshot) {
+    const auto& graph = KqpCtx.OptimizerInput.PreCboGraph;
+    const bool useCachedGraph = graph && KqpCtx.Config->GetEnableNewRboPreCboSnapshot();
+    const TString* bytes = KqpCtx.PreCboSnapshot ? &*KqpCtx.PreCboSnapshot : nullptr;
+    if (useCachedGraph) {
+        bytes = &graph->Serialized;
+        TransformCtx->CacheOutput.ShouldInvalidateInputGraph = true;
+    }
+    if (!bytes) {
         return false;
     }
 
     NKikimrKqpRbo::TPreCboSnapshot snapshot;
-    if (!snapshot.ParseFromString(*KqpCtx.PreCboSnapshot)) {
+    if (!snapshot.ParseFromString(*bytes)) {
         YQL_CLOG(NOTICE, CoreDq) << "Ignoring a malformed pre-CBO snapshot";
         return false;
     }
@@ -476,6 +483,10 @@ bool TKqpNewRBOTransformer::TryRestoreSnapshot(TExprContext& ctx) {
     Roots = std::move(roots);
     RestoredBlockEngineModes = std::move(blockEngineModes);
     ReadColumnStatisticsRequest(snapshot.GetColumnStatistics());
+    if (useCachedGraph) {
+        TransformCtx->CacheOutput.PreCboGraph = graph;
+        TransformCtx->CacheOutput.ShouldInvalidateInputGraph = false;
+    }
     RestoredFromSnapshot = true;
     YQL_CLOG(DEBUG, CoreDq) << "Restored a pre-CBO snapshot of " << Roots.size() << " plans";
     return true;
@@ -846,7 +857,9 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     TRBOTraceOutput traceOutput(rboCtx);
     // A compiled plan captures a pre-CBO snapshot; a restored plan replays what it captured.
     std::optional<NKikimrKqpRbo::TPreCboSnapshot> snapshot;
-    if (!RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot()) {
+    const bool captureSnapshot = !RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot();
+    // The native pipeline skips RewriteSelect, which restores cached graphs. Publish its physical plan.
+    if (captureSnapshot && !(TransformCtx->NativeQuery && KqpCtx.OptimizerInput.EnablePreCboCache)) {
         snapshot.emplace();
         if (IsSuitableToRequestStatistics()) {
             WriteColumnStatisticsRequest(*snapshot->MutableColumnStatistics());
@@ -861,7 +874,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
         }
         // The observer also records later roots if caching was abandoned after
         // an earlier serialization failure. It uses the same serializer here.
-        if (!snapshot && !TransformCtx->RBOPlanObserver) {
+        if (!snapshot && !TransformCtx->RBOPlanObserver && !(roundTrip && captureSnapshot)) {
             return nullptr;
         }
         try {
@@ -897,6 +910,9 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
 
     // This is the logical-to-physical query boundary. Replace the whole query,
     // rather than replacing differently shaped result/effect tuples in place.
+    if (NTesting::RboCacheHook && KqpCtx.OptimizerInput.EnablePreCboCache) {
+        (*NTesting::RboCacheHook)(KqpCtx.OptimizerInput, TransformCtx->CacheOutput);
+    }
     output = RBO.Optimize(Roots, rboCtx, onCheckpoint, RestoredFromSnapshot);
     traceOutput.Flush();
     const bool enableCompilerOptimizations = KqpCtx.Config->GetEnableCompilerOptimizations();
@@ -906,7 +922,6 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     if (snapshot) {
         TransformCtx->PreCboSnapshot = snapshot->SerializeAsString();
     }
-    TransformCtx->CacheOutput = std::move(KqpCtx.CacheOutput);
     return TStatus::Ok;
 } catch (const std::exception& e) {
     ctx.AddError(ExceptionToIssue(e, ctx.GetPosition(input->Pos())));

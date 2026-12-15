@@ -980,6 +980,15 @@ private:
                     add(name, columnValue(targetColumns.at(name), rowType->FindItemType(name)));
                 }
             }
+            if (write.Kind == EWriteKind::Insert) {
+                for (const auto& column : table.Columns) {
+                    if (column.System || written.contains(column.Name) || !column.HasSequenceDefault) { continue; }
+                    // The conflict branches cannot yet share sequence allocation.
+                    if (write.OnConflict == "revert") { Unsupported(range, "sequenced INSERT OR REVERT"); }
+                    Result.WriteSequences[&write].push_back(column.Name);
+                    written.insert(column.Name);
+                }
+            }
             for (const auto& key : table.KeyColumns) {
                 if (!written.contains(key)) {
                     for (const auto& column : table.Columns) {

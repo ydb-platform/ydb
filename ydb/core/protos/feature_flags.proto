@@ -558,4 +558,5 @@ message TFeatureFlags {
     optional bool EnableChangefeedInteroperableJsonFormat = 430 [default = false];
     // Request INTEROPERABLE_JSON for new replication changefeeds on the source cluster.
     optional bool EnableAsyncReplicationInteroperableJson = 431 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase1 = 432 [default = false];
 }

@@ -196,6 +196,7 @@ private:
                 .Build();
 
         auto ev = MakeHolder<TEvKqp::TEvQueryRequest>();
+        ev->Record.MutableRequest()->SetIsInternalCall(true);
         ev->Record.SetUserToken(MetadataUserToken());
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);

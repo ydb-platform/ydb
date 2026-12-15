@@ -116,17 +116,18 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
    when the record overlaps a tracked outdated range.
 
 The dirty map keeps, per DDisk, every Sync it sent until the transport
-request completes; only this registry says whether a flush is in flight.
-The requested and confirmed bits of a record count its flush progress.
-Disabling a host drops its unconfirmed requested bits at once and marks
-its pending Syncs orphaned: their responses no longer change the
-records. Removing a DDisk from the config does the same and also drops
-its confirmed bits. A pending Sync, orphaned or not, postpones every
-other Sync of an overlapping range to its DDisk and the DDisk's range
-synchronization: DDisk allows only one active Sync per block set. A
-record that still needs that DDisk is flushed to the other DDisks and
-stays queued; the cleanup pass sends the rest after the pending Sync
-completes.
+request completes; only this registry says whether a Sync is still
+pending at a DDisk. The requested and confirmed bits of a record count
+its flush progress, and a response is applied only to a record that
+still has that request. Disabling a host drops its unconfirmed requested
+bits at once, so its pending Syncs become orphaned: no record requests
+them, and their responses change no record. Removing a DDisk from the
+config does the same and also drops its confirmed bits. A pending Sync,
+orphaned or not, postpones every other Sync of an overlapping range to
+its DDisk and the DDisk's range synchronization: DDisk allows only one
+active Sync per block set. A record that still needs that DDisk is
+flushed to the other DDisks and stays queued; the cleanup pass sends the
+rest after the pending Sync completes.
 
 Only completion of the transport request ends this wait. The flush
 request timeout ends only the caller's accounting of the request. The
@@ -157,14 +158,15 @@ A tablet restart ends the wait: the new generation opens new DDisk
 sessions, and DDisk rejects the rest of a Sync of a replaced session.
 
 Write completion starts flush work. Flush completion starts erase and state
-persistence. The cleanup timer retries small tails when no writes or flushes
-are in flight. Its forced pass still honors read locks, host availability and
-the persist-before-erase condition. While records stay queued for flush or
-erase, the pass schedules the timer again, so a record postponed by a lock, a
-range synchronization, a pending Sync or an older record is retried after the
-blocker is released. The dirty map also schedules the timer each time it queues a record
-for flush or erase, for example when a PB lock is released, a host is enabled
-again or records are restored.
+persistence. The cleanup timer retries small tails when no write or flush
+request awaits its reply. Its forced pass still honors read locks, host
+availability and the persist-before-erase condition. While records stay
+queued for flush or erase, the pass schedules the timer again, so a record
+postponed by a lock, a range synchronization, a pending Sync or an older
+record is retried after the blocker is released. The vChunk also schedules
+the timer each time the dirty map queues a record for flush or erase, for
+example when a PB lock is released, a host is enabled again or records are
+restored.
 
 Explicit erase batches target the PB positions where writes were requested,
 including handoffs. They are separate requests to each PB. Failed erases are

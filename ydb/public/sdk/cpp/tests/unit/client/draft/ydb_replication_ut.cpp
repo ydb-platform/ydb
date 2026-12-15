@@ -212,4 +212,15 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedDetails[0].Path, "/src/a/by_vector");
         UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicatedDetails[0].Reason, "unsupported");
     }
+
+    Y_UNIT_TEST(SchemaSyncNotReplicatedFromOlderServer) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_schema_sync()->add_not_replicated("/src/a/by_vector");
+
+        const TDescription desc(proto);
+        const auto& details = desc.GetSchemaSync()->NotReplicatedDetails;
+        UNIT_ASSERT_VALUES_EQUAL(details.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(details[0].Path, "/src/a/by_vector");
+        UNIT_ASSERT(details[0].Reason.empty());
+    }
 } // Y_UNIT_TEST_SUITE(ReplicationDescription)

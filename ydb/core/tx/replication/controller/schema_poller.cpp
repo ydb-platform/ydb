@@ -311,7 +311,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             default:
                 // A nested database (SubDomain) is not entered.
                 Result->NotReplicated.push_back({src, child.Type == NYdb::NScheme::ESchemeEntryType::SubDomain
-                    ? "Nested database is not entered" : "Object kind is not replicated"});
+                    ? "Nested database is not entered" : "Path type is not replicated"});
                 break;
             }
         }

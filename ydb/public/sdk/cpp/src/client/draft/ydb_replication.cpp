@@ -229,6 +229,11 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
         for (const auto& details : from.not_replicated_details()) {
             schemaSync.NotReplicatedDetails.push_back({details.path(), details.reason()});
         }
+        if (from.not_replicated_details().empty()) {
+            for (const auto& path : from.not_replicated()) {
+                schemaSync.NotReplicatedDetails.push_back({path, {}}); // an older server sends no reasons
+            }
+        }
     }
 
     Items_.reserve(desc.items_size());

@@ -1200,11 +1200,6 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
                     Out << " — " << reason;
                 }
             }
-        } else if (!schemaSync->NotReplicated.empty()) {
-            Out << Endl << "Not replicated:";
-            for (const auto& path : schemaSync->NotReplicated) {
-                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(path), TStringBuf(srcDatabase));
-            }
         }
     }
 

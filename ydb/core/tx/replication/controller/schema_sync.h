@@ -31,7 +31,7 @@ enum class ESchemaObjectState: ui8 {
     Dropping = 4,
 };
 
-// A source object left out of the destination, with why.
+// A source path left out of the destination, with the reason.
 struct TNotReplicated {
     TString Path; // an index: its name
     TString Reason;

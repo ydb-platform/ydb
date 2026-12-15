@@ -407,6 +407,7 @@ struct TEvPrivate {
         std::optional<ui64> Version;
         bool Walked = true;
         bool RootNotDirectory = false;
+        std::optional<bool> RegisteredCdc;
         // Whether the source database's version moves for every change in the walked scope.
         bool VersionCoversScope = false;
 

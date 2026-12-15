@@ -46,6 +46,8 @@ struct TSchemaSyncState {
     TInstant LastRoundTime;
     TInstant LastWalkTime;
     bool InitialRoundDone = false;
+    // Not persisted: reconcile SchemeShard registration on the first walk after a restart.
+    std::optional<bool> RegisteredCdc;
     TString RoundIssue;
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;

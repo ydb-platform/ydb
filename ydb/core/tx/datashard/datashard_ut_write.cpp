@@ -958,6 +958,32 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         }
     }
 
+    Y_UNIT_TEST(UpsertReorderedColumnsWithNulls) {
+        auto [runtime, server, sender] = TestCreateServer();
+        auto opts = TShardedTableOptions().Columns({
+            {"key64", "Uint64", true, false},
+            {"key32", "Uint32", true, false},
+            {"value64", "Uint64", false, false},
+            {"value32", "Uint32", false, false},
+        });
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+
+        const std::vector<ui32> columnIds = {1, 2, 4, 3};
+        const std::vector<TCell> cells = {
+            TCell::Make(ui64(1)), TCell::Make(ui32(2)), TCell::Make(ui32(3)), TCell::Make(ui64(4)),
+            TCell::Make(ui64(1)), TCell::Make(ui32(5)), TCell(),              TCell::Make(ui64(6)),
+            TCell::Make(ui64(1)), TCell::Make(ui32(7)), TCell::Make(ui32(8)), TCell(),
+        };
+        Upsert(runtime, sender, shards.at(0), tableId, 100,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, columnIds, cells);
+
+        const auto tableState = ReadTable(server, shards, tableId);
+        UNIT_ASSERT_VALUES_EQUAL(tableState,
+            "key64 = 1, key32 = 2, value64 = 4, value32 = 3\n"
+            "key64 = 1, key32 = 5, value64 = 6, value32 = NULL\n"
+            "key64 = 1, key32 = 7, value64 = NULL, value32 = 8\n");
+    }
+
     Y_UNIT_TEST(WriteImmediateBadRequest) {
         auto [runtime, server, sender] = TestCreateServer();
 

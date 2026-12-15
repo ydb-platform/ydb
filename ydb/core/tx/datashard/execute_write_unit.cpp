@@ -371,39 +371,17 @@ public:
         return false;
     }
 
-    void FillOps(const NTable::TScheme& scheme, const TUserTable& userTable, const NTable::TScheme::TTableInfo& tableInfo, const TValidatedWriteTxOperation& validatedOperation, ui32 rowIdx, TSmallVec<NTable::TUpdateOp>& ops) {
-        const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
-        const auto& columnIds = validatedOperation.GetColumnIds();
-
-        ops.clear();
-        Y_ENSURE(matrix.GetColCount() >= userTable.KeyColumnIds.size());
-        ops.reserve(matrix.GetColCount() - userTable.KeyColumnIds.size());
-
-        for (ui16 valueColIdx = userTable.KeyColumnIds.size(); valueColIdx < matrix.GetColCount(); ++valueColIdx) {
-            ui32 columnTag = columnIds[valueColIdx];
-            const TCell& cell = matrix.GetCell(rowIdx, valueColIdx);
-
-            const NScheme::TTypeId vtypeId = scheme.GetColumnInfo(&tableInfo, columnTag)->PType.GetTypeId();
-            ops.emplace_back(columnTag, NTable::ECellOp::Set, cell.IsNull() ? TRawTypeValue() : TRawTypeValue(cell.Data(), cell.Size(), vtypeId));
-        }
-    };
-
-    void FillKey(const NTable::TScheme& scheme, const TUserTable& userTable, const NTable::TScheme::TTableInfo& tableInfo, const TValidatedWriteTxOperation& validatedOperation, ui32 rowIdx, TSmallVec<TRawTypeValue>& key) {
-        const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
-
+    void FillKey(const TUserTable& userTable, const TSerializedCellMatrix& matrix, ui32 rowIdx, TSmallVec<TRawTypeValue>& key) {
         key.clear();
-        key.reserve(userTable.KeyColumnIds.size());
-        for (ui16 keyColIdx = 0; keyColIdx < userTable.KeyColumnIds.size(); ++keyColIdx) {
-            const TCell& cell = matrix.GetCell(rowIdx, keyColIdx);
-            ui32 keyCol = tableInfo.KeyColumns[keyColIdx];
+        for (size_t i = 0; i < userTable.KeyColumnTypes.size(); ++i) {
+            const TCell& cell = matrix.GetCell(rowIdx, i);
             if (cell.IsNull()) {
                 key.emplace_back();
             } else {
-                NScheme::TTypeId vtypeId = scheme.GetColumnInfo(&tableInfo, keyCol)->PType.GetTypeId();
-                key.emplace_back(cell.Data(), cell.Size(), vtypeId);
+                key.emplace_back(cell.Data(), cell.Size(), userTable.KeyColumnTypes[i].GetTypeId());
             }
         }
-    };
+    }
 
     EExecutionStatus OnTabletNotReadyException(TDataShardUserDb& userDb, TWriteOperation& writeOp, size_t operationIndexToPrecharge, TTransactionContext& txc, const TActorContext& ctx) {
         YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::OnTabletNotReadyException: tablet is not ready for execution",
@@ -419,13 +397,8 @@ public:
                 const TTableId fullTableId(DataShard.GetPathOwnerId(), tableId);
                 const TUserTable& userTable = *DataShard.GetUserTables().at(tableId);
 
-                const NTable::TScheme& scheme = txc.DB.GetScheme();
-                const NTable::TScheme::TTableInfo& tableInfo = *scheme.GetTableInfo(userTable.LocalTid);
-
                 const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
                 const auto operationType = validatedOperation.GetOperationType();
-
-                TSmallVec<TRawTypeValue> key;
 
                 const bool operationNeedsRead =
                     operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT ||
@@ -439,8 +412,10 @@ public:
 
                 if (operationNeedsRead || userDb.NeedToReadBeforeWrite(fullTableId)) {
                     const auto* collector = userDb.GetChangeCollector(fullTableId);
+                    TSmallVec<TRawTypeValue> key;
+                    key.reserve(userTable.KeyColumnTypes.size());
                     for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx) {
-                        FillKey(scheme, userTable, tableInfo, validatedOperation, rowIdx, key);
+                        FillKey(userTable, matrix, rowIdx, key);
                         const bool needsMvccRead = collector && collector->NeedHistoricalPrecharge(fullTableId, key);
                         userDb.PrechargeRow(fullTableId, key, needsMvccRead);
                     }
@@ -520,9 +495,6 @@ public:
         const TTableId fullTableId(DataShard.GetPathOwnerId(), tableId);
         const TUserTable& userTable = *DataShard.GetUserTables().at(tableId);
 
-        const NTable::TScheme& scheme = txc.DB.GetScheme();
-        const NTable::TScheme::TTableInfo& tableInfo = *scheme.GetTableInfo(userTable.LocalTid);
-
         const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
         const auto operationType = validatedOperation.GetOperationType();
         auto userCtx = validatedOperation.GetUserCtx();
@@ -530,8 +502,26 @@ public:
             userCtx = NACLib::TUserContextBuilder().Build();
         }
 
+        const size_t keyCount = userTable.KeyColumnTypes.size();
         TSmallVec<TRawTypeValue> key;
+        key.reserve(keyCount);
+
+        // Tags and types follow matrix column order and are shared by all rows.
         TSmallVec<NTable::TUpdateOp> ops;
+        TSmallVec<NScheme::TTypeId> valueTypes;
+        if (operationType != NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE) {
+            const NTable::TScheme& scheme = txc.DB.GetScheme();
+            const NTable::TScheme::TTableInfo& tableInfo = *scheme.GetTableInfo(userTable.LocalTid);
+            const auto& columnIds = validatedOperation.GetColumnIds();
+            Y_ENSURE(columnIds.size() >= keyCount);
+            ops.reserve(columnIds.size() - keyCount);
+            valueTypes.reserve(columnIds.size() - keyCount);
+            for (size_t i = keyCount; i < columnIds.size(); ++i) {
+                const ui32 tag = columnIds[i];
+                ops.emplace_back(tag, NTable::ECellOp::Set, TRawTypeValue());
+                valueTypes.push_back(scheme.GetColumnInfo(&tableInfo, tag)->PType.GetTypeId());
+            }
+        }
         const ui32 defaultFilledColumnCount = validatedOperation.GetDefaultFilledColumnCount();
 
         // Main update cycle
@@ -539,16 +529,18 @@ public:
         bool notReady = false;
         for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx)
         {
-            FillKey(scheme, userTable, tableInfo, validatedOperation, rowIdx, key);
+            FillKey(userTable, matrix, rowIdx, key);
+            for (size_t i = 0; i < ops.size(); ++i) {
+                const TCell& cell = matrix.GetCell(rowIdx, keyCount + i);
+                ops[i].Value = cell.IsNull() ? TRawTypeValue() : TRawTypeValue(cell.Data(), cell.Size(), valueTypes[i]);
+            }
 
             switch (operationType) {
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.UpsertRow(fullTableId, key, ops, defaultFilledColumnCount, userCtx);
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.ReplaceRow(fullTableId, key, ops, userCtx);
                     break;
                 }
@@ -557,22 +549,18 @@ public:
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.InsertRow(fullTableId, key, ops, userCtx);
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPDATE: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.UpdateRow(fullTableId, key, ops, userCtx);
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INCREMENT: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.IncrementRow(fullTableId, key, ops, false /*insertMissing*/, userCtx);
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT_INCREMENT: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.IncrementRow(fullTableId, key, ops, true /*insertMissing*/, userCtx);
                     break;
                 }

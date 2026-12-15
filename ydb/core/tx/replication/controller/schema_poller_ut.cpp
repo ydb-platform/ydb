@@ -1397,6 +1397,29 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             == result.Objects.end());
     }
 
+    // Scan checks that time out while holding every slot free them for the queued version request.
+    Y_UNIT_TEST(ScanCheckTimeoutsSendQueuedRequests) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        request.MaxInflight = 2;
+        for (ui32 i : {1, 2}) {
+            const TString path = TStringBuilder() << "/Root/app/t" << i;
+            f.State->Silent.insert("table:" + path);
+            request.ScanChecks.push_back({i, path, "cf"});
+        }
+
+        f.Start(std::move(request));
+        auto ev = f.Runtime.GrabEdgeEvent<TResult>(f.Parent, TDuration::Seconds(60));
+        UNIT_ASSERT_C(ev, "round stalled");
+        UNIT_ASSERT_C(ev->Get()->Success, ev->Get()->Error);
+        UNIT_ASSERT(ev->Get()->ScanDone.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 1);
+    }
+
     // A capped round checks the scans after the last one checked and wraps; confirmed targets leave the request.
     Y_UNIT_TEST(ScanChecksRotateUnderTheCap) {
         TFixture f;

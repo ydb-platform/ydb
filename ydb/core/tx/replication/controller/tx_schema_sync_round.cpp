@@ -96,7 +96,10 @@ public:
         if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
-            state.NotReplicated = result.NotReplicated;
+            if (state.NotReplicated != result.NotReplicated) {
+                state.NotReplicated = result.NotReplicated;
+                PersistNotReplicated(db, rid, state.NotReplicated);
+            }
             state.NotReplicatedCount = result.NotReplicated.size();
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
@@ -792,11 +795,31 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     static constexpr TStringBuf notScanned = "Replica may be incomplete: initial scan not confirmed at DONE";
     const auto rid = replication.GetId();
     auto& state = replication.GetSchemaSync();
+    // Table targets whose own scan or the scan of one of their index targets is not confirmed.
+    THashSet<ui64> unscannedTables;
+    if (replication.GetConfig().GetInitialScan()) {
+        THashMap<TString, ui64> tables;
+        for (const auto* target : replication.GetTargets()) {
+            if (target->GetKind() == TReplication::ETargetKind::Table) {
+                tables.emplace(CanonizePath(target->GetSrcPath()), target->GetId());
+            }
+        }
+        for (const auto* target : replication.GetTargets()) {
+            if (replication.IsInitialScanDone(target->GetId())) {
+                continue;
+            }
+            if (target->GetKind() == TReplication::ETargetKind::Table) {
+                unscannedTables.insert(target->GetId());
+            } else if (target->GetKind() == TReplication::ETargetKind::IndexTable) {
+                if (const auto* tid = tables.FindPtr(CanonizePath(TString(ExtractParent(target->GetSrcIndexPath()))))) {
+                    unscannedTables.insert(*tid);
+                }
+            }
+        }
+    }
     TMap<ui64, TSchemaObject> kept;
     for (auto& [id, object] : state.Objects) {
-        const auto* target = object.TargetId ? replication.FindTarget(object.TargetId) : nullptr;
-        const bool unscanned = target && target->GetKind() == TReplication::ETargetKind::Table
-            && replication.GetConfig().GetInitialScan() && !replication.IsInitialScanDone(object.TargetId);
+        const bool unscanned = unscannedTables.contains(object.TargetId);
         // A table that lacks indexes on the replica is listed with them, unlinked from its target.
         if (object.State == ESchemaObjectState::Active && (unscanned || !object.TargetId || !object.NotReplicatedIndexes.empty())) {
             if (object.TargetId) {
@@ -822,8 +845,12 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
         kept.emplace(id, std::move(object));
     }
     // The last walk's topics that are not replicated stay listed as rows with their reasons.
+    THashSet<TString> keptPaths;
+    for (const auto& [_, object] : kept) {
+        keptPaths.insert(object.SrcPath);
+    }
     for (const auto& entry : state.NotReplicated) {
-        if (!entry.Topic || AnyOf(kept, [&](const auto& item) { return item.second.SrcPath == entry.Path; })) {
+        if (!entry.Topic || !keptPaths.insert(entry.Path).second) {
             continue;
         }
         TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.Path, .State = ESchemaObjectState::Blocked,

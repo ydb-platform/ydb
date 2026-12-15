@@ -1189,7 +1189,7 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
                     .Column(3, state)
                     .Column(4, TString(object.Issues.ToOneLineString()));
             }
-            Out << Endl << "Objects not active:" << Endl << table;
+            Out << Endl << "Objects not active or kept at DONE:" << Endl << table;
         }
 
         if (!schemaSync->NotReplicatedDetails.empty()) {

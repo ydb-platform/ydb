@@ -385,6 +385,7 @@ message TSchemaSyncState {
     message TNotReplicatedPath {
         optional string Path = 1;
         optional string Reason = 2;
+        optional bool Topic = 3; // the controller's local db only
     }
 
     optional bool Enabled = 1;
@@ -394,7 +395,7 @@ message TSchemaSyncState {
     optional uint64 Version = 5;
     optional string RoundIssue = 6;
     optional uint32 ObjectCount = 7;
-    // Objects that are not active, with their reasons.
+    // Objects that are not active, and active ones kept at DONE, with their reasons.
     repeated TObject Objects = 8;
     // Paths seen in scope and not replicated: other kinds, nested databases, indexes of kinds not followed.
     repeated string NotReplicated = 9;

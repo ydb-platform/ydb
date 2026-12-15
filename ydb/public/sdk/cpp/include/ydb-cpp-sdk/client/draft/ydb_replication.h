@@ -197,7 +197,7 @@ public:
         std::optional<TInstant> LastWalkTime;
         NYdb::NIssue::TIssues RoundIssues;
         uint64_t ObjectCount = 0;
-        // Tracked objects that are not active.
+        // Tracked objects that are not active, and active ones kept at DONE with not replicated indexes or an issue.
         std::vector<TSchemaSyncObject> Objects;
         // Source paths in scope that are not replicated.
         std::vector<std::string> NotReplicated;

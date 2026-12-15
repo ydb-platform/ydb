@@ -173,6 +173,10 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         table.set_source_path("/src_db/app/c");
         table.set_state(TObject::STATE_PENDING);
         table.set_kind(TObject::KIND_TABLE);
+        auto& kept = *sync.add_objects(); // an active table kept at DONE
+        kept.set_source_path("/src_db/app/b");
+        kept.set_state(TObject::STATE_ACTIVE);
+        kept.set_kind(TObject::KIND_TABLE);
         sync.add_not_replicated("/src_db/app/b/by_vector");
 
         const auto out = PrintPretty(std::move(proto));
@@ -182,7 +186,8 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         UNIT_ASSERT_C(out.Contains("Last walk: never"), out);
         UNIT_ASSERT_C(out.Contains("Objects: 3"), out);
         UNIT_ASSERT_C(out.Contains("Round issues: ") && out.Contains("listing failed"), out);
-        UNIT_ASSERT_C(out.Contains("Objects not active:"), out);
+        UNIT_ASSERT_C(out.Contains("Objects not active or kept at DONE:"), out);
+        UNIT_ASSERT_C(out.Contains("Active"), out);
         UNIT_ASSERT_C(out.Contains("app/a"), out);
         UNIT_ASSERT_C(!out.Contains("/src_db/app/a"), out);
         UNIT_ASSERT_C(out.Contains("Blocked"), out);

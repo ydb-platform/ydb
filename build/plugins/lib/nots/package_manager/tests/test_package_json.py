@@ -5,6 +5,30 @@ import pytest
 from build.plugins.lib.nots.package_manager import PackageJson, PackageJsonWorkspaceError
 
 
+@pytest.mark.parametrize(
+    "section", ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "pnpm"]
+)
+def test_package_json_rejects_link_dependencies(tmp_path, section):
+    path = tmp_path / "package.json"
+    dependencies = {"pkg": "link:../pkg"}
+    manifest = {section: {"overrides": dependencies} if section == "pnpm" else dependencies}
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="package.json: dependency 'pkg'.*link:"):
+        PackageJson.load(str(path))
+
+
+@pytest.mark.parametrize("section", ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"])
+def test_package_json_rejects_link_in_package_extensions(tmp_path, section):
+    path = tmp_path / "package.json"
+    manifest = {"pnpm": {"packageExtensions": {"parent@1": {section: {"pkg": "link:../pkg"}}}}}
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="unsupported protocol in 'link:../pkg'") as error:
+        PackageJson.load(str(path))
+    assert f"pnpm.packageExtensions[parent@1].{section}.pkg" in str(error.value)
+
+
 def test_get_name_exist():
     pj = PackageJson("/packages/foo/package.json")
     pj.data = {

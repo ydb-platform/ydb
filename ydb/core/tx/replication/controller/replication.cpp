@@ -221,6 +221,7 @@ class TReplication::TImpl: public TLagProvider {
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
+        request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
             == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {
@@ -420,26 +421,33 @@ public:
             NKikimrReplication::TReplicationConfig& newConfig)
     {
         const auto& oldParams = oldConfig.GetSrcConnectionParams();
-        if (!oldParams.HasIamCredentials()) {
+        if (!oldParams.HasIamCredentials() || !newConfig.GetSrcConnectionParams().HasIamCredentials()) {
             return;
         }
 
         const auto& oldIam = oldParams.GetIamCredentials();
-        if (!oldIam.HasResourceId()) {
-            return;
-        }
-
-        if (!newConfig.HasSrcConnectionParams()) {
-            return;
-        }
-
         auto& newParams = *newConfig.MutableSrcConnectionParams();
-        if (!newParams.HasIamCredentials()) {
-            return;
-        }
-
         auto& newIam = *newParams.MutableIamCredentials();
-        newIam.SetResourceId(oldIam.GetResourceId());
+        const auto& oldToken = oldIam.GetInitialToken();
+        const auto& newToken = newIam.GetInitialToken();
+
+        // The initial credential authorizes discovery of the source database's cloud_id.
+        // UpdateSecret adds a runtime value alongside a secret reference. Compare the
+        // reference in that case so a state-only ALTER does not require the token again.
+        // While discovery is pending, SchemeShard can still send the previous source's ID.
+        if (!oldIam.HasResourceId()
+            || oldParams.GetEndpoint() != newParams.GetEndpoint()
+            || oldParams.GetDatabase() != newParams.GetDatabase()
+            || oldParams.GetEnableSsl() != newParams.GetEnableSsl()
+            || oldParams.GetCaCert() != newParams.GetCaCert()
+            || oldIam.GetServiceAccountId() != newIam.GetServiceAccountId()
+            || oldToken.GetTokenSecretName() != newToken.GetTokenSecretName()
+            || (!oldToken.HasTokenSecretName() && oldToken.GetToken() != newToken.GetToken()))
+        {
+            newIam.ClearResourceId();
+        } else {
+            newIam.SetResourceId(oldIam.GetResourceId());
+        }
     }
 
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {

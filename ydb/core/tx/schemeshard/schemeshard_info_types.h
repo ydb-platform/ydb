@@ -158,6 +158,8 @@ struct TBackupToS3Settings {
     TControlWrapper EnableSysViewPermissionsImport;
     // Coordination Nodes
     TControlWrapper EnableKesusExport;
+    // Secrets
+    TControlWrapper EnableSecretsExport;
 
     TBackupToS3Settings()
         : EnableAsyncReplicationExport(1, 0, 1)
@@ -171,6 +173,7 @@ struct TBackupToS3Settings {
         , EnableSysViewPermissionsExport(1, 0, 1)
         , EnableSysViewPermissionsImport(1, 0, 1)
         , EnableKesusExport(0, 0, 1)
+        , EnableSecretsExport(0, 0, 1)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -190,6 +193,7 @@ struct TBackupToS3Settings {
         TControlBoard::RegisterSharedControl(EnableSysViewPermissionsImport, icb->BackupControls.S3Controls.EnableSysViewPermissionsImport);
 
         TControlBoard::RegisterSharedControl(EnableKesusExport, icb->BackupControls.S3Controls.EnableKesusExport);
+        TControlBoard::RegisterSharedControl(EnableSecretsExport, icb->BackupControls.S3Controls.EnableSecretsExport);
     }
 };
 
@@ -1013,6 +1017,11 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         ui32 SuccessShardCount;
         THashMap<TShardIdx, TTxState::TShardStatus> ShardStatuses;
         ui64 DataTotalSize;
+        TString TableDigest;
+
+        NYql::NDigest::TState GetMergedTableDigest(
+            TStringBuf algorithm,
+            bool validateRowCount) const;
     };
 
     struct TAlterTableInfo : TSimpleRefCount<TAlterTableInfo> {
@@ -4057,6 +4066,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TMaybe<TString> CancelRequestedBy;
 
+    bool EnableBackupTableChecksum = false;
     bool EnableChecksums = false;
     bool EnablePermissions = false;
     bool IncludeIndexData = false;
@@ -4102,6 +4112,12 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     bool IsWorking() const {
         return State == EState::Transferring;
+    }
+
+    bool ShouldComputeTableChecksum(ui32 itemIdx) const {
+        return EnableBackupTableChecksum && Kind != EKind::YT && itemIdx < Items.size()
+            && Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
+            && Items[itemIdx].ParentIdx == Max<ui32>();
     }
 
     bool IsDropping() const {
@@ -4241,6 +4257,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TActorId SchemaMappingGetter;
     bool CanRestoreRateLimiterMetering = false;
 
+    bool EnableBackupTableChecksum = false;
     EState State = EState::Invalid;
     TString Issue;
     TVector<TItem> Items;
@@ -4323,6 +4340,10 @@ public:
         return Visit([](const auto& settings) {
             return settings.skip_checksum_validation();
         });
+    }
+
+    bool ShouldValidateTableChecksum() const {
+        return EnableBackupTableChecksum && !GetSkipChecksumValidation();
     }
 
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode GetIndexPopulationMode() const {

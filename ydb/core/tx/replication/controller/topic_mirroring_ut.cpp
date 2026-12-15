@@ -198,8 +198,16 @@ public:
         const auto drop = Destination.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(SchemeShard, std::move(request));
         UNIT_ASSERT_VALUES_EQUAL(drop->Get()->Record.GetStatus(), NKikimrScheme::StatusNameConflict);
 
-        Destination.GetRuntime().Register(CreateDstRemover(Destination.GetSender(), SchemeShard, {}, 1, 1,
-            TReplication::ETargetKind::Topic, missing, Destination.GetPathId("/Root/replication")));
+        Destination.GetRuntime().Register(CreateDstRemover({
+            .Parent = Destination.GetSender(),
+            .SchemeShardId = SchemeShard,
+            .Proxy = TActorId(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Topic,
+            .DstPathId = missing,
+            .ReplicationPathId = Destination.GetPathId("/Root/replication"),
+        }));
         const auto cleanup = Destination.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDropDstResult>(Destination.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(cleanup->Get()->Status, NKikimrScheme::StatusSuccess);
     }
@@ -212,8 +220,14 @@ public:
         const auto dropped = client.DropTopic("/Root/topic").GetValueSync();
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         for (const auto state : {TReplication::EState::Ready, TReplication::EState::Done}) {
-            Destination.GetRuntime().Register(CreateDstTopicAlterer(Destination.GetSender(), SchemeShard,
-                1, 1, pathId, state, {}));
+            Destination.GetRuntime().Register(CreateDstTopicAlterer({
+                .Parent = Destination.GetSender(),
+                .SchemeShardId = SchemeShard,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .DstPathId = pathId,
+                .DesiredState = state,
+            }, {}));
             const auto result = Destination.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(Destination.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, state == TReplication::EState::Ready
                 ? NKikimrScheme::StatusPathDoesNotExist : NKikimrScheme::StatusSuccess);
@@ -536,8 +550,16 @@ public:
         Runtime.Initialize(TAppPrepare().Unwrap());
         Parent = Runtime.AllocateEdgeActor();
         Proxy = Runtime.AllocateEdgeActor();
-        Remover = Runtime.Register(CreateStreamRemover(Parent, Proxy, 1, 1,
-            TReplication::ETargetKind::Topic, "/Root/topic", "consumer", identity));
+        Remover = Runtime.Register(CreateStreamRemover({
+            .Parent = Parent,
+            .Proxy = Proxy,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Topic,
+            .SrcPath = "/Root/topic",
+            .StreamName = "consumer",
+            .SrcIdentity = identity,
+        }));
         Runtime.EnableScheduleForActor(Remover);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
         Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
@@ -547,8 +569,16 @@ public:
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
         const auto start = Runtime.GetCurrentTime();
         Reply(NYdb::EStatus::UNAUTHORIZED);
+        Regrant();
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
         UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
+    }
+
+    // A retry gives the permission back and asks for it again.
+    void Regrant() {
+        Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelDropStream>(Parent);
+        Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
+        Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
     }
 
     void CheckAmbiguousAbsence() {
@@ -569,6 +599,7 @@ public:
             const auto start = Runtime.GetCurrentTime();
             Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
                 NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(status, {}), parent, std::move(children))));
+            Regrant();
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
             UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
         }
@@ -781,6 +812,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TConsumerRemovalFixture test("20");
         test.DescribeTopic(20);
         test.Deny();
+        test.Regrant();
         test.DescribeTopic(40);
         test.DescribePath(40);
         test.CheckFinished();
@@ -1022,8 +1054,14 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             const auto alter = [&](TReplication::EState state) {
                 TTopicMirrorSettings settings;
                 settings.Config->SetConsumer("replicator");
-                runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root"),
-                    1, 1, env.GetPathId("/Root/topic"), state, std::move(settings)));
+                runtime.Register(CreateDstTopicAlterer({
+                    .Parent = env.GetSender(),
+                    .SchemeShardId = env.GetSchemeshardId("/Root"),
+                    .ReplicationId = 1,
+                    .TargetId = 1,
+                    .DstPathId = env.GetPathId("/Root/topic"),
+                    .DesiredState = state,
+                }, std::move(settings)));
                 const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
                 UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
                 return env.GetDescription("/Root/topic").GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
@@ -1071,8 +1109,14 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirrorSettings settings;
         settings.Config->SetConsumer("replicator");
         auto& runtime = env.GetRuntime();
-        runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root"),
-            1, 1, env.GetPathId("/Root/topic"), TReplication::EState::Removing, std::move(settings)));
+        runtime.Register(CreateDstTopicAlterer({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = env.GetPathId("/Root/topic"),
+            .DesiredState = TReplication::EState::Removing,
+        }, std::move(settings)));
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
         const auto restored = env.GetDescription("/Root/topic").GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
@@ -1095,8 +1139,16 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         const TPathId destination(1, 2);
         TTopicMirrorSettings mirror;
         mirror.Config->SetConsumer("mirror");
-        const auto alterer = runtime.Register(CreateDstTopicAlterer(parent, destination.OwnerId,
-            1, 1, destination, TReplication::EState::Ready, std::move(mirror), true, TPathId(1, 3)));
+        const auto alterer = runtime.Register(CreateDstTopicAlterer({
+            .Parent = parent,
+            .SchemeShardId = destination.OwnerId,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = destination,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = true,
+            .ReplicationPathId = TPathId(1, 3),
+        }, std::move(mirror)));
 
         runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
         NTxProxy::TTxProxyServices services;
@@ -1133,6 +1185,68 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionStrategy().GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
         UNIT_ASSERT(prepared.GetPartitionStrategy().GetPartitionStrategyType() == (HasStrategy
             ? NKikimrPQ::TPQTabletConfig::CAN_SPLIT : NKikimrPQ::TPQTabletConfig::DISABLED));
+    }
+
+    // A partition increase refused by a quota is reported instead of retried forever.
+    Y_UNIT_TEST(PartitionIncreaseOverQuotaIsReported) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto allocator = runtime.AllocateEdgeActor();
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeTxProxyID(), allocator);
+
+        const TPathId destination(1, 2);
+        TTopicMirrorSettings mirror;
+        mirror.Config->SetConsumer("mirror");
+        const auto alterer = runtime.Register(CreateDstTopicAlterer({
+            .Parent = parent,
+            .SchemeShardId = destination.OwnerId,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .DstPathId = destination,
+            .DesiredState = TReplication::EState::Ready,
+            .PartitionCount = 4,
+        }, std::move(mirror)));
+        runtime.EnableScheduleForActor(alterer);
+
+        ui64 txId = 100;
+        const auto attempt = [&](const TString& reason) {
+            runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
+            NTxProxy::TTxProxyServices services;
+            services.LeaderPipeCache = pipeCache;
+            runtime.Send(alterer, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(++txId, services, {}));
+
+            const auto describe = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            response->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            response->Record.SetPath("/Root/topic");
+            auto& description = *response->Record.MutablePathDescription();
+            description.MutableSelf()->SetName("topic");
+            auto* topic = description.MutablePersQueueGroup();
+            topic->SetTotalGroupCount(1);
+            topic->AddPartitions()->SetPartitionId(0);
+            topic->MutablePQTabletConfig()->SetReplicationSourceConsumer("mirror");
+            runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
+
+            const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            const auto& proposal = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction&>(*next->Get()->Ev);
+            UNIT_ASSERT_VALUES_EQUAL(proposal.Record.GetTransaction(0).GetAlterPersQueueGroup().GetTotalGroupCount(), 4);
+            runtime.Send(new IEventHandle(alterer, pipeCache, new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
+                NKikimrScheme::StatusResourceExhausted, txId, destination.OwnerId, reason)));
+        };
+
+        // A full SchemeShard in-flight limit clears by waiting: keep retrying past the quota cap.
+        for (ui32 i = 0; i <= 30; ++i) {
+            attempt("the limit of operations with tx type TxAlterPQGroup has been exceeded, limit: 10");
+        }
+        for (ui32 i = 0; i <= 30; ++i) {
+            attempt("data stream shards limit exceeded, limit: 1");
+        }
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(parent);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusResourceExhausted);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "data stream shards limit exceeded");
     }
 
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {

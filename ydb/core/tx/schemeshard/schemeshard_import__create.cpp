@@ -368,6 +368,8 @@ struct TSchemeShard::TImport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
         importInfo->CanRestoreRateLimiterMetering = request.GetCanRestoreRateLimiterMetering();
 
         NIceDb::TNiceDb db(txc.DB);
+        importInfo->EnableBackupTableChecksum =
+            AppData()->FeatureFlags.GetEnableBackupTableChecksum();
         Self->PersistCreateImport(db, *importInfo);
 
         importInfo->State = initialState;
@@ -659,6 +661,22 @@ private:
         if (importInfo->IsFinished()) {
             Self->EraseEncryptionKey(db, *importInfo);
             AuditLogImportEnd(*importInfo.Get(), Self);
+        }
+    }
+
+    void ContinueAfterData(TImportInfo& info, ui32 idx) {
+        auto& item = info.Items.at(idx);
+        if (PrepareNextBuildableIndex(Self, item)) {
+            item.State = EState::BuildIndexes;
+            AllocateTxId(info, idx);
+        } else if (
+            item.NextChangefeedIdx < item.Changefeeds.changefeeds_size()
+            && AppData()->FeatureFlags.GetEnableChangefeedsImport())
+        {
+            item.State = EState::CreateChangefeed;
+            AllocateTxId(info, idx);
+        } else {
+            FinishImportItem(info, idx);
         }
     }
 
@@ -1549,12 +1567,20 @@ private:
         }
 
         for (ui32 i : xrange(importInfo.Items.size())) {
-            KillChildActors(importInfo.Items[i]);
+            auto& other = importInfo.Items[i];
+            KillChildActors(other);
             if (i == itemIdx) {
                 continue;
             }
+            if (const auto issue = GetChecksumIssue(importInfo, other, other.WaitTxId)) {
+                if (other.Issue) {
+                    other.Issue += "\n";
+                }
+                other.Issue += issue;
+                Self->PersistImportItemState(db, importInfo, i);
+            }
 
-            switch (importInfo.Items.at(i).State) {
+            switch (other.State) {
             case EState::Transferring:
                 CancelTransferring(importInfo, i);
                 break;
@@ -1583,12 +1609,24 @@ private:
         }
     }
 
-    void CancelAndPersist(NIceDb::TNiceDb& db, TImportInfo::TPtr importInfo, ui32 itemIdx, TStringBuf issue, TStringBuf marker) {
+    void CancelAndPersist(
+        NIceDb::TNiceDb& db,
+        TImportInfo::TPtr importInfo,
+        ui32 itemIdx,
+        TStringBuf issue,
+        TStringBuf marker)
+    {
         if (itemIdx != ui32(-1)) {
             Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
             auto& item = importInfo->Items[itemIdx];
 
             item.Issue = issue;
+            if (item.WaitTxId == InvalidTxId
+                && item.SubState == ESubState::Proposed
+                && (item.State == EState::Transferring || item.State == EState::BuildIndexes))
+            {
+                item.State = EState::Cancelled;
+            }
             PersistImportItemState(db, *importInfo, itemIdx);
 
             if (importInfo->State != EState::Waiting) {
@@ -1612,31 +1650,91 @@ private:
         SendNotificationsIfFinished(importInfo);
     }
 
-    TMaybe<TString> GetIssues(const TImportInfo::TItem& item, TTxId restoreTxId) {
-        if (item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN) {
-            Y_ABORT_UNLESS(Self->ColumnTables.contains(item.DstPathId));
-            TColumnTableInfo::TPtr table = Self->ColumnTables.at(item.DstPathId).GetPtr();
-            return GetIssues(table, restoreTxId);
-        } else {
-            Y_ABORT_UNLESS(Self->Tables.contains(item.DstPathId));
-            TTableInfo::TPtr table = Self->Tables.at(item.DstPathId);
-            return GetIssues(table, restoreTxId);
+    const TTableInfo::TBackupRestoreResult* FindRestoreResult(
+        const TItem& item,
+        TTxId restoreTxId) const
+    {
+        if (!item.Table || restoreTxId == InvalidTxId) {
+            return nullptr;
         }
+        if (item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN) {
+            if (Self->ColumnTables.contains(item.DstPathId)) {
+                const auto& history =
+                    Self->ColumnTables.at(item.DstPathId).GetPtr()->RestoreHistory;
+                const auto it = history.find(restoreTxId);
+                return it == history.end() ? nullptr : &it->second;
+            }
+        } else if (const auto* table = Self->Tables.FindPtr(item.DstPathId)) {
+            const auto& history = (*table)->RestoreHistory;
+            const auto it = history.find(restoreTxId);
+            return it == history.end() ? nullptr : &it->second;
+        }
+        return nullptr;
     }
 
-    template <typename TTable>
-    TMaybe<TString> GetIssues(const TTable& table, TTxId restoreTxId) {
-        Y_ABORT_UNLESS(table->RestoreHistory.contains(restoreTxId));
-        const auto& result = table->RestoreHistory.at(restoreTxId);
+    TString GetChecksumIssue(
+        const TImportInfo& importInfo,
+        const TItem& item,
+        TTxId restoreTxId) const
+    {
+        const auto& expected = item.Metadata.GetTableChecksum();
+        if (!importInfo.ShouldValidateTableChecksum() || item.ParentIdx != Max<ui32>() || !expected) {
+            return {};
+        }
+        const auto* result = FindRestoreResult(item, restoreTxId);
+        if (!result || result->SuccessShardCount != result->TotalShardCount) {
+            return {};
+        }
 
-        if (result.TotalShardCount == result.SuccessShardCount) {
+        TString issue;
+        if (expected->Error) {
+            issue = TStringBuilder() << "exported checksum unavailable: " << expected->ToString();
+        } else {
+            try {
+                const auto actual =
+                    ToTableChecksum(result->GetMergedTableDigest(expected->Algorithm, true));
+                if (actual != *expected) {
+                    issue = TStringBuilder()
+                        << "table checksum mismatch (version " << NBackup::TTableChecksum::Version
+                        << "): expected " << expected->ToString()
+                        << "; actual " << actual.ToString();
+                }
+            } catch (const std::exception& e) {
+                issue = TStringBuilder() << "table checksum validation failed: " << e.what();
+            }
+        }
+        return issue ? TString(TStringBuilder() << item.DstPathName << ": " << issue) : TString();
+    }
+
+    TMaybe<TString> GetIssues(const TImportInfo::TItem& item, TTxId restoreTxId) {
+        // A completed restore can be replayed after the destination was dropped or replaced
+        const auto path = TPath::Resolve(item.DstPathName, Self);
+        const bool columnTable = item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN;
+        const bool tableExists = columnTable ? Self->ColumnTables.contains(item.DstPathId)
+                                             : Self->Tables.contains(item.DstPathId);
+        if (!tableExists
+            || !path.IsResolved()
+            || path.IsDeleted()
+            || path.IsUnderDeleting()
+            || path.Base()->PathId != item.DstPathId)
+        {
+            return TStringBuilder()
+                << item.DstPathName << ": destination table is no longer available";
+        }
+        const auto* result = FindRestoreResult(item, restoreTxId);
+        if (!result) {
+            return TStringBuilder()
+                << "Restore result is no longer available for transaction " << restoreTxId;
+        }
+
+        if (result->TotalShardCount == result->SuccessShardCount) {
             return Nothing();
         }
 
         TStringBuilder output;
         bool first = true;
 
-        for (const auto& [shardId, status] : result.ShardStatuses) {
+        for (const auto& [shardId, status] : result->ShardStatuses) {
             if (status.Success) {
                 continue;
             }
@@ -2529,13 +2627,21 @@ private:
                 return CancelAndPersist(db, importInfo, itemIdx, record.GetReason(), "unhappy propose");
             }
 
-            Self->TxIdToImport[txId] = {importInfo->Id, itemIdx};
+            const auto associatedItem = std::pair{ importInfo->Id, itemIdx };
+            const auto [route, inserted] = Self->TxIdToImport.try_emplace(txId, associatedItem);
+            if (!inserted && route->second != associatedItem) {
+                return CancelAndPersist(
+                    db, importInfo, itemIdx, "destination belongs to another import",
+                    "create destination failed");
+            }
         }
 
         item.WaitTxId = txId;
         Self->PersistImportItemState(db, *importInfo, itemIdx);
 
-        if (importInfo->State != EState::Waiting && item.State == EState::Transferring) {
+        if (importInfo->State != EState::Waiting
+            && item.State == EState::Transferring)
+        {
             CancelTransferring(*importInfo, itemIdx);
             return;
         }
@@ -2784,21 +2890,23 @@ private:
             break;
 
         case EState::Transferring:
+            item.WaitTxId = txId;
             if (const auto issue = GetIssues(item, txId)) {
+                item.WaitTxId = InvalidTxId;
                 item.Issue = *issue;
                 Cancel(db, *importInfo, itemIdx, "issues during restore " + *issue);
                 Self->EraseEncryptionKey(db, *importInfo);
             } else {
-                if (PrepareNextBuildableIndex(Self, item)) {
-                    item.State = EState::BuildIndexes;
-                    AllocateTxId(*importInfo, itemIdx);
-                } else if (item.NextChangefeedIdx < item.Changefeeds.changefeeds_size() &&
-                           AppData()->FeatureFlags.GetEnableChangefeedsImport()) {
-                    item.State = EState::CreateChangefeed;
-                    AllocateTxId(*importInfo, itemIdx);
-                } else {
-                    FinishImportItem(*importInfo, itemIdx);
+                item.WaitTxId = InvalidTxId;
+                if (const auto error = GetChecksumIssue(*importInfo, item, txId)) {
+                    item.State = EState::Cancelled;
+                    CancelAndPersist(db, importInfo, itemIdx, error, "checksum validation failed");
+                    if (importInfo->IsFinished()) {
+                        AuditLogImportEnd(*importInfo.Get(), Self);
+                    }
+                    return;
                 }
+                ContinueAfterData(*importInfo, itemIdx);
             }
             break;
 
@@ -2850,7 +2958,16 @@ private:
             return SendNotificationsIfFinished(importInfo);
         }
 
-        if (item.State == EState::Done) {
+        PersistImportProgressAndNotify(importInfo, itemIdx, db, ctx);
+    }
+
+    void PersistImportProgressAndNotify(
+        const TImportInfo::TPtr& importInfo,
+        ui32 itemIdx,
+        NIceDb::TNiceDb& db,
+        const TActorContext& ctx)
+    {
+        if (importInfo->Items.at(itemIdx).State == EState::Done) {
             // The base table is marked as imported only when all its impl tables are imported.
             KickParentFinalize(*importInfo, itemIdx, db);
         }

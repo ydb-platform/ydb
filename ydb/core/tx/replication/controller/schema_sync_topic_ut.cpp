@@ -448,6 +448,39 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1), (TVector<TString>{"a"}));
     }
 
+    // A split during the mirror create waits for the create: failing it earlier would orphan the mirror.
+    Y_UNIT_TEST(SplitDuringCreateWaitsForTheMirror) {
+        TTopicSyncEnv env;
+        env.WaitInitialRound();
+        env.HoldAllocateTxId(true);
+        Y_DEFER { env.HoldAllocateTxId(false); };
+
+        env.CreateTopic(env.Source, SrcTopic);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && *env.AllocateHeldCount > 0; }, "create held");
+        env.SplitSourcePartition(SrcTopic, 0);
+        const auto split = TInstant::Now();
+        // A walk that read the topic before the split may finish after it: wait for the next one too.
+        // An error stops the walks, so it also ends the wait.
+        env.WaitFor([&] { return env.WalkedAfter(split) || !env.ReplicationIssue().empty(); }, "post-split walk");
+        const auto walked = TInstant::Now();
+        env.WaitFor([&] { return env.WalkedAfter(walked) || !env.ReplicationIssue().empty(); }, "walk started after the split");
+        UNIT_ASSERT_C(!env.ReplicationIssue().Contains("Source topic cannot be followed"), env.ReplicationIssue());
+
+        env.HoldAllocateTxId(false);
+        env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
+        UNIT_ASSERT(env.DstExists(DstTopic));
+
+        auto& runtime = env.Destination.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        auto drop = MakeHolder<TEvController::TEvDropReplication>();
+        env.ReplicationPathId.ToProto(drop->Record.MutablePathId());
+        drop->Record.SetCascade(true);
+        ForwardToTablet(runtime, env.ControllerId, edge, drop.Release());
+        auto result = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(edge, TDuration::Seconds(60));
+        UNIT_ASSERT_C(result, "Timed out waiting for the replication drop");
+        env.WaitFor([&] { return !env.DstExists(DstTopic); }, "mirror dropped with the replication");
+    }
+
     static NTestHelpers::TFeatureFlags TopicSchemaReplicationFlags() {
         auto flags = TSchemaSyncEnv::TopicFlags();
         flags.FeatureFlags.SetEnableTopicSchemaReplication(true);

@@ -25,9 +25,6 @@ TClientCommandInternalRoot::TClientCommandInternalRoot(const TString& name, cons
 
 void TClientCommandInternalRoot::Config(TConfig& config) {
     TClientCommandRoot::Config(config);
-    config.Opts->AddLongOption("y-scope", "Scope in which the commands will be executed")
-        .RequiredArgument("SCOPE")
-        .StoreResult(&config.YScope);
     RemoveOption(config.Opts->GetOpts(), "svnrevision");
 }
 

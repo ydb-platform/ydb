@@ -2283,7 +2283,8 @@ TNodeResult TSqlExpression::YqlXorSubExpr(
 
     Token(alt.GetToken2());
 
-    if (alt.HasBlock3()) {
+    const bool isCompact = alt.HasBlock3();
+    if (isCompact) {
         Token(alt.GetBlock3().GetToken1());
         Ctx_.IncrementMonCounter("sql_features", "IsCompactHint");
     }
@@ -2302,11 +2303,13 @@ TNodeResult TSqlExpression::YqlXorSubExpr(
 
     TNodePtr expr;
     if (auto source = GetYqlSource(*rhs)) {
-        expr = BuildYqlInSubquery(std::move(source), std::move(lhs), alt.HasBlock3());
+        expr = BuildYqlInSubquery(std::move(source), std::move(lhs), isCompact);
     } else {
-        TNodePtr hints = BuildTuple(Ctx_.Pos(), {});
-        if (alt.HasBlock3()) {
-            hints = BuildTuple(Ctx_.Pos(), {BuildTuple(Ctx_.Pos(), {BuildQuotedAtom(Ctx_.Pos(), "isCompact")})});
+        const auto pos = Ctx_.Pos();
+        TNodePtr hints = BuildTuple(pos, {});
+        if (isCompact) {
+            auto sizeHint = BuildTuple(pos, {BuildQuotedAtom(pos, "isCompact", NYql::TNodeFlags::Default)});
+            hints = BuildTuple(pos, {sizeHint});
         }
         TVector<TNodePtr> args = {
             std::move(lhs),

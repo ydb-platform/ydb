@@ -11,6 +11,7 @@ PEERDIR(
     library/cpp/http/io
     library/cpp/http/misc
     ydb/library/http_proxy/error
+    ydb/services/sqs_topic/queue_url
 )
 
 END()

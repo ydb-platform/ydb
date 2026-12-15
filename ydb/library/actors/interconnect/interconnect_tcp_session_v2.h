@@ -56,6 +56,7 @@ namespace NActors {
         void CloseInputSession() override;
         ERdmaState GetRdmaState() const override { return ERdmaState::None; }
         bool SupportsContinuation() const override { return false; }
+        EInterconnectSessionVersion GetSessionVersion() const override { return EInterconnectSessionVersion::V2; }
 
         const TSessionParams& GetParams() const override { return Params; }
         const TIntrusivePtr<NInterconnect::TStreamSocket>& GetSocket() const override { return Socket; }

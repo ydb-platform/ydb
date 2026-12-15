@@ -209,6 +209,8 @@ public:
                 Y_UNUSED(id);
                 columnHints.push_back(name);
             }
+        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body)) {
+            columnHints = NamedSetColumnHints(*set);
         }
         auto root = MakeIntrusive<TOpRoot>(std::move(plan.Op), Pos(query.Range), std::move(columns), std::move(columnHints));
         // Expressions hold a pointer to their plan properties. Moving ownership
@@ -237,6 +239,20 @@ public:
         const bool searched = !write.Input && write.Rows.empty();
         const auto input = LowerWriteInput(write, searched);
         auto values = BuildWriteValues(write, metadata, searched, input);
+        if (const auto* sequences = Annotations.WriteSequences.FindPtr(&write)) {
+            TOrderedIUs<TString> generated;
+            for (const auto& name : *sequences) {
+                generated.Append(Props.InfoUnitRegistry.Add(TInfoUnit("", name)), name);
+            }
+            // Allocate once per final input row, using the existing sequencing
+            // barrier and runtime connection. Explicit values bypass this step.
+            values.Op = MakeIntrusive<TOpSequencer>(values.Op, pos, table.Table, values.Columns, generated);
+            auto columns = std::move(values.Columns).Items();
+            for (const auto& [id, name] : generated.Items()) { columns.emplace_back(id, name); }
+            // The legacy importer takes effect columns from the sorted row schema.
+            std::sort(columns.begin(), columns.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+            values.Columns = TOrderedIUs<TString>(std::move(columns));
+        }
         auto effect = SelectWriteEffect(write, metadata, searched, settings);
         auto returning = BuildReturningColumns(write, settings);
         effect.Options.Columns = std::move(values.Columns);
@@ -249,6 +265,31 @@ public:
     }
 
 private:
+    TVector<TString> NamedSetColumnHints(const TSetOperation& set) const {
+        const auto hasNamedProjection = [this](const TQuery& arm) {
+            const auto* select = std::get_if<TSelect>(&arm.Body);
+            return select && !arm.Parenthesized
+                && std::all_of(select->Columns.begin(), select->Columns.end(), [this](const auto& item) {
+                    return item.Alias || Names.ColumnReferences.contains(item.Expression.get());
+                });
+        };
+        if (!hasNamedProjection(*set.Left) || !hasNamedProjection(*set.Right)) {
+            return {};
+        }
+
+        // SQL v1's YqlSelectWriteOptions uses the first arm's projection order
+        // for named set results and omits hints if that order matches the struct.
+        // The operator's output bindings and presentation order are independent.
+        TVector<TString> hints;
+        for (const auto id : Names.QueryOutputs.at(set.Left.get())) {
+            hints.push_back(Names.Columns[id].Name);
+        }
+        if (std::is_sorted(hints.begin(), hints.end())) {
+            return {};
+        }
+        return hints;
+    }
+
     struct TWriteValues {
         TIntrusivePtr<IOperator> Op;
         // Destination fields after conversion/defaults, including new/old row

@@ -493,7 +493,9 @@ private:
                 .AddTypeAnnotationTransformer()
                 .AddPostTypeAnnotation()
                 .Add(CreateKqpBuildPhysicalQueryTransformer(OptimizeCtx, BuildQueryCtx), "BuildPhysicalQuery")
-                .Add(CreateKqpTxsHashFuncPropagateTransformer(*typesCtx, Config), "HashFuncPropagate")
+                .Add(CreateKqpTxsHashFuncPropagateTransformer(Config), "HashFuncPropagate")
+                .AddTypeAnnotationTransformer()
+                .AddPostTypeAnnotation()
                 .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
                 .Build(false);
 

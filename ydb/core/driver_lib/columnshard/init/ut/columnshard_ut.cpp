@@ -16,82 +16,82 @@
 #include <util/generic/hash_set.h>
 
 namespace NKikimr {
-    namespace {
+namespace {
 
-        struct TFixture {
-            static constexpr ui32 NodeId = 42;
-            TAppData AppData{1, 2, 7, 3, TMap<TString, ui32>{}, nullptr, nullptr, nullptr, nullptr};
-            NKikimrConfig::TAppConfig Config;
-            TBasicKikimrServicesMask ServicesMask;
+struct TFixture {
+    static constexpr ui32 NodeId = 42;
+    TAppData AppData{1, 2, 7, 3, TMap<TString, ui32>{}, nullptr, nullptr, nullptr, nullptr};
+    NKikimrConfig::TAppConfig Config;
+    TBasicKikimrServicesMask ServicesMask;
 
-            TFixture() {
-                AppData.Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-                ServicesMask.DisableAll();
-            }
+    TFixture() {
+        AppData.Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        ServicesMask.DisableAll();
+    }
 
-            TIntrusivePtr<IServiceInitializer> CreateInitializer() {
-                return CreateColumnShardServiceInitializer({Config, ServicesMask, NodeId, &AppData, {}});
-            }
-        };
+    TIntrusivePtr<IServiceInitializer> CreateInitializer() {
+        return CreateColumnShardServiceInitializer({Config, ServicesMask, NodeId, &AppData, {}});
+    }
+};
 
-    } // namespace
+} // namespace
 
-    Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
-        Y_UNIT_TEST(RegistersColumnShardAndPreservesOtherTablets) {
+Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
+    Y_UNIT_TEST(RegistersColumnShardAndPreservesOtherTablets) {
+        TFixture fixture;
+        TLocalConfig local;
+        local.TabletClassInfo[TTabletTypes::DataShard].Priority = 42;
+        TServiceInitializersList initializers;
+        initializers.AddServiceInitializer(fixture.CreateInitializer());
+        initializers.RegisterTablets(&local, &fixture.AppData);
+
+        UNIT_ASSERT_VALUES_EQUAL(local.TabletClassInfo.size(), 2);
+        const auto& columnShard = local.TabletClassInfo.at(TTabletTypes::ColumnShard).SetupInfo;
+        UNIT_ASSERT(columnShard);
+        UNIT_ASSERT_VALUES_EQUAL(local.TabletClassInfo.at(TTabletTypes::DataShard).Priority, 42);
+    }
+
+    Y_UNIT_TEST(ServiceFlagsSelectServicesIndependently) {
+        using TMetadataPolicy = NOlap::NGeneralCache::TPortionsMetadataCachePolicy;
+        using TColumnDataPolicy = NOlap::NGeneralCache::TColumnDataCachePolicy;
+        for (ui32 flags = 0; flags < 32; ++flags) {
             TFixture fixture;
-            TLocalConfig local;
-            local.TabletClassInfo[TTabletTypes::DataShard].Priority = 42;
-            TServiceInitializersList initializers;
-            initializers.AddServiceInitializer(fixture.CreateInitializer());
-            initializers.RegisterTablets(&local, &fixture.AppData);
-
-            UNIT_ASSERT_VALUES_EQUAL(local.TabletClassInfo.size(), 2);
-            const auto& columnShard = local.TabletClassInfo.at(TTabletTypes::ColumnShard).SetupInfo;
-            UNIT_ASSERT(columnShard);
-            UNIT_ASSERT_VALUES_EQUAL(local.TabletClassInfo.at(TTabletTypes::DataShard).Priority, 42);
-        }
-
-        Y_UNIT_TEST(ServiceFlagsSelectServicesIndependently) {
-            using TMetadataPolicy = NOlap::NGeneralCache::TPortionsMetadataCachePolicy;
-            using TColumnDataPolicy = NOlap::NGeneralCache::TColumnDataCachePolicy;
-            for (ui32 flags = 0; flags < 32; ++flags) {
-                TFixture fixture;
-                auto& mask = fixture.ServicesMask;
-                mask.EnableBlobCache = flags & 1;
-                mask.EnableGeneralCachePortionsMetadata = flags & 2;
-                mask.EnableGeneralCacheColumnData = flags & 4;
-                mask.EnableOverloadManager = flags & 8;
-                mask.EnableCsFlowControlManager = flags & 16;
-                THashSet<NActors::TActorId> expectedIds;
-                if (mask.EnableBlobCache) {
-                    expectedIds.insert(NBlobCache::MakeBlobCacheServiceId());
-                }
-                if (mask.EnableGeneralCachePortionsMetadata) {
-                    expectedIds.insert(NGeneralCache::TServiceOperator<TMetadataPolicy>::MakeServiceId(TFixture::NodeId));
-                }
-                if (mask.EnableGeneralCacheColumnData) {
-                    expectedIds.insert(NGeneralCache::TServiceOperator<TColumnDataPolicy>::MakeServiceId(TFixture::NodeId));
-                }
-                if (mask.EnableOverloadManager) {
-                    expectedIds.insert(NColumnShard::NOverload::TOverloadManagerServiceOperator::MakeServiceId());
-                }
-                if (mask.EnableCsFlowControlManager) {
-                    expectedIds.insert(NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::MakeServiceId(TFixture::NodeId));
-                }
-
-                NActors::TActorSystemSetup setup;
-                fixture.CreateInitializer()->InitializeServices(&setup, &fixture.AppData);
-                UNIT_ASSERT_VALUES_EQUAL(setup.LocalServices.size(), expectedIds.size());
-                for (const auto& [id, command] : setup.LocalServices) {
-                    UNIT_ASSERT(command.Actor);
-                    UNIT_ASSERT_VALUES_EQUAL(expectedIds.erase(id), 1);
-                    UNIT_ASSERT_VALUES_EQUAL(command.PoolId, fixture.AppData.UserPoolId);
-                    UNIT_ASSERT_VALUES_EQUAL(command.MailboxType,
-                                             id == NBlobCache::MakeBlobCacheServiceId() ? NActors::TMailboxType::ReadAsFilled : NActors::TMailboxType::HTSwap);
-                }
-                UNIT_ASSERT(expectedIds.empty());
+            auto& mask = fixture.ServicesMask;
+            mask.EnableBlobCache = flags & 1;
+            mask.EnableGeneralCachePortionsMetadata = flags & 2;
+            mask.EnableGeneralCacheColumnData = flags & 4;
+            mask.EnableOverloadManager = flags & 8;
+            mask.EnableCsFlowControlManager = flags & 16;
+            THashSet<NActors::TActorId> expectedIds;
+            if (mask.EnableBlobCache) {
+                expectedIds.insert(NBlobCache::MakeBlobCacheServiceId());
             }
+            if (mask.EnableGeneralCachePortionsMetadata) {
+                expectedIds.insert(NGeneralCache::TServiceOperator<TMetadataPolicy>::MakeServiceId(TFixture::NodeId));
+            }
+            if (mask.EnableGeneralCacheColumnData) {
+                expectedIds.insert(NGeneralCache::TServiceOperator<TColumnDataPolicy>::MakeServiceId(TFixture::NodeId));
+            }
+            if (mask.EnableOverloadManager) {
+                expectedIds.insert(NColumnShard::NOverload::TOverloadManagerServiceOperator::MakeServiceId());
+            }
+            if (mask.EnableCsFlowControlManager) {
+                expectedIds.insert(NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::MakeServiceId(TFixture::NodeId));
+            }
+
+            NActors::TActorSystemSetup setup;
+            fixture.CreateInitializer()->InitializeServices(&setup, &fixture.AppData);
+            UNIT_ASSERT_VALUES_EQUAL(setup.LocalServices.size(), expectedIds.size());
+            for (const auto& [id, command] : setup.LocalServices) {
+                UNIT_ASSERT(command.Actor);
+                UNIT_ASSERT_VALUES_EQUAL(expectedIds.erase(id), 1);
+                UNIT_ASSERT_VALUES_EQUAL(command.PoolId, fixture.AppData.UserPoolId);
+                UNIT_ASSERT_VALUES_EQUAL(command.MailboxType,
+                                         id == NBlobCache::MakeBlobCacheServiceId() ? NActors::TMailboxType::ReadAsFilled : NActors::TMailboxType::HTSwap);
+            }
+            UNIT_ASSERT(expectedIds.empty());
         }
-    } // Y_UNIT_TEST_SUITE(TColumnShardInitializerTest)
+    }
+} // Y_UNIT_TEST_SUITE(TColumnShardInitializerTest)
 
 } // namespace NKikimr

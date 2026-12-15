@@ -190,14 +190,14 @@ namespace NUnifiedAgent::NPrivate {
 
         struct TReceiveLimit {
             size_t Bytes = Max<size_t>();
-            bool Advertised = false;
 
             void Update(TFMaybe<size_t> value) {
-                Advertised = value.Defined();
-                if (Advertised) {
+                if (value.Defined()) {
                     Bytes = *value;
                 }
             }
+
+            void ObserveRejection(const grpc::Status& status);
         };
 
         class TRequestBuilder {
@@ -213,15 +213,6 @@ namespace NUnifiedAgent::NPrivate {
 
             inline size_t GetSerializedRequestSize() const {
                 return SerializedRequestSize;
-            }
-
-            size_t GetSerializedRequestLimit() const {
-                // A reconnect can omit the header. Retain the last known cap
-                // and also respect the sender's wire budget for deferred records.
-                if (HasDeferredPayload && !ReceiveLimit.Advertised) {
-                    return Min(RequestPayloadLimitBytes, ReceiveLimit.Bytes);
-                }
-                return ReceiveLimit.Bytes;
             }
 
             inline size_t GetRequestPayloadSize() const {
@@ -252,7 +243,6 @@ namespace NUnifiedAgent::NPrivate {
             size_t RequestPayloadLimitBytes;
             size_t SerializedRequestSize;
             TReceiveLimit ReceiveLimit;
-            bool HasDeferredPayload = false;
             bool CountersInvalid;
         };
 

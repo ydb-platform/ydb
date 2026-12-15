@@ -804,7 +804,6 @@ namespace NUnifiedAgent::NPrivate {
     void TClientSession::TRequestBuilder::ResetCounters() {
         RequestPayloadSize = 0;
         SerializedRequestSize = 0;
-        HasDeferredPayload = false;
         PwTarget.Clear();
         PwTarget.ConstructInPlace();
         CountersInvalid = false;
@@ -817,7 +816,7 @@ namespace NUnifiedAgent::NPrivate {
         while (lo < size) {
             const size_t mid = lo + (size - lo + 1) / 2;
             payload.SetValueSize(mid);
-            if (PwTarget->ByteSizeLong() <= GetSerializedRequestLimit()) {
+            if (PwTarget->ByteSizeLong() <= ReceiveLimit.Bytes) {
                 lo = mid;
             } else {
                 size = mid - 1;
@@ -863,8 +862,7 @@ namespace NUnifiedAgent::NPrivate {
         }
         auto newSerializedRequestSize = PwTarget->ByteSizeLong();
         const auto newPayloadSize = RequestPayloadSize + message.Size;
-        HasDeferredPayload = HasDeferredPayload || deferred;
-        const bool exceedsWireLimit = newSerializedRequestSize > GetSerializedRequestLimit();
+        const bool exceedsWireLimit = newSerializedRequestSize > ReceiveLimit.Bytes;
         // Flush a non-empty batch before considering a shorter representation.
         if (newPayloadSize > RequestPayloadLimitBytes || (exceedsWireLimit && (!deferred || Target.GetDataBatch().SeqNoSize()))) {
             CountersInvalid = true;
@@ -943,7 +941,7 @@ namespace NUnifiedAgent::NPrivate {
             }
 
             const auto addResult = requestBuilder.TryAddMessage(queueItem, *AckSeqNo + i + 1);
-            const size_t serializedLimitToLog = requestBuilder.GetSerializedRequestLimit();
+            const size_t serializedLimitToLog = ReceiveLimit.Bytes;
             if (addResult.LimitExceeded && target.GetDataBatch().SeqNoSize() == 0) {
                 if (addResult.FormatError) {
                     YLOG_ERROR_T("message formatting failed [{}], dropping it", addResult.FormatError);
@@ -1056,9 +1054,36 @@ namespace NUnifiedAgent::NPrivate {
             protocolVersion.Defined() ? ToString(*protocolVersion) : TString("legacy"));
     }
 
+    void TClientSession::TReceiveLimit::ObserveRejection(const grpc::Status& status) {
+        if (status.error_code() != grpc::StatusCode::RESOURCE_EXHAUSTED) {
+            return;
+        }
+
+        // A legacy receiver may omit the header. gRPC's server message-size
+        // filter reports the actual wire limit when it rejects the first batch.
+        // Leave unrelated resource errors to the normal retry path.
+        const auto message = status.error_message();
+        TStringBuf detail(message);
+        if (!detail.SkipPrefix("SERVER: Received message larger than max (")
+                && !detail.SkipPrefix("Received message larger than max (")
+                && !detail.SkipPrefix("grpc: received message larger than max (")) {
+            return;
+        }
+        TStringBuf actual, maximum;
+        size_t sent, limit;
+        if (detail.ChopSuffix(")") && detail.TrySplit(" vs. ", actual, maximum)
+                && TryFromString(actual, sent) && TryFromString(maximum, limit)
+                && limit && limit < sent && limit < Bytes) {
+            Bytes = limit;
+        }
+    }
+
     void TClientSession::OnGrpcCallFinished(const grpc::Status& finishStatus) {
         Y_ABORT_UNLESS(!Closed);
         Y_ABORT_UNLESS(ActiveGrpcCall);
+        if (ActiveGrpcCall->Initialized() && GrpcInflightMessages) {
+            ReceiveLimit.ObserveRejection(finishStatus);
+        }
         ActiveGrpcCall = nullptr;
         if (!finishStatus.ok() && finishStatus.error_code() == grpc::StatusCode::ALREADY_EXISTS) {
             SessionId.Clear();

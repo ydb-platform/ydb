@@ -507,6 +507,28 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         }
     }
 
+    Y_UNIT_TEST(LoggingLoginKeepsPeerAndNameBeforeReasonPreview) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableLogConfig()->MutableUAClientConfig()->SetGrpcMaxMessageSize(294);
+        auto file = std::make_shared<TLogQueue>();
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, config, file);
+        const auto primary = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "::1"},
+            {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"detailed_status", "UNAUTHORIZED"}, {"reason", "Invalid password"},
+            {"database", "/Root"}, {"login_user", "myserviceaccount"},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(primary, file->Pop());
+        const auto compact = FormatForReceiver(test, 296);
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(compact.substr(compact.find('{')), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["subject"].GetString(), "{none}");
+        UNIT_ASSERT_VALUES_EQUAL(json["remote_address"].GetString(), "::1");
+        UNIT_ASSERT_VALUES_EQUAL(json["login_user"].GetString(), "myserviceaccount");
+        UNIT_ASSERT_VALUES_EQUAL(json["detailed_status"].GetString(), "UNAUTHORIZED");
+        UNIT_ASSERT(json["truncated_fields"].GetStringSafe().Contains("reason"));
+    }
+
     static void CheckLoginFitsDestination(NKikimrConfig::TAuditConfig::EFormat format, size_t limit, size_t nameSize) {
         const TString name(nameSize, 'a');
         const TString token = "header." + TString(name.size() * 4 / 3, 'b') + ".**";
@@ -637,14 +659,16 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=");
             if (limit == 265) {
                 const auto received = FormatForReceiver(test, limit);
-                UNIT_ASSERT_STRING_CONTAINS(received, "reason=bbbb");
-                UNIT_ASSERT_STRING_CONTAINS(received, "login_user=aaaa");
+                UNIT_ASSERT_STRING_CONTAINS(received, "subject={none}, remote_address=::1");
+                UNIT_ASSERT_STRING_CONTAINS(received, "detailed_status=UNAUTHORIZED, login_user=aaaa");
+                UNIT_ASSERT(!received.Contains("reason="));
                 // Maximum-width sequence and timestamp leave less payload space.
                 const auto overhead = AgentRequestSize(result) - (result.size() - 1);
                 const auto compact = test.FormatAgentPayload(limit - overhead);
                 UNIT_ASSERT_VALUES_EQUAL(AgentRequestSize(compact), limit);
-                UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}");
-                UNIT_ASSERT_STRING_CONTAINS(compact, "detailed_status=UNAUTHORIZED, login_user=aaaa");
+                UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}, remote_address=::1");
+                UNIT_ASSERT_STRING_CONTAINS(compact, "detailed_status=UNAUTHORIZED, login_user=a");
+                UNIT_ASSERT_STRING_CONTAINS(compact, "truncated_fields=reason login_user sanitized_token");
                 UNIT_ASSERT(!compact.Contains("reason="));
             }
         }

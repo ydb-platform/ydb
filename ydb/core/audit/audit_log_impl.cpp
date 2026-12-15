@@ -60,38 +60,34 @@ struct TEvAuditLog {
     };
 };
 
-TString GetJsonLog(TInstant time, const TAuditLogParts& parts) {
-    TStringStream ss;
-    ss << time << ": ";
-    NJsonWriter::TBuf json(NJsonWriter::HEM_UNSAFE, &ss);
+static void WriteJsonLog(IOutputStream& ss, TInstant time, const TAuditLogParts& parts, bool compatible) {
+    if (!compatible) {
+        ss << time << ": ";
+    }
+    NJsonWriter::TBuf json(compatible ? NJsonWriter::HEM_DONT_ESCAPE_HTML : NJsonWriter::HEM_UNSAFE, &ss);
     {
         auto obj = json.BeginObject();
+        if (compatible) {
+            obj.WriteKey("@timestamp").WriteString(time.ToString().data())
+                .WriteKey("@log_type").WriteString("audit");
+        }
         for (auto& [k, v] : parts) {
             obj.WriteKey(k).WriteString(v);
         }
         json.EndObject();
     }
     ss << Endl;
+}
+
+TString GetJsonLog(TInstant time, const TAuditLogParts& parts) {
+    TStringStream ss;
+    WriteJsonLog(ss, time, parts, false);
     return ss.Str();
 }
 
 TString GetJsonLogCompatibleLog(TInstant time, const TAuditLogParts& parts) {
     TStringStream ss;
-    NJsonWriter::TBuf json(NJsonWriter::HEM_DONT_ESCAPE_HTML, &ss);
-    {
-        auto obj = json.BeginObject();
-        obj
-            .WriteKey("@timestamp")
-            .WriteString(time.ToString().data())
-            .WriteKey("@log_type")
-            .WriteString("audit");
-
-        for (auto& [k, v] : parts) {
-            obj.WriteKey(k).WriteString(v);
-        }
-        json.EndObject();
-    }
-    ss << Endl;
+    WriteJsonLog(ss, time, parts, true);
     return ss.Str();
 }
 
@@ -146,9 +142,8 @@ static bool QuoteTxtLoginValue(TStringBuf key, TStringBuf value) {
         && PlainTxtPrefix(value) != value.size();
 }
 
-TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
+static void WriteTxtLog(IOutputStream& ss, TInstant time, const TAuditLogParts& parts) {
     const bool isLoginOrLogout = IsLoginOrLogout(parts);
-    TStringStream ss;
     ss << time << ": ";
     for (auto it = parts.begin(); it != parts.end(); it++) {
         if (it != parts.begin())
@@ -161,6 +156,11 @@ TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
         }
     }
     ss << Endl;
+}
+
+TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
+    TStringStream ss;
+    WriteTxtLog(ss, time, parts);
     return ss.Str();
 }
 
@@ -239,6 +239,19 @@ struct TLoginEncoder {
             line.pop_back();
         }
         return line;
+    }
+
+    size_t Measure(const TAuditLogParts& fields) const {
+        if (Envelope) {
+            return (*this)(fields).size();
+        }
+        TCountingOutput out(&Cnull);
+        if (Build == GetTxtLog) {
+            WriteTxtLog(out, Time, fields);
+        } else {
+            WriteJsonLog(out, Time, fields, Build == GetJsonLogCompatibleLog);
+        }
+        return out.Counter() - 1; // The default converter strips the final newline.
     }
 
     // Count just the changing value. Only a JSON envelope needs to see the
@@ -349,7 +362,7 @@ struct TLoginSize {
             }
             small[i].second.clear();
         }
-        const auto size = Encoder(small.empty() ? fields : small).size() + extra;
+        const auto size = Encoder.Measure(small.empty() ? fields : small) + extra;
         return size <= Limit ? size : 0;
     }
 
@@ -416,8 +429,8 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
     };
     static constexpr TReduction byName[] = {
         {"reason", 64, true}, {"reason", 4, true}, {"sanitized_token", 0},
-        {"database", 0}, {"login_user_level", 0}, {"remote_address", 0, true},
-        {"reason", 0, true}, {"detailed_status", 0, true}, {"subject", 0, true},
+        {"database", 0}, {"login_user_level", 0}, {"reason", 0, true},
+        {"remote_address", 0, true}, {"detailed_status", 0, true}, {"subject", 0, true},
     };
     using TReductions = std::span<const TReduction>;
     const auto reductions = authenticated ? TReductions(bySid) : TReductions(byName);
@@ -454,9 +467,11 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
 }
 
 static void WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
-        TInstant time, TAuditLogParts parts) {
+        TInstant time, TAuditLogParts parts, size_t renderedBytes) {
     const TLoginEncoder encode{build, time, backend.GetJsonEnvelope()};
-    const size_t size = FitLogin(parts, encode, backend.MaxRecordBytes());
+    const auto limit = backend.MaxRecordBytes();
+    const size_t size = renderedBytes && !encode.Envelope && renderedBytes <= limit
+        ? renderedBytes : FitLogin(parts, encode, limit);
     if (!size) {
         // Account for rejected input without expanding an unbounded name.
         backend.WriteDeferred(FieldBytes(parts), {});
@@ -479,12 +494,14 @@ static void WriteLog(TInstant time, const TAuditLogParts& parts, TAuditLogItemBu
     for (const auto& backend : backends) {
         try {
             auto* limited = login ? dynamic_cast<ILimitedAuditLogBackend*>(backend.Get()) : nullptr;
-            if (limited && limited->MaxRecordBytes() != Max<size_t>()) {
-                WriteLimitedLogin(*limited, build, time, parts);
-                continue;
-            }
-            if (!line) {
+            const bool deferred = limited && limited->MaxRecordBytes() != Max<size_t>();
+            // A file or stderr sink needs the full line in the same format.
+            if (!line && (!deferred || backends.size() > 1)) {
                 line = build(time, parts);
+            }
+            if (deferred) {
+                WriteLimitedLogin(*limited, build, time, parts, line ? line->size() - 1 : 0);
+                continue;
             }
             if (!line->empty()) {
                 backend->WriteData(TLogRecord(ELogPriority::TLOG_INFO, line->data(), line->size()));

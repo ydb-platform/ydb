@@ -94,7 +94,7 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     EXPECT_EQ(plainRequest.GetDataBatch().PayloadSize(), 0);
 }
 
-TEST(TGrpcBatch, MissingReceiveLimitAccountsForFraming) {
+TEST(TGrpcBatch, KeepTheLastKnownReceiveLimitSeparateFromTheRawBudget) {
     using TSession = NUnifiedAgent::NPrivate::TClientSession;
     constexpr size_t limit = 256;
     auto makeMessage = [](size_t bytes, bool deferred) {
@@ -121,13 +121,17 @@ TEST(TGrpcBatch, MissingReceiveLimitAccountsForFraming) {
         EXPECT_FALSE(builder.TryAddMessage(makeMessage(limit, true), 1).LimitExceeded);
         return single.ByteSizeLong();
     };
-    EXPECT_EQ(wireSize(Nothing()), limit);
+    const auto full = wireSize(Nothing());
+    EXPECT_GT(full, limit);
     EXPECT_EQ(wireSize(128), 128u);
     EXPECT_EQ(wireSize(Nothing()), 128u);
-    EXPECT_GT(wireSize(512), limit);
-    EXPECT_EQ(wireSize(Nothing()), limit);
+    EXPECT_EQ(wireSize(512), full);
+    EXPECT_EQ(wireSize(Nothing()), full);
 
     // Both orderings of a mixed batch must keep the same wire bound.
+    receiver.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+        "SERVER: Received message larger than max (271 vs. 256)"));
+    receiver.Update(Nothing());
     for (bool deferredFirst : {true, false}) {
         NUnifiedAgentProto::Request batch;
         TSession::TRequestBuilder mixed(batch, limit, receiver);
@@ -135,6 +139,25 @@ TEST(TGrpcBatch, MissingReceiveLimitAccountsForFraming) {
         EXPECT_TRUE(mixed.TryAddMessage(makeMessage(limit / 2, !deferredFirst), 2).LimitExceeded);
         EXPECT_LE(batch.ByteSizeLong(), limit);
     }
+}
+
+TEST(TGrpcBatch, OnlyAReceiveSizeErrorTightensTheWireLimit) {
+    NUnifiedAgent::NPrivate::TClientSession::TReceiveLimit limit;
+    limit.Update(512);
+    limit.ObserveRejection(grpc::Status(grpc::StatusCode::UNAVAILABLE,
+        "SERVER: Received message larger than max (313 vs. 294)"));
+    for (const auto* error : {"quota exhausted", "CLIENT: Received message larger than max (313 vs. 294)",
+             "SERVER: Received message larger than max (313 vs. unknown)",
+             "SERVER: Received message larger than max (294 vs. 313)"}) {
+        limit.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, error));
+    }
+    EXPECT_EQ(limit.Bytes, 512u);
+    limit.ObserveRejection(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+        "SERVER: Received message larger than max (313 vs. 294)"));
+    limit.Update(Nothing());
+    EXPECT_EQ(limit.Bytes, 294u);
+    limit.Update(1024);
+    EXPECT_EQ(limit.Bytes, 1024u);
 }
 
 TEST(TGrpcBatch, SkippedMessageReleasesItsBudgetWithoutAck) {

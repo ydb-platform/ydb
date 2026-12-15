@@ -99,6 +99,7 @@ public:
         : BlockSize(blockSize)
         , PayloadByLsn(std::move(payloadByLsn))
         , Blocks(DirectBlockGroupHostCount, TString(BlockSize, '\0'))
+        , MaxActiveSyncs(DirectBlockGroupHostCount, 0)
     {}
 
     NThreading::TFuture<TDBGFlushResponse> OnSync(
@@ -115,7 +116,21 @@ public:
 
         auto guard = TGuard(Lock);
         Calls.push_back(std::move(call));
+        size_t active = 0;
+        for (const auto& c: Calls) {
+            if (!c.Completed && c.Destination == destination) {
+                ++active;
+            }
+        }
+        MaxActiveSyncs[destination] = Max(MaxActiveSyncs[destination], active);
         return future;
+    }
+
+    // The most Syncs that were active at once on the DDisk.
+    size_t GetMaxActiveSyncs(THostIndex host) const
+    {
+        auto guard = TGuard(Lock);
+        return MaxActiveSyncs[host];
     }
 
     size_t GetCallCount() const
@@ -181,6 +196,7 @@ private:
     mutable TMutex Lock;
     TVector<TCall> Calls;
     TVector<TString> Blocks;
+    TVector<size_t> MaxActiveSyncs;
 };
 
 TString DescribeBlock(const TString& block)
@@ -2264,6 +2280,14 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 block == expected,
                 "DDisk " << static_cast<ui32>(host) << " must hold B, got "
                          << DescribeBlock(block));
+        }
+
+        // DDisk allows only one active Sync for a block set.
+        for (THostIndex host = 0; host < 3; ++host) {
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                1,
+                ddisks.GetMaxActiveSyncs(host),
+                "DDisk " << static_cast<ui32>(host));
         }
     }
 }

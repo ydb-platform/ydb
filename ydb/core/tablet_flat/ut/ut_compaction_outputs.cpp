@@ -744,6 +744,29 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
         outputs.Start(*env.RowLayout);
     }
 
+    Y_UNIT_TEST(OrdinaryFamilyKeepsPageCollectionMetadataWithData) {
+        TOutputConfigFixture env;
+        // The last generation targets a regular family on a different channel from the descriptor.
+        constexpr ui32 familyId = TOutputConfigFixture::ArchiveTier;
+        auto& family = env.Table.Families[familyId] = TScheme::TFamily(false);
+        family.Room = familyId;
+        using EMode = TCompactionParams::EMode;
+        for (auto mode : {EMode::Regular, EMode::TierAware}) {
+            TCompactCfg conf(MakeHolder<TCompactionParams>());
+            conf.Params->Mode = mode;
+            conf.Params->TierId = mode == EMode::Regular ? familyId : 0;
+            env.Prepare(conf);
+
+            UNIT_ASSERT(!conf.Outputs.empty());
+            const auto& output = conf.Outputs.back();
+            UNIT_ASSERT_VALUES_EQUAL(output.TierId, familyId);
+            UNIT_ASSERT(output.Layout.Layout.SeparateDescriptorCollection);
+            UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[0].Channel), 1);
+            UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[1].Channel), 9);
+            UNIT_ASSERT(!output.Writer.PageTableChannel);
+        }
+    }
+
     Y_UNIT_TEST(TierAwarePreparesAllDistinctTiers) {
         TOutputConfigFixture env;
         TCompactCfg conf(MakeHolder<TCompactionParams>());

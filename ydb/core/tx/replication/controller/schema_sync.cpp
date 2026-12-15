@@ -94,8 +94,10 @@ bool IsFailedTargetRemoval(const TReplication::ITarget& target) {
 ui64 CountFailedTargets(const TReplication& replication) {
     ui64 count = 0;
     for (const auto* target : replication.GetTargets()) {
-        count += target->GetDstState() == TReplication::EDstState::Error
-            || target->GetStreamState() == TReplication::EStreamState::Error;
+        // A target whose stream is being dropped is cleanup in progress, e.g. a stopped index creator.
+        const auto stream = target->GetStreamState();
+        count += stream == TReplication::EStreamState::Error
+            || (target->GetDstState() == TReplication::EDstState::Error && stream != TReplication::EStreamState::Removing);
     }
     return count;
 }
@@ -181,7 +183,8 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
         NIceDb::TUpdate<Schema::SchemaSync::LastWalkTime>(state.LastWalkTime.MicroSeconds()),
         NIceDb::TUpdate<Schema::SchemaSync::InitialRoundDone>(state.InitialRoundDone),
         NIceDb::TUpdate<Schema::SchemaSync::RoundIssue>(state.RoundIssue),
-        NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId));
+        NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId),
+        NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedCount));
     if (state.Version) {
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::Version>(*state.Version));
     } else {

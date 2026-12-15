@@ -24,6 +24,20 @@ void ExpectCounters(TSchemaSyncEnv& env, ui64 failedTargets, ui64 notReplicated,
     }, Sprintf("schema sync counters %lu/%lu/%lu/%lu", failedTargets, notReplicated, blocked, pending));
 }
 
+void SetState(TSchemaSyncEnv& env, TStringBuf state) {
+    env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+        << "` SET (STATE = '" << state << "');");
+}
+
+ui32 TargetColumn(TSchemaSyncEnv& env, ui64 tid, TStringBuf table, TStringBuf key, TStringBuf column) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu)) '('%s (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow '%s key '('%s)))))
+    ))", env.GetReplicationId(), TString(key).c_str(), tid, TString(table).c_str(), TString(column).c_str()))
+        .GetValue().GetStruct(0).GetOptional();
+    return row.HasOptional() ? row.GetOptional().GetStruct(0).GetOptional().GetUint32() : 0;
+}
+
 TVector<TString> Warnings(TSchemaSyncEnv& env) {
     const auto desc = env.Describe();
     UNIT_ASSERT_C(desc.GetState().HasStandBy(), desc.ShortDebugString());
@@ -117,6 +131,42 @@ Y_UNIT_TEST_SUITE(SchemaSyncSensors) {
 
         env.RebootController();
         ExpectCounters(env, 0, 1, 0, 0);
+    }
+
+    Y_UNIT_TEST(SkippedTopicIsCountedAfterPausedRestart) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.CreateTopic(env.Source, "/Root/src/topic");
+        ExpectCounters(env, 0, 1, 0, 0);
+
+        SetState(env, "PAUSED");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.RebootController(); // a paused replication walks no more
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused after reboot");
+        ExpectCounters(env, 0, 1, 0, 0);
+    }
+
+    // A failed join keeps DstState Error while its stream is dropped: cleanup, not a failed target.
+    Y_UNIT_TEST(FailedJoinCleanupIsNotAFailedTarget) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1
+                && TargetColumn(env, desc.GetTargets(0).GetId(), "Targets", "Id", "DstState") == ui32(TReplication::EDstState::Error)
+                && TargetColumn(env, desc.GetTargets(0).GetId(), "SrcStreams", "TargetId", "State")
+                    == ui32(TReplication::EStreamState::Removing);
+        }, "failed join, its stream drop held");
+        ExpectCounters(env, 0, 0, 1, 0);
+        UNIT_ASSERT(Warnings(env).empty());
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 0; }, "targets removed");
+        ExpectCounters(env, 0, 0, 1, 0);
     }
 }
 

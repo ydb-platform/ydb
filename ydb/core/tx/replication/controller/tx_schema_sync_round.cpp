@@ -85,6 +85,7 @@ public:
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             state.NotReplicated = result.NotReplicated;
+            state.NotReplicatedCount = result.NotReplicated.size();
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
@@ -606,7 +607,7 @@ void TController::UpdateSchemaSyncCounters(ui64 rid) {
     const auto& state = replication->GetSchemaSync();
     TSchemaSyncCounts counts;
     counts.FailedTargets = CountFailedTargets(*replication);
-    counts.NotReplicatedObjects = state.NotReplicated.size();
+    counts.NotReplicatedObjects = state.NotReplicatedCount;
     for (const auto& [_, object] : state.Objects) {
         counts.NotReplicatedObjects += object.NotReplicatedIndexes.size();
         counts.BlockedObjects += object.State == ESchemaObjectState::Blocked;

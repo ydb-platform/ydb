@@ -8,6 +8,8 @@
 
 * Added `TListEndpointsResult::GetSelfLocation()` to expose the location of the node that handled discovery.
 
+* Added draft `TRunningState::GetIssues()`: warnings of a running replication, such as degraded schema sync.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0

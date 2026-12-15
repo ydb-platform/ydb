@@ -206,6 +206,39 @@ public:
         }, "replicated row after parent attachment");
     }
 
+    static void ResumeAttachedSwitchover() {
+        TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
+        SetupSource(env);
+        auto& runtime = env.GetRuntime();
+        bool blocked = false;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            const auto* result = GetPrivateEvent<TEvPrivate::TEvCreateDstResult>(*ev);
+            if (result && result->CdcPrepared) {
+                blocked = true;
+                ev.Reset();
+            }
+        });
+        env.RunCall([&] {
+            Scheme(env, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
+            Scheme(env, "ALTER TABLE `/Root/replica` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
+            Execute(env, "UPSERT INTO `/Root/replica` (key, value) VALUES (1u, 10u);");
+            AdminExec(env, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
+                WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                    CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", env.GetEndpoint().c_str()));
+        });
+        WaitForReplication(env, [&] { return blocked; }, "CDC preparation after table attachment");
+        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');"); });
+        env.RunCall([&] { Scheme(env, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');"); });
+        observer.Remove();
+
+        const auto desc = env.GetDescription("/Root/replication").GetPathDescription();
+        RebootTablet(runtime, desc.GetReplicationDescription().GetControllerId(), env.GetSender());
+        WaitForReplication(env, [&] {
+            const auto topic = env.GetDescription(TString(DestinationFeed) + "/streamImpl").GetPathDescription();
+            return topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
+        }, "CDC mirror after resuming an attached table");
+    }
+
     static void DeferredDoneDuringSetup() {
         TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
         SetupSource(env);
@@ -531,6 +564,10 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
 
     Y_UNIT_TEST(ResumeBeforeParentAttachment) {
         TLiveCdcMirror::ResumeBeforeParentAttachment();
+    }
+
+    Y_UNIT_TEST(ResumeAttachedSwitchover) {
+        TLiveCdcMirror::ResumeAttachedSwitchover();
     }
 
     Y_UNIT_TEST(DeferredDoneDuringSetup) {

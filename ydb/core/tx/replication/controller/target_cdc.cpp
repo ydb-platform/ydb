@@ -222,9 +222,14 @@ void TTargetCdcTopic::Progress(const TActorContext& ctx) {
     }
     if (GetDstState() == EDstState::Creating && GetStreamState() == EStreamState::Ready) {
         const auto* table = replication->FindTarget(Cdc->GetParentTargetId());
-        if (!table || !table->GetDstPathId()
-            || !EqualToOneOf(table->GetDstState(), EDstState::Ready, EDstState::Paused, EDstState::PreparingCdc))
-        {
+        if (!table || !table->GetDstPathId()) {
+            return;
+        }
+
+        // On resume the attached parent waits in Alter until its CDC children are ready.
+        const bool resuming = table->GetDstState() == EDstState::Alter
+            && replication->GetDesiredState() == TReplication::EState::Ready;
+        if (!resuming && !EqualToOneOf(table->GetDstState(), EDstState::Ready, EDstState::Paused, EDstState::PreparingCdc)) {
             return;
         }
     }

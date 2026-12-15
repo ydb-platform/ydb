@@ -194,7 +194,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 {"iteration", Backoff.GetIteration()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it);
+                return RetryDescribe(*it, Backoff);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -236,6 +236,12 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 EraseIf(streams, [](const auto& stream) {
                     return !TTargetCdcTopic::IsUserStream(stream);
                 });
+
+                if (AnyOf(streams, [](const auto& stream) {
+                    return stream.GetState() == NYdb::NTable::EChangefeedState::InitialScan;
+                })) {
+                    return RetryDescribe(*it, ScanBackoff);
+                }
             }
 
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
@@ -246,7 +252,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 {"issues", result.GetIssues().ToOneLineString()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it);
+                return RetryDescribe(*it, Backoff);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -299,7 +305,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 {"issues", result.GetIssues().ToOneLineString()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it);
+                return RetryDescribe(*it, Backoff);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -496,19 +502,19 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    void ScheduleRetry() {
+    void ScheduleRetry(TBackoff& backoff) {
         if (DescribeRetries.empty() && ListingRetries.empty()) {
-            Schedule(Backoff.Next(), new TEvents::TEvWakeup);
+            Schedule(backoff.Next(), new TEvents::TEvWakeup);
         }
     }
 
-    void RetryDescribe(ui32 idx) {
-        ScheduleRetry();
+    void RetryDescribe(ui32 idx, TBackoff& backoff) {
+        ScheduleRetry(backoff);
         DescribeRetries.insert(idx);
     }
 
     void RetryListing(ui64 id) {
-        ScheduleRetry();
+        ScheduleRetry(Backoff);
         ListingRetries.insert(id);
     }
 
@@ -607,6 +613,7 @@ private:
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry> Failed;
 
     TBackoff Backoff;
+    TBackoff ScanBackoff;
 
 }; // TTargetDiscoverer
 

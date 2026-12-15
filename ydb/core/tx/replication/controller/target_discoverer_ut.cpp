@@ -116,7 +116,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
     }
 
     TEvPrivate::TEvDiscoveryTargetsResult::TPtr DiscoverTable(Ydb::Table::DescribeTableResult table,
-            const NKikimrReplication::TReplicationConfig& config, bool expectRegistration) {
+            const NKikimrReplication::TReplicationConfig& config, bool expectRegistration, bool scanFirst = false) {
         TTestActorRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto parent = runtime.AllocateEdgeActor();
@@ -128,16 +128,29 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             UNIT_FAIL("Discovery must not create source consumers");
         });
         const auto actor = runtime.Register(CreateTargetDiscoverer(parent, 1, proxy, config, owner));
-        const auto path = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy);
-        NYdb::NScheme::TSchemeEntry entry;
-        entry.Type = NYdb::NScheme::ESchemeEntryType::Table;
-        runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribePathResponse(
-            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(entry)), 0, path->Cookie));
+        auto describe = [&](Ydb::Table::DescribeTableResult result, NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
+            const auto path = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy);
+            NYdb::NScheme::TSchemeEntry entry;
+            entry.Type = NYdb::NScheme::ESchemeEntryType::Table;
+            runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribePathResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(entry)), 0, path->Cookie));
 
-        const auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
-        runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
-            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
-            0, describe->Cookie));
+            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+            runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(status, {}), std::move(result), NYdb::NTable::TDescribeTableSettings()),
+                0, request->Cookie));
+        };
+        if (scanFirst) {
+            runtime.EnableScheduleForActor(actor);
+            auto scanning = table;
+            scanning.mutable_changefeeds(0)->set_state(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+            // Waiting for the scan must not exhaust the server error retry budget.
+            for (ui32 i = 0; i < 5; ++i) {
+                describe(scanning);
+            }
+            describe({}, NYdb::EStatus::OVERLOADED);
+        }
+        describe(std::move(table));
         if (expectRegistration) {
             RegisterChangefeeds(runtime, parent, actor, owner);
         }
@@ -168,7 +181,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
         }
 
-        const auto result = DiscoverTable(std::move(table), config, true);
+        const auto result = DiscoverTable(std::move(table), config, true, /* scanFirst */ true);
         UNIT_ASSERT(result->Get()->IsSuccess());
         const auto& targets = result->Get()->ToAdd;
         UNIT_ASSERT_VALUES_EQUAL(targets.size(), 1);

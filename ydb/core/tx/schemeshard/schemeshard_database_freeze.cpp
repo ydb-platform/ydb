@@ -520,28 +520,36 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
             return fail(Ydb::StatusIds::BAD_REQUEST, "Conflicting database freeze request");
         }
 
-        // Refuse unsupported participants before closing any write paths.
-        for (const auto& tablePathId : Self->ColumnTables.GetAllPathIds()) {
-            const auto path = Self->PathsById.find(tablePathId);
-            if (request.GetFreeze() && path != Self->PathsById.end() && !path->second->Dropped()
-                && Self->ResolvePathIdForDomain(tablePathId) == PathId)
-            {
-                return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze supports row tables only");
+        const bool newEpoch = it == Self->DatabaseFreezeStates.end() || request.GetEpoch() > it->second.GetEpoch();
+        const bool fixParticipants = (newEpoch || !it->second.GetParticipantsFixed())
+            && !Self->HasDatabaseFreezeSchemaWork(PathId);
+
+        // Validate a new freeze before installing the schema fence. If earlier
+        // DDL is still running, validate again when it finishes, before fixing
+        // participants. Same-epoch polls with fixed participants need no scans.
+        if (request.GetFreeze() && (newEpoch || fixParticipants)) {
+            for (const auto& tablePathId : Self->ColumnTables.GetAllPathIds()) {
+                const auto path = Self->PathsById.find(tablePathId);
+                if (path != Self->PathsById.end() && !path->second->Dropped()
+                    && Self->ResolvePathIdForDomain(tablePathId) == PathId)
+                {
+                    return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze supports row tables only");
+                }
             }
-        }
-        for (const auto& [_, shard] : Self->ShardInfos) {
-            if (request.GetFreeze() && shard.TabletType == TTabletTypes::ColumnShard
-                && Self->PathsById.contains(shard.PathId)
-                && Self->ResolvePathIdForDomain(shard.PathId) == PathId)
-            {
-                return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze supports row tables only");
+            for (const auto& [_, shard] : Self->ShardInfos) {
+                if (shard.TabletType == TTabletTypes::ColumnShard
+                    && Self->PathsById.contains(shard.PathId)
+                    && Self->ResolvePathIdForDomain(shard.PathId) == PathId)
+                {
+                    return fail(Ydb::StatusIds::UNSUPPORTED, "Database freeze supports row tables only");
+                }
             }
         }
 
         NIceDb::TNiceDb db(txc.DB);
         auto& state = Self->DatabaseFreezeStates[PathId];
         bool changed = false;
-        if (request.GetEpoch() > state.GetEpoch()) {
+        if (newEpoch) {
             Self->DatabaseFreezeProgress.erase(PathId);
             state.Clear();
             state.SetEpoch(request.GetEpoch());
@@ -549,7 +557,7 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
             RestartWorker = true;
             changed = true;
         }
-        if (!state.GetParticipantsFixed() && !Self->HasDatabaseFreezeSchemaWork(PathId)) {
+        if (fixParticipants) {
             THashSet<ui64> participants;
             // Retired split sources may still be present in ShardInfos. The
             // completed split protocol has drained their CDC and activated the

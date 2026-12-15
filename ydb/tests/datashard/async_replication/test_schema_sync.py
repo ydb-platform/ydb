@@ -352,31 +352,33 @@ class TestSchemaSync(SchemaSyncTestBase):
         return (rows[0].c, rows[0].ok)
 
     def test_restart_during_join(self):
-        rows = 100000
+        # t0 is the designated held join: big enough that its initial scan cannot finish before the PAUSE lands.
+        sizes = {"t0": 400000, "t1": 100000, "t2": 100000}
         self.create_replication()
         self.wait_initial_round()
         controller = self.controller_id()
 
         # Fill the tables while no round runs: every row predates the join, so only the initial scan can copy it.
         self.pause()
-        tables = [f"t{i}" for i in range(3)]
+        tables = list(sizes)
         for t in tables:
             self.src.query(f"""
                 CREATE TABLE `{self.src_dir}/{t}` (key Uint64, value Utf8, PRIMARY KEY (key))
                 WITH (UNIFORM_PARTITIONS = 8)
             """)
-            self.fill(t, rows, t)
+            self.fill(t, sizes[t], t)
         assert not self.describe().get("items"), self.describe()
         assert not any(self.dst_exists(t) for t in tables)
         self.resume()
 
-        # Hold the joins: once a round has created the targets, PAUSE stops them before their initial scans finish.
+        # Hold the joins: once a round has created the targets, PAUSE stops them before t0's initial scan finishes.
         assert wait_for(lambda: len(self.describe().get("items", [])) == len(tables), timeout_seconds=TIMEOUT), \
             self.describe()
         self.set_state("PAUSED", "paused")
         held = {t: self.dst_summary(t, t) for t in tables}
-        logger.info("held joins: %s", held)
-        assert all(h is None or h[0] < rows for h in held.values()), held
+        incomplete = sorted(t for t, h in held.items() if h is None or h[0] < sizes[t])
+        logger.info("held joins: %s, incomplete: %s", held, incomplete)
+        assert "t0" in incomplete, held
 
         generation = self.tablet_generation(controller)
         assert generation is not None
@@ -388,12 +390,12 @@ class TestSchemaSync(SchemaSyncTestBase):
 
         self.resume()
         for t in tables:
-            assert wait_for(lambda: self.dst_summary(t, t) == (rows, rows), timeout_seconds=TIMEOUT), \
+            assert wait_for(lambda: self.dst_summary(t, t) == (sizes[t], sizes[t]), timeout_seconds=TIMEOUT), \
                 (t, self.dst_summary(t, t))
         for t in tables:
-            self.upsert(t, [rows + 1], t)
+            self.upsert(t, [sizes[t] + 1], t)
         for t in tables:
-            assert wait_for(lambda: self.dst_summary(t, t) == (rows + 1, rows + 1), timeout_seconds=TIMEOUT), \
+            assert wait_for(lambda: self.dst_summary(t, t) == (sizes[t] + 1, sizes[t] + 1), timeout_seconds=TIMEOUT), \
                 (t, self.dst_summary(t, t))
 
         desc = self.assert_healthy()

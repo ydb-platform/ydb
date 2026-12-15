@@ -579,6 +579,7 @@ void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
     DoFlush(false);
     DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
+    ScheduleCleaningUpIfNeeded();
 }
 
 void TVChunk::DoStart()
@@ -1225,6 +1226,20 @@ void TVChunk::CleaningUp()
     DoFlush(true);
     DoErase(true, TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
+    // Records postponed by a lock, a range sync or an older record stay
+    // queued, and the release of a blocker does not start the cleanup.
+    if (!Stopped) {
+        ScheduleCleaningUpIfNeeded();
+    }
+}
+
+void TVChunk::ScheduleCleaningUpIfNeeded()
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlocksDirtyMap->NeedFlush() || BlocksDirtyMap->NeedErase()) {
+        ScheduleCleaningUp();
+    }
 }
 
 void TVChunk::UpdatePendingCounters()
@@ -1357,9 +1372,7 @@ void TVChunk::OnConfigPersisted(
     // The config may have queued records for flush or erase, fewer than a
     // batch: a host that is enabled again needs flushes, a disabled host may
     // complete a flush.
-    if (BlocksDirtyMap->NeedFlush() || BlocksDirtyMap->NeedErase()) {
-        ScheduleCleaningUp();
-    }
+    ScheduleCleaningUpIfNeeded();
 }
 
 void TVChunk::ApplyConfig(

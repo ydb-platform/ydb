@@ -199,12 +199,13 @@ private:
         if (NSchemeHelpers::CanonizePath(tenant) == Database || (tenant.empty() && NKikimr::SplitPath(Database).size() == 1)) {
             return SendValidation(SelfId().NodeId(), Database);
         }
-        Discover();
+        Discover(/*preferLocal=*/true);
     }
 
-    void Discover() {
-        TriedDiscovery = true;
-        Discoverer = Register(CreateDiscoverer(MakeKqpResourceExchangeBoardPath, Database, SelfId()));
+    void Discover(bool preferLocal = false) {
+        TriedDiscovery = !preferLocal;
+        const auto preferredLocalService = preferLocal ? MakeKqpCompileServiceID(SelfId().NodeId()) : TActorId{};
+        Discoverer = Register(CreateDiscoverer(MakeKqpResourceExchangeBoardPath, Database, SelfId(), preferredLocalService));
     }
 
     void Handle(TEvDiscovery::TEvDiscoveryData::TPtr& ev) {
@@ -213,6 +214,10 @@ private:
         }
         Discoverer = {};
         const auto& result = *ev->Get();
+        if (result.LocalNodeId) {
+            return SendValidation(result.LocalNodeId, result.Database);
+        }
+        TriedDiscovery = true;
         if (result.InfoEntries.empty()) {
             return Finish(StatusIds::UNAVAILABLE, "No KQP node found for column expression validation");
         }

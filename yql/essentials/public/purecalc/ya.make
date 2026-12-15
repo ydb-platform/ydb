@@ -1,20 +1,16 @@
 YQL_LIBRARY()
 
-SRCS(
-    purecalc.cpp
-)
+INCLUDE(ya.make.inc)
 
 PEERDIR(
-    yql/essentials/public/udf/service/exception_policy
-    yql/essentials/public/purecalc/common
+    yql/essentials/public/purecalc/abi
 )
-
-PROVIDES(YQL_PURECALC)
 
 END()
 
 RECURSE(
-    common
+    abi
+    abi/no_llvm
     examples
     helpers
     interface

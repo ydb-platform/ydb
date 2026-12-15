@@ -20,6 +20,7 @@ PEERDIR(
     ydb/core/kqp/common/simple
     ydb/core/kqp/federated_query
     ydb/core/kqp/gateway/utils
+    ydb/core/kqp/host/lazy_provider
     ydb/core/kqp/host/new_parser
     ydb/core/kqp/host/new_parser/rbo
     ydb/core/kqp/opt
@@ -51,7 +52,6 @@ PEERDIR(
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/udf_resolve
     yql/essentials/providers/config
-    yql/essentials/providers/pg/provider
     yql/essentials/providers/result/provider
     yql/essentials/sql
 )
@@ -60,4 +60,4 @@ YQL_LAST_ABI_VERSION()
 
 END()
 
-RECURSE_FOR_TESTS(ut)
+RECURSE_FOR_TESTS(ut lazy_provider/ut)

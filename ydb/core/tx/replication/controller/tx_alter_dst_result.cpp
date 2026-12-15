@@ -77,7 +77,7 @@ public:
                     return true;
                 }
                 db.Table<Schema::Targets>().Key(rid, tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()));
+                    NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
             } else if (removing) {
                 target->SetDstState(TReplication::EDstState::Done);
             } else if (target->GetDstState() == TReplication::EDstState::PreparingCdc
@@ -106,7 +106,7 @@ public:
                     if (child->FinishAfterDetach()) {
                         db.Table<Schema::Targets>().Key(rid, child->GetId()).Update(
                             NIceDb::TUpdate<Schema::Targets::DstState>(child->GetDstState()),
-                            NIceDb::TUpdate<Schema::Targets::Cdc>(child->GetCdc().SerializeAsString()));
+                            NIceDb::TUpdate<Schema::Targets::CdcState>(child->GetCdc().SerializeAsString()));
                     }
                 }
             }

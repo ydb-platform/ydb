@@ -1,6 +1,7 @@
 #include "dst_alterer.h"
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "topic_mirror.h"
 #include "target_cdc.h"
 
@@ -275,6 +276,8 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         updated.CopyFrom(config);
         if (Kind == TReplication::ETargetKind::CdcTopic) {
             updated.ClearPartitionKeySchema();
+        } else if (startMirror && PartitionCount > desc.GetPersQueueGroup().GetTotalGroupCount()) {
+            alter.SetTotalGroupCount(PartitionCount);
         }
 
         auto& partition = *updated.MutablePartitionConfig();
@@ -340,6 +343,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         condition.SetPathId(DstPathId.LocalPathId);
         condition.SetPathVersion(desc.GetSelf().GetPathVersion());
 
+        IncreasingPartitionCount = alter.HasTotalGroupCount();
         SendAlter(tx);
     }
 
@@ -389,9 +393,16 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         case NKikimrScheme::StatusAccepted:
             WaitingForCompletion = true;
             return SubscribeTx(record.GetTxId());
+        case NKikimrScheme::StatusResourceExhausted:
+            // Partition, shard and storage quotas do not clear by waiting, unlike the in-flight operation limit.
+            if (IncreasingPartitionCount && record.GetReason().Contains("limit exceeded")
+                && ++ExhaustedRetries > MaxExhaustedRetries)
+            {
+                return Error(record.GetStatus(), record.GetReason());
+            }
+            [[fallthrough]];
         case NKikimrScheme::StatusPreconditionFailed:
         case NKikimrScheme::StatusMultipleModifications:
-        case NKikimrScheme::StatusResourceExhausted:
             // Concurrent DDL and SchemeShard in-flight limits are temporary.
             return Retry();
         case NKikimrScheme::StatusSuccess:
@@ -524,35 +535,43 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_ALTERER;
     }
 
-    explicit TDstAlterer(
-            const TActorId& parent,
-            ui64 schemeShardId,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TPathId& dstPathId,
-            const TReplication::EState desiredState,
-            const TPathId& replicationPathId,
-            TTopicMirrorSettings&& topicMirror, bool switchover = false)
-        : Parent(parent)
-        , SchemeShardId(schemeShardId)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , DstPathId(dstPathId)
-        , ReplicationPathId(replicationPathId)
-        , DesiredState(desiredState)
+    explicit TDstAlterer(const TDstAltererSettings& settings)
+        : TDstAlterer(settings, TTopicMirrorSettings(), false, 0)
+    {
+    }
+
+    explicit TDstAlterer(const TDstTopicAltererSettings& settings, TTopicMirrorSettings&& topicMirror)
+        : TDstAlterer(TDstAltererSettings{
+                .Parent = settings.Parent,
+                .SchemeShardId = settings.SchemeShardId,
+                .ReplicationId = settings.ReplicationId,
+                .TargetId = settings.TargetId,
+                .Kind = TReplication::ETargetKind::Topic,
+                .DstPathId = settings.DstPathId,
+                .DesiredState = settings.DesiredState,
+                .ReplicationPathId = settings.ReplicationPathId,
+            }, std::move(topicMirror), settings.Switchover, settings.PartitionCount)
+    {
+    }
+
+    TDstAlterer(const TDstAltererSettings& settings, TTopicMirrorSettings&& topicMirror, bool switchover, ui32 partitionCount)
+        : Parent(settings.Parent)
+        , SchemeShardId(settings.SchemeShardId)
+        , ReplicationId(settings.ReplicationId)
+        , TargetId(settings.TargetId)
+        , Kind(settings.Kind)
+        , DstPathId(settings.DstPathId)
+        , ReplicationPathId(settings.ReplicationPathId)
+        , DesiredState(settings.DesiredState)
         , TopicMirror(std::move(topicMirror))
         , Switchover(switchover)
+        , PartitionCount(partitionCount)
         , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
     {
     }
 
-    TDstAlterer(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
-            const TPathId& dstPathId, const TPathId& replicationPathId, TVector<TCdcDetachStream>&& streams,
-            ECdcOperation operation)
-        : TDstAlterer(parent, schemeShardId, rid, tid, TReplication::ETargetKind::Table,
-            dstPathId, TReplication::EState::Done, replicationPathId, {})
+    TDstAlterer(const TDstAltererSettings& settings, TVector<TCdcDetachStream>&& streams, ECdcOperation operation)
+        : TDstAlterer(settings)
     {
         CdcStreams = std::move(streams);
         CdcOperation = operation;
@@ -625,6 +644,8 @@ private:
     const TTopicMirrorSettings TopicMirror;
     TVector<TCdcDetachStream> CdcStreams;
     const bool Switchover;
+    const ui32 PartitionCount; // 0: keep the destination's
+    bool IncreasingPartitionCount = false;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
@@ -635,7 +656,9 @@ private:
     bool CheckingTopicOwnership = false;
     TActorId PipeCache;
     TString AlterError;
+    ui32 ExhaustedRetries = 0;
     static constexpr auto RetryInterval = TDuration::Seconds(10);
+    static constexpr ui32 MaxExhaustedRetries = 30;
 
 }; // TDstAlterer
 
@@ -649,16 +672,30 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
         desiredState = target->GetKind() == TReplication::ETargetKind::Topic
             ? TReplication::EState::Removing : TReplication::EState::Done;
     }
+
+    TDstAltererSettings settings{
+        .Parent = ctx.SelfID,
+        .SchemeShardId = replication->GetSchemeShardId(),
+        .ReplicationId = replication->GetId(),
+        .TargetId = targetId,
+        .Kind = target->GetKind(),
+        .DstPathId = target->GetDstPathId(),
+        .DesiredState = desiredState,
+        .ReplicationPathId = replication->GetPathId(),
+    };
+
     if (IsTopicTarget(target->GetKind())) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
             target->GetSrcPath(), target->GetStreamConsumerName());
         if (target->GetKind() == TReplication::ETargetKind::CdcTopic) {
-            return new TDstAlterer(ctx.SelfID, replication->GetSchemeShardId(), replication->GetId(), targetId,
-                target->GetKind(), target->GetDstPathId(), desiredState, replication->GetPathId(), std::move(topicMirror));
+            return new TDstAlterer(settings, std::move(topicMirror), false, 0);
         }
-        return CreateDstTopicAlterer(ctx.SelfID, replication->GetSchemeShardId(), replication->GetId(), targetId,
-            target->GetDstPathId(), desiredState, std::move(topicMirror),
-            IsSwitchover(replication->GetConfig()), replication->GetPathId());
+
+        const auto* object = IsSchemaSync(replication->GetConfig()) && desiredState == TReplication::EState::Ready
+            && !AppData()->FeatureFlags.GetEnableTopicSchemaReplication()
+            ? replication->GetSchemaSync().FindByTargetId(targetId) : nullptr;
+        return new TDstAlterer(settings, std::move(topicMirror),
+            IsSwitchover(replication->GetConfig()), object ? object->PartitionCount : 0);
     }
 
     TVector<TCdcDetachStream> streams;
@@ -675,29 +712,20 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
         }
     }
     if (completingCdcSetup || !streams.empty()) {
-        return new TDstAlterer(ctx.SelfID, replication->GetSchemeShardId(), replication->GetId(), targetId,
-            target->GetDstPathId(), replication->GetPathId(), std::move(streams),
+        settings.DesiredState = TReplication::EState::Done;
+        return new TDstAlterer(settings, std::move(streams),
             completingCdcSetup ? ECdcOperation::CompleteSetup : ECdcOperation::Detach);
     }
 
-    return CreateDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
-        replication->GetId(), target->GetId(), target->GetKind(), target->GetDstPathId(),
-        desiredState, replication->GetPathId());
+    return CreateDstAlterer(settings);
 }
 
-IActor* CreateDstAlterer(const TActorId& parent, ui64 schemeShardId,
-        ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TPathId& dstPathId, TReplication::EState desiredState,
-        const TPathId& replicationPathId)
-{
-    return new TDstAlterer(parent, schemeShardId, rid, tid, kind, dstPathId, desiredState, replicationPathId, {});
+IActor* CreateDstAlterer(TDstAltererSettings s) {
+    return new TDstAlterer(s);
 }
 
-IActor* CreateDstTopicAlterer(const TActorId& parent, ui64 schemeShardId,
-        ui64 rid, ui64 tid, const TPathId& dstPathId, TReplication::EState desiredState,
-        TTopicMirrorSettings&& topicMirror, bool switchover, const TPathId& replicationPathId)
-{
-    return new TDstAlterer(parent, schemeShardId, rid, tid, TReplication::ETargetKind::Topic,
-        dstPathId, desiredState, replicationPathId, std::move(topicMirror), switchover);
+IActor* CreateDstTopicAlterer(TDstTopicAltererSettings s, TTopicMirrorSettings&& topicMirror) {
+    return new TDstAlterer(s, std::move(topicMirror));
 }
 
 }

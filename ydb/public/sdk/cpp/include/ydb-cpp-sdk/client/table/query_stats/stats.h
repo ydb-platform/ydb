@@ -27,6 +27,7 @@ class TYqlResultPartIterator;
 
 namespace NTable {
 
+//! Selects the execution statistics collected by the Table Service.
 enum class ECollectQueryStatsMode {
     None = 0,  // Stats collection is disabled
     Basic = 1, // Aggregated stats of reads, updates and deletes per table
@@ -34,10 +35,13 @@ enum class ECollectQueryStatsMode {
     Profile = 3   // Detailed execution stats including stats for individual tasks and channels
 };
 
+//! Execution statistics returned by data queries, scan queries, and transaction commits.
 using TQueryStats = NQuery::TExecStats;
 
+//! Parses a statistics mode name. Returns an empty optional for an unrecognized name.
 std::optional<ECollectQueryStatsMode> ParseQueryStatsMode(std::string_view statsMode);
 
+//! Returns the textual name of the statistics collection mode.
 std::string_view QueryStatsModeToString(ECollectQueryStatsMode statsMode);
 
 } // namespace NTable

@@ -27,6 +27,7 @@ TString GetMonUserForLog(const NMon::TEvRemoteHttpInfo* ev);
 struct THttpStatus {
     static const inline TString OK = "200 Ok";
     static const inline TString BAD_REQUEST = "400 Bad Request";
+    static const inline TString NOT_FOUND = "404 Not Found";
 };
 
 NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content);

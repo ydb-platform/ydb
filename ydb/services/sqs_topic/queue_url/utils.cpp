@@ -88,6 +88,19 @@ namespace NKikimr::NSqsTopic {
         return ParseQueueUrlPath(path);
     }
 
+    TString UndoJavaSdkDoubleSlash(TStringBuf path) {
+        const size_t pos = path.find("/%2F");
+        if (pos == TString::npos) {
+            return TString{path};
+        }
+        TString restored;
+        restored.reserve(path.size());
+        restored.append(path.Head(pos));
+        restored.append("//");
+        restored.append(path.Tail(pos + 4));
+        return restored;
+    }
+
     std::expected<TRichQueueUrl, TString> ParseQueueUrlPath(const TStringBuf path) {
         if (path.StartsWith(QUEUE_URL_VERSION1_PREFIX)) {
             if (auto r = ParsePathV1(path); r.has_value()) {

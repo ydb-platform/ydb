@@ -1068,13 +1068,10 @@ void TSchemeShard::ClearDescribePathCaches(const TPathElement::TPtr node, bool f
     } else if (node->PathType == NKikimrSchemeOp::EPathType::EPathTypeTable) {
         Y_ABORT_UNLESS(Tables.contains(node->PathId));
         TTableInfo::TPtr tabletInfo = Tables.at(node->PathId);
-        tabletInfo->PreserializedTablePartitionsElems.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeysElems.clear();
-        tabletInfo->PreserializedTableSplitBoundariesElems.clear();
+        tabletInfo->PreserializedTablePartitionsChunks.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysChunks.clear();
+        tabletInfo->PreserializedTableSplitBoundariesChunks.clear();
         tabletInfo->PreserializedTablePartitionStatsElems.clear();
-        tabletInfo->PreserializedTablePartitionsCompact.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeysCompact.clear();
-        tabletInfo->PreserializedTableSplitBoundariesCompact.clear();
     }
 }
 
@@ -1720,9 +1717,15 @@ bool TSchemeShard::CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TS
     const auto& conditions = scheme.GetApplyIf();
 
     for (const auto& item: conditions) {
+        if (item.HasPathOwnerId() && !item.HasPathId()) {
+            errStr = "fail user constraint in ApplyIf section: PathOwnerId requires PathId";
+            return false;
+        }
+
         if (item.HasPathId()) {
-            TLocalPathId localPathId = item.GetPathId();
-            const auto pathId = TPathId(TabletID(), localPathId);
+            const auto ownerId = item.HasPathOwnerId() ? item.GetPathOwnerId() : TabletID();
+            const TLocalPathId localPathId = item.GetPathId();
+            const TPathId pathId(ownerId, localPathId);
 
             if (!PathsById.contains(pathId)) {
                 errStr = TStringBuilder()

@@ -2767,6 +2767,19 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<PathId, State>;
     };
 
+    struct KMeansFilterBorders : Table<142> {
+        struct Id : Column<1, NScheme::NTypeIds::Uint64> { using Type = TIndexBuildId; };
+        struct Level : Column<2, NScheme::NTypeIds::Uint32> {};
+        struct ShardOwnerId : Column<3, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
+        struct ShardLocalId : Column<4, NScheme::NTypeIds::Uint64> { using Type = TLocalShardIdx; };
+        struct Part : Column<5, NScheme::NTypeIds::Uint32> {};
+        struct Data : Column<6, NScheme::NTypeIds::String> {};
+        struct LastPart : Column<7, NScheme::NTypeIds::Bool> {};
+
+        using TKey = TableKey<Id, Level, ShardOwnerId, ShardLocalId, Part>;
+        using TColumns = TableColumns<Id, Level, ShardOwnerId, ShardLocalId, Part, Data, LastPart>;
+    };
+
     using TTables = SchemaTables<
         DatabaseFreezes,
         Paths,
@@ -2881,6 +2894,7 @@ struct Schema : NIceDb::Schema {
         BackupCollection,
         KMeansTreeProgress,
         KMeansTreeSample,
+        KMeansFilterBorders,
         DataErasureGenerations,
         WaitingDataErasureTenants,
         TenantDataErasureGenerations,

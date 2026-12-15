@@ -59,6 +59,7 @@ protected:
 template<>
 void TPrintable<TPartitionSession>::DebugString(TStringBuilder& res, bool) const;
 
+//! Implements commits and confirmations for the assigned partition session.
 struct TPartitionSessionControl: public TPartitionSession {
     //! Commit offsets range.
     //! Can be used from TDataReceivedEvent or TDeferredCommit.
@@ -76,12 +77,14 @@ struct TPartitionSessionControl: public TPartitionSession {
 
 //! Events for read session.
 struct TReadSessionEvent {
+    //! Provides access to the partition assignment associated with an event or message.
     class TPartitionSessionAccessor {
     public:
         TPartitionSessionAccessor(TPartitionSession::TPtr partitionSession);
 
         virtual ~TPartitionSessionAccessor() = default;
 
+        //! Returns the assignment for the current event or message.
         virtual const TPartitionSession::TPtr& GetPartitionSession() const;
 
     protected:
@@ -91,6 +94,7 @@ struct TReadSessionEvent {
     //! Event with new data.
     //! Contains batch of messages from single partition session.
     struct TDataReceivedEvent: public TPartitionSessionAccessor, public TPrintable<TDataReceivedEvent> {
+        //! Server and producer metadata associated with a message or encoded message batch.
         struct TMessageInformation {
             TMessageInformation(uint64_t offset,
                                 std::string_view producerId,
@@ -173,6 +177,7 @@ struct TReadSessionEvent {
             //! Commits single message.
             void Commit() override;
 
+            //! Returns whether decompression failed. Use GetBrokenData() to inspect the encoded payload.
             bool HasException() const;
 
         private:
@@ -207,10 +212,12 @@ struct TReadSessionEvent {
         TDataReceivedEvent(std::vector<TMessage> messages, std::vector<TCompressedMessage> compressedMessages,
                            TPartitionSession::TPtr partitionSession);
 
+        //! Returns whether this event contains encoded messages. Use GetCompressedMessages() in that case.
         bool HasCompressedMessages() const {
             return !CompressedMessages.empty();
         }
 
+        //! Returns the count of message objects in this event, which may represent encoded batches.
         size_t GetMessagesCount() const {
             return Messages.size() + CompressedMessages.size();
         }
@@ -241,6 +248,7 @@ struct TReadSessionEvent {
             return CompressedMessages;
         }
 
+        //! Marks the offsets as managed by a transaction so the event cannot commit them independently.
         void SetReadInTransaction() {
             ReadInTransaction = true;
         }
@@ -415,6 +423,7 @@ struct TReadSessionEvent {
     public:
         TPartitionSessionClosedEvent(TPartitionSession::TPtr partitionSession, EReason reason);
 
+        //! Returns the reason the partition session ended.
         EReason GetReason() const {
             return Reason;
         }
@@ -490,6 +499,7 @@ void TPrintable<TReadSessionEvent::TEndPartitionSessionEvent>::DebugString(TStri
 template<>
 void TPrintable<TSessionClosedEvent>::DebugString(TStringBuilder& ret, bool printData) const;
 
+//! Returns a diagnostic representation of a read event.
 std::string DebugString(const TReadSessionEvent::TEvent& event);
 
 } // namespace NYdb::NTopic

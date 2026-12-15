@@ -32,7 +32,7 @@ class TController::TTxDiscoveryTargetsResult: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::Kind>(TReplication::ETargetKind::CdcTopic),
                 NIceDb::TUpdate<Schema::Targets::SrcPath>(config->GetSrcPath()),
                 NIceDb::TUpdate<Schema::Targets::DstPath>(config->GetDstPath()),
-                NIceDb::TUpdate<Schema::Targets::Cdc>(cdc.SerializeAsString()));
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc.SerializeAsString()));
         }
     }
 

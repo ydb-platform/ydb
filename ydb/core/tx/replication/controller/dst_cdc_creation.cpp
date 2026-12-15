@@ -24,6 +24,11 @@ namespace {
 
 void CopyTopicSetup(const NKikimrPQ::TPQTabletConfig& source, NKikimrPQ::TPQTabletConfig& destination) {
     *destination.MutableConsumers() = source.GetConsumers();
+    if (source.HasMetricsLevel()) {
+        destination.SetMetricsLevel(source.GetMetricsLevel());
+    } else {
+        destination.ClearMetricsLevel();
+    }
 
     const auto& from = source.GetPartitionConfig();
     auto& to = *destination.MutablePartitionConfig();

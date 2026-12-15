@@ -99,6 +99,11 @@ public:
 
     TString GetSrcIndexPath() const override;
 
+    bool HasOwnershipMark() const override { return true; }
+    bool RunsWorkers() const override { return true; }
+    bool CreatesDstWhilePaused() const override { return true; }
+    bool CleansDstBeforeStream() const override { return false; }
+
 private:
     bool ShouldWaitForCdcBeforeAlter() const;
 

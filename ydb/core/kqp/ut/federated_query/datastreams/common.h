@@ -376,7 +376,7 @@ private:
 
 class TTabletKiller: public TActorBootstrapped<TTabletKiller> {
 public:
-    TTabletKiller(ui64 tabletId, TDuration killerInterval);
+    TTabletKiller(ui64 tabletId, TDuration killerInterval, ui32 restartCount);
 
     STRICT_STFUNC(StateFunc,
         sFunc(TEvents::TEvWakeup, KillTablet)
@@ -385,10 +385,11 @@ public:
     void Bootstrap();
 
 private:
-    void KillTablet() const;
+    void KillTablet();
 
     const ui64 TabletId;
     const TDuration KillerInterval;
+    ui32 RemainingRestarts;
 };
 
 }   // namespace NKikimr::NKqp

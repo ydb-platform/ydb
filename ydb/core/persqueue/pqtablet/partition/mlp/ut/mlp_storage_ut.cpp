@@ -248,8 +248,14 @@ struct TUtils {
             return JoinRange(",", vs.begin(), vs.end());
         };
 
+        auto sorted = [](const auto& vs) {
+            TVector<ui64> result(vs.begin(), vs.end());
+            Sort(result);
+            return result;
+        };
+
         UNIT_ASSERT_VALUES_EQUAL(join(other.Storage.GetDLQMessages()), join(Storage.GetDLQMessages()));
-        UNIT_ASSERT_VALUES_EQUAL(join(other.Storage.GetLockedMessageGroupsId()), join(Storage.GetLockedMessageGroupsId()));
+        UNIT_ASSERT_VALUES_EQUAL(join(sorted(other.Storage.GetLockedMessageGroupsId())), join(sorted(Storage.GetLockedMessageGroupsId())));
 
         UNIT_ASSERT_VALUES_EQUAL(other.Storage.GetFirstOffset(), Storage.GetFirstOffset());
         UNIT_ASSERT_VALUES_EQUAL(other.Storage.GetLastOffset(), Storage.GetLastOffset());
@@ -878,6 +884,107 @@ Y_UNIT_TEST(AddMessageWithDelayWithKeepOrder_Unlock) {
 
     utils.End();
     utils.AssertLoad();
+}
+
+Y_UNIT_TEST(FifoReadDelayedMessage) {
+    TUtils utils;
+
+    utils.Storage.AddMessage(0, true, 7, utils.TimeProvider->Now(), TDuration::Seconds(5));
+
+    UNIT_ASSERT(utils.ReadMessages(10).empty());
+
+    utils.TimeProvider->Tick(TDuration::Seconds(6));
+    utils.Storage.ProccessDeadlines();
+
+    auto messages = utils.ReadMessages(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 0);
+}
+
+Y_UNIT_TEST(FifoReadDelayedHeadWhenTailUndelayedFirst) {
+    TUtils utils;
+
+    utils.Storage.AddMessage(0, true, 7, utils.TimeProvider->Now(), TDuration::Seconds(8));
+    utils.Storage.AddMessage(1, true, 7, utils.TimeProvider->Now(), TDuration::Seconds(1));
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    utils.Storage.ProccessDeadlines();
+
+    UNIT_ASSERT(utils.ReadMessages(10).empty());
+
+    utils.TimeProvider->Tick(TDuration::Seconds(7));
+    utils.Storage.ProccessDeadlines();
+
+    auto messages = utils.ReadMessages(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 0);
+}
+
+Y_UNIT_TEST(FifoReadLockedHeadWhenTailUndelayed) {
+    TUtils utils;
+
+    utils.Storage.AddMessage(0, true, 7, utils.TimeProvider->Now());
+    utils.Storage.AddMessage(1, true, 7, utils.TimeProvider->Now(), TDuration::Seconds(1));
+
+    auto messages = utils.ReadMessages(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 0);
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    utils.Storage.ProccessDeadlines();
+
+    UNIT_ASSERT(utils.ReadMessages(10).empty());
+
+    UNIT_ASSERT(utils.Commit(0));
+
+    messages = utils.ReadMessages(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 1);
+}
+
+// The retention deadline moves to the next second between Compact() and Read(),
+// so the read sees the expired head while its delayed successor is still in the group.
+Y_UNIT_TEST(FifoReadDelayedMessageWhenHeadExpiresAfterCompact) {
+    TUtils utils;
+
+    utils.Storage.AddMessage(0, true, 7, utils.TimeProvider->Now() - TDuration::Seconds(9));
+    utils.Storage.AddMessage(1, true, 7, utils.TimeProvider->Now(), TDuration::Seconds(60));
+
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 0);
+
+    utils.TimeProvider->Tick(TDuration::Seconds(1));
+
+    UNIT_ASSERT(utils.ReadMessages(10).empty());
+}
+
+// The head expires between Compact() and Read() while the next message of the group is ready.
+// The next message must not be locked behind the expired head: the snapshot would keep both,
+// and a locked message that is not the head of its group cannot be restored.
+Y_UNIT_TEST(FifoReadUnprocessedMessageWhenHeadExpiresAfterCompact) {
+    TUtils utils;
+
+    utils.Storage.AddMessage(0, true, 7, utils.TimeProvider->Now() - TDuration::Seconds(9));
+    utils.Storage.AddMessage(1, true, 7, utils.TimeProvider->Now());
+
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 0);
+
+    utils.TimeProvider->Tick(TDuration::Seconds(1));
+
+    const auto read = utils.ReadMessages(10);
+    {
+        TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+        loaded.LoadSnapshot(utils.CreateSnapshot());
+        loaded.Storage.InitMetrics();
+        loaded.AssertEquals(utils);
+    }
+    UNIT_ASSERT(read.empty());
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+    auto messages = utils.ReadMessages(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 1);
 }
 
 Y_UNIT_TEST(NextWithoutKeepMessageOrderStorage) {
@@ -4110,10 +4217,10 @@ Y_UNIT_TEST(FairnessWithRetention) {
     timeProvider->Tick(TDuration::Seconds(6)); // offset 0 is now expired
 
     {
+        // offset 1 is not the head of group A until Compact() removes the expired offset 0
         auto candidates = ProbeCandidates(storage);
         UNIT_ASSERT_C(!candidates.contains(0), "expired offset 0 must be skipped");
-        UNIT_ASSERT_VALUES_EQUAL(candidates.size(), 2);
-        UNIT_ASSERT(candidates.contains(1));
+        UNIT_ASSERT_VALUES_EQUAL(candidates.size(), 1);
         UNIT_ASSERT(candidates.contains(2));
     }
 
@@ -4766,12 +4873,14 @@ Y_UNIT_TEST(CommitDelayedMessage) {
         UNIT_ASSERT(message.has_value());
         UNIT_ASSERT_VALUES_EQUAL(message->Status, TStorage::EMessageStatus::Delayed);
     }
-    UNIT_ASSERT(utils.Storage.Commit(0) == EOperationResult::Success);
+    // a delayed message is never delivered, so it cannot be committed by a receipt
+    UNIT_ASSERT(utils.Storage.Commit(0) == EOperationResult::NotInFlight);
     utils.End();
 
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().DelayedMessageCount, 0);
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().CommittedMessageCount, 1);
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalCommittedMessageCount, 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().DelayedMessageCount, 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().CommittedMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalCommittedMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(0)->Status, TStorage::EMessageStatus::Delayed);
     utils.CheckNoNext();
     utils.AssertLoad();
 }
@@ -4789,14 +4898,21 @@ Y_UNIT_TEST(UnlockDelayedReturnsFailed) {
 
 Y_UNIT_TEST(ChangeDeadlineOnDelayedMessage) {
     TUtils utils;
-    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now(), TDuration::Seconds(30)));
-    const auto newDeadline = utils.TimeProvider->Now() + TDuration::Seconds(5);
-    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, newDeadline) == EOperationResult::Success);
+    const auto now = utils.TimeProvider->Now();
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now, TDuration::Seconds(30)));
+    const auto deadline = utils.GetMessage(0)->ProcessingDeadline;
+
+    utils.Begin();
+    // a delayed message is never delivered, so its visibility cannot be changed by a receipt
+    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, now + TDuration::Seconds(5)) == EOperationResult::NotInFlight);
+    UNIT_ASSERT(utils.Storage.IsBatchEmpty());
+    utils.End();
+    utils.AssertLoad();
 
     auto message = utils.GetMessage(0);
     UNIT_ASSERT(message.has_value());
     UNIT_ASSERT_VALUES_EQUAL(message->Status, TStorage::EMessageStatus::Delayed);
-    UNIT_ASSERT_VALUES_EQUAL(message->ProcessingDeadline, TInstant::Seconds(newDeadline.Seconds()));
+    UNIT_ASSERT_VALUES_EQUAL(message->ProcessingDeadline, deadline);
 }
 
 Y_UNIT_TEST(HasRetentionExpiredMessages) {
@@ -4852,6 +4968,520 @@ Y_UNIT_TEST(RejectsTruncatedSerializedData) {
 
         UNIT_ASSERT_EXCEPTION(storage.ApplyWAL(wal), yexception);
     }
+}
+
+// One WAL batch undelays offset 1 and then locks the group head at offset 0.
+// ApplyWAL replays changes in offset order, so the group state must not be taken
+// from the undelayed message while the head stays locked.
+Y_UNIT_TEST(StorageSerialization_WAL_UndelayInGroupAfterHeadLock) {
+    TUtils utils;
+    const ui32 messageGroupIdHash = 7;
+    const auto writeTimestamp = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, messageGroupIdHash, writeTimestamp));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, messageGroupIdHash, writeTimestamp, TDuration::Seconds(2)));
+    const auto addWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(3));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(60)), 0);
+    const auto lockWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 2);
+    const auto retentionWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(addWAL);
+    loaded.LoadWAL(lockWAL);
+    loaded.LoadWAL(retentionWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// ApplyWAL restores an added delayed message as Unprocessed and then applies the
+// Unprocessed -> Delayed change, which must not reset the lock of the group head.
+Y_UNIT_TEST(StorageSerialization_WAL_DelayedMessageAddedToLockedGroup) {
+    TUtils utils;
+    const ui32 messageGroupIdHash = 7;
+    const auto writeTimestamp = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, messageGroupIdHash, writeTimestamp));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(60)), 0);
+    const auto lockWAL = utils.CreateWAL();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, messageGroupIdHash, writeTimestamp, TDuration::Seconds(60)));
+    const auto addDelayedWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(13));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 2);
+    const auto retentionWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(lockWAL);
+    loaded.LoadWAL(addDelayedWAL);
+    loaded.LoadWAL(retentionWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// The head of the group is in the slow zone and the tail is in the fast zone. Compact() removes
+// the whole group by retention; ApplyWAL must remove the head before the tail as well.
+Y_UNIT_TEST(StorageSerialization_WAL_RetentionRemovesGroupFromSlowAndFastZones) {
+    TUtils utils;
+    const ui32 messageGroupIdHash = 7;
+    const auto writeTimestamp = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, messageGroupIdHash, writeTimestamp));
+    // the gap in offsets moves the head of the group to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, messageGroupIdHash, writeTimestamp));
+    utils.AssertSlowZone({0});
+    const auto addWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(11));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 2);
+    const auto retentionWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(addWAL);
+    loaded.LoadWAL(retentionWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// Retention removes the head of group A from the slow zone, and the next message of the group
+// is committed in the same batch. The WAL keeps the retention as SlowFirstOffset and the commit
+// as an explicit deletion of a larger offset; replay must remove the head first.
+Y_UNIT_TEST(StorageSerialization_WAL_SlowZoneRetentionAndCommitInOneBatch) {
+    TUtils utils;
+    const ui32 groupA = 7;
+    const ui32 groupB = 8;
+    const auto now = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, groupA, now - TDuration::Seconds(9)));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, groupB, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, groupA, now));
+    // the gap in offsets moves offsets 0, 1 and 2 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(4, true, 9, now));
+    utils.AssertSlowZone({0, 1, 2});
+    const auto addWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+    UNIT_ASSERT(utils.Commit(2));
+    const auto commitWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(addWAL);
+    loaded.LoadWAL(commitWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// The committed head of the group is dropped from the fast zone and the next message is moved to
+// the slow zone and removed by retention in the same batch. The WAL has no change for the dropped
+// head, so replay still sees it in the fast zone and must remove it before the moved message.
+Y_UNIT_TEST(StorageSerialization_WAL_MovedToSlowZoneAndRemovedAfterCommittedHead) {
+    TUtils utils;
+    const ui32 messageGroupIdHash = 7;
+    const auto writeTimestamp = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, messageGroupIdHash, writeTimestamp));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, messageGroupIdHash, writeTimestamp));
+    const auto addWAL = utils.CreateWAL();
+
+    UNIT_ASSERT(utils.Commit(0));
+    utils.TimeProvider->Tick(TDuration::Seconds(11));
+    // the gap in offsets drops committed offset 0 and moves offset 1 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 9, utils.TimeProvider->Now()));
+    utils.AssertSlowZone({1});
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+    const auto retentionWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(addWAL);
+    loaded.LoadWAL(retentionWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// Only the head of a FIFO group is delivered, so a message behind it cannot be committed by a receipt,
+// neither a delayed one nor an unprocessed one. The group keeps its head and order.
+Y_UNIT_TEST(FifoCommitOfNotHeadMessageIsRejected) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(30)));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 7, now));
+    // the gap in offsets moves offsets 0, 1 and 2 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(4, true, 8, now));
+    utils.AssertSlowZone({0, 1, 2});
+
+    utils.Begin();
+    UNIT_ASSERT(utils.Storage.Commit(1) == EOperationResult::NotInFlight);
+    UNIT_ASSERT(utils.Storage.Commit(2) == EOperationResult::NotInFlight);
+    UNIT_ASSERT(utils.Storage.IsBatchEmpty());
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(600)), 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(600)), 4);
+    utils.CheckNoNext();
+    UNIT_ASSERT(utils.Commit(0));
+    utils.CheckNoNext();
+    utils.End();
+    utils.AssertLoad();
+}
+
+// Retention removes the delayed head of a FIFO group: the next message becomes the readable head.
+Y_UNIT_TEST(FifoRetentionRemovesDelayedHead) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now - TDuration::Seconds(9), TDuration::Seconds(60)));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now));
+    utils.CheckNoNext();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 1);
+
+    utils.End();
+    utils.AssertLoad();
+}
+
+// The group state is rebuilt from a snapshot: a delayed message behind a locked head does not unlock
+// the group, and a delayed head keeps its group unreadable until the delay ends.
+Y_UNIT_TEST(FifoSnapshotWithDelayedMessages) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(120)));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 8, now, TDuration::Seconds(30)));
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 8, now));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(600)), 0);
+    utils.CheckNoNext();
+
+    utils.End();
+    utils.AssertLoad();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.Storage.SetRetentionPeriod(std::nullopt);
+    loaded.LoadSnapshot(utils.EndSnapshot);
+    loaded.Storage.InitMetrics();
+    loaded.CheckNoNext();
+
+    loaded.TimeProvider->Tick(TDuration::Seconds(31));
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Next(), 2);
+    loaded.CheckNoNext();
+}
+
+// A delayed message in the slow zone ends its delay; the change is replayed from the WAL.
+Y_UNIT_TEST(DelayedMessageInSlowZoneUndelayed) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now, TDuration::Seconds(5)));
+    // the gap in offsets moves offset 0 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 8, now));
+    utils.AssertSlowZone({0});
+
+    utils.Begin();
+    utils.TimeProvider->Tick(TDuration::Seconds(6));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    utils.End();
+    utils.AssertLoad();
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(0)->Status, TStorage::EMessageStatus::Unprocessed);
+}
+
+// A WAL written before Commit() rejected messages behind the head of a FIFO group may commit such a message.
+// Replay applies the commit and keeps the head and the order of the group.
+Y_UNIT_TEST(StorageSerialization_WAL_CommitBehindHeadFromOldVersion) {
+    for (bool slowZone : {false, true}) {
+        auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+        const auto now = timeProvider->Now();
+        auto addMessages = [&](TStorage& storage) {
+            UNIT_ASSERT(storage.AddMessage(0, true, 7, now));
+            UNIT_ASSERT(storage.AddMessage(1, true, 7, now));
+            UNIT_ASSERT(storage.AddMessage(2, true, 7, now));
+            if (slowZone) {
+                // the gap in offsets moves offsets 0, 1 and 2 to the slow zone
+                UNIT_ASSERT(storage.AddMessage(4, true, 8, now));
+            }
+        };
+
+        TStorage ordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+        NKikimrPQ::TMLPStorageSnapshot snapshot;
+        ordered.SerializeTo(snapshot);
+        addMessages(ordered);
+        NKikimrPQ::TMLPStorageWAL addWAL;
+        ordered.ExtractBatch().SerializeTo(addWAL);
+
+        // an older version committed offset 1 by a receipt; a storage without the message order still accepts it
+        TStorage unordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+        addMessages(unordered);
+        Y_UNUSED(unordered.ExtractBatch());
+        UNIT_ASSERT(unordered.Commit(1) == EOperationResult::Success);
+        NKikimrPQ::TMLPStorageWAL commitWAL;
+        unordered.ExtractBatch().SerializeTo(commitWAL);
+        UNIT_ASSERT_C(slowZone ? commitWAL.DeletedFromSlowZoneSize() == 1 : commitWAL.HasChangedMessages(), slowZone);
+
+        TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+        loaded.Initialize(snapshot);
+        loaded.ApplyWAL(addWAL);
+        loaded.ApplyWAL(commitWAL);
+        loaded.InitMetrics();
+
+        auto next = [&]() {
+            TStorage::TPosition position;
+            auto result = loaded.Next(now + TDuration::Seconds(600), position);
+            UNIT_ASSERT_C(result.has_value(), slowZone);
+            return result->Offset;
+        };
+        UNIT_ASSERT_VALUES_EQUAL_C(next(), 0, slowZone);
+        UNIT_ASSERT_C(loaded.Commit(0) == EOperationResult::Success, slowZone);
+        TSet<ui64> read;
+        read.insert(next());
+        if (slowZone) {
+            read.insert(next());
+        }
+        UNIT_ASSERT_C(read == (slowZone ? TSet<ui64>{2, 4} : TSet<ui64>{2}), slowZone);
+    }
+}
+
+// Write timestamps can go out of offset order (e.g. mirroring), so Compact() stops at a live earlier offset and
+// cannot remove the expired head of a FIFO group behind it. ProccessDeadlines() deletes such a head by retention,
+// and the next message of the group becomes readable.
+Y_UNIT_TEST(FifoRetentionRetiresExpiredHeadBehindLiveEarlierOffset) {
+    TUtils utils;
+    utils.Storage.SetRetentionPeriod(TDuration::Seconds(5));
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, now + TDuration::Seconds(20)));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 3, now + TDuration::Seconds(1)));
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 3, now + TDuration::Seconds(10)));
+
+    // offsets 0 and 2 are expired, offsets 1 and 3 are live
+    utils.TimeProvider->Tick(TDuration::Seconds(7));
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+
+    TSet<ui64> read;
+    read.insert(utils.Next());
+    read.insert(utils.Next());
+    utils.CheckNoNext();
+    UNIT_ASSERT(read == (TSet<ui64>{1, 3}));
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(2)->Status, TStorage::EMessageStatus::Committed);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalDeletedByRetentionMessageCount, 2);
+
+    utils.End();
+    utils.AssertLoad();
+}
+
+// The expired head of a FIFO group behind a live earlier offset is delayed: it is deleted by retention as well,
+// instead of blocking its group until the delay ends.
+Y_UNIT_TEST(FifoRetentionRetiresExpiredDelayedHeadBehindLiveEarlierOffset) {
+    TUtils utils;
+    utils.Storage.SetRetentionPeriod(TDuration::Seconds(5));
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, now + TDuration::Seconds(20)));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 3, now + TDuration::Seconds(1), TDuration::Seconds(60)));
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 3, now + TDuration::Seconds(10)));
+
+    // offsets 0 and 2 are expired, offsets 1 and 3 are live
+    utils.TimeProvider->Tick(TDuration::Seconds(7));
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+
+    TSet<ui64> read;
+    read.insert(utils.Next());
+    read.insert(utils.Next());
+    utils.CheckNoNext();
+    UNIT_ASSERT(read == (TSet<ui64>{1, 3}));
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(2)->Status, TStorage::EMessageStatus::Committed);
+
+    utils.End();
+    utils.AssertLoad();
+}
+
+// The dead letter policy deletes messages of the slow zone whose processing deadline expired. ProccessDeadlines()
+// must not erase them from the slow zone while it iterates over it.
+Y_UNIT_TEST(DeadLetterPolicyDeleteInSlowZoneOnDeadline) {
+    TUtils utils;
+    utils.Storage.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_DELETE);
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 3, now));
+    TSet<ui64> locked;
+    for (int i = 0; i < 3; ++i) {
+        locked.insert(utils.Next(TDuration::Seconds(1)));
+    }
+    UNIT_ASSERT(locked == (TSet<ui64>{0, 1, 2}));
+    // the gap in offsets moves the locked offsets to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(4, true, 4, now));
+    utils.AssertSlowZone({0, 1, 2});
+
+    utils.Begin();
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 3);
+    for (ui64 offset : {0, 1, 2}) {
+        UNIT_ASSERT_C(!utils.GetMessage(offset).has_value(), offset);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalDeletedByDeadlinePolicyMessageCount, 3);
+    utils.End();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 4);
+
+    // DeadlineExpiredMessageCount is not persisted, so the replayed state is checked directly
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(utils.BeginSnapshot);
+    loaded.LoadWAL(utils.WAL);
+    loaded.Storage.InitMetrics();
+    for (ui64 offset : {0, 1, 2}) {
+        UNIT_ASSERT_C(!loaded.GetMessage(offset).has_value(), offset);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Storage.GetMetrics().TotalDeletedByDeadlinePolicyMessageCount, 3);
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Next(), 4);
+}
+
+// Builds the state of an older version that delivered messages of a FIFO group out of order: offset 0 was delivered
+// and returned to the queue, offset 1 was committed and offset 2 is locked behind the head. A storage without
+// the message order makes the same changes.
+static void MakeLegacyLockBehindHead(TStorage& storage, TInstant now) {
+    for (ui64 offset : {0, 1, 2, 3}) {
+        UNIT_ASSERT(storage.AddMessage(offset, true, 7, now));
+    }
+    Y_UNUSED(storage.ExtractBatch());
+    for (ui64 expected : {0, 1, 2}) {
+        TStorage::TPosition position;
+        auto result = storage.Next(now + TDuration::Seconds(30), position);
+        UNIT_ASSERT(result.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(result->Offset, expected);
+    }
+    UNIT_ASSERT(storage.Unlock(0) == EOperationResult::Success);
+    UNIT_ASSERT(storage.Commit(1) == EOperationResult::Success);
+}
+
+// The lock of a message behind the head comes from an old WAL. It is dropped on replay: the message is delivered
+// again after the head, a commit by the old receipt is rejected, and the dead letter policy does not fail on it.
+Y_UNIT_TEST(StorageSerialization_WAL_LockBehindHeadFromOldVersion) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage ordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    ordered.SerializeTo(snapshot);
+    for (ui64 offset : {0, 1, 2, 3}) {
+        UNIT_ASSERT(ordered.AddMessage(offset, true, 7, now));
+    }
+    NKikimrPQ::TMLPStorageWAL addWAL;
+    ordered.ExtractBatch().SerializeTo(addWAL);
+
+    TStorage unordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    MakeLegacyLockBehindHead(unordered, now);
+    NKikimrPQ::TMLPStorageWAL legacyWAL;
+    unordered.ExtractBatch().SerializeTo(legacyWAL);
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    loaded.SetMaxMessageProcessingCount(1);
+    loaded.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_DELETE);
+    loaded.Initialize(snapshot);
+    loaded.ApplyWAL(addWAL);
+    loaded.ApplyWAL(legacyWAL);
+    loaded.InitMetrics();
+
+    auto status = [&](ui64 offset) {
+        for (auto it = loaded.begin(); it != loaded.end(); ++it) {
+            if ((*it).Offset == offset) {
+                return (*it).Status;
+            }
+        }
+        UNIT_FAIL("offset not found: " << offset);
+        return TStorage::EMessageStatus::Committed;
+    };
+    timeProvider->Tick(TDuration::Seconds(31));
+    loaded.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(status(2), TStorage::EMessageStatus::Unprocessed);
+    UNIT_ASSERT(loaded.Commit(2) == EOperationResult::NotInFlight);
+
+    auto next = [&]() {
+        TStorage::TPosition position;
+        auto result = loaded.Next(timeProvider->Now() + TDuration::Seconds(30), position);
+        UNIT_ASSERT(result.has_value());
+        return result->Offset;
+    };
+    UNIT_ASSERT_VALUES_EQUAL(next(), 0);
+    UNIT_ASSERT(loaded.Commit(0) == EOperationResult::Success);
+    UNIT_ASSERT_VALUES_EQUAL(next(), 2);
+}
+
+// The lock of a message behind the head comes from an old snapshot: it is dropped on load.
+Y_UNIT_TEST(StorageSerialization_Snapshot_LockBehindHeadFromOldVersion) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage unordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    MakeLegacyLockBehindHead(unordered, now);
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    unordered.SerializeTo(snapshot);
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    loaded.Initialize(snapshot);
+    loaded.InitMetrics();
+
+    UNIT_ASSERT(loaded.Commit(2) == EOperationResult::NotInFlight);
+    auto next = [&]() {
+        TStorage::TPosition position;
+        auto result = loaded.Next(now + TDuration::Seconds(30), position);
+        UNIT_ASSERT(result.has_value());
+        return result->Offset;
+    };
+    UNIT_ASSERT_VALUES_EQUAL(next(), 0);
+    UNIT_ASSERT(loaded.Commit(0) == EOperationResult::Success);
+    UNIT_ASSERT_VALUES_EQUAL(next(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(loaded.GetMetrics().LockedMessageCount, 1);
+}
+
+// Without KeepMessageOrder a delayed message does not block the other messages of its group.
+Y_UNIT_TEST(DelayedMessageDoesNotBlockGroupWithoutKeepMessageOrder) {
+    TUtils utils(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    utils.Storage.SetRetentionPeriod(std::nullopt);
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now, TDuration::Seconds(30)));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now));
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(600)), 1);
+    utils.CheckNoNext();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(31));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
 }
 
 }

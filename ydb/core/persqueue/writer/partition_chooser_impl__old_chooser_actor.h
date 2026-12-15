@@ -21,7 +21,9 @@ public:
                            NWilson::TTraceId traceId)
         : TAbstractPartitionChooserActor<TPartitionChooserActor<TPipeCreator>, TPipeCreator>(
                 parentId, chooser, fullConverter, sourceId, preferedPartition, std::move(traceId),
-                config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr)
+                config.GetPQTabletConfig().HasReplicatedTopicId()
+                    ? &config.GetPQTabletConfig().GetReplicatedTopicId()
+                    : (config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr))
         , PQRBHelper(config.GetBalancerTabletID()) {
     }
 

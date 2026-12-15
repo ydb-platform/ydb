@@ -109,11 +109,14 @@ message TEvBridgeScanResult {
 message TEvApplyConfig {
     optional uint64 TxId = 1;
     optional NKikimrBlobDepot.TBlobDepotConfig Config = 2;
+    optional bool CheckS3Empty = 3;
 }
 
 message TEvApplyConfigResult {
     optional uint64 TabletId = 1;
     optional uint64 TxId = 2;
+    // Only a fully loaded tablet running without an S3 backend can release the previous destination.
+    optional bool S3Empty = 3;
 }
 
 message TEvRegisterAgent {

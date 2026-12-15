@@ -19,6 +19,7 @@ PEERDIR(
     ydb/tests/library
     ydb/tests/library/stress
     ydb/tests/stress/common
+    ydb/tests/stress/olap_workload/workload
 )
 
 END()

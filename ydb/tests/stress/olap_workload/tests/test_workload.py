@@ -1,10 +1,16 @@
 # -*- coding: utf-8 -*-
 import os
+import threading
+from unittest.mock import patch
+
+import ydb
 import pytest
 import yatest
 from ydb.tests.library.common.types import Erasure
 
 from ydb.tests.library.stress.fixtures import StressFixture
+from ydb.tests.stress.common.instrumented_client import InstrumentedYdbClient
+from ydb.tests.stress.olap_workload.workload.type.rename_tables import WorkloadRenameTables
 
 
 class TestYdbWorkload(StressFixture):
@@ -26,6 +32,46 @@ class TestYdbWorkload(StressFixture):
 
             }
         )
+
+    @pytest.mark.parametrize("outcome", ["committed", "renamed", "unconfirmed"])
+    def test_undetermined_write(self, outcome):
+        stop = threading.Event()
+        client = InstrumentedYdbClient(self.endpoint, self.database, use_query_service=True)
+        try:
+            workload = WorkloadRenameTables(client, "test_undetermined", stop, count=1)
+            original = workload.get_table_path("tbl_0")
+            target = workload.get_table_path("tbl_1") if outcome == "renamed" else original
+            query = client.query
+            insert_calls = []
+            lost_reply = ydb.Undetermined("lost response")
+
+            def lose_insert_reply(statement, is_ddl, **kwargs):
+                if "INSERT INTO" not in statement:
+                    return query(statement, is_ddl, **kwargs)
+                insert_calls.append(statement)
+                stop.set()
+                if outcome != "unconfirmed":
+                    query(statement, is_ddl, **kwargs)
+                if outcome == "renamed":
+                    query(f"ALTER TABLE `{original}` RENAME TO `{target}`", True)
+                raise lost_reply
+
+            with patch.object(client, "query", side_effect=lose_insert_reply), patch(
+                "ydb.tests.stress.olap_workload.workload.type.rename_tables.random.randint", return_value=0
+            ):
+                if outcome == "unconfirmed":
+                    with pytest.raises(ydb.Undetermined) as error:
+                        workload._write_loop()
+                    assert error.value is lost_reply
+                else:
+                    workload._write_loop()
+
+            assert len(insert_calls) == 1
+            assert workload.writes == (0 if outcome == "unconfirmed" else 1)
+            rows = query(f"SELECT COUNT(*) AS n FROM `{target}`", False)[0].rows
+            assert rows[0].n == 1 + workload.writes
+        finally:
+            client.close()
 
     def test(self):
         yatest.common.execute([

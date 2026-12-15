@@ -113,6 +113,30 @@ void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const
     }
 }
 
+void TSchemeShard::Handle(TEvPrivate::TEvProgressGeneratedCleanup::TPtr& ev, const TActorContext& ctx) {
+    const auto& wakeup = *ev->Get();
+    const auto* ptr = IndexBuilds.FindPtr(TIndexBuildId(wakeup.BuildId));
+    if (!ptr) {
+        return;
+    }
+    auto& build = **ptr;
+    if (!build.IsBuildGeneratedColumn() || ui32(build.State) != wakeup.State || build.CleanupRetryAt != wakeup.Deadline ||
+        build.LockTxId != wakeup.LockId || build.BuildColumns.front().ColumnId != wakeup.ColumnId)
+    {
+        return;
+    }
+    const bool unlocking = build.State == TIndexBuildInfo::EState::Unlocking ||
+        build.State == TIndexBuildInfo::EState::Cancellation_Unlocking || build.State == TIndexBuildInfo::EState::Rejection_Unlocking;
+    const auto txId = unlocking ? build.UnlockTxId :
+        (build.State == TIndexBuildInfo::EState::Cancellation_DroppingColumns ||
+         build.State == TIndexBuildInfo::EState::Rejection_DroppingColumns ? build.DropColumnsTxId : build.ApplyTxId);
+    if (txId != wakeup.TxId) {
+        return;
+    }
+    build.CleanupRetryReady = true;
+    Execute(CreateTxProgress(build.Id), ctx);
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvIndexBuildingMakeABill::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxBilling(ev), ctx);
 }

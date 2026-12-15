@@ -413,6 +413,10 @@ public:
     bool ApplyTxDone = false;
     bool UnlockTxDone = false;
     bool DropColumnsTxDone = false;
+    TInstant CleanupRetryAt;
+    ui32 CleanupRetryCount = 0;
+    bool CleanupRetryReady = false;
+    bool CleanupAllocationPending = false;
     bool CreateBuildSequenceTxDone = false;
 
     bool BillingEventIsScheduled = false;

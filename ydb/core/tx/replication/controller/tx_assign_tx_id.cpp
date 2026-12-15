@@ -103,7 +103,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         if (replication && Self->ShouldJoinFirstWriteTx(*replication)) {
-            Self->GlobalWriteTxs.ExtendWriteTxToCommitDown(Self->PendingTxId);
+            Self->GlobalWriteTxs.JoinEarliestWriteTx(Self->PendingTxId);
         }
         const auto assignment = replication && Self->ShouldShareFirstWriteTx(*replication)
             ? Self->GlobalWriteTxs.AssignSharedWriteTx(Self->PendingTxId)

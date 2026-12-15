@@ -329,7 +329,6 @@ private:
     void MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx);
     bool HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const;
     bool HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const;
-    bool IsWriteTxBeforeSchemaChange(ui64 writeTxId) const;
     bool BlocksGlobalCommit(const TSchemaBarrier& barrier) const;
     void AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db);
 

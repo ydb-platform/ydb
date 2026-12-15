@@ -144,7 +144,7 @@ TWriteTxAssignment TGlobalWriteTxs::AssignSharedWriteTx(const TPendingWriteVersi
     return result;
 }
 
-void TGlobalWriteTxs::ExtendWriteTxToCommitDown(const TPendingWriteVersions& pendingVersions) {
+void TGlobalWriteTxs::JoinEarliestWriteTx(const TPendingWriteVersions& pendingVersions) {
     if (AssignedTxIds.empty() || pendingVersions.empty()) {
         return;
     }

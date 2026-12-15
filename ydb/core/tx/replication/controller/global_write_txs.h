@@ -79,7 +79,7 @@ public:
         ui64 committingWriteTxId,
         const TRowVersion& alreadyCommittedVersion);
     TWriteTxAssignment AssignSharedWriteTx(const TPendingWriteVersions& pendingVersions);
-    void ExtendWriteTxToCommitDown(const TPendingWriteVersions& pendingVersions);
+    void JoinEarliestWriteTx(const TPendingWriteVersions& pendingVersions);
     std::optional<TAssignedWriteTx> AssignIndexWriteTx(
         const TRowVersion& version,
         const TRowVersion& joinVersion,

@@ -28,6 +28,16 @@ bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
     return true;
 }
 
+TVector<const TReplication::ITarget*> CollectHeartbeatTargets(const TReplication& replication) {
+    TVector<const TReplication::ITarget*> targets;
+    for (const auto* target : replication.GetTargets()) {
+        if (target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild()) {
+            targets.push_back(target);
+        }
+    }
+    return targets;
+}
+
 } // anonymous namespace
 
 THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId, const TVector<TString>& tables) {
@@ -55,7 +65,10 @@ size_t TController::CountHeartbeatParticipants() const {
 
 bool TController::IsBeforeFirstInitialScanCommit(const TReplication& replication) const {
     return replication.GetConfig().GetInitialScan() && !CommittingTxId && IndexBuilds.empty()
-        && CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) == TRowVersion::Min();
+        && CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) == TRowVersion::Min()
+        && !(RestartedBeforeFirstCommit && AnyOf(SchemaBarriers, [this](const auto& item) {
+            return HasUncommittedWriteTxBeforeSchemaChange(item.second);
+        }));
 }
 
 bool TController::MayBeProposedBeforeRestart(const TAssignedWriteTx& writeTx) const {
@@ -68,12 +81,7 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
         return false;
     }
 
-    TVector<const TReplication::ITarget*> targets;
-    for (const auto* target : replication.GetTargets()) {
-        if (target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild()) {
-            targets.push_back(target);
-        }
-    }
+    const auto targets = CollectHeartbeatTargets(replication);
     if (targets.size() < 2) {
         return false;
     }
@@ -86,10 +94,6 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
     }
 
     const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
-    if (earliest && IsWriteTxBeforeSchemaChange(earliest->WriteTxId)) {
-        return false;
-    }
-
     const bool mayBeProposed = earliest && MayBeProposedBeforeRestart(*earliest);
     return !mayBeProposed || AnyOf(targets, [&](const auto* target) {
         return AllOf(target->GetWorkers(), [&](ui64 workerId) {
@@ -100,15 +104,11 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
 
 bool TController::ShouldJoinFirstWriteTx(const TReplication& replication) const {
     const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
-    if (!earliest || !IsBeforeFirstInitialScanCommit(replication) || MayBeProposedBeforeRestart(*earliest)
-        || IsWriteTxBeforeSchemaChange(earliest->WriteTxId))
-    {
+    if (!earliest || !IsBeforeFirstInitialScanCommit(replication) || MayBeProposedBeforeRestart(*earliest)) {
         return false;
     }
 
-    return CountIf(replication.GetTargets(), [](const auto* target) {
-        return target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
-    }) >= 2;
+    return CollectHeartbeatTargets(replication).size() >= 2;
 }
 
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
@@ -126,13 +126,6 @@ bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
 bool TController::HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const {
     return AnyOf(GlobalWriteTxs.GetAssignedTxIds(), [&barrier](const auto& assigned) {
         return ::Find(barrier.WriteTxIdsBeforeSchemaChange, assigned.second) != barrier.WriteTxIdsBeforeSchemaChange.end();
-    });
-}
-
-bool TController::IsWriteTxBeforeSchemaChange(ui64 writeTxId) const {
-    return AnyOf(SchemaBarriers, [writeTxId](const auto& item) {
-        const auto& writeTxIds = item.second.WriteTxIdsBeforeSchemaChange;
-        return ::Find(writeTxIds, writeTxId) != writeTxIds.end();
     });
 }
 

@@ -6569,7 +6569,10 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
         SendHeartbeat(env, info.ControllerId, index, TRowVersion(20000, 0));
         SendHeartbeat(env, info.ControllerId, base, TRowVersion(20000, 0));
-        DescribeReplication(env, info);
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadWorkerHeartbeatStep(env, info.ControllerId, index) == 20000u
+                && ReadWorkerHeartbeatStep(env, info.ControllerId, base) == 20000u;
+        }));
         const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
 
         // when
@@ -6592,13 +6595,32 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         const auto scanTxId = AssignWriteTx(env, info.ControllerId, 25000);
         SendHeartbeat(env, info.ControllerId, first, TRowVersion(10000, 0));
         SendHeartbeat(env, info.ControllerId, second, TRowVersion(30000, 0));
-        DescribeReplication(env, info);
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadWorkerHeartbeatStep(env, info.ControllerId, first) == 10000u
+                && ReadWorkerHeartbeatStep(env, info.ControllerId, second) == 30000u;
+        }));
 
         // when
         const auto lowerTxId = AssignWriteTx(env, info.ControllerId, 15000);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(lowerTxId, scanTxId);
+    }
+
+    Y_UNIT_TEST(ShouldShareWriteTxWithLaggingScanAfterSchemaBarrierWithoutRestart) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto sharedTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, MakeSchemaChange(6000)));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+
+        // when
+        const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(laggingTxId, sharedTxId);
     }
 
     Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposedBeforeHeartbeatResetAndRestart) {

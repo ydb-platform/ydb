@@ -600,8 +600,12 @@ std::vector<std::unique_ptr<IParser>> CreateParsersForFormat(
             break;
         }
         case EFormatType::Arrow: {
+            auto config = ConvertTo<TArrowFormatConfigPtr>(format.Attributes());
+            TArrowParserOptions options{
+                .UseColumnarBatch = config->UseColumnarBatch,
+            };
             for (int tableIndex = 0; tableIndex < parserCount; ++tableIndex) {
-                parsers.emplace_back(CreateParserForArrow(valueConsumers[tableIndex]));
+                parsers.push_back(CreateParserForArrow(valueConsumers[tableIndex], options));
             }
             break;
         }

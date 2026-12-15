@@ -4,6 +4,8 @@
 
 namespace NYql::NTypeAnnImpl {
 
+bool IsYqlSyntheticResultItem(const TExprNode& item);
+
 // A result slot owns its SQL name and the ordered physical reads for its value.
 struct TStarProjectionColumn {
     TString LogicalName;
@@ -31,6 +33,9 @@ struct TProjectionInputs {
     THashMap<const TUsingColumn*, TVector<TString>> KeyMembers; // Members in FROM order.
     bool IsJoin = false;
 };
+
+// Reserve star outputs and explicit labels before assigning names by SELECT-list position.
+TExprNode::TPtr AssignYqlSyntheticNames(const TExprNode& result, THashSet<TString> starNames, TExprContext& ctx);
 
 // Nothing means a projection error was reported. A null pointer means no rewrite.
 TMaybe<TExprNode::TPtr> RewriteYqlProjection(

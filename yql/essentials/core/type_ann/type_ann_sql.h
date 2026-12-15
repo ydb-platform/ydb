@@ -59,6 +59,9 @@ bool IsPlainMemberOverArg(const TExprNode& expr, TStringBuf& memberName);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Reserve the first free columnN starting at the item's position in the SELECT list.
+TString AllocateSqlColumnName(size_t position, THashSet<TString>& usedNames);
+
 TString MakeAliasedColumn(TStringBuf alias, TStringBuf column);
 
 const TItemExprType* AddAlias(const TString& alias, const TItemExprType* item, TExprContext& ctx);

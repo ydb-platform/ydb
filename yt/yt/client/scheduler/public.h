@@ -109,6 +109,7 @@ DEFINE_ENUM(EAbortReason,
     ((WaitingTimeout)                        (  8))
     ((AccountLimitExceeded)                  (  9))
     ((GetSpecFailed)                         ( 10))
+    // COMPAT(pogorelov): Keep this value readable in job reports and snapshots.
     ((Unknown)                               ( 11))
     ((RevivalConfirmationTimeout)            ( 12))
     ((IntermediateChunkLimitExceeded)        ( 13))
@@ -162,6 +163,8 @@ DEFINE_ENUM(EAbortReason,
     ((UserSlotDisabled)                      ( 62))
     ((JobLogDirectoryNotPrepared)            ( 63))
     ((OverlayLayerPreparationFailed)         ( 64))
+    ((JobNotKnown)                           ( 65))
+    ((UnrecognizedAbortReason)               ( 66))
     ((SchedulingFirst)                       (100))
     ((SchedulingTimeout)                     (101))
     ((SchedulingResourceOvercommit)          (102))
@@ -212,7 +215,7 @@ DEFINE_ENUM(EAbortReason,
     ((JobRemovedByControllerAgent)           (238))
 );
 
-DEFINE_ENUM_UNKNOWN_VALUE(EAbortReason, Unknown);
+DEFINE_ENUM_UNKNOWN_VALUE(EAbortReason, UnrecognizedAbortReason);
 
 DEFINE_ENUM(EInterruptionReason,
     ((None)                (0))

@@ -5906,23 +5906,23 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         // when
         env.SendAsync(controllerId, MakeSchemaChangeReport(children[1], previous));
-        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
-        env.SendAsync(controllerId, MakeSchemaChangeReport(children[1], previous, true));
-        const auto applied = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
-        env.SendAsync(controllerId, MakeSchemaChangeReport(children[1], previous, false, true));
-        const auto completed = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
-        env.SendAsync(controllerId, MakeSchemaChangeReport(children[1], next));
 
         // then
         UNIT_ASSERT(!DescribeReplication(env, info)->Get()->Record.GetState().HasError());
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT(release);
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), children[1]);
         UNIT_ASSERT_VALUES_EQUAL(release->Get()->Record.GetSchema().SerializeAsString(), previous.SerializeAsString());
         UNIT_ASSERT(!release->Get()->Record.GetApplied());
+        env.SendAsync(controllerId, MakeSchemaChangeReport(children[1], previous, true));
+        const auto applied = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT(applied);
         UNIT_ASSERT(applied->Get()->Record.GetCompleted());
+        env.SendAsync(controllerId, MakeSchemaChangeReport(children[1], previous, false, true));
+        const auto completed = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT(completed);
         UNIT_ASSERT(completed->Get()->Record.GetCompleted());
+        env.SendAsync(controllerId, MakeSchemaChangeReport(children[1], next));
         UNIT_ASSERT(GrabReleasedWorkers(env, 2) == THashSet<TWorkerId>(children.begin(), children.end()));
         WaitForColumnCount(env, "/Root/replica1", 2);
     }

@@ -349,7 +349,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         // replace it only when every worker has finished and a newer schema
         // record is reported.
         if (it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema)) {
-            previousSchema = it->second.Schema;
+            previousSchema = std::move(it->second.Schema);
             for (const auto& workerId : it->second.ExpectedWorkers) {
                 db.Table<Schema::SchemaBarrierWorkers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();

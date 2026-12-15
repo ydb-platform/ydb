@@ -278,15 +278,23 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
-TEST(TableTest, InteroperableJsonChangefeedFormat) {
+TEST(TableTest, JsonChangefeedFormatsRoundTrip) {
     using namespace NTable;
-    const TChangefeedDescription feed("feed", EChangefeedMode::Updates, EChangefeedFormat::InteroperableJson);
+    const std::pair<EChangefeedFormat, Ydb::Table::ChangefeedFormat::Format> formats[] = {
+        {EChangefeedFormat::Json, Ydb::Table::ChangefeedFormat::FORMAT_JSON},
+        {EChangefeedFormat::InteroperableJson, Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON},
+    };
     Ydb::Table::Changefeed request;
     Ydb::Table::ChangefeedDescription description;
-    feed.SerializeTo(request);
-    feed.SerializeTo(description);
-    EXPECT_EQ(request.format(), Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON);
-    EXPECT_EQ(TProtoAccessor::FromProto(description).GetFormat(), EChangefeedFormat::InteroperableJson);
+    for (const auto& [format, protoFormat] : formats) {
+        const TChangefeedDescription feed("feed", EChangefeedMode::Updates, format);
+        feed.SerializeTo(request);
+        feed.SerializeTo(description);
+        EXPECT_EQ(request.format(), protoFormat);
+        EXPECT_EQ(description.format(), protoFormat);
+        EXPECT_EQ(TProtoAccessor::FromProto(request).GetFormat(), format);
+        EXPECT_EQ(TProtoAccessor::FromProto(description).GetFormat(), format);
+    }
 }
 
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {

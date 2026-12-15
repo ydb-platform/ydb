@@ -89,6 +89,35 @@ NKikimrPQ::TStatusResponse_TPartResult MakeSqsPartitionStatus(ui64 round) {
     return status;
 }
 
+// The SQS consumer of the partition reports `count` as its cumulative purged, moved to DLQ and reside duration (+Inf bucket) values.
+NKikimrPQ::TStatusResponse_TPartResult MakeSqsMlpPartitionStatus(ui32 partition, ui64 count) {
+    NKikimrPQ::TStatusResponse_TPartResult status;
+    status.SetPartition(partition);
+    auto* consumer = status.MutableAggregatedCounters()->AddMLPConsumerCounters();
+    consumer->SetConsumer("ydb-sqs-consumer");
+    for (size_t i = 0; i < NAux::GetLabeledCounterOpts<EMLPConsumerLabeledCounters_descriptor>()->Size; ++i) {
+        consumer->AddCountersValues(i == METRIC_PURGED_COUNT ? count : 0);
+    }
+    for (size_t i = 0; i <= MLP_LOCKS_BOUNDS.size(); ++i) {
+        consumer->AddMessageLocksValues(0);
+    }
+    for (size_t i = 0; i <= SLOW_LATENCY_BOUNDS.size(); ++i) {
+        consumer->AddMessageLockingDurationValues(0);
+        consumer->AddWaitingLockingDurationValues(i == SLOW_LATENCY_BOUNDS.size() ? count : 0);
+    }
+    consumer->SetDeletedByMovedToDLQ(count);
+    return status;
+}
+
+ui64 HistogramTotal(const NMonitoring::THistogramPtr& histogram) {
+    const auto snapshot = histogram->Snapshot();
+    ui64 total = 0;
+    for (ui32 i = 0; i < snapshot->Count(); ++i) {
+        total += snapshot->Value(i);
+    }
+    return total;
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPqrbMetrics) {
@@ -229,72 +258,81 @@ Y_UNIT_TEST_TWIN(SqsGaugeKeepsQueueLeaderContribution, cloud) {
     UNIT_ASSERT(done);
 }
 
-Y_UNIT_TEST(SqsHistogramKeepsQueueLeaderSamples) {
+Y_UNIT_TEST(SqsCumulativeMetricsAddOnlyPartitionGrowth) {
     NActors::TTestBasicRuntime runtime(1, false);
     runtime.Initialize(TAppPrepare().Unwrap());
     runtime.GetAppData().Counters = new NMonitoring::TDynamicCounters();
     const auto edge = runtime.AllocateEdgeActor();
     runtime.Register(new TRunMetricsTest(edge, [&](const TActorContext& ctx) {
-        // The YMQ queue leader collects the messages it serves from tables into the same histogram.
-        const auto reside = GetServiceCounters(AppData(ctx)->Counters, "sqs")->GetSubgroup("subsystem", "core")->GetSubgroup("user", "account")->GetSubgroup("queue", "queue")->GetExpiringNamedHistogram("sensor", "MessageReside_Duration", NMonitoring::ExplicitHistogram(SLOW_LATENCY_BOUNDS));
-        reside->Collect(SLOW_LATENCY_BOUNDS[0], 3);
-        const auto total = [&] {
-            const auto snapshot = reside->Snapshot();
-            ui64 sum = 0;
-            for (ui32 i = 0; i < snapshot->Count(); ++i) {
-                sum += snapshot->Value(i);
-            }
-            return sum;
-        };
+        // The YMQ queue leader adds the messages it serves from tables to the same sensors.
+        const auto queue = GetServiceCounters(AppData(ctx)->Counters, "sqs")->GetSubgroup("subsystem", "core")->GetSubgroup("user", "account")->GetSubgroup("queue", "queue");
+        const auto movedToDlq = queue->GetExpiringNamedCounter("sensor", "MessagesMovedToDLQ", true);
+        const auto purged = queue->GetExpiringNamedCounter("sensor", "MessagesPurged", true);
+        const auto reside = queue->GetExpiringNamedHistogram("sensor", "MessageReside_Duration", NMonitoring::ExplicitHistogram(SLOW_LATENCY_BOUNDS));
+        *movedToDlq += 5;
+        *purged += 5;
+        reside->Collect(SLOW_LATENCY_BOUNDS[0], 5);
 
-        TTopicSqsMetricsHandler handler(MakeSqsTopicConfig(), ctx);
-        const TTabletLabeledCountersBase empty;
-        const TVector<ui64> lockAttempts(MLP_LOCKS_BOUNDS.size() + 1, 0);
-        const TVector<ui64> lockingDuration(SLOW_LATENCY_BOUNDS.size() + 1, 0);
-        TVector<ui64> topicReside(SLOW_LATENCY_BOUNDS.size() + 1, 0);
-        // The first update of a restarted read balancer only sets the baseline; a partition restart drops the sum.
-        for (const auto [topicCount, expectedTotal] : {std::pair<ui64, ui64>{10, 3}, {14, 7}, {2, 7}, {5, 10}}) {
-            topicReside.back() = topicCount;
-            handler.Update(empty, empty, lockAttempts, lockingDuration, topicReside, 0);
-            UNIT_ASSERT_VALUES_EQUAL(total(), expectedTotal);
-        }
+        TDatabaseInfo database;
+        database.DatabasePath = "/Root";
+        TTopicMetricsHandler handler;
+        handler.Initialize(MakeSqsTopicConfig(), database, "/Root/topic", ctx);
+        const auto round = [&](std::initializer_list<std::pair<ui32, ui64>> partitions, i64 expected) {
+            for (const auto& [partition, count] : partitions) {
+                handler.Handle(MakeSqsMlpPartitionStatus(partition, count));
+            }
+            handler.UpdateMetrics();
+            UNIT_ASSERT_VALUES_EQUAL(movedToDlq->Val(), expected);
+            UNIT_ASSERT_VALUES_EQUAL(purged->Val(), expected);
+            UNIT_ASSERT_VALUES_EQUAL(HistogramTotal(reside), expected);
+        };
+        round({{0, 40}, {1, 60}}, 5);
+        // A stats wakeup flushes the round before partition 1 replies, then the late reply arrives alone.
+        round({{0, 40}}, 5);
+        round({{1, 60}}, 5);
+        round({{0, 40}, {1, 60}}, 5);
+        round({{0, 50}, {1, 60}}, 15);
+        // Partition 1 restarted and counts from zero.
+        round({{1, 4}}, 19);
     }));
     auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(done);
 }
 
-Y_UNIT_TEST(SqsDerivativeAddsOnlyTopicGrowth) {
+Y_UNIT_TEST(SqsCumulativeMetricsSurviveConfigUpdate) {
     NActors::TTestBasicRuntime runtime(1, false);
     runtime.Initialize(TAppPrepare().Unwrap());
     runtime.GetAppData().Counters = new NMonitoring::TDynamicCounters();
     const auto edge = runtime.AllocateEdgeActor();
     runtime.Register(new TRunMetricsTest(edge, [&](const TActorContext& ctx) {
-        // The YMQ queue leader adds the messages it moves and purges from tables to the same sensors.
-        const auto queue = GetServiceCounters(AppData(ctx)->Counters, "sqs")->GetSubgroup("subsystem", "core")->GetSubgroup("user", "account")->GetSubgroup("queue", "queue");
-        const auto movedToDlq = queue->GetExpiringNamedCounter("sensor", "MessagesMovedToDLQ", true);
-        const auto purged = queue->GetExpiringNamedCounter("sensor", "MessagesPurged", true);
-        *movedToDlq += 5;
-        *purged += 5;
-
-        const TTabletLabeledCountersBase empty;
-        const TVector<ui64> lockAttempts(MLP_LOCKS_BOUNDS.size() + 1, 0);
-        const TVector<ui64> durations(SLOW_LATENCY_BOUNDS.size() + 1, 0);
-        const auto update = [&](TTopicSqsMetricsHandler& handler, ui64 topicCount, i64 expected) {
-            TTabletLabeledCountersBase mlpConsumerCounters(CreateProtobufTabletLabeledCounters<EMLPConsumerLabeledCounters_descriptor>());
-            mlpConsumerCounters.GetCounters()[METRIC_PURGED_COUNT].Set(topicCount);
-            handler.Update(empty, mlpConsumerCounters, lockAttempts, durations, durations, topicCount);
-            UNIT_ASSERT_VALUES_EQUAL(movedToDlq->Val(), expected);
-            UNIT_ASSERT_VALUES_EQUAL(purged->Val(), expected);
+        const auto movedToDlq = [&](const TString& queueName) {
+            return GetServiceCounters(AppData(ctx)->Counters, "sqs")->GetSubgroup("subsystem", "core")->GetSubgroup("user", "account")->GetSubgroup("queue", queueName)->GetExpiringNamedCounter("sensor", "MessagesMovedToDLQ", true);
         };
-        {
-            TTopicSqsMetricsHandler handler(MakeSqsTopicConfig(), ctx);
-            update(handler, 100, 5);
-            update(handler, 110, 15);
-        }
-        TTopicSqsMetricsHandler restarted(MakeSqsTopicConfig(), ctx);
-        update(restarted, 120, 15);
-        update(restarted, 15, 15);
-        update(restarted, 25, 25);
+        const auto queueCounter = movedToDlq("queue");
+        const auto renamedCounter = movedToDlq("renamed");
+
+        TDatabaseInfo database;
+        database.DatabasePath = "/Root";
+        const TString topicPath = "/Root/topic";
+        auto config = MakeSqsTopicConfig();
+        TTopicMetricsHandler handler;
+        handler.Initialize(config, database, topicPath, ctx);
+        const auto round = [&](ui64 count) {
+            handler.Handle(MakeSqsMlpPartitionStatus(0, count));
+            handler.UpdateMetrics();
+        };
+        round(40);
+        config.AddConsumers()->SetName("other");
+        handler.UpdateConfig(config, database, topicPath, ctx);
+        round(50);
+        UNIT_ASSERT_VALUES_EQUAL(queueCounter->Val(), 10);
+
+        config.SetSqsQueueName("renamed");
+        handler.UpdateConfig(config, database, topicPath, ctx);
+        round(60);
+        round(70);
+        UNIT_ASSERT_VALUES_EQUAL(queueCounter->Val(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(renamedCounter->Val(), 10);
     }));
     auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(done);

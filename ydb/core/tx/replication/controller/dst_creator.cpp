@@ -275,14 +275,32 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         if (!IndexTargets || Kind != TReplication::ETargetKind::Table || Switchover) {
             return std::nullopt;
         }
+        // Same targets as ExpandTableTargets: a recreated index can keep its name and need another impl table.
         for (const auto& index : description.GetIndexDescriptions()) {
             if (index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
                 continue;
             }
             const auto type = NTableIndex::TryConvertIndexType(index.GetIndexType(),
                 AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
-            if (type && NTableIndex::HasReplicatedImplTables(*type) && !IndexTargets->contains(TString{index.GetIndexName()})) {
-                return TString{index.GetIndexName()};
+            if (!type || !NTableIndex::HasReplicatedImplTables(*type)) {
+                continue;
+            }
+            const TString name{index.GetIndexName()};
+            if (*type == NKikimrSchemeOp::EIndexTypeGlobal || *type == NKikimrSchemeOp::EIndexTypeGlobalUnique) {
+                if (!IndexTargets->contains(name)) {
+                    return name;
+                }
+                continue;
+            }
+            TVector<TString> keys;
+            for (const auto& column : index.GetIndexColumns()) {
+                keys.emplace_back(column.data(), column.size());
+            }
+            for (const auto implTable : NTableIndex::GetImplTables(*type, keys)) {
+                const TString path = TStringBuilder() << name << '/' << implTable;
+                if (!IndexTargets->contains(path)) {
+                    return path;
+                }
             }
         }
         return std::nullopt;
@@ -1600,13 +1618,11 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
     std::optional<THashSet<TString>> indexTargets;
     if (IsSchemaSync(replication->GetConfig()) && target->GetKind() == TReplication::ETargetKind::Table) {
         indexTargets.emplace();
-        const TString prefix = target->GetSrcPath() + "/";
-        for (const auto* other : replication->GetTargets()) {
-            if (other->GetKind() == TReplication::ETargetKind::IndexTable
-                && other->GetDstState() != TReplication::EDstState::Removing
-                && other->GetSrcPath().StartsWith(prefix))
-            {
-                indexTargets->emplace(TStringBuf(other->GetSrcPath()).Skip(prefix.size()).Before('/'));
+        const TString prefix = CanonizePath(target->GetSrcPath()) + "/";
+        for (const auto* other : replication->GetIndexTargets(target->GetSrcPath())) {
+            const auto path = CanonizePath(other->GetSrcPath());
+            if (other->GetDstState() != TReplication::EDstState::Removing && path.StartsWith(prefix)) {
+                indexTargets->emplace(path.substr(prefix.size()));
             }
         }
     }

@@ -126,7 +126,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
         const auto exported = exportClient.ExportToS3(exportSettings).GetValueSync();
         UNIT_ASSERT_C(exported.Status().IsSuccess(), exported.Status().GetIssues().ToString());
         env.WaitFor([&] {
-            return operations.Get<NYdb::NExport::TExportToS3Response>(exported.Id()).GetValueSync().Ready();
+            const auto result = operations.Get<NYdb::NExport::TExportToS3Response>(exported.Id()).GetValueSync();
+            UNIT_ASSERT_C(result.Status().IsSuccess(), "export: " << result.Status().GetIssues().ToString());
+            return result.Ready();
         }, "export");
 
         if (join != EJoin::Concurrent) {

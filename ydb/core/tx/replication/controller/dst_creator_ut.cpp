@@ -5,6 +5,7 @@
 #include "topic_mirror.h"
 
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/constants.h>
@@ -2315,6 +2316,40 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
         ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
             THashSet<TString>{"by_value"});
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetPathDescription().GetTable().TableIndexesSize(), 1);
+    }
+
+    // A K-means index recreated under its name with a prefix needs a prefix table the round has no target for.
+    Y_UNIT_TEST(StrictOwnershipRefusesImplTableWithoutTarget) {
+        using namespace NYdb::NTable;
+        using namespace NTableIndex::NKMeans;
+        TEnv env;
+        auto builder = TTableBuilder()
+            .AddNullableColumn("key", NYdb::EPrimitiveType::Uint64)
+            .AddNullableColumn("user", NYdb::EPrimitiveType::Uint64)
+            .AddNullableColumn("embedding", NYdb::EPrimitiveType::String)
+            .SetPrimaryKeyColumn("key")
+            .AddVectorKMeansTreeIndex("idx", {"user", "embedding"}, {TVectorIndexSettings{
+                TVectorIndexSettings::EMetric::CosineDistance,
+                TVectorIndexSettings::EVectorType::Float,
+                2,
+            }, 2, 1});
+        auto created = env.Send<TEvYdbProxy::TEvCreateTableResponse>(env.GetYdbProxy(),
+            new TEvYdbProxy::TEvCreateTableRequest("/Root/Source", builder.Build(), TCreateTableSettings()));
+        UNIT_ASSERT_C(created->Get()->Result.IsSuccess(), created->Get()->Result.GetIssues().ToString());
+
+        const TString level = TStringBuilder() << "idx/" << LevelTable;
+        const TString posting = TStringBuilder() << "idx/" << PostingTable;
+        const TString prefix = TStringBuilder() << "idx/" << PrefixTable;
+        auto ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
+            THashSet<TString>{level, posting});
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusNotAvailable, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, prefix);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
+            THashSet<TString>{level, posting, prefix});
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetPathDescription().GetTable().TableIndexesSize(), 1);
     }

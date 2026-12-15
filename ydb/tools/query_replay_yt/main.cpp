@@ -104,6 +104,7 @@ class TQueryReplayMapper
     ui32 ActorSystemThreadsCount = 5;
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
+    bool UdfUploadFailed = false;
     bool UdfLoadFailed = false;
 
 public:
@@ -146,7 +147,7 @@ public:
         const TString& message) const {
         if (UdfLoadFailed && status == TQueryReplayEvents::CompileError) {
             const TString module = ExtractMissingUdfModule(message);
-            if (!module.empty() && FunctionRegistry->GetModuleFunctions(module).empty()) {
+            if (!module.empty() && !FunctionRegistry->IsLoadedUdfModule(module)) {
                 return "udf_load_failed";
             }
         }
@@ -155,19 +156,24 @@ public:
 
     TQueryReplayMapper() = default;
 
-    Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError);
+    Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError, UdfUploadFailed);
 
     TQueryReplayMapper(TVector<TString> udfFiles, ui32 actorSystemThreadsCount, bool antlr4ParserIsAmbiguityError,
-        NActors::NLog::EPriority yqlLogPriority = NActors::NLog::EPriority::PRI_ERROR)
+        NActors::NLog::EPriority yqlLogPriority = NActors::NLog::EPriority::PRI_ERROR,
+        bool udfUploadFailed = false)
         : UdfFiles(udfFiles)
         , ActorSystemThreadsCount(actorSystemThreadsCount)
         , YqlLogPriority(yqlLogPriority)
         , Antlr4ParserIsAmbiguityError(antlr4ParserIsAmbiguityError)
+        , UdfUploadFailed(udfUploadFailed)
     {}
 
     void Start(NYT::TTableWriter<NYT::TNode>*) override {
         YqlLogger = std::make_unique<NYql::NLog::YqlLoggerScope>(&Cerr);
         NYql::NDq::SetYqlLogLevels(YqlLogPriority);
+        if (UdfUploadFailed) {
+            UdfLoadFailed = true;
+        }
 
         TypeRegistry.Reset(new NKikimr::NScheme::TKikimrTypeRegistry());
         FunctionRegistry.Reset(NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry())->Clone());
@@ -411,9 +417,11 @@ int main(int argc, const char** argv) {
     auto userJobSpec = NYT::TUserJobSpec();
     userJobSpec.MemoryLimit(5_GB);
 
+    bool udfUploadFailed = false;
     for (const auto& [udf, udfInJob] : GetJobFiles(config.UdfFiles)) {
         if (!NFs::Exists(udf)) {
             Cerr << "Skipping missing --udf-file for YT upload: " << udf << Endl;
+            udfUploadFailed = true;
             continue;
         }
         userJobSpec.AddLocalFile(udf, NYT::TAddLocalFileOptions().PathInJob(udfInJob));
@@ -429,7 +437,7 @@ int main(int argc, const char** argv) {
         << ", dst-path=" << config.DstPath << Endl;
     const auto mapStart = TInstant::Now();
     try {
-        client->Map(spec, new TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel));
+        client->Map(spec, new TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel, udfUploadFailed));
     } catch (const std::exception& e) {
         Cerr << "Map operation failed after " << (TInstant::Now() - mapStart) << ": " << e.what() << Endl;
         return EXIT_FAILURE;

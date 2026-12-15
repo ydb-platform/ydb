@@ -1410,6 +1410,15 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
     }
 
+    void SetS3KeepFlagTwice(TEnvironmentSetup& env, const TActorId& edge, ui32 groupId, TLogoBlobID id) {
+        for (ui32 counter = 1; counter <= 2; ++counter) {
+            SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), id.Generation(), counter, id.Channel(), false,
+                id.Generation(), id.Step(), new TVector<TLogoBlobID>{id}, nullptr, false, false);
+            const auto result = CaptureTEvCollectGarbageResult(env, edge, false);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
+        }
+    }
+
     TString ReadFromS3VirtualGroup(TEnvironmentSetup& env, const TActorId& edge, ui32 groupId, TLogoBlobID id,
             ui32 shift = 0, ui32 size = 0, bool waitForHttp = false) {
         const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(10);
@@ -3048,12 +3057,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
 
         PutToS3VirtualGroup(env, edge, groupId, id, "abcdefgh");
         WaitForS3Condition(env, [&] { return injectedError; });
-        for (ui32 counter = 1; counter <= 2; ++counter) {
-            SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), 1, counter, id.Channel(), false, 1, 1,
-                new TVector<TLogoBlobID>{id}, nullptr, false, false);
-            auto result = CaptureTEvCollectGarbageResult(env, edge, false);
-            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
-        }
+        SetS3KeepFlagTwice(env, edge, groupId, id);
 
         WaitForS3Condition(env, [&] { return bucket.GetSize() == 1; });
         UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 2);
@@ -4008,6 +4012,8 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         RebootBlobDepotTablet(env, tabletId);
         runtime.Send(std::move(dataPage), dataNode);
         WaitForS3Condition(env, [&] { return !bucket.GetObject(singleKey); });
+        // The last owner must retain the pack both when the keep flag changes and when it is repeated.
+        SetS3KeepFlagTwice(env, edge, groupId, second);
         const auto reader = runtime.AllocateEdgeActor(3);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, first), "abcd");
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, second), "wxyz");

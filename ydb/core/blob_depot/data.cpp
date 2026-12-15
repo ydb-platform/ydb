@@ -4,6 +4,8 @@
 #include "garbage_collection.h"
 #include "s3.h"
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT
 
 namespace NKikimr::NBlobDepot {
@@ -105,6 +107,120 @@ namespace NKikimr::NBlobDepot {
         return hasS3References;
     }
 
+    void TData::RemoveValueChainReferences(const TKey& key, const TValueChain& chain, TReferenceUpdate& update) {
+        const auto removeLocal = [&](TLogoBlobID id, ui32, ui32) {
+            const auto it = RefCountBlobs.find(id);
+            Y_ABORT_UNLESS(it != RefCountBlobs.end() && it->second);
+            if (!--it->second) {
+                update.BlobTrashCandidates.push_back(id);
+            }
+        };
+        update.HasS3References = AccountValueChain(key, chain, ES3ReferenceAction::Remove, removeLocal,
+            &update.S3TrashCandidates);
+    }
+
+    void TData::AccountNewValueChain(const TKey& key, const TValueChain& chain, bool discard, TReferenceUpdate& update) {
+        const ui32 generation = Self->Executor()->Generation();
+        const auto accountLocal = [&](TLogoBlobID id, ui32, ui32) {
+            const auto [it, inserted] = RefCountBlobs.try_emplace(id);
+            if (!discard) {
+                ++it->second;
+            } else if (inserted) {
+                update.BlobTrashCandidates.push_back(id);
+            }
+            if (!inserted) {
+                return;
+            }
+
+            AddFirstMentionedBlob(id);
+            auto makeValueChain = [&] {
+                TStringStream s;
+                s << '{';
+                for (bool first = true; const auto& item : chain) {
+                    s << (std::exchange(first, false) ? "" : " ") << SingleLineProto(item);
+                }
+                s << '}';
+                return s.Str();
+            };
+            Y_VERIFY_S(!CanBeCollected(TBlobSeqId::FromLogoBlobId(id)), "BlobId# " << id
+                << " ValueChain# " << makeValueChain());
+            Y_VERIFY_DEBUG_S(id.Generation() == generation, "BlobId# " << id << " Generation# " << generation);
+            Y_VERIFY_DEBUG_S(Self->Channels[id.Channel()].GetLeastExpectedBlobId(generation) <= TBlobSeqId::FromLogoBlobId(id),
+                "LeastExpectedBlobId# " << Self->Channels[id.Channel()].GetLeastExpectedBlobId(generation)
+                << " Id# " << id
+                << " Generation# " << generation);
+        };
+        const auto action = discard ? ES3ReferenceAction::Discard : ES3ReferenceAction::Add;
+        update.HasS3References |= AccountValueChain(key, chain, action, accountLocal, &update.S3TrashCandidates);
+    }
+
+    void TData::ProcessTrashCandidates(const TKey& key, TReferenceUpdate& update,
+            NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
+        NIceDb::TNiceDb db(txc.DB);
+
+        SortUnique(update.BlobTrashCandidates);
+        std::erase_if(update.BlobTrashCandidates, [&](TLogoBlobID id) {
+            const auto it = RefCountBlobs.find(id);
+            Y_ABORT_UNLESS(it != RefCountBlobs.end());
+            if (it->second) {
+                return true;
+            }
+            RefCountBlobs.erase(it);
+
+            const size_t size = id.BlobSize();
+            InFlightTrashSize += size;
+            HotBytesPendingTrashCommit += size;
+            Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_IN_FLIGHT_TRASH_SIZE] = InFlightTrashSize;
+            TotalStoredDataSize -= size;
+            Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_TOTAL_STORED_DATA_SIZE] = TotalStoredDataSize;
+
+            InFlightTrashBlobs.emplace(cookie, id);
+            const bool inserted = AllInFlightTrashBlobs.insert(id).second;
+            Y_ABORT_UNLESS(inserted);
+            db.Table<Schema::Trash>().Key(id.AsBinaryString()).Update();
+            return false;
+        });
+
+        SortUnique(update.S3TrashCandidates);
+        for (const auto& objectKey : update.S3TrashCandidates) {
+            const auto it = RefCountS3.find(objectKey);
+            Y_ABORT_UNLESS(it != RefCountS3.end());
+            if (it->second.RefCount) {
+                continue;
+            }
+
+            const auto locator = it->second.GetLocator(objectKey);
+            RefCountS3.erase(it);
+            TotalS3DataSize -= locator.Len;
+            if (!S3ReferencesLoaded) {
+                // Recovery may still find a retried PUT or another owner of this pack.
+                // Record the candidate in the same transaction as the mapping change.
+                if (PendingS3RefChecks.emplace(objectKey, locator.Len).second) {
+                    db.Table<Schema::TrashS3>().Key(objectKey.first, objectKey.second).Update(
+                        NIceDb::TUpdate<Schema::TrashS3::Len>(locator.Len),
+                        NIceDb::TUpdate<Schema::TrashS3::CheckReferences>(true));
+                }
+                continue;
+            }
+
+            YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "Delete_S3",
+                {"marker", "BDEV27"},
+                {"BDT", Self->TabletID()},
+                {"key", key},
+                {"locator", locator});
+            // A confirmed last release supersedes any outstanding startup check for the pack.
+            PendingS3RefChecks.erase(objectKey);
+            AddToS3Trash(locator, txc, cookie);
+        }
+
+        if (!update.BlobTrashCandidates.empty()) {
+            UncertaintyResolver->DropBlobs(update.BlobTrashCandidates);
+        }
+        if (update.HasS3References) {
+            UpdateS3Counters();
+        }
+    }
+
     template<typename T, typename... TArgs>
     bool TData::UpdateKey(TKey key, NTabletFlatExecutor::TTransactionContext& txc, void *cookie, const char *reason,
             T&& callback, TArgs&&... args) {
@@ -130,10 +246,6 @@ namespace NKikimr::NBlobDepot {
         {
             auto& [key, value] = *it;
 
-            std::vector<TLogoBlobID> deleteBlobs;
-            std::vector<TS3ObjectKey> deleteS3;
-            bool hasS3References = false;
-
             const ui32 oldHotGeneration = value.HotWriteGeneration;
             const ui64 oldHotSequence = value.HotWriteSequence;
             const bool uncertainWriteBefore = value.UncertainWrite;
@@ -141,22 +253,13 @@ namespace NKikimr::NBlobDepot {
             const bool wasGoingToAssimilate = value.GoingToAssimilate;
             const ui32 valueVersionBefore = value.ValueVersion;
 
-            const ui32 generation = Self->Executor()->Generation();
-
 #ifndef NDEBUG
             TValue originalValue(value);
 #endif
 
+            TReferenceUpdate references;
             if (!inserted) {
-                auto dropRefCount = [&](auto& map, auto&& key, auto& deleteQ) {
-                    if (ui32& rc = --map[key]; !rc) {
-                        deleteQ.push_back(std::move(key));
-                    } else {
-                        Y_ABORT_UNLESS(rc != Max<ui32>());
-                    }
-                };
-                hasS3References = AccountValueChain(key, value.ValueChain, ES3ReferenceAction::Remove,
-                    [&](TLogoBlobID id, ui32, ui32) { dropRefCount(RefCountBlobs, id, deleteBlobs); }, &deleteS3);
+                RemoveValueChainReferences(key, value.ValueChain, references);
             }
 
             EUpdateOutcome outcome = callback(value, inserted);
@@ -188,118 +291,10 @@ namespace NKikimr::NBlobDepot {
                 {"value", value},
                 {"uncertainWriteBefore", uncertainWriteBefore});
 
-            auto returnRefCount = [&](auto& map, auto&& key, auto& deleteQ) {
-                const auto [it, inserted] = map.try_emplace(std::move(key));
-                if (outcome != EUpdateOutcome::DROP) {
-                    ++it->second;
-                } else if (inserted) {
-                    deleteQ.push_back(it->first);
-                }
-                if (inserted) {
-                    AddFirstMentionedBlob(it->first);
-                }
-                return inserted;
-            };
+            // The new chain may still reference objects whose count dropped to zero in the old chain.
+            AccountNewValueChain(key, value.ValueChain, outcome == EUpdateOutcome::DROP, references);
+            ProcessTrashCandidates(key, references, txc, cookie);
 
-            const auto accountLocalBlob = [&](TLogoBlobID id, ui32, ui32) {
-                if (returnRefCount(RefCountBlobs, id, deleteBlobs)) {
-                    auto makeValueChain = [&] {
-                        TStringStream s;
-                        s << '{';
-                        for (bool first = true; const auto& item : value.ValueChain) {
-                            s << (std::exchange(first, false) ? "" : " ") << SingleLineProto(item);
-                        }
-                        s << '}';
-                        return s.Str();
-                    };
-                    Y_VERIFY_S(!CanBeCollected(TBlobSeqId::FromLogoBlobId(id)), "BlobId# " << id
-                        << " ValueChain# " << makeValueChain());
-                    Y_VERIFY_DEBUG_S(id.Generation() == generation, "BlobId# " << id << " Generation# " << generation);
-                    Y_VERIFY_DEBUG_S(Self->Channels[id.Channel()].GetLeastExpectedBlobId(generation) <= TBlobSeqId::FromLogoBlobId(id),
-                        "LeastExpectedBlobId# " << Self->Channels[id.Channel()].GetLeastExpectedBlobId(generation)
-                        << " Id# " << id
-                        << " Generation# " << generation);
-                }
-            };
-            const auto s3Action = outcome != EUpdateOutcome::DROP ? ES3ReferenceAction::Add : ES3ReferenceAction::Discard;
-            hasS3References |= AccountValueChain(key, value.ValueChain, s3Action, accountLocalBlob, &deleteS3);
-
-            NIceDb::TNiceDb db(txc.DB);
-
-            auto filterBlobs = [&](TLogoBlobID id) {
-                const auto it = RefCountBlobs.find(id);
-                Y_ABORT_UNLESS(it != RefCountBlobs.end());
-                if (it->second) {
-                    return true;
-                }
-                RefCountBlobs.erase(it);
-
-                const size_t size = id.BlobSize();
-                InFlightTrashSize += size;
-                HotBytesPendingTrashCommit += size;
-                Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_IN_FLIGHT_TRASH_SIZE] = InFlightTrashSize;
-                TotalStoredDataSize -= size;
-                Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_TOTAL_STORED_DATA_SIZE] = TotalStoredDataSize;
-
-                InFlightTrashBlobs.emplace(cookie, id);
-                const bool inserted = AllInFlightTrashBlobs.insert(id).second;
-                Y_ABORT_UNLESS(inserted);
-                db.Table<Schema::Trash>().Key(id.AsBinaryString()).Update();
-                return false; // keep this blob in deletion queue
-            };
-
-            auto filterS3 = [&](const TS3ObjectKey& objectKey) {
-                const auto it = RefCountS3.find(objectKey);
-                Y_ABORT_UNLESS(it != RefCountS3.end());
-                if (it->second.RefCount) {
-                    return true;
-                }
-
-                const auto locator = it->second.GetLocator(objectKey);
-                RefCountS3.erase(it);
-                TotalS3DataSize -= locator.Len;
-                if (!S3ReferencesLoaded) {
-                    // Recovery may still find a retried PUT or another owner of this pack.
-                    // Record the candidate in the same transaction as the mapping change.
-                    if (PendingS3RefChecks.emplace(objectKey, locator.Len).second) {
-                        db.Table<Schema::TrashS3>().Key(objectKey.first, objectKey.second).Update(
-                            NIceDb::TUpdate<Schema::TrashS3::Len>(locator.Len),
-                            NIceDb::TUpdate<Schema::TrashS3::CheckReferences>(true));
-                    }
-                    return true;
-                }
-
-                YDB_LOG_TRACE_COMP(BLOB_DEPOT_EVENTS, "Delete_S3",
-                    {"marker", "BDEV27"},
-                    {"BDT", Self->TabletID()},
-                    {"key", key},
-                    {"locator", locator});
-                // A confirmed last release supersedes any outstanding startup check for the pack.
-                PendingS3RefChecks.erase(objectKey);
-                AddToS3Trash(locator, txc, cookie);
-                return false; // keep this blob in deletion queue
-            };
-
-            auto process = [&](auto& deleteQ, auto&& filterFunc) {
-                std::ranges::sort(deleteQ);
-                if (auto [first, last] = std::ranges::unique(deleteQ); first != last) {
-                    deleteQ.erase(first, last);
-                }
-                if (auto [first, last] = std::ranges::remove_if(deleteQ, filterFunc); first != last) {
-                    deleteQ.erase(first, last);
-                }
-            };
-
-            process(deleteBlobs, filterBlobs);
-            process(deleteS3, filterS3);
-
-            if (!deleteBlobs.empty()) {
-                UncertaintyResolver->DropBlobs(deleteBlobs);
-            }
-
-            if (hasS3References) {
-                UpdateS3Counters();
-            }
             const bool mappingChanged = outcome == EUpdateOutcome::DROP || value.ValueVersion != valueVersionBefore;
             if (Self->CoolingIndex) {
                 if (mappingChanged) {

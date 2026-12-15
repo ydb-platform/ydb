@@ -527,6 +527,18 @@ namespace NKikimr::NBlobDepot {
         bool AccountValueChain(const TKey& key, const TValueChain& chain, ES3ReferenceAction action,
             TLocal&& accountLocal, std::vector<TS3ObjectKey>* unreferenced = nullptr);
         void UpdateS3Counters();
+
+        struct TReferenceUpdate {
+            std::vector<TLogoBlobID> BlobTrashCandidates;
+            std::vector<TS3ObjectKey> S3TrashCandidates;
+            bool HasS3References = false;
+        };
+
+        void RemoveValueChainReferences(const TKey& key, const TValueChain& chain, TReferenceUpdate& update);
+        void AccountNewValueChain(const TKey& key, const TValueChain& chain, bool discard, TReferenceUpdate& update);
+        void ProcessTrashCandidates(const TKey& key, TReferenceUpdate& update,
+            NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
+
         THashMap<std::tuple<ui8, ui32>, TRecordsPerChannelGroup> RecordsPerChannelGroup;
         std::optional<TLogoBlobID> LastAssimilatedBlobId;
         THashSet<std::tuple<ui8, ui32>> AlreadyCutHistory;

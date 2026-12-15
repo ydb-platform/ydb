@@ -63,8 +63,8 @@ public:
     Y_FORCE_INLINE void UnpackMove(void* storage, TArrayRef<NUdf::TUnboxedValue> values) const;
     template <typename TSetValue>
     Y_FORCE_INLINE void UnpackMoveTo(void* storage, TSetValue&& setValue, bool unpackStrings = true) const;
-    void Clear(void* storage) const;
-    void Destroy(void* storage) const;
+    void Clear(void* storage) const noexcept;
+    void Destroy(void* storage) const noexcept;
 
     Y_FORCE_INLINE bool Equals(const void* left, const void* right) const;
     inline bool EqualsLogical(const void* packed, TArrayRef<const NUdf::TUnboxedValuePod> logical,

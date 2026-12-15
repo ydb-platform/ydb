@@ -275,7 +275,7 @@ void TDqHashCombineTupleLayout::UnpackCopy(const void* storage, TArrayRef<TUnbox
     }
 }
 
-void TDqHashCombineTupleLayout::Clear(void* storage) const {
+void TDqHashCombineTupleLayout::Clear(void* storage) const noexcept {
     if (UnboxedCount || StringCount) {
         std::memset(storage, 0, UnboxedCount * sizeof(TUnboxedValuePod) + StringCount * sizeof(TDqHashCombineString));
     }
@@ -284,7 +284,7 @@ void TDqHashCombineTupleLayout::Clear(void* storage) const {
     }
 }
 
-void TDqHashCombineTupleLayout::Destroy(void* storage) const {
+void TDqHashCombineTupleLayout::Destroy(void* storage) const noexcept {
     auto* values = static_cast<TUnboxedValuePod*>(storage);
     for (size_t i = 0; i < UnboxedCount; ++i) {
         values[i].UnRef();

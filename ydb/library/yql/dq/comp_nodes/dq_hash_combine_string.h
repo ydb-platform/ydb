@@ -60,7 +60,7 @@ public:
         return HasValue() ? MakeString(AsStringRef()) : NUdf::TUnboxedValuePod{};
     }
 
-    void Destroy() {
+    void Destroy() noexcept {
         if (IsExternal()) {
             const auto view = AsStringRef();
             MKQLFreeWithSize(view.Data(), view.Size(), EMemorySubPool::Temporary);

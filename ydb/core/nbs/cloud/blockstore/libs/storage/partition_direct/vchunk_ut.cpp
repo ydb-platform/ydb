@@ -8,6 +8,11 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/map.h>
+#include <util/string/builder.h>
+
+#include <algorithm>
+
 using namespace NKikimr;
 using namespace NThreading;
 
@@ -73,6 +78,118 @@ void MakeDirtyMapNeedFlush(TBlocksDirtyMap& dirtyMap)
         MakeKey(100),
         TBlockRange16::WithLength(10, 10),
         MakeAnsweredHosts(requested, requested));
+}
+
+// Models the destination DDisks of PB-to-DDisk flushes. A request is held
+// until the test completes it, and its payload lands on the destination block
+// at that moment, so completing an old request after a newer one models a
+// stale Sync that finishes late.
+class TFlushDDiskModel
+{
+public:
+    struct TCall
+    {
+        THostIndex Destination = InvalidHostIndex;
+        TVector<TPBufferKey> Keys;
+        NThreading::TPromise<TDBGFlushResponse> Promise;
+        bool Completed = false;
+    };
+
+    TFlushDDiskModel(ui32 blockSize, TMap<ui64, char> payloadByLsn)
+        : BlockSize(blockSize)
+        , PayloadByLsn(std::move(payloadByLsn))
+        , Blocks(DirectBlockGroupHostCount, TString(BlockSize, '\0'))
+    {
+    }
+
+    NThreading::TFuture<TDBGFlushResponse> OnSync(
+        THostIndex destination,
+        const TVector<TPBufferSegment>& segments)
+    {
+        auto promise = NThreading::NewPromise<TDBGFlushResponse>();
+        auto future = promise.GetFuture();
+
+        TCall call{
+            .Destination = destination,
+            .Keys = TPBufferSegment::MakePBufferKeys(segments),
+            .Promise = std::move(promise)};
+
+        auto guard = TGuard(Lock);
+        Calls.push_back(std::move(call));
+        return future;
+    }
+
+    size_t GetCallCount() const {
+        auto guard = TGuard(Lock);
+        return Calls.size();
+    }
+
+    TCall GetCall(size_t index) const {
+        auto guard = TGuard(Lock);
+        Y_ABORT_UNLESS(index < Calls.size());
+        return Calls[index];
+    }
+
+    // Must be invoked on the executor thread, as the direct block group does
+    // when it completes a request.
+    void Complete(size_t index) {
+        NThreading::TPromise<TDBGFlushResponse> promise;
+        TDBGFlushResponse response;
+        {
+            auto guard = TGuard(Lock);
+            Y_ABORT_UNLESS(index < Calls.size());
+            auto& call = Calls[index];
+            Y_ABORT_UNLESS(!call.Completed);
+            call.Completed = true;
+            for (const auto& key: call.Keys) {
+                Blocks[call.Destination] =
+                    TString(BlockSize, PayloadByLsn.at(key.Lsn));
+                response.Errors.push_back(MakeError(S_OK));
+            }
+            promise = call.Promise;
+        }
+        promise.SetValue(std::move(response));
+    }
+
+    TString GetBlock(THostIndex host) const {
+        auto guard = TGuard(Lock);
+        return Blocks[host];
+    }
+
+    // Indexes of the requests that carry the record and are not completed.
+    TVector<size_t> GetPendingCalls(ui64 lsn) const {
+        auto guard = TGuard(Lock);
+        TVector<size_t> result;
+        for (size_t i = 0; i < Calls.size(); ++i) {
+            if (!Calls[i].Completed && Calls[i].Keys.size() == 1 &&
+                Calls[i].Keys[0].Lsn == lsn)
+            {
+                result.push_back(i);
+            }
+        }
+        return result;
+    }
+
+private:
+    const ui32 BlockSize;
+    const TMap<ui64, char> PayloadByLsn;
+
+    mutable TMutex Lock;
+    TVector<TCall> Calls;
+    TVector<TString> Blocks;
+};
+
+TString DescribeBlock(const TString& block) {
+    auto isAll = [&block](char c)
+    {
+        return std::all_of(
+            block.begin(),
+            block.end(),
+            [c](char x) { return x == c; });
+    };
+    return TStringBuilder()
+        << "bytes=" << block.size() << " allA=" << int(isAll('A'))
+        << " allB=" << int(isAll('B'));
 }
 
 }   // namespace
@@ -1965,6 +2082,186 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         auto onStop = vchunk->Stop();
         onStop.GetValue(TDuration::Seconds(10));
+    }
+
+    // A flush that timed out is retried, but its transport request is still
+    // pending at the destination DDisk. Once the retry is confirmed the newer
+    // overlapping record may be flushed. The stale request must not land on
+    // the destination after the newer data: DDisk lets only one Sync per block
+    // set be active and relies on the caller for that.
+    Y_UNIT_TEST_F(
+        ShouldNotLetLateTimedOutFlushOverwriteNewerFlush,
+        TBaseFixture)
+    {
+        Init();
+
+        const TDuration flushTimeout = TDuration::Seconds(5);
+        DirectBlockGroup->Oracle.FlushRequestTimeout = flushTimeout;
+
+        const auto keyA = MakeKey(100);
+        const auto keyB = MakeKey(200);
+        const auto range = TBlockRange16::WithLength(10, 1);
+
+        TFlushDDiskModel ddisks(
+            BlockSize,
+            {{keyA.Lsn, 'A'}, {keyB.Lsn, 'B'}});
+        DirectBlockGroup->SyncWithPBufferHandler = [&]   //
+            (ui32 vChunkIndex,
+             THostIndex pbufferHostIndex,
+             THostIndex ddiskHostIndex,
+             const TVector<TPBufferSegment>& segments,
+             const NWilson::TTraceId& traceId)
+        {
+            Y_UNUSED(vChunkIndex);
+            Y_UNUSED(pbufferHostIndex);
+            Y_UNUSED(traceId);
+
+            return ddisks.OnSync(ddiskHostIndex, segments);
+        };
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            1,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+
+        const auto executor = DirectBlockGroup->GetExecutor();
+        auto runOnExecutor = [&](auto func)
+        {
+            RunOnExecutor(executor, std::move(func))
+                .GetValue(TDuration::Seconds(10));
+        };
+        auto completeCalls = [&](const TVector<size_t>& calls)
+        {
+            for (const size_t index: calls) {
+                runOnExecutor(
+                    [&, index]()
+                    {
+                        ddisks.Complete(index);
+                        return true;
+                    });
+            }
+            DrainExecutor(executor);
+        };
+        auto flush = [&]
+        {
+            runOnExecutor(
+                [&]()
+                {
+                    InvokeFlush(*vchunk);
+                    return true;
+                });
+            DrainExecutor(executor);
+        };
+
+        // The older record A and the newer overlapping record B are both
+        // written to the PBuffers of the three desired DDisks.
+        runOnExecutor(
+            [&]()
+            {
+                auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
+                const auto hosts = THostMask::MakeAll(3);
+                for (const auto key: {keyA, keyB}) {
+                    dirtyMap.RegisterInflightWrite(key, range);
+                    dirtyMap.WriteFinished(
+                        key,
+                        range,
+                        MakeAnsweredHosts(hosts, hosts));
+                }
+                return true;
+            });
+
+        // Only A can be flushed: B waits for the older overlapping record.
+        flush();
+        UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
+        TVector<TScheduledTask> timeouts;
+        {
+            auto guard = TGuard(PromisesGuard);
+            for (const auto& task: ScheduledTasks) {
+                if (task.Delay == flushTimeout) {
+                    timeouts.push_back(task);
+                }
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(3, timeouts.size());
+
+        // The flush of A to the first DDisk is left pending there, the other
+        // DDisks confirm it.
+        const size_t lateCall = 0;
+        const THostIndex lateDDisk = ddisks.GetCall(lateCall).Destination;
+        for (size_t i = 1; i < 3; ++i) {
+            UNIT_ASSERT_UNEQUAL(lateDDisk, ddisks.GetCall(i).Destination);
+        }
+        completeCalls({1, 2});
+
+        // The flush request times out and the caller learns that A failed.
+        runOnExecutor(
+            [&]()
+            {
+                timeouts[lateCall].Callback();
+                return true;
+            });
+        DrainExecutor(executor);
+
+        // A is retried while the original request is still pending, and the
+        // retry is confirmed.
+        flush();
+        const size_t callsAfterRetry = ddisks.GetCallCount();
+        UNIT_ASSERT_C(callsAfterRetry <= 4, "unexpected flush requests");
+        if (callsAfterRetry == 4) {
+            const auto retry = ddisks.GetCall(3);
+            UNIT_ASSERT_VALUES_EQUAL(lateDDisk, retry.Destination);
+            UNIT_ASSERT_VALUES_EQUAL(1, retry.Keys.size());
+            UNIT_ASSERT_VALUES_EQUAL(keyA.Print(), retry.Keys[0].Print());
+            completeCalls({3});
+        }
+
+        // Once A is flushed, B may be flushed. Its requests are confirmed
+        // while the original request of A is still pending.
+        flush();
+        completeCalls(ddisks.GetPendingCalls(keyB.Lsn));
+
+        // The original request of A finally completes. Then the remaining
+        // flushes, if any are withheld, run to the end.
+        completeCalls({lateCall});
+        for (int i = 0; i < 5; ++i) {
+            flush();
+            completeCalls(ddisks.GetPendingCalls(keyA.Lsn));
+            completeCalls(ddisks.GetPendingCalls(keyB.Lsn));
+        }
+
+        // Erase requests of the flushed records must finish before teardown.
+        for (int i = 0; i < 10; ++i) {
+            {
+                auto guard = TGuard(PromisesGuard);
+                if (ErasePromises.empty()) {
+                    break;
+                }
+            }
+            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+            DrainExecutor(executor);
+        }
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+
+        // Whatever the order of events was, every DDisk holds the newer data.
+        const TString expected(BlockSize, 'B');
+        for (THostIndex host = 0; host < 3; ++host) {
+            const auto block = ddisks.GetBlock(host);
+            UNIT_ASSERT_C(
+                block == expected,
+                "DDisk " << static_cast<ui32>(host) << " must hold B, got "
+                    << DescribeBlock(block));
+        }
     }
 }
 

@@ -419,7 +419,8 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         env.Runtime.WaitFor("async Alter request to Console", [&] { return !alterations.empty(); }, TDuration::Seconds(30));
         const auto& alter = alterations.front()->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL(alter.GetUserToken(), token);
-        UNIT_ASSERT_VALUES_EQUAL(alter.GetRequest().operation_params().operation_mode(), TOperationParams::ASYNC);
+        const auto& params = alter.GetRequest().operation_params();
+        UNIT_ASSERT_C(params.operation_mode() == TOperationParams::ASYNC, params.ShortDebugString());
         TOperation pending;
         pending.set_id(id);
         pending.set_ready(false);

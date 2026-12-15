@@ -140,7 +140,7 @@ def test_read_queue_via_federated_sql(yt: YtClient, kikimr: Kikimr, entity_name,
         # No LIMIT: completion must come from MessageStream snapshot bounds.
         if not kikimr.qyt_enabled:
             # With QYT disabled, the native table provider rejects queue-specific settings.
-            with pytest.raises(ydb.issues.GenericError, match=r'Setting consumer is not accepted here'):
+            with pytest.raises(ydb.issues.GenericError, match=r'Unknown setting.*consumer'):
                 kikimr.ydb_client.query(f"""
                     SELECT * FROM `{eds_name}`.`{queue_path}`
                     WITH (CONSUMER='{consumer_path}', FORMAT='raw')

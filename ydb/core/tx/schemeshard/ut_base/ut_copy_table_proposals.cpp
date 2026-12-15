@@ -3,6 +3,7 @@
 
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <google/protobuf/descriptor.h>
+#include <google/protobuf/text_format.h>
 #include <ydb/library/actors/core/event_load.h> // for TEventSerializedData
 #include <ydb/library/actors/core/event_pb.h> // for TRopeStream
 #include <util/generic/yexception.h>
@@ -297,17 +298,21 @@ bool FieldContentEqual(const pb::Message& a, const pb::Message& b, const pb::Fie
 }
 
 TString FieldDebugString(const pb::Message& msg, const pb::FieldDescriptor* f) {
-    const auto* r = msg.GetReflection();
+    // Type-safe formatting for any field kind: wrong reflection getters
+    // would abort while formatting the diagnostic and mask the assertion.
+    TString out;
     if (f->is_repeated()) {
-        if (r->FieldSize(msg, f) == 0) {
-            return "<empty>";
+        const int n = msg.GetReflection()->FieldSize(msg, f);
+        for (int i = 0; i < n; ++i) {
+            if (i) {
+                out += ",";
+            }
+            pb::TextFormat::PrintFieldValueToString(msg, f, i, &out);
         }
-        return r->GetRepeatedMessage(msg, f, 0).ShortDebugString();
+    } else {
+        pb::TextFormat::PrintFieldValueToString(msg, f, -1, &out);
     }
-    if (f->type() == pb::FieldDescriptor::TYPE_MESSAGE) {
-        return r->GetMessage(msg, f).ShortDebugString();
-    }
-    return r->GetString(msg, f);
+    return out.empty() ? TString("<empty>") : out;
 }
 
 // Read the wire bytes back from a chunked event form, chunk by chunk.

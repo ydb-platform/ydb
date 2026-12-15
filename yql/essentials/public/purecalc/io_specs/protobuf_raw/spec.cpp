@@ -1,6 +1,5 @@
 #include "proto_holder.h"
 #include "spec.h"
-#include <library/cpp/time_provider/time_provider.h>
 
 #include <yql/essentials/public/udf/udf_value.h>
 #include <yql/essentials/utils/yql_panic.h>
@@ -266,7 +265,7 @@ void FillInputValue(
     TUnboxedValue* destination,
     const TVector<TFieldMapping>& mappings,
     const TMaybe<TString>& timestampColumn,
-    ITimeProvider* timeProvider,
+    const TWorker& worker,
     EEnumPolicy enumPolicy) {
     TString scratch;
     auto reflection = source->GetReflection();
@@ -274,7 +273,7 @@ void FillInputValue(
         const auto& mapping = mappings[i];
         if (!mapping.Field) {
             YQL_ENSURE(timestampColumn && mapping.Name == *timestampColumn);
-            destination[i] = TUnboxedValuePod(timeProvider->Now().MicroSeconds());
+            destination[i] = TUnboxedValuePod(worker.GetCurrentTimeMicroseconds());
             continue;
         }
 
@@ -346,7 +345,7 @@ void FillInputValue(
                             TUnboxedValue* nestedValues = nullptr;
                             inplace[j] = factory.NewArray(static_cast<ui32>(mapping.NestedFields.size()),
                                                           nestedValues);
-                            FillInputValue(factory, &nestedMessage, nestedValues, mapping.NestedFields, Nothing(), timeProvider, enumPolicy);
+                            FillInputValue(factory, &nestedMessage, nestedValues, mapping.NestedFields, Nothing(), worker, enumPolicy);
                         } break;
 
                         default:
@@ -417,7 +416,7 @@ void FillInputValue(
                     TUnboxedValue* nestedValues = nullptr;
                     destination[i] = factory.NewArray(static_cast<ui32>(mapping.NestedFields.size()),
                                                       nestedValues);
-                    FillInputValue(factory, &nestedMessage, nestedValues, mapping.NestedFields, Nothing(), timeProvider, enumPolicy);
+                    FillInputValue(factory, &nestedMessage, nestedValues, mapping.NestedFields, Nothing(), worker, enumPolicy);
                 } break;
 
                 default:
@@ -607,14 +606,14 @@ void FillOutputMessage(
  */
 class TInputConverter {
 protected:
-    IWorker* Worker_;
+    TWorker* Worker_;
     TVector<TFieldMapping> Mappings_;
     THolder<TPlainArrayCache> Cache_;
     TMaybe<TString> TimestampColumn_;
     EEnumPolicy EnumPolicy_ = EEnumPolicy::Int32;
 
 public:
-    explicit TInputConverter(const TProtobufRawInputSpec& inputSpec, IWorker* worker)
+    explicit TInputConverter(const TProtobufRawInputSpec& inputSpec, TWorker* worker)
         : Worker_(worker)
         , TimestampColumn_(inputSpec.GetTimestampColumn())
         , EnumPolicy_(inputSpec.GetSchemaOptions().EnumPolicy)
@@ -632,7 +631,7 @@ public:
         const auto& valueBuilder = *Worker_->GetValueBuilder();
         TUnboxedValue* items = nullptr;
         result = Cache_->NewArray(valueBuilder, items);
-        FillInputValue(valueBuilder, message, items, Mappings_, TimestampColumn_, Worker_->GetTimeProvider(), EnumPolicy_);
+        FillInputValue(valueBuilder, message, items, Mappings_, TimestampColumn_, *Worker_, EnumPolicy_);
     }
 
     void ClearCache() {
@@ -652,13 +651,13 @@ class TOutputConverter;
 template <>
 class TOutputConverter<TProtobufRawOutputSpec> {
 protected:
-    IWorker* Worker_;
+    TWorker* Worker_;
     TVector<TFieldMapping> OutputColumns_;
     TProtoHolder<Message> Message_;
     EEnumPolicy EnumPolicy_ = EEnumPolicy::Int32;
 
 public:
-    explicit TOutputConverter(const TProtobufRawOutputSpec& outputSpec, IWorker* worker)
+    explicit TOutputConverter(const TProtobufRawOutputSpec& outputSpec, TWorker* worker)
         : Worker_(worker)
         , EnumPolicy_(outputSpec.GetSchemaOptions().EnumPolicy)
     {
@@ -697,13 +696,13 @@ public:
 template <>
 class TOutputConverter<TProtobufRawMultiOutputSpec> {
 protected:
-    IWorker* Worker_;
+    TWorker* Worker_;
     TVector<TVector<TFieldMapping>> OutputColumns_;
     TVector<TProtoHolder<Message>> Messages_;
     EEnumPolicy EnumPolicy_ = EEnumPolicy::Int32;
 
 public:
-    explicit TOutputConverter(const TProtobufRawMultiOutputSpec& outputSpec, IWorker* worker)
+    explicit TOutputConverter(const TProtobufRawMultiOutputSpec& outputSpec, TWorker* worker)
         : Worker_(worker)
         , EnumPolicy_(outputSpec.GetSchemaOptions().EnumPolicy)
     {
@@ -764,7 +763,7 @@ public:
     TProtoStreamValue(
         const TProtobufRawInputSpec& inputSpec,
         THolder<IStream<Message*>> underlying,
-        IWorker* worker)
+        TWorker* worker)
         : Underlying_(std::move(underlying))
         , Converter_(inputSpec, worker)
         , Allocator_(worker->GetAllocatorHandle())
@@ -869,7 +868,7 @@ public:
         auto allocatorGuard = WorkerHolder_->BindAllocator();
         TUnboxedValue value;
 
-        auto status = WorkerHolder_->GetOutput().Fetch(value);
+        auto status = WorkerHolder_->Fetch(value);
 
         YQL_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
 
@@ -904,7 +903,7 @@ public:
         auto allocatorGuard = WorkerHolder_->BindAllocator();
         TUnboxedValue value;
 
-        if (!WorkerHolder_->GetOutputIterator().Next(value)) {
+        if (!WorkerHolder_->Next(value)) {
             WorkerHolder_->CheckState(true);
             return TOutputSpecTraits<TOutputSpec>::StreamSentinel;
         }
@@ -921,7 +920,7 @@ class TPushRelayImpl: public IConsumer<const TUnboxedValue*> {
 private:
     THolder<IConsumer<OutputItemType<TOutputSpec>>> Underlying_;
     TOutputConverter<TOutputSpec> Converter_;
-    IWorker* Worker_;
+    TWorker* Worker_;
 
 public:
     TPushRelayImpl(

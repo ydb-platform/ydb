@@ -342,7 +342,34 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
         NTableIndex::NKMeans::TClusterId ChildBegin = 1;  // included
         NTableIndex::NKMeans::TClusterId Child = ChildBegin;
 
+        struct TFilterBorderGroup {
+            struct TCandidate {
+                ui64 Parent;
+                double Distance;
+                TCell Foreign;
+                size_t PayloadIndex;
+            };
+
+            THashMap<TString, size_t> PayloadIndices;
+            TVector<TString> Payloads;
+            TVector<TCandidate> Candidates;
+
+            size_t AddPayload(TString data) {
+                const auto [it, inserted] = PayloadIndices.emplace(data, Payloads.size());
+                if (inserted) {
+                    Payloads.emplace_back(std::move(data));
+                }
+                return it->second;
+            }
+        };
+
         TVector<TString> FilterBorderRows;
+        TMap<TString, TFilterBorderGroup> CompactFilterBorders;
+        TMap<std::pair<ui32, TShardIdx>, ui32> StoredCompactFilterBorders;
+        TMeteringStats BorderUploadMetering;
+
+        void AddCompactFilterBorder(NKikimrTxDataShard::TKMeansFilterBorder& border);
+        void EraseStoredCompactFilterBorders(NIceDb::TNiceDb& db, TIndexBuildId buildId) const;
 
         ui64 TableSize = 0;
 

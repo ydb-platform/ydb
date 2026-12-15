@@ -34,7 +34,7 @@ public:
             return ESchemaChangeResult::Error;
         }
 
-        if (jsonRecord.GetKind() != NChangeExchange::IChangeRecord::EKind::CdcSchemaChange) {
+        if (!IsControlRecord(jsonRecord.GetKind())) {
             return ESchemaChangeResult::NotSchemaChange;
         }
 
@@ -43,6 +43,18 @@ public:
         }
 
         return ESchemaChangeResult::SchemaChange;
+    }
+
+private:
+    static bool IsControlRecord(TChangeRecord::EKind kind) {
+        switch (kind) {
+            case TChangeRecord::EKind::CdcSchemaChange:
+            case TChangeRecord::EKind::CdcChecksumCheckpoint:
+            case TChangeRecord::EKind::CdcChecksumResult:
+                return true;
+            default:
+                return false;
+        }
     }
 };
 

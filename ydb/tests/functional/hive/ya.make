@@ -6,6 +6,7 @@ TEST_SRCS(
     test_kill_tablets.py
     test_drain.py
     test_http.py
+    test_settings.py
 )
 
 SPLIT_FACTOR(8)

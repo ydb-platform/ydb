@@ -2,6 +2,8 @@
 
 * Added `TWriteSessionSettings::WriterName`. Write sessions and producers with a non-empty writer name export `ydb.topic.writer.sending.messages`, `ydb.topic.writer.sending.bytes`, `ydb.topic.writer.written.messages` and `ydb.topic.writer.session.errors` through the driver's metric registry, labeled with `topic` and `writer.name`. `sending.bytes` counts uncompressed message bodies and is published only when the registry's counters implement `NMetrics::IDeltaCounter`. With a metric registry, a writer name must be unique among the registry's named writers that are not closed: a write session with invalid settings or a taken name closes with `BAD_REQUEST` and exports nothing, `CreateProducer` with a taken name throws `TContractViolation`, and the name is free again when the write session or producer is closed or destroyed. A producer counts its partition-inactive retries and its terminal stop in `session.errors`, not the retries of its internal sessions; federated write sessions export no writer metrics.
 
+* Fixed PersQueue dropping the `_write_mode` attribute when copying topic settings into `CreateTopic` and `AlterTopic` requests.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0
@@ -13,6 +15,8 @@
 * Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry. Non-empty reader names must be unique per metric registry until the owning read session is destroyed; a duplicate closes the new session with `BAD_REQUEST`.
 
 * Added `TDriverConfig::SetGrpcChannelCloseTimeout()` to cancel discovery-routed RPCs after the SDK applies an address removal. The default `TDuration::Max()` disables cancellation. A canceled RPC returns `CLIENT_CANCELLED`, which ends even an idempotent `RetryOperation`.
+
+* Added draft replication item checksum status and retained comparison history.
 
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 

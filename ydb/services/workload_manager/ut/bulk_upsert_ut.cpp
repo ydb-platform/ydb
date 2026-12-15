@@ -1,6 +1,7 @@
 #include "common/workload_service_ut_common.h"
 
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -85,6 +86,19 @@ public:
 
     void CreatePool(const TString& settings = "CONCURRENT_QUERY_LIMIT=1, QUEUE_SIZE=1") {
         Ddl(TStringBuilder() << "CREATE RESOURCE POOL uploads WITH (" << settings << ")");
+    }
+
+    void CreatePoolWithDeadline() {
+        // QueryCancelAfter is an internal pool setting, unavailable through DDL.
+        NResourcePool::TPoolSettings settings;
+        settings.ConcurrentQueryLimit = 1;
+        settings.QueueSize = 1;
+        settings.QueryCancelAfter = TDuration::Seconds(10);
+        auto edge = Runtime().AllocateEdgeActor();
+        Runtime().Register(CreatePoolCreatorActor(edge, "/Root", "uploads", settings, nullptr, {}));
+        auto created = Runtime().GrabEdgeEvent<TEvPrivate::TEvCreatePoolResponse>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(created);
+        UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Status, Ydb::StatusIds::SUCCESS, created->Get()->Issues.ToOneLineString());
     }
 
     Ydb::Table::BulkUpsertRequest Request(const TString& poolId = "uploads") const {
@@ -305,18 +319,23 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         f.WaitPool(0, 0);
     }
 
+    Y_UNIT_TEST_TWIN(ShouldSkipKqpCancellationForAdmittedUploadOnPoolDeadline, Column) {
+        TUploadFixture f(Column);
+        f.CreatePoolWithDeadline();
+        THeldUpload hold(f);
+        NActors::TBlockEvents<NKqp::TEvKqp::TEvCancelQueryRequest> cancellations(f.Runtime(), [&](const auto& ev) {
+            return ev->Get()->Record.GetRequest().GetSessionId() == f.Sessions.front();
+        });
+
+        f.WaitPool(0, 0);
+        UNIT_ASSERT(!hold.First.HasValue());
+        hold.Release();
+        UNIT_ASSERT(cancellations.empty());
+    }
+
     Y_UNIT_TEST_TWIN(ShouldCancelQueuedUploadOnPoolDeadline, Column) {
         TUploadFixture f(Column);
-        // QueryCancelAfter is an internal pool setting, unavailable through DDL.
-        NResourcePool::TPoolSettings settings;
-        settings.ConcurrentQueryLimit = 1;
-        settings.QueueSize = 1;
-        settings.QueryCancelAfter = TDuration::Seconds(10);
-        auto edge = f.Runtime().AllocateEdgeActor();
-        f.Runtime().Register(CreatePoolCreatorActor(edge, "/Root", "uploads", settings, nullptr, {}));
-        auto created = f.Runtime().GrabEdgeEvent<TEvPrivate::TEvCreatePoolResponse>(edge, FUTURE_WAIT_TIMEOUT);
-        UNIT_ASSERT(created);
-        UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Status, Ydb::StatusIds::SUCCESS, created->Get()->Issues.ToOneLineString());
+        f.CreatePoolWithDeadline();
         THeldUpload hold(f);
         // Keep the older request occupying its slot until the queued request's own deadline.
         NActors::TBlockEvents<TEvPrivate::TEvCancelRequest> firstDeadline(f.Runtime(), [&](const auto& ev) {

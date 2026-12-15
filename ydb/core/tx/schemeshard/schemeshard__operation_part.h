@@ -543,6 +543,8 @@ struct TIncrBackupQuota {
     ui64 Shards = 0;
     ui64 PqPartitions = 0;
     ui64 MaxPathShards = 0;
+
+    void Add(ui64 shards, ui64 pqPartitions);
 };
 bool CreateAlterContinuousBackup(TOperationId id, const TTxTransaction& tx, TOperationContext& context, TVector<ISubOperation::TPtr>& result, TPathId& outStream, TIncrBackupQuota& quota);
 bool CheckIncrBackupQuota(TOperationId id, const TPath& path, const TIncrBackupQuota& quota, TVector<ISubOperation::TPtr>& result);

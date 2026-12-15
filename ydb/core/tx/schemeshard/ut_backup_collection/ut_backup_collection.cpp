@@ -1292,10 +1292,12 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         Shards,
         PathShards,
         PqPartitions,
+        Depth,
     };
 
-    // Fails on a part proposed after Table1's backup table is written
-    void CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit limit) {
+    // Table1's backup table writes on propose before the part that hits the limit;
+    // the limit is rejected one below `needed` and accepted at it
+    void CheckIncrementalBackupLimit(EIncrBackupLimit limit, bool withIndex, ui64 needed) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
         ui64 txId = 100;
@@ -1313,60 +1315,92 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         )");
         env.TestWaitNotification(runtime, txId);
 
-        for (const auto& [name, partitions] : TVector<std::pair<TString, ui32>>{{"Table1", 1}, {"Table2", 4}}) {
-            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
-                Name: "%s"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: %u
-            )", name.c_str(), partitions));
-            env.TestWaitNotification(runtime, txId);
+        const TString table1 = R"(
+            Name: "Table1"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )";
+        if (withIndex) {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                TableDescription { %s }
+                IndexDescription { Name: "ValueIndex" KeyColumnNames: ["value"] Type: EIndexTypeGlobal }
+            )", table1.c_str()));
+        } else {
+            TestCreateTable(runtime, ++txId, "/MyRoot", table1);
         }
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table2"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 4
+        )");
+        env.TestWaitNotification(runtime, txId);
 
         TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
             R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
         env.TestWaitNotification(runtime, txId);
 
         const auto domain = DescribePath(runtime, "/MyRoot").GetPathDescription().GetDomainDescription();
-        NSchemeShard::TSchemeLimits limits;
-        switch (limit) {
-        case EIncrBackupLimit::Shards:
-            limits.MaxShards = domain.GetShardsInside() + 1;
-            break;
-        case EIncrBackupLimit::PathShards:
-            limits.MaxShardsInPath = 2;
-            break;
-        case EIncrBackupLimit::PqPartitions:
-            limits.MaxPQPartitions = domain.GetPQPartitionsInside() + 4;
-            break;
-        }
-        SetSchemeshardSchemaLimits(runtime, limits);
+        auto setLimit = [&](ui64 value) {
+            NSchemeShard::TSchemeLimits limits;
+            switch (limit) {
+            case EIncrBackupLimit::Shards:
+                limits.MaxShards = domain.GetShardsInside() + value;
+                break;
+            case EIncrBackupLimit::PathShards:
+                limits.MaxShardsInPath = value;
+                break;
+            case EIncrBackupLimit::PqPartitions:
+                limits.MaxPQPartitions = domain.GetPQPartitionsInside() + value;
+                break;
+            case EIncrBackupLimit::Depth:
+                limits.MaxDepth = value;
+                break;
+            }
+            SetSchemeshardSchemaLimits(runtime, limits);
+        };
 
+        setLimit(needed - 1);
         runtime.AdvanceCurrentTime(TDuration::Seconds(1));
         TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
             R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")",
-            {NKikimrScheme::StatusResourceExhausted});
+            {limit == EIncrBackupLimit::Depth ? NKikimrScheme::StatusSchemeError : NKikimrScheme::StatusResourceExhausted});
         env.TestWaitNotification(runtime, txId);
 
-        SetSchemeshardSchemaLimits(runtime, NSchemeShard::TSchemeLimits());
-
+        setLimit(needed);
         runtime.AdvanceCurrentTime(TDuration::Seconds(1));
         TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
             R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
         env.TestWaitNotification(runtime, txId);
     }
 
+    // Backup tables get 1 shard; Table1: 1 + topic 2, Table2: 1 + topic 3
     Y_UNIT_TEST(IncrementalBackupRejectedByShardsLimit) {
-        CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit::Shards);
+        CheckIncrementalBackupLimit(EIncrBackupLimit::Shards, false, 7);
     }
 
+    // Table2's topic
     Y_UNIT_TEST(IncrementalBackupRejectedByPathShardsLimit) {
-        CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit::PathShards);
+        CheckIncrementalBackupLimit(EIncrBackupLimit::PathShards, false, 3);
     }
 
+    // Each topic (1 and 4) fits on its own
     Y_UNIT_TEST(IncrementalBackupRejectedByPqPartitionsLimit) {
-        CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit::PqPartitions);
+        CheckIncrementalBackupLimit(EIncrBackupLimit::PqPartitions, false, 5);
+    }
+
+    // The index impl table adds backup table 1 + topic 2, proposed after both tables
+    Y_UNIT_TEST(IncrementalBackupWithIndexRejectedByShardsLimit) {
+        CheckIncrementalBackupLimit(EIncrBackupLimit::Shards, true, 10);
+    }
+
+    // The index impl table's backup is deeper than Table1's
+    Y_UNIT_TEST(IncrementalBackupWithIndexRejectedByDepthLimit) {
+        CheckIncrementalBackupLimit(EIncrBackupLimit::Depth, true, 10);
     }
 
     Y_UNIT_TEST(VerifyCdcStreamCleanupInIncrementalDrop) {

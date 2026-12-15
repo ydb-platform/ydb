@@ -2066,8 +2066,8 @@ public:
             return &val;
         });
 
-        NativeOutputKeys.resize(OutputColumns);
         if (RecordLayout.GetKeyLayout().GetStringCount()) {
+            NativeOutputKeys.resize(OutputColumns);
             for (size_t i = 0; i < OutputColumns; ++i) {
                 const auto key = Nodes.DirectFinishKeys[i];
                 if (key && Nodes.NativeStringKeys[*key]) {
@@ -2337,7 +2337,8 @@ public:
     NUdf::EFetchStatus TryDrainBlocks(NUdf::TUnboxedValue* const* output) {
         if (!HasPendingBlocks) {
             // Try and generate some output blocks if there are none pending yet
-            auto status = TryDrainInternal();
+            auto status = RecordLayout.GetKeyLayout().GetStringCount()
+                ? TryDrainInternal<true>() : TryDrainInternal<false>();
             if (status != NUdf::EFetchStatus::Ok) {
                 return status;
             }
@@ -2347,6 +2348,7 @@ public:
         return NUdf::EFetchStatus::Ok;
     }
 
+    template <bool NativeStrings>
     NUdf::EFetchStatus TryDrainInternal() {
         MKQL_ENSURE(IsDraining(), "Cannot call TryDrain() unless IsDraining()");
 
@@ -2371,25 +2373,27 @@ public:
                 break;
             }
 
-            Y_DEFER {
-                const auto& keys = RecordLayout.GetKeyLayout();
-                if (keys.GetStringCount() || keys.GetUnboxedCount()) {
-                    keys.Destroy(tuple);
-                }
-                const auto& state = RecordLayout.GetStateLayout();
-                if (state.GetUnboxedCount()) {
-                    state.Destroy(static_cast<char*>(tuple) + StatesOffset);
-                }
-            };
-            FinalizeRecord(tuple, OutputBufferPointers.data(), false);
+            try {
+                FinalizeRecord(tuple, OutputBufferPointers.data(), false);
 
-            for (size_t i = 0; i < OutputColumns; ++i) {
-                const auto key = NativeOutputKeys[i];
-                const auto blockItem = key
-                    ? MakeStringBlockItem(RecordLayout.GetKeyLayout().GetString(tuple, *key))
-                    : OutputItemConverters[i]->MakeItem(OutputBuffer[i]);
-                blockBuilders[i]->Add(blockItem);
-                OutputBuffer[i] = TUnboxedValuePod();
+                for (size_t i = 0; i < OutputColumns; ++i) {
+                    if constexpr (NativeStrings) {
+                        if (const auto key = NativeOutputKeys[i]) {
+                            blockBuilders[i]->Add(MakeStringBlockItem(RecordLayout.GetKeyLayout().GetString(tuple, *key)));
+                            continue;
+                        }
+                    }
+                    blockBuilders[i]->Add(OutputItemConverters[i]->MakeItem(OutputBuffer[i]));
+                    OutputBuffer[i] = TUnboxedValuePod();
+                }
+            } catch (...) {
+                RecordLayout.GetKeyLayout().Destroy(tuple);
+                RecordLayout.GetStateLayout().Destroy(static_cast<char*>(tuple) + StatesOffset);
+                throw;
+            }
+            // FinalizeRecord moves out all owned values except native string keys
+            if constexpr (NativeStrings) {
+                RecordLayout.GetKeyLayout().Destroy(tuple);
             }
 
             ++currentBlockSize;

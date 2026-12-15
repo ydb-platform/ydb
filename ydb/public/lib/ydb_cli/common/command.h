@@ -163,7 +163,6 @@ public:
         TString SaKeyFile;
         TString SaKeyParams;
         TString IamEndpoint;
-        TString YScope;
         TString ChosenAuthMethod;
 
         TString ProfileFile;

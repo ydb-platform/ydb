@@ -3,6 +3,7 @@
 #include "schema_sync_ut_env.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tablet/resource_broker.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -626,6 +627,117 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/late").GetPathDescription().GetTable().CdcStreamsSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
+    }
+
+    // /Root/src/late seen by rounds only while its sync index by_v is held under build at the source.
+    struct TDeferredJoin {
+        TSchemaSyncEnv& Env;
+        TActorId Edge;
+        ui64 Hold = 0;
+        NYdb::NTable::TTableClient Client;
+        NYdb::NTable::TSession Session;
+        NYdb::TAsyncStatus Build;
+
+        explicit TDeferredJoin(TSchemaSyncEnv& env)
+            : Env(env)
+            , Client(env.Source.GetDriver())
+            , Session(Client.CreateSession().GetValueSync().GetSession())
+        {
+            using namespace NResourceBroker;
+            Env.WaitFor([&] { return Env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+            Alter("STATE = 'PAUSED'");
+            Env.WaitFor([&] { return Env.Describe().GetState().HasPaused(); }, "paused");
+
+            Env.Exec(Env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, v Uint32, PRIMARY KEY (key));");
+            Env.ExecData(Env.Source, "UPSERT INTO `/Root/src/late` (key, v) VALUES (1u, 10u), (2u, 20u), (3u, 30u);");
+
+            // A task holding the whole build queue keeps the source index build from filling.
+            auto& source = Env.Source.GetRuntime();
+            Edge = source.AllocateEdgeActor();
+            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvConfigRequest("queue_build_index")));
+            const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
+            UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
+            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvSubmitTask(
+                "hold", {{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
+            Hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
+
+            Build = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/src/late` ADD INDEX by_v GLOBAL SYNC ON (v);");
+            Env.WaitFor([&] {
+                return Env.Source.GetDescription("/Root/src/late").GetPathDescription().GetTable().TableIndexesSize() == 1;
+            }, "source index under build");
+
+            Alter("STATE = 'STANDBY'");
+            Env.WaitRound();
+            Env.WaitRound();
+            const auto desc = Env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+            UNIT_ASSERT_C(HasObject(Env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING), desc.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS(desc.GetSchemaSync().GetObjects(0).GetIssue(), "by_v");
+            UNIT_ASSERT_VALUES_UNEQUAL(Env.Destination.GetDescription("/Root/dst/late").GetSchemeStatus(),
+                (int)NKikimrScheme::StatusSuccess);
+            UNIT_ASSERT(!Build.HasValue());
+        }
+
+        void Alter(const TString& settings) {
+            Env.Exec(Env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (" << settings << ");");
+        }
+
+        void Release() {
+            Env.Source.GetRuntime().Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), Edge,
+                new NResourceBroker::TEvResourceBroker::TEvFinishTask(Hold)));
+            const auto built = Build.GetValueSync();
+            UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
+        }
+    };
+
+    Y_UNIT_TEST(JoinWaitsForSourceIndexBuild) {
+        TSchemaSyncEnv env;
+        TDeferredJoin join(env);
+        join.Release();
+
+        NYdb::NTable::TTableClient dst(env.Destination.GetDriver());
+        auto dstSession = dst.CreateSession().GetValueSync().GetSession();
+        TString viaIndex;
+        env.WaitFor([&] {
+            const auto result = dstSession.ExecuteDataQuery(
+                "SELECT key, v FROM `/Root/dst/late` VIEW by_v WHERE v >= 10u ORDER BY key;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            viaIndex = result.IsSuccess() ? NYdb::FormatResultSetYson(result.GetResultSet(0)) : TString(result.GetIssues().ToOneLineString());
+            return viaIndex == "[[[1u];[10u]];[[2u];[20u]];[[3u];[30u]]]";
+        }, "rows through the destination index");
+    }
+
+    // The round never takes a table's deferred-join issue for a topic that cannot be followed.
+    Y_UNIT_TEST(BuildingIndexIssueNeverFailsTableTarget) {
+        TSchemaSyncEnv env;
+        TDeferredJoin join(env);
+
+        // A table row that holds a target but is not Active is still described by every round.
+        auto& appData = env.Destination.GetRuntime().GetAppData();
+        appData.ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Paused, TReplication::EStreamState::Error},
+        });
+        env.RebootController();
+        const auto rid = env.GetReplicationId();
+        for (int i = 0; i < 2; ++i) {
+            const auto since = TInstant::Now();
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+            env.WaitFor([&] {
+                const auto desc = env.Describe();
+                const auto last = desc.GetSchemaSync().GetLastRoundTime();
+                return desc.GetState().HasError()
+                    || TInstant::Seconds(last.seconds()) + TDuration::MicroSeconds(last.nanos() / 1000) > since;
+            }, "requested round");
+        }
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_C(!TString(desc.ShortDebugString()).Contains("cannot be followed"), desc.ShortDebugString());
+        join.Release();
     }
 }
 

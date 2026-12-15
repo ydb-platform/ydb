@@ -7,12 +7,12 @@
 #include <ydb/core/cms/console/log_settings_configurator.h>
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
+#include <ydb/core/driver_lib/kqp/init/initializers.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
-#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/persqueue/pqtablet/blob/header.h>
@@ -31,6 +31,9 @@
 #include <ydb/library/actors/core/executor_pool_basic.h>
 #include <ydb/library/actors/core/executor_pool_io.h>
 #include <ydb/library/actors/core/scheduler_basic.h>
+
+#include <ydb/library/actors/struct_log/otel/base_otel_log_sink.h>
+#include <ydb/library/actors/struct_log/otel/full_otel_log_sink.h>
 
 #include <ydb/library/actors/interconnect/interconnect.h>
 #include <ydb/library/actors/interconnect/poller/poller_tcp.h>
@@ -207,6 +210,12 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NActorsServices::GLOBAL
+
+namespace {
+
+const TString DefaultSinkName("Default");
+
+}
 
 namespace NKikimr {
 
@@ -1870,7 +1879,18 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         AppData->UdfStoreConfig.CopyFrom(runConfig.AppConfig.GetUdfStoreConfig());
     }
 
-    AppData->KqpComputeScheduler = NKqp::CreateKqpComputeScheduler(Counters, runConfig.AppConfig);
+    auto initializerFactories = ModuleFactories
+        ? ModuleFactories->AppDataInitializerFactories
+        : TVector<TAppDataInitializersFactory>{};
+    // TODO: Remove the compatibility default after all server entry points supply their app-data initializers.
+    if (initializerFactories.empty()) {
+        initializerFactories = {CreateKqpAppDataInitializer};
+    }
+    for (const auto& factory : initializerFactories) {
+        if (auto initializer = factory({runConfig.AppConfig, this})) {
+            initializer->Initialize(AppData.Get());
+        }
+    }
 
     TAppDataInitializersList appDataInitializers;
     // setup domain info
@@ -1958,6 +1978,117 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
     LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
 }
 
+
+
+NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
+GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+
+    NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
+    settings.CollectorUri = effective.GetCollectorUri();
+    settings.ScopeName = effective.GetScopeName();
+    settings.RpcTimeout = TDuration::MilliSeconds(effective.GetRpcTimeout());
+    settings.MaxFlushBatchSize = effective.GetMaxBatchSize();
+    settings.AutoFlushBatchSize = effective.GetFlushBatchSize();
+    settings.AutoFlushInterval = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
+    settings.MaxActiveRequests = effective.GetMaxActiveWrites();
+    settings.MaxQueuedMessages = effective.GetMaxQueueSize();
+    settings.FirstRetryBackoff = TDuration::MilliSeconds(effective.GetFirstRetryTimeout());
+    settings.LastRetryBackoff = TDuration::MilliSeconds(effective.GetMaxRetryTimeout());
+    settings.MaxRetryCount = effective.GetMaxWriteAttempts();
+
+    return settings;
+}
+
+std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
+
+    auto eventSource = sink.GetSource();
+    auto destination = sink.GetDestination();
+
+#define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
+             && destination == Class :: GetSinkDestinationName()) {                            \
+        return std::make_shared<Class>(GetSettings(sink));                                     \
+    }
+
+    // Common logs to otel
+    TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
+
+#undef TRY_CREATE_SINK
+    return nullptr;
+}
+
+void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettings& logSettings) {
+    NActors::NLog::TSettings::TLogSinkMap oldSinks, newSinks;
+
+    auto oldSinksPtr = logSettings.Sinks.atomic_load();
+    if (oldSinksPtr) {
+        oldSinks = *oldSinksPtr;
+    }
+
+    const NKikimrConfig::TLogConfig_TSink* defaultSinkPtr{nullptr};
+    TString defaultSinkConfig;
+    for(const auto& sink: config.GetSink()) {
+        if (sink.GetSource() == DefaultSinkName) {
+            defaultSinkConfig = sink.ShortDebugString();
+            YDB_LOG_INFO("LogSinksConfig: Found default sink settings",
+                {"sinkConfig", defaultSinkConfig});
+            defaultSinkPtr = & sink;
+            break;
+        }
+    }
+
+    std::set<TString> keys;
+    for(const auto& sink: config.GetSink()) {
+        if (&sink == defaultSinkPtr) {
+            continue;
+        }
+
+        NKikimrConfig::TLogConfig_TSink effectiveSettings;
+        if (defaultSinkPtr != nullptr) {
+            effectiveSettings.CopyFrom(*defaultSinkPtr);
+        }
+        effectiveSettings.MergeFrom(sink);
+
+        auto sinkConfig = effectiveSettings.ShortDebugString();
+        YDB_LOG_CREATE_CONTEXT({"sinkConfig", sinkConfig});
+
+        if (!sink.HasSource()) {
+            YDB_LOG_ERROR("LogSinksConfig: Source is not specified");
+            continue;
+        }
+
+        TStringBuilder key;
+        key << sinkConfig;
+
+        if (keys.contains(key)) {
+            YDB_LOG_ERROR("LogSinksConfig: Configuration has duplicate sinks");
+            continue;
+        }
+        keys.insert(key);
+
+        auto it = oldSinks.find(key);
+        if (it != end(oldSinks)) {
+            YDB_LOG_INFO("LogSinksConfig: Don't reconfigure sink");
+
+            newSinks[key] = it->second;
+            oldSinks.erase(it);
+        } else {
+            auto sinkPtr = CreateLogSink(effectiveSettings);
+            if (sinkPtr != nullptr) {
+                YDB_LOG_INFO("LogSinksConfig: Create sink");
+
+                newSinks[key] = sinkPtr;
+            } else {
+                YDB_LOG_ERROR("LogSinksConfig: Can't create sink");
+            }
+        }
+    }
+
+    logSettings.Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(newSinks)));
+    for(auto& oldSink: oldSinks) {
+        oldSink.second->Stop();
+    }
+}
+
 void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)
 {
     if (!runConfig.AppConfig.HasLogConfig())
@@ -1999,6 +2130,8 @@ void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)
             Y_ABORT_UNLESS(LogSettings->SetSamplingRate(entry.GetSamplingRate(), component, explanation) == 0);
         }
     }
+
+    ApplyLogSinkSettings(logConfig, *LogSettings);
 }
 
 void TKikimrRunner::InitializeActorSystem(
@@ -2347,11 +2480,14 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         initializerFactories = {
             CreateWorkloadManagerServiceInitializer,
             CreateFederatedQueryServiceInitializerFactory(std::move(fqDependencies)),
+            CreateKqpServiceInitializer,
         };
     }
 
     const TServiceInitializerContext context{
-        runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo};
+        runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
+        ModuleFactories ? ModuleFactories->QueryReplayBackendFactory : nullptr,
+        MakeGRpcServersManagerId(runConfig.NodeId)};
     ModuleServiceInitializers = MakeIntrusive<TServiceInitializersList>();
     for (const auto& factory : initializerFactories) {
         if (auto initializer = factory(context)) {
@@ -2359,10 +2495,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         }
     }
     sil->AddServiceInitializer(ModuleServiceInitializers);
-
-    if (serviceMask.EnableKqp) {
-        sil->AddServiceInitializer(new TKqpServiceInitializer(runConfig, ModuleFactories, *this));
-    }
 
     if (serviceMask.EnableMetadataProvider) {
         sil->AddServiceInitializer(new TMetadataProviderInitializer(runConfig));

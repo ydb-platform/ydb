@@ -1410,6 +1410,15 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
     }
 
+    void SetS3KeepFlagTwice(TEnvironmentSetup& env, const TActorId& edge, ui32 groupId, TLogoBlobID id) {
+        for (ui32 counter = 1; counter <= 2; ++counter) {
+            SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), id.Generation(), counter, id.Channel(), false,
+                id.Generation(), id.Step(), new TVector<TLogoBlobID>{id}, nullptr, false, false);
+            const auto result = CaptureTEvCollectGarbageResult(env, edge, false);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
+        }
+    }
+
     TString ReadFromS3VirtualGroup(TEnvironmentSetup& env, const TActorId& edge, ui32 groupId, TLogoBlobID id,
             ui32 shift = 0, ui32 size = 0, bool waitForHttp = false) {
         const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(10);
@@ -2382,9 +2391,19 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(missing->Get()->Status, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(missing->Get()->ResponseSz, 1);
         UNIT_ASSERT_VALUES_EQUAL(missing->Get()->Responses[0].Status, NKikimrProto::NODATA);
-        for (ui32 i = 1; i < 5; ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, groupId, small(i)), body(i));
-        }
+        const auto checkSurvivors = [&](TActorId client) {
+            for (ui32 i = 1; i < 5; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, client, groupId, small(i)), body(i));
+            }
+        };
+        checkSurvivors(edge);
+
+        // A fresh agent must be able to resolve the repacked ranges from the recovered mappings.
+        RebootBlobDepotTablet(env, WaitForS3VirtualGroup(env, groupId));
+        const auto fresh = runtime.AllocateEdgeActor(3);
+        checkSurvivors(fresh);
+        CollectS3GroupThrough(env, fresh, groupId, small(4));
+        WaitForS3Condition(env, [&] { return bucket.GetSize() == 0; });
     }
 
     Y_UNIT_TEST(AsyncS3RejectsLimitsBelowOneMaximumWrite) {
@@ -3038,12 +3057,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
 
         PutToS3VirtualGroup(env, edge, groupId, id, "abcdefgh");
         WaitForS3Condition(env, [&] { return injectedError; });
-        for (ui32 counter = 1; counter <= 2; ++counter) {
-            SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), 1, counter, id.Channel(), false, 1, 1,
-                new TVector<TLogoBlobID>{id}, nullptr, false, false);
-            auto result = CaptureTEvCollectGarbageResult(env, edge, false);
-            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
-        }
+        SetS3KeepFlagTwice(env, edge, groupId, id);
 
         WaitForS3Condition(env, [&] { return bucket.GetSize() == 1; });
         UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 2);
@@ -3096,10 +3110,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, group, id), "data");
         UNIT_ASSERT_VALUES_EQUAL(GetUnfinishedPutWatchCount(env, tablet), 0);
 
-        SendTEvCollectGarbage(env, edge, group, id.TabletID(), 1, 1, id.Channel(), true, 1, 1,
-            nullptr, nullptr, false, true);
-        const auto gc = CaptureTEvCollectGarbageResult(env, edge, false);
-        UNIT_ASSERT_VALUES_EQUAL_C(gc->Get()->Status, NKikimrProto::OK, gc->Get()->ToString());
+        CollectS3GroupThrough(env, edge, group, id);
         auto& bucket = Singleton<TFakeExternalStorage>()->MutableBucket(bucketName);
         WaitForS3Condition(env, [&] { return !bucket.GetObject(key); });
         bucket.PutObject(key, "data");
@@ -3341,10 +3352,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(f.Env, f.Edge, f.Group, f.Id), "abcdefgh");
         UNIT_ASSERT(!probedLive);
         f.Env.Runtime->FilterFunction = {};
-        SendTEvCollectGarbage(f.Env, f.Edge, f.Group, f.Id.TabletID(), 1, 1, f.Id.Channel(), true, 1, 1,
-            nullptr, nullptr, false, true);
-        const auto gc = CaptureTEvCollectGarbageResult(f.Env, f.Edge, false);
-        UNIT_ASSERT_VALUES_EQUAL_C(gc->Get()->Status, NKikimrProto::OK, gc->Get()->ToString());
+        CollectS3GroupThrough(f.Env, f.Edge, f.Group, f.Id);
         f.CheckLatePutCollected();
     }
 
@@ -3418,12 +3426,6 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         auto& runtime = *f.Env.Runtime;
         const auto tablet = WaitForS3VirtualGroup(f.Env, f.Group);
         auto& bucket = Singleton<TFakeExternalStorage>()->MutableBucket(f.BucketName);
-        auto collect = [&](ui64 tabletId, ui32 lastStep) {
-            SendTEvCollectGarbage(f.Env, f.Edge, f.Group, tabletId, 1, 1, f.Id.Channel(), true, 1, lastStep,
-                nullptr, nullptr, false, true);
-            const auto gc = CaptureTEvCollectGarbageResult(f.Env, f.Edge, false);
-            UNIT_ASSERT_VALUES_EQUAL_C(gc->Get()->Status, NKikimrProto::OK, gc->Get()->ToString());
-        };
 
         const TString freshKey = f.Key;
         f.DeliverReply();
@@ -3432,11 +3434,12 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         // Produce a backlog larger than one watch page using real retried PUTs and final-reference GC.
         constexpr ui32 count = 33;
         const auto historicalTablet = f.Id.TabletID() + 1;
+        TLogoBlobID lastHistorical;
         for (ui32 i = 1; i <= count; ++i) {
-            const TLogoBlobID id(historicalTablet, 1, i, 0, 8, 0);
-            f.CaptureRetriedPut(id);
+            lastHistorical = TLogoBlobID(historicalTablet, 1, i, 0, 8, 0);
+            f.CaptureRetriedPut(lastHistorical);
             f.DeliverReply();
-            WaitForPublishedS3Range(f.Env, f.Edge, f.Group, id, id);
+            WaitForPublishedS3Range(f.Env, f.Edge, f.Group, lastHistorical, lastHistorical);
         }
         const auto historicalKey = f.Key;
         const TLogoBlobID live(historicalTablet + 1, 1, 1, 0, 8, 0);
@@ -3464,10 +3467,10 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             return true;
         };
 
-        collect(historicalTablet, count);
+        CollectS3GroupThrough(f.Env, f.Edge, f.Group, lastHistorical);
         WaitForS3Condition(f.Env, [&] { return heldHead && bucket.GetSize() == 2; });
         UNIT_ASSERT_VALUES_EQUAL(GetUnfinishedPutWatchCount(f.Env, tablet), count);
-        collect(f.Id.TabletID(), f.Id.Step());
+        CollectS3GroupThrough(f.Env, f.Edge, f.Group, f.Id);
         WaitForS3Condition(f.Env, [&] { return !bucket.GetObject(freshKey); });
         UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(GetUnfinishedPutWatchCount(f.Env, tablet), count + 1);
@@ -3483,6 +3486,60 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         RebootAndCheckPutWatchBackoff(f, tablet, std::move(lastHead), lastProbedKey);
         CheckLatePutsAfterWatchRetirement(f, tablet, {freshKey, historicalKey});
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(f.Env, f.Edge, f.Group, live), "survives");
+    }
+
+    Y_UNIT_TEST(S3RetriesOnlyUnresolvedBatchDeletes) {
+        using namespace NWrappers::NExternalStorage;
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        auto& runtime = *env.Runtime;
+        const TString bucketName = "partial-batch-delete";
+        const auto group = CreateS3VirtualGroup(env, bucketName);
+        const auto tablet = WaitForS3VirtualGroup(env, group);
+        const auto edge = runtime.AllocateEdgeActor(1);
+        const auto id = [](ui32 step) { return TLogoBlobID(100500, 1, step, 0, 4, 0); };
+        for (ui32 step = 1; step <= 6; ++step) {
+            PutToS3VirtualGroup(env, edge, group, id(step), "drop");
+        }
+        PutToS3VirtualGroup(env, edge, group, id(7), "keep");
+        // The tablet registers its controls on activation. Let one delete run while the other five keys queue together.
+        for (const auto node : runtime.GetNodes()) {
+            TControlBoard::SetValue(1, runtime.GetNode(node)->AppData->Icb->BlobDepotControls.S3MaxDeletesInFlight);
+        }
+        auto& bucket = Singleton<TFakeExternalStorage>()->MutableBucket(bucketName);
+        THashSet<TString> outstanding;
+        bool partial = false;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvDeleteObjectsRequest::EventType || !IsBlobDepotRouterRequest(runtime, *ev, tablet)) {
+                return true;
+            }
+            const auto& objects = ev->Get<TEvDeleteObjectsRequest>()->GetRequest().GetDelete().GetObjects();
+            if (partial) {
+                UNIT_ASSERT_VALUES_EQUAL(objects.size(), outstanding.size());
+                for (const auto& object : objects) {
+                    UNIT_ASSERT(outstanding.erase(TString(object.GetKey())));
+                }
+                return true;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(objects.size(), 5);
+            Aws::S3::Model::DeleteObjectsResult result;
+            result.AddDeleted(Aws::S3::Model::DeletedObject().WithKey(objects[0].GetKey()));
+            result.AddErrors(Aws::S3::Model::Error().WithKey(objects[1].GetKey()).WithCode("NoSuchKey"));
+            result.AddErrors(Aws::S3::Model::Error().WithKey(objects[2].GetKey()).WithCode("AccessDenied"));
+            result.AddErrors(Aws::S3::Model::Error().WithKey(objects[3].GetKey()).WithCode("SlowDown"));
+            // The final key is missing from both lists.
+            bucket.Remove(TString(objects[0].GetKey()));
+            bucket.Remove(TString(objects[1].GetKey()));
+            for (size_t i = 2; i < objects.size(); ++i) {
+                outstanding.emplace(objects[i].GetKey());
+            }
+            partial = true;
+            runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), new TEvDeleteObjectsResponse(result)), node);
+            return false;
+        };
+        CollectS3GroupThrough(env, edge, group, id(6));
+        WaitForS3Condition(env, [&] { return partial && outstanding.empty() && bucket.GetSize() == 1; });
+        runtime.FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, group, id(7)), "keep");
     }
 
     Y_UNIT_TEST(AsyncS3BacksOffFailedDeletes) {
@@ -3526,10 +3583,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             return true;
         };
 
-        SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), 1, 1, id.Channel(), true, 1, 1,
-            nullptr, nullptr, false, true);
-        const auto collected = CaptureTEvCollectGarbageResult(env, edge, false);
-        UNIT_ASSERT_VALUES_EQUAL(collected->Get()->Status, NKikimrProto::OK);
+        CollectS3GroupThrough(env, edge, groupId, id);
         WaitForS3Condition(env, [&] { return deleteReplies.size() >= 4; }, TDuration::Minutes(3));
         UNIT_ASSERT(deleteReplies[1] - deleteReplies[0] >= TDuration::MilliSeconds(100));
         UNIT_ASSERT(deleteReplies[2] - deleteReplies[1] >= TDuration::MilliSeconds(100));
@@ -3851,6 +3905,8 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         WaitForS3Condition(env, [&] { return scanStarted; });
         UNIT_ASSERT_VALUES_EQUAL(counter("BlobDepot/TotalS3TrashObjects"), 1001);
         runtime.FilterFunction = {};
+        const auto reader = runtime.AllocateEdgeActor(3);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, group, id), "x");
     }
 
     Y_UNIT_TEST(SharedS3RangesSurviveRestartAndLastReferenceDeletion) {
@@ -3956,6 +4012,8 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         RebootBlobDepotTablet(env, tabletId);
         runtime.Send(std::move(dataPage), dataNode);
         WaitForS3Condition(env, [&] { return !bucket.GetObject(singleKey); });
+        // The last owner must retain the pack both when the keep flag changes and when it is repeated.
+        SetS3KeepFlagTwice(env, edge, groupId, second);
         const auto reader = runtime.AllocateEdgeActor(3);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, first), "abcd");
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, second), "wxyz");

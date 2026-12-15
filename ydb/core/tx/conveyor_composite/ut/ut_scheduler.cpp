@@ -209,6 +209,7 @@ namespace NKikimr::NConveyorComposite {
             explicit TSchedulerRuntimeFixture(const NKikimrConfig::TCompositeConveyorConfig& proto,
                                               std::optional<bool> enableScheduling = true) {
                 Runtime.Initialize(NKikimr::TAppPrepare().Unwrap());
+                SetLocalSchedulerEnabled(true);
                 if (enableScheduling) {
                     Runtime.GetAppData().FeatureFlags.SetEnableCompositeConveyorScheduling(*enableScheduling);
                 }

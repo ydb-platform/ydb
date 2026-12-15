@@ -204,6 +204,13 @@ private:
         {
             return;
         }
+        if (target->GetDstState() == TReplication::EDstState::Creating
+            || (target->GetDstState() == TReplication::EDstState::Alter && !target->GetDstPathId()))
+        {
+            // Stopping the create could leave a proposed mirror topic that no target refers to.
+            WalkAgain = true;
+            return;
+        }
         const auto rid = Replication->GetId();
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(TStringBuilder() << "Source topic cannot be followed: " << reason);
@@ -257,6 +264,8 @@ private:
             row.Issue = "Destination path is held by an earlier object";
         } else if (row.State == ESchemaObjectState::Blocked && Now < row.RetryAfter) {
             return;
+        } else if (!seen.Targets && seen.Issue) {
+            row.Issue = seen.Issue;
         } else if (CanJoin(state) && seen.Targets) {
             Join(db, row, seen, ctx);
         }
@@ -321,7 +330,8 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
-                } else if (seen->Issue) {
+                } else if (seen->Issue && object.Kind == TReplication::ETargetKind::Topic) {
+                    // A table's issue only explains a deferred join.
                     FailTopicTarget(db, object, seen->Issue, ctx);
                 } else {
                     FollowPartitions(db, object, *seen, ctx);

@@ -16,43 +16,6 @@ namespace {
 const TString SrcTopic = "/Root/src/topic";
 const TString DstTopic = "/Root/dst/topic";
 
-// Forwards everything to the tx proxy; holds TEvAllocateTxId while closed.
-class TTxProxyGate: public TActor<TTxProxyGate> {
-public:
-    static constexpr ui64 ReleaseTag = 0x7a11;
-
-    TTxProxyGate(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed,
-            std::shared_ptr<std::atomic<ui32>> held)
-        : TActor(&TThis::StateWork)
-        , Proxy(proxy)
-        , Closed(std::move(closed))
-        , HeldCount(std::move(held))
-    {
-    }
-
-    STATEFN(StateWork) {
-        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
-            for (auto& event : Held) {
-                TActivationContext::Forward(event, Proxy);
-            }
-            Held.clear();
-            return;
-        }
-        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvAllocateTxId && Closed->load()) {
-            Held.push_back(ev);
-            ++*HeldCount;
-            return;
-        }
-        TActivationContext::Forward(ev, Proxy);
-    }
-
-private:
-    const TActorId Proxy;
-    std::shared_ptr<std::atomic<bool>> Closed;
-    std::shared_ptr<std::atomic<ui32>> HeldCount;
-    TVector<TAutoPtr<IEventHandle>> Held;
-};
-
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
@@ -96,21 +59,6 @@ public:
         AlterTopic(Source, path, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(count, count));
     }
 
-    // Destination tx id allocations wait at the gate while held.
-    void HoldAllocateTxId(bool hold) {
-        auto& runtime = Destination.GetRuntime();
-        if (!TxProxyGate) {
-            const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
-            TxProxyGate = runtime.Register(new TTxProxyGate(proxy, AllocateHeld, AllocateHeldCount));
-            runtime.RegisterService(MakeTxProxyID(), TxProxyGate);
-        }
-        AllocateHeld->store(hold);
-        if (!hold) {
-            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
-        }
-    }
-
     TString ReplicationIssue() {
         const auto desc = Describe();
         if (!desc.GetState().HasError()) {
@@ -122,10 +70,6 @@ public:
         }
         return issues;
     }
-
-    std::shared_ptr<std::atomic<bool>> AllocateHeld = std::make_shared<std::atomic<bool>>(false);
-    std::shared_ptr<std::atomic<ui32>> AllocateHeldCount = std::make_shared<std::atomic<ui32>>(0);
-    TActorId TxProxyGate;
 
     TVector<TString> Consumers(const TString& path) {
         const auto desc = DescribeTopic(Source, path);
@@ -446,6 +390,39 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT(env.DstExists(DstTopic));
         UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
         UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1), (TVector<TString>{"a"}));
+    }
+
+    // A split during the mirror create waits for the create: failing it earlier would orphan the mirror.
+    Y_UNIT_TEST(SplitDuringCreateWaitsForTheMirror) {
+        TTopicSyncEnv env;
+        env.WaitInitialRound();
+        env.HoldAllocateTxId(true);
+        Y_DEFER { env.HoldAllocateTxId(false); };
+
+        env.CreateTopic(env.Source, SrcTopic);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && *env.AllocateHeldCount > 0; }, "create held");
+        env.SplitSourcePartition(SrcTopic, 0);
+        const auto split = TInstant::Now();
+        // A walk that read the topic before the split may finish after it: wait for the next one too.
+        // An error stops the walks, so it also ends the wait.
+        env.WaitFor([&] { return env.WalkedAfter(split) || !env.ReplicationIssue().empty(); }, "post-split walk");
+        const auto walked = TInstant::Now();
+        env.WaitFor([&] { return env.WalkedAfter(walked) || !env.ReplicationIssue().empty(); }, "walk started after the split");
+        UNIT_ASSERT_C(!env.ReplicationIssue().Contains("Source topic cannot be followed"), env.ReplicationIssue());
+
+        env.HoldAllocateTxId(false);
+        env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
+        UNIT_ASSERT(env.DstExists(DstTopic));
+
+        auto& runtime = env.Destination.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        auto drop = MakeHolder<TEvController::TEvDropReplication>();
+        env.ReplicationPathId.ToProto(drop->Record.MutablePathId());
+        drop->Record.SetCascade(true);
+        ForwardToTablet(runtime, env.ControllerId, edge, drop.Release());
+        auto result = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(edge, TDuration::Seconds(60));
+        UNIT_ASSERT_C(result, "Timed out waiting for the replication drop");
+        env.WaitFor([&] { return !env.DstExists(DstTopic); }, "mirror dropped with the replication");
     }
 
     static NTestHelpers::TFeatureFlags TopicSchemaReplicationFlags() {

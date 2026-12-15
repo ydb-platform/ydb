@@ -835,7 +835,8 @@ class Workload(unittest.TestCase):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
-            self.topic_cleanup.close()
+            if exc_type is None:
+                self.topic_cleanup.close()
         finally:
             self.driver.stop()
             for tmp_dir in self.tmp_dirs:

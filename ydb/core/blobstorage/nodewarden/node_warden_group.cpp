@@ -412,14 +412,18 @@ namespace NKikimr::NStorage {
         YDB_LOG_DEBUG("RequestGroupConfig",
             {"marker", "NW98"},
             {"groupId", groupId});
-        if (TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Static) {
+        const auto type = TGroupID(groupId).ConfigurationType();
+        if (type == EGroupConfigurationType::Static) {
             // do nothing, configs arrive through distributed configuration
         } else if (group.GetGroupRequestPending) {
-            Y_ABORT_UNLESS(group.GroupResolver);
+            Y_ABORT_UNLESS(type == EGroupConfigurationType::Virtual || group.GroupResolver);
         } else {
             Y_ABORT_UNLESS(!group.GroupResolver);
             SendToController(std::make_unique<TEvBlobStorage::TEvControllerGetGroup>(LocalNodeId, &groupId, &groupId + 1));
-            group.GroupResolver = RegisterWithSameMailbox(CreateGroupResolverActor(groupId));
+            // Peers can vouch for a group only when they host one of its VDisks.
+            if (type == EGroupConfigurationType::Dynamic) {
+                group.GroupResolver = RegisterWithSameMailbox(CreateGroupResolverActor(groupId));
+            }
             group.GetGroupRequestPending = true;
             Send(SelfId(), new TEvNodeWardenQueryCache(Sprintf("G%08" PRIx32, groupId), true));
         }

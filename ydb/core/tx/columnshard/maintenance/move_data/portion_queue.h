@@ -41,10 +41,6 @@ public:
         return !RewriteQueue.empty() && RewriteQueue.size() == Entries.size();
     }
 
-    bool HasRewriteCandidates() const {
-        return !RewriteQueue.empty();
-    }
-
     std::vector<NOlap::TPortionInfo::TConstPtr> NextBatch(size_t limit);
 
     bool Empty() const {

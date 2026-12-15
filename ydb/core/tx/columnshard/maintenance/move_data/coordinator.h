@@ -62,7 +62,7 @@ private:
     void UnsubscribeFromChanges();
     void OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx);
     void TryTransitFromProcessingPortions(const TActorContext& ctx);
-    void TryFinishAfterLocalDbVacuum(const TActorContext& ctx);
+    void WaitForLocalDbVacuum(const TActorContext& ctx);
     void TryStartPortionRewrites();
     bool FinishIfYellowStop(const TActorContext& ctx);
 
@@ -73,10 +73,6 @@ public:
     }
 
     static TMoveDataCoordinator& Get(TColumnShard& shard);
-
-    bool IsActive() const {
-        return State.has_value();
-    }
 
     void AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx);
     void OnAllPortionsLoaded(const TActorContext& ctx);

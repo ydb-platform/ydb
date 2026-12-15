@@ -44,7 +44,7 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
                 State->Portions.OnRewriteAborted(portion->GetPortionId());
             }
         }
-        if (ownRewrite && State->InFlightRewrites.empty()) {
+        if (ownRewrite) {
             TryStartPortionRewrites();
         }
     } else if (!cleanup->IsAborted()) {
@@ -75,8 +75,7 @@ void TMoveDataCoordinator::CheckPendingBlobDeletes(const TActorContext& ctx) {
             return;
         }
     }
-    State->Phase = EPhase::WaitingForLocalDbVacuum;
-    TryFinishAfterLocalDbVacuum(ctx);
+    WaitForLocalDbVacuum(ctx);
 }
 
 void TMoveDataCoordinator::CollectPendingBlobDeletes() {
@@ -99,8 +98,7 @@ void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
         });
     }
     if (State->PendingBlobDeletes.empty()) {
-        State->Phase = EPhase::WaitingForLocalDbVacuum;
-        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
+        WaitForLocalDbVacuum(ctx);
     }
 }
 
@@ -142,10 +140,11 @@ void TMoveDataCoordinator::UnsubscribeFromChanges() {
 }
 
 void TMoveDataCoordinator::Stop(const TActorContext& ctx) {
-    if (State && State->Phase == EPhase::ProcessingPortions) {
-        UnsubscribeFromChanges();
+    if (!State || State->Phase != EPhase::ProcessingPortions) {
+        return;
     }
-    if (State && State->ScanActor) {
+    UnsubscribeFromChanges();
+    if (State->ScanActor) {
         ctx.Send(State->ScanActor, new TEvents::TEvPoisonPill());
         State->ScanActor = {};
     }
@@ -226,10 +225,7 @@ void TMoveDataCoordinator::OnShardWakeup() {
     if (!State || State->Phase != EPhase::ProcessingPortions) {
         return;
     }
-    if (State->ScanActor || !State->InFlightRewrites.empty()) {
-        return;
-    }
-    if (State->Portions.OnlyRewriteCandidatesRemain()) {
+    if (!State->ScanActor && State->Portions.OnlyRewriteCandidatesRemain()) {
         TryStartPortionRewrites();
     }
 }
@@ -242,21 +238,23 @@ void TMoveDataCoordinator::OnLocalDbVacuumCompleted(const TActorContext& ctx) {
     }
 }
 
-void TMoveDataCoordinator::OnCheckLocalDbVacuumCompletion(const TActorContext& ctx) {
-    if (State && State->Phase == EPhase::Finished && State->LocalDbVacuumCompleted) {
-        State.reset();
-        TryStartNextRequest(ctx);
-    } else if (State && State->Phase == EPhase::WaitingForLocalDbVacuum) {
-        TryFinishAfterLocalDbVacuum(ctx);
+void TMoveDataCoordinator::WaitForLocalDbVacuum(const TActorContext& ctx) {
+    State->Phase = EPhase::WaitingForLocalDbVacuum;
+    if (State->LocalDbVacuumCompleted) {
+        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
+    } else {
+        ReportProgress();
     }
 }
 
-void TMoveDataCoordinator::TryFinishAfterLocalDbVacuum(const TActorContext& ctx) {
-    YDB_LOG_VERIFY(State->Phase == EPhase::WaitingForLocalDbVacuum);
-    if (!State->LocalDbVacuumCompleted) {
-        ReportProgress();
+void TMoveDataCoordinator::OnCheckLocalDbVacuumCompletion(const TActorContext& ctx) {
+    YDB_LOG_ENSURE(State && State->LocalDbVacuumCompleted);
+    if (State->Phase == EPhase::Finished) {
+        State.reset();
+        TryStartNextRequest(ctx);
         return;
     }
+    YDB_LOG_ENSURE(State->Phase == EPhase::WaitingForLocalDbVacuum);
     Self->Counters.GetCSCounters().OnMoveDataGateChecked();
     YDB_LOG_INFO("MoveData gate passed", {"tabletId", Self->TabletID()});
     ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::Success, ctx);
@@ -305,7 +303,7 @@ void TMoveDataCoordinator::ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse
 }
 
 void TMoveDataCoordinator::TryStartPortionRewrites() {
-    if (!State->InFlightRewrites.empty() || !State->Portions.HasRewriteCandidates() ||
+    if (!State->InFlightRewrites.empty() ||
         !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::MoveData)) {
         return;
     }

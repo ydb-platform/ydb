@@ -140,7 +140,7 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
         f.Queue.OnRewriteAborted(2);
         UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), (std::vector<ui64>{ 2 }));
         f.Queue.OnPortionRetired(2);
-        UNIT_ASSERT(!f.Queue.HasRewriteCandidates());
+        UNIT_ASSERT(f.Queue.NextBatch(1).empty());
         UNIT_ASSERT(!f.Queue.Empty());
         f.Queue.OnPortionErased(2);
         UNIT_ASSERT(f.Queue.Empty());

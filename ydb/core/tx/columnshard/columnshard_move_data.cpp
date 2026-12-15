@@ -16,9 +16,6 @@ THashSet<ui32> GetRequestedGroups(const NKikimrTabletBase::TEvMoveData& record) 
 
 // Same contract as keyvalue and blob_depot: a group that is still the latest entry keeps taking writes, so the move could never converge.
 std::optional<ui32> FindActiveGroup(const TTabletStorageInfo& info, const THashSet<ui32>& groups) {
-    if (groups.empty()) {
-        return std::nullopt;
-    }
     const auto* channel = FindIfPtr(info.Channels, [&groups](const auto& channel) {
         const auto* latest = channel.LatestEntry();
         return latest != nullptr && groups.contains(latest->GroupID);
@@ -51,9 +48,7 @@ void TColumnShard::Handle(TEvTablet::TEvMoveData::TPtr& ev, const TActorContext&
 }
 
 void TColumnShard::MoveDataCompleted(const TActorContext& ctx) {
-    if (MoveDataCoordinator->IsActive()) {
-        MoveDataCoordinator->OnLocalDbVacuumCompleted(ctx);
-    }
+    MoveDataCoordinator->OnLocalDbVacuumCompleted(ctx);
 }
 
 void TColumnShard::Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& ctx) {

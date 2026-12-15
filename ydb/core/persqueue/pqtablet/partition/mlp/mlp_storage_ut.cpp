@@ -4806,6 +4806,82 @@ Y_UNIT_TEST(StorageSerialization_WAL_NewHeadMovedAndRetiredInOneBatch) {
     loaded.AssertEquals(utils);
 }
 
+// An older version could move a FIFO tail to the DLQ. Replay drops that status, and must not put the
+// offset back into the DLQ index: switching the policy to delete would commit it before redelivery.
+Y_UNIT_TEST(WalReplayDropsDlqIndexOfDemotedFifoTail) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+    const ui32 group = 7;
+
+    TStorage ordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    ordered.SerializeTo(snapshot);
+    UNIT_ASSERT(ordered.AddMessage(0, true, group, now));
+    UNIT_ASSERT(ordered.AddMessage(1, true, group, now));
+    NKikimrPQ::TMLPStorageWAL addWAL;
+    ordered.ExtractBatch().SerializeTo(addWAL);
+
+    // The same two messages, written by a consumer that delivered them out of order and moved the tail to the DLQ.
+    TStorage legacy(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    legacy.SetMaxMessageProcessingCount(100);
+    legacy.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_MOVE);
+    UNIT_ASSERT(legacy.AddMessage(0, true, group, now));
+    UNIT_ASSERT(legacy.AddMessage(1, true, group, now));
+    Y_UNUSED(legacy.ExtractBatch());
+    bool lockedTail = false;
+    for (int i = 0; i < 4 && !lockedTail; ++i) {
+        TStorage::TPosition position;
+        auto result = legacy.Next(now + TDuration::Seconds(30), position);
+        UNIT_ASSERT(result.has_value());
+        if (result->Offset == 1) {
+            lockedTail = true;
+            break;
+        }
+        UNIT_ASSERT(legacy.Unlock(result->Offset) == EOperationResult::Success);
+    }
+    UNIT_ASSERT(lockedTail);
+    legacy.SetMaxMessageProcessingCount(1);
+    UNIT_ASSERT(legacy.Unlock(1) == EOperationResult::Success);
+    auto [tail, unused] = legacy.GetMessage(1);
+    UNIT_ASSERT(tail != nullptr);
+    UNIT_ASSERT_VALUES_EQUAL(tail->GetStatus(), TStorage::EMessageStatus::DLQ);
+    NKikimrPQ::TMLPStorageWAL legacyWAL;
+    legacy.ExtractBatch().SerializeTo(legacyWAL);
+    UNIT_ASSERT(!legacyWAL.GetAddedToDLQMessages().empty());
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+    loaded.SetMaxMessageProcessingCount(1);
+    loaded.Initialize(snapshot);
+    loaded.ApplyWAL(addWAL);
+    loaded.ApplyWAL(legacyWAL);
+    loaded.InitMetrics();
+
+    auto status = [&](ui64 offset) {
+        auto [message, unusedMessage] = loaded.GetMessage(offset);
+        UNIT_ASSERT(message != nullptr);
+        return message->GetStatus();
+    };
+    UNIT_ASSERT_VALUES_EQUAL(status(0), TStorage::EMessageStatus::Unprocessed);
+    UNIT_ASSERT_VALUES_EQUAL(status(1), TStorage::EMessageStatus::Unprocessed);
+    // GetDLQMessages() skips a non-DLQ status, so it hides a stale index entry.
+    UNIT_ASSERT(loaded.DLQEmpty());
+
+    loaded.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_DELETE);
+    UNIT_ASSERT_VALUES_EQUAL(status(0), TStorage::EMessageStatus::Unprocessed);
+    UNIT_ASSERT_VALUES_EQUAL(status(1), TStorage::EMessageStatus::Unprocessed);
+
+    auto next = [&]() {
+        TStorage::TPosition position;
+        auto result = loaded.Next(now + TDuration::Seconds(30), position);
+        UNIT_ASSERT(result.has_value());
+        return result->Offset;
+    };
+    UNIT_ASSERT_VALUES_EQUAL(next(), 0);
+    UNIT_ASSERT(loaded.Commit(1) == EOperationResult::NotInFlight);
+    UNIT_ASSERT(loaded.Commit(0) == EOperationResult::Success);
+    UNIT_ASSERT_VALUES_EQUAL(next(), 1);
+}
+
 // The dead letter policy deletes messages of the slow zone whose processing deadline expired. ProccessDeadlines()
 // must not erase them from the slow zone while it iterates over it.
 Y_UNIT_TEST(DeadLetterPolicyDeleteInSlowZoneOnDeadline) {

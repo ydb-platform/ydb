@@ -170,6 +170,10 @@ private:
 
     void DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle);
     void DoFlush(bool force);
+    // Accounts the reply of a flush request, which may come on its timeout.
+    void OnFlushReply(const TFlushRequestExecutor::TResponse& response);
+    // Applies the result of a retired flush transport request to the dirty
+    // map.
     void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
 
     void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);

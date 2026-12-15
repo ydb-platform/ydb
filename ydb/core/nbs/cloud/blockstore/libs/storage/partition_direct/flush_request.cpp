@@ -88,6 +88,9 @@ TString TFlushRequestExecutor::Print()
         result << ",Cooldown=" << FormatDuration(Cooldown);
     }
     result << (Promise.IsReady() ? ",Replied" : ",NotReplied");
+    if (!TransportPromise.IsReady()) {
+        result << ",TransportPending";
+    }
     return result;
 }
 
@@ -144,6 +147,20 @@ void TFlushRequestExecutor::OnFlushResponse(const TDBGFlushResponse& response)
         }
     }
 
+    if (Promise.IsReady()) {
+        LOG_INFO(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s Transport request retired after timeout: ok %zu, failed %zu",
+            LogTitle.GetWithTime().c_str(),
+            flushOk.size(),
+            flushFailed.size());
+    }
+
+    TransportPromise.SetValue(TResponse{
+        .Route = Route,
+        .FlushOk = flushOk,
+        .FlushFailed = flushFailed});
     Reply(std::move(flushOk), std::move(flushFailed));
 }
 
@@ -186,6 +203,8 @@ void TFlushRequestExecutor::OnRequestTimeout()
         return;
     }
 
+    // The transport request stays in flight: GetTransportFuture() completes
+    // when it retires.
     LOG_WARN(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,

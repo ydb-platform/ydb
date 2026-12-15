@@ -845,8 +845,20 @@ void TVChunk::DoFlush(bool force)
             TraceService->CreateRootSpan("Flush"));
         Inflight.push_back(flushExecutor);
 
-        auto future = flushExecutor->GetFuture();
-        future.Subscribe(
+        flushExecutor->GetFuture().Subscribe(
+            [weakSelf = weak_from_this()]   //
+            (const TFuture<TFlushRequestExecutor::TResponse>& f) mutable
+            {
+                // Executor thread
+                if (auto self = weakSelf.lock()) {
+                    self->OnFlushReply(f.GetValue());
+                }
+            });
+        // The dirty map keeps the flush in flight until the transport request
+        // retires, even if the request times out: the DDisk may still apply
+        // the Sync, and an overlapping Sync to the same destination must not
+        // run concurrently with it.
+        flushExecutor->GetTransportFuture().Subscribe(
             [weakSelf = weak_from_this()]   //
             (const TFuture<TFlushRequestExecutor::TResponse>& f) mutable
             {
@@ -861,6 +873,27 @@ void TVChunk::DoFlush(bool force)
     }
 }
 
+void TVChunk::OnFlushReply(const TFlushRequestExecutor::TResponse& response) {
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s OnFlushReply",
+        LogTitle.GetWithTime().c_str());
+
+    --InflightFlushesCount;
+
+    for (size_t i = 0; i < response.FlushOk.size(); ++i) {
+        Stats.RequestFinished(EVChunkOperation::Flush, true);
+    }
+    for (size_t i = 0; i < response.FlushFailed.size(); ++i) {
+        Stats.RequestFinished(EVChunkOperation::Flush, false);
+    }
+
+    ScheduleCleaningUp();
+}
+
 void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
@@ -871,19 +904,10 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
         "%s OnFlushResponse",
         LogTitle.GetWithTime().c_str());
 
-    --InflightFlushesCount;
-
     BlocksDirtyMap->FlushFinished(
         response.Route,
         response.FlushOk,
         response.FlushFailed);
-
-    for (size_t i = 0; i < response.FlushOk.size(); ++i) {
-        Stats.RequestFinished(EVChunkOperation::Flush, true);
-    }
-    for (size_t i = 0; i < response.FlushFailed.size(); ++i) {
-        Stats.RequestFinished(EVChunkOperation::Flush, false);
-    }
 
     UpdatePendingCounters();
 

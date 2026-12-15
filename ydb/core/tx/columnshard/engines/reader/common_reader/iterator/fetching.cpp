@@ -85,6 +85,7 @@ void TProgramStep::ReportTracing(IDataSource& source, const NArrow::NAccessor::T
     const TDuration executionDurationMs, const TString& currentExecutionResult, const ui32 nodeId, const TString& currentCategoryName,
     const std::shared_ptr<NArrow::NSSA::IResourceProcessor>& processor) const {
     const auto& scanOrbit = source.GetContext()->GetCommonContext()->GetScanOrbit();
+    // ProgramCheckHeaderData is registered for compatibility and has no emitters.
     if (!NLWTrace::HasShuttles(source.GetDataSourceOrbit()) && !(scanOrbit && NLWTrace::HasShuttles(*scanOrbit)) &&
         !LWPROBE_ENABLED(ProgramConst) && !LWPROBE_ENABLED(ProgramCalculation) && !LWPROBE_ENABLED(ProgramProjection) &&
         !LWPROBE_ENABLED(ProgramFilter) && !LWPROBE_ENABLED(ProgramAggregation) && !LWPROBE_ENABLED(ProgramFetchOriginalData) &&

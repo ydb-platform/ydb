@@ -167,7 +167,8 @@ namespace NKikimr::NBlobDepot {
             .WithRange(TStringBuilder() << "bytes=" << read.Offset << '-' << ui64(read.Offset) + read.Len - 1);
         request.SetContinueRequestHandler([active = read.weak_from_this()](const auto*) { return !active.expired(); });
         TActivationContext::Send(new IEventHandle(S3WrapperId, read.ReplyActorId,
-            new NWrappers::TEvExternalStorage::TEvGetObjectRequest(request, std::make_shared<TS3GetContext>(read.Deadline)),
+            new NWrappers::TEvExternalStorage::TEvGetObjectRequest(request,
+                std::make_shared<TS3GetContext>(read.Deadline, TS3GetContext::ESource::Agent)),
             IEventHandle::FlagTrackDelivery));
     }
 

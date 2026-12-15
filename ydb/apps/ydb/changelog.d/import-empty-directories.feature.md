@@ -1,0 +1,1 @@
+`ydb import s3` and `ydb import nfs` now restore empty directories and directory attributes. This also works with `ydb import s3 --item` for unencrypted backups. Existing directories keep their owner, permissions, and attributes.

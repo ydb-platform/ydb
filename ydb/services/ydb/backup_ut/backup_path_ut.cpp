@@ -3082,7 +3082,7 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
         const auto issues = failed->Status().GetIssues().ToString();
         UNIT_ASSERT_STRING_CONTAINS(issues, root + "/dir3");
         UNIT_ASSERT_STRING_CONTAINS(issues, root + "/archive");
-        UNIT_ASSERT_STRING_CONTAINS(issues, "archive/a/metadata.json");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "archive/a/");
         ValidateS3FileList({});
 
         settings.AppendItem({.Src = "archive", .Dst = "archive/b"});

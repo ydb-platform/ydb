@@ -2298,6 +2298,154 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 "DDisk " << static_cast<ui32>(host));
         }
     }
+
+    // A flush to a host is pending when the host goes offline. The Sync
+    // completes while the host is offline, and the cleanup timer finds
+    // nothing to flush. When the host is online again, the record is flushed
+    // to it without any other activity of the vchunk.
+    Y_UNIT_TEST_F(ShouldFlushToHostAfterItIsOnlineAgain, TBaseFixture)
+    {
+        Init();
+
+        const auto keyA = MakeKey(100);
+        const auto range = TBlockRange16::WithLength(10, 1);
+
+        TFlushDDiskModel ddisks(BlockSize, {{keyA.Lsn, 'A'}});
+        DirectBlockGroup->SyncWithPBufferHandler = [&]   //
+            (ui32 vChunkIndex,
+             THostIndex pbufferHostIndex,
+             THostIndex ddiskHostIndex,
+             const TVector<TPBufferSegment>& segments,
+             const NWilson::TTraceId& traceId)
+        {
+            Y_UNUSED(vChunkIndex);
+            Y_UNUSED(pbufferHostIndex);
+            Y_UNUSED(traceId);
+
+            return ddisks.OnSync(ddiskHostIndex, segments);
+        };
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            1,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+
+        const auto executor = DirectBlockGroup->GetExecutor();
+        auto runOnExecutor = [&](auto func)
+        {
+            RunOnExecutor(executor, std::move(func))
+                .GetValue(TDuration::Seconds(10));
+        };
+        auto completeCalls = [&](const TVector<size_t>& calls)
+        {
+            for (const size_t index: calls) {
+                runOnExecutor(
+                    [&, index]()
+                    {
+                        ddisks.Complete(index);
+                        return true;
+                    });
+            }
+            DrainExecutor(executor);
+        };
+        auto runScheduledTasks = [&]
+        {
+            RunScheduledTasks().GetValue(TDuration::Seconds(10));
+            DrainExecutor(executor);
+        };
+        auto setHostState = [&](THostIndex host, EHostState state)
+        {
+            runOnExecutor(
+                [&]()
+                {
+                    vchunk->SetHostState(host, state);
+                    return true;
+                });
+            for (int i = 0; i < 4; ++i) {
+                ReplyUpdateRequests();
+                ReplyUpdateDirtyMapStateRequests();
+                DrainExecutor(executor);
+            }
+        };
+
+        // A is written to the PBuffers of the three desired DDisks.
+        runOnExecutor(
+            [&]()
+            {
+                auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
+                const auto hosts = THostMask::MakeAll(3);
+                dirtyMap.RegisterInflightWrite(keyA, range);
+                dirtyMap.WriteFinished(
+                    keyA,
+                    range,
+                    MakeAnsweredHosts(hosts, hosts));
+                return true;
+            });
+        runOnExecutor(
+            [&]()
+            {
+                InvokeFlush(*vchunk);
+                return true;
+            });
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
+
+        // The flush to host 0 stays pending, the other hosts confirm it.
+        TVector<size_t> confirmed;
+        size_t lateCall = 0;
+        for (size_t i = 0; i < 3; ++i) {
+            if (ddisks.GetCall(i).Destination == 0) {
+                lateCall = i;
+            } else {
+                confirmed.push_back(i);
+            }
+        }
+        completeCalls(confirmed);
+
+        // Host 0 goes offline. Its Sync completes then, and the cleanup
+        // timer runs while the host is offline.
+        setHostState(0, EHostState::TemporaryOffline);
+        completeCalls({lateCall});
+        runScheduledTasks();
+        UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
+
+        // Host 0 is online again. Only the timers of the vchunk run.
+        setHostState(0, EHostState::Online);
+        for (int i = 0; i < 4 && ddisks.GetCallCount() == 3; ++i) {
+            runScheduledTasks();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(4, ddisks.GetCallCount());
+        const auto retry = ddisks.GetCall(3);
+        UNIT_ASSERT_VALUES_EQUAL(0, retry.Destination);
+        UNIT_ASSERT_VALUES_EQUAL(1, retry.Keys.size());
+        UNIT_ASSERT_VALUES_EQUAL(keyA.Print(), retry.Keys[0].Print());
+        completeCalls({3});
+
+        // Erase requests of the flushed record must finish before teardown.
+        for (int i = 0; i < 10; ++i) {
+            runScheduledTasks();
+            {
+                auto guard = TGuard(PromisesGuard);
+                if (ErasePromises.empty()) {
+                    break;
+                }
+            }
+            SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+            DrainExecutor(executor);
+        }
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

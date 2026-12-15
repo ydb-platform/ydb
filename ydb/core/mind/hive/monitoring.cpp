@@ -2085,12 +2085,23 @@ public:
         if (domainId) {
             out << "<tr><td><span id='alert-placeholder' class='glyphicon' style='height:14px'></span>" << "Tenant:" << "</td>";
             TDomainInfo* domainInfo = Self->FindDomain(domainId);
+            out << "<td style='white-space:nowrap'><a id='tenant-path' style='font-family:monospace;vertical-align:middle' href='"
+                << "?TabletID=" << domainId.GetSchemeShard()
+                << "&amp;Page=PathInfo"
+                << "&amp;OwnerPathId=" << domainId.GetSchemeShard()
+                << "&amp;LocalPathId=" << domainId.GetPathId() << "'>";
             if (domainInfo && domainInfo->Path) {
-                out << "<td>" << domainInfo->Path << "</td>";
+                out << EncodeHtmlPcdata(domainInfo->Path);
             } else {
-                out << "<td>" << domainId << "</td>";
+                out << domainId;
             }
-            out << "<td></tr>";
+            out << "</a>";
+            if (domainInfo && domainInfo->Path.StartsWith('/')) {
+                out << " <button type='button' class='btn btn-link btn-xs' title='Copy tenant path' aria-label='Copy tenant path' onclick='copyTenantPath()'>"
+                       "<svg aria-hidden='true' style='display:block' width='14' height='14' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5'>"
+                       "<path d='M4 10H2V2h8v2'/><rect x='5.5' y='5.5' width='8' height='9' rx='1'/></svg></button>";
+            }
+            out << "</td></tr>";
         }
 
         out << "<tr><td>" << "Nodes:" << "</td><td id='aliveNodes'>" << aliveNodes << "</td></tr>";
@@ -2146,7 +2157,7 @@ public:
 
         out << "<details id='named_resources' style='margin-bottom:10px'"
             << (Self->NamedResourceRegistry.GetKnownNames().empty() ? " hidden" : "") << ">"
-            << "<summary>Named resources</summary><table class='simple-table1'>"
+            << "<summary style='display:list-item'>Named resources</summary><table class='simple-table1'>"
                "<thead><tr><th>Named resource</th><th>Balance mode</th><th>Total</th><th>Transferable</th>"
                "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr></thead>"
                "<tbody id='named_resource_rows'></tbody></table></details>";
@@ -2507,7 +2518,8 @@ public:
                                            <input id='tenant_name' type='text' class='form-control'>
                                        </div>
                                        <br>
-                                       <button id='button_rebalance' type='submit' class='btn btn-danger' onclick='rebalanceTabletsFromScratch();' data-dismiss='modal'>Run</button>
+                                       <div id='rebalance_error' class='text-danger' role='alert'></div>
+                                       <button id='button_rebalance' type='button' class='btn btn-danger' onclick='rebalanceTabletsFromScratch();'>Run</button>
                                        </details>
                                    </div>
                               </div>
@@ -2552,6 +2564,27 @@ $('.container')
     .toggleClass('container container-fluid')
     .css('padding-left', '1%')
     .css('padding-right', '1%');
+
+async function copyTenantPath() {
+    const link = document.getElementById('tenant-path');
+    if (navigator.clipboard) {
+        try {
+            await navigator.clipboard.writeText(link.textContent);
+            return;
+        } catch {
+            // Fall back to copying the selected text if the clipboard permission is denied.
+        }
+    }
+
+    const range = document.createRange();
+    range.selectNodeContents(link);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (document.execCommand('copy')) {
+        selection.removeAllRanges();
+    }
+}
 
 function refreshReassignGroups(types, status) {
     if (types) {
@@ -3058,7 +3091,8 @@ function kickNode(element, nodeId) {
 
 // node monitoring through the mon proxy, it needs neither the node's host nor its port
 function nodeMonitoringLink(node) {
-    return '<a href="/node/' + node.Id + '/">' + node.Name + '</a>';
+    const href = window.location.pathname.replace(/\/(?:node\/\d+\/)?tablets\/app(?:\/secure)?\/?$/, '/node/' + node.Id + '/internal');
+    return $('<a>', {href, text: node.Name})[0].outerHTML;
 }
 
 function drainNode(element, nodeId) {
@@ -3095,9 +3129,32 @@ function rebalanceTablets() {
     $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&page=Rebalance&movements=' + max_movements + '&inflight=' + in_flight)});
 }
 
-function rebalanceTabletsFromScratch(element) {
+function rebalanceTabletsFromScratch() {
+    var button = $('#button_rebalance');
+    if (button.prop('disabled')) {
+        return;
+    }
     var tenant_name = $('#tenant_name').val();
-    $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&page=RebalanceFromScratch&tenantName=' + tenant_name)});
+    button.prop('disabled', true);
+    $('#rebalance_error').text('');
+    $.ajax({
+        type: 'POST',
+        url: '?TabletID=' + hiveId + '&page=RebalanceFromScratch&tenantName=' + encodeURIComponent(tenant_name),
+        dataType: 'json',
+        success: function(result) {
+            if (result && result.status === 'ACCEPTED') {
+                $('#rebalance').modal('hide');
+            } else {
+                $('#rebalance_error').text((result && result.error) || 'Rebalance request was not accepted. Please try again.');
+            }
+        },
+        error: function(jqXHR) {
+            $('#rebalance_error').text((jqXHR.responseJSON && jqXHR.responseJSON.error) || 'Rebalance request failed. Please try again.');
+        },
+        complete: function() {
+            button.prop('disabled', false);
+        }
+    });
 }
 
 function toggleAlert() {
@@ -4218,6 +4275,8 @@ class TTxMonEvent_RebalanceFromScratch : public TTransactionBase<THive> {
 public:
     const TActorId Source;
     TString TenantName;
+    TString Response = R"({"status":"ACCEPTED"})";
+    TString Status = THttpStatus::OK;
     THolder<NMon::TEvRemoteHttpInfo> Event;
 
     TTxMonEvent_RebalanceFromScratch(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
@@ -4241,10 +4300,14 @@ public:
     }
 
     bool Execute(TTransactionContext&, const TActorContext&) override {
-        if (!ValidateTenantName()) {
+        if (Event->GetMethod() != HTTP_METHOD_POST) {
+            Response = R"({"error":"Must use POST request"})";
+            Status = THttpStatus::BAD_REQUEST;
             return true;
         }
-        if (Event->GetMethod() != HTTP_METHOD_POST) {
+        if (!ValidateTenantName()) {
+            Response = R"({"error":"Tenant name does not match this Hive's domain"})";
+            Status = THttpStatus::BAD_REQUEST;
             return true;
         }
         YDB_LOG_INFO("Hive UI: rebalance from scratch requested, restarting all tablets",
@@ -4259,7 +4322,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
+        ctx.Send(Source, MakeRawHttpEvent(Status, Response));
     }
 };
 

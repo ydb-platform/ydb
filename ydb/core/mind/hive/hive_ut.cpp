@@ -5498,6 +5498,52 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         Y_UNUSED(tabletId);
     }
 
+    Y_UNIT_TEST(TestMonRebalanceFromScratchConfirmation) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        const auto sender = runtime.AllocateEdgeActor();
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto hiveActor = GetHiveActor(runtime, hiveTablet);
+        runtime.EnableScheduleForActor(hiveActor);
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, 0, TTabletTypes::Dummy, BINDED_CHANNELS);
+        create->Record.SetBalancerPolicy(NKikimrHive::POLICY_IGNORE);
+        const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+
+        TBlockEvents<TEvLocal::TEvBootTablet> boots(runtime);
+        auto request = [&](const TString& tenant, HTTP_METHOD method) {
+            runtime.Send(new IEventHandle(hiveActor, sender,
+                new NMon::TEvRemoteHttpInfo("/app?page=RebalanceFromScratch&tenantName=" + tenant, method)));
+            auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+            return response->Get()->Blob;
+        };
+
+        // Setup initializes the root Hive's known domain path to /dc-1.
+        const auto mismatch = request("/dc-1-typo", HTTP_METHOD_POST);
+        UNIT_ASSERT_STRING_CONTAINS(mismatch, "400 Bad Request");
+        UNIT_ASSERT_STRING_CONTAINS(mismatch, "Tenant name does not match");
+        UNIT_ASSERT_VALUES_EQUAL(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxRestartTablet"), 0);
+        UNIT_ASSERT(boots.empty());
+
+        const auto get = request("/dc-1", HTTP_METHOD_GET);
+        UNIT_ASSERT_STRING_CONTAINS(get, "400 Bad Request");
+        UNIT_ASSERT_STRING_CONTAINS(get, "Must use POST request");
+        UNIT_ASSERT_VALUES_EQUAL(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxRestartTablet"), 0);
+        UNIT_ASSERT(boots.empty());
+
+        const auto accepted = request("/dc-1", HTTP_METHOD_POST);
+        UNIT_ASSERT_STRING_CONTAINS(accepted, "HTTP/1.1 200 ");
+        UNIT_ASSERT_STRING_CONTAINS(accepted, R"({"status":"ACCEPTED"})");
+        runtime.WaitFor("tablet restart after accepted rebalance", [&] { return !boots.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(boots.front()->Get()->Record.GetInfo().GetTabletID(), tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxRestartTablet"), 1);
+        boots.Stop().Unblock();
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+    }
+
     Y_UNIT_TEST(TestHiveBalancer) {
         static const int NUM_NODES = 3;
         static const int NUM_TABLETS = NUM_NODES * 3;
@@ -12134,6 +12180,115 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         runtime.WaitFor("partial pool reassign", [&] { return !blocked.empty(); });
         UNIT_ASSERT(blocked.front()->Get()->Record.GetAsync());
         blocked.Stop().Unblock();
+    }
+
+    Y_UNIT_TEST(TestReassignTabletsWithExternalBoot) {
+        TTestBasicRuntime runtime(2, false);
+        Setup(runtime, true, 3);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto bootOwner = runtime.AllocateEdgeActor(1);
+        const auto boot = [&](ui64 tabletId) {
+            runtime.SendToPipe(hiveTablet, bootOwner, new TEvHive::TEvInitiateTabletExternalBoot(tabletId),
+                1, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEventRethrow<TEvLocal::TEvBootTablet>(bootOwner)->Get()->Record;
+        };
+
+        THashMap<ui64, NKikimrLocal::TEvBootTablet> initialBoots;
+        for (ui64 i = 0; i < 2; ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i, TTabletTypes::BlockStorePartition2,
+                TVector<TChannelBind>{GetChannelBind("def2"), GetChannelBind("def2"), GetChannelBind("def1")});
+            create->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+            const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+            SendLockTabletExecution(runtime, hiveTablet, tabletId, 1, NKikimrProto::OK, bootOwner);
+            initialBoots.emplace(tabletId, boot(tabletId));
+        }
+
+        // External owner (for example, NBS) owns these external boots, so Local does not report their startup to Hive.
+        ui32 bootRequests = 0;
+        auto bootObserver = runtime.AddObserver<TEvLocal::TEvBootTablet>([&](auto& ev) {
+            if (initialBoots.contains(ev->Get()->Record.GetInfo().GetTabletID())) {
+                ++bootRequests;
+            }
+        });
+        const auto hiveActor = ResolveTablet(runtime, hiveTablet);
+        TBlockEvents<TEvTabletBase::TEvBlockBlobStorageResult> blocked(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == hiveActor && initialBoots.contains(ev->Get()->TabletId);
+        });
+        auto request = std::make_unique<NHive::TEvReassignTablets::TEvCreateRequest>();
+        request->Record.SetStoragePool("def1");
+        request->Record.SetMaxInFlight(1);
+        runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+        const auto job = runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCreateResponse>(sender)->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(job.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(job.GetSelectedTablets(), initialBoots.size());
+
+        const auto get = [&] {
+            auto request = std::make_unique<NHive::TEvReassignTablets::TEvGetRequest>();
+            request->Record.SetReassignId(job.GetReassignId());
+            request->Record.SetHiveGeneration(job.GetHiveGeneration());
+            runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvGetResponse>(sender)->Get()->Record;
+        };
+
+        THashSet<ui64> reassigned;
+        for (ui32 i = 0; i < initialBoots.size(); ++i) {
+            runtime.WaitFor("external tablet storage block", [&] { return !blocked.empty(); }, TDuration::Seconds(10));
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT_VALUES_EQUAL(blocked.size(), 1); // MaxInFlight also applies to external tablets.
+            const ui64 tabletId = blocked.front()->Get()->TabletId;
+            UNIT_ASSERT(reassigned.insert(tabletId).second);
+            const auto running = get();
+            UNIT_ASSERT_VALUES_EQUAL(running.GetStatus(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(!running.GetReady());
+            UNIT_ASSERT_VALUES_EQUAL(running.GetCompletedTablets(), i);
+
+            runtime.SendToPipe(hiveTablet, bootOwner, new TEvHive::TEvInitiateTabletExternalBoot(tabletId),
+                1, GetPipeConfigWithRetries());
+            const auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvBootTabletReply>(bootOwner);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrProto::TRYLATER);
+
+            blocked.Unblock(1);
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT_VALUES_EQUAL(GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender).GetState(),
+                static_cast<ui32>(NHive::ETabletState::ReadyToWork));
+            // For external tablets we receive restart notifications earlier (when their storage is successfully blocked).
+            // This is not an actual restart, but it's the best we can do for external tablets.
+            UNIT_ASSERT_VALUES_EQUAL(get().GetCompletedTablets(), i + 1);
+        }
+
+        const auto completed = get();
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(completed.GetReady());
+        UNIT_ASSERT(!completed.GetCancelled());
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetCompletedTablets(), initialBoots.size());
+        UNIT_ASSERT_VALUES_EQUAL(bootRequests, 0);
+
+        for (const auto& [tabletId, before] : initialBoots) {
+            // Externally booted tablets are expected to be booted _some time_ in the future.
+            // It's OK to boot them here while we already have restart notification.
+            const auto after = boot(tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(after.GetInfo().GetTabletID(), tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(after.GetInfo().GetTabletType(), TTabletTypes::BlockStorePartition2);
+            UNIT_ASSERT_GT(after.GetSuggestedGeneration(), before.GetSuggestedGeneration());
+            UNIT_ASSERT_VALUES_EQUAL(after.GetInfo().ChannelsSize(), 3);
+            for (ui32 channel : {0, 1}) {
+                UNIT_ASSERT_VALUES_EQUAL(after.GetInfo().GetChannels(channel).SerializeAsString(),
+                    before.GetInfo().GetChannels(channel).SerializeAsString());
+            }
+            const auto& history = after.GetInfo().GetChannels(2).GetHistory();
+            UNIT_ASSERT_VALUES_EQUAL(history.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(history[0].SerializeAsString(),
+                before.GetInfo().GetChannels(2).GetHistory(0).SerializeAsString());
+            UNIT_ASSERT_GT(history[1].GetFromGeneration(), before.GetSuggestedGeneration());
+            UNIT_ASSERT_LE(history[1].GetFromGeneration(), after.GetSuggestedGeneration());
+            const auto info = GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender);
+            UNIT_ASSERT_VALUES_EQUAL(info.GetNodeID(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(ActorIdFromProto(info.GetLockedToActor()), bootOwner);
+        }
     }
 
     Y_UNIT_TEST(TestStopReassignTablets) {

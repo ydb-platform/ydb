@@ -2,10 +2,6 @@
 
 namespace NKikimr {
 
-TModuleFactories::~TModuleFactories() {
-    if (PqCmConnections) {
-        PqCmConnections->Stop(true);
-    }
-}
+TModuleFactories::~TModuleFactories() = default;
 
 } // namespace NKikimr

@@ -57,7 +57,6 @@ using namespace NKikimrTabletBase;
 namespace NKikimr::NConfig {
 
 constexpr TStringBuf NODE_KIND_YDB = "ydb";
-constexpr TStringBuf NODE_KIND_YQ = "yq";
 constexpr const char *CONFIG_NAME = "config.yaml";
 constexpr const char *STORAGE_CONFIG_NAME = "storage.yaml";
 constexpr const char *AUTH_FILE = "auth-file";
@@ -504,7 +503,7 @@ struct TCommonAppOptions {
         opts.AddLongOption("compile-inflight-limit", "Limit on parallel programs compilation").OptionalArgument("NUM").Hidden().StoreResult(&CompileInflightLimit);
         opts.AddLongOption("udf", "Load shared library with UDF by given path").AppendTo(&UDFsPaths);
         opts.AddLongOption("udfs-dir", "Load all shared libraries with UDFs found in given directory").StoreResult(&UDFsDir);
-        opts.AddLongOption("node-kind", Sprintf("Kind of the node (affects list of services activated allowed values are {'%s', '%s'} )", NODE_KIND_YDB.data(), NODE_KIND_YQ.data()))
+        opts.AddLongOption("node-kind", "Kind of the node (only ydb is supported)")
             .RequiredArgument("NAME").StoreResult(&NodeKind);
         opts.AddLongOption("node-type", "Type of the node")
             .RequiredArgument("NAME").StoreResult(&NodeType);
@@ -626,13 +625,6 @@ struct TCommonAppOptions {
 
         if (!appConfig.HasChannelProfileConfig()) {
             throw TInitializationException("YDBE-10008") << "ChannelProfileConfig is not provided";
-        }
-
-        if (NodeKind == NODE_KIND_YQ && InterconnectPort) {
-            auto& fqConfig = *appConfig.MutableFederatedQueryConfig();
-            auto& nmConfig = *fqConfig.MutableNodesManager();
-            nmConfig.SetPort(InterconnectPort);
-            nmConfig.SetHost(env.HostName());
         }
 
          // YQ-3253: derive Connector endpoint from YDB's Interconnect Port
@@ -807,11 +799,6 @@ struct TCommonAppOptions {
         if (DataCenter) {
             appConfig.MutableMonitoringConfig()->SetDataCenter(to_lower(DataCenter.GetRef()));
             ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::MonitoringConfigItem, TConfigItemInfo::EUpdateKind::UpdateExplicitly);
-
-            if (appConfig.HasFederatedQueryConfig()) {
-                appConfig.MutableFederatedQueryConfig()->MutableNodesManager()->SetDataCenter(to_lower(DataCenter.GetRef()));
-                ConfigUpdateTracer.AddUpdate(NKikimrConsole::TConfigItem::FederatedQueryConfigItem, TConfigItemInfo::EUpdateKind::UpdateExplicitly);
-            }
         }
 
         if (TenantName) {
@@ -1060,23 +1047,18 @@ struct TCommonAppOptions {
             if (!IsStartWithSlash(TenantName.GetRef())) { // ?
                 throw TMisuseException() << "leading / in --tenant parameter is always required.";
             }
-            if (NodeId && NodeKind != NODE_KIND_YQ) {
+            if (NodeId) {
                 throw TMisuseException() << "opt '--node' compatible only with '--tenant no', opt 'node' incompatible with any other values of opt '--tenant'";
             }
         }
     }
 
     void ApplyServicesMask(NKikimr::TBasicKikimrServicesMask& out) const {
-        if (NodeKind == NODE_KIND_YDB) {
-            if (TinyMode) {
-                out.SetTinyMode();
-            }
-            // do nothing => default behaviour
-        } else if (NodeKind == NODE_KIND_YQ) {
-            out.DisableAll();
-            out.EnableYQ();
-        } else {
-            throw TMisuseException() << "wrong '--node-kind' value '" << NodeKind << "', only '" << NODE_KIND_YDB << "' or '" << NODE_KIND_YQ << "' is allowed";
+        if (NodeKind != NODE_KIND_YDB) {
+            throw TMisuseException() << "wrong '--node-kind' value '" << NodeKind << "', only '" << NODE_KIND_YDB << "' is allowed";
+        }
+        if (TinyMode) {
+            out.SetTinyMode();
         }
     }
 
@@ -1281,7 +1263,7 @@ public:
             ParseSeedNodes(CommonAppOptions);
         }
 
-        if (CommonAppOptions.IsStaticNode() && !yamlConfigs.Main && CommonAppOptions.NodeKind != NODE_KIND_YQ) {
+        if (CommonAppOptions.IsStaticNode() && !yamlConfigs.Main) {
             if (CommonAppOptions.SeedNodesFile) {
                 InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), yamlConfigs.Storage);
                 Y_ABORT_UNLESS(yamlConfigs.Main);
@@ -1359,7 +1341,6 @@ public:
         Option("pdisk-key-file", TCfg::TPDiskKeyConfigFieldTag{});
         Option("sqs-file", TCfg::TSqsConfigFieldTag{});
         Option("http-proxy-file", TCfg::THttpProxyConfigFieldTag{});
-        Option("public-http-file", TCfg::TPublicHttpConfigFieldTag{});
         Option("feature-flags-file", TCfg::TFeatureFlagsFieldTag{});
         Option("rb-file", TCfg::TResourceBrokerConfigFieldTag{});
         Option("metering-file", TCfg::TMeteringConfigFieldTag{});
@@ -1367,7 +1348,6 @@ public:
         Option("kqp-file", TCfg::TKQPConfigFieldTag{});
         Option("incrhuge-file", TCfg::TIncrHugeConfigFieldTag{});
         Option("alloc-file", TCfg::TAllocatorConfigFieldTag{});
-        Option("fq-file", TCfg::TFederatedQueryConfigFieldTag{});
         Option(nullptr, TCfg::TTracingConfigFieldTag{});
         Option(nullptr, TCfg::TFailureInjectionConfigFieldTag{});
 

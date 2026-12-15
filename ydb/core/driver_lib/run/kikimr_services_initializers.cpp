@@ -1106,23 +1106,6 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
             }
 
             if (!IsServiceInitialized(setup, MakeInterconnectListenerActorId(false)) && !IsServiceInitialized(setup, MakeInterconnectListenerActorId(true))) {
-                if (Config.HasFederatedQueryConfig() && Config.GetFederatedQueryConfig().GetEnabled()) {
-                    auto& nodesManagerConfig = Config.GetFederatedQueryConfig().GetNodesManager();
-                    if (nodesManagerConfig.GetEnabled()) {
-                        if (ActorSystemInfo) {
-                            ActorSystemInfo->InterconnectPort = nodesManagerConfig.GetPort();
-                        }
-                        icCommon->TechnicalSelfHostName = nodesManagerConfig.GetHost();
-                        auto listener = std::make_unique<TInterconnectListenerTCP>("", nodesManagerConfig.GetPort(), icCommon);
-                        if (int err = listener->Bind()) {
-                            ythrow yexception()
-                                << "Failed to set up IC listener on port " << nodesManagerConfig.GetPort()
-                                << " errno# " << err << " (" << strerror(err) << ")";
-                        }
-                        setup->LocalServices.emplace_back(MakeInterconnectListenerActorId(true), TActorSetupCmd(listener.release(),
-                            TMailboxType::ReadAsFilled, interconnectPoolId));
-                    }
-                }
             }
 
             // create load responder for interconnect

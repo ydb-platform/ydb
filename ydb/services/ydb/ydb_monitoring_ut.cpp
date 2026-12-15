@@ -32,7 +32,7 @@ Y_UNIT_TEST_SUITE(YdbMonitoring) {
   }
 
      Y_UNIT_TEST(SelfCheckWithNodesDying) {
-        TKikimrWithGrpcAndRootSchema server({}, {}, {}, false, nullptr, nullptr, 1, 3);
+        TKikimrWithGrpcAndRootSchema server({}, {}, {}, nullptr, nullptr, 1, 3);
         ui16 grpc = server.GetPort();
         TString location = TStringBuilder() << "localhost:" << grpc;
         auto connection = NYdb::TDriver(

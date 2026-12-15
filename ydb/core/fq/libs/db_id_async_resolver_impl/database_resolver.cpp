@@ -15,6 +15,7 @@
 #include <library/cpp/json/json_reader.h>
 #include <util/string/split.h>
 #include <yql/essentials/utils/url_builder.h>
+#include <yql/essentials/utils/yql_panic.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FQ_DATABASE_RESOLVER
 

@@ -21,7 +21,7 @@ namespace {
     class TTableSplitTestServer : public TKikimrWithGrpcAndRootSchema {
     public:
         explicit TTableSplitTestServer(NKikimrConfig::TAppConfig appConfig = {})
-            : TKikimrWithGrpcAndRootSchema(std::move(appConfig), {}, {}, false, nullptr,
+            : TKikimrWithGrpcAndRootSchema(std::move(appConfig), {}, {}, nullptr,
                 [](NKikimr::Tests::TServerSettings& settings) {
                     settings.SetLoggerInitializer([](NKikimr::TTestActorRuntime& runtime) {
                         runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_DEBUG);

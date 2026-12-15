@@ -11,7 +11,6 @@ GRPC()
 SRCS(
     options.proto
     common.proto
-    yq.proto
 )
 
 USE_COMMON_GOOGLE_APIS(

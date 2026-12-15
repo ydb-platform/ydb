@@ -14,7 +14,6 @@ PEERDIR(
     ydb/public/api/protos
     ydb/public/api/grpc
     ydb/tests/tools/datastreams_helpers
-    ydb/tests/tools/fq_runner
 )
 
 DEPENDS(
@@ -27,7 +26,6 @@ PY_SRCS(
 )
 
 TEST_SRCS(
-    test_2_selects_limit.py
     test_3_selects.py
     test_bad_syntax.py
     test_big_state.py
@@ -45,7 +43,6 @@ TEST_SRCS(
     test_restart_query.py
     test_row_dispatcher.py
     test_select_1.py
-    test_select_limit_db_id.py
     test_select_limit.py
     test_select_timings.py
     test_stop.py

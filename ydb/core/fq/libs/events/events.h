@@ -1,121 +1,17 @@
 #pragma once
 #include "event_ids.h"
 
-#include <ydb/core/fq/libs/graph_params/proto/graph_params.pb.h>
-#include <ydb/core/fq/libs/protos/fq_private.pb.h>
-
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/yql/providers/common/db_id_async_resolver/db_async_resolver.h>
 #include <ydb/library/yql/providers/common/db_id_async_resolver/mdb_endpoint_generator.h>
-#include <ydb/library/yql/providers/dq/provider/yql_dq_gateway.h>
-#include <ydb/public/api/protos/ydb_status_codes.pb.h>
-#include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 
-#include <library/cpp/threading/future/future.h>
 #include <util/digest/multi.h>
-#include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
 namespace NFq {
 
-struct TQueryResult {
-    TVector<Ydb::ResultSet> Sets;
-    TInstant ExpirationDeadline;
-    TMaybe<TString> StatsYson;
-};
-
 struct TEvents {
-    // Events.
-    struct TEvAnalyticsBase {
-        TString AuthToken;
-        TString UserId;
-        bool HasPerm = false;
-    };
-
-    struct TEvPingTaskRequest: NActors::TEventLocal<TEvPingTaskRequest, TEventIds::EvPingTaskRequest>, TEvAnalyticsBase {
-        Fq::Private::PingTaskRequest Record;
-        TString User;
-    };
-
-    struct TEvPingTaskResponse: NActors::TEventLocal<TEvPingTaskResponse, TEventIds::EvPingTaskResponse> {
-        Ydb::StatusIds::StatusCode Status;
-        NYql::TIssues Issues;
-        TMaybe<Fq::Private::PingTaskResult> Record;
-    };
-
-    struct TEvGetTaskRequest: NActors::TEventLocal<TEvGetTaskRequest, TEventIds::EvGetTaskRequest>, TEvAnalyticsBase {
-        Fq::Private::GetTaskRequest Record;
-        TString User;
-    };
-
-    struct TEvGetTaskResponse: NActors::TEventLocal<TEvGetTaskResponse, TEventIds::EvGetTaskResponse> {
-        Ydb::StatusIds::StatusCode Status;
-        NYql::TIssues Issues;
-        TMaybe<Fq::Private::GetTaskResult> Record;
-    };
-
-    struct TEvWriteTaskResultRequest: NActors::TEventLocal<TEvWriteTaskResultRequest, TEventIds::EvWriteTaskResultRequest>, TEvAnalyticsBase {
-        Fq::Private::WriteTaskResultRequest Record;
-        TString User;
-    };
-
-    struct TEvWriteTaskResultResponse: NActors::TEventLocal<TEvWriteTaskResultResponse, TEventIds::EvWriteTaskResultResponse> {
-        Ydb::StatusIds::StatusCode Status;
-        NYql::TIssues Issues;
-        TMaybe<Fq::Private::WriteTaskResultResult> Record;
-    };
-
-    struct TEvNodesHealthCheckRequest: NActors::TEventLocal<TEvNodesHealthCheckRequest, TEventIds::EvNodesHealthCheckRequest> {
-        Fq::Private::NodesHealthCheckRequest Record;
-        TString User;
-    };
-
-    struct TEvNodesHealthCheckResponse: NActors::TEventLocal<TEvNodesHealthCheckResponse, TEventIds::EvNodesHealthCheckResponse> {
-        Ydb::StatusIds::StatusCode Status;
-        NYql::TIssues Issues;
-        TMaybe<Fq::Private::NodesHealthCheckResult> Record;
-    };
-
-    struct TEvCreateRateLimiterResourceRequest
-        : NActors::TEventLocal<TEvCreateRateLimiterResourceRequest, TEventIds::EvCreateRateLimiterResourceRequest>,
-          TEvAnalyticsBase {
-        Fq::Private::CreateRateLimiterResourceRequest Record;
-        TString User;
-    };
-
-    struct TEvCreateRateLimiterResourceResponse
-        : NActors::TEventLocal<TEvCreateRateLimiterResourceResponse, TEventIds::EvCreateRateLimiterResourceResponse> {
-        Ydb::StatusIds::StatusCode Status;
-        NYql::TIssues Issues;
-        TMaybe<Fq::Private::CreateRateLimiterResourceResult> Record;
-    };
-
-    struct TEvDeleteRateLimiterResourceRequest
-        : NActors::TEventLocal<TEvDeleteRateLimiterResourceRequest, TEventIds::EvDeleteRateLimiterResourceRequest>,
-          TEvAnalyticsBase {
-        Fq::Private::DeleteRateLimiterResourceRequest Record;
-        TString User;
-    };
-
-    struct TEvDeleteRateLimiterResourceResponse
-        : NActors::TEventLocal<TEvDeleteRateLimiterResourceResponse, TEventIds::EvDeleteRateLimiterResourceResponse> {
-        Ydb::StatusIds::StatusCode Status;
-        NYql::TIssues Issues;
-        TMaybe<Fq::Private::DeleteRateLimiterResourceResult> Record;
-    };
-
-    struct TEvAsyncContinue: NActors::TEventLocal<TEvAsyncContinue, TEventIds::EvAsyncContinue> {
-        using TFutureStatus = NThreading::TFuture<NYql::IGraphTransformer::TStatus>;
-
-        const TFutureStatus Future;
-
-        explicit TEvAsyncContinue(const TFutureStatus& future)
-            : Future(future)
-        {
-        }
-    };
-
     struct TEvEndpointResponse: NActors::TEventLocal<TEvEndpointResponse, TEventIds::EvEndpointResponse> {
         NYql::TDatabaseResolverResponse DbResolverResponse;
 
@@ -141,74 +37,6 @@ struct TEvents {
             , MdbEndpointGenerator(mdbEndpointGenerator)
         {
         }
-    };
-
-    struct TEvDataStreamsReadRulesCreationResult
-        : NActors::TEventLocal<TEvDataStreamsReadRulesCreationResult, TEventIds::EvDataStreamsReadRulesCreationResult> {
-        explicit TEvDataStreamsReadRulesCreationResult(NYql::TIssues issues)
-            : Issues(std::move(issues))
-        {
-        }
-
-        NYql::TIssues Issues;
-        NYql::TIssues TransientIssues;
-    };
-
-    struct TEvDataStreamsReadRulesDeletionResult
-        : NActors::TEventLocal<TEvDataStreamsReadRulesDeletionResult, TEventIds::EvDataStreamsReadRulesDeletionResult> {
-        explicit TEvDataStreamsReadRulesDeletionResult(NYql::TIssues transientIssues)
-            : TransientIssues(std::move(transientIssues))
-        {
-        }
-
-        NYql::TIssues TransientIssues;
-    };
-
-    struct TEvQueryActionResult: NActors::TEventLocal<TEvQueryActionResult, TEventIds::EvQueryActionResult> {
-        explicit TEvQueryActionResult(FederatedQuery::QueryAction action)
-            : Action(action)
-        {
-        }
-
-        FederatedQuery::QueryAction Action;
-    };
-
-    struct TEvForwardPingRequest: NActors::TEventLocal<TEvForwardPingRequest, TEventIds::EvForwardPingRequest> {
-        explicit TEvForwardPingRequest(const Fq::Private::PingTaskRequest& request, bool final = false)
-            : Request(request)
-            , Final(final)
-        {
-        }
-
-        Fq::Private::PingTaskRequest Request;
-        bool Final;   // Is this the last ping request.
-    };
-
-    struct TEvForwardPingResponse: NActors::TEventLocal<TEvForwardPingResponse, TEventIds::EvForwardPingResponse> {
-        TEvForwardPingResponse(bool success, FederatedQuery::QueryAction action)
-            : Success(success)
-            , Action(action)
-        {
-        }
-
-        bool Success;
-        FederatedQuery::QueryAction Action;
-    };
-
-    struct TEvGraphParams: public NActors::TEventLocal<TEvGraphParams, TEventIds::EvGraphParams> {
-        explicit TEvGraphParams(const NProto::TGraphParams& params)
-            : GraphParams(params)
-        {
-        }
-
-        explicit TEvGraphParams(NProto::TGraphParams&& params)
-            : GraphParams(std::move(params))
-        {
-        }
-
-        NProto::TGraphParams GraphParams;
-        bool IsEvaluation = false;
-        NThreading::TPromise<NYql::IDqGateway::TResult> Result;
     };
 
     struct TEvSchemaCreated: public NActors::TEventLocal<TEvSchemaCreated, TEventIds::EvSchemaCreated> {
@@ -238,15 +66,6 @@ struct TEvents {
         NYdb::TStatus Result;
     };
 
-    struct TEvCallback: public NActors::TEventLocal<TEvCallback, TEventIds::EvCallback> {
-        explicit TEvCallback(std::function<void()> callback)
-            : Callback(callback)
-        {
-        }
-
-        std::function<void()> Callback;
-    };
-
     struct TEvEffectApplicationResult: public NActors::TEventLocal<TEvEffectApplicationResult, TEventIds::EvEffectApplicationResult> {
         explicit TEvEffectApplicationResult(const NYql::TIssues& issues, bool fataError = false)
             : Issues(issues)
@@ -258,8 +77,6 @@ struct TEvents {
         const bool FatalError;
     };
 };
-
-NActors::TActorId MakeYqPrivateProxyId();
 
 }   // namespace NFq
 

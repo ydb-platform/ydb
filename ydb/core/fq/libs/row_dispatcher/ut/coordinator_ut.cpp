@@ -1,5 +1,3 @@
-#include <ydb/core/fq/libs/actors/nodes_manager.h>
-#include <ydb/core/fq/libs/actors/nodes_manager_events.h>
 #include <ydb/core/fq/libs/events/events.h>
 #include <ydb/core/fq/libs/row_dispatcher/coordinator.h>
 #include <ydb/core/fq/libs/row_dispatcher/events/data_plane.h>
@@ -43,8 +41,8 @@ public:
         database.SetDatabase("YDB_DATABASE");
         database.SetToken("");
         config.SetRebalancingTimeoutSec(1);
-        Coordinator = Runtime.Register(
-            NewCoordinator(LocalRowDispatcherId, config, "Tenant", MakeIntrusive<NMonitoring::TDynamicCounters>(), {}).release());
+        Coordinator =
+            Runtime.Register(NewCoordinator(LocalRowDispatcherId, config, "Tenant", MakeIntrusive<NMonitoring::TDynamicCounters>()).release());
 
         Runtime.EnableScheduleForActor(Coordinator);
 

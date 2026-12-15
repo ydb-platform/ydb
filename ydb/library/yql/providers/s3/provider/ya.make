@@ -34,6 +34,7 @@ PEERDIR(
     yql/essentials/core/dq_integration
     yql/essentials/minikql/comp_nodes
     yql/essentials/providers/common/config
+    yql/essentials/providers/common/config/transformer
     yql/essentials/providers/common/dq
     ydb/library/yql/providers/common/http_gateway
     yql/essentials/providers/common/mkql

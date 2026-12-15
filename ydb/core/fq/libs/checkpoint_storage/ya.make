@@ -17,7 +17,6 @@ PEERDIR(
     ydb/core/fq/libs/checkpointing
     ydb/core/fq/libs/checkpointing_common
     ydb/core/fq/libs/config/protos
-    ydb/core/fq/libs/control_plane_storage
     ydb/core/fq/libs/shared_resources
     ydb/core/fq/libs/ydb
     ydb/library/actors/core

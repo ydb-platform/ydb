@@ -47,9 +47,6 @@ PEERDIR(
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/formats
-    ydb/core/fq/libs/init
-    ydb/core/fq/libs/mock
-    ydb/core/fq/libs/shared_resources
     ydb/core/grpc_services
     ydb/core/health_check
     ydb/core/http_proxy
@@ -124,7 +121,6 @@ PEERDIR(
     ydb/services/cms
     ydb/services/datastreams
     ydb/services/discovery
-    ydb/services/fq
     ydb/services/kesus
     ydb/services/metadata/ds_table
     ydb/services/monitoring

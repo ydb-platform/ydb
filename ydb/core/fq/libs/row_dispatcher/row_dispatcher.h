@@ -25,6 +25,6 @@ std::unique_ptr<NActors::IActor> NewRowDispatcher(const TRowDispatcherSettings& 
     const TString& tenant, const NFq::NRowDispatcher::IActorFactory::TPtr& actorFactory,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, const ::NMonitoring::TDynamicCounterPtr& counters,
     const ::NMonitoring::TDynamicCounterPtr& countersRoot, const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver,
-    NActors::TMon* monitoring = nullptr, NActors::TActorId nodesManagerId = {}, bool enableStreamingQueriesCounters = false);
+    NActors::TMon* monitoring = nullptr, bool enableStreamingQueriesCounters = false);
 
 }   // namespace NFq

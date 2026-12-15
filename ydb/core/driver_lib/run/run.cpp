@@ -4,8 +4,6 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
-#include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
-#include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
@@ -974,10 +972,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         names["analytics"] = &hasAnalytics;
         TServiceCfg hasDataStreams = false;
         names["datastreams"] = &hasDataStreams;
-        TServiceCfg hasYandexQuery = false;
-        names["yq"] = &hasYandexQuery;
-        TServiceCfg hasYandexQueryPrivate = false;
-        names["yq_private"] = &hasYandexQueryPrivate;
         TServiceCfg hasLogStore = false;
         names["logstore"] = &hasLogStore;
         TServiceCfg hasAuth = services.empty();
@@ -1274,22 +1268,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         if (hasDataStreams) {
             server.AddService(new NGRpcService::TGRpcDataStreamsService(ActorSystem.Get(), Counters,
                 grpcRequestProxies[0], hasDataStreams.IsRlAllowed()));
-        }
-
-        if (hasYandexQuery || hasYandexQueryPrivate) {
-            Y_ENSURE(ModuleFactories && ModuleFactories->FederatedQueryGrpcServicesFactory,
-                "Federated Query gRPC services are not configured");
-            const TFederatedQueryGrpcConfig fqConfig{
-                .Public = hasYandexQuery,
-                .Private = hasYandexQueryPrivate,
-                .Table = hasTableService,
-                .Scheme = hasSchemeService,
-            };
-            for (const auto& service : ModuleFactories->FederatedQueryGrpcServicesFactory->CreateGrpcServices(
-                fqConfig, ActorSystem.Get(), Counters, grpcRequestProxies[0]))
-            {
-                server.AddService(service);
-            }
         }
 
         if (hasQueryService) {
@@ -1669,11 +1647,6 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
     }
     AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
-    // TODO: Remove this backward-compatible initialization once all applications
-    // explicitly configure their Federated Query gRPC services factory.
-    if (!ModuleFactories->FederatedQueryGrpcServicesFactory) {
-        ModuleFactories->FederatedQueryGrpcServicesFactory.reset(CreateFederatedQueryGrpcServicesFactory());
-    }
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
     AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;
@@ -2326,7 +2299,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     sil->AddServiceInitializer(new TMemoryControllerInitializer(runConfig, ProcessMemoryInfoProvider));
 
-    if (serviceMask.EnableKqp || serviceMask.EnableYandexQuery) {
+    if (serviceMask.EnableKqp) {
         sil->AddServiceInitializer(new TYqlLogsInitializer(runConfig));
     }
 
@@ -2335,16 +2308,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         : TVector<TServiceInitializersFactory>{};
     // TODO: Remove the compatibility defaults after all server entry points supply their initializers.
     if (initializerFactories.empty()) {
-        TFederatedQueryDependencies fqDependencies;
-        if (ModuleFactories) {
-            fqDependencies.PqCmConnections = ModuleFactories->PqCmConnections;
-            fqDependencies.FolderServiceFactory = ModuleFactories->FolderServiceFactory;
-            fqDependencies.AdditionalComputationNodeFactories = ModuleFactories->AdditionalComputationNodeFactories;
-        }
-        initializerFactories = {
-            CreateWorkloadManagerServiceInitializer,
-            CreateFederatedQueryServiceInitializerFactory(std::move(fqDependencies)),
-        };
+        initializerFactories = {CreateWorkloadManagerServiceInitializer};
     }
 
     const TServiceInitializerContext context{

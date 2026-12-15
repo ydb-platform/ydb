@@ -1,6 +1,5 @@
 #include "coordinator.h"
 
-#include <ydb/core/fq/libs/actors/nodes_manager_events.h>
 #include <ydb/core/fq/libs/events/events.h>
 #include <ydb/core/fq/libs/row_dispatcher/events/data_plane.h>
 #include <ydb/core/fq/libs/ydb/schema.h>
@@ -15,6 +14,7 @@
 #include <ydb/library/actors/protos/actors.pb.h>
 #include <ydb/public/sdk/cpp/adapters/issue/issue.h>
 
+#include <util/string/join.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
@@ -70,7 +70,7 @@ struct TEvPrivate {
 class TActorCoordinator: public TActorBootstrapped<TActorCoordinator> {
     static constexpr ui64 PrintStatePeriodSec = 300;
     static constexpr ui64 PrintStateToLogSplitSize = 64000;
-    static constexpr TDuration NodesManagerRetryPeriod = TDuration::Seconds(10);
+    static constexpr TDuration NodeLookupRetryPeriod = TDuration::Seconds(10);
 
     struct TTopicKey {
         TString Endpoint;
@@ -213,7 +213,6 @@ class TActorCoordinator: public TActorBootstrapped<TActorCoordinator> {
     TCoordinatorMetrics Metrics;
     THashSet<TActorId> InterconnectSessions;
     ui64 NodesCount = 0;
-    NActors::TActorId NodesManagerId;
     bool RebalancingScheduled = false;
     ENodeState State = ENodeState::Initializing;
     TDuration RebalancingTimeout;
@@ -221,7 +220,7 @@ class TActorCoordinator: public TActorBootstrapped<TActorCoordinator> {
 
 public:
     TActorCoordinator(NActors::TActorId localRowDispatcherId, const TRowDispatcherSettings::TCoordinatorSettings& config, const TString& tenant,
-        const ::NMonitoring::TDynamicCounterPtr& counters, NActors::TActorId nodesManagerId);
+        const ::NMonitoring::TDynamicCounterPtr& counters);
 
     void Bootstrap();
     void PassAway() override;
@@ -239,7 +238,6 @@ public:
     void Handle(TEvPrivate::TEvRebalancing::TPtr&);
     void Handle(TEvPrivate::TEvStartingTimeout::TPtr&);
     void Handle(NKikimr::TEvTenantNodeEnumerator::TEvLookupResult::TPtr&);
-    void Handle(NFq::TEvNodesManager::TEvGetNodesResponse::TPtr&);
 
     STRICT_STFUNC(
         StateFunc, {
@@ -255,7 +253,6 @@ public:
         hFunc(TEvPrivate::TEvRebalancing, Handle);
         hFunc(TEvPrivate::TEvStartingTimeout, Handle);
         hFunc(NKikimr::TEvTenantNodeEnumerator::TEvLookupResult, Handle);
-        hFunc(NFq::TEvNodesManager::TEvGetNodesResponse, Handle);
     })
 
 private:
@@ -275,13 +272,12 @@ private:
 };
 
 TActorCoordinator::TActorCoordinator(NActors::TActorId localRowDispatcherId, const TRowDispatcherSettings::TCoordinatorSettings& config,
-    const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters, NActors::TActorId nodesManagerId)
+    const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters)
     : Config(config)
     , LocalRowDispatcherId(localRowDispatcherId)
     , LogPrefix("Coordinator: ")
     , Tenant(tenant)
     , Metrics(counters)
-    , NodesManagerId(nodesManagerId)
     , RebalancingTimeout(GetCoordinatorRebalancingTimeout(Config))
 {
     UpdateKnownRowDispatchers(localRowDispatcherId, true);
@@ -298,7 +294,6 @@ void TActorCoordinator::Bootstrap() {
     YDB_LOG_DEBUG("Successfully bootstrapped coordinator",
         {"logPrefix", LogPrefix},
         {"selfId", SelfId()},
-        {"nodesManagerId", NodesManagerId},
         {"rebalancingTimeout", RebalancingTimeout});
     auto nodeGroup = Metrics.Counters->GetSubgroup("node", ToString(SelfId().NodeId()));
     Metrics.IsActive = nodeGroup->GetCounter("IsActive");
@@ -458,15 +453,6 @@ void TActorCoordinator::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
     YDB_LOG_DEBUG("TEvUndelivered",
         {"logPrefix", LogPrefix},
         {"ev", ev->Get()->ToString()});
-
-    if (ev->Sender == NodesManagerId) {
-        YDB_LOG_INFO("TEvUndelivered, from nodes manager",
-            {"logPrefix", LogPrefix},
-            {"reason", ev->Get()->Reason});
-        NActors::TActivationContext::Schedule(NodesManagerRetryPeriod,
-            new IEventHandle(NodesManagerId, SelfId(), new NFq::TEvNodesManager::TEvGetNodesRequest(), IEventHandle::FlagTrackDelivery));
-        return;
-    }
 
     for (auto& [actorId, info] : RowDispatchers) {
         if (ev->Sender != actorId) {
@@ -659,15 +645,9 @@ void TActorCoordinator::Handle(NKikimr::TEvTenantNodeEnumerator::TEvLookupResult
 }
 
 void TActorCoordinator::Handle(TEvPrivate::TEvListNodes::TPtr&) {
-    if (NodesManagerId) {
-        YDB_LOG_DEBUG("Send TEvGetNodesRequest to NodesManager",
-            {"logPrefix", LogPrefix});
-        Send(NodesManagerId, new NFq::TEvNodesManager::TEvGetNodesRequest(), IEventHandle::FlagTrackDelivery);
-    } else {
-        YDB_LOG_DEBUG("Send NodeEnumerationLookup request",
-            {"logPrefix", LogPrefix});
-        Register(NKikimr::CreateTenantNodeEnumerationLookup(SelfId(), Tenant));
-    }
+    YDB_LOG_DEBUG("Send NodeEnumerationLookup request",
+        {"logPrefix", LogPrefix});
+    Register(NKikimr::CreateTenantNodeEnumerationLookup(SelfId(), Tenant));
 }
 
 void TActorCoordinator::Handle(TEvPrivate::TEvRebalancing::TPtr&) {
@@ -764,19 +744,7 @@ void TActorCoordinator::SendError(TActorId readActorId, const TCoordinatorReques
 }
 
 void TActorCoordinator::ScheduleNodeInfoRequest() const {
-    Schedule(NodesManagerRetryPeriod, new TEvPrivate::TEvListNodes());
-}
-
-void TActorCoordinator::Handle(NFq::TEvNodesManager::TEvGetNodesResponse::TPtr& ev) {
-    NodesCount = ev->Get()->NodeIds.size();
-    YDB_LOG_INFO("Updated node info",
-        {"logPrefix", LogPrefix},
-        {"nodesCount", NodesCount});
-    UpdateGlobalState();
-    if (!NodesCount) {
-        ScheduleNodeInfoRequest();
-    }
-    UpdatePendingReadActors();
+    Schedule(NodeLookupRetryPeriod, new TEvPrivate::TEvListNodes());
 }
 
 void TActorCoordinator::UpdateGlobalState() {
@@ -804,9 +772,9 @@ TDuration GetCoordinatorRebalancingTimeout(const TRowDispatcherSettings::TCoordi
 }
 
 std::unique_ptr<NActors::IActor> NewCoordinator(NActors::TActorId rowDispatcherId, const TRowDispatcherSettings::TCoordinatorSettings& config,
-    const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters, NActors::TActorId nodesManagerId)
+    const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters)
 {
-    return std::unique_ptr<NActors::IActor>(new TActorCoordinator(rowDispatcherId, config, tenant, counters, nodesManagerId));
+    return std::unique_ptr<NActors::IActor>(new TActorCoordinator(rowDispatcherId, config, tenant, counters));
 }
 
 }   // namespace NFq

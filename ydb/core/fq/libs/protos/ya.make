@@ -9,7 +9,6 @@ PEERDIR(
 
 SRCS(
     dq_effects.proto
-    fq_private.proto
 )
 
 EXCLUDE_TAGS(GO_PROTO)

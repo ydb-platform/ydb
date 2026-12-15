@@ -2,7 +2,6 @@
 
 #include <ydb/core/external_sources/iceberg_fields.h>
 #include <ydb/core/fq/libs/common/util.h>
-#include <ydb/core/fq/libs/result_formatter/result_formatter.h>
 
 #include <contrib/libs/fmt/include/fmt/format.h>
 #include <util/string/builder.h>

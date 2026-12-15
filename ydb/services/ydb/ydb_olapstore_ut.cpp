@@ -484,7 +484,7 @@ Y_UNIT_TEST_SUITE(YdbOlapStore) {
 
     template<bool NotNull>
     void TestQuery(const TString& query, const TString& sharding) {
-        TKikimrWithGrpcAndRootSchema server(GetAppConfig(), {}, {}, false, nullptr);
+        TKikimrWithGrpcAndRootSchema server(GetAppConfig());
 
         auto connection = ConnectToServer(server);
 

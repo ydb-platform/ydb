@@ -24,14 +24,10 @@
 #include <ydb/core/engine/mkql_engine_flat.h>
 #include <ydb/core/formats/clickhouse_block.h>
 #include <ydb/core/fq/libs/checkpoint_storage/storage_service.h>
-#include <ydb/core/fq/libs/control_plane_proxy/control_plane_proxy.h>
-#include <ydb/core/fq/libs/control_plane_storage/control_plane_storage.h>
 #include <ydb/core/fq/libs/db_id_async_resolver_impl/database_resolver.h>
 #include <ydb/core/fq/libs/db_id_async_resolver_impl/db_async_resolver_impl.h>
 #include <ydb/core/fq/libs/db_id_async_resolver_impl/http_proxy.h>
 #include <ydb/core/fq/libs/db_id_async_resolver_impl/mdb_endpoint_generator.h>
-#include <ydb/core/fq/libs/init/init.h>
-#include <ydb/core/fq/libs/mock/yql_mock.h>
 #include <ydb/core/grpc_services/db_metadata_cache.h>
 #include <ydb/core/grpc_services/grpc_mon.h>
 #include <ydb/core/grpc_services/grpc_request_proxy.h>
@@ -86,8 +82,6 @@
 #include <ydb/core/persqueue/deferred_publish/registry_actor.h>
 #include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
 #include <ydb/library/security/ydb_credentials_provider_factory.h>
-#include <ydb/core/fq/libs/init/init.h>
-#include <ydb/core/fq/libs/mock/yql_mock.h>
 #include <ydb/services/metadata/ds_table/service.h>
 #include <ydb/services/metadata/service.h>
 #include <ydb/core/tx/conveyor/service/service.h>
@@ -127,8 +121,6 @@
 #include <ydb/services/datastreams/grpc_service.h>
 #include <ydb/services/deprecated/persqueue_v0/persqueue.h>
 #include <ydb/services/discovery/grpc_service.h>
-#include <ydb/services/fq/grpc_service.h>
-#include <ydb/services/fq/private_grpc.h>
 #include <ydb/services/kesus/grpc_service.h>
 #include <ydb/services/metadata/ds_table/service.h>
 #include <ydb/services/metadata/service.h>
@@ -854,10 +846,6 @@ namespace Tests {
         grpcServer->AddService(new NGRpcService::TGRpcMonitoringService(system, counters, grpcRequestProxies[0], true));
         grpcServer->AddService(new NGRpcService::TGRpcYdbQueryService(system, counters, grpcRequestProxies, true, 1));
         grpcServer->AddService(new NGRpcService::TGRpcYdbTabletService(system, counters, grpcRequestProxies, true, 1));
-        if (Settings->EnableYq || Settings->EnableYqGrpc) {
-            grpcServer->AddService(new NGRpcService::TGRpcFederatedQueryService(system, counters, grpcRequestProxies[0]));
-            grpcServer->AddService(new NGRpcService::TGRpcFqPrivateTaskService(system, counters, grpcRequestProxies[0]));
-        }
         if (const auto& factory = Settings->GrpcServiceFactory) {
             // All services enabled by default for ut
             static const std::unordered_set<TString> dummy;
@@ -1766,123 +1754,6 @@ namespace Tests {
             }
         }
 
-        if (Settings->EnableYq) {
-            NFq::NConfig::TConfig protoConfig;
-            protoConfig.SetEnabled(true);
-
-            protoConfig.MutableQuotasManager()->SetEnabled(true);
-            protoConfig.MutableRateLimiter()->SetEnabled(false);
-            protoConfig.MutableRateLimiter()->SetControlPlaneEnabled(true); // Will answer on creation requests and give empty kesus name
-            protoConfig.MutableRateLimiter()->SetDataPlaneEnabled(true);
-
-            protoConfig.MutableCommon()->SetIdsPrefix("id");
-
-            TString endpoint = TStringBuilder() << "localhost:" << Settings->GrpcPort;
-            TString prefix = "Root/yq";
-            auto port = Runtime->GetPortManager().GetPort();
-            TString ydbMvpEndpoint = TStringBuilder()
-                << "http://localhost:"
-                << port
-                << "/yql-mock/abc";
-
-            {
-                auto& controlPlaneProxyConfig = *protoConfig.MutableControlPlaneProxy();
-                controlPlaneProxyConfig.SetEnabled(true);
-            }
-
-            {
-                auto& testConnectionConfig = *protoConfig.MutableTestConnection();
-                testConnectionConfig.SetEnabled(true);
-            }
-
-            {
-                auto& controlPlaneStorageConfig = *protoConfig.MutableControlPlaneStorage();
-                controlPlaneStorageConfig.SetEnabled(true);
-                controlPlaneStorageConfig.SetUseInMemory(Settings->AppConfig->GetFederatedQueryConfig().GetControlPlaneStorage().GetUseInMemory());
-                auto& storage = *controlPlaneStorageConfig.MutableStorage();
-                storage.SetEndpoint(endpoint);
-                storage.SetTablePrefix(prefix);
-
-                controlPlaneStorageConfig.AddAvailableBinding("DATA_STREAMS");
-                controlPlaneStorageConfig.AddAvailableBinding("OBJECT_STORAGE");
-
-                controlPlaneStorageConfig.AddAvailableConnection("YDB_DATABASE");
-                controlPlaneStorageConfig.AddAvailableConnection("CLICKHOUSE_CLUSTER");
-                controlPlaneStorageConfig.AddAvailableConnection("DATA_STREAMS");
-                controlPlaneStorageConfig.AddAvailableConnection("OBJECT_STORAGE");
-                controlPlaneStorageConfig.AddAvailableConnection("MONITORING");
-            }
-
-            {
-                auto& commonConfig = *protoConfig.MutableCommon();
-                commonConfig.SetYdbMvpCloudEndpoint(ydbMvpEndpoint);
-                commonConfig.SetIdsPrefix("ut");
-            }
-
-            {
-                auto& privateApiConfig = *protoConfig.MutablePrivateApi();
-                privateApiConfig.SetEnabled(true);
-                privateApiConfig.SetTaskServiceEndpoint(endpoint);
-                privateApiConfig.SetTaskServiceDatabase("/Root");
-            }
-
-            {
-                auto& tokenAccessorConfig = *protoConfig.MutableTokenAccessor();
-                tokenAccessorConfig.SetEnabled(true);
-            }
-
-            {
-                auto& dbPoolConfig = *protoConfig.MutableDbPool();
-                dbPoolConfig.SetEnabled(true);
-                auto& storage = *dbPoolConfig.MutableStorage();
-                storage.SetEndpoint(endpoint);
-                storage.SetTablePrefix(prefix);
-            }
-
-            {
-                auto& resourceManagerConfig = *protoConfig.MutableResourceManager();
-                resourceManagerConfig.SetEnabled(true);
-            }
-
-            {
-                auto& privateProxyConfig = *protoConfig.MutablePrivateProxy();
-                privateProxyConfig.SetEnabled(true);
-            }
-
-            {
-                auto& nodesManagerConfig = *protoConfig.MutableNodesManager();
-                nodesManagerConfig.SetEnabled(true);
-            }
-
-            {
-                auto& pendingFetcherConfig = *protoConfig.MutablePendingFetcher();
-                pendingFetcherConfig.SetEnabled(true);
-            }
-
-            auto& appData = Runtime->GetAppData();
-
-            auto actorRegistrator = [&](NActors::TActorId serviceActorId, NActors::IActor* actor) {
-                auto actorId = Runtime->Register(actor, nodeIdx);
-                Runtime->RegisterService(serviceActorId, actorId, nodeIdx);
-            };
-
-            const auto ydbCredFactory = NKikimr::CreateYdbCredentialsProviderFactory;
-            auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-            YqSharedResources = NFq::CreateYqSharedResources(protoConfig, ydbCredFactory, counters);
-            NFq::Init(
-                protoConfig,
-                Runtime->GetNodeId(nodeIdx),
-                actorRegistrator,
-                &appData,
-                "TestTenant",
-                nullptr, // MakeIntrusive<NPq::NConfigurationManager::TConnections>(),
-                YqSharedResources,
-                [](auto& config) { return NKikimr::NFolderService::CreateMockFolderServiceAdapterActor(config, "");},
-                /*IcPort = */0,
-                {}
-                );
-            NFq::InitTest(Runtime.Get(), port, Settings->GrpcPort, YqSharedResources);
-        }
         {
             using namespace NViewer;
             if (Settings->KikimrRunConfig) {
@@ -1994,10 +1865,6 @@ namespace Tests {
 
     TServer::~TServer() {
         ShutdownGRpc();
-
-        if (YqSharedResources) {
-            YqSharedResources->Stop();
-        }
 
         if (Settings->FederatedQuerySetupFactory) {
             Settings->FederatedQuerySetupFactory->Cleanup();

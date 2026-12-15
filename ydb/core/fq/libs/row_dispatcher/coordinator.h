@@ -12,6 +12,6 @@ namespace NFq {
 TDuration GetCoordinatorRebalancingTimeout(const TRowDispatcherSettings::TCoordinatorSettings& config);
 
 std::unique_ptr<NActors::IActor> NewCoordinator(NActors::TActorId rowDispatcherId, const TRowDispatcherSettings::TCoordinatorSettings& config,
-    const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters, NActors::TActorId nodesManagerId);
+    const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters);
 
 }   // namespace NFq

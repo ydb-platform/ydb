@@ -68,7 +68,6 @@ public:
             NKikimrConfig::TAppConfig appConfig = {},
             const TVector<NKikimrKqp::TKqpSetting>& kqpSettings = {},
             TAutoPtr<TLogBackend> logBackend = {},
-            bool enableYq = false,
             TAppPrepare::TFnReg udfFrFactory = nullptr,
             std::function<void(TServerSettings& settings)> builder = nullptr,
             ui16 dynamicNodeCount = 2, ui16 nodeCount = 0)
@@ -103,7 +102,6 @@ public:
         ServerSettings->SetEnableNotNullColumns(true);
         ServerSettings->SetEnableTopicMessageLevelParallelism(true);
         ServerSettings->SetEnableParameterizedDecimal(true);
-        ServerSettings->SetEnableYq(enableYq);
         ServerSettings->Formats = new TFormatFactory;
         ServerSettings->PQConfig = appConfig.GetPQConfig();
         ServerSettings->AppConfig->MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
@@ -137,13 +135,6 @@ public:
         //Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_COLUMNSHARD, NActors::NLog::PRI_DEBUG);
         //Server_->GetRuntime()->SetLogPriority(NKikimrServices::KQP_SESSION, NActors::NLog::PRI_DEBUG);
         //Server_->GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
-        if (enableYq) {
-            Server_->GetRuntime()->SetLogPriority(NKikimrServices::YQL_PROXY, NActors::NLog::PRI_DEBUG);
-            Server_->GetRuntime()->SetLogPriority(NKikimrServices::KQP_COMPUTE, NActors::NLog::PRI_DEBUG);
-            Server_->GetRuntime()->SetLogPriority(NKikimrServices::YQ_CONTROL_PLANE_STORAGE, NActors::NLog::PRI_DEBUG);
-            Server_->GetRuntime()->SetLogPriority(NKikimrServices::YQ_CONTROL_PLANE_PROXY, NActors::NLog::PRI_DEBUG);
-        }
-
         NYdbGrpc::TServerOptions grpcOption;
         if constexpr (TestSettings::AUTH) {
             grpcOption.SetUseAuth(appConfig.GetDomainsConfig().GetSecurityConfig().GetEnforceUserTokenRequirement()); // In real life UseAuth is initialized with EnforceUserTokenRequirement. To avoid incorrect tests we must do the same.

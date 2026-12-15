@@ -31,14 +31,11 @@
 
 namespace NYdb::NConsoleClient {
 
-using namespace NFq;
-
 TCommandExperimental::TCommandExperimental()
     : TClientCommandTree("experimental", {"exp"}, "Experimental operations")
 {
     AddCommand(std::make_unique<TCommandStreamQuery>());
     AddCommand(std::make_unique<NExperimentalConsoleClient::TCommandExplain>());
-    AddCommand(std::make_unique<TCommandFederatedQueryTree>());
     AddCommand(std::make_unique<TCommandGetConnection>());
     AddCommand(std::make_unique<TCommandGenerate>());
     AddCommand(std::make_unique<TCommandJson2Svg>());

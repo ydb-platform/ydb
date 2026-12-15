@@ -1397,16 +1397,20 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
 
     const auto prevInvisibleRowSkips = stats.InvisibleRowSkips;
 
+    auto selectMem = [&](const TMemTable& memTable) {
+        lastEpoch = memTable.Epoch;
+        TMemIter it(&memTable, Scheme->Keys, &remap, env, memTable.Immediate().Iterator());
+        it.Seek(key, ESeek::Exact);
+        if (it.IsValid() && (snapshotFound || it.SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions))) {
+            // N.B. stop looking for snapshot after the first hit
+            snapshotFound = true;
+            it.Apply(row, committed, observer);
+        }
+    };
+
     // Mutable has the newest data
     if (Mutable) {
-        lastEpoch = Mutable->Epoch;
-        if (auto it = TMemIter::Make(*Mutable, Mutable->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-            if (it->IsValid() && (snapshotFound || it->SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions))) {
-                // N.B. stop looking for snapshot after the first hit
-                snapshotFound = true;
-                it->Apply(row, committed, observer);
-            }
-        }
+        selectMem(*Mutable);
     }
 
     bool ready = true;
@@ -1414,28 +1418,14 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
     if (!RollbackState || !RollbackState->Truncated) {
         // Mutable data that is transitioning to frozen
         if (MutableBackup && !row.IsFinalized()) {
-            lastEpoch = MutableBackup->Epoch;
-            if (auto it = TMemIter::Make(*MutableBackup, MutableBackup->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-                if (it->IsValid() && (snapshotFound || it->SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions))) {
-                    // N.B. stop looking for snapshot after the first hit
-                    snapshotFound = true;
-                    it->Apply(row, committed, observer);
-                }
-            }
+            selectMem(*MutableBackup);
         }
 
         // Frozen are sorted by epoch, apply in reverse order
         for (auto pos = Frozen.rbegin(); !row.IsFinalized() && pos != Frozen.rend(); ++pos) {
             const auto& memTable = *pos;
             Y_ENSURE(lastEpoch > memTable->Epoch, "Ordering of epochs is incorrect");
-            lastEpoch = memTable->Epoch;
-            if (auto it = TMemIter::Make(*memTable, memTable->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-                if (it->IsValid() && (snapshotFound || it->SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions))) {
-                    // N.B. stop looking for snapshot after the first hit
-                    snapshotFound = true;
-                    it->Apply(row, committed, observer);
-                }
-            }
+            selectMem(*memTable);
         }
 
         if (!row.IsFinalized() && Flatten) {
@@ -1542,15 +1532,20 @@ TSelectRowVersionResult TTable::SelectRowVersion(
         return result;
     };
 
+    auto selectMem = [&](const TMemTable& memTable) -> TSkipToCommittedResult {
+        lastEpoch = memTable.Epoch;
+        TMemIter it(&memTable, Scheme->Keys, &remap, env, memTable.Immediate().Iterator());
+        it.Seek(key, ESeek::Exact);
+        if (it.IsValid()) {
+            return it.SkipToCommitted(committed, observer, lockMode, lockTxId);
+        }
+        return {};
+    };
+
     // Mutable has the newest data
     if (Mutable) {
-        lastEpoch = Mutable->Epoch;
-        if (auto it = TMemIter::Make(*Mutable, Mutable->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-            if (it->IsValid()) {
-                if (auto info = it->SkipToCommitted(committed, observer, lockMode, lockTxId)) {
-                    return augment(info);
-                }
-            }
+        if (auto info = selectMem(*Mutable)) {
+            return augment(info);
         }
     }
 
@@ -1559,13 +1554,8 @@ TSelectRowVersionResult TTable::SelectRowVersion(
     if (!RollbackState || !RollbackState->Truncated) {
         // Mutable data that is transitioning to frozen
         if (MutableBackup) {
-            lastEpoch = MutableBackup->Epoch;
-            if (auto it = TMemIter::Make(*MutableBackup, MutableBackup->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-                if (it->IsValid()) {
-                    if (auto info = it->SkipToCommitted(committed, observer, lockMode, lockTxId)) {
-                        return augment(info);
-                    }
-                }
+            if (auto info = selectMem(*MutableBackup)) {
+                return augment(info);
             }
         }
 
@@ -1573,13 +1563,8 @@ TSelectRowVersionResult TTable::SelectRowVersion(
         for (auto pos = Frozen.rbegin(); pos != Frozen.rend(); ++pos) {
             const auto& memTable = *pos;
             Y_ENSURE(lastEpoch > memTable->Epoch, "Ordering of epochs is incorrect");
-            lastEpoch = memTable->Epoch;
-            if (auto it = TMemIter::Make(*memTable, memTable->Immediate(), key, ESeek::Exact, Scheme->Keys, &remap, env, EDirection::Forward)) {
-                if (it->IsValid()) {
-                    if (auto info = it->SkipToCommitted(committed, observer, lockMode, lockTxId)) {
-                        return augment(info);
-                    }
-                }
+            if (auto info = selectMem(*memTable)) {
+                return augment(info);
             }
         }
 

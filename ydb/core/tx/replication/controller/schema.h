@@ -240,6 +240,7 @@ struct TControllerSchema: NIceDb::Schema {
         struct PartitionCount: Column<12, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
         struct RetryAfter: Column<13, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // wall clock, us
         struct RetryDelay: Column<14, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // us
+        struct NotReplicatedReasons: Column<15, NScheme::NTypeIds::Utf8> {}; // joined by '\n', aligned with the names
         struct RemovalRetryAfter: Column<16, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // wall clock, us
         struct RemovalRetryDelay: Column<17, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // us
         struct RemovalAttemptDelayed: Column<18, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
@@ -247,7 +248,7 @@ struct TControllerSchema: NIceDb::Schema {
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<ReplicationId, Id, SrcPath, DstPath, SrcIdentity, State, TargetId, MissingCount, Issue,
             NotReplicatedIndexes, Kind, PartitionCount, RetryAfter, RetryDelay, RemovalRetryAfter, RemovalRetryDelay,
-            RemovalAttemptDelayed>;
+            RemovalAttemptDelayed, NotReplicatedReasons>;
     };
 
     struct SchemaSync: Table<13> {

@@ -240,6 +240,11 @@ void ConvertSchemaSync(
     for (const auto& path : from.GetNotReplicated()) {
         to.add_not_replicated(path);
     }
+    for (const auto& details : from.GetNotReplicatedDetails()) {
+        auto& item = *to.add_not_replicated_details();
+        item.set_path(details.GetPath());
+        item.set_reason(details.GetReason());
+    }
 }
 
 template <NKikimrReplication::TReplicationConfig::TargetCase CorrectTargetCase>

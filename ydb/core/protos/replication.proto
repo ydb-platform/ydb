@@ -389,6 +389,11 @@ message TSchemaSyncState {
         optional EObjectKind Kind = 6;
     }
 
+    message TNotReplicatedPath {
+        optional string Path = 1;
+        optional string Reason = 2;
+    }
+
     optional bool Enabled = 1;
     optional bool InitialRoundDone = 2;
     optional google.protobuf.Timestamp LastRoundTime = 3;
@@ -400,6 +405,8 @@ message TSchemaSyncState {
     repeated TObject Objects = 8;
     // Paths seen in scope and not replicated: other kinds, nested databases, indexes of kinds not followed.
     repeated string NotReplicated = 9;
+    // NotReplicated with reasons.
+    repeated TNotReplicatedPath NotReplicatedDetails = 10;
 }
 
 message TControllerIdentity {

@@ -49,7 +49,9 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     ASSERT_EQ(pending.Size, overhead + 200);
 
     NUnifiedAgentProto::Request batch;
-    TSession::TRequestBuilder large(batch, 1024, 300);
+    TSession::TReceiveLimit receiver;
+    receiver.Update(300);
+    TSession::TRequestBuilder large(batch, 1024, receiver);
     ASSERT_FALSE(large.TryAddMessage(pending, 1).LimitExceeded);
     EXPECT_EQ(batch.GetDataBatch().GetPayload(0).size(), 200u);
     EXPECT_TRUE(large.TryAddMessage(pending, 2).LimitExceeded);
@@ -60,7 +62,8 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     for (const size_t limit : {100, 127, 128, 129, 150, 200}) {
         for (const ui64 seqNo : {2ull, 128ull, 123456789012345ull}) {
             NUnifiedAgentProto::Request single;
-            TSession::TRequestBuilder small(single, 1024, limit);
+            receiver.Update(limit);
+            TSession::TRequestBuilder small(single, 1024, receiver);
             ASSERT_FALSE(small.TryAddMessage(pending, seqNo).LimitExceeded);
             const auto& data = single.GetDataBatch();
             EXPECT_EQ(data.GetSeqNo(0), seqNo);
@@ -76,7 +79,8 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
 
     // Retry after reconnect with a larger receive limit.
     NUnifiedAgentProto::Request retry;
-    TSession::TRequestBuilder reconnected(retry, 1024, 300);
+    receiver.Update(300);
+    TSession::TRequestBuilder reconnected(retry, 1024, receiver);
     ASSERT_FALSE(reconnected.TryAddMessage(pending, 2).LimitExceeded);
     EXPECT_EQ(retry.GetDataBatch().GetPayload(0).size(), 200u);
 
@@ -84,7 +88,8 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     message.Payload = TString(200, 'a');
     EXPECT_EQ(SizeOf(message), pending.Size);
     NUnifiedAgentProto::Request plainRequest;
-    TSession::TRequestBuilder plain(plainRequest, 1024, 128);
+    receiver.Update(128);
+    TSession::TRequestBuilder plain(plainRequest, 1024, receiver);
     EXPECT_TRUE(plain.TryAddMessage(pending, 3).LimitExceeded);
     EXPECT_EQ(plainRequest.GetDataBatch().PayloadSize(), 0);
 }
@@ -108,15 +113,24 @@ TEST(TGrpcBatch, MissingReceiveLimitAccountsForFraming) {
         return pending;
     };
 
-    NUnifiedAgentProto::Request single;
-    TSession::TRequestBuilder builder(single, limit, Nothing());
-    ASSERT_FALSE(builder.TryAddMessage(makeMessage(limit, true), 1).LimitExceeded);
-    EXPECT_LE(single.ByteSizeLong(), limit);
+    TSession::TReceiveLimit receiver;
+    auto wireSize = [&](TFMaybe<size_t> advertised) {
+        receiver.Update(advertised);
+        NUnifiedAgentProto::Request single;
+        TSession::TRequestBuilder builder(single, limit, receiver);
+        EXPECT_FALSE(builder.TryAddMessage(makeMessage(limit, true), 1).LimitExceeded);
+        return single.ByteSizeLong();
+    };
+    EXPECT_EQ(wireSize(Nothing()), limit);
+    EXPECT_EQ(wireSize(128), 128u);
+    EXPECT_EQ(wireSize(Nothing()), 128u);
+    EXPECT_GT(wireSize(512), limit);
+    EXPECT_EQ(wireSize(Nothing()), limit);
 
     // Both orderings of a mixed batch must keep the same wire bound.
     for (bool deferredFirst : {true, false}) {
         NUnifiedAgentProto::Request batch;
-        TSession::TRequestBuilder mixed(batch, limit, Nothing());
+        TSession::TRequestBuilder mixed(batch, limit, receiver);
         ASSERT_FALSE(mixed.TryAddMessage(makeMessage(limit / 2, deferredFirst), 1).LimitExceeded);
         EXPECT_TRUE(mixed.TryAddMessage(makeMessage(limit / 2, !deferredFirst), 2).LimitExceeded);
         EXPECT_LE(batch.ByteSizeLong(), limit);
@@ -194,7 +208,7 @@ TEST(TGrpcBatch, FormattingFailureKeepsTheNextRecord) {
     });
     pending.Size = SizeOf(pending.Message);
     NUnifiedAgentProto::Request batch;
-    TSession::TRequestBuilder builder(batch, 1024, 1024);
+    TSession::TRequestBuilder builder(batch, 1024, {});
     const auto result = builder.TryAddMessage(pending, 1);
     EXPECT_EQ(result.FormatError, "encoder failed");
     EXPECT_EQ(batch.GetDataBatch().PayloadSize(), 0);

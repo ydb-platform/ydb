@@ -789,14 +789,14 @@ namespace NUnifiedAgent::NPrivate {
     }
 
     TClientSession::TRequestBuilder::TRequestBuilder(NUnifiedAgentProto::Request& target, size_t RequestPayloadLimitBytes,
-        TFMaybe<size_t> serializedRequestLimitBytes)
+        TReceiveLimit receiveLimit)
         : Target(target)
         , PwTarget(MakeFMaybe<NPW::TRequest>())
         , MetaItems()
         , RequestPayloadSize(0)
         , RequestPayloadLimitBytes(RequestPayloadLimitBytes)
         , SerializedRequestSize(0)
-        , SerializedRequestLimitBytes(serializedRequestLimitBytes)
+        , ReceiveLimit(receiveLimit)
         , CountersInvalid(false)
     {
     }
@@ -931,9 +931,9 @@ namespace NUnifiedAgent::NPrivate {
         return {false, newPayloadSize, newSerializedRequestSize};
     }
 
-    void TClientSession::PrepareWriteBatchRequest(NUnifiedAgentProto::Request& target, TFMaybe<size_t> agentMaxReceiveMessage) {
+    void TClientSession::PrepareWriteBatchRequest(NUnifiedAgentProto::Request& target) {
         Y_ABORT_UNLESS(AckSeqNo.Defined());
-        TRequestBuilder requestBuilder(target, Client->GetParameters().GrpcMaxMessageSize, agentMaxReceiveMessage);
+        TRequestBuilder requestBuilder(target, Client->GetParameters().GrpcMaxMessageSize, ReceiveLimit);
         const auto startIndex = NextIndex - TrimmedCount;
         for (size_t i = startIndex; i < WriteQueue.size(); ++i) {
             auto& queueItem = WriteQueue[i];
@@ -1243,7 +1243,7 @@ namespace NUnifiedAgent::NPrivate {
     void TGrpcCall::ScheduleWrite() {
         Request.Clear();
         if (!Poisoned) {
-            Session.PrepareWriteBatchRequest(Request, AgentMaxReceiveMessage);
+            Session.PrepareWriteBatchRequest(Request);
         } else if (!PoisonPillSent) {
             PoisonPillSent = true;
             auto& batch = *Request.mutable_data_batch();
@@ -1304,19 +1304,18 @@ namespace NUnifiedAgent::NPrivate {
                     ReuseSessions_ = true;
                 }
             }
-            {
-                const auto it = metadata.find("ua-max-receive-message-size");
-                if (it != metadata.end()) {
-                    AgentMaxReceiveMessage = FromString<size_t>(TString{it->second.begin(), it->second.end()});
-                }
-            }
-
             if (Response.response_case() != NUnifiedAgentProto::Response::kInitialized) {
                 SetError(Sprintf("EndRead while initializing, unexpected response_case [%d]",
                                   static_cast<int>(Response.response_case())));
                 return;
             }
             {
+                TFMaybe<size_t> limit;
+                const auto it = metadata.find("ua-max-receive-message-size");
+                if (it != metadata.end()) {
+                    limit = FromString<size_t>(TString{it->second.begin(), it->second.end()});
+                }
+                Session.ReceiveLimit.Update(limit);
                 const auto& init = Response.GetInitialized();
                 TFMaybe<ui32> protocolVersion;
                 if (init.has_protocol_version()) {

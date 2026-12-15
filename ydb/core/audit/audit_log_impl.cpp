@@ -406,8 +406,8 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
         size_t Bytes; // Zero omits the field.
         bool TryPrefix = false;
     };
-    // First keep the full identity. Only after exhausting these options try
-    // a prefix, starting with the most context and excluding duplicate names.
+    // Keep an authenticated SID in full whenever possible. A name supplied
+    // on a failed attempt has lower priority than the peer and the outcome.
     static constexpr TReduction bySid[] = {
         {"sanitized_token", 64}, {"login_user", 64}, {"sanitized_token", 4}, {"login_user", 4},
         {"sanitized_token", 0}, {"login_user", 0, true}, {"database", 0, true},
@@ -427,6 +427,9 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
         }
         auto fields = parts;
         for (const auto& step : reductions) {
+            if (!allowPrefix && !authenticated && step.Key == "remote_address") {
+                break;
+            }
             if (Shorten(fields, step.Key, step.Bytes)) {
                 if (const auto bytes = size.Measure(fields)) {
                     parts = std::move(fields);

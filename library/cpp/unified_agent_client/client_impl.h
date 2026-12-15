@@ -142,7 +142,7 @@ namespace NUnifiedAgent::NPrivate {
 
         void PrepareInitializeRequest(NUnifiedAgentProto::Request& target);
 
-        void PrepareWriteBatchRequest(NUnifiedAgentProto::Request& target, TFMaybe<size_t> agentMaxReceiveMessage);
+        void PrepareWriteBatchRequest(NUnifiedAgentProto::Request& target);
 
         void Acknowledge(ui64 seqNo);
 
@@ -188,13 +188,24 @@ namespace NUnifiedAgent::NPrivate {
             bool Skipped;
         };
 
+        struct TReceiveLimit {
+            size_t Bytes = Max<size_t>();
+            bool Advertised = false;
+
+            void Update(TFMaybe<size_t> value) {
+                Advertised = value.Defined();
+                if (Advertised) {
+                    Bytes = *value;
+                }
+            }
+        };
+
         class TRequestBuilder {
         public:
             struct TAddResult;
 
         public:
-            TRequestBuilder(NUnifiedAgentProto::Request &target, size_t RequestPayloadLimitBytes,
-                    TFMaybe<size_t> serializedRequestLimitBytes);
+            TRequestBuilder(NUnifiedAgentProto::Request &target, size_t RequestPayloadLimitBytes, TReceiveLimit receiveLimit);
 
             TAddResult TryAddMessage(const TPendingMessage& message, size_t seqNo);
 
@@ -205,12 +216,12 @@ namespace NUnifiedAgent::NPrivate {
             }
 
             size_t GetSerializedRequestLimit() const {
-                if (SerializedRequestLimitBytes.Defined()) {
-                    return *SerializedRequestLimitBytes;
+                // A reconnect can omit the header. Retain the last known cap
+                // and also respect the sender's wire budget for deferred records.
+                if (HasDeferredPayload && !ReceiveLimit.Advertised) {
+                    return Min(RequestPayloadLimitBytes, ReceiveLimit.Bytes);
                 }
-                // Without an advertised limit, reserve space for framing in any
-                // batch containing a deferred payload. Keep legacy batches unchanged.
-                return HasDeferredPayload ? RequestPayloadLimitBytes : Max<size_t>();
+                return ReceiveLimit.Bytes;
             }
 
             inline size_t GetRequestPayloadSize() const {
@@ -240,7 +251,7 @@ namespace NUnifiedAgent::NPrivate {
             size_t RequestPayloadSize;
             size_t RequestPayloadLimitBytes;
             size_t SerializedRequestSize;
-            TFMaybe<size_t> SerializedRequestLimitBytes;
+            TReceiveLimit ReceiveLimit;
             bool HasDeferredPayload = false;
             bool CountersInvalid;
         };
@@ -305,6 +316,7 @@ namespace NUnifiedAgent::NPrivate {
         std::atomic<bool> ForkInProgress;
         TAdaptiveLock Lock;
         size_t MaxInflightBytes;
+        TReceiveLimit ReceiveLimit;
         // Per-session throttler for max inflight error logging.
         // Must be per-session (not static) to ensure each session can log
         // independently during test iterations where sessions are created/destroyed rapidly.
@@ -385,7 +397,6 @@ namespace NUnifiedAgent::NPrivate {
         bool Poisoned;
         bool PoisonPillSent;
         bool ReuseSessions_;
-        TFMaybe<size_t> AgentMaxReceiveMessage;
         grpc::Status FinishStatus;
         grpc::ClientContext ClientContext;
         std::unique_ptr<grpc::ClientAsyncReaderWriter<NUnifiedAgentProto::Request, NUnifiedAgentProto::Response>> ReaderWriter;

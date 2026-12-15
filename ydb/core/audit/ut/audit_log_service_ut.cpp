@@ -488,6 +488,25 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=");
     }
 
+    Y_UNIT_TEST(LoggingLoginKeepsFailureWhenTheAttemptedNameIsTooLong) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, NKikimrConfig::TAppConfig{});
+        const TString name(93, 'a');
+        for (const TString status : {"UNAUTHORIZED", "UNAVAILABLE"}) {
+            test.SendAuditLog({
+                {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "::1"},
+                {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+                {"detailed_status", status}, {"reason", status == "UNAUTHORIZED"
+                    ? "Cannot find user '" + name + "'" : TString("SchemeShard is unreachable")},
+                {"database", "/Root"}, {"login_user", name},
+            });
+            const auto compact = FormatForReceiver(test, 320);
+            UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}");
+            UNIT_ASSERT_STRING_CONTAINS(compact, "status=ERROR, detailed_status=" + status);
+            UNIT_ASSERT_STRING_CONTAINS(compact, "login_user=aaaa");
+            UNIT_ASSERT_STRING_CONTAINS(compact, "truncated_fields=");
+        }
+    }
+
     static void CheckLoginFitsDestination(NKikimrConfig::TAuditConfig::EFormat format, size_t limit, size_t nameSize) {
         const TString name(nameSize, 'a');
         const TString token = "header." + TString(name.size() * 4 / 3, 'b') + ".**";

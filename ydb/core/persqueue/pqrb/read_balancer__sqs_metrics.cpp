@@ -279,23 +279,23 @@ void InitYmqLeaderCounters(
 }
 
 // A restarted partition counts its cumulative values from zero.
-ui64 CumulativeGrowth(ui64 previous, ui64 current) {
+ui64 CumulativeDeriv(ui64 previous, ui64 current) {
     return current >= previous ? current - previous : current;
 }
 
-void AddGrowth(const NMonitoring::TDynamicCounters::TCounterPtr& counter, ui64 previous, ui64 current) {
-    if (const ui64 growth = CumulativeGrowth(previous, current); counter && growth > 0) {
+void AddDeriv(const NMonitoring::TDynamicCounters::TCounterPtr& counter, ui64 previous, ui64 current) {
+    if (const ui64 growth = CumulativeDeriv(previous, current); counter && growth > 0) {
         counter->Add(growth);
     }
 }
 
 // Empty previous values are zeros.
-void CollectGrowth(const NMonitoring::THistogramPtr& histogram, const NMonitoring::TBucketBounds& bounds, TConstArrayRef<ui64> previous, TConstArrayRef<ui64> current) {
+void CollectDeriv(const NMonitoring::THistogramPtr& histogram, const NMonitoring::TBucketBounds& bounds, TConstArrayRef<ui64> previous, TConstArrayRef<ui64> current) {
     if (!histogram || current.size() != bounds.size() + 1 || (!previous.empty() && previous.size() != current.size())) {
         return;
     }
     for (size_t i = 0; i < current.size(); ++i) {
-        if (const ui64 growth = CumulativeGrowth(previous.empty() ? 0 : previous[i], current[i]); growth > 0) {
+        if (const ui64 growth = CumulativeDeriv(previous.empty() ? 0 : previous[i], current[i]); growth > 0) {
             histogram->Collect(i < bounds.size() ? bounds[i] : Max<double>(), growth);
         }
     }
@@ -355,11 +355,11 @@ void TTopicSqsMetricsHandler::UpdatePartition(ui32 partitionId, const NKikimrPQ:
     const auto [it, inserted] = PartitionMetrics_.try_emplace(partitionId);
     if (!inserted) { // values of a partition seen for the first time (e.g. after a PQRB restart) only set the baseline
         const TTopicSqsPartitionMetrics& previous = it->second;
-        CollectGrowth(Counters_.MessageReceiveAttempts, MLP_LOCKS_BOUNDS, previous.MessageLocks, current.MessageLocks);
-        CollectGrowth(Counters_.ClientMessageProcessing_Duration, SLOW_LATENCY_BOUNDS, previous.MessageLockingDuration, current.MessageLockingDuration);
-        CollectGrowth(Counters_.MessageReside_Duration, SLOW_LATENCY_BOUNDS, previous.WaitingLockingDuration, current.WaitingLockingDuration);
-        AddGrowth(Counters_.MessagesMovedToDLQ, previous.MovedToDLQ, current.MovedToDLQ);
-        AddGrowth(Counters_.MessagesPurged, previous.Purged, current.Purged);
+        CollectDeriv(Counters_.MessageReceiveAttempts, MLP_LOCKS_BOUNDS, previous.MessageLocks, current.MessageLocks);
+        CollectDeriv(Counters_.ClientMessageProcessing_Duration, SLOW_LATENCY_BOUNDS, previous.MessageLockingDuration, current.MessageLockingDuration);
+        CollectDeriv(Counters_.MessageReside_Duration, SLOW_LATENCY_BOUNDS, previous.WaitingLockingDuration, current.WaitingLockingDuration);
+        AddDeriv(Counters_.MessagesMovedToDLQ, previous.MovedToDLQ, current.MovedToDLQ);
+        AddDeriv(Counters_.MessagesPurged, previous.Purged, current.Purged);
     }
     it->second = std::move(current);
 }

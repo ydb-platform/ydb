@@ -198,13 +198,25 @@ static void MarkTruncated(TAuditLogParts& fields, TStringBuf key) {
     }
 }
 
+static size_t Utf8PrefixLength(TStringBuf value, size_t limit) {
+    // EscapeNonUtf8LogParts has already validated the input. At most three
+    // continuation bytes separate the cut from the start of the character.
+    if (limit >= value.size()) {
+        return value.size();
+    }
+    while (limit && IsUTF8ContinuationByte(value[limit])) {
+        --limit;
+    }
+    return limit;
+}
+
 static bool Shorten(TAuditLogParts& fields, TStringBuf key, size_t length) {
     auto it = FindIf(fields, [key](const auto& field) { return field.first == key; });
     if (it == fields.end() || it->second.size() <= length || (length && it->second == "{none}")) {
         return false;
     }
     if (length) {
-        it->second = TString(Utf8TruncateRobust(it->second, length));
+        it->second = it->second.substr(0, Utf8PrefixLength(it->second, length));
     } else {
         fields.erase(it);
     }
@@ -272,7 +284,7 @@ struct TLoginEncoder {
         while (lo <= hi) {
             // Each probe measures only the new suffix. Keep a preceding comma
             // in view in case a space completes a TXT field delimiter.
-            const size_t end = Utf8TruncateRobust(value, n).size();
+            const size_t end = Utf8PrefixLength(value, n);
             const size_t start = used && value[used - 1] == ',' ? used - 1 : used;
             const size_t cost = ValueBytes(value.SubStr(start, end - start), quoted) - frame - (used - start);
             if (cost <= budget) {
@@ -290,7 +302,7 @@ struct TLoginEncoder {
     size_t PrefixBytes(TStringBuf value, size_t budget) const {
         // No supported encoding shrinks the input. Avoid scanning a long
         // name for a TXT delimiter past the receiver's byte limit.
-        value = Utf8TruncateRobust(value, Min(value.size(), budget));
+        value = value.Head(Utf8PrefixLength(value, budget));
         if (Build != GetTxtLog) {
             return PrefixBytes(value, budget, false);
         }
@@ -400,12 +412,12 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
         {"sanitized_token", 64}, {"login_user", 64}, {"sanitized_token", 4}, {"login_user", 4},
         {"sanitized_token", 0}, {"login_user", 0, true}, {"database", 0, true},
         {"reason", 4, true}, {"login_user_level", 0, true}, {"remote_address", 0, true},
-        {"detailed_status", 0, true}, {"reason", 0, true},
+        {"reason", 0, true}, {"detailed_status", 0, true},
     };
     static constexpr TReduction byName[] = {
         {"reason", 64, true}, {"reason", 4, true}, {"sanitized_token", 0},
-        {"database", 0}, {"login_user_level", 0}, {"remote_address", 0, true}, {"detailed_status", 0, true},
-        {"reason", 0, true}, {"subject", 0, true},
+        {"database", 0}, {"login_user_level", 0}, {"remote_address", 0, true},
+        {"reason", 0, true}, {"detailed_status", 0, true}, {"subject", 0, true},
     };
     using TReductions = std::span<const TReduction>;
     const auto reductions = authenticated ? TReductions(bySid) : TReductions(byName);

@@ -457,7 +457,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
     }
 
     Y_UNIT_TEST_TWIN(LoggingLoginKeepsFailureAtSmallSenderLimit, WithEnvelope) {
-        const size_t limit = WithEnvelope ? 260 : 242;
+        const size_t limit = WithEnvelope ? 256 : 238;
         NKikimrConfig::TAppConfig config;
         auto* ua = config.MutableAuditConfig()->MutableUnifiedAgentBackend();
         ua->MutableUAClientConfig()->SetGrpcMaxMessageSize(limit);
@@ -484,6 +484,7 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         const auto& line = WithEnvelope ? envelope["message"].GetStringSafe() : result;
         UNIT_ASSERT_STRING_CONTAINS(line, "component=grpc-login");
         UNIT_ASSERT_STRING_CONTAINS(line, "operation=LOGIN, status=ERROR, detailed_status=UNAUTHORIZED");
+        UNIT_ASSERT(!line.Contains("reason="));
         UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=");
     }
 
@@ -624,7 +625,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
                 const auto compact = test.FormatAgentPayload(limit - overhead);
                 UNIT_ASSERT_VALUES_EQUAL(AgentRequestSize(compact), limit);
                 UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}");
-                UNIT_ASSERT_STRING_CONTAINS(compact, "reason=bbbb, login_user=aaaa");
+                UNIT_ASSERT_STRING_CONTAINS(compact, "detailed_status=UNAUTHORIZED, login_user=aaaa");
+                UNIT_ASSERT(!compact.Contains("reason="));
             }
         }
     }

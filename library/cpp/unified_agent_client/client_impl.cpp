@@ -341,8 +341,7 @@ namespace NUnifiedAgent::NPrivate {
         , ForkInProgress(false)
         , Lock()
         , MaxInflightBytes(
-              parameters.MaxInflightBytes.GetOrElse(Client->GetParameters().MaxInflightBytes))
-        , AgentMaxReceiveMessage(Nothing()) {
+              parameters.MaxInflightBytes.GetOrElse(Client->GetParameters().MaxInflightBytes)) {
         if (Meta.Defined() && !IsUtf8(*Meta)) {
             throw std::runtime_error("session meta contains non UTF-8 characters");
         }
@@ -415,10 +414,6 @@ namespace NUnifiedAgent::NPrivate {
         Lock.Release();
 
         YLOG_INFO("post fork child finished");
-    }
-
-    void TClientSession::SetAgentMaxReceiveMessage(size_t newValue) {
-        AgentMaxReceiveMessage = newValue;
     }
 
     void TClientSession::DoStart() {
@@ -809,6 +804,7 @@ namespace NUnifiedAgent::NPrivate {
     void TClientSession::TRequestBuilder::ResetCounters() {
         RequestPayloadSize = 0;
         SerializedRequestSize = 0;
+        HasDeferredPayload = false;
         PwTarget.Clear();
         PwTarget.ConstructInPlace();
         CountersInvalid = false;
@@ -821,7 +817,7 @@ namespace NUnifiedAgent::NPrivate {
         while (lo < size) {
             const size_t mid = lo + (size - lo + 1) / 2;
             payload.SetValueSize(mid);
-            if (PwTarget->ByteSizeLong() <= *SerializedRequestLimitBytes) {
+            if (PwTarget->ByteSizeLong() <= GetSerializedRequestLimit()) {
                 lo = mid;
             } else {
                 size = mid - 1;
@@ -867,7 +863,8 @@ namespace NUnifiedAgent::NPrivate {
         }
         auto newSerializedRequestSize = PwTarget->ByteSizeLong();
         const auto newPayloadSize = RequestPayloadSize + message.Size;
-        const bool exceedsWireLimit = SerializedRequestLimitBytes.Defined() && newSerializedRequestSize > *SerializedRequestLimitBytes;
+        HasDeferredPayload = HasDeferredPayload || deferred;
+        const bool exceedsWireLimit = newSerializedRequestSize > GetSerializedRequestLimit();
         // Flush a non-empty batch before considering a shorter representation.
         if (newPayloadSize > RequestPayloadLimitBytes || (exceedsWireLimit && (!deferred || Target.GetDataBatch().SeqNoSize()))) {
             CountersInvalid = true;
@@ -934,9 +931,9 @@ namespace NUnifiedAgent::NPrivate {
         return {false, newPayloadSize, newSerializedRequestSize};
     }
 
-    void TClientSession::PrepareWriteBatchRequest(NUnifiedAgentProto::Request& target) {
+    void TClientSession::PrepareWriteBatchRequest(NUnifiedAgentProto::Request& target, TFMaybe<size_t> agentMaxReceiveMessage) {
         Y_ABORT_UNLESS(AckSeqNo.Defined());
-        TRequestBuilder requestBuilder(target, Client->GetParameters().GrpcMaxMessageSize, AgentMaxReceiveMessage);
+        TRequestBuilder requestBuilder(target, Client->GetParameters().GrpcMaxMessageSize, agentMaxReceiveMessage);
         const auto startIndex = NextIndex - TrimmedCount;
         for (size_t i = startIndex; i < WriteQueue.size(); ++i) {
             auto& queueItem = WriteQueue[i];
@@ -946,7 +943,7 @@ namespace NUnifiedAgent::NPrivate {
             }
 
             const auto addResult = requestBuilder.TryAddMessage(queueItem, *AckSeqNo + i + 1);
-            const size_t serializedLimitToLog = AgentMaxReceiveMessage.Defined() ? *AgentMaxReceiveMessage : 0;
+            const size_t serializedLimitToLog = requestBuilder.GetSerializedRequestLimit();
             if (addResult.LimitExceeded && target.GetDataBatch().SeqNoSize() == 0) {
                 if (addResult.FormatError) {
                     YLOG_ERROR_T("message formatting failed [{}], dropping it", addResult.FormatError);
@@ -974,6 +971,11 @@ namespace NUnifiedAgent::NPrivate {
             }
 
             NextIndex++;
+        }
+        // A skipped head will never receive an ACK. Drain the skipped prefix
+        // now without acknowledging any of the messages actually sent.
+        if (!WriteQueue.empty() && WriteQueue.front().Skipped) {
+            Acknowledge(*AckSeqNo);
         }
         const auto messagesCount = target.GetDataBatch().SeqNoSize();
         if (messagesCount == 0) {
@@ -1018,9 +1020,9 @@ namespace NUnifiedAgent::NPrivate {
 
         Counters->AcknowledgedMessages += messagesCount;
         Counters->AcknowledgedBytes += bytesCount;
+        InflightBytes.fetch_sub(bytesCount + skippedBytesCount);
         Counters->InflightMessages -= (messagesCount + skippedMessagesCount);
         Counters->InflightBytes -= (bytesCount + skippedBytesCount);
-        InflightBytes.fetch_sub(bytesCount + skippedBytesCount);
         Counters->GrpcInflightMessages -= messagesCount;
         Counters->GrpcInflightBytes -= bytesCount;
         GrpcInflightMessages -= messagesCount;
@@ -1241,7 +1243,7 @@ namespace NUnifiedAgent::NPrivate {
     void TGrpcCall::ScheduleWrite() {
         Request.Clear();
         if (!Poisoned) {
-            Session.PrepareWriteBatchRequest(Request);
+            Session.PrepareWriteBatchRequest(Request, AgentMaxReceiveMessage);
         } else if (!PoisonPillSent) {
             PoisonPillSent = true;
             auto& batch = *Request.mutable_data_batch();
@@ -1305,7 +1307,7 @@ namespace NUnifiedAgent::NPrivate {
             {
                 const auto it = metadata.find("ua-max-receive-message-size");
                 if (it != metadata.end()) {
-                    Session.SetAgentMaxReceiveMessage(FromString<size_t>(TString{it->second.begin(), it->second.end()}));
+                    AgentMaxReceiveMessage = FromString<size_t>(TString{it->second.begin(), it->second.end()});
                 }
             }
 

@@ -89,6 +89,102 @@ TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {
     EXPECT_EQ(plainRequest.GetDataBatch().PayloadSize(), 0);
 }
 
+TEST(TGrpcBatch, MissingReceiveLimitAccountsForFraming) {
+    using TSession = NUnifiedAgent::NPrivate::TClientSession;
+    constexpr size_t limit = 256;
+    auto makeMessage = [](size_t bytes, bool deferred) {
+        TSession::TPendingMessage pending{};
+        auto& message = pending.Message;
+        message.Timestamp = TInstant::Now();
+        const auto size = bytes - SizeOf(message);
+        if (deferred) {
+            message.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
+                .Size = size, .Format = [](size_t available) { return TString(available, 'a'); },
+            });
+        } else {
+            message.Payload = TString(size, 'b');
+        }
+        pending.Size = SizeOf(message);
+        return pending;
+    };
+
+    NUnifiedAgentProto::Request single;
+    TSession::TRequestBuilder builder(single, limit, Nothing());
+    ASSERT_FALSE(builder.TryAddMessage(makeMessage(limit, true), 1).LimitExceeded);
+    EXPECT_LE(single.ByteSizeLong(), limit);
+
+    // Both orderings of a mixed batch must keep the same wire bound.
+    for (bool deferredFirst : {true, false}) {
+        NUnifiedAgentProto::Request batch;
+        TSession::TRequestBuilder mixed(batch, limit, Nothing());
+        ASSERT_FALSE(mixed.TryAddMessage(makeMessage(limit / 2, deferredFirst), 1).LimitExceeded);
+        EXPECT_TRUE(mixed.TryAddMessage(makeMessage(limit / 2, !deferredFirst), 2).LimitExceeded);
+        EXPECT_LE(batch.ByteSizeLong(), limit);
+    }
+}
+
+TEST(TGrpcBatch, SkippedMessageReleasesItsBudgetWithoutAck) {
+    struct TReceiver final : NUnifiedAgentProto::UnifiedAgentService::Service {
+        std::atomic<ui64> SeqNo{0};
+
+        grpc::Status Session(grpc::ServerContext* ctx,
+                grpc::ServerReaderWriter<NUnifiedAgentProto::Response, NUnifiedAgentProto::Request>* stream) override {
+            NUnifiedAgentProto::Request request;
+            if (!stream->Read(&request) || !request.HasInitialize()) {
+                return grpc::Status::CANCELLED;
+            }
+            ctx->AddInitialMetadata("ua-max-receive-message-size", "217");
+            NUnifiedAgentProto::Response response;
+            response.MutableInitialized()->SetSessionId("test");
+            if (!stream->Write(response)) {
+                return grpc::Status::CANCELLED;
+            }
+            while (stream->Read(&request)) {
+                const auto& batch = request.GetDataBatch();
+                if (!batch.SeqNoSize()) {
+                    return grpc::Status::CANCELLED;
+                }
+                SeqNo = batch.GetSeqNo(0);
+                response.MutableAck()->SetSeqNo(batch.GetSeqNo(batch.SeqNoSize() - 1));
+                if (!stream->Write(response)) {
+                    break;
+                }
+            }
+            return grpc::Status::OK;
+        }
+    } receiver;
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&receiver);
+    auto server = builder.BuildAndStart();
+    ASSERT_TRUE(server && port > 0);
+
+    const auto counters = MakeIntrusive<TClientSessionCounters>();
+    auto client = MakeClient(TClientParameters("127.0.0.1:" + ToString(port)).SetMaxInflightBytes(512));
+    auto session = client->CreateSession(TSessionParameters().SetCounters(counters));
+    auto first = MakeDefaultRecordConverter()->Convert(TLogRecord(TLOG_INFO, "", 0));
+    first.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
+        .Size = 512 - SizeOf(first),
+        .Format = [](size_t available) { return available >= 180 ? TString(180, 'x') : TString{}; },
+    });
+    session->Send(std::move(first));
+    // With no earlier batch, the server has nothing to acknowledge.
+    const auto deadline = Now() + TDuration::Seconds(10);
+    while (counters->InflightBytes.Val() && Now() < deadline) {
+        Sleep(TDuration::MilliSeconds(5));
+    }
+    EXPECT_EQ(counters->InflightBytes.Val(), 0);
+    EXPECT_EQ(counters->InflightMessages.Val(), 0);
+    session->Send(TClientMessage{"next"});
+    session->Close(TDuration::Seconds(10));
+    server->Shutdown();
+    EXPECT_EQ(receiver.SeqNo.load(), 2u);
+    EXPECT_EQ(counters->AcknowledgedMessages.Val(), 1);
+    EXPECT_EQ(counters->DroppedMessages.Val(), 1);
+    EXPECT_EQ(counters->InflightBytes.Val(), 0);
+}
+
 TEST(TGrpcBatch, FormattingFailureKeepsTheNextRecord) {
     using TSession = NUnifiedAgent::NPrivate::TClientSession;
     TSession::TPendingMessage pending{};

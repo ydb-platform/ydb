@@ -142,7 +142,7 @@ namespace NUnifiedAgent::NPrivate {
 
         void PrepareInitializeRequest(NUnifiedAgentProto::Request& target);
 
-        void PrepareWriteBatchRequest(NUnifiedAgentProto::Request& target);
+        void PrepareWriteBatchRequest(NUnifiedAgentProto::Request& target, TFMaybe<size_t> agentMaxReceiveMessage);
 
         void Acknowledge(ui64 seqNo);
 
@@ -156,8 +156,6 @@ namespace NUnifiedAgent::NPrivate {
         void PostForkParent();
 
         void PostForkChild();
-
-        void SetAgentMaxReceiveMessage(size_t);
 
         friend class TGrpcCall;
 
@@ -206,6 +204,15 @@ namespace NUnifiedAgent::NPrivate {
                 return SerializedRequestSize;
             }
 
+            size_t GetSerializedRequestLimit() const {
+                if (SerializedRequestLimitBytes.Defined()) {
+                    return *SerializedRequestLimitBytes;
+                }
+                // Without an advertised limit, reserve space for framing in any
+                // batch containing a deferred payload. Keep legacy batches unchanged.
+                return HasDeferredPayload ? RequestPayloadLimitBytes : Max<size_t>();
+            }
+
             inline size_t GetRequestPayloadSize() const {
                 return RequestPayloadSize;
             }
@@ -234,6 +241,7 @@ namespace NUnifiedAgent::NPrivate {
             size_t RequestPayloadLimitBytes;
             size_t SerializedRequestSize;
             TFMaybe<size_t> SerializedRequestLimitBytes;
+            bool HasDeferredPayload = false;
             bool CountersInvalid;
         };
 
@@ -297,7 +305,6 @@ namespace NUnifiedAgent::NPrivate {
         std::atomic<bool> ForkInProgress;
         TAdaptiveLock Lock;
         size_t MaxInflightBytes;
-        TFMaybe<size_t> AgentMaxReceiveMessage;
         // Per-session throttler for max inflight error logging.
         // Must be per-session (not static) to ensure each session can log
         // independently during test iterations where sessions are created/destroyed rapidly.
@@ -378,6 +385,7 @@ namespace NUnifiedAgent::NPrivate {
         bool Poisoned;
         bool PoisonPillSent;
         bool ReuseSessions_;
+        TFMaybe<size_t> AgentMaxReceiveMessage;
         grpc::Status FinishStatus;
         grpc::ClientContext ClientContext;
         std::unique_ptr<grpc::ClientAsyncReaderWriter<NUnifiedAgentProto::Request, NUnifiedAgentProto::Response>> ReaderWriter;

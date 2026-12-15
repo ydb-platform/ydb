@@ -397,7 +397,26 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(line, "subject=ouruser,");
         UNIT_ASSERT_STRING_CONTAINS(line, "status=SUCCESS");
         UNIT_ASSERT_STRING_CONTAINS(line, "remote_address=127.0.0.1,");
-        UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser, truncated_fields=...");
+        UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser, login_user_level=admin, truncated_fields=...");
+    }
+
+    Y_UNIT_TEST(LoggingLoginAbbreviatesMetadataBeforeRemovingTheDatabase) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, NKikimrConfig::TAppConfig{});
+        const TString token(550, 'b');
+        const auto full = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "alice"}, {"remote_address", "127.0.0.1"},
+            {"sanitized_token", token}, {"operation", "LOGIN"}, {"status", "SUCCESS"},
+            {"database", "/Root"}, {"login_user", "alice"},
+        });
+        UNIT_ASSERT_STRING_CONTAINS(full, R"("sanitized_token":")" + token + "\"");
+        for (const auto limit : {210, 250, 350}) {
+            const auto compact = test.FormatAgentPayload(limit);
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(compact.substr(compact.find('{')), &json));
+            UNIT_ASSERT_VALUES_EQUAL(json["database"].GetStringSafe(), "/Root");
+            UNIT_ASSERT(!json.Has("sanitized_token"));
+            UNIT_ASSERT_VALUES_EQUAL(json["truncated_fields"].GetStringSafe(), limit == 210 ? "..." : "sanitized_token");
+        }
     }
 
     Y_UNIT_TEST(LoggingLoginKeepsSidWhenShorterPreviewsFit) {
@@ -410,9 +429,13 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
             {"subject", name}, {"login_user", name}, {"sanitized_token", TString(940, 'b')},
             {"remote_address", "127.0.0.1"}, {"database", "/Root"},
         });
-        UNIT_ASSERT_LE(AgentRequestSize(result), 1024);
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), 1024);
         UNIT_ASSERT_STRING_CONTAINS(result, R"("subject":")" + name + "\"");
         UNIT_ASSERT_STRING_CONTAINS(result, R"("truncated_fields":"sanitized_token login_user")");
+        const auto compact = FormatForReceiver(test, 1024);
+        UNIT_ASSERT_STRING_CONTAINS(compact, R"("subject":")" + name + "\"");
+        UNIT_ASSERT_STRING_CONTAINS(compact, R"("database":"/Root")");
+        UNIT_ASSERT_STRING_CONTAINS(compact, R"("truncated_fields":"...")");
     }
 
     Y_UNIT_TEST(LoggingLoginKeepsSidWhenOnlyRemovingDuplicatesFits) {
@@ -529,8 +552,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         const auto& line = WithEnvelope ? envelope["message"].GetStringSafe() : result;
         UNIT_ASSERT_STRING_CONTAINS(line, "component=grpc-login");
         UNIT_ASSERT_STRING_CONTAINS(line, "operation=LOGIN, status=ERROR, detailed_status=UNAUTHORIZED");
-        UNIT_ASSERT(!line.Contains("reason="));
-        UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=");
+        UNIT_ASSERT_STRING_CONTAINS(line, "reason=Cann, database=/Root, login_user=bob");
+        UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=...");
     }
 
     Y_UNIT_TEST_TWIN(LoggingFailedLoginPrefersIdentityAndPeerToTruncationMetadata, NameFits) {
@@ -612,7 +635,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_VALUES_EQUAL(json["remote_address"].GetString(), "::1");
         UNIT_ASSERT_VALUES_EQUAL(json["login_user"].GetString(), "myserviceaccount");
         UNIT_ASSERT_VALUES_EQUAL(json["detailed_status"].GetString(), "UNAUTHORIZED");
-        UNIT_ASSERT(json["truncated_fields"].GetStringSafe().Contains("reason"));
+        UNIT_ASSERT_VALUES_EQUAL(json["reason"].GetStringSafe(), "Inva");
+        UNIT_ASSERT_VALUES_EQUAL(json["truncated_fields"].GetStringSafe(), "...");
     }
 
     static void CheckLoginFitsDestination(NKikimrConfig::TAuditConfig::EFormat format, size_t limit, size_t nameSize) {

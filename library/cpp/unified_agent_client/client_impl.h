@@ -192,8 +192,8 @@ namespace NUnifiedAgent::NPrivate {
         };
 
         struct TReceiveLimit {
-            // Retry intact, try compaction, then probe before dropping.
-            // Reserve one further attempt for a newly advertised larger limit.
+            // Validate a new stream with the intact record within a fixed
+            // budget. Reserve one attempt for a larger advertised limit.
             static constexpr unsigned NormalAttempts = 3;
             static constexpr unsigned MaxAttempts = NormalAttempts + 1;
 
@@ -202,30 +202,26 @@ namespace NUnifiedAgent::NPrivate {
             size_t RetryBytes = Max<size_t>();
             ui64 RetrySeqNo = 0;
             bool Confirmed = false;
-            bool Changed = false;
 
             bool CanProbe(const TPendingMessage& message) const {
-                const bool larger = Changed && Bytes != Max<size_t>() && Bytes > message.LargestRejectedAdvertisement;
+                const bool larger = Bytes != Max<size_t>() && Bytes > message.LargestRejectedAdvertisement;
                 return message.Rejections < (larger ? MaxAttempts : NormalAttempts);
             }
 
             bool ShouldCompact(const TPendingMessage& message) const {
-                // Revalidate rejected records once on a replacement stream.
-                // New arrivals share the confirmed limit on that stream.
-                return Confirmed && (!Changed || !message.Rejections || !CanProbe(message));
+                // Even a resumed session may have a different transport limit.
+                // New arrivals share the confirmed limit on the same stream.
+                return Confirmed && (!message.Rejections || !CanProbe(message));
             }
 
-            void Update(TFMaybe<size_t> value, ui64 firstSeqNo, bool newSession = false) {
+            void Update(TFMaybe<size_t> value, ui64 firstSeqNo) {
                 // A stale advertisement can split a batch, but must not
                 // shorten a record on a stream without an advertised limit.
                 BatchBytes = value.GetOrElse(BatchBytes);
-                const auto advertised = value.GetOrElse(Max<size_t>());
+                Bytes = value.GetOrElse(Max<size_t>());
                 if (RetrySeqNo < firstSeqNo) {
-                    *this = {.Bytes = advertised, .BatchBytes = BatchBytes};
-                    return;
+                    *this = {.Bytes = Bytes, .BatchBytes = BatchBytes};
                 }
-                Changed = newSession || advertised != Bytes;
-                Bytes = advertised;
             }
 
             void StartProbe(ui64 seqNo) {

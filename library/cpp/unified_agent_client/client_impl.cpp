@@ -873,9 +873,8 @@ namespace NUnifiedAgent::NPrivate {
         auto newSerializedRequestSize = PwTarget->ByteSizeLong();
         const auto newPayloadSize = RequestPayloadSize + message.Size;
         const bool single = !Target.GetDataBatch().SeqNoSize();
-        // Split a rejected batch immediately. After a second rejection use the
-        // measured cap for all deferred records on this stream, including
-        // pipelined writes. Ordinary records are always retried intact.
+        // Split a rejected batch immediately. Only deferred records can
+        // use the measured limit for compaction after bounded retries.
         const bool useMeasuredLimit = !single || (deferred && ReceiveLimit.ShouldCompact(message));
         const auto advertised = single && deferred ? ReceiveLimit.Bytes : ReceiveLimit.BatchBytes;
         SerializedRequestLimit = useMeasuredLimit ? Min(advertised, ReceiveLimit.RetryBytes) : advertised;
@@ -1397,10 +1396,9 @@ namespace NUnifiedAgent::NPrivate {
                 if (!init.session_binding_token().empty()) {
                     bindingToken.assign(init.session_binding_token().data(), init.session_binding_token().size());
                 }
-                const bool newSession = !Session.SessionId.Defined() || *Session.SessionId != init.GetSessionId();
                 Session.OnGrpcCallInitialized(init.GetSessionId(), init.GetLastSeqNo(), protocolVersion,
                     std::move(bindingToken));
-                Session.ReceiveLimit.Update(limit, *Session.AckSeqNo + 1, newSession);
+                Session.ReceiveLimit.Update(limit, *Session.AckSeqNo + 1);
             }
             Initialized_ = true;
             if (!WritePending) {

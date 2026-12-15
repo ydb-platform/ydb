@@ -397,6 +397,20 @@ TEST_F(TGrpcSessionTest, NewSessionRevalidatesBeforeShorteningTheRecord) {
     EXPECT_EQ(Counters->GrpcCalls.Val(), 3);
 }
 
+TEST_F(TGrpcSessionTest, ResumedSessionCanAcceptTheCompleteRecord) {
+    Receiver.Streams = {{512, 256}, {512, 256}, {512, 512}};
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    for (size_t i = 1; i <= 2; ++i) {
+        TClientMessage record{};
+        record.DeferredPayload = Deferred(400, [](size_t available) { return TString(available, 'a'); });
+        Session->Send(std::move(record));
+        WaitUntilDrained();
+        EXPECT_EQ(Receiver.PayloadBytes.load(), 400u);
+        EXPECT_EQ(Counters->AcknowledgedMessages.Val(), i);
+    }
+    EXPECT_EQ(Counters->GrpcCalls.Val(), 3);
+}
+
 TEST_F(TGrpcSessionTest, NewSessionsCannotRenewTheProbeBudget) {
     Receiver.Streams = {{0, 0, "a"}, {0, 0, "b"}, {0, 0, "c"}, {0, 0, "d"}, {0, 0, "e"}};
     CheckConsecutiveOversizedRecords();
@@ -462,7 +476,7 @@ TEST_F(TGrpcSessionTest, PendingAckDoesNotRenewTheNextRecordsProbeBudget) {
 TEST_F(TGrpcSessionTest, LaterProbeDoesNotResetAnUnacknowledgedRecordsBudget) {
     TClientMessage first{};
     first.DeferredPayload = Deferred(512, [](size_t available) { return TString(available, 'a'); });
-    CheckPendingAck(std::move(first), 6);
+    CheckPendingAck(std::move(first), 7);
 }
 
 TEST_F(TGrpcSessionTest, StopRetryingWhenEvenTheEnvelopeDoesNotFit) {

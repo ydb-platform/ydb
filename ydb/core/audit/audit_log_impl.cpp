@@ -26,6 +26,7 @@
 
 #include <optional>
 #include <span>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::AUDIT_LOG_WRITER
 
@@ -409,6 +410,20 @@ struct TLoginSize {
         return size <= Limit ? size : 0;
     }
 
+    size_t FitWithMarker(TAuditLogParts& fields) {
+        const auto bytes = Measure(fields);
+        if (bytes || fields.empty() || fields.back().first != "truncated_fields" || fields.back().second == "...") {
+            return bytes;
+        }
+        // Prefer useful event data to a list of the fields already omitted.
+        auto detailed = std::exchange(fields.back().second, "...");
+        if (const auto compact = Measure(fields)) {
+            return compact;
+        }
+        fields.back().second = std::move(detailed);
+        return 0;
+    }
+
     size_t FitPrefix(TAuditLogParts& parts, TStringBuf key) {
         auto fields = parts;
         MarkTruncated(fields, key);
@@ -446,7 +461,7 @@ enum class ELoginLimit { Queue, Receiver };
 // repeat this step with a smaller, negotiated limit without retaining two lines.
 static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_t limit, ELoginLimit target) {
     TLoginSize size{encode, limit};
-    if (const auto bytes = size.Measure(parts)) {
+    if (const auto bytes = size.FitWithMarker(parts)) {
         return bytes;
     }
 
@@ -477,11 +492,11 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
         size_t Bytes; // Zero omits the field.
         bool TryPrefix = false;
     };
-    // Keep an authenticated SID in full whenever possible. A name supplied
-    // on a failed attempt has lower priority than the peer and the outcome.
+    // Keep the authenticated SID in full whenever possible. A token prefix
+    // cannot be used to correlate records, so omit an oversized token.
     static constexpr TReduction bySid[] = {
-        {"sanitized_token", 64}, {"login_user", 64}, {"sanitized_token", 4}, {"login_user", 4},
-        {"sanitized_token", 0}, {"login_user", 0, true}, {"database", 0, true},
+        {"sanitized_token", 0}, {"login_user", 64}, {"login_user", 4}, {"login_user", 0, true},
+        {"database", 0, true},
         {"reason", 4, true}, {"login_user_level", 0, true}, {"remote_address", 0, true},
         {"reason", 0, true}, {"detailed_status", 0, true},
     };
@@ -494,23 +509,15 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
     };
     using TReductions = std::span<const TReduction>;
     const auto reductions = authenticated ? TReductions(bySid) : TReductions(byName);
-    auto keepIfFits = [&](TAuditLogParts& fields) {
-        const auto bytes = size.Measure(fields);
+    auto reduce = [&](TAuditLogParts& fields, TStringBuf key, size_t length) -> size_t {
+        if (!Shorten(fields, key, length)) {
+            return 0;
+        }
+        const auto bytes = size.FitWithMarker(fields);
         if (bytes) {
             parts = std::move(fields);
         }
         return bytes;
-    };
-    auto reduce = [&](TAuditLogParts& fields, TStringBuf key, size_t length) -> size_t {
-        return Shorten(fields, key, length) ? keepIfFits(fields) : 0;
-    };
-    auto abbreviateMarker = [&](TAuditLogParts& fields) -> size_t {
-        // Prefer the actual event fields over the list of omitted keys.
-        if (fields.empty() || fields.back().first != "truncated_fields") {
-            return 0;
-        }
-        fields.back().second = "...";
-        return keepIfFits(fields);
     };
     // Keep the address with the identities before considering any previews.
     // A verified SID takes precedence if both identities cannot fit together.
@@ -530,9 +537,6 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
                     if (const auto bytes = reduce(withPeer, "login_user", 0)) {
                         return bytes;
                     }
-                }
-                if (const auto bytes = abbreviateMarker(withPeer)) {
-                    return bytes;
                 }
                 if (const auto bytes = reduce(withPeer, "reason", 0)) {
                     return bytes;
@@ -558,9 +562,6 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
             if (const auto bytes = reduce(fields, identity, 0)) {
                 return bytes;
             }
-        }
-        if (const auto bytes = abbreviateMarker(fields)) {
-            return bytes;
         }
     }
     return 0;

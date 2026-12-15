@@ -11,19 +11,14 @@ from ydb.tests.stress.oltp_workload.workload import WorkloadRunner
 
 logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'))
 
-def unsupported_index_ttl_types(endpoint, database):
-    flags = {
-        "EnableFulltextIndexTtl": "EIndexTypeGlobalFulltextCompact",
-        "EnableVectorIndexTtl": "EIndexTypeGlobalVectorKmeansTree",
-    }
-    query = urlencode({"database": database, "features": ",".join(flags)})
+def read_index_features(endpoint, database):
+    features = ("EnableFulltextIndexTtl", "EnableVectorIndexTtl", "EnableLocalIndexAsSchemeObject")
+    query = urlencode({"database": database, "features": ",".join(features)})
     with urlopen(f"{endpoint.rstrip('/')}/viewer/json/feature_flags?{query}", timeout=10) as response:
         databases = json.load(response)["Databases"]
     for entry in databases:
         if entry.get("Name") == database:
-            values = {flag["Name"]: flag.get("Current", flag.get("Default")) for flag in entry.get("FeatureFlags", [])}
-            # Older servers omit flags for index types whose TTL support has not shipped.
-            return [index_type for flag, index_type in flags.items() if values.get(flag) is not True]
+            return {flag["Name"]: flag.get("Current", flag.get("Default")) for flag in entry.get("FeatureFlags", [])}
     raise ValueError(f"Viewer returned no feature flags for {database}")
 
 
@@ -36,13 +31,23 @@ if __name__ == "__main__":
     parser.add_argument("--path", default="oltp_workload", help="A path prefix for tables")
     parser.add_argument("--duration", default=10 ** 9, type=lambda x: int(x), help="A duration of workload in seconds.")
     parser.add_argument("--optional-tli-span", action="store_true", help="Allow lock conflicts without a victim span when TLI logging is disabled")
-    parser.add_argument("--monitoring-endpoint", help="Read database index TTL capabilities from the viewer")
+    parser.add_argument("--monitoring-endpoint", help="Read database index capabilities from the viewer")
     args = parser.parse_args()
-    unsupported_ttl = unsupported_index_ttl_types(args.monitoring_endpoint, args.database) if args.monitoring_endpoint else []
+    unsupported_ttl = []
+    named_bloom_indexes = True
+    if args.monitoring_endpoint:
+        features = read_index_features(args.monitoring_endpoint, args.database)
+        named_bloom_indexes = features.get("EnableLocalIndexAsSchemeObject") is True
+        # Older servers omit flags for index types whose TTL support has not shipped.
+        for flag, index_type in (("EnableFulltextIndexTtl", "EIndexTypeGlobalFulltextCompact"),
+                                 ("EnableVectorIndexTtl", "EIndexTypeGlobalVectorKmeansTree")):
+            if features.get(flag) is not True:
+                unsupported_ttl.append(index_type)
     client = InstrumentedYdbClient(args.endpoint, args.database, True, sessions=3000)
     client.wait_connection()
     try:
         with WorkloadRunner(client, args.path, args.duration) as runner:
-            runner.run(require_tli_span=not args.optional_tli_span, unsupported_ttl=unsupported_ttl)
+            runner.run(require_tli_span=not args.optional_tli_span, unsupported_ttl=unsupported_ttl,
+                       named_bloom_indexes=named_bloom_indexes)
     finally:
         client.close()

@@ -218,7 +218,9 @@ TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optio
                     .OrderIterator = firstIt,
                 };
             }
-            if (!result.TryNextInGroup) {
+            if (!result.TryNextInGroup || KeepMessageOrder) {
+                // Compact runs before a client read and drops an expired prefix. While an
+                // ordered head is still stored, a later message of that group is not returned.
                 break;
             }
             // The head of the group contains expired messages. Try to look in the tail of the same group.

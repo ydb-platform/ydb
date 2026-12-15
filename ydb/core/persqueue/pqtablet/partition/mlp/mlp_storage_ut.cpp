@@ -949,6 +949,21 @@ Y_UNIT_TEST(FifoReadDelayedMessageAfterRetentionExpiredHead) {
     UNIT_ASSERT(utils.ReadMessages(10).empty());
 }
 
+Y_UNIT_TEST(FifoReadDoesNotSkipExpiredHead) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now + TDuration::Seconds(20)));
+
+    utils.TimeProvider->Tick(TDuration::Seconds(11));
+    UNIT_ASSERT(utils.ReadMessages(10).empty());
+
+    utils.Storage.Compact();
+    auto messages = utils.ReadMessages(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 1);
+}
+
 Y_UNIT_TEST(NextWithoutKeepMessageOrderStorage) {
     auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
     auto writeTimestamp = timeProvider->Now() - TDuration::Seconds(113);
@@ -3603,9 +3618,9 @@ Y_UNIT_TEST(FairnessWithRetention) {
 
     {
         auto candidates = ProbeCandidates(storage);
-        UNIT_ASSERT_C(!candidates.contains(0), "expired offset 0 must be skipped");
-        UNIT_ASSERT_VALUES_EQUAL(candidates.size(), 2);
-        UNIT_ASSERT(candidates.contains(1));
+        UNIT_ASSERT_C(!candidates.contains(0), "expired head is not returned");
+        UNIT_ASSERT_C(!candidates.contains(1), "a later message of the same group stays behind the head");
+        UNIT_ASSERT_VALUES_EQUAL(candidates.size(), 1);
         UNIT_ASSERT(candidates.contains(2));
     }
 

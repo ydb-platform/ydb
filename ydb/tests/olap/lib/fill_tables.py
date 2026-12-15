@@ -21,6 +21,7 @@ from uuid import uuid4
 
 import requests
 import ydb
+from ydb.query.base import QueryExecMode
 
 from .compaction import compaction_time_left, force_datashard_compact_legacy, force_datashard_compact_sdk, wait_column_compaction
 from .remote_execution import (
@@ -200,24 +201,39 @@ def _has_base_statistics(plan):
         node = nodes.pop()
         for op in node.get('Operators', []):
             if op.get('Name') == 'TableFullScan':
-                return float(op.get('E-Size', 0)) > 0
+                # KQP substitutes these estimates when the table size is unknown.
+                size = float(op.get('E-Size', 0))
+                return size > 0 and not (size == 100000 and float(op.get('E-Rows', 0)) == 1000)
         nodes.extend(node.get('Plans', []))
     return False
 
 
-def _wait_base_statistics(pool, tables, timeout):
+def _wait_base_statistics(pool, tables, timeout, compaction):
     # Without a size estimate ANALYZE can scan every shard separately, even for small tables.
     deadline = monotonic() + timeout
     pending = set(tables)
     LOGGER.info('Waiting for base statistics for %d tables', len(pending))
     while pending and monotonic() < deadline:
         for table in list(pending):
+            if compaction.done():
+                compaction.result()
             remaining = deadline - monotonic()
             if remaining <= 0:
                 break
             try:
                 with pool.checkout(timeout=remaining) as session:
-                    plan = session.explain(f'SELECT * FROM {_quote_table(table)}', result_format=ydb.QueryExplainResultFormat.DICT)
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        break
+                    # QuerySession.explain does not expose RPC settings.
+                    results = session.execute(
+                        f'SELECT * FROM {_quote_table(table)}',
+                        exec_mode=QueryExecMode.EXPLAIN,
+                        settings=ydb.BaseRequestSettings().with_timeout(remaining),
+                    )
+                    for _ in results:
+                        pass
+                    plan = json.loads(session.last_query_stats.query_plan)
                 if _has_base_statistics(plan):
                     pending.remove(table)
             except (ydb.Error, ValueError, TypeError) as error:
@@ -695,6 +711,8 @@ class TableFiller:
                                            interval=stable_for / 4, stable_for=stable_for)
 
             def analyze(table):
+                if compaction.done():
+                    compaction.result()
                 LOGGER.info('Analyzing %s', table)
                 settings = ydb.BaseRequestSettings().with_timeout(timeout)
                 pool.execute_with_retries(f'ANALYZE {_quote_table(table)};', settings=settings)
@@ -702,11 +720,13 @@ class TableFiller:
             with ydb.QuerySessionPool(driver) as pool, ThreadPoolExecutor() as executor:
                 compaction = executor.submit(compact)
                 tables = row_tables + column_tables
-                _wait_base_statistics(pool, tables, timeout=min(timeout, 300))
+                _wait_base_statistics(pool, tables, timeout=min(timeout, 300), compaction=compaction)
+                if compaction.done():
+                    compaction.result()
                 jobs = [executor.submit(analyze, table) for table in tables]
+                compaction.result()
                 for job in jobs:
                     job.result()
-                compaction.result()
 
     @staticmethod
     def _validate_dataset(dataset: Dataset, *, initialize):

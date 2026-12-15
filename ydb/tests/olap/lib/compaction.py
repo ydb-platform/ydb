@@ -200,7 +200,8 @@ def wait_column_compaction(tables, execute_query, *, timeout=None, interval=1, s
     stable_since = {}
     pending_tables = tables
     while pending_tables:
-        remaining = None if deadline is None else deadline - time.monotonic()
+        poll_started = time.monotonic()
+        remaining = None if deadline is None else deadline - poll_started
         if remaining is not None and remaining <= 0:
             raise TimeoutError(f'Compaction timed out for {", ".join(pending_tables)}')
         rows = {row['table_path']: row for row in execute_query(query, remaining)}
@@ -216,7 +217,8 @@ def wait_column_compaction(tables, execute_query, *, timeout=None, interval=1, s
                 if previous.get(table) != snapshot or table not in stable_since:
                     stable_since[table] = now
                     previous[table] = snapshot
-                if now - stable_since[table] < stable_for:
+                # The snapshot could have been read as early as the start of this poll.
+                if poll_started - stable_since[table] < stable_for:
                     pending_tables.append(table)
         if pending_tables:
             delay = interval if deadline is None else min(interval, max(0, deadline - now))

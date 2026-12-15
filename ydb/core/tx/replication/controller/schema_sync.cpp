@@ -63,6 +63,11 @@ bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now) {
     return now >= object.RetryAfter || object.RetryAfter > now + object.RetryDelay;
 }
 
+void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now) {
+    object.RetryDelay = Min(Max(object.RetryDelay * 2, TDuration::Seconds(5)), TDuration::Minutes(10));
+    object.RetryAfter = now + object.RetryDelay;
+}
+
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;

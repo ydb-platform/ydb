@@ -64,6 +64,8 @@ struct TSchemaSyncState {
 // Wall-clock checks that a backward clock step cannot stall: a deadline beyond its interval is due.
 bool IsIntervalDue(TInstant last, TInstant now, TDuration interval);
 bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now);
+// A failed removal of a leaving row is retried by rounds with a growing delay.
+void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

@@ -184,6 +184,17 @@ class TReplication::TImpl: public TLagProvider {
             {
                 continue; // a blocked join waits out its backoff; its cleanup is done
             }
+            if ((object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked)
+                && object.TargetId && !IsBlockedRetryDue(object, now))
+            {
+                const auto* target = Targets.FindPtr(object.TargetId);
+                if (target && target->Ptr->GetDstState() == EDstState::Error
+                    && target->Ptr->GetStreamState() != EStreamState::Creating
+                    && target->Ptr->GetStreamState() != EStreamState::Removing)
+                {
+                    continue; // a failed removal waits out its backoff
+                }
+            }
             if (object.State != ESchemaObjectState::Active || object.MissingCount) {
                 return true;
             }

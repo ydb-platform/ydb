@@ -2327,6 +2327,58 @@ Y_UNIT_TEST_SUITE(StreamResultFreshness) {
     }
 }
 
+Y_UNIT_TEST_SUITE(StreamNameAssignment) {
+    Y_UNIT_TEST(CreatorWaitsForAssignedName) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        CreateSourceTable(env, "bootstrap");
+
+        TAutoPtr<IEventHandle> assign;
+        bool hold = true;
+        TVector<TString> failures;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            // TEvPrivate ids are shared with other components: match by type.
+            if (!ev->HasEvent()) {
+                return;
+            }
+            if (hold && dynamic_cast<TEvPrivate::TEvAssignStreamName*>(ev->GetBase())) {
+                UNIT_ASSERT(!assign);
+                assign = std::move(ev);
+            } else {
+                const auto* result = dynamic_cast<TEvPrivate::TEvCreateStreamResult*>(ev->GetBase());
+                if (result && !result->IsSuccess()) {
+                    failures.push_back(result->ToString());
+                }
+            }
+        });
+
+        const auto info = StartReplication(env);
+        runtime.WaitFor("held stream name assignment", [&] { return bool(assign); });
+        const auto* request = assign->Get<TEvPrivate::TEvAssignStreamName>();
+        const TWorkerId worker(request->ReplicationId, request->TargetId, 0);
+
+        // The alter completes with a Progress while the name is still unassigned.
+        RequestConfigUpdate(env, info, 161);
+
+        hold = false;
+        runtime.Send(assign.Release());
+        runtime.WaitFor("source stream result", [&] {
+            return !failures.empty() || ReadStreamSchemaChanges(env, info.ControllerId, worker).has_value();
+        });
+        UNIT_ASSERT_C(failures.empty(), failures[0]);
+        UNIT_ASSERT_VALUES_EQUAL(ReadPersistedStreamState(runtime, info.ControllerId, worker),
+            static_cast<ui32>(TReplication::EStreamState::Ready));
+
+        const auto description = DescribeReplication(env, info);
+        UNIT_ASSERT(!description->Get()->Record.GetState().HasError());
+        const TString stream = description->Get()->Record.GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+        const auto table = env.GetDescription("/Root/table1").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetCdcStreams(0).GetName(), stream);
+    }
+}
+
 Y_UNIT_TEST_SUITE(StreamRetry) {
     void RetryPausedBootstrapWithPublicConfig(bool failConsumer, bool changeCredentials,
             TDuration responseDelay = TDuration::Zero()) {

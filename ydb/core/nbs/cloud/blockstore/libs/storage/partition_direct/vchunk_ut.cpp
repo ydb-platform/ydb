@@ -243,6 +243,25 @@ struct TFlushFixture: public TBaseFixture
         DrainExecutor(DirectBlockGroup->GetExecutor());
     }
 
+    // Completes every call made so far except the one to the destination,
+    // and returns the index of that call.
+    size_t CompleteCallsExceptTo(
+        TFlushDDiskModel& ddisks,
+        THostIndex destination)
+    {
+        TVector<size_t> completed;
+        size_t pendingCall = 0;
+        for (size_t i = 0; i < ddisks.GetCallCount(); ++i) {
+            if (ddisks.GetCall(i).Destination == destination) {
+                pendingCall = i;
+            } else {
+                completed.push_back(i);
+            }
+        }
+        CompleteCalls(ddisks, completed);
+        return pendingCall;
+    }
+
     void RunTimers()
     {
         RunScheduledTasks().GetValue(TDuration::Seconds(10));
@@ -2661,16 +2680,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
 
         // The flush to host 0 stays pending, the other hosts confirm it.
-        TVector<size_t> confirmed;
-        size_t lateCall = 0;
-        for (size_t i = 0; i < 3; ++i) {
-            if (ddisks.GetCall(i).Destination == 0) {
-                lateCall = i;
-            } else {
-                confirmed.push_back(i);
-            }
-        }
-        CompleteCalls(ddisks, confirmed);
+        const size_t lateCall = CompleteCallsExceptTo(ddisks, 0);
 
         // Host 0 goes offline. Its Sync completes then, and the cleanup
         // timer runs while the host is offline.
@@ -2758,16 +2768,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
 
         // The Sync to host 0 stays pending, the other hosts confirm A.
-        TVector<size_t> confirmed;
-        size_t lateCall = 0;
-        for (size_t i = 0; i < 3; ++i) {
-            if (ddisks.GetCall(i).Destination == 0) {
-                lateCall = i;
-            } else {
-                confirmed.push_back(i);
-            }
-        }
-        CompleteCalls(ddisks, confirmed);
+        const size_t lateCall = CompleteCallsExceptTo(ddisks, 0);
 
         // The flush request to host 0 times out. A is not sent again: the
         // DDisk may still apply the Sync.

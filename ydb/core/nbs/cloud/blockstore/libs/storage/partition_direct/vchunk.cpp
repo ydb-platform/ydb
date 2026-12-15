@@ -1354,6 +1354,10 @@ void TVChunk::OnConfigPersisted(
         TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
     DemoteIfNeeded();
+    // A host that is enabled again may have records queued for flush.
+    if (BlocksDirtyMap->NeedFlush()) {
+        ScheduleCleaningUp();
+    }
 }
 
 void TVChunk::ApplyConfig(

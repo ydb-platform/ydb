@@ -2130,6 +2130,32 @@ Y_UNIT_TEST(WalReplayOfFifoRetentionAcrossZones) {
     UNIT_ASSERT_VALUES_EQUAL(loaded.GetMessageCount(), 0);
 }
 
+// Added, moved to the slow zone by the following gap, and deleted by retention in the same batch.
+// The move is recorded, but the message is absent from both the previous snapshot and AddedMessages.
+Y_UNIT_TEST(WalReplayOfMessageMovedAndDeletedInOneBatch) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto now = timeProvider->Now();
+
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = false});
+    storage.SetRetentionPeriod(TDuration::Seconds(5));
+
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    UNIT_ASSERT(storage.SerializeTo(snapshot));
+
+    UNIT_ASSERT(storage.AddMessage(0, false, 0, now));
+    timeProvider->Tick(TDuration::Seconds(6));
+    UNIT_ASSERT(storage.AddMessage(2, false, 0, timeProvider->Now()));
+    storage.Compact();
+
+    NKikimrPQ::TMLPStorageWAL wal;
+    UNIT_ASSERT(storage.ExtractBatch().SerializeTo(wal));
+
+    TStorage loaded(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = false});
+    UNIT_ASSERT(loaded.Initialize(snapshot));
+    UNIT_ASSERT(loaded.ApplyWAL(wal));
+    UNIT_ASSERT_VALUES_EQUAL(loaded.GetMessageCount(), 1);
+}
+
 Y_UNIT_TEST(StorageSerialization_WAL_WithMoveBaseTime_Deadline) {
     auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
 

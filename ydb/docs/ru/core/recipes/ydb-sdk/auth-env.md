@@ -285,6 +285,7 @@
 
 ```json
 {
+   "token-endpoint": "https://token-exchange.example.com/token",
    "subject-credentials": {
       "type": "JWT",
       "alg": "RS256",
@@ -297,6 +298,7 @@
 
 Поля шаблона:
 
+- `token-endpoint` задаёт адрес сервиса обмена токенов. Замените URL из примера адресом вашего сервиса.
 - `subject-credentials` описывает исходный токен.
 - `type: JWT` включает формирование и подписание JWT-токена.
 - `alg: RS256` задаёт алгоритм подписи.

@@ -1080,6 +1080,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         AssertStatus(readC, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL_C(readC->Get()->GetPayload(0).ConvertToString(), payloadC,
             "Restored batch record C must have the original payload");
+
+        if (eraseThroughB) {
+            const ui32 freeBeforeErase = GetPBFreeSectors(ctx, disk2);
+            SendToDDisk(ctx, disk2.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds2, lsnC));
+            auto barrier = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk2);
+            ctx.SendPDiskResponse(disk2, *barrier, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL_C(GetPBFreeSectors(ctx, disk2), freeBeforeErase + 2,
+                "Erasing the last restored record must free its payload and the shared header");
+        }
     }
 
     Y_UNIT_TEST(BatchWriteRecordRestoredAfterRestart) {

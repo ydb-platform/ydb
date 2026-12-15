@@ -164,6 +164,9 @@ the node of the DDisk stays connected. The effects:
   that contains the range, and the DDisk stays fresh. While the
   synchronization of that chunk waits to start, no record that overlaps
   the chunk is flushed to any DDisk (gate 4).
+- While the copier of that DDisk waits, a stop of the vChunk does not
+  complete, and neither does a partition deletion, which waits for it.
+  This holds for any running copier; see the copier description below.
 - A record that cannot finish flushing stays in the dirty map. The
   restore barrier of the vChunk cannot pass its key, and neither can PB
   barrier cleanup, which is bounded by the smallest live PB key across
@@ -237,6 +240,12 @@ with an error. Successful `EndRangeSync` updates readable/repair state.
 `TVChunk` persists progress and configuration changes. This algorithm uses
 partition memory and ordinary read/write operations; do not describe it as
 one peer-to-peer DDisk wire sync.
+
+A vChunk stop asks its copiers to stop and waits for them. A copier reports
+the stop when it starts its next range, but the vChunk releases the copier
+at once, and a released copier takes no further step. So the stop of a
+vChunk does not complete while one of its copiers is running: copying a
+range, or waiting for conflicting flushes.
 
 ## Host growth and recovery of allocation intent
 

@@ -470,6 +470,9 @@ std::deque<TReadMessage> TStorage::Read(
 }
 
 EOperationResult TStorage::Commit(ui64 messageId) {
+    if (auto [message, _] = GetMessageInt(messageId); message && IsBehindHeadOfOrderedGroup(messageId, *message)) {
+        return EOperationResult::NotInFlight;
+    }
     auto result = DoCommit(messageId, Metrics.TotalCommittedMessageCount);
     if (result == EOperationResult::Success) {
         MarkReceiveAttemptOffsetInvalid(messageId);
@@ -766,6 +769,17 @@ static bool TrackMessageStatusInLockedGroups(const TStorage::EMessageStatus stat
 
 static bool TrackMessageStatusInLockedGroups(const TStorage::TMessage& message) {
     return TrackMessageStatusInLockedGroups(message.GetStatus());
+}
+
+bool TStorage::IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const {
+    if (!KeepMessageOrder || !message.HasMessageGroupId || !TrackMessageStatusInLockedGroups(message)) {
+        return false;
+    }
+    const auto* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
+    if (!group) {
+        return false;
+    }
+    return group->FirstOffset != offset;
 }
 
 void TStorage::TMessageGroups::UpdateLockedMaps(const TLockedGroup& locked, ui32 messageGroupIdHash) {

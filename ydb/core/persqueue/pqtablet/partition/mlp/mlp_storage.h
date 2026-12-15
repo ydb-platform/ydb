@@ -359,6 +359,7 @@ private:
 
     TReadMessage ConvertToReadMessage(ui64 offset, const TMessage& message) const;
     bool IsMessageGroupLocked(const TMessage& message, const absl::flat_hash_set<ui32>& skipMessageGroups) const;
+    bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
 
     std::optional<TReadMessage> ReadForReplay(ui64 offset, TInstant deadline);
     void MarkReceiveAttemptOffsetInvalid(ui64 offset);

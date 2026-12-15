@@ -1256,6 +1256,24 @@ Y_UNIT_TEST(CommitLockedMessage_WithKeepMessageOrder) {
     UNIT_ASSERT_VALUES_EQUAL(metrics.TotalDeletedByRetentionMessageCount, 0);
 }
 
+Y_UNIT_TEST(CommitBehindOrderedHeadIsRejected) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now));
+
+    auto head = utils.ReadMessages(1);
+    UNIT_ASSERT_VALUES_EQUAL(head.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(head.front().Offset, 0);
+
+    UNIT_ASSERT(utils.Storage.Commit(1) == EOperationResult::NotInFlight);
+    UNIT_ASSERT(utils.Commit(0));
+
+    auto next = utils.ReadMessages(1);
+    UNIT_ASSERT_VALUES_EQUAL(next.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(next.front().Offset, 1);
+}
+
 Y_UNIT_TEST(CommitUnlockedMessage) {
     auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
     auto writeTimestamp = timeProvider->Now() - TDuration::Seconds(113);

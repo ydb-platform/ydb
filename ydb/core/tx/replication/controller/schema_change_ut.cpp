@@ -7324,7 +7324,9 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'old'), (2, 'deleted');");
         // The index must be added after the changefeed exists, so that it arrives as a schema change.
         UNIT_ASSERT(WaitFor([&] {
-            return execute("SELECT key FROM `/Root/replica1`;").GetResultSet(0).RowsCount() == 2;
+            const auto rows = session.ExecuteDataQuery("SELECT key FROM `/Root/replica1`;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            return rows.IsSuccess() && rows.GetResultSet(0).RowsCount() == 2;
         }, 600));
         AddSyncIndex(session, "/Root/table1", "by_value");
         execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'new'), (3, 'inserted');");

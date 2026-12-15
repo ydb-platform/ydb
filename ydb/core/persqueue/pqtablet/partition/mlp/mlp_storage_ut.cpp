@@ -4042,7 +4042,7 @@ Y_UNIT_TEST(ReadAttemptReplayOfOrderedTailIsRejected) {
     TUtils loaded(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
     loaded.Storage.SetReceiveAttemptIdPeriod(TDuration::Seconds(30));
     loaded.LoadSnapshot(snapshot);
-    loaded.Storage.FinishInitialization();
+    loaded.Storage.InitMetrics();
 
     TStorage::TPosition position;
     absl::flat_hash_set<ui32> skipMessageGroups;

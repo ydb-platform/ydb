@@ -94,7 +94,20 @@ private:
         const std::function<void(const std::string&, double)> OnSet;
     };
 
+    // Not an IDeltaCounter: the exporter charges its Add one unit of the turn per message.
+    class TPerMessageCounter final : public NMetrics::ICounter {
+    public:
+        void Inc() override {}
+    };
+
 public:
+    // Counters are not logged; a test spends a turn of the exporter with one.
+    std::shared_ptr<NMetrics::ICounter> Counter(
+        const std::string&, const NMetrics::TLabels&, const std::string&, const std::string&) override
+    {
+        return std::make_shared<TPerMessageCounter>();
+    }
+
     std::shared_ptr<NMetrics::IGauge> Gauge(
         const std::string& name, const NMetrics::TLabels& labels, const std::string&, const std::string&) override
     {

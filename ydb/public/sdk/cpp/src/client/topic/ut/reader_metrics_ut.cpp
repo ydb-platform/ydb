@@ -56,6 +56,7 @@ const std::vector<std::string> TopicCounterMetrics{
 };
 const std::string ReceivedBytesMetric = "ydb.topic.reader.received.bytes";
 const std::string SessionErrorsMetric = "ydb.topic.reader.session.errors";
+const std::string LocalBufferMessageAgeMetric = "ydb.topic.reader.local_buffer.message_age.max";
 
 const std::string UnitTopic = "/Root/topic";
 const NMetrics::TLabels UnitTopicLabels{{"topic", UnitTopic}};
@@ -460,7 +461,7 @@ public:
         auto gauge = dynamic_cast<NMetrics::IObservableGaugeRegistry&>(*Registry_).ObservableGauge(
             name, std::move(callback), labels, description, unit);
         // Every reader state also registers its buffer age gauge, which the counts leave out.
-        if (!gauge || name == "ydb.topic.reader.local_buffer.message_age.max") {
+        if (!gauge || name == LocalBufferMessageAgeMetric) {
             return gauge;
         }
         ++State_->Registrations;
@@ -894,8 +895,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         auto& node = AddNode(state, {EVisit::LeaveOne});
         auto thrown = NThreading::NewPromise();
         int requests = 0;
-        registry->OnGauge = [&](const std::string&) {
-            if (++requests == 1) {
+        registry->OnGauge = [&](const std::string& name) {
+            // The reader's buffer registers its age gauge on its own visit, in the next turn of the cycle.
+            if (name != LocalBufferMessageAgeMetric && ++requests == 1) {
                 thrown.SetValue();
                 throw std::runtime_error("registration failed");
             }

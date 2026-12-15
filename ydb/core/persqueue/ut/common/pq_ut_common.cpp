@@ -72,6 +72,9 @@ void PQTabletPrepare(const TTabletPreparationParameters& parameters,
             }
             tabletConfig->SetMeteringMode(parameters.meteringMode);
             auto partitionConfig = tabletConfig->MutablePartitionConfig();
+            if (parameters.MirrorConsumerOffsets) {
+                partitionConfig->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+            }
             if (parameters.writeSpeed > 0) {
                 partitionConfig->SetWriteSpeedInBytesPerSecond(parameters.writeSpeed);
                 partitionConfig->SetBurstSize(parameters.writeSpeed);

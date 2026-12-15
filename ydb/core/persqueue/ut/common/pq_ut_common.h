@@ -267,6 +267,7 @@ struct TTabletPreparationParameters {
     std::optional<uint32_t> metricsLevel;
     std::optional<TString> monitoringProjectId;
     bool AddDefaultConsumer{true};
+    bool MirrorConsumerOffsets{false};
 };
 
 struct TConsumerPreparationParameters {

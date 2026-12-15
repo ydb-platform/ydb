@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Check one static group, its bootstrap, reconfiguration and returning nodes."""
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from spin_runner import classify_search, execute
+
+
+# Each negative control must reach its own assertion or liveness cycle.
+CASES = {
+    "bootstrap": ("bootstrap", "", None),
+    "bootstrap_two_dcs": ("bootstrap", "WEAK_BOOTSTRAP", "surviving"),
+    "bootstrap_without_founders": ("bootstrap", "SELF_AUTHORIZE", "adopted"),
+    "block_4_2": ("geometry", "", None),
+    "mirror_3_dc": ("geometry", "MIRROR", None),
+    "target_only": ("geometry", "MIRROR TARGET_ONLY", "witnesses"),
+    "erased_voter": ("geometry", "MIRROR REUSE_PATH", "witnesses"),
+    "require_old_after_commit": ("geometry", "MIRROR REQUIRE_OLD", "available"),
+    "lost_transfer": ("geometry", "MIRROR REQUIRE_PROGRESS", "available"),
+    "resume_on_destination": ("ballot", "WITNESS_TRANSFER", "partialTransfer"),
+    "turnover": ("ballot", "", None),
+    "ignore_accepted": ("ballot", "IGNORE_ACCEPTED", "!(chosen["),
+    "lowest_ballot": ("ballot", "LOWEST_BALLOT", "!(chosen["),
+    "late_accept": ("ballot", "STALE_WRITE", "!(chosen["),
+    "late_commit": ("ballot", "STALE_COMMIT", "fresh.phase"),
+    "early_apply": ("ballot", "EARLY_APPLY", "confirmed"),
+    "forget_child": ("ballot", "CLEAR_CHILD", "lastOK>0"),
+    "stale_fresh": ("ballot", "BLIND_FRESH", "lastOK>0"),
+    "return": ("return", "", None),
+    "stop_at_old_root": ("return", "LEGACY_GATE", "cycle"),
+    "no_contact": ("return", "NO_CONTACT", "cycle"),
+}
+
+
+def check(directory, name, timeout):
+    model, options, expected = CASES[name]
+    source = model + ".pml"
+    flags = ["-D" + option for option in options.split()]
+    directory.mkdir()
+    shutil.copyfile(Path(__file__).with_name(source), directory / source)
+    liveness = model == "return"
+    commands = [
+        ["spin", "-a", *flags, source],
+        ["cc", "-O1", "-DMEMLIM=512", "-o", "pan", "pan.c"],
+        ["./pan", "-b", "-m10000", "-w20", *(["-a"] if liveness else [])],
+    ]
+    result = {"case": name, "expected": expected, "stages": []}
+
+    def run(command, stage):
+        run_info, output = execute(command, directory, stage + ".log", timeout)
+        result["stages"].append(run_info)
+        return run_info, output
+
+    for command, stage in zip(commands, ("generate", "compile", "search")):
+        info, output = run(command, stage)
+        if info["timed_out"] or info["returncode"]:
+            return dict(result, status="INCOMPLETE", reason=stage)
+
+    status, reason, metrics = classify_search(info, output)
+    if status == "PASS" and expected:
+        status, reason = "CONTROL_FAILED", "expected counterexample missing"
+    elif status == "FAIL":
+        replay, trace = run(["spin", "-t", "-p", *flags, source], "trail")
+        if not replay["timed_out"] and not replay["returncode"]:
+            if expected == "cycle" and reason == "acceptance cycle" and "START OF CYCLE" in trace:
+                status = "EXPECTED_COUNTEREXAMPLE"
+            elif expected and expected != "cycle" and any(
+                "text of failed assertion" in line and expected in line.replace(" ", "")
+                for line in trace.splitlines()
+            ):
+                status, reason = "EXPECTED_COUNTEREXAMPLE", expected
+                if name == "resume_on_destination":
+                    status = "WITNESS"
+    return dict(result, status=status, reason=reason, metrics=metrics)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", action="append", choices=CASES, dest="cases")
+    parser.add_argument("--timeout", type=int, default=90, help="Seconds per subprocess")
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    output = Path(tempfile.mkdtemp(prefix="distconf-static-group-"))
+    print(f"Artifacts: {output}", flush=True)
+    results = []
+    for name in dict.fromkeys(args.cases or CASES):
+        try:
+            result = check(output / name, name, args.timeout)
+        except OSError as error:
+            result = dict(case=name, status="SETUP_FAILED", reason=str(error))
+        results.append(result)
+        print(name, result["status"], result["reason"], flush=True)
+        (output / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
+    counts = Counter(result["status"] for result in results)
+    print(dict(counts))
+    return int(bool(counts.keys() - {"PASS", "EXPECTED_COUNTEREXAMPLE", "WITNESS"}))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

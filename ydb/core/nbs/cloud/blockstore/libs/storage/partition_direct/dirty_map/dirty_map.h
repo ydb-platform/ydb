@@ -51,9 +51,9 @@ public:
         ui16 blockCount);
     ~TBlocksDirtyMap() override;
 
-    // Called each time a record is newly queued for flush or erase, for
-    // example by a PBuffer lock release, a host enabled again, the restore or
-    // a belated write. The owner schedules the work. Records that a flush or
+    // Called each time an event queues a record for flush or erase, for
+    // example a PBuffer lock release, a host enabled again, the restore or a
+    // belated write. The owner schedules the work. Records that a flush or
     // erase pass postpones and queues again do not call it: the owner retries
     // them while they stay queued.
     void SetWorkQueuedCallback(std::function<void()> callback);

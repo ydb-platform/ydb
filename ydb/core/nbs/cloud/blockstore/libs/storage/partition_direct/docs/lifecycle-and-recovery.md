@@ -131,8 +131,10 @@ rest after the pending Sync completes.
 
 Only completion of the transport request ends this wait. The flush
 request timeout ends only the caller's accounting of the request. The
-transport request completes when DDisk answers or when the node of the
-DDisk disconnects.
+transport request completes when DDisk answers, when the request fails
+before DDisk accepts it (it is not delivered, or the DDisk session is
+reset while the request waits for it), or when the node of the DDisk
+disconnects.
 
 A Sync that never completes keeps its block range blocked on its DDisk.
 For example, in a cross-node flush DDisk can wait for its source read

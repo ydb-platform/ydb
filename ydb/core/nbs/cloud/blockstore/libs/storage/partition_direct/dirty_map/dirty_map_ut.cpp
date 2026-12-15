@@ -1441,6 +1441,54 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->EndRangeSync(sync.SyncId, false);
     }
 
+    Y_UNIT_TEST(ShouldStartRangeSyncAfterWholeFlushBatchFinished)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto keys = {MakeKey(10), MakeKey(20)};
+        ui16 start = 10;
+        for (const auto key: keys) {
+            const auto range = TBlockRange16::WithLength(start, 10);
+            dirtyMap->RegisterInflightWrite(key, range);
+            dirtyMap->WriteFinished(
+                key,
+                range,
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+            start += 10;
+        }
+
+        // Both records go to DDisk 0 in one Sync.
+        auto hint = dirtyMap->MakeFlushHint(1);
+        const THostRoute route0{
+            .SourceHostIndex = 0,
+            .DestinationHostIndex = 0};
+        UNIT_ASSERT_VALUES_EQUAL(
+            2,
+            hint.GetAllHints().at(route0).Segments.size());
+
+        // A range sync of DDisk 0 locks the DDisk range once it starts, as
+        // the data copier does.
+        const auto syncRange = TBlockRange16::WithLength(0, 100);
+        auto sync = dirtyMap->BeginRangeSync(0, syncRange);
+        UNIT_ASSERT(!sync.ReadyToStart.HasValue());
+        sync.ReadyToStart.Subscribe(
+            [&](const NThreading::TFuture<void>&)
+            {
+                auto handle = dirtyMap->LockDDiskRange(
+                    syncRange,
+                    MakeHostMask(true, false, false, false, false));
+                dirtyMap->UnLockDDiskRange(handle);
+            });
+
+        dirtyMap->FlushFinished(
+            route0,
+            MakePBufferKeys(hint.GetAllHints().at(route0).Segments),
+            {});
+        UNIT_ASSERT(sync.ReadyToStart.HasValue());
+        dirtyMap->EndRangeSync(sync.SyncId, false);
+    }
+
     Y_UNIT_TEST(ShouldEraseOverlappingWritesInAscendingOrder)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();

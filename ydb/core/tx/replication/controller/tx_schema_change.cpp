@@ -884,6 +884,7 @@ public:
     void Complete(const TActorContext& ctx) override {
         if (ProgressReplication) {
             const auto id = TWorkerId::Parse(Event->Get()->Record.GetWorker());
+            Self->StopIndexedTableWorkers({id.ReplicationId(), id.TargetId()});
             if (auto replication = Self->Find(id.ReplicationId())) {
                 replication->Progress(ctx);
             }
@@ -1299,6 +1300,7 @@ public:
         }
 
         if (Failed) {
+            Self->StopIndexedTableWorkers(key);
             if (auto replication = Self->Find(Event->Get()->ReplicationId)) {
                 replication->Progress(ctx);
             }

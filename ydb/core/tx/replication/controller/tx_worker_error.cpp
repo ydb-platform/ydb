@@ -58,7 +58,7 @@ class TController::TTxWorkerError: public TTxBase {
     bool HoldWorker = false;
     static constexpr TDuration HeldRecheckDelay = TDuration::Seconds(5);
     bool StopReplicationWorkers = false;
-    TVector<TWorkerId> IndexedTableWorkers;
+    bool TargetFailed = false;
 
 public:
     explicit TTxWorkerError(TController* self, const TWorkerId& id, const TString& error, bool sourceOffsetMismatch, TMaybe<ui64> sourceCommittedOffset)
@@ -162,11 +162,7 @@ public:
             {"error", Error});
 
         StopReplicationWorkers = replication->GetConfig().HasTransferSpecific();
-        if (target->GetDstState() != TReplication::EDstState::Error
-            && !replication->GetConfig().GetConsistencySettings().HasGlobal())
-        {
-            IndexedTableWorkers = CollectIndexedTableWorkers(*replication, *target);
-        }
+        TargetFailed = true;
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
 
@@ -241,15 +237,8 @@ public:
             Self->ScheduleProcessQueues();
         }
 
-        if (IndexedTableWorkers) {
-            for (const auto& id : IndexedTableWorkers) {
-                const auto* worker = Self->Workers.FindPtr(id);
-                if (id == WorkerId || !worker || !worker->HasSession()) {
-                    continue;
-                }
-                Self->StopQueue.emplace(id, worker->GetSession());
-            }
-            Self->ScheduleProcessQueues();
+        if (TargetFailed) {
+            Self->StopIndexedTableWorkers({WorkerId.ReplicationId(), WorkerId.TargetId()});
         }
 
         if (RemoveStoppedWorker) {
@@ -274,6 +263,23 @@ public:
 
 void TController::RunTxWorkerError(const TWorkerId& id, const TString& error, const TActorContext& ctx, bool sourceOffsetMismatch, TMaybe<ui64> sourceCommittedOffset) {
     Execute(new TTxWorkerError(this, id, error, sourceOffsetMismatch, sourceCommittedOffset), ctx);
+}
+
+void TController::StopIndexedTableWorkers(const std::pair<ui64, ui64>& key) {
+    const auto replication = Find(key.first);
+    const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+    if (!target || replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+        return;
+    }
+
+    for (const auto& id : CollectIndexedTableWorkers(*replication, *target)) {
+        const auto* worker = Workers.FindPtr(id);
+        if (StoppingWorkers.contains(id) || !worker || !worker->HasSession()) {
+            continue;
+        }
+        StopQueue.emplace(id, worker->GetSession());
+    }
+    ScheduleProcessQueues();
 }
 
 }

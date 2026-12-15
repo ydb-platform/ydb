@@ -182,6 +182,13 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         for (const auto& assigned : build->second.GetAssignments()) {
             WriteTxIdToCommitBackoff.erase(assigned.GetWriteTxId());
         }
+        // Without a GLOBAL replication nothing commits the write txs of a join left by an older controller.
+        if (build->second.GetPhase() == NKikimrReplication::TIndexBuildState::JOINING
+            && !AnyOf(Replications, [](const auto& item) { return item.second->GetConfig().GetConsistencySettings().HasGlobal(); }))
+        {
+            GlobalWriteTxs.DropIndexJoin(TRowVersion::FromProto(build->second.GetJoinVersion()), CommittingTxId);
+            SaveGlobalWriteTxs(db);
+        }
         IndexBuilds.erase(build);
     }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {

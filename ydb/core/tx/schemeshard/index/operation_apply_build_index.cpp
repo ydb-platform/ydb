@@ -341,6 +341,26 @@ ISubOperation::TPtr DropBuildColumn(TOperationId id, const TTxTransaction& tx, T
         }
     }
 
+    const auto* build = FindBuildInfo(*context.SS, config.GetBuildIndexId());
+    const bool generated = config.GetSettings().column_size() == 1 &&
+        config.GetSettings().Getcolumn(0).has_default_from_expression();
+    if (generated || (build && build->IsBuildGeneratedColumn())) {
+        const auto* table = context.SS->Tables.FindPtr(tablePath.Base()->PathId);
+        const ui32 columnId = build && build->IsBuildGeneratedColumn() ? build->BuildColumns.front().ColumnId : 0;
+        const auto* column = table ? (*table)->Columns.FindPtr(columnId) : nullptr;
+        if (!generated || !build || !build->IsBuildGeneratedColumn() || build->DropColumnsTxId != id.GetTxId() ||
+            build->TablePathId != tablePath.Base()->PathId || !columnId ||
+            config.GetSettings().Getcolumn(0).GetColumnId() != columnId ||
+            !column || column->IsDropped() || !column->IsBuildInProgress ||
+            column->Name != config.GetSettings().Getcolumn(0).GetColumnName() ||
+            tx.GetLockGuard().GetOwnerTxId() != ui64(build->LockTxId) ||
+            (build->State != TIndexBuildInfo::EState::Cancellation_DroppingColumns &&
+                build->State != TIndexBuildInfo::EState::Rejection_DroppingColumns))
+        {
+            return CreateReject(id, NKikimrScheme::StatusInvalidParameter, "Generated-column rollback target changed or published");
+        }
+    }
+
     auto mainTableAlter = TransactionTemplate(tablePath.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTable);
     *mainTableAlter.MutableLockGuard() = tx.GetLockGuard();
 

@@ -1,4 +1,7 @@
 #include <ydb/core/base/counters.h>
+#include <ydb/core/protos/counters_schemeshard.pb.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -7,10 +10,12 @@
 #include <ydb/core/tx/datashard/build_index/generated_column.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
+#include <ydb/core/tx/datashard/change_record.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers_flags_n.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/mediator_timecast.h>
 #include <ydb/core/tx/tx_processing.h>
+#include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
 #include <ydb/library/generated_columns/row_program.h>
@@ -1326,6 +1331,348 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
         UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+    }
+
+    Y_UNIT_TEST(PublishedGeneratedColumnSurvivesUnlockAdmissionFailure) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true).RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableGeneratedColumns(runtime);
+        runtime.GetAppData().TenantName = "/MyRoot";
+        auto* limit = runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
+        limit->SetType(COUNTER_IN_FLIGHT_OPS_TxDropLock);
+        limit->SetInFlightLimit(1);
+        const auto sender = runtime.AllocateEdgeActor();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        ui64 txId = 100;
+        for (const TString name : {"Table", "Other"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder() << "Name: \"" << name << R"("
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "a" Type: "Int32" }
+                KeyColumnNames: ["key"]
+            )");
+            env.TestWaitNotification(runtime, txId);
+        }
+        const auto shard = DescribePath(runtime, "/MyRoot/Table", true)
+            .GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        NKikimrMiniKQL::TResult written;
+        TString error;
+        UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
+            (let key '('('key (Uint32 '1))))
+            (let row '('('a (Int32 '41))))
+            (return (AsList (UpdateRow '__user__Table key row)))
+        ))", written, error), NKikimrProto::OK);
+        UNIT_ASSERT_C(error.empty(), error);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "Stream"
+                Mode: ECdcStreamModeNewAndOldImages
+                Format: ECdcStreamFormatJson
+                SchemaChanges: true
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        THashSet<ui64> publishedRecords;
+        ui32 publishedColumnId = 0;
+        auto records = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRecords>([&](auto& event) {
+            for (const auto& record : event->Get()->Records) {
+                const auto* change = dynamic_cast<const NDataShard::TChangeRecord*>(record.Get());
+                if (!change || change->GetKind() != NDataShard::TChangeRecord::EKind::CdcSchemaChange) {
+                    continue;
+                }
+                NKikimrSchemeOp::TTableDescription schema;
+                change->GetSchema()->GetSchema(schema);
+                for (const auto& column : schema.GetColumns()) {
+                    if (column.GetName() == "g" && !column.GetIsBuildInProgress()) {
+                        UNIT_ASSERT_VALUES_EQUAL(column.GetTypeId(), NScheme::NTypeIds::Int32);
+                        if (publishedColumnId) {
+                            UNIT_ASSERT_VALUES_EQUAL(column.GetId(), publishedColumnId);
+                        }
+                        publishedColumnId = column.GetId();
+                        publishedRecords.insert(change->GetOrder());
+                    }
+                }
+            }
+        });
+        TestLock(runtime, ++txId, "/MyRoot", "Other");
+        const auto lockId = txId;
+        env.TestWaitNotification(runtime, lockId);
+        const auto otherUnlockId = ++txId;
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTransaction().GetTxId() == otherUnlockId;
+        });
+        TestUnlock(runtime, otherUnlockId, lockId, "/MyRoot", "Other");
+        runtime.WaitFor("unrelated unlock occupying admission slot", [&] { return !plans.empty(); });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlocks(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> cleanup(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropColumnBuild;
+        });
+        const auto buildId = ++txId;
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("published build awaiting unlock", [&] { return !unlocks.empty(); });
+        const auto published = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(FindColumn(published, "g"));
+        UNIT_ASSERT(!FindColumn(published, "g")->GetIsBuildInProgress());
+        UNIT_ASSERT_VALUES_EQUAL(FindColumn(published, "g")->GetTypeId(), NScheme::NTypeIds::Int32);
+        CheckGeneratedColumn(published, "g", "a + 1", true, {"a"});
+        const auto checkValue = [&](i32 expected) {
+            const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
+            const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+            UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["key"]), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(rows[0]["g"].GetDataType(), NScheme::NTypeIds::Int32);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["g"]), expected);
+        };
+        checkValue(42);
+        auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto* query = request->Record.MutableRequest();
+        query->SetDatabase("/MyRoot");
+        query->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        query->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
+        query->SetQuery("UPDATE `/MyRoot/Table` SET a = 50 WHERE key = 1u;");
+        query->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
+        query->MutableTxControl()->set_commit_tx(true);
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+        const auto response = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS,
+            response->Get()->Record.DebugString());
+        checkValue(51);
+        runtime.WaitFor("published CDC schema record", [&] { return !publishedRecords.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(publishedRecords.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(publishedColumnId, FindColumn(published, "g")->GetId());
+        const auto firstUnlockId = unlocks.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == firstUnlockId;
+        });
+        unlocks.Unblock(1);
+        runtime.WaitFor("real unlock admission rejection", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusResourceExhausted);
+        const auto delayedRejection = replies.front()->Get()->Record;
+        plans.Stop().Unblock();
+        env.TestWaitNotification(runtime, otherUnlockId);
+        replies.Unblock(1);
+        runtime.WaitFor("published unlock retry or destructive cleanup", [&] { return !unlocks.empty() || !cleanup.empty(); });
+        UNIT_ASSERT_C(cleanup.empty(), "Published generated column entered destructive rollback after real unlock admission rejection");
+        UNIT_ASSERT_VALUES_UNEQUAL(unlocks.front()->Get()->Record.GetTxId(), firstUnlockId);
+        const auto retryId = unlocks.front()->Get()->Record.GetTxId();
+        unlocks.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.WaitFor("unlock retry after restart", [&] { return !unlocks.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(unlocks.front()->Get()->Record.GetTxId(), retryId);
+        auto delayed = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
+        delayed->Record = delayedRejection;
+        runtime.Send(new IEventHandle(unlocks.front()->Sender, sender, delayed.Release()));
+        replies.Stop().Unblock();
+        unlocks.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT(cleanup.empty());
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        UNIT_ASSERT_VALUES_EQUAL(publishedRecords.size(), 1u);
+        checkValue(51);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "after" Type: "Int32" })");
+        env.TestWaitNotification(runtime, txId);
+        checkValue(51);
+    }
+
+    Y_UNIT_TEST(UnacceptedGeneratedUnlockCompletionRetainsIdentity) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableGeneratedColumns(runtime);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto sender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlocks(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
+        const auto buildId = ++txId;
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("published unlock", [&] { return !unlocks.empty(); });
+        const auto unlockId = unlocks.front()->Get()->Record.GetTxId();
+        const auto schemeShardActor = unlocks.front()->Sender;
+        unlocks.clear(); // The operation has not been accepted and its path lock remains.
+        auto ambiguous = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            NKikimrScheme::StatusAlreadyExists, unlockId, TTestTxConfig::SchemeShard, "ambiguous unlock reply");
+        runtime.Send(new IEventHandle(schemeShardActor, sender, ambiguous.Release()));
+        // SchemeShard reports completion for an unknown tx too. This must resolve the
+        // same identity, since neither the ambiguous reply nor completion proves release.
+        runtime.WaitFor("same unlock after completion without release", [&] { return !unlocks.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(unlocks.front()->Get()->Record.GetTxId(), unlockId);
+        const auto pending = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_UNEQUAL(pending.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        unlocks.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "after" Type: "Int32" })");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(DeclinedGeneratedInitiateDropsHiddenColumn) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableGeneratedColumns(runtime);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto sender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> initiates(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateColumnBuild;
+        });
+        const auto buildId = ++txId;
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("hidden column before Initiate", [&] { return !initiates.empty(); });
+        const auto hidden = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(FindColumn(hidden, "g"));
+        UNIT_ASSERT(FindColumn(hidden, "g")->GetIsBuildInProgress());
+        const auto initiateId = initiates.front()->Get()->Record.GetTxId();
+        const auto schemeShardActor = initiates.front()->Sender;
+        auto declined = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            NKikimrScheme::StatusInvalidParameter, initiateId, TTestTxConfig::SchemeShard, "declined Initiate after ALTER");
+        initiates.clear();
+        initiates.Stop();
+        runtime.Send(new IEventHandle(schemeShardActor, sender, declined.Release()));
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED);
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "after" Type: "Int32" })");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST_TWIN(PublishedGeneratedUnlockRechecksOwnerAfterRestart, Replacement) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableGeneratedColumns(runtime);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto sender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlocks(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock &&
+                event->Get()->Record.GetTxId() > 1000;
+        });
+        const auto buildId = ++txId;
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("published unlock", [&] { return !unlocks.empty(); });
+        const auto lockId = unlocks.front()->Get()->Record.GetTransaction(0).GetLockGuard().GetOwnerTxId();
+        const auto unlockId = unlocks.front()->Get()->Record.GetTxId();
+        const auto schemeShardActor = unlocks.front()->Sender;
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocations(runtime, [&](const auto& event) {
+            return event->Cookie == buildId;
+        });
+        auto declined = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            NKikimrScheme::StatusInvalidParameter, unlockId, TTestTxConfig::SchemeShard, "declined unlock before allocation");
+        unlocks.clear();
+        runtime.Send(new IEventHandle(schemeShardActor, sender, declined.Release()));
+        runtime.WaitFor("fresh unlock id allocation", [&] { return !allocations.empty(); });
+        TestUnlock(runtime, ++txId, lockId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+        if (Replacement) {
+            TestLock(runtime, ++txId, "/MyRoot", "Table");
+            env.TestWaitNotification(runtime, txId);
+        }
+        const auto replacementLockId = txId;
+        if (Replacement) {
+            allocations.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        } else {
+            allocations.Stop().Unblock();
+        }
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT_C(unlocks.empty(), "Recovery proposed an unlock without the build's lock");
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        const auto published = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(FindColumn(published, "g"));
+        UNIT_ASSERT(!FindColumn(published, "g")->GetIsBuildInProgress());
+        if (Replacement) {
+            TestUnlock(runtime, ++txId, replacementLockId, "/MyRoot", "Table");
+            env.TestWaitNotification(runtime, txId);
+        }
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "after" Type: "Int32" })");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST_TWIN(ActiveGeneratedUnlockSurvivesRestart, AcceptedReply) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableGeneratedColumns(runtime);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto sender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlocks(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
+        const auto buildId = ++txId;
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("published unlock", [&] { return !unlocks.empty(); });
+        const auto unlockId = unlocks.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == unlockId;
+        });
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTransaction().GetTxId() == unlockId;
+        });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> completion(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == unlockId;
+        });
+        unlocks.Unblock(1);
+        runtime.WaitFor("active unlock before plan", [&] { return !replies.empty() && !plans.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        if (AcceptedReply) {
+            replies.Unblock(1);
+            runtime.WaitFor("accepted unlock subscription", [&] { return !completion.empty(); });
+        }
+        replies.clear();
+        completion.clear();
+        plans.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.WaitFor("active unlock recovery subscription", [&] { return !completion.empty() || !unlocks.empty(); });
+        UNIT_ASSERT_C(unlocks.empty(), "Active unlock lost its accepted identity after releasing the lock entry");
+        const auto pending = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_UNEQUAL(pending.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        runtime.WaitFor("restored original unlock plan", [&] { return !plans.empty(); });
+        plans.Stop().Unblock();
+        completion.Stop().Unblock();
+        replies.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT(unlocks.empty());
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "after" Type: "Int32" })");
+        env.TestWaitNotification(runtime, txId);
     }
 
     Y_UNIT_TEST(RejectedGeneratedCancelRemainsCancelled) {

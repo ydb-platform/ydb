@@ -4032,6 +4032,24 @@ public:
             }
             break;
         case TIndexBuildInfo::EState::Unlocking:
+            if (buildInfo.IsBuildGeneratedColumn()) {
+                const bool active = Self->Operations.contains(buildInfo.UnlockTxId);
+                const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
+                if (!active && buildInfo.UnlockTxStatus != NKikimrScheme::StatusAccepted &&
+                    (!owner || *owner != buildInfo.LockTxId))
+                {
+                    // Recheck after restart or allocation: never unlock a replacement owner's lock.
+                    Self->TxIdToIndexBuilds.erase(buildInfo.UnlockTxId);
+                    ChangeState(BuildId, TIndexBuildInfo::EState::Done);
+                    Progress(BuildId);
+                    break;
+                }
+                if (active && buildInfo.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
+                    buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
+                    NIceDb::TNiceDb db(txc.DB);
+                    Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                }
+            }
             if (buildInfo.UnlockTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
             } else if (buildInfo.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
@@ -4039,6 +4057,21 @@ public:
             } else if (!buildInfo.UnlockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.UnlockTxId)));
             } else {
+                if (buildInfo.IsBuildGeneratedColumn()) {
+                    const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
+                    if (owner && *owner == buildInfo.LockTxId) {
+                        // Completion alone does not prove release. Resolve the same identity;
+                        // only a definite proposal rejection permits allocating a fresh id.
+                        if (!Self->Operations.contains(buildInfo.UnlockTxId)) {
+                            buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
+                        }
+                        buildInfo.UnlockTxDone = false;
+                        NIceDb::TNiceDb db(txc.DB);
+                        Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                        Progress(BuildId);
+                        break;
+                    }
+                }
                 // A timeout can open pipes for a final best-effort release.
                 CloseHnswPipes = bool(buildInfo.HnswWaitStartedAt);
                 ChangeState(BuildId, TIndexBuildInfo::EState::Done);
@@ -5526,6 +5559,37 @@ public:
         case TIndexBuildInfo::EState::Unlocking:
         {
             Y_ENSURE(txId == buildInfo.UnlockTxId);
+
+            if (buildInfo.IsBuildGeneratedColumn()) {
+                // Publication is irreversible. A rejected unlock cannot roll back the column.
+                if (Self->Operations.contains(txId) ||
+                    buildInfo.UnlockTxStatus == NKikimrScheme::StatusAccepted)
+                {
+                    buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
+                    Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                } else if (const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
+                    !owner || *owner != buildInfo.LockTxId)
+                {
+                    // The lock has already gone, possibly replaced by a different owner.
+                    // Completion of a rejected transaction alone does not prove release.
+                    Self->TxIdToIndexBuilds.erase(txId);
+                    ChangeState(BuildId, TIndexBuildInfo::EState::Done);
+                } else if (rejectedProposal()) {
+                    Self->TxIdToIndexBuilds.erase(txId);
+                    buildInfo.UnlockTxId = InvalidTxId;
+                    buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
+                    buildInfo.UnlockTxDone = false;
+                    Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                    RetryCleanup = true;
+                    return true;
+                } else {
+                    // An ambiguous reply retains the transaction identity until resolved.
+                    buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
+                    Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                }
+                Progress(BuildId);
+                return true;
+            }
 
             if (shouldRetry()) {
                 buildInfo.UnlockTxId = InvalidTxId;

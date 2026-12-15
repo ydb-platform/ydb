@@ -14,6 +14,10 @@ offset order. The current head is `TSingleMessageGroupIdInfo::FirstOffset`.
 
 ## KeepMessageOrder
 
+`KeepMessageOrder` is fixed when the consumer is created. Do not change it
+later: `ALTER CONSUMER` rejects `keep_messages_order`, and
+`UpdateStorageConfig` aborts if the stored value and the new config differ.
+
 Applies to messages that have a message group. Inside one group:
 
 * A message is given out by setting it to `Locked`, one at a time, in

@@ -15,8 +15,11 @@ namespace NUnifiedAgent {
 
     THolder<IRecordConverter> MakeDefaultRecordConverter(bool stripTrailingNewLine = true);
 
-    class IDeferredLogBackend : public TLogBackend {
+    // Only the default converter can provide the record metadata without
+    // modifying the payload. Custom converters receive complete records.
+    class IDeferredLogBackend {
     public:
+        virtual ~IDeferredLogBackend() = default;
         virtual void WriteDeferred(ELogPriority priority, TDeferredPayload payload) = 0;
     };
 

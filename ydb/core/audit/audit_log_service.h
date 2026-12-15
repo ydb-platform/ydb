@@ -28,7 +28,7 @@ class ILimitedAuditLogBackend {
 public:
     virtual ~ILimitedAuditLogBackend() = default;
     virtual size_t MaxRecordBytes() const = 0;
-    virtual std::function<TString(TString)> MakePayloadEncoder() const = 0;
+    virtual std::function<TString(TStringBuf)> GetJsonEnvelope() const = 0;
     virtual void WriteDeferred(size_t size, std::function<TString(size_t)> format) = 0;
 };
 

@@ -1,3 +1,4 @@
+#include <library/cpp/unified_agent_client/backend.h>
 #include <library/cpp/unified_agent_client/client_impl.h>
 #include <library/cpp/unified_agent_client/grpc_io.h>
 
@@ -22,6 +23,16 @@ namespace {
             Completed = true;
         }
     };
+}
+
+TEST(TGrpcBatch, CustomConvertersReceiveOnlyRegularRecords) {
+    struct TPrefixConverter final : IRecordConverter {
+        TClientMessage Convert(const TLogRecord& record) const override {
+            return {TString("prefix:") + TString(record.Data, record.Len)};
+        }
+    };
+    auto backend = MakeLogBackend(TClientParameters("unix:///dev/null"), {}, MakeHolder<TPrefixConverter>());
+    EXPECT_EQ(dynamic_cast<IDeferredLogBackend*>(backend.Get()), nullptr);
 }
 
 TEST(TGrpcBatch, DeferFormattingUntilTheReceiverLimitIsKnown) {

@@ -24,16 +24,12 @@ public:
         return Limit;
     }
 
-    std::function<TString(TString)> MakePayloadEncoder() const override {
-        return [envelope = JsonEnvelope](TString line) {
-            if (envelope) {
-                line = envelope->ApplyJsonEnvelope(line);
-            }
-            // Same convention as the default Unified Agent record converter.
-            if (line.EndsWith('\n')) {
-                line.pop_back();
-            }
-            return line;
+    std::function<TString(TStringBuf)> GetJsonEnvelope() const override {
+        if (!JsonEnvelope) {
+            return {};
+        }
+        return [envelope = JsonEnvelope](TStringBuf line) {
+            return envelope->ApplyJsonEnvelope(line);
         };
     }
 

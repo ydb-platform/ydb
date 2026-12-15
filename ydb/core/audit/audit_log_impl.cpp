@@ -1,5 +1,7 @@
 #include <util/charset/utf8.h>
 #include <util/generic/algorithm.h>
+#include <util/stream/length.h>
+#include <util/stream/null.h>
 #include <util/string/hex.h>
 
 #include <library/cpp/json/writer/json.h>
@@ -107,10 +109,16 @@ static bool IsLoginOrLogout(const TAuditLogParts& parts) {
         || (operation == "LOGOUT" && component == "web-login");
 }
 
-static bool NeedsTxtQuotes(TStringBuf value) {
-    // Keep literal backslashes in ordinary SIDs. A leading quote always starts
-    // a JSON string, so extending a SID prefix never switches it back to plain text.
-    return value.StartsWith('"') || value.Contains(", ") || AnyOf(value, NEscJ::IsControl);
+static size_t PlainTxtPrefix(TStringBuf value) {
+    if (value.StartsWith('"')) {
+        return 0;
+    }
+    for (size_t i = 0; i != value.size(); ++i) {
+        if (NEscJ::IsControl(value[i]) || (i && value[i - 1] == ',' && value[i] == ' ')) {
+            return i;
+        }
+    }
+    return value.size();
 }
 
 static void WriteQuotedTxtValue(IOutputStream& out, TStringBuf value) {
@@ -133,6 +141,11 @@ static void WriteQuotedTxtValue(IOutputStream& out, TStringBuf value) {
     out << '"';
 }
 
+static bool QuoteTxtLoginValue(TStringBuf key, TStringBuf value) {
+    return (key == "subject" || key == "login_user" || key == "reason")
+        && PlainTxtPrefix(value) != value.size();
+}
+
 TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
     const bool isLoginOrLogout = IsLoginOrLogout(parts);
     TStringStream ss;
@@ -141,8 +154,7 @@ TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
         if (it != parts.begin())
             ss << ", ";
         ss << it->first << "=";
-        if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")
-            && NeedsTxtQuotes(it->second)) {
+        if (isLoginOrLogout && QuoteTxtLoginValue(it->first, it->second)) {
             WriteQuotedTxtValue(ss, it->second);
         } else {
             ss << it->second;
@@ -200,57 +212,167 @@ static bool Shorten(TAuditLogParts& fields, TStringBuf key, size_t length) {
     return true;
 }
 
-// Select the longest UTF-8 prefix after escaping and applying any envelope.
-static TString FitPrefix(TAuditLogParts& parts, TStringBuf key, const auto& tryFormat, size_t limit) {
-    auto fields = parts;
-    MarkTruncated(fields, key);
-    auto it = FindIf(fields, [key](const auto& field) { return field.first == key; });
-    if (it == fields.end() || it->second == "{none}" || it->second.empty()) {
-        return {};
-    }
-    const TString value = std::move(it->second);
-    it->second.clear();
-    const auto base = tryFormat(fields);
-    if (!base || base.size() >= limit) {
-        return {};
-    }
-    size_t lo = 1;
-    size_t hi = Min(value.size() - 1, limit - base.size());
-    TString best;
-    TString prefix;
-    size_t n = hi;
-    while (lo <= hi) {
-        it->second = TString(Utf8TruncateRobust(value, n));
-        if (it->second.empty()) {
-            lo = n + 1;
-        } else if (auto line = tryFormat(fields)) {
-            best = std::move(line);
-            prefix = it->second;
-            lo = n + 1;
-        } else {
-            hi = n - 1;
+struct TLoginEncoder {
+    TAuditLogItemBuilder Build;
+    TInstant Time;
+    std::function<TString(TStringBuf)> Envelope;
+
+    TString operator()(const TAuditLogParts& fields) const {
+        auto line = Build(Time, fields);
+        if (Envelope) {
+            line = Envelope(line);
         }
-        n = (lo + hi) / 2;
+        // Match the default Unified Agent record converter.
+        if (line.EndsWith('\n')) {
+            line.pop_back();
+        }
+        return line;
     }
-    if (best) {
-        it->second = std::move(prefix);
-        parts = std::move(fields);
+
+    // Count just the changing value. Only a JSON envelope needs to see the
+    // escaped bytes of the inner string. Its fixed part is already in the base.
+    size_t ValueBytes(TStringBuf value, bool quoted) const {
+        TCountingOutput bytes(&Cnull);
+        TStringStream inner;
+        IOutputStream* out = &bytes;
+        if (Envelope) {
+            out = &inner;
+        }
+        if (Build == GetTxtLog) {
+            if (quoted) {
+                WriteQuotedTxtValue(*out, value);
+            } else {
+                out->Write(value);
+            }
+        } else {
+            const auto mode = Build == GetJsonLog ? NJsonWriter::HEM_UNSAFE : NJsonWriter::HEM_DONT_ESCAPE_HTML;
+            NJsonWriter::TBuf(mode, out).WriteString(value);
+        }
+        if (Envelope) {
+            NJsonWriter::TBuf(NJsonWriter::HEM_UNSAFE, &bytes).WriteString(inner.Str());
+            return bytes.Counter() - 2; // The surrounding JSON string already exists.
+        }
+        return bytes.Counter();
     }
-    return best;
-}
+
+    size_t PrefixBytes(TStringBuf value, size_t budget, bool quoted) const {
+        const auto frame = ValueBytes({}, quoted);
+        // JSON fields are already quoted in the empty record. TXT fields
+        // acquire their quotes only when the prefix needs escaping.
+        if (quoted) {
+            if (frame >= budget) {
+                return 0;
+            }
+            budget -= frame;
+        }
+        size_t used = 0;
+        size_t lo = 1;
+        size_t hi = Min(value.size(), budget);
+        size_t n = hi;
+        while (lo <= hi) {
+            // Each probe measures only the new suffix. Keep a preceding comma
+            // in view in case a space completes a TXT field delimiter.
+            const size_t end = Utf8TruncateRobust(value, n).size();
+            const size_t start = used && value[used - 1] == ',' ? used - 1 : used;
+            const size_t cost = ValueBytes(value.SubStr(start, end - start), quoted) - frame - (used - start);
+            if (cost <= budget) {
+                budget -= cost;
+                used = end;
+                lo = n + 1;
+            } else {
+                hi = n - 1;
+            }
+            n = (lo + hi) / 2;
+        }
+        return used;
+    }
+
+    size_t PrefixBytes(TStringBuf value, size_t budget) const {
+        // No supported encoding shrinks the input. Avoid scanning a long
+        // name for a TXT delimiter past the receiver's byte limit.
+        value = Utf8TruncateRobust(value, Min(value.size(), budget));
+        if (Build != GetTxtLog) {
+            return PrefixBytes(value, budget, false);
+        }
+        const size_t plain = PlainTxtPrefix(value);
+        const size_t fit = PrefixBytes(value.Head(plain), budget, false);
+        if (fit < plain || plain == value.size()) {
+            return fit;
+        }
+        return Max(plain, PrefixBytes(value, budget, true));
+    }
+};
+
+struct TLoginSize {
+    const TLoginEncoder& Encoder;
+    const size_t Limit;
+    // Each key denotes one field. Reductions only ever take prefixes, so the
+    // pair (key, source length) identifies the same bytes across attempts.
+    TMap<std::pair<TString, size_t>, size_t> LargeValues{};
+
+    size_t Measure(const TAuditLogParts& fields) {
+        if (FieldBytes(fields) > Limit) {
+            return 0;
+        }
+        // Keep ordinary records on the direct path. For large fields count
+        // their escaped bytes once and serialize only the remaining structure.
+        size_t extra = 0;
+        TAuditLogParts small;
+        for (size_t i = 0; i < fields.size(); ++i) {
+            const auto& [key, value] = fields[i];
+            if (value.size() < 4096) {
+                continue;
+            }
+            auto [it, inserted] = LargeValues.try_emplace(std::make_pair(key, value.size()), 0);
+            if (inserted) {
+                const bool quoted = Encoder.Build == GetTxtLog && QuoteTxtLoginValue(key, value);
+                it->second = Encoder.ValueBytes(value, quoted) - Encoder.ValueBytes({}, false);
+            }
+            extra += it->second;
+            if (extra > Limit) {
+                return 0;
+            }
+            if (small.empty()) {
+                small = fields;
+            }
+            small[i].second.clear();
+        }
+        const auto size = Encoder(small.empty() ? fields : small).size() + extra;
+        return size <= Limit ? size : 0;
+    }
+
+    size_t FitPrefix(TAuditLogParts& parts, TStringBuf key) {
+        auto fields = parts;
+        MarkTruncated(fields, key);
+        auto it = FindIf(fields, [key](const auto& field) { return field.first == key; });
+        if (it == fields.end() || it->second == "{none}" || it->second.empty()) {
+            return 0;
+        }
+        const TString value = std::move(it->second);
+        it->second.clear();
+        const auto base = Measure(fields);
+        if (!base || base >= Limit) {
+            return 0;
+        }
+        const size_t n = Encoder.PrefixBytes(value, Limit - base);
+        if (!n) {
+            return 0;
+        }
+        it->second = value.substr(0, n);
+        const auto size = Measure(fields);
+        if (size) {
+            parts = std::move(fields);
+        }
+        return size;
+    }
+};
 
 // Compact the source fields before putting them in the queue. The session can
 // repeat this step with a smaller, negotiated limit without retaining two lines.
-static TString FormatLimitedLogin(TAuditLogParts& parts, const auto& encode, size_t limit) {
-    const auto tryFormat = [&](const TAuditLogParts& fields) -> TString {
-        if (FieldBytes(fields) > limit) {
-            return {};
-        }
-        auto line = encode(fields);
-        return line.size() <= limit ? std::move(line) : TString{};
-    };
-    if (auto line = tryFormat(parts)) {
-        return line;
+static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_t limit) {
+    TLoginSize size{encode, limit};
+    if (const auto bytes = size.Measure(parts)) {
+        return bytes;
     }
 
     // Without an authenticated SID the attempted name is the only account
@@ -262,8 +384,8 @@ static TString FormatLimitedLogin(TAuditLogParts& parts, const auto& encode, siz
     const bool partial = !parts.empty() && parts.back().first == "truncated_fields"
         && parts.back().second.Contains(identity);
     if (partial || !authenticated) {
-        if (auto line = FitPrefix(parts, partial ? identity : "reason", tryFormat, limit)) {
-            return line;
+        if (const auto bytes = size.FitPrefix(parts, partial ? identity : "reason")) {
+            return bytes;
         }
     }
 
@@ -277,11 +399,13 @@ static TString FormatLimitedLogin(TAuditLogParts& parts, const auto& encode, siz
     static constexpr TReduction bySid[] = {
         {"sanitized_token", 64}, {"login_user", 64}, {"sanitized_token", 4}, {"login_user", 4},
         {"sanitized_token", 0}, {"login_user", 0, true}, {"database", 0, true},
-        {"reason", 4, true}, {"remote_address", 0, true}, {"reason", 0, true},
+        {"reason", 4, true}, {"login_user_level", 0, true}, {"remote_address", 0, true},
+        {"detailed_status", 0, true}, {"reason", 0, true},
     };
     static constexpr TReduction byName[] = {
         {"reason", 64, true}, {"reason", 4, true}, {"sanitized_token", 0},
-        {"database", 0}, {"subject", 0, true}, {"remote_address", 0, true}, {"reason", 0, true},
+        {"database", 0}, {"login_user_level", 0}, {"remote_address", 0, true}, {"detailed_status", 0, true},
+        {"reason", 0, true}, {"subject", 0, true},
     };
     using TReductions = std::span<const TReduction>;
     const auto reductions = authenticated ? TReductions(bySid) : TReductions(byName);
@@ -292,34 +416,32 @@ static TString FormatLimitedLogin(TAuditLogParts& parts, const auto& encode, siz
         auto fields = parts;
         for (const auto& step : reductions) {
             if (Shorten(fields, step.Key, step.Bytes)) {
-                if (auto line = tryFormat(fields)) {
+                if (const auto bytes = size.Measure(fields)) {
                     parts = std::move(fields);
-                    return line;
+                    return bytes;
                 }
             }
             if (allowPrefix && step.TryPrefix) {
-                if (auto line = FitPrefix(fields, identity, tryFormat, limit)) {
+                if (const auto bytes = size.FitPrefix(fields, identity)) {
                     parts = std::move(fields);
-                    return line;
+                    return bytes;
                 }
             }
         }
         if (allowPrefix && Shorten(fields, identity, 0)) {
-            if (auto line = tryFormat(fields)) {
+            if (const auto bytes = size.Measure(fields)) {
                 parts = std::move(fields);
-                return line;
+                return bytes;
             }
         }
     }
-    return {};
+    return 0;
 }
 
 static void WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBuilder build,
         TInstant time, TAuditLogParts parts) {
-    const auto encode = [build, time, encoder = backend.MakePayloadEncoder()](const TAuditLogParts& fields) {
-        return encoder(build(time, fields));
-    };
-    const size_t size = FormatLimitedLogin(parts, encode, backend.MaxRecordBytes()).size();
+    const TLoginEncoder encode{build, time, backend.GetJsonEnvelope()};
+    const size_t size = FitLogin(parts, encode, backend.MaxRecordBytes());
     if (!size) {
         // Account for rejected input without expanding an unbounded name.
         backend.WriteDeferred(FieldBytes(parts), {});
@@ -330,7 +452,7 @@ static void WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBui
             return encode(fields);
         }
         auto compact = fields;
-        return FormatLimitedLogin(compact, encode, limit);
+        return FitLogin(compact, encode, limit) ? encode(compact) : TString{};
     });
 }
 

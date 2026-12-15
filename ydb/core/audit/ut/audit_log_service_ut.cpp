@@ -342,6 +342,24 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(result, R"("truncated_fields":"reason")");
     }
 
+    Y_UNIT_TEST(LoggingLoginFitsEscapedDiagnostic) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, NKikimrConfig::TAppConfig{});
+        const TString name(480 * 1024, '"');
+        const auto result = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "127.0.0.1"},
+            {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"detailed_status", "UNAUTHORIZED"}, {"reason", "Cannot find user '" + name + "'"},
+            {"database", "/Root"}, {"login_user", name},
+        });
+        const auto bytes = NUnifiedAgent::SizeOf(AgentMessage(result));
+        UNIT_ASSERT_LE(bytes, 1024 * 1024);
+        UNIT_ASSERT_GT(bytes + 2, 1024 * 1024);
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(result.substr(result.find('{')), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["login_user"].GetStringSafe(), name);
+        UNIT_ASSERT_VALUES_EQUAL(json["truncated_fields"].GetStringSafe(), "reason");
+    }
+
     Y_UNIT_TEST(LoggingLoginRespectsSmallerReceiverLimit) {
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, NKikimrConfig::TAppConfig{});
         const TString name(130919, 'a');
@@ -455,6 +473,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         });
         UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), limit);
         const auto compact = FormatForReceiver(test, limit + 1);
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}");
+        UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}");
         UNIT_ASSERT_STRING_CONTAINS(compact, "login_user=bob");
         UNIT_ASSERT_LE(AgentRequestSize(result), 512);
         NJson::TJsonValue envelope;
@@ -599,12 +619,43 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
                 const auto received = FormatForReceiver(test, limit);
                 UNIT_ASSERT_STRING_CONTAINS(received, "reason=bbbb");
                 UNIT_ASSERT_STRING_CONTAINS(received, "login_user=aaaa");
-                // With maximum-width sequence and timestamp only seven bytes
-                // remain for the two values after accounting for the marker.
+                // Maximum-width sequence and timestamp leave less payload space.
                 const auto overhead = AgentRequestSize(result) - (result.size() - 1);
                 const auto compact = test.FormatAgentPayload(limit - overhead);
                 UNIT_ASSERT_VALUES_EQUAL(AgentRequestSize(compact), limit);
-                UNIT_ASSERT_STRING_CONTAINS(compact, "reason=bbbb, login_user=aaa,");
+                UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}");
+                UNIT_ASSERT_STRING_CONTAINS(compact, "reason=bbbb, login_user=aaaa");
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(LoggingLoginFitsEscapedPrefixesExactly, WithEnvelope) {
+        NKikimrConfig::TAppConfig config;
+        if (WithEnvelope) {
+            config.MutableAuditConfig()->MutableUnifiedAgentBackend()->SetLogJsonEnvelope(R"({"message":"%message%"})");
+        }
+        for (auto format : {NKikimrConfig::TAuditConfig::TXT, NKikimrConfig::TAuditConfig::JSON,
+                            NKikimrConfig::TAuditConfig::JSON_LOG_COMPATIBLE}) {
+            TTestAuditLogService original(format, config);
+            TTestAuditLogService reference(format, config);
+            const TString sample = "ё\\a\", b\n/<>\u2028, \t'🤔";
+            TString sid;
+            while (sid.size() < 8192) {
+                sid += sample;
+            }
+            original.SendAuditLog({{"component", "web-login"}, {"operation", "LOGOUT"}, {"subject", sid}});
+            for (size_t n = 1; n <= sample.size(); ++n) {
+                const auto prefix = Utf8TruncateRobust(sample, n);
+                if (prefix.size() != n) {
+                    continue;
+                }
+                const auto expected = reference.SendAuditLog({
+                    {"component", "web-login"}, {"operation", "LOGOUT"},
+                    {"subject", TString(prefix)}, {"truncated_fields", "subject"},
+                });
+                const auto actual = original.FormatAgentPayload(expected.size() - 1);
+                UNIT_ASSERT_VALUES_EQUAL(actual.size(), expected.size());
+                UNIT_ASSERT(IsUtf(actual));
             }
         }
     }

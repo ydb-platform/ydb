@@ -36,7 +36,7 @@ namespace NUnifiedAgent {
             const TString PriorityKey;
         };
 
-        class TClientSessionAdapter: public IDeferredLogBackend {
+        class TClientSessionAdapter: public TLogBackend {
         public:
             explicit TClientSessionAdapter(const TClientSessionPtr& session, THolder<IRecordConverter> recordConverter)
                 : Session(session)
@@ -48,18 +48,23 @@ namespace NUnifiedAgent {
                 Session->Send(RecordConverter->Convert(rec));
             }
 
+            void ReopenLog() override {
+            }
+
+        protected:
+            TClientSessionPtr Session;
+            THolder<IRecordConverter> RecordConverter;
+        };
+
+        class TDefaultSessionAdapter: public TClientSessionAdapter, public IDeferredLogBackend {
+        public:
+            using TClientSessionAdapter::TClientSessionAdapter;
+
             void WriteDeferred(ELogPriority priority, TDeferredPayload payload) override {
                 auto message = RecordConverter->Convert(TLogRecord(priority, "", 0));
                 message.DeferredPayload = std::make_shared<TDeferredPayload>(std::move(payload));
                 Session->Send(std::move(message));
             }
-
-            void ReopenLog() override {
-            }
-
-        private:
-            TClientSessionPtr Session;
-            THolder<IRecordConverter> RecordConverter;
         };
 
         class TSessionHolder {
@@ -75,13 +80,14 @@ namespace NUnifiedAgent {
             TClientSessionPtr Session;
         };
 
-        class TAgentLogBackend: private TSessionHolder, public TClientSessionAdapter {
+        template <class TAdapter>
+        class TAgentLogBackend: private TSessionHolder, public TAdapter {
         public:
             TAgentLogBackend(const TClientParameters& parameters,
                 const TSessionParameters& sessionParameters,
                 THolder<IRecordConverter> recordConverter)
                 : TSessionHolder(parameters, sessionParameters)
-                , TClientSessionAdapter(TSessionHolder::Session, std::move(recordConverter))
+                , TAdapter(TSessionHolder::Session, std::move(recordConverter))
             {
             }
 
@@ -96,7 +102,7 @@ namespace NUnifiedAgent {
     }
 
     THolder<TLogBackend> AsLogBackend(const TClientSessionPtr& session, bool stripTrailingNewLine) {
-        return MakeHolder<TClientSessionAdapter>(session, MakeDefaultRecordConverter(stripTrailingNewLine));
+        return MakeHolder<TDefaultSessionAdapter>(session, MakeDefaultRecordConverter(stripTrailingNewLine));
     }
 
     THolder<TLogBackend> MakeLogBackend(const TClientParameters& parameters,
@@ -104,9 +110,9 @@ namespace NUnifiedAgent {
         THolder<IRecordConverter> recordConverter)
     {
         if (!recordConverter) {
-            recordConverter = MakeDefaultRecordConverter();
+            return MakeHolder<TAgentLogBackend<TDefaultSessionAdapter>>(parameters, sessionParameters, MakeDefaultRecordConverter());
         }
-        return MakeHolder<TAgentLogBackend>(parameters, sessionParameters, std::move(recordConverter));
+        return MakeHolder<TAgentLogBackend<TClientSessionAdapter>>(parameters, sessionParameters, std::move(recordConverter));
     }
 
     THolder<::TLog> MakeLog(const TClientParameters& parameters,

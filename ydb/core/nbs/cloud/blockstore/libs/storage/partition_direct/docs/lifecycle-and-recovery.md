@@ -117,13 +117,14 @@ The dirty map keeps, per DDisk, every Sync it sent until the transport
 request completes; only this registry says whether a flush is in flight.
 The requested and confirmed bits of a record count its flush progress.
 Disabling a host drops its unconfirmed requested bits at once and marks
-its pending Syncs orphaned: their responses no longer change the records.
-A pending Sync, orphaned or not, postpones every other Sync of an
-overlapping range to its DDisk and the DDisk's range synchronization:
-DDisk allows only one active Sync per block set. The records it postponed
-are requeued when it completes. Only completion of the transport request ends this wait. A DDisk that
-never answers keeps the range blocked on it; once its host is disabled,
-the record can complete its flush on the remaining DDisks.
+its pending Syncs orphaned: their responses no longer change the
+records. A pending Sync, orphaned or not, postpones every other Sync of
+an overlapping range to its DDisk and the DDisk's range synchronization:
+DDisk allows only one active Sync per block set. The records it
+postponed are requeued when it completes. Only completion of the
+transport request ends this wait. A DDisk that never answers keeps the
+range blocked on it; once its host is disabled, the record can complete
+its flush on the remaining DDisks.
 
 Write completion starts flush work. Flush completion starts erase and state
 persistence. The cleanup timer retries small tails when no writes or flushes

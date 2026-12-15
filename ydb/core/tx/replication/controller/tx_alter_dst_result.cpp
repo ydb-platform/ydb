@@ -96,6 +96,7 @@ public:
 
             const auto desired = Replication->GetDesiredState();
             auto* object = desired != TReplication::EState::Done && Replication->GetState() != TReplication::EState::Removing
+                && !FailsReplicationOnObjectError()
                 ? Self->FindSchemaObject(*Replication, *target) : nullptr;
             if (object) {
                 // Only this object fails: schema-sync rounds go on.

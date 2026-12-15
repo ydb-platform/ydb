@@ -43,13 +43,17 @@ void SeedObjects(TSchemaSyncEnv& env, ui64 rid) {
 }
 
 // An added index kind that is not followed must not fail the whole replication.
-void CheckUnsupportedAddedIndex(const TString& kind) {
+void CheckUnsupportedAddedIndex(const TString& kind, bool strict = false) {
     auto flags = TSchemaSyncEnv::DefaultFlags();
     flags.SetEnableAsyncIndexReplication(true);
     TSchemaSyncEnv env(true, flags, {
         "CREATE TABLE `/Root/src/a` (key Uint32, value Utf8, PRIMARY KEY (key));",
         "CREATE TABLE `/Root/src/b` (key Uint32, value Utf8, PRIMARY KEY (key));",
     });
+    if (strict) {
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+    }
     env.ExecData(env.Source, R"(
         UPSERT INTO `/Root/src/a` (key, value) VALUES (1u, "a1"u);
         UPSERT INTO `/Root/src/b` (key, value) VALUES (1u, "b1"u);
@@ -87,6 +91,15 @@ void CheckUnsupportedAddedIndex(const TString& kind) {
         UPSERT INTO `/Root/src/a` (key, value) VALUES (2u, "a2"u);
         UPSERT INTO `/Root/src/b` (key, value) VALUES (2u, "b2"u);
     )");
+    if (strict) {
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.GetState().HasError() && desc.ShortDebugString().Contains(kind == "GLOBAL SYNC"
+                ? "ADD SYNC INDEX replication requires global consistency"
+                : "ADD INDEX replication is not supported: by_value");
+        }, "replication error");
+        return;
+    }
     waitFor("the index in not_replicated", [](const auto& desc) {
         const auto& notReplicated = desc.GetSchemaSync().GetNotReplicated();
         return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/a/by_value";
@@ -597,6 +610,14 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
 
     Y_UNIT_TEST(AddedSyncIndexKeepsReplicationRunning) {
         CheckUnsupportedAddedIndex("GLOBAL SYNC");
+    }
+
+    Y_UNIT_TEST(AddedUniqueIndexFailsReplicationUnderStrictPolicy) {
+        CheckUnsupportedAddedIndex("GLOBAL UNIQUE SYNC", true);
+    }
+
+    Y_UNIT_TEST(AddedSyncIndexFailsReplicationUnderStrictPolicy) {
+        CheckUnsupportedAddedIndex("GLOBAL SYNC", true);
     }
 }
 

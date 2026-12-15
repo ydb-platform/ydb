@@ -5251,6 +5251,27 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
     }
 
+    Y_UNIT_TEST(AddedUnsupportedIndexFailsUnderStrictPolicy) {
+        for (const TString type : {"GlobalUnique", "GlobalAsync", "GlobalSync"}) {
+            auto schema = MakeSchemaChange(100, 10, 2, false);
+            auto* index = schema.MutableIndexes()->AddItems();
+            index->SetName("by_value");
+            index->SetType(type);
+            index->AddIndexColumns("value");
+            TSchemaAltererTestEnv env(schema, 100, false, false, true, true);
+            env.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+
+            env.ReplyMatchingDescription();
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT_C(!result->Get()->IsSuccess(), type);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, type == "GlobalSync"
+                ? "ADD SYNC INDEX replication requires global consistency"
+                : "ADD INDEX replication is not supported: by_value");
+            env.ExpectUnlink();
+        }
+    }
+
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
         constexpr ui64 dstAlterTxId = 100;
         TSchemaAltererTestEnv env(MakeSchemaChange(), dstAlterTxId);

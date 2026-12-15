@@ -1,5 +1,6 @@
 #include "logging.h"
 #include "private_events.h"
+#include "replication.h"
 #include "schema_poller.h"
 #include "target_discoverer.h"
 #include "target_topic.h"
@@ -329,7 +330,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (MaybeRetry(*req, result)) {
                 return;
             }
-            if (IsRetryableError(result)) {
+            if (IsRetryableError(result) && !FailsReplicationOnObjectError()) {
                 return Undescribed(*req, result);
             }
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
@@ -377,7 +378,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (MaybeRetry(*req, result)) {
                 return;
             }
-            if (IsRetryableError(result)) {
+            if (IsRetryableError(result) && !FailsReplicationOnObjectError()) {
                 return Undescribed(*req, result);
             }
             return Fail(TStringBuilder() << "Cannot describe topic " << req->SrcPath << ": " << StatusString(result));
@@ -596,7 +597,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Inflight.erase(it);
             return StartWalk();
         }
-        if (it->second.Kind == EKind::DescribeTable || it->second.Kind == EKind::DescribeTopic) {
+        if ((it->second.Kind == EKind::DescribeTable || it->second.Kind == EKind::DescribeTopic)
+            && !FailsReplicationOnObjectError())
+        {
             // Handled like the SDK's own deadline reply, whichever comes first; the late one finds no request.
             auto req = TakeRequest(id);
             NYdb::NIssue::TIssues issues;

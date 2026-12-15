@@ -450,6 +450,20 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_STRING_CONTAINS(topicIssue(), "destination topic does not exist");
     }
 
+    Y_UNIT_TEST(FailedPartitionAlterFailsReplicationUnderStrictPolicy) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.DropTopic(env.Destination, DstTopic);
+        env.SetPartitions(SrcTopic, 2);
+        env.WaitFor([&] { return env.ReplicationIssue().Contains("Alter dst error"); }, "replication error");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
+    }
+
     static NTestHelpers::TFeatureFlags WithoutSplitReplay() {
         auto flags = TSchemaSyncEnv::TopicFlags();
         flags.FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
@@ -513,6 +527,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         auto result = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(edge, TDuration::Seconds(60));
         UNIT_ASSERT_C(result, "Timed out waiting for the replication drop");
         env.WaitFor([&] { return !env.DstExists(DstTopic); }, "mirror dropped with the replication");
+    }
+
+    Y_UNIT_TEST(SplitFailsReplicationUnderStrictPolicy) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+
+        env.SplitSourcePartition(SrcTopic, 0);
+        env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(env.DstExists(DstTopic));
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
     }
 
     static NTestHelpers::TFeatureFlags TopicSchemaReplicationFlags() {

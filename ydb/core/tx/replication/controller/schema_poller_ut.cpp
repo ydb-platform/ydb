@@ -749,6 +749,43 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 6);
     }
 
+    Y_UNIT_TEST(DescribeTimeoutFailsRoundUnderStrictPolicy) {
+        TFixture f;
+        f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+        f.State->Dirs["/Root/app"] = {Entry("a", EType::Table, 1, 5), Entry("slow", EType::Table, 1, 7)};
+        for (const auto* name : {"a", "slow"}) {
+            f.State->Tables[TString("/Root/app/") + name] = TableProto(false);
+        }
+        f.State->Silent.insert("table:/Root/app/slow");
+
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT(!result->Success);
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "Request timeout: /Root/app/slow");
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/slow"), 1);
+    }
+
+    Y_UNIT_TEST(ExhaustedDescribeRetriesFailRoundUnderStrictPolicy) {
+        for (const bool topic : {false, true}) {
+            TFixture f;
+            f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+            if (topic) {
+                f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+                f.State->Topics["/Root/app/topic"] = TopicProto(1);
+                f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
+            } else {
+                f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+                f.State->Tables["/Root/app/t"] = TableProto(false);
+                f.State->Errors["table:/Root/app/t"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::OVERLOADED);
+            }
+
+            auto result = f.Run(f.TopicRequest());
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, topic
+                ? "Cannot describe topic /Root/app/topic" : "Cannot describe table /Root/app/t");
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls(topic ? "topic:/Root/app/topic" : "table:/Root/app/t"), 6);
+        }
+    }
+
     // A failed round waits for the calls still live, so the next round cannot overlap them.
     Y_UNIT_TEST(FailedRoundDrainsLiveCalls) {
         TFixture f;

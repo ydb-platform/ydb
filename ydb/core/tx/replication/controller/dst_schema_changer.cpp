@@ -2,6 +2,7 @@
 
 #include "logging.h"
 #include "private_events.h"
+#include "replication.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
@@ -396,6 +397,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             desired.erase(it);
         }
 
+        const bool skipUnsupported = SchemaSync && !FailsReplicationOnObjectError();
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
             if (CancelledIndexes.contains(name)) {
@@ -405,7 +407,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
             if (index->GetType() == "GlobalSync") {
                 // ROW cannot build a sync index; schema sync skips it
-                if (SchemaSync && !GlobalConsistency) {
+                if (skipUnsupported && !GlobalConsistency) {
                     NotReplicatedIndexes.push_back(name);
                     continue;
                 }
@@ -423,7 +425,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             // index excluded there does not become an ADD on a later snapshot.
             const bool asyncReplication = AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
             // schema sync skips the index instead of failing the whole replication
-            if (!SchemaSync && (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication))) {
+            if (!skipUnsupported && (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication))) {
                 error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
                 return false;
             }

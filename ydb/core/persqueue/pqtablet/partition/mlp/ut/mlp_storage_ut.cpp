@@ -949,6 +949,54 @@ Y_UNIT_TEST(FifoReadDelayedMessageAfterRetentionExpiredHead) {
     UNIT_ASSERT(utils.ReadMessages(10).empty());
 }
 
+Y_UNIT_TEST(AddMessageWithDelayWithKeepOrder_TailDelayExpiresFirst) {
+    TUtils utils(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+
+    utils.Storage.AddMessage(3, true, 0, utils.TimeProvider->Now(), TDuration::Seconds(5));
+    utils.Storage.AddMessage(4, true, 0, utils.TimeProvider->Now(), TDuration::Seconds(1));
+
+    utils.Begin();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2)); // delay of message with offset 4 expired, offset 3 is still delayed
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(3)->Status, TStorage::EMessageStatus::Delayed);
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(4)->Status, TStorage::EMessageStatus::Unprocessed);
+    utils.CheckNoNext(TDuration::Seconds(10), "the head of the group is delayed");
+
+    utils.End();
+    utils.AssertLoad();
+    {
+        TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+        loaded.LoadSnapshot(utils.BeginSnapshot);
+        loaded.LoadWAL(utils.WAL);
+        loaded.Storage.InitMetrics();
+        loaded.TimeProvider->Value = utils.TimeProvider->Value;
+        loaded.CheckNoNext(TDuration::Seconds(10), "the head of the group is delayed after WAL replay");
+    }
+
+    utils.TimeProvider->Tick(TDuration::Seconds(4)); // delay of message with offset 3 expired
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(10)), 3);
+    utils.CheckNoNext(TDuration::Seconds(10), "offset 4 waits for offset 3");
+}
+
+Y_UNIT_TEST(AddMessageWithDelayWithKeepOrder_DelayedTailFromWAL) {
+    TUtils utils(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+
+    utils.Storage.AddMessage(3, true, 0, utils.TimeProvider->Now());
+
+    utils.Begin();
+    utils.Storage.AddMessage(4, true, 0, utils.TimeProvider->Now(), TDuration::Seconds(5));
+    utils.End();
+    utils.AssertLoad();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(utils.BeginSnapshot);
+    loaded.LoadWAL(utils.WAL);
+    loaded.Storage.InitMetrics();
+    loaded.TimeProvider->Value = utils.TimeProvider->Value;
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Next(TDuration::Seconds(10), "the delayed tail does not block the head"), 3);
+
 Y_UNIT_TEST(NextWithoutKeepMessageOrderStorage) {
     auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
     auto writeTimestamp = timeProvider->Now() - TDuration::Seconds(113);

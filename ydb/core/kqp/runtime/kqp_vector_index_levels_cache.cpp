@@ -190,6 +190,9 @@ void TVectorIndexLevelsCache::Put(const TPathId& tableId, const TString& seriali
     }
 
     const size_t bytes = EstimateCachedDataBytes(*data);
+    if (bytes > MaxCacheBytes_.load()) {
+        return;
+    }
     Evict(bytes);
     Cache_.Insert(key, TLevelTableCacheEntry(std::move(data), bytes));
     BytesTotal_ += bytes;

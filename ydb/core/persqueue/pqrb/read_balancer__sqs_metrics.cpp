@@ -374,7 +374,7 @@ TTopicSqsMetricsHandler::~TTopicSqsMetricsHandler() {
 }
 
 void TTopicSqsMetricsHandler::Update(const TTabletLabeledCountersBase& clientLabeledCounters, const TTabletLabeledCountersBase& mlpConsumerLabeledCounters) {
-    const ui64 messagesCount = GetLabeledMetric(clientLabeledCounters, METRIC_TOTAL_COMMIT_MESSAGE_LAG);
+    const ui64 messagesCount = GetLabeledMetric(mlpConsumerLabeledCounters, EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT);
     const ui64 inflightMessagesCount = GetLabeledMetric(mlpConsumerLabeledCounters, METRIC_INFLIGHT_LOCKED_COUNT);
     const ui64 committedReadLagMs = GetTimelagMetricMs(clientLabeledCounters, METRIC_COMMIT_WRITE_TIME);
 

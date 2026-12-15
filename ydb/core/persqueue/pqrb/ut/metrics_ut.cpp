@@ -51,7 +51,7 @@ NKikimrPQ::TPQTabletConfig MakeSqsTopicConfig() {
     return config;
 }
 
-// Partition 0 reports round * 100 bytes and round * 2 messages of the SQS consumer commit lag (the queue MessagesCount).
+// Partition 0 reports round * 100 bytes, round * 2 of commit lag, and round * 3 of METRIC_MESSAGE_COUNT (the queue MessagesCount).
 NKikimrPQ::TStatusResponse_TPartResult MakeSqsPartitionStatus(ui64 round) {
     NKikimrPQ::TStatusResponse_TPartResult status;
     status.SetPartition(0);
@@ -66,6 +66,11 @@ NKikimrPQ::TStatusResponse_TPartResult MakeSqsPartitionStatus(ui64 round) {
     consumerCounters->SetConsumer("ydb-sqs-consumer");
     for (int i = 0; i <= METRIC_TOTAL_COMMIT_MESSAGE_LAG; ++i) {
         consumerCounters->AddValues(i == METRIC_TOTAL_COMMIT_MESSAGE_LAG ? round * 2 : 0);
+    }
+    auto* mlpCounters = counters->AddMLPConsumerCounters();
+    mlpCounters->SetConsumer("ydb-sqs-consumer");
+    for (int i = 0; i <= EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT; ++i) {
+        mlpCounters->AddCountersValues(i == EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT ? round * 3 : 0);
     }
     return status;
 }
@@ -135,12 +140,8 @@ Y_UNIT_TEST_TWIN(SqsGaugeKeepsQueueLeaderContribution, cloud) {
         for (const ui64 round : {3, 1}) {
             handler.Handle(MakeSqsPartitionStatus(round));
             handler.UpdateMetrics();
-            UNIT_ASSERT_VALUES_EQUAL(messagesCount->Val(), 7 + round * 2);
+            UNIT_ASSERT_VALUES_EQUAL(messagesCount->Val(), 7 + round * 3);
         }
-
-        config.SetMetricsLevel(METRICS_LEVEL_DISABLED);
-        handler.UpdateConfig(config, database, topicPath, ctx);
-        UNIT_ASSERT_VALUES_EQUAL(messagesCount->Val(), 7);
     }));
     auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(done);

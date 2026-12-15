@@ -212,9 +212,7 @@ class TController::TTxInit: public TTxBase {
             TVector<TString> notReplicatedIndexes;
             StringSplitter(rowset.GetValueOrDefault<Schema::Targets::NotReplicatedIndexes>(TString()))
                 .Split('/').SkipEmpty().Collect(&notReplicatedIndexes);
-            const auto* object = kind == TReplication::ETargetKind::Table
-                ? Self->FindSchemaObject(*replication, *target) : nullptr;
-            target->SetNotReplicatedIndexes(object ? object->NotReplicatedIndexes : notReplicatedIndexes);
+            target->SetNotReplicatedIndexes(notReplicatedIndexes);
             const auto indexBuild = rowset.GetValueOrDefault<Schema::Targets::IndexBuild>(TString());
             if (indexBuild) {
                 target->SetIndexBuild(true);
@@ -247,6 +245,21 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        return true;
+    }
+
+    bool ApplySchemaObjectNotReplicatedIndexes() {
+        for (const auto& [_, replication] : Self->Replications) {
+            if (!IsSchemaSync(replication->GetConfig())) {
+                continue;
+            }
+            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+                auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
+                if (target && target->GetKind() == TReplication::ETargetKind::Table) {
+                    target->SetNotReplicatedIndexes(object.NotReplicatedIndexes);
+                }
+            }
+        }
         return true;
     }
 
@@ -491,6 +504,7 @@ class TController::TTxInit: public TTxBase {
             && LoadSchemaSync(db)
             && LoadSchemaObjects(db)
             && LoadTargets(db)
+            && ApplySchemaObjectNotReplicatedIndexes()
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)

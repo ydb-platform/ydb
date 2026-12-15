@@ -146,6 +146,8 @@ private:
         }
     }
 
+    // Ready allows one EvaluateBatch in flight. Each ResultBatch with HasMore waits for the owner's Ack;
+    // the final result allows the next batch. Only self-sent continuations resume evaluation within a result.
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvGeneratedColumn::TEvEvaluateBatch, Handle);
@@ -187,34 +189,41 @@ private:
     TString Evaluate(const TEvGeneratedColumn::TInputRow& input) {
         const auto key = input.Key.GetCells();
         const auto row = input.Cells.GetCells();
+        Y_DEFER { InputCells.clear(); };
         for (const auto& column : InputColumns) {
             InputCells.push_back((column.Key ? key : row)[column.Position]);
         }
-        Y_DEFER { InputCells.clear(); };
         return Program->Evaluate(InputCells);
+    }
+
+    bool AppendResultRow() {
+        const auto limit = Config.GetMaxResultBatchBytes();
+        auto& row = Batch->Rows[NextRow];
+        if (PendingValue.empty()) {
+            PendingValue = Evaluate(row);
+            row.Cells = {};
+        }
+        const auto rowBytes = row.Key.GetBuffer().size() + PendingValue.size();
+        Y_ENSURE(rowBytes <= limit, "Generated column result exceeds the backfill result limit of " << limit << " bytes");
+        if (rowBytes > limit - ResultBytes) {
+            return false;
+        }
+
+        ResultBytes += rowBytes;
+        Result->Rows.push_back({std::move(row.Key), std::exchange(PendingValue, {}), row.ReadBytes});
+        ++NextRow;
+        return true;
     }
 
     void EvaluateRows() {
         constexpr size_t MaxRowsPerTurn = 64;
         const auto deadline = TActivationContext::Monotonic() + TDuration::MilliSeconds(1);
-        const auto limit = Config.GetMaxResultBatchBytes();
         size_t rows = 0;
         try {
             while (NextRow < Batch->Rows.size()) {
-                auto& row = Batch->Rows[NextRow];
-                if (PendingValue.empty()) {
-                    PendingValue = Evaluate(row);
-                    row.Cells = {};
-                }
-                const auto rowBytes = row.Key.GetBuffer().size() + PendingValue.size();
-                Y_ENSURE(rowBytes <= limit, "Generated column result exceeds the backfill result limit of " << limit << " bytes");
-                if (rowBytes > limit - ResultBytes) {
+                if (!AppendResultRow()) {
                     break;
                 }
-
-                ResultBytes += rowBytes;
-                Result->Rows.push_back({std::move(row.Key), std::exchange(PendingValue, {}), row.ReadBytes});
-                ++NextRow;
                 if (NextRow < Batch->Rows.size() &&
                     (++rows == MaxRowsPerTurn || TActivationContext::Monotonic() >= deadline))
                 {
@@ -228,6 +237,9 @@ private:
             Result->Issues.AddIssue(TStringBuilder() << "Scan failed " << CurrentExceptionMessage());
         }
 
+        if (!Result->Issues.Empty()) {
+            Result->Rows.clear();
+        }
         Result->HasMore = Result->Issues.Empty() && NextRow < Batch->Rows.size();
         if (!Result->HasMore) {
             Batch.Reset();

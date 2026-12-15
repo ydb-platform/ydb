@@ -180,10 +180,7 @@ protected:
         , DisableChangeCollection(disableChangeCollection) {
     }
 
-    template <typename TAddRow>
-    EScan FeedImpl(TAddRow&& addRow) {
-        addRow();
-
+    EScan FlushIfNeeded() {
         if (!ReadBuf.HasReachedLimits(ScanSettings)) {
             return EScan::Feed;
         }
@@ -513,14 +510,9 @@ public:
     }
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
-        return FeedImpl([&] {
-            const auto rowCells = *row;
-
-            ReadBuf.AddRow(
-                rowCells.Slice(0, TargetDataColumnPos),
-                rowCells.Slice(TargetDataColumnPos),
-                key);
-        });
+        const auto rowCells = *row;
+        ReadBuf.AddRow(rowCells.Slice(0, TargetDataColumnPos), rowCells.Slice(TargetDataColumnPos), key);
+        return FlushIfNeeded();
     }
 };
 
@@ -711,10 +703,9 @@ private:
             *QueuedResultBytesCounter -= bytes;
             const auto key = row.Key.GetCells();
             const TSerializedCellVec value(row.Value);
-            if (FeedImpl([&] {
-                ReadBuf.AddRow(key, value.GetCells(), std::move(row.Value), key);
-                ReadBuf.AddReadBytes(row.ReadBytes);
-            }) == EScan::Sleep) {
+            ReadBuf.AddRow(key, value.GetCells(), std::move(row.Value), key);
+            ReadBuf.AddReadBytes(row.ReadBytes);
+            if (FlushIfNeeded() == EScan::Sleep) {
                 return;
             }
         }
@@ -851,22 +842,12 @@ public:
             }
             TopUpSequenceRequests();
             TString valueSerialized = TSerializedCellVec::Serialize(Value);
-            return FeedImpl([&] {
-                ReadBuf.AddRow(
-                    key,
-                    Value,
-                    std::move(valueSerialized),
-                    key);
-            });
+            ReadBuf.AddRow(key, Value, std::move(valueSerialized), key);
+            return FlushIfNeeded();
         }
-        return FeedImpl([&] {
-            auto valueSerializedCopy = ValueSerialized;
-            ReadBuf.AddRow(
-                key,
-                Value,
-                std::move(valueSerializedCopy),
-                key);
-        });
+        auto valueSerializedCopy = ValueSerialized;
+        ReadBuf.AddRow(key, Value, std::move(valueSerializedCopy), key);
+        return FlushIfNeeded();
     }
 
 private:

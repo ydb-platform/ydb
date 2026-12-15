@@ -319,6 +319,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             && barrier.IsDestinationSchemaReady();
     }
 
+    static bool CanAcknowledgeWorkerOutsideBarrier(const TSchemaBarrier& barrier, const TWorkerId& id, ESchemaChangeRelation relation) {
+        return !barrier.ExpectedWorkers.contains(id)
+            && relation == ESchemaChangeRelation::Same
+            && barrier.IsDestinationSchemaReady();
+    }
+
     TSchemaBarrier* FindOrCreateBarrier(
             const TWorkerId& id,
             const NKikimrReplication::TSchemaChange& schema,
@@ -424,7 +430,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     {
         // A delayed completion for an older, fully retired barrier is safe to
         // acknowledge because a newer barrier can only replace a completed one.
-        if (relation == ESchemaChangeRelation::Older) {
+        if (relation == ESchemaChangeRelation::Older || CanAcknowledgeWorkerOutsideBarrier(barrier, id, relation)) {
             ReporterReply = EReporterReply::Completed;
             return;
         }
@@ -469,6 +475,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     {
         if (relation == ESchemaChangeRelation::Older) {
             ReporterReply = EReporterReply::Completed;
+            return;
+        }
+
+        if (CanAcknowledgeWorkerOutsideBarrier(barrier, id, relation)) {
+            ReporterReply = EReporterReply::Applied;
             return;
         }
 

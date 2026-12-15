@@ -2,6 +2,8 @@
 import hashlib
 import re
 import time
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import pytest
 import requests
@@ -367,7 +369,7 @@ def _hive_pages(node_id, tablet_id, domain_ss, domain_path):
         ('page=Subactors&stop=1', 200),
         ('page=InitMigration', 400),  # cannot migrate to the root hive
         (f'page=SetDomain&tablet={tablet_id}', 400),  # the tablet already belongs to this domain
-        ('page=NewAction', 200),
+        ('page=NewAction', 400),
     )
 
 
@@ -481,6 +483,120 @@ def test_hive_devui_links_stay_on_current_app_path(
     assert 'hive.js' not in response.text
     assert f'href="app?TabletID={tid}' not in response.text
     assert f"href='app?TabletID={tid}" not in response.text
+
+
+class _HivePageParser(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.links = []
+        self.forms = []
+        self.current_form = None
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'a' and 'href' in attrs:
+            self.links.append(attrs['href'])
+        elif tag == 'form':
+            self.current_form = {'action': attrs.get('action', ''), 'data': {}}
+            self.forms.append(self.current_form)
+        elif tag == 'input' and self.current_form is not None and 'name' in attrs:
+            self.current_form['data'][attrs['name']] = attrs.get('value', '')
+
+    def handle_endtag(self, tag):
+        if tag == 'form':
+            self.current_form = None
+
+
+@pytest.mark.parametrize('secure_path_mode', [False, True])
+@pytest.mark.parametrize('node_proxy', [False, True])
+def test_hive_routing_forms_and_errors(request, secure_path_mode, node_proxy):
+    fixture = (
+        'ydb_cluster_with_enforce_user_token_secure_devui_flag_and_hive_tablet'
+        if secure_path_mode else 'ydb_cluster_with_enforce_user_token_and_hive_tablet'
+    )
+    cluster = request.getfixturevalue(fixture)
+    _hive_ensure_tenant(cluster)
+    tid = cluster.hive_tablet_id
+    node_prefix = f'/node/{_hive_alive_node_id(cluster, secure_path_mode)}' if node_proxy else ''
+    app_path = node_prefix + _hive_app_path(secure_path_mode)
+    base = _hive_mon_base_url(cluster)
+    headers = {'Authorization': 'root@builtin'}
+
+    def get(page='', tablet_id=tid, **params):
+        response = requests.get(
+            base + app_path, params=dict(TabletID=tablet_id, page=page, **params),
+            headers=headers, verify=False, timeout=30,
+        )
+        response.raise_for_status()
+        return response
+
+    domains = get('MemStateDomains')
+    tenant_row = next(row for row in re.findall(r'<tr>(.*?)</tr>', domains.text) if '/Root/hive_mon_security' in row)
+    tablet_id = int(re.search(r"href='[?]TabletID=([0-9]+)'", tenant_row)[1])
+    for page in ('Settings', 'DbState', 'MemStateTablets', 'Resources', 'Groups', 'Storage', 'TabletInfo'):
+        response = get(page, tablet=tablet_id, format='html')
+        parser = _HivePageParser(response.text)
+        # Every standard tablet link must retain the proxy prefix and resolve to its real handler.
+        tablet_links = [href for href in parser.links if 'tablets' in href or href == f'?TabletID={tid}']
+        assert tablet_links, (page, response.text[:300])
+        fetched = set()
+        for href in tablet_links:
+            url = urljoin(response.url, href)
+            path = urlsplit(url).path
+            assert path in (
+                app_path, node_prefix + '/tablets', node_prefix + '/tablets/app',
+                node_prefix + '/tablets/app/secure', node_prefix + '/tablets/counters',
+                node_prefix + '/tablets/executorInternals',
+            ), (page, href, url)
+            query = parse_qs(urlsplit(url).query)
+            target = (path, tuple(query.get('TabletID', [])), tuple(query.get('SsId', [])))
+            if target in fetched:
+                continue
+            fetched.add(target)
+            linked = requests.get(url, headers=headers, verify=False, timeout=30)
+            assert linked.status_code == 200, (page, href, linked.status_code, linked.text[:300])
+            if path in (app_path, node_prefix + '/tablets/app', node_prefix + '/tablets/app/secure'):
+                # Both the current Hive and this managed tablet are Hives, so App must render the Hive UI.
+                assert 'runningTablets' in linked.text, (page, href, linked.text[:300])
+
+    # Submit the actual Stop and Resume forms, including the rendered action and hidden fields.
+    tenant_hive = None
+    for stop in ('1', '0'):
+        domains = get('MemStateDomains')
+        tenant_row = next(row for row in re.findall(r'<tr>(.*?)</tr>', domains.text) if '/Root/hive_mon_security' in row)
+        form = _HivePageParser(tenant_row).forms[0]
+        assert form['data']['stop'] == stop, tenant_row
+        tenant_hive = int(re.search(r"href='[?]TabletID=([0-9]+)'", tenant_row)[1])
+        action = urljoin(domains.url, form['action'])
+        assert urlsplit(action).path == app_path
+        assert parse_qs(urlsplit(action).query)['page'] == ['StopDomain']
+        result = requests.post(action, data=form['data'], headers=headers, verify=False, timeout=30)
+        assert result.status_code == 200, result.text
+        assert result.json() == {'status': 'OK'}
+    domains = get('MemStateDomains')
+    tenant_row = next(row for row in re.findall(r'<tr>(.*?)</tr>', domains.text) if '/Root/hive_mon_security' in row)
+    assert _HivePageParser(tenant_row).forms[0]['data']['stop'] == '1'
+
+    for operation, params, status in (
+        ('NoSuchHiveOperation', {}, 400),
+        ('UpdateResources', {'tablet': '1'}, 404),
+    ):
+        result = requests.post(
+            base + app_path, params=dict(TabletID=tid, page=operation, **params),
+            headers=headers, verify=False, timeout=30,
+        )
+        assert result.status_code == status, result.text
+        assert result.headers['Content-Type'].startswith('application/json')
+        assert result.json()['error']
+    # The JSON endpoint used by Manual Ops remains compatible with its existing API clients.
+    result = requests.post(
+        base + app_path, params=dict(TabletID=tenant_hive, page='InitMigration', wait='0'),
+        json={'MigrationFilter': {'MaxTabletsToSeize': 1}}, headers=headers, verify=False, timeout=30,
+    )
+    assert result.status_code == 200, result.text
+    assert result.json() == {}
+    assert 'runningTablets' in get().text
 
 
 def _schemeshard_endpoint_cases(endpoint_paths, token_statuses):

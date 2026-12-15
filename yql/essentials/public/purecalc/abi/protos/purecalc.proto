@@ -1,0 +1,69 @@
+syntax = "proto2";
+package NYql.NPureCalc.NAbi.NProto;
+
+import "yql/essentials/public/issue/protos/issue_message.proto";
+
+message TUserData {
+    optional uint32 Type = 1;
+    optional uint32 Disposition = 2;
+    optional bytes Name = 3;
+    optional bytes Content = 4;
+    optional bytes ResourceContent = 5;
+}
+
+message TOptions {
+    optional bytes UdfsDir = 1;
+    optional bytes LLVMSettings = 2;
+    optional bytes BlockEngineSettings = 3;
+    optional uint64 NativeYtTypeFlags = 4;
+    optional uint64 DeterministicTimeProviderSeed = 5;
+    optional bool UseSystemColumns = 6;
+    optional bool UseWorkerPool = 7;
+    optional uint32 LangVer = 8;
+    optional bytes IssueReportTarget = 9;
+    optional bool RemoveUnsupportedPragmas = 10;
+    optional uint64 NodesAllocationLimit = 11;
+    optional uint64 StringsAllocationLimit = 12;
+    optional uint64 RepeatTransformLimit = 13;
+    repeated TUserData UserData = 14;
+}
+
+message TVirtualColumn {
+    optional bytes Name = 1;
+    optional bytes Schema = 2;
+}
+
+message TInput {
+    optional bytes Schema = 1;
+    repeated TVirtualColumn VirtualColumns = 2;
+}
+
+message TCompile {
+    repeated TInput Inputs = 1;
+    optional bytes OutputSchema = 2;
+    optional bool ProvidesBlocks = 3;
+    optional bool AcceptsBlocks = 4;
+    optional bool HasOutputColumnsFilter = 5;
+    repeated bytes OutputColumnsFilter = 6;
+    optional bytes Query = 7;
+    optional uint32 TranslationMode = 8;
+    optional uint32 SyntaxVersion = 9;
+    optional uint32 ProcessorMode = 10;
+}
+
+message TProgramRequest {
+    optional uint32 Operation = 1;
+    optional uint32 Index = 2;
+    optional bytes Name = 3;
+}
+
+message TProgramResult {
+    optional bytes Data = 1;
+    repeated bytes Columns = 2;
+    repeated NYql.NIssue.NProto.IssueMessage Issues = 3;
+}
+
+message TCompileError {
+    optional bytes Yql = 1;
+    optional bytes Issues = 2;
+}

@@ -28,13 +28,10 @@ public:
         MaybeSendPartitionEnd(client);
     }
 
-    inline void UpdatePendingCommittedOffset(const NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent& event) {
-        if (event.GetMessagesCount()) {
-            if (event.HasCompressedMessages()) {
-                PendingCommittedOffset = event.GetCompressedMessages().back().GetOffset();
-            } else {
-                PendingCommittedOffset = event.GetMessages().back().GetOffset();
-            }
+    inline void UpdatePendingCommittedOffset(const TVector<TTopicMessage>& messages) {
+        if (!messages.empty()) {
+            const auto& last = messages.back();
+            PendingCommittedOffset = last.GetOffset() + last.GetLogicalMessageCount();
         }
     }
 
@@ -44,13 +41,14 @@ public:
     }
 
     inline void Clear(ui64 committedOffset) {
-        PendingCommittedOffset = committedOffset - 1;
-        CommittedOffset = committedOffset - 1;
+        PendingCommittedOffset = committedOffset;
+        CommittedOffset = committedOffset;
         EndPartitionSessionEvent.Clear();
     }
 
 private:
     IActorOps* const ActorOps;
+    // Exclusive offsets, as in session-start and commit notifications.
     ui64 PendingCommittedOffset = 0;
     ui64 CommittedOffset = 0;
     TMaybe<TReadSessionEvent::TEndPartitionSessionEvent> EndPartitionSessionEvent;

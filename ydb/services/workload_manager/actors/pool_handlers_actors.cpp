@@ -503,13 +503,22 @@ private:
     }
 
     void ReplyCancel(const TRequest* request) {
+        Counters.CollectRequestLatency(request->ContinueTime);
+
         // TODO: Represent SessionId as a struct with a workload kind so WLM can route cancellation to its owner.
+        if (request->SessionId.StartsWith("bulk-upsert/")) {
+            YDB_LOG_WARN("[WorkloadService] BulkUpsert exceeded QueryCancelAfter and will continue without a pool slot",
+                {"logPrefix", LogPrefix()},
+                {"workerActorId", request->WorkerActorId},
+                {"sessionId", request->SessionId});
+            return;
+        }
+
         auto ev = std::make_unique<NKqp::TEvKqp::TEvCancelQueryRequest>();
         ev->Record.MutableRequest()->SetSessionId(request->SessionId);
         this->Send(NKqp::MakeKqpProxyID(this->SelfId().NodeId()), ev.release());
 
         Counters.Cancelled->Inc();
-        Counters.CollectRequestLatency(request->ContinueTime);
         YDB_LOG_INFO("[WorkloadService] Cancel request for worker session",
             {"logPrefix", LogPrefix()},
             {"workerActorId", request->WorkerActorId},

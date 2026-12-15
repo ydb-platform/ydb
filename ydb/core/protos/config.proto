@@ -45,6 +45,7 @@ import "ydb/library/actors/protos/interconnect.proto";
 import "yql/essentials/core/file_storage/proto/file_storage.proto";
 import "yql/essentials/providers/common/proto/gateways_config.proto";
 import "ydb/core/protos/s3_settings.proto";
+import "ydb/core/protos/bridge.proto";
 import "ydb/public/api/protos/annotations/sensitive.proto";
 
 package NKikimrConfig;
@@ -2670,6 +2671,18 @@ message TImmediateControlsConfig {
                 MaxValue: 1,
                 DefaultValue: 0 }];
 
+            optional uint64 EnableSecretsExport = 13 [(ControlOptions) = {
+                Description: "Enable secret export",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 0 }];
+
+            optional uint64 EnableSecretsImport = 14 [(ControlOptions) = {
+                Description: "Enable secret import",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 0 }];
+
         }
 
         optional TBackupToS3Controls S3Controls = 1;
@@ -3646,12 +3659,18 @@ message TShutdownConfig {
 message TBridgeConfig {
     message TPile {
         optional string Name = 1; // name (to be matched with node's BridgePileName)
+        optional NKikimrBridge.EPileType Type = 2 [default = REGULAR];
+        optional NKikimrBridge.TBackupPileConfig Backup = 3;
     }
     // Preserve the legacy order until the cluster has a persisted pile registry. Once the registry is present,
     // pile identities are resolved by name and this local list may be reordered.
     repeated TPile Piles = 1;
     // Opt in to ordinary mirror-3-dc pools alongside bridged pools. Activation is irreversible.
     optional bool EnableNonUniformStorage = 2 [default = false];
+    // Let tablets in synchronized piles confirm their short leases within the local pile. Activation requires every node
+    // to support it from then on, even when disabled later. Taking a pile out of SYNCHRONIZED, and disabling, wait up to
+    // about 2 s for the pile lease to run out.
+    optional bool EnableLocalLeaseConfirmation = 3 [default = false];
 }
 
 message TLabel {

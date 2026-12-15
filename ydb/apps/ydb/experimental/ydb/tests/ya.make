@@ -40,5 +40,3 @@ ELSE()
 ENDIF()
 
 END()
-
-RECURSE(federated_query)

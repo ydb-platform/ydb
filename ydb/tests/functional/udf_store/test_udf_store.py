@@ -1157,6 +1157,7 @@ def test_ydb_udf_administrator_access(database_admin):
         endpoint = "%s:%s" % (node.host, node.port)
         config = ydb.DriverConfig(endpoint, database, credentials=ydb.AuthTokenCredentials("root@builtin"))
         assert _wait_for_condition(lambda: _table_exists(config, database))
+        assert _wait_for_condition(lambda: _table_exists(config, database, UDF_TABLE_MODULE_CHUNKS_PATH))
         with ydb.Driver(config) as driver:
             driver.wait(timeout=30)
             with ydb.SessionPool(driver) as pool:

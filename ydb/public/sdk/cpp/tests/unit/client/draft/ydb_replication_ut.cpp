@@ -140,6 +140,22 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         check();
     }
 
+    Y_UNIT_TEST(RunningStateIssues) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_running();
+        UNIT_ASSERT(TDescription(proto).GetRunningState().GetIssues().Empty());
+
+        auto* issue = proto.mutable_running()->add_issues();
+        issue->set_message("Schema sync degraded: 1 target(s) failed");
+        issue->set_severity(static_cast<uint32_t>(NIssue::ESeverity::Warning));
+        const TDescription desc(proto);
+        UNIT_ASSERT(desc.GetState() == TDescription::EState::Running);
+        const auto& issues = desc.GetRunningState().GetIssues();
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(issues.begin()->GetMessage(), "Schema sync degraded: 1 target(s) failed");
+        UNIT_ASSERT(issues.begin()->GetSeverity() == NIssue::ESeverity::Warning);
+    }
+
     Y_UNIT_TEST(SchemaSyncAbsent) {
         const TDescription desc{Ydb::Replication::DescribeReplicationResult()};
         UNIT_ASSERT(!desc.GetSchemaSync());

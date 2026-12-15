@@ -105,7 +105,7 @@ protected:
         google::protobuf::RepeatedPtrField<otel_common_v1::KeyValue>& attrs) = 0;
 
     const TOtelSettings Settings;
-    const NLog::TSettings* const LogSettings;
+    const NLog::TSettings* LogSettings {nullptr};
 
 private:
     static ui64 GetLogRecordsCount(const otel_collector_logs_v1::ExportLogsServiceRequest& request);

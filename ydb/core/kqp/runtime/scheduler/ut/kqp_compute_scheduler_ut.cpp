@@ -3920,9 +3920,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         const auto dbSnap = scheduler->GetSnapshotDatabase("db1");
         const auto rootSnap = scheduler->GetLastSnapshot();
         UNIT_ASSERT_VALUES_EQUAL(poolSnap->MemoryDemand, 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryDemand, 1'000); // default pool excluded from db demand
-        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryUsage, 710);    // default pool included in db usage
-        UNIT_ASSERT_VALUES_EQUAL(rootSnap->MemoryUsage, 710);
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryDemand, 1'000); // default pool excluded from db named-pool demand
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryUsage, 510);    // default pool excluded from db named-pool usage
+        UNIT_ASSERT_VALUES_EQUAL(rootSnap->MemoryUsage, 710);  // default pool included in node total usage
 
         // Removing query1 while its memory is still held keeps those 500 bytes in pool-local demand.
         UNIT_ASSERT(scheduler->RemoveQuery(1));
@@ -4086,12 +4086,37 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(!memoryZero.TryIncreaseUsage(1));
         UNIT_ASSERT(scheduler->RemoveQuery(3));
 
-        // Cold start in idle db2/p_db2 works before UpdateFairShare().
+        // Cold start in idle db2/p_db2 works before UpdateFairShare(), while parallel cold-starts across
+        // multiple idle named pools in db2 cannot collectively exceed db2's configured MemoryLimit / MemoryStartShare.
+        scheduler->AddOrUpdateDatabase("db2", {.Weight = 1.0, .MemoryLimit = 300});
+        scheduler->AddOrUpdatePool("db2", "p_db2_b", {.Weight = 1.0, .MemoryLimit = 300});
+        UNIT_ASSERT(scheduler->GetReadQuery("db2", "p_db2_b"));
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db2", "p_db2")->MemoryStartShare, 300);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db2", "p_db2_b")->MemoryStartShare, 300);
+
         auto queryDb2 = scheduler->AddOrUpdateQuery("db2", "p_db2", 4);
+        auto queryDb2B = scheduler->AddOrUpdateQuery("db2", "p_db2_b", 40);
         UNIT_ASSERT_VALUES_EQUAL(queryDb2->GetSnapshot()->MemoryFairShare, 300);
+        UNIT_ASSERT_VALUES_EQUAL(queryDb2B->GetSnapshot()->MemoryFairShare, 300);
         TSchedulableMemory memoryDb2(queryDb2);
-        UNIT_ASSERT(memoryDb2.TryIncreaseUsage(250));
-        memoryDb2.DecreaseUsage(250);
+        TSchedulableMemory memoryDb2B(queryDb2B);
+        UNIT_ASSERT(memoryDb2.TryIncreaseUsage(200));
+        UNIT_ASSERT(!memoryDb2B.TryIncreaseUsage(101)); // blocked by db2's 300 limit with clean rollback
+        UNIT_ASSERT_VALUES_EQUAL(queryDb2B->MemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db2", "p_db2_b")->MemoryUsage.load(), 0);
+        UNIT_ASSERT(memoryDb2B.TryIncreaseUsage(100));
+
+        // Default pool in db2 bypasses db2's named-pool limit and is bounded only by the node total limit (1000).
+        {
+            TSchedulableMemory db2DefaultMem(scheduler->GetOrCreateMemoryPool("db2", ""));
+            UNIT_ASSERT(db2DefaultMem.TryIncreaseUsage(500));
+            db2DefaultMem.DecreaseUsage(500);
+        }
+
+        memoryDb2B.DecreaseUsage(100);
+        memoryDb2.DecreaseUsage(200);
+        UNIT_ASSERT(scheduler->RemoveQuery(40));
         UNIT_ASSERT(scheduler->RemoveQuery(4));
 
         // Saturated demand on p0 (usage=200, demand=1000): cold start in p1 still succeeds before update.
@@ -4288,8 +4313,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             Scenario:
             - Multi-level hierarchy: Root -> Database -> ParentPool -> {ChildPool1, ChildPool2} -> Query,
               plus a sibling TDefaultPool under the same Database.
-            - MemoryFairShare is published onto every named pool level and leaf query, while TDatabase and
-              TDefaultPool stay Infinity() and TRoot holds the node total limit directly.
+            - MemoryFairShare is published onto TDatabase, every named pool level, and leaf query, while
+              TDefaultPool stays Infinity() (skipping TDatabase) and TRoot holds the node total limit directly.
             - Unconditional overshoot in ChildPool1 reduces ParentPool headroom, so ChildPool2 is blocked
               by the intermediate ParentPool (with clean atomic rollback and matching GetAvailability)
               even when ChildPool2's own share and Root's total limit still have plenty of room.
@@ -4340,7 +4365,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         update();
 
         UNIT_ASSERT_VALUES_EQUAL(root->MemoryFairShare.load(), 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(db->MemoryFairShare.load(), NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(db->MemoryFairShare.load(), 700);
         UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryFairShare.load(), NHdrf::Infinity());
         UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryFairShare.load(), 500);
         UNIT_ASSERT_VALUES_EQUAL(childPool1->MemoryFairShare.load(), 250);
@@ -4354,7 +4379,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(m1.TryIncreaseUsage(250));
         m1.IncreaseUsage(100);
         UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 350);
-        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 650); // 300 default + 350 parentPool
+        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 350); // named-pool usage only (defaultPool skips TDatabase)
         UNIT_ASSERT_VALUES_EQUAL(m2.GetAvailability(), 50);
 
         // Optional allocation past intermediate parentPool's elastic part (400) fails with clean rollback.
@@ -4362,7 +4387,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(q2->MemoryUsage.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(childPool2->MemoryUsage.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 350);
-        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 650);
+        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 350);
         UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 650);
 
         // Mandatory allocation up to intermediate parentPool's limit (500) succeeds, then stops at 500.
@@ -4370,7 +4395,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(m2.TryIncreaseUsage(100, /* optional */ false));
         UNIT_ASSERT(!m2.TryIncreaseUsage(1, /* optional */ false));
         UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 500);
-        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 800);
+        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 500);
         UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 800);
 
         // Default pool in the same db1 can still take the remaining 200 up to Root's 1000 (not blocked by db1).

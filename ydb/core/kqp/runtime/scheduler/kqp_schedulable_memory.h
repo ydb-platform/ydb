@@ -41,11 +41,15 @@ public:
 
 private:
     NHdrf::NDynamic::TTreeElement* GetLeaf() const;
+    NHdrf::NDynamic::TTreeElement* NextParent(const NHdrf::NDynamic::TTreeElement* node) const;
 
 private:
     // The query, if there is one, otherwise the pool itself. The query keeps the pointer to its pool even after it's
     // removed from the tree, and the pools are never removed.
     const std::variant<NHdrf::NDynamic::TQueryPtr, NHdrf::NDynamic::TPoolPtr> Leaf;
+    // Set for default-pool consumers so their usage is accounted on the default pool and node root without
+    // consuming or checking the database's named-pool memory share.
+    const NHdrf::NDynamic::TTreeElement* SkippedDatabase = nullptr;
     const double ElasticMemoryPercent;
     std::atomic<ui64> Demand = 0;
 };

@@ -2513,6 +2513,12 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             UNIT_ASSERT_VALUES_EQUAL(permissions.interrupt_inheritance(), throughAlias);
         }
 
+        TTempDir excluded;
+        const auto excludedResult = client.Dump("/orders", excluded.Path(), NDump::TDumpSettings().Database("/")
+            .AvoidCopy(false).ExclusionPatterns({TRegExMatch("^orders$")}));
+        UNIT_ASSERT_C(excludedResult.IsSuccess(), excludedResult.GetIssues().ToString());
+        UNIT_ASSERT(!excluded.Path().Child("orders").Exists());
+
         TTempDir direct;
         NBackup::BackupFolder(driver, "", "/Root/orders", direct.Path(), {TRegExMatch("^/Root/orders$")}, true, false);
         UNIT_ASSERT(!direct.Path().Child("orders").Exists());

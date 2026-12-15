@@ -1791,7 +1791,7 @@ void BackupFolder(const TDriver& driver, const TString& database, const TString&
     try {
         if (!schemaOnly && !avoidCopy) {
             // Create temporal folder in database's root directory
-            tmpDbFolder = JoinDatabasePath(canonicalDatabase, "~" + temporalBackupPostfix);
+            tmpDbFolder = JoinDatabasePath(canonicalDatabase == "/" ? TString() : canonicalDatabase, "~" + temporalBackupPostfix);
             CreateClusterDirectory(driver, tmpDbFolder, true);
         }
 

@@ -23,9 +23,9 @@ TDumpResult TDumpClient::Dump(const TString& dbPath, const TString& fsPath, cons
         TString source = dbPath;
         TString database = settings.Database_;
         auto exclusionPath = NBackup::EExclusionPath::Full;
-        if (database.empty() && dbPath.StartsWith('/')) {
+        if ((database.empty() && dbPath.StartsWith('/')) || database == "/") {
             // Before absolute sources were preserved, the iterator received this path.
-            const TString legacySource = RelPathFromAbsolute(database, dbPath);
+            const TString legacySource = dbPath.StartsWith('/') ? RelPathFromAbsolute(database, dbPath) : dbPath;
             if (NConsoleClient::NormalizePath(legacySource) == ".") {
                 // "." listed the driver database, not the virtual cluster root.
                 database = TString(Driver.GetConfig().GetDatabase());

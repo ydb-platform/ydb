@@ -7,7 +7,7 @@
 namespace NKikimr::NAudit {
 
 void LogLoginOperationResult(const TString& сomponentName, const TString& peerName, const TString& database,
-    const TString& username, const Ydb::StatusIds_StatusCode status, const TString& reason,
+    const TString& username, const TString& userSID, const Ydb::StatusIds_StatusCode status, const TString& reason,
     const TString& errorDetails, const TString& sanitizedToken, bool isAdmin = false);
 
 } // namespace NKikimr::NAudit

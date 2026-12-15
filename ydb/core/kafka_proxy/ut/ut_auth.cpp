@@ -1,9 +1,13 @@
+#include <library/cpp/logger/backend.h>
+#include <library/cpp/logger/record.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/string_utils/base64/base64.h>
+#include <library/cpp/threading/future/future.h>
 
 #include "kafka_test_client.h"
 #include "test_server.h"
 
+#include <ydb/core/audit/audit_log_service.h>
 #include <ydb/core/base/ticket_parser.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/library/login/sasl/scram.h>
@@ -15,6 +19,29 @@ using namespace NKafka;
 using namespace NYdb;
 
 namespace {
+
+NThreading::TFuture<TString> CaptureKafkaLogin(TInsecureTestServer& server) {
+    struct TLoginBackend final : TLogBackend {
+        NThreading::TPromise<TString> Line = NThreading::NewPromise<TString>();
+
+        void WriteData(const TLogRecord& record) override {
+            if (TStringBuf(record.Data, record.Len).Contains("component=kafka-login,")) {
+                Line.TrySetValue(TString(record.Data, record.Len));
+            }
+        }
+
+        void ReopenLog() override {}
+    };
+
+    auto backend = MakeHolder<TLoginBackend>();
+    auto login = backend->Line.GetFuture();
+    NKikimr::NAudit::TAuditLogBackends backends;
+    backends[NKikimrConfig::TAuditConfig::TXT].push_back(std::move(backend));
+    auto* runtime = server.KikimrServer->GetRuntime();
+    runtime->RegisterService(NKikimr::NAudit::MakeAuditServiceID(),
+        runtime->Register(NKikimr::NAudit::CreateAuditWriter(std::move(backends)).release()));
+    return login;
+}
 
 class TFailingTicketParser : public NActors::TActorBootstrapped<TFailingTicketParser> {
 public:
@@ -44,6 +71,16 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
+    Y_UNIT_TEST(LoginUsesAuthenticatedSubject) {
+        TInsecureTestServer testServer("2");
+        auto login = CaptureKafkaLogin(testServer);
+        TKafkaTestClient client(testServer.Port);
+        client.PlainAuthenticateToKafka("user12\uFF13@/Root", "UsErPassword");
+        const auto& line = login.GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT_STRING_CONTAINS(line, "login_user=user12\uFF13");
+        UNIT_ASSERT_STRING_CONTAINS(line, "subject=user123,");
+    }
+
     Y_UNIT_TEST_TWIN(TicketParserErrorAllowsAnonymousAuthentication, Retryable) {
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
@@ -54,6 +91,7 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         runtime->GetAppData().EnforceUserTokenRequirement = false;
         runtime->GetAppData().EnforceUserTokenCheckRequirement = false;
         runtime->RegisterService(NKikimr::MakeTicketParserID(), runtime->Register(new TFailingTicketParser(Retryable)));
+        auto login = CaptureKafkaLogin(testServer);
 
         TKafkaTestClient client(testServer.Port);
         client.SetSocketTimeout(10);
@@ -63,11 +101,15 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         // rate-limiter context and authentication log have been initialized.
         auto response = client.ApiVersions();
         UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
+
+        // The login token was issued before the connection fell back to anonymous access.
+        UNIT_ASSERT_STRING_CONTAINS(login.GetValue(TDuration::Seconds(10)), "subject=ouruser,");
     }
 
     // Test PLAIN message with unsupported characters in username
     Y_UNIT_TEST(BadUsername) {
         TInsecureTestServer testServer("2");
+        auto login = CaptureKafkaLogin(testServer);
         TKafkaTestClient client(testServer.Port);
 
         auto apiVersionsMsg = client.ApiVersions();
@@ -83,6 +125,7 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
 
         UNIT_ASSERT(response->ErrorMessage.has_value());
         UNIT_ASSERT_VALUES_EQUAL(*response->ErrorMessage, "Authentication failure. Unsupported characters in the authentication identity");
+        UNIT_ASSERT_STRING_CONTAINS(login.GetValue(TDuration::Seconds(10)), "subject={none},");
     }
 
     // Test PLAIN message with incorrect tokens count
@@ -376,6 +419,7 @@ Y_UNIT_TEST_SUITE(KafkaScramFinalMessage) {
     // Test successful final SCRAM message with correct credentials
     Y_UNIT_TEST(FinalMsgCorrectCredentials) {
         TInsecureTestServer testServer("2");
+        auto login = CaptureKafkaLogin(testServer);
         TKafkaTestClient client(testServer.Port);
 
         TString userName = "ouruser";
@@ -415,6 +459,7 @@ Y_UNIT_TEST_SUITE(KafkaScramFinalMessage) {
 
         UNIT_ASSERT_C(parsedFinalServerMsg.Error.empty(), "Server returned error: " + parsedFinalServerMsg.Error);
         UNIT_ASSERT_C(!parsedFinalServerMsg.ServerSignature.empty(), "Server signature is empty");
+        UNIT_ASSERT_STRING_CONTAINS(login.GetValue(TDuration::Seconds(10)), "subject=ouruser,");
 
         std::string serverKey;
         std::string errorText2;
@@ -603,6 +648,7 @@ Y_UNIT_TEST_SUITE(KafkaScramFinalMessage) {
     // Test final SCRAM message with proof computed using wrong password
     Y_UNIT_TEST_TWIN(FinalMsgWrongPassword, HideAuthenticationFailureReasons) {
         TInsecureTestServer testServer({ .KafkaApiMode = "2", .HideAuthenticationFailureReasons = HideAuthenticationFailureReasons});
+        auto login = CaptureKafkaLogin(testServer);
         TKafkaTestClient client(testServer.Port);
 
         TString userName = "ouruser";
@@ -634,6 +680,7 @@ Y_UNIT_TEST_SUITE(KafkaScramFinalMessage) {
 
         UNIT_ASSERT_VALUES_UNEQUAL(response2->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
         UNIT_ASSERT_VALUES_EQUAL(response2->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::SASL_AUTHENTICATION_FAILED));
+        UNIT_ASSERT_STRING_CONTAINS(login.GetValue(TDuration::Seconds(10)), "subject={none},");
 
         UNIT_ASSERT(response2->ErrorMessage.has_value());
         if (HideAuthenticationFailureReasons) {

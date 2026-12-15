@@ -157,6 +157,10 @@ class WorkloadIndexTtl(WorkloadBase):
     def _loop(self):
         # Always verify one complete TTL cycle, even on a short run.
         self._run_once(threading.Event())
+        # A disabled feature has one expected rejection to verify. Rebuilding
+        # both indexes again cannot exercise TTL erasure in this configuration.
+        if self.unsupported_ttl:
+            return
         while not self.is_stop_requested():
             self._run_once(self.stop)
 

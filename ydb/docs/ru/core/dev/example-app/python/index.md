@@ -574,18 +574,8 @@ series, Id: 1, title: IT Crowd, Release date: 2006-02-03
 
 {% endlist %}
 
-## Чтение полного результата через Query Service {#full-result}
+## Переход с Table Service на Query Service {#full-result}
 
-При переносе кода с Table Service на Query Service проверьте, где возникает ошибка. В синхронном Python SDK сессия, которую возвращает `driver.table_client.session().create()`, не поддерживает контекстный менеджер. Попытка открыть её через `with` вызывает `TypeError` до отправки запроса. При явном управлении сессией вызовите `session.delete()` в блоке `finally`. Если запрос уже отправлен через `transaction(...).execute(...)`, SDK может вернуть `TruncatedResponseError` при [усечении результата](../../../concepts/limits-ydb.md#query) сервером.
+В синхронном Python SDK сессия Table Service, которую возвращает `driver.table_client.session().create()`, не поддерживает контекстный менеджер. Вход в блок `with` вызывает `TypeError` до отправки запроса. При явном управлении сессией вызовите `session.delete()` в блоке `finally`.
 
-Если результат помещается в память, выполните запрос через `QuerySessionPool.execute_with_retries()` и прочитайте строки из всех наборов результата. В примере порядок строк задан в `ORDER BY`.
-
-```python
-def read_episode_titles(pool: ydb.QuerySessionPool):
-    result_sets = pool.execute_with_retries(
-        "SELECT title FROM episodes ORDER BY series_id, season_id, episode_id;"
-    )
-    return [row.title for result_set in result_sets for row in result_set.rows]
-```
-
-Для больших результатов используйте [потоковое чтение](#iterating).
+Если запрос через `transaction(...).execute(...)` уже отправлен, при [усечении результата](../../../concepts/limits-ydb.md#query) сервером SDK может вызвать `TruncatedResponseError`. Чтобы прочитать весь результат, используйте [итерирование через Query Service](#iterating).

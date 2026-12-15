@@ -95,7 +95,9 @@ public:
                 << ", " << Ev->Get()->Error);
 
             const auto desired = Replication->GetDesiredState();
-            auto* object = desired != TReplication::EState::Done && Replication->GetState() != TReplication::EState::Removing
+            // A failed PAUSE detach leaves the topic mirror running: the replication is not paused.
+            auto* object = desired != TReplication::EState::Done && desired != TReplication::EState::Paused
+                && Replication->GetState() != TReplication::EState::Removing
                 && !FailsReplicationOnObjectError()
                 ? Self->FindSchemaObject(*Replication, *target) : nullptr;
             if (object) {
@@ -103,9 +105,8 @@ public:
                 object->Issue = target->GetIssue();
                 NIceDb::TNiceDb db(txc.DB);
                 PersistSchemaObject(db, rid, *object);
-                // This target may have been the last one a PAUSE or resume waited for.
-                if (Replication->GetState() != desired
-                    && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
+                // This target may have been the last one a resume waited for.
+                if (Replication->GetState() != desired && desired == TReplication::EState::Ready
                     && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
                 {
                     Replication->SetState(desired);

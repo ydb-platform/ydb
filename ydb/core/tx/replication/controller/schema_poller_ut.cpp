@@ -749,6 +749,29 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 6);
     }
 
+    // Only the listing reports a replacement of a known object and its describe never answers: nothing is decided.
+    Y_UNIT_TEST(UndescribedReplacementKeepsTheKnownObject) {
+        for (const bool topic : {false, true}) {
+            TFixture f;
+            const auto type = topic ? EType::Topic : EType::Table;
+            f.State->Paths["/Root/app/obj"] = type;
+            f.State->Dirs["/Root/app"] = {Entry("obj", type, 10, 40)};
+            if (topic) {
+                f.State->Errors["topic:/Root/app/obj"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
+            } else {
+                f.State->Silent.insert("table:/Root/app/obj");
+            }
+
+            auto result = f.Run(f.TopicRequest({{"/Root/app/obj", "20",
+                topic ? TReplication::ETargetKind::Topic : TReplication::ETargetKind::Table}}));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/obj");
+            UNIT_ASSERT_C(!FindSeen(*result, "/Root/app/obj"), "the listed replacement is taken for confirmed");
+            UNIT_ASSERT(!FindAbsent(*result, "/Root/app/obj").Gone);
+            UNIT_ASSERT(!result->VersionCoversScope);
+        }
+    }
+
     Y_UNIT_TEST(DescribeTimeoutFailsRoundUnderStrictPolicy) {
         TFixture f;
         f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);

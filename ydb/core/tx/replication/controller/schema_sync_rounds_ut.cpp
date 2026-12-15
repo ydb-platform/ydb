@@ -35,6 +35,36 @@ bool StoredSchemaSync(TSchemaSyncEnv& env) {
         .GetPathDescription().GetReplicationDescription().GetConfig().GetSchemaSync().GetEnabled();
 }
 
+// Forwards everything to the source tx proxy; while armed, answers the describe of one path as unavailable.
+class TDescribeGate: public TActor<TDescribeGate> {
+public:
+    TDescribeGate(const TActorId& proxy, const TString& path, std::shared_ptr<std::atomic<bool>> armed)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Path(path)
+        , Armed(std::move(armed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Armed->load()
+            && ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.GetDescribePath().GetPath() == Path)
+        {
+            auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
+            result->Record.SetPath(Path);
+            Send(ev->Sender, result.Release());
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Armed;
+};
+
 void AlterSourceEndpoint(TSchemaSyncEnv& env) {
     NKikimrSchemeOp::TReplicationDescription source;
     source.MutableConfig()->MutableSrcConnectionParams()->SetEndpoint(TSchemaSyncEnv::UnreachableEndpoint);
@@ -1107,6 +1137,30 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
         UNIT_ASSERT(!DstExists(env, "/Root/dst/fresh"));
+    }
+
+    // A first walk that leaves a table undescribed is not the discovery: rounds go on while paused and it joins.
+    Y_UNIT_TEST(PartialFirstWalkKeepsDiscoveryWhilePaused) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src/d");
+        PauseBeforeFirstRound(env);
+
+        auto& runtime = env.Source.GetRuntime();
+        auto armed = std::make_shared<std::atomic<bool>>(true);
+        const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TDescribeGate(proxy, "/Root/src/d/t2", armed)));
+        env.Exec(env.Source, CreateDir);
+        env.WaitFor([&] {
+            return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Cannot describe /Root/src/d/t2");
+        }, "partial round", TDuration::Seconds(120));
+
+        armed->store(false);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetSchemaSync().GetInitialRoundDone();
+        }, "table joined while paused", TDuration::Seconds(120));
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasPaused(), desc.ShortDebugString());
+        UNIT_ASSERT_C(!desc.GetSchemaSync().HasRoundIssue(), desc.ShortDebugString());
     }
 }
 

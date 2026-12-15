@@ -549,6 +549,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         if (!Result->Error) {
             Result->Error = TStringBuilder() << "Cannot describe " << req.SrcPath << ": " << StatusString(status);
         }
+        if (const auto& seen = Result->Objects[req.ObjectIdx];
+            KnownKinds.contains(seen.SrcPath) && !Known.contains(std::make_pair(seen.SrcPath, seen.Identity)))
+        {
+            // Only the listing says the known object was replaced: it may be stale, so decide nothing this round.
+            VanishedObjects.insert(req.ObjectIdx);
+            SeenObjects.erase(req.SrcPath);
+        }
         MaybeDone();
     }
 

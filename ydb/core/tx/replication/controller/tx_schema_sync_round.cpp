@@ -99,7 +99,10 @@ public:
         if (result.Version && !WalkAgain) {
             state.Version = result.Version;
         }
-        state.InitialRoundDone = true;
+        if (!result.Error) {
+            // A partial first walk is not the discovery: PAUSE must not stop the rounds yet.
+            state.InitialRoundDone = true;
+        }
         PersistSchemaSyncState(db, rid, state);
 
         db.Table<Schema::Replications>().Key(rid).Update(
@@ -289,6 +292,9 @@ private:
             return;
         }
         auto* target = Replication->FindTarget(object.TargetId);
+        if (target && target->GetDstState() == TReplication::EDstState::Error) {
+            return; // failed for good: nothing to wait for; the stored count keeps the increase for a later walk
+        }
         if (!target || target->GetDstState() != TReplication::EDstState::Ready
             || Replication->GetState() != TReplication::EState::Ready
             || Replication->GetDesiredState() != TReplication::EState::Ready)

@@ -1,5 +1,6 @@
 #include "schema_sync_ut_env.h"
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
@@ -15,6 +16,40 @@ namespace {
 
 const TString SrcTopic = "/Root/src/topic";
 const TString DstTopic = "/Root/dst/topic";
+
+// Forwards everything to the pipe cache; while armed, answers a topic alter that clears MirrorFrom with an error.
+class TDetachRejectGate: public TActor<TDetachRejectGate> {
+public:
+    TDetachRejectGate(const TActorId& pipeCache, std::shared_ptr<std::atomic<bool>> armed)
+        : TActor(&TThis::StateWork)
+        , PipeCache(pipeCache)
+        , Armed(std::move(armed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvPipeCache::EvForward && Armed->load()) {
+            namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+            auto* forward = ev->Get<TEvPipeCache::TEvForward>();
+            if (forward->Ev && forward->Ev->Type() == TEvSchemeShard::EvModifySchemeTransaction) {
+                const auto& record = static_cast<TEvSchemeShard::TEvModifySchemeTransaction*>(forward->Ev.Get())->Record;
+                if (record.TransactionSize()
+                    && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup
+                    && !record.GetTransaction(0).GetAlterPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom())
+                {
+                    Send(ev->Sender, new TEvSchemeShard::TEvModifySchemeTransactionResult(
+                        NKikimrScheme::StatusSchemeError, record.GetTxId(), forward->TabletId, "injected"));
+                    return;
+                }
+            }
+        }
+        TActivationContext::Forward(ev, PipeCache);
+    }
+
+private:
+    const TActorId PipeCache;
+    std::shared_ptr<std::atomic<bool>> Armed;
+};
 
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
@@ -116,6 +151,19 @@ public:
         const auto& issue = rows.GetList(0).GetStruct(0);
         return issue.HasOptional() ? issue.GetOptional().GetText() : TString();
     }
+
+    void RejectDetach(bool reject) {
+        auto& runtime = Destination.GetRuntime();
+        if (!DetachGate) {
+            const auto pipeCache = runtime.GetLocalServiceId(MakePipePerNodeCacheID(false));
+            DetachGate = runtime.Register(new TDetachRejectGate(pipeCache, DetachRejected));
+            runtime.RegisterService(MakePipePerNodeCacheID(false), DetachGate);
+        }
+        DetachRejected->store(reject);
+    }
+
+    std::shared_ptr<std::atomic<bool>> DetachRejected = std::make_shared<std::atomic<bool>>(false);
+    TActorId DetachGate;
 
     TVector<TString> Consumers(const TString& path) {
         const auto desc = DescribeTopic(Source, path);
@@ -448,6 +496,47 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
         UNIT_ASSERT_STRING_CONTAINS(topicIssue(), "destination topic does not exist");
+    }
+
+    // A failed topic is not waited for: the version is recorded again and rounds skip the walk.
+    Y_UNIT_TEST(FailedTopicDoesNotForceWalks) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.DropTopic(env.Destination, DstTopic);
+        env.SetPartitions(SrcTopic, 2);
+        env.WaitFor([&] { return env.TargetIssue(DstTopic).Contains("Alter dst error"); }, "topic target error");
+        const auto version = env.Describe().GetSchemaSync().GetVersion();
+
+        env.SetPartitions(SrcTopic, 3);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetVersion() > version; }, "version recorded");
+        TString walk;
+        ui32 quiet = 0;
+        env.WaitFor([&] {
+            const auto current = env.WaitRound().GetSchemaSync().GetLastWalkTime().ShortDebugString();
+            quiet = current == walk ? quiet + 1 : 0;
+            walk = current;
+            return quiet >= 3;
+        }, "rounds without a walk");
+        UNIT_ASSERT_STRING_CONTAINS(env.TargetIssue(DstTopic), "Alter dst error");
+        UNIT_ASSERT_C(env.ReplicationIssue().empty(), env.ReplicationIssue());
+    }
+
+    // The detach of the last topic fails: its mirror still runs, so the replication must not read as paused.
+    Y_UNIT_TEST(FailedPauseDetachIsNotPaused) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.RejectDetach(true);
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'PAUSED');");
+        env.WaitFor([&] { return env.TargetIssue(DstTopic).Contains("Alter dst error"); }, "detach rejected");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasPaused(), desc.ShortDebugString());
+        UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(!env.MirrorConsumer(DstTopic).empty());
     }
 
     Y_UNIT_TEST(FailedPartitionAlterFailsReplicationUnderStrictPolicy) {

@@ -18,8 +18,6 @@ namespace NCdc {
 
 namespace {
 
-constexpr ui32 DirectCdcPartitionsPerTablet = 2;
-
 bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TString& capability) {
     for (auto& attribute : streamDesc.GetUserAttributes()) {
         if (attribute.GetKey() == ATTR_ASYNC_REPLICATION) {
@@ -734,7 +732,7 @@ std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> C
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags)
 {
-    if (op.HasRestoredTopicPartitionCount() || !ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
         return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
     }
 
@@ -748,13 +746,6 @@ std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> C
 
 TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount,
         ui64 maxShardsInPath, const TFeatureFlags& featureFlags) {
-    if (op.HasRestoredTopicPartitionCount()) {
-        return TCdcPqPartParams{
-            .TotalGroupCount = op.GetRestoredTopicPartitionCount(),
-            .PartitionPerTablet = DirectCdcPartitionsPerTablet,
-        };
-    }
-
     // Autopartitioned replication topics are hash-partitioned. Cap that split
     // range by the path shard limit so a large table still gets a creatable topic.
     const ui64 maxPartitionCountLimit = std::min<ui64>(maxShardsInPath, Max<ui32>());
@@ -773,7 +764,6 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
 
     TCdcPqPartParams params;
     params.TotalGroupCount = static_cast<ui32>(op.HasTopicPartitions() ? op.GetTopicPartitions() : tablePartitionCount);
-    params.PartitionPerTablet = DirectCdcPartitionsPerTablet;
 
     if (!IsReplicationSupport(op.GetStreamDescription(), "supports_topic_autopartitioning")) {
         return params;
@@ -809,7 +799,7 @@ void DoCreatePqPart(
         const TPath& streamPath,
         const TString& streamName,
         TTableInfo::TCPtr table,
-        const TVector<TString>& boundaries,
+        std::optional<TConstArrayRef<TString>> tableBoundaries,
         const bool acceptExisted)
 {
     auto outTx = TransactionTemplate(streamPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreatePersQueueGroup);
@@ -858,7 +848,7 @@ void DoCreatePqPart(
         pqConfig.SetSplitByPartitionKey(true);
     }
 
-    if (!op.HasRestoredTopicPartitionCount() && !pqParams.ReplicationAutoPartitioning && !op.GetTopicAutoPartitioning()) {
+    if (tableBoundaries && !pqParams.ReplicationAutoPartitioning && !op.GetTopicAutoPartitioning()) {
         for (const auto& tag : table->KeyColumnIds) {
             Y_ABORT_UNLESS(table->Columns.contains(tag));
             const auto& column = table->Columns.at(tag);
@@ -872,7 +862,7 @@ void DoCreatePqPart(
             }
         }
 
-        for (const auto& serialized : boundaries) {
+        for (const auto& serialized : *tableBoundaries) {
             TSerializedCellVec endKey(serialized);
             Y_ABORT_UNLESS(endKey.GetCells().size() <= table->KeyColumnIds.size());
 
@@ -1181,19 +1171,13 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Topic partitions count must be greater than 0")};
     }
 
-    if (op.HasRestoredTopicPartitionCount()) {
-        const ui64 partitions = op.GetRestoredTopicPartitionCount();
-        if (!tx.GetInternal()
-            || partitions == 0
-            || op.HasTopicPartitions()
-            || op.GetTopicAutoPartitioning()
-            || streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto)
-        {
-            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
-                "RestoredTopicPartitionCount requires an internal static JSON CDC topic and a positive count")};
-        }
-
-        const ui64 shards = (partitions + DirectCdcPartitionsPerTablet - 1) / DirectCdcPartitionsPerTablet + 1;
+    const bool usePartitionCountOnly = tx.GetInternal() && op.HasTopicPartitions()
+        && !isAsyncReplication && !op.GetTopicAutoPartitioning()
+        && streamDesc.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatProto;
+    if (usePartitionCountOnly) {
+        const ui64 partitions = op.GetTopicPartitions();
+        constexpr ui64 partitionsPerTablet = TCdcPqPartParams{}.PartitionPerTablet;
+        const ui64 shards = (partitions + partitionsPerTablet - 1) / partitionsPerTablet + 1;
         const auto checks = streamPath.Check().PathShardsLimit(shards);
         if (!checks) {
             return {CreateReject(opId, checks.GetStatus(), checks.GetError())};
@@ -1229,12 +1213,16 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     auto table = context.SS->Tables.at(tablePath.Base()->PathId);
 
     TVector<TString> boundaries;
-    if (!op.HasRestoredTopicPartitionCount() && !FillBoundaries(*table, op, boundaries, errStr)) {
-        return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, errStr)};
+    std::optional<TConstArrayRef<TString>> tableBoundaries;
+    if (!usePartitionCountOnly) {
+        if (!FillBoundaries(*table, op, boundaries, errStr)) {
+            return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, errStr)};
+        }
+        tableBoundaries = boundaries;
     }
 
     DoCreateStream(result, op, opId, workingDirPath, tablePath, acceptExisted, initialScan, tx.GetInternal());
-    DoCreatePqPart(result, op, opId, streamPath, streamName, table, boundaries, acceptExisted);
+    DoCreatePqPart(result, op, opId, streamPath, streamName, table, tableBoundaries, acceptExisted);
 
     return result;
 }

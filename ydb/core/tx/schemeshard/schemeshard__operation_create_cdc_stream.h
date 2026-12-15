@@ -7,6 +7,8 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <util/generic/array_ref.h>
+
 #include <optional>
 
 namespace NKikimr::NSchemeShard::NCdc {
@@ -71,7 +73,7 @@ void DoCreatePqPart(
     const TPath& streamPath,
     const TString& streamName,
     TTableInfo::TCPtr table,
-    const TVector<TString>& boundaries,
+    std::optional<TConstArrayRef<TString>> tableBoundaries,
     const bool acceptExisted);
 
 } // namespace NKikimr::NSchemesShard::NCdc

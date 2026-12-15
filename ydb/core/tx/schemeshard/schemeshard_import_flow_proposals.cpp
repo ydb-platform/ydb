@@ -685,11 +685,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
                 error = TStringBuilder() << "min_active_partitions must not exceed " << Max<ui32>();
                 return nullptr;
             }
-            if (restoreHashPartitioning) {
-                cdcStream.SetRestoredTopicPartitionCount(minActivePartitions);
-            } else {
-                cdcStream.SetTopicPartitions(std::max<i64>(minActivePartitions, 1));
-            }
+            cdcStream.SetTopicPartitions(std::max<i64>(minActivePartitions, 1));
         }
 
         if (settings.has_auto_partitioning_settings()) {
@@ -704,7 +700,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
                 // below the requested min. The effective value is
                 // materialized on the wire so older schemeshards keep
                 // accepting the request during a rolling upgrade.
-                maxActivePartitions = std::max({cdcStream.GetTopicPartitions(), cdcStream.GetRestoredTopicPartitionCount(), 50u});
+                maxActivePartitions = std::max<i64>(cdcStream.GetTopicPartitions(), 50);
             }
             if (maxActivePartitions > Max<ui32>()) {
                 // Internal fields are uint32, a larger value would silently truncate.

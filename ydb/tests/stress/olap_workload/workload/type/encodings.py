@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 import threading
 
-import ydb
-
 from ydb.tests.stress.common.common import WorkloadBase
+from ydb.tests.stress.common.instrumented_pools import idempotent_retry_settings
 
 
 class WorkloadEncodings(WorkloadBase):
@@ -56,7 +55,7 @@ class WorkloadEncodings(WorkloadBase):
 
         states = ["DICT", "OFF", "", "DICT", "", "OFF"]
         current_state = 0
-        idempotent = ydb.RetrySettings(idempotent=True)
+        idempotent = idempotent_retry_settings()
         while not self.is_stop_requested():
             query = f"INSERT INTO `{table_path}` (`id`, `i64Val`) VALUES "
             for v in i_values:

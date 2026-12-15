@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 import threading
 
-import ydb
-
 from ydb.tests.stress.common.common import WorkloadBase
+from ydb.tests.stress.common.instrumented_pools import idempotent_retry_settings
 
 
 class WorkloadInsertDelete(WorkloadBase):
@@ -35,7 +34,7 @@ class WorkloadInsertDelete(WorkloadBase):
             True,
         )
         i = 1
-        idempotent = ydb.RetrySettings(idempotent=True)
+        idempotent = idempotent_retry_settings()
         while not self.is_stop_requested():
             self.client.query(
                 f"""

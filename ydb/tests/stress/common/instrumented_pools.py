@@ -37,6 +37,12 @@ def extended_retry_settings(**overrides) -> ydb.RetrySettings:
     return ydb.RetrySettings(**params)
 
 
+def idempotent_retry_settings() -> ydb.RetrySettings:
+    if extended_retries_enabled():
+        return extended_retry_settings(idempotent=True)
+    return ydb.RetrySettings(idempotent=True)
+
+
 def maybe_extended_retry_settings(retry_settings: Optional[ydb.RetrySettings] = None) -> Optional[ydb.RetrySettings]:
     """If env is set and retry_settings is omitted, return extended policy; else pass through."""
     if retry_settings is not None:

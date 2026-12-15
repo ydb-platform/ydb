@@ -518,6 +518,7 @@ namespace NKikimr::NBlobDepot {
         protected:
             TIntrusivePtr<TBlobStorageGroupInfo> EncryptionInfo;
             std::unique_ptr<IEventHandle> Event; // original query event
+            size_t ChargedBytes = 0;
             const TMonotonic Received;
             const ui64 QueryId;
             mutable TString QueryIdString;
@@ -544,6 +545,7 @@ namespace NKikimr::NBlobDepot {
 
             std::optional<ui32> GetBridgeGroupGeneration() const;
             TRope CryptPayload(const TRope& buffer, TLogoBlobID id, ui32 offset) const;
+            bool TryCharge(size_t bytes);
             void Start();
             void HandleGenerationCheck(const NKikimrBlobDepot::TEvBridgeScanResult& result);
             ui32 RacingGeneration = 0;
@@ -630,9 +632,6 @@ namespace NKikimr::NBlobDepot {
 
         ui64 HotWriteCreditEpoch = 0;
         ui64 HotWriteCreditAvailable = 0;
-        // Include fixed request storage so tiny writes also stay bounded during an outage.
-        static constexpr ui64 HotWriteCreditWaiterOverhead = sizeof(TQuery) + sizeof(TEvBlobStorage::TEvPut) + sizeof(IEventHandle);
-        ui64 HotWriteCreditQueueBytes = 0;
         bool HotWriteCreditInFlight = false;
         bool HotWriteCreditReturnScheduled = false;
         TIntrusiveList<TQuery, TPendingHotWriteCredit> QueriesWaitingForHotWriteCredit;
@@ -676,8 +675,9 @@ namespace NKikimr::NBlobDepot {
         // Dispatch stays FIFO, while deadlines can expire in a different order.
         TPendingEventExpirations PendingEventExpirations;
         TWakeupTimer PendingEventQueueTimer;
-        size_t PendingEventBytes = 0;
-        static constexpr size_t MaxPendingEventBytes = 32'000'000; // ~32 MB
+        // Queued events and executing queries share one budget, including their S3 read requests.
+        size_t RequestBytes = 0;
+        static constexpr size_t MaxRequestBytes = 32'000'000;
         static constexpr TDuration EventExpirationTime = TDuration::Seconds(60);
         // A query cancellation can unlink pending reads during agent destruction.
         std::list<ui64> PendingS3Reads;
@@ -695,7 +695,7 @@ namespace NKikimr::NBlobDepot {
         TPendingEvent ExtractPendingEvent(TPendingEventQueue::iterator it);
         void ExpirePendingEvent(TPendingEventQueue::iterator it);
         void ClearPendingEventQueue(const TString& reason);
-        void ProcessStorageEvent(std::unique_ptr<IEventHandle> ev, TMonotonic received);
+        void ProcessStorageEvent(std::unique_ptr<IEventHandle> ev, TMonotonic received, size_t size);
         void SchedulePendingEventQueueWatchdog();
         void HandlePendingEventQueueWatchdog(const TAutoPtr<IEventHandle>& ev);
         void Handle(TEvBlobStorage::TEvBunchOfEvents::TPtr ev);

@@ -1661,17 +1661,16 @@ public:
                         auto rowset = db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(i.first.GetRawValue(), p).Select();
                         if (!rowset.IsReady()) {
                             reask = true;
+                        } else if (rowset.EndOfSet()) {
+                            // Cleanup may have erased the LocalDB row in Execute while the portion
+                            // remains in the granule until Complete.
+                            YDB_LOG_VERIFY(portion->HasRemoveSnapshot(),
+                                {"pathId", i.first},
+                                {"portionId", p},
+                                {"debug", portion->DebugString(true)});
+                            Constructors.erase(itPortionConstructor);
+                            continue;
                         } else {
-                            if (rowset.EndOfSet()) {
-                                // Cleanup may have erased the LocalDB row in Execute while the portion
-                                // remains in the granule until Complete.
-                                YDB_LOG_VERIFY(portion->HasRemoveSnapshot(),
-                                    {"pathId", i.first},
-                                    {"portionId", p},
-                                    {"debug", portion->DebugString(true)});
-                                Constructors.erase(itPortionConstructor);
-                                continue;
-                            }
                             NOlap::TColumnChunkLoadContextV2 info(rowset, selector);
                             itPortionConstructor->second.SetRecords(std::move(info));
                         }

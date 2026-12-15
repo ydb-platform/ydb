@@ -81,6 +81,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
         return false;
     }
 
+    TString ObjectIssue(TSchemaSyncEnv& env, const TString& srcPath) {
+        const auto desc = env.Describe();
+        for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+            if (object.GetSrcPath() == srcPath) {
+                return object.GetIssue();
+            }
+        }
+        return {};
+    }
+
     void Alter(TSchemaSyncEnv& env, const TString& settings) {
         env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
             << "` SET (" << settings << ");");
@@ -162,9 +172,20 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
                     && desc.GetPathDescription().GetTable().TableIndexesSize() == (join == EJoin::DuringIndexBuild ? 1 : 0);
             }, "imported table in the held phase");
             Alter(env, "STATE = 'STANDBY'");
-            env.WaitFor([&] { return HasTarget(env, paths[0]); }, "join in the held phase");
-            env.WaitRound();
-            env.WaitRound();
+            if (join == EJoin::BeforeTransfer) {
+                env.WaitFor([&] { return HasTarget(env, paths[0]); }, "join in the held phase");
+                env.WaitRound();
+                env.WaitRound();
+            } else {
+                // The join is deferred while the source index builds.
+                env.WaitFor([&] { return ObjectIssue(env, paths[0]).Contains("Waiting for source index build: by_v"); },
+                    "deferred join in the held phase");
+                env.WaitRound();
+                env.WaitRound();
+                const auto desc = env.Describe();
+                UNIT_ASSERT_C(!HasTarget(env, paths[0]), desc.ShortDebugString());
+                UNIT_ASSERT_STRING_CONTAINS(ObjectIssue(env, paths[0]), "Waiting for source index build: by_v");
+            }
             hold->Release();
         }
 
@@ -211,6 +232,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
         Run(EJoin::BeforeTransfer);
     }
 
+    // Deferred until the source build is done, then joined with the index.
     Y_UNIT_TEST(JoinDuringIndexBuild) {
         Run(EJoin::DuringIndexBuild);
     }

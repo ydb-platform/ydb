@@ -1098,6 +1098,98 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         }
     }
 
+    Y_UNIT_TEST(GeneratedProjectionByteLimits) {
+        // Start with the smallest successful empty projection so the regression fails on its behavior.
+        for (const bool projected : {false, true}) {
+            for (const bool constant : {false, true}) {
+                const ui64 rowBytes = projected ? 20 : 10;
+                for (const ui64 limit : {rowBytes, rowBytes - 1, rowBytes + 1, 2 * rowBytes - 1, 2 * rowBytes}) {
+                    TTestBasicRuntime runtime;
+                    TTestEnv env(runtime);
+                    const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+                    EnableGeneratedColumns(runtime);
+                    runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchBytes(limit);
+                    ui64 txId = 100;
+                    TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+                        Name: "Table"
+                        Columns { Name: "key" Type: "Uint32" }
+                        Columns { Name: "a" Type: "Uint32" }
+                        KeyColumnNames: ["key"]
+                    )");
+                    env.TestWaitNotification(runtime, txId);
+                    const auto table = DescribePath(runtime, "/MyRoot/Table", true);
+                    for (ui32 key = 1; key <= 2; ++key) {
+                        UploadRow(runtime, table, 0, {FindColumn(table, "key")->GetId()}, {FindColumn(table, "a")->GetId()},
+                            {TCell::Make(key)}, {TCell::Make<ui32>(7)});
+                    }
+                    const TString dependency = projected ? "a" : "key";
+                    const auto program = [&] {
+                        NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+                        NMiniKQL::TTypeEnvironment typeEnv(alloc);
+                        NMiniKQL::TProgramBuilder builder(typeEnv, *runtime.GetAppData().FunctionRegistry);
+                        NMiniKQL::TStructTypeBuilder rowType(typeEnv);
+                        if (!constant) {
+                            rowType.Add(dependency, builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32)));
+                        }
+                        const auto row = builder.Arg(rowType.Build());
+                        const auto result = constant ? builder.NewDataLiteral<i32>(42)
+                            : builder.Cast(builder.Member(row, dependency), builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Int32)));
+                        return NGeneratedColumns::SerializeRowProgram(row, result, typeEnv);
+                    }();
+                    auto request = MakeStoredGeneratedBuildRequest(++txId, constant ? "42" : dependency, dependency, program);
+                    if (constant) {
+                        request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0)
+                            ->mutable_default_from_expression()->ClearDependencyColumnNames();
+                    }
+                    const ui64 expectedBytes = constant ? 10 : rowBytes;
+                    TVector<TVector<ui32>> batches;
+                    ui64 readBytes = 0;
+                    auto evaluations = runtime.AddObserver<NDataShard::TEvGeneratedColumn::TEvEvaluateBatch>([&](const auto& event) {
+                        TVector<ui32> keys;
+                        ui64 bytes = 0;
+                        for (const auto& row : event->Get()->Rows) {
+                            UNIT_ASSERT_VALUES_EQUAL(row.Key.GetBuffer().size(), 10);
+                            UNIT_ASSERT_VALUES_EQUAL(row.Cells.GetBuffer().size(), expectedBytes - 10);
+                            UNIT_ASSERT_VALUES_EQUAL(row.ReadBytes, expectedBytes);
+                            keys.push_back(row.Key.GetCells().front().template AsValue<ui32>());
+                            bytes += row.Key.GetBuffer().size() + row.Cells.GetBuffer().size();
+                        }
+                        UNIT_ASSERT_LE(bytes, limit);
+                        batches.push_back(keys);
+                    });
+                    const auto schemeShard = ResolveTablet(runtime, TTestTxConfig::SchemeShard);
+                    auto progress = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
+                        if (event->GetRecipientRewrite() == schemeShard && event->Get()->Record.HasMeteringStats()) {
+                            readBytes = event->Get()->Record.GetMeteringStats().GetReadBytes();
+                        }
+                    });
+                    SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), std::move(request));
+                    env.TestWaitNotification(runtime, txId);
+                    const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+                    const bool fits = limit >= expectedBytes;
+                    UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), fits
+                        ? Ydb::Table::IndexBuildState::STATE_DONE : Ydb::Table::IndexBuildState::STATE_REJECTED,
+                        "limit=" << limit << " projected=" << projected << " constant=" << constant << " " << build.DebugString());
+                    const TVector<TVector<ui32>> expected = !fits ? TVector<TVector<ui32>>{}
+                        : limit >= 2 * expectedBytes ? TVector<TVector<ui32>>{{1, 2}} : TVector<TVector<ui32>>{{1}, {2}};
+                    UNIT_ASSERT_VALUES_EQUAL(batches, expected);
+                    UNIT_ASSERT_VALUES_EQUAL(readBytes, fits ? 2 * expectedBytes : 0);
+                    if (fits) {
+                        const auto data = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "IndexBuildShardStatus",
+                            {"Id", "OwnerShardIdx", "LocalShardIdx"}, {"RowsProcessed", "ReadBytesProcessed"});
+                        const auto counters = NClient::TValue::Create(data)[0]["List"];
+                        UNIT_ASSERT_VALUES_EQUAL(counters.Size(), 1);
+                        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(counters[0]["RowsProcessed"]), 2);
+                        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(counters[0]["ReadBytesProcessed"]), 2 * expectedBytes);
+                    }
+                    Cerr << "projection=" << projected << " constant=" << constant << " limit=" << limit
+                        << " state=" << build.GetIndexBuild().GetState() << " batches=" << batches.size()
+                        << " read=" << readBytes << Endl;
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(GeneratedReadBytesFollowAcknowledgedInput) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

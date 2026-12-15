@@ -730,7 +730,8 @@ private:
     EScan FeedGenerated(TConstArrayRef<TCell> key, TConstArrayRef<TCell> cells) {
         Y_ENSURE(!GeneratedBatchInFlight);
         const auto limit = GeneratedConfig.GetMaxEvaluationBatchBytes();
-        const auto bytes = TSerializedCellVec::SerializedSize(key) + TSerializedCellVec::SerializedSize(cells);
+        const auto bytes = TSerializedCellVec::SerializedSize(key)
+            + (cells.empty() ? 0 : TSerializedCellVec::SerializedSize(cells));
         if (bytes > limit) {
             UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
             UploadStatus.Issues.AddIssue(TStringBuilder() << "Generated column input exceeds the backfill row limit of " << limit << " bytes");

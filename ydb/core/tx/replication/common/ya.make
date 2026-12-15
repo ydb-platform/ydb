@@ -7,6 +7,7 @@ PEERDIR(
 )
 
 SRCS(
+    describe_table.h
     family_settings.cpp
     family_settings.h
     schema_change.cpp

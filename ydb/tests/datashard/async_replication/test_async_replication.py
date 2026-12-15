@@ -301,6 +301,55 @@ class TestAsyncReplicationSchemaChanges(TestAsyncReplicationBase):
         assert rows[1].key == 2 and rows[1].extra == 42
 
 
+class TestAsyncReplicationColumnExpressions(TestColumnExpressionsBase):
+    @classmethod
+    def get_extra_grpc_services(cls):
+        return ["replication"]
+
+    @classmethod
+    def get_extra_feature_flags(cls):
+        return super().get_extra_feature_flags() + ["enable_async_replication_schema_changes"]
+
+    @pytest.mark.parametrize("expressions", ["d", "s", "v", "dvs"])
+    def test_replicated_column_expressions(self, expressions):
+        database = self.get_database()
+        table = f"expressions_{self.hash_short}"
+        table_path = f"{database}/{table}"
+        source = Query.create(database, self.get_endpoint(self.clusters[0]))
+        destination = Query.create(database, self.get_endpoint(self.clusters[1]))
+
+        self.create_table_with_expressions(source, table, expressions)
+        destination.query(f"""
+            CREATE ASYNC REPLICATION `replication_{table}`
+            FOR `{table_path}` AS `{table_path}`
+            WITH (
+                CONNECTION_STRING = 'grpc://{self.get_endpoint(self.clusters[0])}/?database={database}',
+                INITIAL_SCAN = TRUE
+            )
+        """)
+
+        assert wait_for(lambda: DMLOperations(destination).table_exists(table), timeout_seconds=100)
+
+        def check_replica():
+            expected = self.select_rows(source, table, expressions)
+            assert wait_for(lambda: self.select_rows(destination, table, expressions) == expected,
+                            timeout_seconds=100)
+
+        check_replica()
+
+        if "v" in expressions:
+            source.query(f"ALTER TABLE `{table}` ADD COLUMN extra Uint64")
+
+        update = "value = 12, d = 99" if "d" in expressions else "value = 12"
+        source.query(f"UPDATE `{table}` SET {update} WHERE key = 1")
+        source.query(f"DELETE FROM `{table}` WHERE key = 2")
+        check_replica()
+
+        assert wait_for(lambda: self.replication_done(destination, table), timeout_seconds=100)
+        self.write_after_done(destination, table, f"INSERT INTO `{table}` (key, value) VALUES (3, 9)")
+        self.check_new_row(destination, table, expressions)
+
+
 class TestAsyncReplicationSerial(TestAsyncReplicationBase):
     @classmethod
     def get_extra_grpc_services(cls):

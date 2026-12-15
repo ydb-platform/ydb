@@ -100,9 +100,6 @@ void TBlocksDirtyMap::UpdateConfig(
         }
     }
 
-    // The records drop their flush requests to these DDisks below.
-    OrphanFlushTransports();
-
     TVector<TPBufferKey> erased;
     Inflight.Enumerate(
         [&](TInflightMap::TFindItem& item)
@@ -416,36 +413,21 @@ void TBlocksDirtyMap::FlushFinished(
     Y_ABORT_UNLESS(destination < InflightFlushTransports.size());
     auto& transports = InflightFlushTransports[destination];
 
-    // Retires the Sync of the record and returns the record if the response
-    // belongs to the record's current request.
-    TVector<TBlockRange16> finishedRanges;
+    // Retires the Sync of the record and returns the record if it still has
+    // the request in flight. A record drops the request when the DDisk gets
+    // disabled or removed. It cannot request another Sync to the DDisk while
+    // this one is pending, so the response is never taken for a later request.
     auto finish = [&](TPBufferKey pBufferKey) -> TInflightInfo*
     {
-        if (!transports) {
+        if (!transports || !transports->RemoveRange(pBufferKey)) {
             // A duplicate or an unknown response.
             return nullptr;
         }
-        auto transport = transports->ExtractRange(pBufferKey);
-        if (!transport) {
-            // A duplicate or an unknown response.
-            return nullptr;
-        }
-        finishedRanges.push_back(transport->Range);
-        if (transport->Value.Orphaned) {
-            return nullptr;
-        }
-
         auto item = Inflight.GetValue(pBufferKey);
-        Y_DEBUG_ABORT_UNLESS(item);
-        if (!item) {
+        if (!item || !item->Value.GetInflightFlushes().Get(destination)) {
             return nullptr;
         }
-        auto& inflight = item->Value;
-        const bool requested =
-            inflight.GetState() == TInflightInfo::EState::PBufferFlushing &&
-            inflight.GetInflightFlushes().Get(destination);
-        Y_DEBUG_ABORT_UNLESS(requested);
-        return requested ? &inflight : nullptr;
+        return &item->Value;
     };
 
     for (TPBufferKey pBufferKey: flushOk) {
@@ -464,10 +446,7 @@ void TBlocksDirtyMap::FlushFinished(
         transports.reset();
     }
 
-    for (const auto range: finishedRanges) {
-        OnFlushTransportFinished(destination, range);
-    }
-
+    StartUnblockedRangeSyncs(destination);
     MaybeAdvanceRestoreBarrier();
 }
 
@@ -687,23 +666,20 @@ ILockableRanges::TLockRangeHandle TBlocksDirtyMap::LockDDiskRange(
     TBlockRange16 range,
     THostMask mask)
 {
-    // Checking that no record flushes to the DDisks over the range in which
-    // the reading is being done.
-    for (THostIndex host: mask) {
-        if (host >= InflightFlushTransports.size() ||
-            !InflightFlushTransports[host])
+    // Checking that there are no inflight flushes for the range in which the
+    // reading is being done.
+    Inflight.EnumerateOverlapping(
+        range,
+        [&](TInflightMap::TFindItem& item)
         {
-            continue;
-        }
-        InflightFlushTransports[host]->EnumerateOverlapping(
-            range,
-            [](TInflightFlushTransportMap::TFindItem& item)
-            {
-                Y_ABORT_UNLESS(item.Value.Orphaned);
-                return TInflightFlushTransportMap::EEnumerateContinuation::
-                    Continue;
-            });
-    }
+            const auto state = item.Value.GetState();
+
+            if (state == TInflightInfo::EState::PBufferFlushing) {
+                Y_ABORT_UNLESS(
+                    item.Value.GetInflightFlushes().LogicalAnd(mask).Empty());
+            }
+            return TInflightMap::EEnumerateContinuation::Continue;
+        });
 
     const TLockRangeHandle handle = ++InflightDDiskReadsGenerator;
     InflightDDiskReads.AddRange(handle, range, mask);
@@ -1271,8 +1247,10 @@ TString TBlocksDirtyMap::CheckInvariantsDebugOnly() const
 
     TStringBuilder error;
 
-    // Pending Syncs to one DDisk cover disjoint blocks. A Sync belongs to a
-    // record exactly while the record has that request in flight.
+    // Pending Syncs to one DDisk cover disjoint blocks. A Sync that its
+    // record has in flight goes to a desired, enabled DDisk over the range of
+    // the record. Any other pending Sync is orphaned: its record dropped the
+    // request.
     for (THostIndex host = 0; host < InflightFlushTransports.size(); ++host) {
         if (!InflightFlushTransports[host]) {
             continue;
@@ -1306,21 +1284,14 @@ TString TBlocksDirtyMap::CheckInvariantsDebugOnly() const
                 TStringBuf problem;
                 if (overlaps != 1) {
                     problem = "overlaps another pending Sync to the DDisk";
-                } else if (transport.Value.Orphaned) {
-                    if (requested) {
-                        problem = "is orphaned, but its record requests it";
-                    }
+                } else if (!requested) {
+                    // An orphaned Sync.
                 } else if (!enabled) {
-                    problem = "to a disabled or removed DDisk is not orphaned";
-                } else if (!record) {
-                    problem = "has no record";
+                    problem =
+                        "is requested by its record, but the DDisk is "
+                        "disabled or removed";
                 } else if (record->Range != transport.Range) {
                     problem = "differs from the range of its record";
-                } else if (
-                    !requested ||
-                    record->Value.GetState() != EState::PBufferFlushing)
-                {
-                    problem = "is not requested by its record";
                 }
 
                 if (!problem) {
@@ -1346,9 +1317,7 @@ TString TBlocksDirtyMap::CheckInvariantsDebugOnly() const
                     host < InflightFlushTransports.size()
                         ? InflightFlushTransports[host].get()
                         : nullptr;
-                const auto transport =
-                    transports ? transports->GetValue(item.Key) : std::nullopt;
-                if (!transport || transport->Value.Orphaned) {
+                if (!transports || !transports->GetValue(item.Key)) {
                     error << "the record " << item.Key.Print()
                           << " requests a flush to " << PrintHostIndex(host)
                           << ", but has no pending Sync to it";
@@ -1431,33 +1400,12 @@ bool TBlocksDirtyMap::HasInflightFlush(
            InflightFlushTransports[host]->HasOverlaps(range);
 }
 
-void TBlocksDirtyMap::OrphanFlushTransports()
-{
-    for (THostIndex host = 0; host < InflightFlushTransports.size(); ++host) {
-        if (!InflightFlushTransports[host] ||
-            (DesiredDDisks.Get(host) && !DisabledHosts.Get(host)))
-        {
-            continue;
-        }
-        InflightFlushTransports[host]->Enumerate(
-            [](TInflightFlushTransportMap::TFindItem& item)
-            {
-                item.Value.Orphaned = true;
-                return TInflightFlushTransportMap::EEnumerateContinuation::
-                    Continue;
-            });
-    }
-}
-
-void TBlocksDirtyMap::OnFlushTransportFinished(
-    THostIndex host,
-    TBlockRange16 range)
+void TBlocksDirtyMap::StartUnblockedRangeSyncs(THostIndex host)
 {
     // The triggers are set after the enumeration: a range sync may end
     // as soon as it starts.
     TVector<NThreading::TPromise<void>> triggers;
-    InflightDDiskSyncMap.EnumerateOverlapping(
-        range,
+    InflightDDiskSyncMap.Enumerate(
         [&](TInflightDDiskSyncMap::TFindItem& item)
         {
             auto& sync = item.Value;

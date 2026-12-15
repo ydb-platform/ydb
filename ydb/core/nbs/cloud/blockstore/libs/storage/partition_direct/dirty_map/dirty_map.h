@@ -226,11 +226,10 @@ private:
     using TInflightDDiskSyncMap =
         TBlockRangeMap<ui64, TInflightDDiskSync, TBlockRange16>;
 
+    // A flush Sync that was sent to a DDisk and has not completed yet. The
+    // registry keeps its record key and its range; it has no other state.
     struct TInflightFlushTransport
     {
-        // The record dropped the request when the DDisk was disabled or
-        // removed, so the response does not belong to the record.
-        bool Orphaned = false;
     };
 
     using TInflightFlushTransportMap =
@@ -257,12 +256,11 @@ private:
     [[nodiscard]] bool HasInflightFlush(
         THostIndex host,
         TBlockRange16 range) const;
-    // Marks the pending Syncs to disabled or removed DDisks orphaned.
-    void OrphanFlushTransports();
     void NotifyWorkQueued();
-    // Starts the range syncs that the completed Sync held back. The records
-    // it held back stay queued for flush and need no notification.
-    void OnFlushTransportFinished(THostIndex host, TBlockRange16 range);
+    // Starts the range syncs of the DDisk that no pending Sync holds back any
+    // more. The records that a completed Sync held back stay queued for flush
+    // and need no notification.
+    void StartUnblockedRangeSyncs(THostIndex host);
 
     [[nodiscard]] bool HasOlderUnflushedOverlap(
         TPBufferKey pBufferKey,
@@ -321,13 +319,12 @@ private:
     ui64 InflightDDiskSyncIdGenerator = 0;
     TInflightDDiskSyncMap InflightDDiskSyncMap;
 
-    // Per DDisk, the flush Syncs sent to it and not completed yet. They tell
-    // whether a flush is in flight; the requested bits of a record only track
-    // its flush progress. A record drops its request when the DDisk gets
-    // disabled, but the DDisk may still apply that Sync. No other Sync over
-    // the range is sent to the DDisk, and no range sync of the DDisk starts,
-    // until it completes. A DDisk has a registry only while it has pending
-    // Syncs.
+    // Per DDisk, the flush Syncs sent to it and not completed yet. Until a
+    // Sync completes, no other Sync over its range is sent to the DDisk and
+    // no range sync of the DDisk starts over it. A record drops its request
+    // when the DDisk gets disabled or removed, but the DDisk may still apply
+    // that Sync: it stays here, and its response changes no record. A DDisk
+    // has a registry only while it has pending Syncs.
     TVector<std::unique_ptr<TInflightFlushTransportMap>>
         InflightFlushTransports;
 

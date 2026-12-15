@@ -105,7 +105,10 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
    a logical pairing, not a physical locality guarantee.
 6. A record becomes flushed only after every desired enabled destination
    confirms and at least three confirmations exist. A failure clears that
-   destination's requested bit and requeues the record.
+   destination's requested bit and requeues the record. A request timeout
+   is reported as a failure, but the bit stays set until the transport
+   request completes: the DDisk may still apply that Sync, and DDisk allows
+   only one active Sync per block set.
 7. PB locks postpone erase. Erase also waits for durable behind state
    when the record overlaps a tracked outdated range.
 

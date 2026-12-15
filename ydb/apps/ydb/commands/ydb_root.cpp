@@ -95,6 +95,14 @@ void TClientCommandRoot::Config(TConfig& config) {
     RemoveOption(config.Opts->GetOpts(), "svnrevision");
 }
 
+TClientCommand::TConfig TClientCommandRoot::MakeEmbeddedConfig(const TConfig& parent, char** clientArgv) {
+    TConfig config(parent.ArgC, clientArgv);
+    // Interactive sessions replay the original argv, not the combined name used for help.
+    config.InitialArgC = parent.InitialArgC;
+    config.InitialArgV = parent.InitialArgV;
+    return config;
+}
+
 int TYdbClientCommandRoot::Run(TConfig& config) {
     if (config.StorageUrl.has_value() && config.NeedToCheckForUpdate) {
         TYdbUpdater updater(config.StorageUrl.value());
@@ -139,11 +147,14 @@ public:
 
         TClientCommandRoot root(TString(invocation), Settings);
         root.Opts.SetTitle("YDB client");
-        TConfig clientConfig(config.ArgC, argv.data());
+        auto clientConfig = TClientCommandRoot::MakeEmbeddedConfig(config, argv.data());
         try {
             return root.Process(clientConfig);
         } catch (const NStatusHelpers::TYdbErrorException& e) {
             Cerr << e;
+            return EXIT_FAILURE;
+        } catch (const std::exception& e) {
+            Cerr << e.what() << Endl;
             return EXIT_FAILURE;
         }
     }

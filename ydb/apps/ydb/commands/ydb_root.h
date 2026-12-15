@@ -8,6 +8,7 @@ class TClientCommandRoot : public TClientCommandRootCommon {
 public:
     TClientCommandRoot(const TString& name, const TClientSettings& settings);
     void Config(TConfig& config) override;
+    static TConfig MakeEmbeddedConfig(const TConfig& parent, char** clientArgv);
 
 private:
     void FillConfig(TConfig& config) override;

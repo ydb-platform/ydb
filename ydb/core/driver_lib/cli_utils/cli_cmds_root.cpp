@@ -92,7 +92,6 @@ public:
             .NoArgument().Handler(&PrintAllocatorInfoAndExit);
         nOpts.AddLongOption(0, "compatibility-info", "Print compatibility info of this binary and exit")
             .NoArgument().Handler(&PrintCompatibilityInfoAndExit);
-        config.ExecutableOptions.insert("-hh");
         config.ExecutableOptions.insert("-V");
         config.ExecutableOptions.insert("--svnrevision");
         config.ExecutableOptions.insert("--allocator-info");

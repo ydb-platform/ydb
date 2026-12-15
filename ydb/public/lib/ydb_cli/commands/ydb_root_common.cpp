@@ -904,7 +904,7 @@ void TClientCommandRootCommon::ParseProfile() {
             Profile = ProfileManager->GetProfile(ProfileName);
         } else {
             MisuseErrors.push_back(TStringBuilder() << "Profile " << ProfileName << " does not exist." << Endl
-                << "Run \"ydb config profile list\" to see existing profiles");
+                << "Run \"" << Name << " config profile list\" to see existing profiles");
             return;
         }
     }

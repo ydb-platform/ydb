@@ -6,6 +6,7 @@
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 
+#include <util/generic/scope.h>
 #include <util/stream/file.h>
 #include <util/system/tempfile.h>
 
@@ -27,6 +28,23 @@ int RunCommand(TVector<TString> args) {
     root.AddCommand(CreateEmbeddedYdbClientCommand());
     TClientCommand::TConfig config(args.size(), argv.data());
     return root.Process(config);
+}
+
+void RedirectStderr(const TFile& file) {
+    TFileHandle handle(file.GetHandle());
+    Y_DEFER { handle.Release(); };
+    UNIT_ASSERT(handle.Duplicate2Posix(2) != -1);
+}
+
+TString RunExpectingError(TVector<TString> args) {
+    Cerr.Flush();
+    TFile saved = Duplicate(stderr);
+    TTempFileHandle captured;
+    Y_DEFER { RedirectStderr(saved); };
+    RedirectStderr(captured);
+    UNIT_ASSERT_VALUES_EQUAL(RunCommand(std::move(args)), EXIT_FAILURE);
+    Cerr.Flush();
+    return TFileInput(captured.Name()).ReadAll();
 }
 
 class TDiscovery final : public Ydb::Discovery::V1::DiscoveryService::Service {
@@ -73,11 +91,75 @@ Y_UNIT_TEST_SUITE(EmbeddedYdbClient) {
 
     Y_UNIT_TEST(RejectsStandaloneOnlyCommands) {
         for (const char* name : {"update", "version"}) {
-            UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"custom-server", "client", name, "--help"}), yexception, "Invalid command");
+            UNIT_ASSERT_STRING_CONTAINS(RunExpectingError({"custom-server", "client", name, "--help"}), "Invalid command");
             UNIT_ASSERT_VALUES_EQUAL(RunCommand({"ydb", name, "--help"}), EXIT_SUCCESS);
         }
-        UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"custom-server", "client", "config", "completion", "--help"}), yexception, "Invalid command");
+        UNIT_ASSERT_STRING_CONTAINS(RunExpectingError({"custom-server", "client", "config", "completion", "--help"}), "Invalid command");
         UNIT_ASSERT_VALUES_EQUAL(RunCommand({"ydb", "config", "completion", "--help"}), EXIT_SUCCESS);
+    }
+
+    Y_UNIT_TEST(InteractiveReplayKeepsTheExecutableAndClientSeparate) {
+        char path[] = "/opt/my build/ydbd";
+        char client[] = "client";
+        char profile[] = "-p";
+        char name[] = "orders";
+        char* original[] = {path, client, profile, name, nullptr};
+        TClientCommand::TConfig parent(4, original);
+        // The server parser has consumed argv[0] and selected the client command.
+        ++parent.ArgV;
+        --parent.ArgC;
+
+        char invocation[] = "/opt/my build/ydbd client";
+        char* parsed[] = {invocation, profile, name, nullptr};
+        const auto config = TClientCommandRoot::MakeEmbeddedConfig(parent, parsed);
+        UNIT_ASSERT_VALUES_EQUAL(config.ArgC, 3);
+        UNIT_ASSERT_STRINGS_EQUAL(config.ArgV[0], invocation);
+        UNIT_ASSERT_VALUES_EQUAL(config.InitialArgC, 4);
+        for (int i = 0; i < config.InitialArgC; ++i) {
+            UNIT_ASSERT_STRINGS_EQUAL(config.InitialArgV[i], original[i]);
+        }
+    }
+
+    Y_UNIT_TEST(EmbeddedConfigRecognizesHelpFlags) {
+        char invocation[] = "custom-server client";
+        char scheme[] = "scheme";
+        for (TString arg : {"--help", "-h", "-hh", "-?", "--help-ex", "ls"}) {
+            char* argv[] = {invocation, scheme, arg.Detach(), nullptr};
+            const TClientCommand::TConfig config(3, argv);
+            UNIT_ASSERT_VALUES_EQUAL_C(config.HasHelpCommand(), arg != "ls", arg);
+        }
+    }
+
+    Y_UNIT_TEST(NestedDetailedHelpNeedsNoPositionalArguments) {
+        UNIT_ASSERT_VALUES_EQUAL(RunCommand({"custom-server", "client", "scheme", "-hh"}), EXIT_SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(RunCommand({"ydb", "scheme", "-hh"}), EXIT_SUCCESS);
+    }
+
+    Y_UNIT_TEST(OverflowIsAClientError) {
+        const auto error = RunExpectingError({"custom-server", "client", "workload", "topic", "run", "write",
+            "--message-size", "18446744073709551616"});
+        UNIT_ASSERT(!error.empty());
+    }
+
+    Y_UNIT_TEST(ProfileHintsUseTheInvokedCommand) {
+        TTempFileHandle profile;
+        profile.Write("{}", 2);
+        const auto hint = RunExpectingError({"./custom-server", "client", "--profile-file", profile.Name(),
+            "-p", "missing", "scheme", "ls"});
+        UNIT_ASSERT_STRING_CONTAINS(hint, "Run \"./custom-server client config profile list\"");
+        for (const char* command : {"get", "activate", "delete", "update"}) {
+            const auto error = RunExpectingError({"./custom-server", "client", "--profile-file", profile.Name(),
+                "config", "profile", command, "missing"});
+            UNIT_ASSERT_STRING_CONTAINS(error, "Run \"./custom-server client config profile list\"");
+        }
+        for (const char* command : {"get", "activate"}) {
+            const auto error = RunExpectingError({"./custom-server", "client", "--profile-file", profile.Name(),
+                "config", "profile", command});
+            UNIT_ASSERT_STRING_CONTAINS(error, "Run \"./custom-server client init\"");
+        }
+
+        const auto standalone = RunExpectingError({"ydb", "--profile-file", profile.Name(), "-p", "missing", "scheme", "ls"});
+        UNIT_ASSERT_STRING_CONTAINS(standalone, "Run \"ydb config profile list\"");
     }
 
     Y_UNIT_TEST(UsesClientProfileAndPropagatesQueryStatus) {

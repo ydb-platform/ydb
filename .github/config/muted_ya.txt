@@ -44,10 +44,12 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.StreamingQuer
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase+enableRelativePaths
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase-enableRelativePaths
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlOptimizerPragma.InvalidCostBasedOptimizationLevel+Native
+ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParameterTable.SdkSchemaSelect+Native
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.SharedVolatileBindingsUseExplicitFrontendFallback+CompilerOptimizations
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.NamedScalarSubqueryCoalescesEmptyResults
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.QueryPragmasAndScalarExpressions
+ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.StoredRandomGeneratedSchemaUsesFallback
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.TemporaryTablesUseSessionMetadata
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapTiering.DeletedTierLookup

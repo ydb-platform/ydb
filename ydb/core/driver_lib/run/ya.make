@@ -58,6 +58,8 @@ PEERDIR(
     ydb/core/counters_info
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
+    ydb/core/driver_lib/columnshard/init
+    ydb/core/driver_lib/conveyor/init
     ydb/core/driver_lib/federated_query
     ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/federated_query/init
@@ -124,14 +126,8 @@ PEERDIR(
     ydb/core/test_tablet
     ydb/core/tracing
     ydb/core/tx
-    ydb/core/tx/columnshard
-    ydb/core/tx/columnshard/column_fetching
-    ydb/core/tx/columnshard/data_accessor/cache_policy
-    ydb/core/tx/conveyor_composite/service
-    ydb/core/tx/conveyor_composite/usage
     ydb/core/tx/coordinator
     ydb/core/tx/datashard
-    ydb/core/tx/general_cache
     ydb/core/tx/limiter/grouped_memory/usage
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/mediator

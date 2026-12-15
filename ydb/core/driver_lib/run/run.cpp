@@ -4,6 +4,8 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
+#include <ydb/core/driver_lib/columnshard/init/initializers.h>
+#include <ydb/core/driver_lib/conveyor/init/initializers.h>
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/http_proxy/init/initializers.h>
@@ -2190,6 +2192,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     using namespace NKikimrServicesInitializers;
     TIntrusivePtr<TServiceInitializersList> sil(new TServiceInitializersList);
     const auto actorSystemInfo = std::make_shared<TActorSystemInitializationInfo>();
+    const auto moduleInitializers = MakeIntrusive<TServiceInitializersList>();
 
     if (serviceMask.EnableMemoryLog) {
         sil->AddServiceInitializer(new TMemoryLogInitializer(runConfig));
@@ -2214,13 +2217,10 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TStateStorageServiceInitializer(runConfig));
     }
     if (serviceMask.EnableLocalService) {
-        sil->AddServiceInitializer(new TLocalServiceInitializer(runConfig));
+        sil->AddServiceInitializer(new TLocalServiceInitializer(runConfig, *moduleInitializers));
     }
     if (serviceMask.EnableSharedCache) {
         sil->AddServiceInitializer(new TSharedCacheInitializer(runConfig));
-    }
-    if (serviceMask.EnableBlobCache) {
-        sil->AddServiceInitializer(new TBlobCacheInitializer(runConfig));
     }
     if (serviceMask.EnableLogger) {
         sil->AddServiceInitializer(new TLoggerInitializer(runConfig, LogSettings, LogBackend));
@@ -2358,6 +2358,8 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
             CreateKqpServiceInitializer,
             CreateHttpProxyServiceInitializer,
             CreateLongTxServiceInitializer,
+            CreateColumnShardServiceInitializer,
+            CreateConveyorServiceInitializer,
         };
     }
 
@@ -2365,13 +2367,13 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
         ModuleFactories ? ModuleFactories->QueryReplayBackendFactory : nullptr,
         MakeGRpcServersManagerId(runConfig.NodeId)};
-    ModuleServiceInitializers = MakeIntrusive<TServiceInitializersList>();
     for (const auto& factory : initializerFactories) {
         if (auto initializer = factory(context)) {
-            ModuleServiceInitializers->AddServiceInitializer(std::move(initializer));
+            moduleInitializers->AddServiceInitializer(std::move(initializer));
         }
     }
-    sil->AddServiceInitializer(ModuleServiceInitializers);
+    ModuleServiceInitializers = moduleInitializers;
+    sil->AddServiceInitializer(moduleInitializers);
 
     if (serviceMask.EnableMetadataProvider) {
         sil->AddServiceInitializer(new TMetadataProviderInitializer(runConfig));
@@ -2389,18 +2391,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     if (serviceMask.EnableCompPriorities) {
         sil->AddServiceInitializer(new TCompPrioritiesInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableCompConveyor || serviceMask.EnableInsertConveyor || serviceMask.EnableScanConveyor) {
-        sil->AddServiceInitializer(new TCompositeConveyorInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableGeneralCachePortionsMetadata) {
-        sil->AddServiceInitializer(new TGeneralCachePortionsMetadataInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableGeneralCacheColumnData) {
-        sil->AddServiceInitializer(new TGeneralCacheColumnDataInitializer(runConfig));
     }
 
     if (serviceMask.EnableCms) {
@@ -2466,14 +2456,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     if (serviceMask.EnableAwsService) {
         sil->AddServiceInitializer(new TAwsApiInitializer(*this));
-    }
-
-    if (serviceMask.EnableOverloadManager) {
-        sil->AddServiceInitializer(new TOverloadManagerInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableCsFlowControlManager) {
-        sil->AddServiceInitializer(new TFlowControlManagerInitializer(runConfig));
     }
 
 #if defined(YDB_EMBEDDED_NBS_ENABLED)

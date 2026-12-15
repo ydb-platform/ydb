@@ -93,6 +93,7 @@ public:
     ~TTopicSqsMetricsHandler();
     bool NeedsRecreation(const NKikimrPQ::TPQTabletConfig& tabletConfig) const;
     void UpdatePartition(ui32 partitionId, const NKikimrPQ::TAggregatedCounters::TMLPConsumerCounters& consumerCounters);
+    void AddUnreportedPartition(ui32 partitionId); // the SQS consumer of the partition has not reported yet
     void Update(const TTabletLabeledCountersBase& clientLabeledCounters, const TTabletLabeledCountersBase& mlpConsumerLabeledCounters);
     void AddProxyActionMetrics(const NKikimrPQ::TEvTopicSqsActionMetrics& metrics);
     void AddMessageMetrics(const NKikimrPQ::TEvTopicSqsActionMetrics& metrics);

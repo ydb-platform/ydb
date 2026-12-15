@@ -109,6 +109,14 @@ NKikimrPQ::TStatusResponse_TPartResult MakeSqsMlpPartitionStatus(ui32 partition,
     return status;
 }
 
+// The partition reports an empty entry for an MLP consumer that has not sent its state yet.
+NKikimrPQ::TStatusResponse_TPartResult MakeSqsUnreportedPartitionStatus(ui32 partition) {
+    NKikimrPQ::TStatusResponse_TPartResult status;
+    status.SetPartition(partition);
+    status.MutableAggregatedCounters()->AddMLPConsumerCounters();
+    return status;
+}
+
 ui64 HistogramTotal(const NMonitoring::THistogramPtr& histogram) {
     const auto snapshot = histogram->Snapshot();
     ui64 total = 0;
@@ -294,6 +302,36 @@ Y_UNIT_TEST(SqsCumulativeMetricsAddOnlyPartitionGrowth) {
         round({{0, 50}, {1, 60}}, 15);
         // Partition 1 restarted and counts from zero.
         round({{1, 4}}, 19);
+    }));
+    auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
+    UNIT_ASSERT(done);
+}
+
+Y_UNIT_TEST(SqsCumulativeMetricsCountFirstConsumerReportOfSeenPartition) {
+    NActors::TTestBasicRuntime runtime(1, false);
+    runtime.Initialize(TAppPrepare().Unwrap());
+    runtime.GetAppData().Counters = new NMonitoring::TDynamicCounters();
+    const auto edge = runtime.AllocateEdgeActor();
+    runtime.Register(new TRunMetricsTest(edge, [&](const TActorContext& ctx) {
+        const auto queue = GetServiceCounters(AppData(ctx)->Counters, "sqs")->GetSubgroup("subsystem", "core")->GetSubgroup("user", "account")->GetSubgroup("queue", "queue");
+        const auto movedToDlq = queue->GetExpiringNamedCounter("sensor", "MessagesMovedToDLQ", true);
+        const auto reside = queue->GetExpiringNamedHistogram("sensor", "MessageReside_Duration", NMonitoring::ExplicitHistogram(SLOW_LATENCY_BOUNDS));
+
+        TDatabaseInfo database;
+        database.DatabasePath = "/Root";
+        TTopicMetricsHandler handler;
+        handler.Initialize(MakeSqsTopicConfig(), database, "/Root/topic", ctx);
+        const auto round = [&](NKikimrPQ::TStatusResponse_TPartResult status, i64 expected) {
+            handler.Handle(std::move(status));
+            handler.UpdateMetrics();
+            UNIT_ASSERT_VALUES_EQUAL(movedToDlq->Val(), expected);
+            UNIT_ASSERT_VALUES_EQUAL(HistogramTotal(reside), expected);
+        };
+        round(MakeSqsUnreportedPartitionStatus(0), 0);
+        round(MakeSqsMlpPartitionStatus(0, 3), 3);
+        // The partition restarted: its consumer has not reported yet, so the known values stay the baseline.
+        round(MakeSqsUnreportedPartitionStatus(0), 3);
+        round(MakeSqsMlpPartitionStatus(0, 5), 5);
     }));
     auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(done);

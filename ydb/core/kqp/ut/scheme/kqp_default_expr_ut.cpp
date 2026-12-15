@@ -2,6 +2,7 @@
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/core/grpc_services/rpc_table_expression_preparation.h>
 #include <ydb/core/grpc_services/service_table.h>
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/events/events.h>
@@ -38,6 +39,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <optional>
 #include <utility>
@@ -5139,8 +5141,898 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;[42u]];[2;#]]");
     }
 
+    using TCreateTableRpc = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::CreateTableRequest, Ydb::Table::CreateTableResponse>;
+    using TAlterTableRpc = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+    using TDescribeTableRpc = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::DescribeTableRequest, Ydb::Table::DescribeTableResponse>;
+    using TValidationRequest = NPrivateEvents::TEvValidateColumnExpressionsRequest;
+    using TValidationResponse = NPrivateEvents::TEvValidateColumnExpressionsResponse;
+    constexpr auto TableRpcWait = TDuration::Seconds(30);
+
+    TKikimrSettings ColumnExpressionRpcSettings() {
+        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        config.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
+        config.MutableFeatureFlags()->SetEnableAddColumnGeneratedVirtual(true);
+        return TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false);
+    }
+
+    template <class TRpc, class TRequest>
+    auto StartTableRpc(NActors::TTestActorRuntime& runtime, TRequest request) {
+        return NRpcService::DoLocalRpc<TRpc>(std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0));
+    }
+
+    void SetRpcUint64Column(Ydb::Table::ColumnMeta& column, const TString& name, bool nullable = true) {
+        column.set_name(name);
+        auto* type = column.mutable_type();
+        if (nullable) {
+            type = type->mutable_optional_type()->mutable_item();
+        }
+        type->set_type_id(Ydb::Type::UINT64);
+    }
+
+    Ydb::Table::CreateTableRequest MakeRpcCreateTable(const TString& name) {
+        Ydb::Table::CreateTableRequest request;
+        request.set_path("/Root/" + name);
+        SetRpcUint64Column(*request.add_columns(), "k", false);
+        request.add_primary_key("k");
+        return request;
+    }
+
+    Ydb::Table::AlterTableRequest MakeRpcAlterTable(const TString& name) {
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/" + name);
+        return request;
+    }
+
+    void SetRpcGenerated(Ydb::Table::ColumnMeta& column, const TString& name, const TString& sql,
+        Ydb::Table::GeneratedExpression::Mode mode = Ydb::Table::GeneratedExpression::MODE_VIRTUAL)
+    {
+        SetRpcUint64Column(column, name);
+        auto& expression = *column.mutable_generated_from_expression();
+        expression.set_expression(sql);
+        expression.set_mode(mode);
+    }
+
+    template <class TColumns>
+    const auto& FindSchemeColumn(const TColumns& columns, TStringBuf name) {
+        const auto* column = FindIfPtr(columns, [name](const auto& column) { return column.GetName() == name; });
+        UNIT_ASSERT_C(column, "Missing column " << name);
+        return *column;
+    }
+
+    Ydb::Table::DescribeTableResult DescribeThroughTableRpc(NActors::TTestActorRuntime& runtime, const TString& name,
+        Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS)
+    {
+        Ydb::Table::DescribeTableRequest request;
+        request.set_path("/Root/" + name);
+        const auto response = runtime.WaitFuture(StartTableRpc<TDescribeTableRpc>(runtime, std::move(request)), TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), expected, response.DebugString());
+        Ydb::Table::DescribeTableResult result;
+        if (expected == Ydb::StatusIds::SUCCESS) {
+            UNIT_ASSERT(response.operation().result().UnpackTo(&result));
+        }
+        return result;
+    }
+
+    auto ObserveTableProposals(NActors::TTestActorRuntime& runtime, const TString& name,
+        TVector<NKikimrSchemeOp::TModifyScheme>& proposals)
+    {
+        return runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&, name](const auto& ev) {
+            const auto& scheme = ev->Get()->Record.GetTransaction().GetModifyScheme();
+            if (scheme.GetWorkingDir() != "/Root") {
+                return;
+            }
+            TStringBuf table;
+            switch (scheme.GetOperationType()) {
+                case NKikimrSchemeOp::ESchemeOpCreateTable:
+                    table = scheme.GetCreateTable().GetName();
+                    break;
+                case NKikimrSchemeOp::ESchemeOpCreateIndexedTable:
+                    table = scheme.GetCreateIndexedTable().GetTableDescription().GetName();
+                    break;
+                case NKikimrSchemeOp::ESchemeOpAlterTable:
+                    table = scheme.GetAlterTable().GetName();
+                    break;
+                default:
+                    return;
+            }
+            if (table == name) {
+                proposals.push_back(scheme);
+            }
+        });
+    }
+
+    template <class TRpc, class TRequest>
+    auto RunOrdinaryTableRpc(NActors::TTestActorRuntime& runtime, TRequest request) {
+        size_t navigates = 0;
+        const auto path = SplitPath(request.path());
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
+            for (const auto& entry : ev->Get()->Request->ResultSet) {
+                if (entry.Path == path && entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpTable
+                    && entry.SyncVersion && entry.Access == NACLib::AlterSchema) {
+                    ++navigates;
+                }
+            }
+        });
+        TBlockEvents<TValidationRequest> requests(runtime);
+        Y_DEFER { requests.Stop().Unblock(); };
+        auto future = StartTableRpc<TRpc>(runtime, std::move(request));
+        runtime.WaitFor("ordinary table RPC", [&] { return future.HasValue() || !requests.empty(); }, TableRpcWait);
+        UNIT_ASSERT(requests.empty());
+        UNIT_ASSERT_VALUES_EQUAL(navigates, 0u);
+        const auto response = runtime.WaitFuture(future, TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+        return response.operation();
+    }
+
+    struct TTableRpcValidation {
+        Ydb::Operations::Operation Operation;
+        NKikimrKqp::TColumnExpressionValidationInput Input;
+        NKikimrKqp::TEvValidateColumnExpressionsResponse Result;
+    };
+
+    template <class TRpc, class TRequest>
+    TTableRpcValidation RunTableRpcWithValidation(NActors::TTestActorRuntime& runtime, TRequest request,
+        const TVector<NKikimrSchemeOp::TModifyScheme>& proposals,
+        const std::function<void(const TTableRpcValidation&)>& beforeReply = {})
+    {
+        TBlockEvents<TValidationRequest> requests(runtime);
+        Y_DEFER { requests.Stop().Unblock(); };
+        const auto proposalCount = proposals.size();
+        auto future = StartTableRpc<TRpc>(runtime, std::move(request));
+        runtime.WaitFor("table RPC validation request", [&] { return !requests.empty() || future.HasValue(); }, TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
+        UNIT_ASSERT(!future.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), proposalCount);
+        const auto& event = requests.front();
+        auto input = event->Get()->Record.GetInput();
+        const auto recipient = event->Sender;
+        const auto cookie = event->Cookie;
+        TBlockEvents<TValidationResponse> responses(runtime, [recipient, cookie](const auto& ev) {
+            return ev->GetRecipientRewrite() == recipient && ev->Cookie == cookie;
+        });
+        Y_DEFER { responses.Stop().Unblock(); };
+        requests.Stop().Unblock();
+        runtime.WaitFor("table RPC validation response", [&] { return !responses.empty() || future.HasValue(); }, TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1u);
+        UNIT_ASSERT(!future.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), proposalCount);
+        TTableRpcValidation validation;
+        validation.Input = std::move(input);
+        validation.Result = responses.front()->Get()->Record;
+        if (beforeReply) {
+            beforeReply(validation);
+        }
+        responses.Stop().Unblock();
+        validation.Operation = runtime.WaitFuture(future, TableRpcWait).operation();
+        return validation;
+    }
+
+    void CheckTableRpcIssue(const Ydb::Operations::Operation& operation, TStringBuf expected) {
+        UNIT_ASSERT_C(AnyOf(operation.issues(), [expected](const auto& issue) {
+            return TStringBuf(issue.message()).Contains(expected);
+        }), "Expected issue " << expected << ", got " << operation.DebugString());
+    }
+
+    void CheckAlterVersionGuard(const NKikimrSchemeOp::TModifyScheme& operation) {
+        UNIT_ASSERT(operation.GetAlterTable().HasPathId());
+        UNIT_ASSERT_VALUES_EQUAL(operation.ApplyIfSize(), 1u);
+        UNIT_ASSERT(operation.GetApplyIf(0).GetCheckEntityVersion());
+        UNIT_ASSERT_GT(operation.GetApplyIf(0).GetPathVersion(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(operation.GetApplyIf(0).GetPathId(), operation.GetAlterTable().GetPathId().GetLocalId());
+    }
+
+    Y_UNIT_TEST(OrdinaryTableRpcSkipsExpressionValidation) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        fixture.Exec("CREATE TABLE RpcGenerated (k Uint64 NOT NULL, v Uint64 GENERATED ALWAYS AS (k + 1ul) VIRTUAL, PRIMARY KEY (k));");
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TVector<NKikimrSchemeOp::TModifyScheme> plain, indexed, generated;
+        auto plainObserver = ObserveTableProposals(runtime, "RpcPlain", plain);
+        auto indexedObserver = ObserveTableProposals(runtime, "RpcIndexed", indexed);
+        auto generatedObserver = ObserveTableProposals(runtime, "RpcGenerated", generated);
+
+        auto plainCreate = MakeRpcCreateTable("RpcPlain");
+        auto& value = *plainCreate.add_columns();
+        SetRpcUint64Column(value, "v");
+        auto& literal = *value.mutable_from_literal();
+        literal.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        literal.mutable_value()->set_uint64_value(5);
+        RunOrdinaryTableRpc<TCreateTableRpc>(runtime, std::move(plainCreate));
+        UNIT_ASSERT_VALUES_EQUAL(plain.size(), 1u);
+        UNIT_ASSERT(plain.back().GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateTable);
+        UNIT_ASSERT(plain.back().HasCreateIndexedTable());
+        UNIT_ASSERT(!plain.back().GetCreateIndexedTable().HasTableDescription());
+        UNIT_ASSERT_VALUES_EQUAL(plain.back().GetCreateTable().ColumnsSize(), 2u);
+        UNIT_ASSERT(fixture.ColumnDesc("/Root/RpcPlain", "v").HasDefaultFromLiteral());
+
+        auto indexedCreate = MakeRpcCreateTable("RpcIndexed");
+        SetRpcUint64Column(*indexedCreate.add_columns(), "v");
+        indexedCreate.mutable_columns(0)->mutable_from_sequence()->set_name("seq");
+        auto& index = *indexedCreate.add_indexes();
+        index.set_name("ByValue");
+        index.add_index_columns("v");
+        index.mutable_global_index();
+        RunOrdinaryTableRpc<TCreateTableRpc>(runtime, std::move(indexedCreate));
+        UNIT_ASSERT_VALUES_EQUAL(indexed.size(), 1u);
+        UNIT_ASSERT(indexed.back().GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
+        UNIT_ASSERT_VALUES_EQUAL(indexed.back().GetCreateIndexedTable().IndexDescriptionSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(indexed.back().GetCreateIndexedTable().SequenceDescriptionSize(), 1u);
+        UNIT_ASSERT(fixture.ColumnDesc("/Root/RpcIndexed", "k").HasDefaultFromSequence());
+
+        auto add = MakeRpcAlterTable("RpcPlain");
+        SetRpcUint64Column(*add.add_add_columns(), "extra");
+        RunOrdinaryTableRpc<TAlterTableRpc>(runtime, std::move(add));
+        UNIT_ASSERT_VALUES_EQUAL(plain.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(plain.back().GetAlterTable().GetColumns(0).GetName(), "extra");
+        auto drop = MakeRpcAlterTable("RpcPlain");
+        drop.add_drop_columns("extra");
+        RunOrdinaryTableRpc<TAlterTableRpc>(runtime, std::move(drop));
+        UNIT_ASSERT_VALUES_EQUAL(plain.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(plain.back().GetAlterTable().GetDropColumns(0).GetName(), "extra");
+
+        auto settings = MakeRpcAlterTable("RpcPlain");
+        settings.mutable_alter_partitioning_settings()->set_min_partitions_count(1);
+        RunOrdinaryTableRpc<TAlterTableRpc>(runtime, std::move(settings));
+        UNIT_ASSERT_VALUES_EQUAL(plain.size(), 4u);
+        UNIT_ASSERT(plain.back().GetAlterTable().HasPartitionConfig());
+        UNIT_ASSERT_VALUES_EQUAL(plain.back().GetAlterTable().ColumnsSize(), 0u);
+
+        for (const TString& sequence : {TString("RpcIndexed/seq"), TString("/Root/RpcIndexed/seq")}) {
+            auto alter = MakeRpcAlterTable("RpcPlain");
+            auto& target = *alter.add_alter_columns();
+            target.set_name("v");
+            target.mutable_from_sequence()->set_name(sequence);
+            RunOrdinaryTableRpc<TAlterTableRpc>(runtime, std::move(alter));
+            UNIT_ASSERT(plain.back().GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable);
+            UNIT_ASSERT_VALUES_EQUAL(plain.back().GetAlterTable().GetColumns(0).GetDefaultFromSequence(), "/Root/RpcIndexed/seq");
+            UNIT_ASSERT_VALUES_EQUAL(fixture.ColumnDesc("/Root/RpcPlain", "v").GetDefaultFromSequence(), "/Root/RpcIndexed/seq");
+        }
+        fixture.Exec("INSERT INTO RpcPlain (k) VALUES (10ul);");
+        fixture.Check("SELECT k, v FROM RpcPlain;", "[[10u;[1u]]]");
+
+        auto unrelated = MakeRpcAlterTable("RpcGenerated");
+        SetRpcUint64Column(*unrelated.add_add_columns(), "other");
+        RunOrdinaryTableRpc<TAlterTableRpc>(runtime, std::move(unrelated));
+        UNIT_ASSERT_VALUES_EQUAL(generated.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(generated.front().GetAlterTable().GetColumns(0).GetName(), "other");
+        UNIT_ASSERT(fixture.ColumnDesc("/Root/RpcGenerated", "v").HasDefaultFromExpression());
+    }
+
+    Y_UNIT_TEST(CreateStoredGeneratedColumnRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        using TGenerated = Ydb::Table::GeneratedExpression;
+
+        struct TCase {
+            TString Name;
+            TGenerated::Mode Mode;
+            TString Expression;
+            bool Serial = false;
+            bool Rejected = false;
+        };
+        for (const auto& test : {
+            TCase{"RpcDefault", TGenerated::MODE_UNSPECIFIED, DefaultExpr},
+            TCase{"RpcStored", TGenerated::MODE_STORED, "a + 1ul"},
+            TCase{"RpcVirtual", TGenerated::MODE_VIRTUAL, "a + 1ul"},
+            TCase{"RpcStoredOnSerial", TGenerated::MODE_STORED, "k + 1ul", true, true},
+            TCase{"RpcVirtualOnSerial", TGenerated::MODE_VIRTUAL, "k + 1ul", true},
+            TCase{"RpcStoredWithSerial", TGenerated::MODE_STORED, "a + 1ul", true},
+        }) {
+            TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+            auto observer = ObserveTableProposals(runtime, test.Name, proposals);
+            auto request = MakeRpcCreateTable(test.Name);
+            SetRpcUint64Column(*request.add_columns(), "a");
+            if (test.Serial) {
+                request.mutable_columns(0)->mutable_from_sequence()->set_name("seq");
+            }
+            const bool isDefault = test.Mode == TGenerated::MODE_UNSPECIFIED;
+            auto& target = *request.add_columns();
+            if (isDefault) {
+                SetRpcUint64Column(target, "g");
+                target.mutable_default_from_expression()->set_expression(test.Expression);
+            } else {
+                SetRpcGenerated(target, "g", test.Expression, test.Mode);
+            }
+            const auto rpc = RunTableRpcWithValidation<TCreateTableRpc>(runtime, std::move(request), proposals);
+            UNIT_ASSERT_VALUES_EQUAL_C(rpc.Result.GetStatus(), Ydb::StatusIds::SUCCESS, rpc.Result.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ArbitraryDefaultsSize(), isDefault ? 1u : 0u);
+            UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GeneratedSize(), isDefault ? 0u : 1u);
+            const auto& validationTarget = isDefault ? rpc.Input.GetArbitraryDefaults(0) : rpc.Input.GetGenerated(0);
+            UNIT_ASSERT_VALUES_EQUAL(validationTarget.GetName(), "g");
+            UNIT_ASSERT_VALUES_EQUAL(validationTarget.GetType(), "Uint64");
+            UNIT_ASSERT(!validationTarget.GetNotNull());
+            if (!isDefault) {
+                UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ContextColumnsSize(), 2u);
+                UNIT_ASSERT(FindSchemeColumn(rpc.Input.GetContextColumns(), "k").GetNotNull());
+            }
+            if (test.Rejected) {
+                UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::BAD_REQUEST, rpc.Operation.DebugString());
+                CheckTableRpcIssue(rpc.Operation, "STORED generated column 'g' cannot depend on Serial column 'k'");
+                UNIT_ASSERT(proposals.empty());
+                DescribeThroughTableRpc(runtime, test.Name, Ydb::StatusIds::SCHEME_ERROR);
+                continue;
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::SUCCESS, rpc.Operation.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+            const auto& proposal = proposals.front();
+            const auto& schema = test.Serial ? proposal.GetCreateIndexedTable().GetTableDescription() : proposal.GetCreateTable();
+            const auto& accepted = FindSchemeColumn(schema.GetColumns(), "g").GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(accepted.GetExprText(), test.Expression);
+            UNIT_ASSERT_VALUES_EQUAL(accepted.GetWritable(), isDefault);
+            UNIT_ASSERT_VALUES_EQUAL(accepted.GetStored(), isDefault || test.Mode == TGenerated::MODE_STORED);
+            UNIT_ASSERT_VALUES_EQUAL(accepted.DependencyColumnNamesSize(), isDefault ? 0u : 1u);
+            if (!isDefault) {
+                UNIT_ASSERT_VALUES_EQUAL(accepted.GetDependencyColumnNames(0), test.Expression.StartsWith("k") ? "k" : "a");
+            }
+            if (test.Serial) {
+                fixture.Exec(TStringBuilder() << "INSERT INTO " << test.Name << " (a) VALUES (10ul);");
+            } else {
+                fixture.Exec(TStringBuilder() << "INSERT INTO " << test.Name << " (k, a) VALUES (1ul, 10ul);");
+            }
+            fixture.Check(TStringBuilder() << "SELECT k, g FROM " << test.Name << ";",
+                isDefault ? "[[1u;[42u]]]" : test.Expression.StartsWith("k") ? "[[1u;[2u]]]" : "[[1u;[11u]]]");
+        }
+    }
+
+    Y_UNIT_TEST(AddVirtualGeneratedColumnRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        fixture.Exec("CREATE TABLE RpcVirtual (k Uint64 NOT NULL, v Uint64, PRIMARY KEY (k));");
+        fixture.Exec("INSERT INTO RpcVirtual (k, v) VALUES (1ul, 10ul);");
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, "RpcVirtual", proposals);
+
+        auto add = MakeRpcAlterTable("RpcVirtual");
+        SetRpcGenerated(*add.add_add_columns(), "g", "v + 1ul");
+        const auto rpc = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(add), proposals);
+        UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::SUCCESS, rpc.Operation.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ArbitraryDefaultsSize(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GeneratedSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GetGenerated(0).GetName(), "g");
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ContextColumnsSize(), 2u);
+        UNIT_ASSERT(FindSchemeColumn(rpc.Input.GetContextColumns(), "k").GetNotNull());
+        UNIT_ASSERT(!FindSchemeColumn(rpc.Input.GetContextColumns(), "v").GetNotNull());
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        CheckAlterVersionGuard(proposals.front());
+        UNIT_ASSERT_VALUES_EQUAL(proposals.front().GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetDependencyColumnNames(0), "v");
+        fixture.Exec("INSERT INTO RpcVirtual (k, v) VALUES (2ul, 20ul);");
+        fixture.Check("SELECT k, v, g FROM RpcVirtual ORDER BY k;", "[[1u;[10u];[11u]];[2u;[20u];[21u]]]");
+
+        auto invalid = MakeRpcAlterTable("RpcVirtual");
+        SetRpcGenerated(*invalid.add_add_columns(), "bad", "g + 1ul");
+        const auto failed = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(invalid), proposals);
+        UNIT_ASSERT_VALUES_EQUAL_C(failed.Operation.status(), Ydb::StatusIds::BAD_REQUEST, failed.Operation.DebugString());
+        const auto& context = FindSchemeColumn(failed.Input.GetContextColumns(), "g");
+        UNIT_ASSERT(context.HasDefaultFromExpression());
+        UNIT_ASSERT(!context.GetDefaultFromExpression().GetWritable());
+        const auto* issue = FindIfPtr(failed.Operation.issues(), [](const auto& issue) {
+            return issue.message() == "Validating generated column bad";
+        });
+        UNIT_ASSERT_C(issue && issue->issues_size() == 1, failed.Operation.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(issue->issues(0).message(), "references another generated column: g");
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeThroughTableRpc(runtime, "RpcVirtual").columns_size(), 3);
+    }
+
+    Y_UNIT_TEST(SetDefaultExpressionRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        fixture.Exec("CREATE TABLE RpcDefault (k Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (k));");
+        fixture.Exec("INSERT INTO RpcDefault (k, v) VALUES (1ul, 7ul);");
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, "RpcDefault", proposals);
+
+        const auto setDefault = [&](TStringBuf expression) {
+            auto request = MakeRpcAlterTable("RpcDefault");
+            auto& column = *request.add_alter_columns();
+            column.set_name("v");
+            column.mutable_default_from_expression()->set_expression(expression);
+            auto rpc = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(request), proposals);
+            UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ArbitraryDefaultsSize(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GetArbitraryDefaults(0).GetName(), "v");
+            UNIT_ASSERT(rpc.Input.GetArbitraryDefaults(0).GetNotNull());
+            UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GeneratedSize(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ContextColumnsSize(), 0u);
+            return rpc.Operation;
+        };
+
+        const auto set = setDefault(DefaultExpr);
+        UNIT_ASSERT_VALUES_EQUAL_C(set.status(), Ydb::StatusIds::SUCCESS, set.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        CheckAlterVersionGuard(proposals.back());
+        fixture.Exec("INSERT INTO RpcDefault (k) VALUES (2ul);");
+
+        constexpr TStringBuf replacement = "RandomNumber(1) * 0ul + 50ul";
+        const auto replaced = setDefault(replacement);
+        UNIT_ASSERT_VALUES_EQUAL_C(replaced.status(), Ydb::StatusIds::SUCCESS, replaced.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 2u);
+        CheckAlterVersionGuard(proposals.back());
+        fixture.Exec("INSERT INTO RpcDefault (k) VALUES (3ul);");
+
+        for (TStringBuf invalid : {"CAST('text' AS String)", "IF(RandomNumber(1) = 0ul, NULL, 1ul)"}) {
+            const auto operation = setDefault(invalid);
+            UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::BAD_REQUEST, operation.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 2u);
+            AssertFromExpression(fixture.ColumnDesc("/Root/RpcDefault", "v"), TString(replacement));
+        }
+        fixture.Exec("INSERT INTO RpcDefault (k) VALUES (4ul);");
+        fixture.Check("SELECT k, v FROM RpcDefault ORDER BY k;", "[[1u;7u];[2u;42u];[3u;50u];[4u;50u]]");
+    }
+
+    Y_UNIT_TEST(UnsupportedExpressionAlterRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        fixture.Exec("CREATE TABLE RpcRestricted (k Uint64 NOT NULL, v Uint64, g Uint64 GENERATED ALWAYS AS (v + 1ul) VIRTUAL, PRIMARY KEY (k));");
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        const auto original = DescribeThroughTableRpc(runtime, "RpcRestricted").columns();
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, "RpcRestricted", proposals);
+        const auto rejects = [&](Ydb::Table::AlterTableRequest request, TStringBuf diagnostic, bool validate = true) {
+            const auto proposalCount = proposals.size();
+            Ydb::Operations::Operation operation;
+            if (validate) {
+                const auto rpc = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(request), proposals);
+                UNIT_ASSERT_VALUES_EQUAL_C(rpc.Result.GetStatus(), Ydb::StatusIds::SUCCESS, rpc.Result.DebugString());
+                operation = rpc.Operation;
+            } else {
+                TBlockEvents<TValidationRequest> requests(runtime);
+                Y_DEFER { requests.Stop().Unblock(); };
+                auto future = StartTableRpc<TAlterTableRpc>(runtime, std::move(request));
+                runtime.WaitFor("DROP DEFAULT rejection", [&] { return future.HasValue() || !requests.empty(); }, TableRpcWait);
+                UNIT_ASSERT(requests.empty());
+                operation = runtime.WaitFuture(future, TableRpcWait).operation();
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::BAD_REQUEST, operation.DebugString());
+            CheckTableRpcIssue(operation, diagnostic);
+            UNIT_ASSERT_VALUES_EQUAL(proposals.size(), proposalCount + 1);
+            const auto columns = DescribeThroughTableRpc(runtime, "RpcRestricted").columns();
+            UNIT_ASSERT_VALUES_EQUAL(columns.size(), original.size());
+            for (int i = 0; i < columns.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(columns[i].SerializeAsString(), original[i].SerializeAsString());
+            }
+        };
+
+        auto addDefault = MakeRpcAlterTable("RpcRestricted");
+        SetRpcUint64Column(*addDefault.add_add_columns(), "added");
+        addDefault.mutable_add_columns(0)->mutable_default_from_expression()->set_expression(DefaultExpr);
+        rejects(std::move(addDefault), "Adding a column with a DEFAULT expression is not supported");
+        auto addStored = MakeRpcAlterTable("RpcRestricted");
+        SetRpcGenerated(*addStored.add_add_columns(), "added", "v + 1ul", Ydb::Table::GeneratedExpression::MODE_STORED);
+        rejects(std::move(addStored), "Adding STORED GENERATED columns is not supported");
+        auto convert = MakeRpcAlterTable("RpcRestricted");
+        SetRpcGenerated(*convert.add_alter_columns(), "v", "k + 1ul");
+        convert.mutable_alter_columns(0)->clear_type();
+        rejects(std::move(convert), "Cannot add a generated (GENERATED ALWAYS AS) expression to the existing column 'v'");
+        auto set = MakeRpcAlterTable("RpcRestricted");
+        set.add_alter_columns()->set_name("g");
+        set.mutable_alter_columns(0)->mutable_default_from_expression()->set_expression(DefaultExpr);
+        rejects(std::move(set), "Cannot alter the DEFAULT of generated column 'g'");
+        auto drop = MakeRpcAlterTable("RpcRestricted");
+        drop.add_alter_columns()->set_name("g");
+        drop.mutable_alter_columns(0)->set_empty_default(NProtoBuf::NULL_VALUE);
+        rejects(std::move(drop), "Cannot alter the DEFAULT of generated column 'g'", false);
+    }
+
+    Y_UNIT_TEST(CreateIndexedTableWithExpressionsRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, "RpcIndexed", proposals);
+        auto request = MakeRpcCreateTable("RpcIndexed");
+        SetRpcUint64Column(*request.add_columns(), "v");
+        request.mutable_columns(1)->mutable_default_from_expression()->set_expression(DefaultExpr);
+        SetRpcGenerated(*request.add_columns(), "g", "v + 1ul");
+        auto& index = *request.add_indexes();
+        index.set_name("ByValue");
+        index.add_index_columns("v");
+        index.mutable_global_index();
+        const auto rpc = RunTableRpcWithValidation<TCreateTableRpc>(runtime, std::move(request), proposals);
+        UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::SUCCESS, rpc.Operation.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ArbitraryDefaultsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GetArbitraryDefaults(0).GetName(), "v");
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GeneratedSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GetGenerated(0).GetName(), "g");
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ContextColumnsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GetContextColumns(0).GetName(), "k");
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        const auto& proposal = proposals.front();
+        UNIT_ASSERT(proposal.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
+        UNIT_ASSERT(!proposal.HasCreateTable());
+        UNIT_ASSERT_VALUES_EQUAL(proposal.GetCreateIndexedTable().IndexDescriptionSize(), 1u);
+        const auto& schema = proposal.GetCreateIndexedTable().GetTableDescription();
+        UNIT_ASSERT_VALUES_EQUAL(FindSchemeColumn(schema.GetColumns(), "g").GetDefaultFromExpression().GetDependencyColumnNames(0), "v");
+
+        TEvTxUserProxy::TEvProposeTransaction unrelated;
+        auto& scheme = *unrelated.Record.MutableTransaction()->MutableModifyScheme();
+        scheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterUserAttributes);
+        *scheme.MutableAlterTable() = schema;
+        const auto original = unrelated.Record.SerializeAsString();
+        UNIT_ASSERT(!NGRpcService::TableProposalHasExpressions(unrelated));
+        UNIT_ASSERT_VALUES_EQUAL(unrelated.Record.SerializeAsString(), original);
+
+        fixture.Exec("INSERT INTO RpcIndexed (k) VALUES (1ul);");
+        fixture.Check("SELECT k, v, g FROM RpcIndexed WHERE v = 42ul;", "[[1u;[42u];[43u]]]");
+    }
+
+    Y_UNIT_TEST(DescribeGeneratedColumnsRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, "RpcDescribe", proposals);
+        auto create = MakeRpcCreateTable("RpcDescribe");
+        create.mutable_columns(0)->mutable_from_sequence()->set_name("seq");
+        SetRpcUint64Column(*create.add_columns(), "v");
+        create.mutable_columns(1)->mutable_default_from_expression()->set_expression(DefaultExpr);
+        SetRpcGenerated(*create.add_columns(), "s", "v + 1ul", Ydb::Table::GeneratedExpression::MODE_STORED);
+        SetRpcGenerated(*create.add_columns(), "g", "v + 2ul");
+        const auto rpc = RunTableRpcWithValidation<TCreateTableRpc>(runtime, std::move(create), proposals);
+        UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::SUCCESS, rpc.Operation.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        const auto described = DescribeThroughTableRpc(runtime, "RpcDescribe");
+        const auto column = [&](TStringBuf name) -> const Ydb::Table::ColumnMeta& {
+            const auto* result = FindIfPtr(described.columns(), [name](const auto& value) { return value.name() == name; });
+            UNIT_ASSERT_C(result, "Missing column " << name);
+            return *result;
+        };
+        UNIT_ASSERT(column("k").has_from_sequence());
+        UNIT_ASSERT_VALUES_EQUAL(column("k").from_sequence().name(), "seq");
+        UNIT_ASSERT(column("v").has_default_from_expression());
+        UNIT_ASSERT_VALUES_EQUAL(column("v").default_from_expression().expression(), DefaultExpr);
+        UNIT_ASSERT(column("s").has_generated_from_expression());
+        UNIT_ASSERT_VALUES_EQUAL(column("s").generated_from_expression().expression(), "v + 1ul");
+        UNIT_ASSERT(column("s").generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED);
+        UNIT_ASSERT(column("g").has_generated_from_expression());
+        UNIT_ASSERT_VALUES_EQUAL(column("g").generated_from_expression().expression(), "v + 2ul");
+        UNIT_ASSERT(column("g").generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+    }
+
+    Y_UNIT_TEST(AlterDefaultWithNullabilityChangeRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        constexpr TStringBuf expression = "IF(RandomNumber(1) = 0ul, NULL, 1ul)";
+        const auto setDefault = [&](Ydb::Table::AlterTableRequest& request) {
+            auto& column = *request.add_alter_columns();
+            column.set_name("v");
+            column.mutable_default_from_expression()->set_expression(expression);
+        };
+        const auto setNotNull = [](Ydb::Table::AlterTableRequest& request, TStringBuf name, bool value) {
+            auto& column = *request.add_alter_columns();
+            column.set_name(name);
+            column.set_not_null(value);
+        };
+
+        enum class EChanges {
+            Combined, DefaultFirst, NullabilityFirst, NoChange, DifferentColumn, LastFalse, LastTrue, DuplicateDefault,
+        };
+        TString finalColumn;
+        size_t nextTable = 0;
+        for (auto changes : {EChanges::Combined, EChanges::DefaultFirst, EChanges::NullabilityFirst, EChanges::NoChange,
+            EChanges::DifferentColumn, EChanges::LastFalse, EChanges::LastTrue, EChanges::DuplicateDefault}) {
+            const TString name = TStringBuilder() << "RpcNullability" << nextTable++;
+            const TString path = "/Root/" + name;
+            fixture.Exec(TStringBuilder() << "CREATE TABLE " << name
+                << " (k Uint64 NOT NULL, v Uint64 NOT NULL, w Uint64 NOT NULL, PRIMARY KEY (k));");
+            const auto original = fixture.ColumnDesc(path, "v");
+            TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+            auto observer = ObserveTableProposals(runtime, name, proposals);
+            auto request = MakeRpcAlterTable(name);
+            switch (changes) {
+                case EChanges::Combined:
+                    setDefault(request);
+                    request.mutable_alter_columns(0)->set_not_null(false);
+                    break;
+                case EChanges::DefaultFirst:
+                    setDefault(request);
+                    setNotNull(request, "v", false);
+                    break;
+                case EChanges::NullabilityFirst:
+                    setNotNull(request, "v", false);
+                    setDefault(request);
+                    break;
+                case EChanges::NoChange:
+                    setDefault(request);
+                    break;
+                case EChanges::DifferentColumn:
+                    setDefault(request);
+                    setNotNull(request, "w", false);
+                    break;
+                case EChanges::LastFalse:
+                    setNotNull(request, "v", true);
+                    setDefault(request);
+                    setNotNull(request, "v", false);
+                    break;
+                case EChanges::LastTrue:
+                    setNotNull(request, "v", false);
+                    setDefault(request);
+                    setNotNull(request, "v", true);
+                    break;
+                case EChanges::DuplicateDefault:
+                    setDefault(request);
+                    setNotNull(request, "v", false);
+                    setDefault(request);
+                    break;
+            }
+            if (changes == EChanges::DuplicateDefault) {
+                TBlockEvents<TValidationRequest> requests(runtime);
+                Y_DEFER { requests.Stop().Unblock(); };
+                auto future = StartTableRpc<TAlterTableRpc>(runtime, std::move(request));
+                runtime.WaitFor("duplicate SET DEFAULT rejection", [&] { return future.HasValue() || !requests.empty(); }, TableRpcWait);
+                UNIT_ASSERT(requests.empty());
+                const auto response = runtime.WaitFuture(future, TableRpcWait);
+                UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::BAD_REQUEST, response.DebugString());
+                CheckTableRpcIssue(response.operation(), "Duplicate column: v");
+                UNIT_ASSERT(proposals.empty());
+                UNIT_ASSERT_VALUES_EQUAL(fixture.ColumnDesc(path, "v").SerializeAsString(), original.SerializeAsString());
+                continue;
+            }
+
+            const auto rpc = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(request), proposals);
+            const bool notNull = changes == EChanges::NoChange || changes == EChanges::DifferentColumn || changes == EChanges::LastTrue;
+            UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ArbitraryDefaultsSize(), 1u);
+            const auto& column = rpc.Input.GetArbitraryDefaults(0);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetName(), "v");
+            UNIT_ASSERT_VALUES_EQUAL_C(column.GetNotNull(), notNull, column.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GeneratedSize(), 0u);
+            if (changes == EChanges::LastFalse) {
+                UNIT_ASSERT_VALUES_EQUAL_C(rpc.Result.GetStatus(), Ydb::StatusIds::SUCCESS, rpc.Result.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::BAD_REQUEST, rpc.Operation.DebugString());
+                CheckTableRpcIssue(rpc.Operation, "Cannot set NotNull to true on column 'v'");
+                UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+                CheckAlterVersionGuard(proposals.front());
+                UNIT_ASSERT_VALUES_EQUAL(fixture.ColumnDesc(path, "v").SerializeAsString(), original.SerializeAsString());
+            } else if (notNull) {
+                UNIT_ASSERT_VALUES_EQUAL_C(rpc.Result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, rpc.Result.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::BAD_REQUEST, rpc.Operation.DebugString());
+                UNIT_ASSERT(proposals.empty());
+                UNIT_ASSERT_VALUES_EQUAL(fixture.ColumnDesc(path, "v").SerializeAsString(), original.SerializeAsString());
+                UNIT_ASSERT(fixture.ColumnDesc(path, "w").GetNotNull());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::SUCCESS, rpc.Operation.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+                CheckAlterVersionGuard(proposals.front());
+                const auto persisted = fixture.ColumnDesc(path, "v");
+                UNIT_ASSERT(!persisted.GetNotNull());
+                AssertFromExpression(persisted, TString(expression));
+                if (finalColumn.empty()) {
+                    finalColumn = persisted.SerializeAsString();
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(persisted.SerializeAsString(), finalColumn);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ExpressionValidationFailureRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        enum class EResponse {
+            Timeout, Unavailable, NestedError, MissingResult, MissingSecond, MissingExpression, Duplicate, WrongName,
+            Reordered, EmptyDependencies,
+        };
+        size_t nextTable = 0;
+        for (auto test : {EResponse::Timeout, EResponse::Unavailable, EResponse::NestedError, EResponse::MissingResult,
+            EResponse::MissingSecond, EResponse::MissingExpression, EResponse::Duplicate, EResponse::WrongName,
+            EResponse::Reordered, EResponse::EmptyDependencies}) {
+            const TString name = TStringBuilder() << "RpcFailure" << nextTable++;
+            TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+            auto observer = ObserveTableProposals(runtime, name, proposals);
+            TBlockEvents<TValidationRequest> requests(runtime);
+            Y_DEFER { requests.Stop().Unblock(); };
+
+            auto request = MakeRpcCreateTable(name);
+            SetRpcUint64Column(*request.add_columns(), "v");
+            request.mutable_columns(1)->mutable_default_from_expression()->set_expression(DefaultExpr);
+            SetRpcGenerated(*request.add_columns(), "g", test == EResponse::EmptyDependencies ? "1ul" : "v + 1ul");
+            auto future = StartTableRpc<TCreateTableRpc>(runtime, std::move(request));
+            runtime.WaitFor("CREATE validation request", [&] { return !requests.empty() || future.HasValue(); }, TableRpcWait);
+            UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
+            const auto prepare = requests.front()->Sender;
+            TBlockEvents<TValidationResponse> responses(runtime, [prepare](const auto& ev) {
+                return ev->GetRecipientRewrite() == prepare;
+            });
+            Y_DEFER { responses.Stop().Unblock(); };
+
+            const auto receiveValidation = [&]() -> TValidationResponse& {
+                UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
+                UNIT_ASSERT(!future.HasValue());
+                UNIT_ASSERT(proposals.empty());
+                UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, prepare);
+                const auto cookie = requests.front()->Cookie;
+                const auto& input = requests.front()->Get()->Record.GetInput();
+                UNIT_ASSERT_VALUES_EQUAL(input.ArbitraryDefaultsSize(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(input.GetArbitraryDefaults(0).GetName(), "v");
+                UNIT_ASSERT_VALUES_EQUAL(input.GeneratedSize(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(input.GetGenerated(0).GetName(), "g");
+                requests.Unblock(1);
+                runtime.WaitFor("CREATE validation response", [&] { return !responses.empty() || future.HasValue(); }, TableRpcWait);
+                UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(responses.front()->Cookie, cookie);
+                UNIT_ASSERT(!future.HasValue());
+                UNIT_ASSERT(proposals.empty());
+                auto& response = *responses.front()->Get();
+                UNIT_ASSERT_VALUES_EQUAL_C(response.Record.GetStatus(), Ydb::StatusIds::SUCCESS, response.Record.DebugString());
+                return response;
+            };
+
+            auto& record = receiveValidation().Record;
+            auto expected = Ydb::StatusIds::INTERNAL_ERROR;
+            TString diagnostic;
+            switch (test) {
+                case EResponse::Timeout:
+                    expected = Ydb::StatusIds::TIMEOUT;
+                    diagnostic = "Column expression validation timed out";
+                    runtime.AdvanceCurrentTime(TDuration::Minutes(1));
+                    runtime.WaitFor("CREATE expression deadline", [&] { return future.HasValue(); }, TableRpcWait);
+                    break;
+                case EResponse::Unavailable: {
+                    expected = Ydb::StatusIds::UNAVAILABLE;
+                    const auto firstCookie = responses.front()->Cookie;
+                    record.SetStatus(expected);
+                    record.ClearResult();
+                    responses.Unblock(1);
+                    runtime.WaitFor("CREATE validation retry", [&] { return !requests.empty() || future.HasValue(); }, TableRpcWait);
+                    UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
+                    UNIT_ASSERT_GT(requests.front()->Cookie, firstCookie);
+                    auto& retry = receiveValidation().Record;
+                    diagnostic = "validator unavailable after retry";
+                    retry.SetStatus(expected);
+                    retry.ClearResult();
+                    retry.AddIssues()->set_message(diagnostic);
+                    break;
+                }
+                case EResponse::NestedError: {
+                    expected = Ydb::StatusIds::BAD_REQUEST;
+                    record.SetStatus(expected);
+                    record.ClearResult();
+                    auto& issue = *record.AddIssues();
+                    issue.set_message("Validating generated column g");
+                    issue.add_issues()->set_message("nested validator issue");
+                    break;
+                }
+                case EResponse::MissingResult:
+                    record.ClearResult();
+                    diagnostic = "Missing column expression validation result";
+                    break;
+                case EResponse::MissingSecond:
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetResult().GetColumns(1).GetName(), "g");
+                    record.MutableResult()->MutableColumns()->RemoveLast();
+                    diagnostic = "Missing validated expression for column: g";
+                    break;
+                case EResponse::MissingExpression:
+                    record.MutableResult()->MutableColumns(0)->ClearDefaultFromExpression();
+                    diagnostic = "Missing validated expression for column: v";
+                    break;
+                case EResponse::Duplicate: {
+                    auto duplicate = FindSchemeColumn(record.GetResult().GetColumns(), "g");
+                    auto& dependencies = *duplicate.MutableDefaultFromExpression()->MutableDependencyColumnNames();
+                    dependencies.Clear();
+                    dependencies.Add("k");
+                    *record.MutableResult()->AddColumns() = std::move(duplicate);
+                    diagnostic = "Duplicate validated column: g";
+                    break;
+                }
+                case EResponse::WrongName:
+                    record.MutableResult()->MutableColumns(1)->SetName("unexpected");
+                    diagnostic = "Unexpected validated column: unexpected";
+                    break;
+                case EResponse::Reordered:
+                    expected = Ydb::StatusIds::SUCCESS;
+                    record.MutableResult()->MutableColumns()->SwapElements(0, 1);
+                    break;
+                case EResponse::EmptyDependencies:
+                    expected = Ydb::StatusIds::SUCCESS;
+                    for (const auto& column : record.GetResult().GetColumns()) {
+                        UNIT_ASSERT(column.HasDefaultFromExpression());
+                        UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromExpression().DependencyColumnNamesSize(), 0u);
+                    }
+                    break;
+            }
+
+            bool sawLateResponse = false;
+            const auto cookie = responses.front()->Cookie;
+            auto replyObserver = runtime.AddObserver<TValidationResponse>([&](const auto& ev) {
+                if (ev->GetRecipientRewrite() == prepare && ev->Cookie == cookie) {
+                    sawLateResponse = true;
+                }
+            });
+            responses.Stop().Unblock();
+            const auto response = runtime.WaitFuture(future, TableRpcWait);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), expected, response.DebugString());
+            if (!diagnostic.empty()) {
+                CheckTableRpcIssue(response.operation(), diagnostic);
+            }
+            if (test == EResponse::NestedError) {
+                UNIT_ASSERT_VALUES_EQUAL(response.operation().issues_size(), 1);
+                const auto& issue = response.operation().issues(0);
+                UNIT_ASSERT_VALUES_EQUAL(issue.message(), "Validating generated column g");
+                UNIT_ASSERT_VALUES_EQUAL(issue.issues_size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(issue.issues(0).message(), "nested validator issue");
+            }
+            if (test == EResponse::Timeout) {
+                runtime.WaitFor("late validation response", [&] { return sawLateResponse; }, TableRpcWait);
+            }
+            UNIT_ASSERT(requests.empty());
+            if (expected == Ydb::StatusIds::SUCCESS) {
+                UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+                const auto& columns = proposals.front().GetCreateTable().GetColumns();
+                UNIT_ASSERT_VALUES_EQUAL(FindSchemeColumn(columns, "v").GetDefaultFromExpression().DependencyColumnNamesSize(), 0u);
+                const auto& generated = FindSchemeColumn(columns, "g").GetDefaultFromExpression();
+                if (test == EResponse::Reordered) {
+                    UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "v");
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 0u);
+                }
+            } else {
+                UNIT_ASSERT(proposals.empty());
+                DescribeThroughTableRpc(runtime, name, Ydb::StatusIds::SCHEME_ERROR);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DropNotNullWithAddVirtualRpc) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        for (const TString& name : {TString("RpcConflictFirst"), TString("RpcConflictLast"), TString("RpcIndependent")}) {
+            const bool independent = name == "RpcIndependent";
+            const TString dependency = independent ? "w" : "v";
+            const TString path = "/Root/" + name;
+            fixture.Exec(TStringBuilder() << "CREATE TABLE " << name
+                << " (k Uint64 NOT NULL, v Uint64 NOT NULL, w Uint64 NOT NULL, PRIMARY KEY (k));");
+            TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+            auto observer = ObserveTableProposals(runtime, name, proposals);
+            auto request = MakeRpcAlterTable(name);
+            auto& drop = *request.add_alter_columns();
+            drop.set_name("v");
+            drop.set_not_null(false);
+            if (name == "RpcConflictLast") {
+                SetRpcGenerated(*request.add_add_columns(), "other", "w + 2ul");
+            }
+            SetRpcGenerated(*request.add_add_columns(), "g", dependency + " + 1ul");
+            if (name == "RpcConflictFirst") {
+                SetRpcGenerated(*request.add_add_columns(), "other", "w + 2ul");
+            }
+
+            const auto validated = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(request), proposals,
+                [&](const TTableRpcValidation& validation) {
+                    const auto& input = validation.Input;
+                    UNIT_ASSERT_VALUES_EQUAL(input.ArbitraryDefaultsSize(), 0u);
+                    UNIT_ASSERT_VALUES_EQUAL(input.GeneratedSize(), independent ? 1u : 2u);
+                    UNIT_ASSERT_VALUES_EQUAL(input.ContextColumnsSize(), 3u);
+                    UNIT_ASSERT(FindSchemeColumn(input.GetContextColumns(), "v").GetNotNull());
+                    UNIT_ASSERT(FindSchemeColumn(input.GetContextColumns(), "w").GetNotNull());
+                    const auto& target = FindSchemeColumn(input.GetGenerated(), "g");
+                    UNIT_ASSERT_VALUES_EQUAL(target.GetType(), "Uint64");
+                    UNIT_ASSERT(!target.GetNotNull());
+                    const auto& response = validation.Result;
+                    UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), Ydb::StatusIds::SUCCESS, response.DebugString());
+                    UNIT_ASSERT_VALUES_EQUAL(FindSchemeColumn(response.GetResult().GetColumns(), "g")
+                        .GetDefaultFromExpression().GetDependencyColumnNames(0), dependency);
+                });
+            const auto& operation = validated.Operation;
+            UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+            const auto& proposal = proposals.front();
+            CheckAlterVersionGuard(proposal);
+            const auto& columns = proposal.GetAlterTable().GetColumns();
+            UNIT_ASSERT_VALUES_EQUAL(columns.size(), independent ? 2 : 3);
+            UNIT_ASSERT_VALUES_EQUAL(columns.Get(name == "RpcConflictLast" ? 1 : 0).GetName(), "g");
+            const auto& v = FindSchemeColumn(columns, "v");
+            UNIT_ASSERT(v.HasNotNull());
+            UNIT_ASSERT(!v.GetNotNull());
+            UNIT_ASSERT_VALUES_EQUAL(FindSchemeColumn(columns, "g").GetDefaultFromExpression().GetDependencyColumnNames(0), dependency);
+            if (independent) {
+                UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.DebugString());
+                UNIT_ASSERT(!fixture.ColumnDesc(path, "v").GetNotNull());
+                UNIT_ASSERT_VALUES_EQUAL(fixture.ColumnDesc(path, "g").GetDefaultFromExpression().GetDependencyColumnNames(0), "w");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::BAD_REQUEST, operation.DebugString());
+                CheckTableRpcIssue(operation, "Cannot add generated column 'g': dependency 'v' has a pending change");
+                UNIT_ASSERT(fixture.ColumnDesc(path, "v").GetNotNull());
+                UNIT_ASSERT_VALUES_EQUAL(DescribeThroughTableRpc(runtime, name).columns_size(), 3);
+            }
+        }
+    }
+
     Y_UNIT_TEST_TWIN(PublicAlterClearsExpressionDefault, UseNullLiteral) {
-        TTestFixture fixture;
+        TTestFixture fixture(ColumnExpressionRpcSettings());
         fixture.Exec(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
@@ -5164,10 +6056,13 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 column.set_empty_default(NProtoBuf::NULL_VALUE);
             }
         }
-        using TEvRequest = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
-        const auto response = NRpcService::DoLocalRpc<TEvRequest>(std::move(request), "/Root", Nothing(),
-            fixture.Runner().GetTestServer().GetRuntime()->GetActorSystem(0)).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, "TestTable", proposals);
+        RunOrdinaryTableRpc<TAlterTableRpc>(runtime, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(proposals.front().GetAlterTable().ColumnsSize(), 2u);
+        UNIT_ASSERT(!proposals.front().GetAlterTable().HasPathId());
         const auto nullable = fixture.ColumnDesc("/Root/TestTable", "v");
         const auto required = fixture.ColumnDesc("/Root/TestTable", "required");
         UNIT_ASSERT_C(nullable.GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET,
@@ -5182,107 +6077,69 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST(PublicTableRpcValidatesColumnExpressions) {
-        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
-        config.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
-        config.MutableFeatureFlags()->SetEnableAddColumnGeneratedVirtual(true);
-        TTestFixture fixture(TKikimrSettings(config).SetWithSampleTables(false));
-        auto* actors = fixture.Runner().GetTestServer().GetRuntime()->GetActorSystem(0);
-        using TCreateRequest = NGRpcService::TGrpcRequestOperationCall<
-            Ydb::Table::CreateTableRequest, Ydb::Table::CreateTableResponse>;
-        using TAlterRequest = NGRpcService::TGrpcRequestOperationCall<
-            Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, "RpcExpressions", proposals);
 
-        const auto generated = [](Ydb::Table::ColumnMeta& column, const TString& name, const TString& sql) {
-            column.set_name(name);
-            column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
-            auto& expression = *column.mutable_generated_from_expression();
-            expression.set_mode(Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
-            expression.set_expression(sql);
-        };
+        auto create = MakeRpcCreateTable("RpcExpressions");
+        SetRpcUint64Column(*create.add_columns(), "v");
+        create.mutable_columns(1)->mutable_default_from_expression()->set_expression(DefaultExpr);
+        SetRpcGenerated(*create.add_columns(), "g", "v + 1ul");
+        const auto created = RunTableRpcWithValidation<TCreateTableRpc>(runtime, std::move(create), proposals);
+        UNIT_ASSERT_VALUES_EQUAL_C(created.Operation.status(), Ydb::StatusIds::SUCCESS, created.Operation.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(created.Input.ArbitraryDefaultsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(created.Input.GetArbitraryDefaults(0).GetName(), "v");
+        UNIT_ASSERT_VALUES_EQUAL(created.Input.GeneratedSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(created.Input.GetGenerated(0).GetName(), "g");
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        UNIT_ASSERT(proposals.back().GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateTable);
+        UNIT_ASSERT(proposals.back().HasCreateIndexedTable());
+        UNIT_ASSERT(!proposals.back().GetCreateIndexedTable().HasTableDescription());
+        UNIT_ASSERT_VALUES_EQUAL(FindSchemeColumn(proposals.back().GetCreateTable().GetColumns(), "g")
+            .GetDefaultFromExpression().GetDependencyColumnNames(0), "v");
+        fixture.Exec("INSERT INTO RpcExpressions (k) VALUES (1ul);");
 
-        Ydb::Table::CreateTableRequest create;
-        create.set_path("/Root/RpcExpressions");
-        create.add_primary_key("k");
-        auto& key = *create.add_columns();
-        key.set_name("k");
-        key.mutable_type()->set_type_id(Ydb::Type::INT32);
-        auto& value = *create.add_columns();
-        value.set_name("v");
-        value.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
-        value.mutable_default_from_expression()->set_expression(DefaultExpr);
-        generated(*create.add_columns(), "g", "v + 1ul");
-
-        auto invalidCreate = create;
-        invalidCreate.mutable_columns(1)->mutable_default_from_expression()->set_expression("CAST('text' AS String)");
-        const auto rejected = NRpcService::DoLocalRpc<TCreateRequest>(std::move(invalidCreate), "/Root", Nothing(), actors).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(rejected.operation().status(), Ydb::StatusIds::BAD_REQUEST, rejected.DebugString());
-
-        auto withSerial = create;
-        withSerial.mutable_columns(0)->mutable_from_sequence()->set_name("serial");
-        auto& stored = *withSerial.mutable_columns(2)->mutable_generated_from_expression();
-        stored.set_mode(Ydb::Table::GeneratedExpression::MODE_STORED);
-        stored.set_expression("CAST(k AS Uint64)");
-        const auto rejectedSerial = NRpcService::DoLocalRpc<TCreateRequest>(std::move(withSerial), "/Root", Nothing(), actors).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(rejectedSerial.operation().status(), Ydb::StatusIds::BAD_REQUEST, rejectedSerial.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(rejectedSerial.operation().issues_size(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(rejectedSerial.operation().issues(0).message(), "cannot depend on Serial column 'k'");
-
-        const auto created = NRpcService::DoLocalRpc<TCreateRequest>(std::move(create), "/Root", Nothing(), actors).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created.DebugString());
-        const auto originalGenerated = fixture.ColumnDesc("/Root/RpcExpressions", "g");
-        UNIT_ASSERT_VALUES_EQUAL(originalGenerated.GetDefaultFromExpression().GetDependencyColumnNames(0), "v");
-        fixture.Exec("INSERT INTO RpcExpressions (k) VALUES (1);");
-
-        const auto alter = [&](const TString& generatedSql) {
-            Ydb::Table::AlterTableRequest request;
-            request.set_path("/Root/RpcExpressions");
-            auto& column = *request.add_alter_columns();
-            column.set_name("v");
-            column.mutable_default_from_expression()->set_expression("RandomNumber(1) * 0ul + 50ul");
-            generated(*request.add_add_columns(), "new_generated", generatedSql);
-            return NRpcService::DoLocalRpc<TAlterRequest>(std::move(request), "/Root", Nothing(), actors).ExtractValueSync();
-        };
-
-        const auto invalidAlter = alter("g + 1ul");
-        UNIT_ASSERT_VALUES_EQUAL_C(invalidAlter.operation().status(), Ydb::StatusIds::BAD_REQUEST, invalidAlter.DebugString());
-        const auto* validationIssue = FindIfPtr(invalidAlter.operation().issues(), [](const auto& issue) {
-            return issue.message() == "Validating generated column new_generated";
-        });
-        UNIT_ASSERT_C(validationIssue && validationIssue->issues_size() == 1, invalidAlter.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(validationIssue->issues(0).message(), "references another generated column: g");
-
-        const auto altered = alter("CAST(k AS Uint64) + 100ul");
-        UNIT_ASSERT_VALUES_EQUAL_C(altered.operation().status(), Ydb::StatusIds::SUCCESS, altered.DebugString());
-        const auto addedGenerated = fixture.ColumnDesc("/Root/RpcExpressions", "new_generated");
-        UNIT_ASSERT_VALUES_EQUAL(addedGenerated.GetDefaultFromExpression().GetDependencyColumnNames(0), "k");
-        fixture.Exec("INSERT INTO RpcExpressions (k) VALUES (2);");
+        auto alter = MakeRpcAlterTable("RpcExpressions");
+        auto& column = *alter.add_alter_columns();
+        column.set_name("v");
+        column.mutable_default_from_expression()->set_expression("RandomNumber(1) * 0ul + 50ul");
+        SetRpcGenerated(*alter.add_add_columns(), "new_generated", "k + 100ul");
+        const auto altered = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(alter), proposals);
+        UNIT_ASSERT_VALUES_EQUAL_C(altered.Operation.status(), Ydb::StatusIds::SUCCESS, altered.Operation.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(altered.Input.ArbitraryDefaultsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(altered.Input.GetArbitraryDefaults(0).GetName(), "v");
+        UNIT_ASSERT_VALUES_EQUAL(altered.Input.GeneratedSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(altered.Input.GetGenerated(0).GetName(), "new_generated");
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 2u);
+        CheckAlterVersionGuard(proposals.back());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.ColumnDesc("/Root/RpcExpressions", "new_generated")
+            .GetDefaultFromExpression().GetDependencyColumnNames(0), "k");
+        fixture.Exec("INSERT INTO RpcExpressions (k) VALUES (2ul);");
         fixture.Check("SELECT k, v, g, new_generated FROM RpcExpressions ORDER BY k;",
-            "[[1;[42u];[43u];[101u]];[2;[50u];[51u];[102u]]]");
+            "[[1u;[42u];[43u];[101u]];[2u;[50u];[51u];[102u]]]");
     }
 
     Y_UNIT_TEST(PublicAlterDefaultChecksValidatedSchemaVersion) {
-        TTestFixture fixture(TKikimrSettings(DefaultExprAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        TTestFixture fixture(ColumnExpressionRpcSettings());
         fixture.Exec(ValueTableDDL());
-
         auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
-        TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> validation(runtime);
-        Y_DEFER { validation.Stop().Unblock(); };
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, "TestTable", proposals);
 
-        Ydb::Table::AlterTableRequest request;
-        request.set_path("/Root/TestTable");
+        auto request = MakeRpcAlterTable("TestTable");
         auto& column = *request.add_alter_columns();
         column.set_name("v");
         column.mutable_default_from_expression()->set_expression("RandomNumber(1) * 0ul + 50ul");
-        using TAlterRequest = NGRpcService::TGrpcRequestOperationCall<
-            Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
-        auto alter = NRpcService::DoLocalRpc<TAlterRequest>(std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0));
-
-        runtime.WaitFor("expression validation reply", [&] { return !validation.empty(); }, TDuration::Seconds(30));
-        fixture.Exec("ALTER TABLE TestTable ADD COLUMN extra Int64;");
-        validation.Stop().Unblock();
-
-        const auto result = runtime.WaitFuture(alter);
-        UNIT_ASSERT_VALUES_EQUAL_C(result.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED, result.DebugString());
+        const auto validated = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(request), proposals,
+            [&](const TTableRpcValidation& validation) {
+                UNIT_ASSERT_VALUES_EQUAL(validation.Result.GetStatus(), Ydb::StatusIds::SUCCESS);
+                fixture.Exec("ALTER TABLE TestTable ADD COLUMN extra Int64;");
+                proposals.clear();
+            });
+        UNIT_ASSERT_VALUES_EQUAL_C(validated.Operation.status(), Ydb::StatusIds::PRECONDITION_FAILED, validated.Operation.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        CheckAlterVersionGuard(proposals.front());
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), DefaultExpr);
     }
 

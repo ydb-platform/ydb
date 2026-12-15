@@ -16,6 +16,7 @@
 #include <util/random/random.h>
 
 #include <iterator>
+#include <type_traits>
 
 namespace NKikimr::NGRpcService {
 namespace {
@@ -25,42 +26,32 @@ using namespace NKqp::NPrivateEvents;
 using Ydb::StatusIds;
 using TNavigate = NSchemeCache::TSchemeCacheNavigate;
 
-// Select by operation type because a create proposal can populate index settings as well.
-const NKikimrSchemeOp::TTableDescription& GetRowTable(const NKikimrSchemeOp::TModifyScheme& operation) {
+template <typename TOperation>
+auto GetRowTable(TOperation& operation) -> std::conditional_t<std::is_const_v<TOperation>,
+    const NKikimrSchemeOp::TTableDescription*, NKikimrSchemeOp::TTableDescription*>
+{
     switch (operation.GetOperationType()) {
         case NKikimrSchemeOp::ESchemeOpCreateTable:
-            return operation.GetCreateTable();
-        case NKikimrSchemeOp::ESchemeOpCreateIndexedTable:
-            return operation.GetCreateIndexedTable().GetTableDescription();
-        default:
-            return operation.GetAlterTable();
-    }
-}
-
-TString CheckStoredGeneratedDependencies(const NKikimrSchemeOp::TTableDescription& table) {
-    THashSet<TStringBuf> serialColumns;
-    for (const auto& column : table.GetColumns()) {
-        if (column.HasDefaultFromSequence()) {
-            serialColumns.insert(column.GetName());
-        }
-    }
-    if (serialColumns.empty()) {
-        return {};
-    }
-
-    for (const auto& column : table.GetColumns()) {
-        const auto& expression = column.GetDefaultFromExpression();
-        if (!column.HasDefaultFromExpression() || expression.GetWritable() || !expression.GetStored()) {
-            continue;
-        }
-        for (const auto& dependency : expression.GetDependencyColumnNames()) {
-            if (serialColumns.contains(dependency)) {
-                return TStringBuilder() << "STORED generated column '" << column.GetName()
-                    << "' cannot depend on Serial column '" << dependency << "'";
+            if constexpr (std::is_const_v<TOperation>) {
+                return &operation.GetCreateTable();
+            } else {
+                return operation.MutableCreateTable();
             }
-        }
+        case NKikimrSchemeOp::ESchemeOpCreateIndexedTable:
+            if constexpr (std::is_const_v<TOperation>) {
+                return &operation.GetCreateIndexedTable().GetTableDescription();
+            } else {
+                return operation.MutableCreateIndexedTable()->MutableTableDescription();
+            }
+        case NKikimrSchemeOp::ESchemeOpAlterTable:
+            if constexpr (std::is_const_v<TOperation>) {
+                return &operation.GetAlterTable();
+            } else {
+                return operation.MutableAlterTable();
+            }
+        default:
+            return nullptr;
     }
-    return {};
 }
 
 class TTableExpressionPreparation : public TActorBootstrapped<TTableExpressionPreparation> {
@@ -84,7 +75,7 @@ public:
         Become(&TThis::StateWork);
         Schedule(Deadline - now, new TEvents::TEvWakeup());
 
-        if (!TablePath.empty()) {
+        if (IsAlterTable()) {
             auto navigate = MakeHolder<TNavigate>();
             navigate->DatabaseName = Database;
             navigate->UserToken = UserToken;
@@ -119,8 +110,16 @@ private:
         }
     }
 
-    auto& ModifyScheme() {
+    const auto& ModifyScheme() const {
+        return Proposal->Record.GetTransaction().GetModifyScheme();
+    }
+
+    auto& MutableModifyScheme() {
         return *Proposal->Record.MutableTransaction()->MutableModifyScheme();
+    }
+
+    bool IsAlterTable() const {
+        return ModifyScheme().GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
@@ -143,10 +142,14 @@ private:
             return Finish(StatusIds::UNAVAILABLE, "Table schema version is unavailable");
         }
 
-        const auto& changes = ModifyScheme().GetAlterTable().GetColumns();
+        const auto& changes = GetRowTable(ModifyScheme())->GetColumns();
         THashMap<TStringBuf, const NKikimrSchemeOp::TColumnDescription*> expressions;
+        THashMap<TStringBuf, bool> notNullOverrides;
         bool hasGenerated = false;
         for (const auto& change : changes) {
+            if (!change.HasType() && change.HasNotNull()) {
+                notNullOverrides[change.GetName()] = change.GetNotNull();
+            }
             if (change.HasDefaultFromExpression()) {
                 if (!expressions.emplace(change.GetName(), &change).second) {
                     return Finish(StatusIds::BAD_REQUEST, TStringBuilder() << "Duplicate column: " << change.GetName());
@@ -173,10 +176,13 @@ private:
             }
             description.SetNotNull(entry.NotNullColumns.contains(column.Name));
             if (change) {
-                if ((*change)->HasNotNull()) {
-                    description.SetNotNull((*change)->GetNotNull());
+                const auto& expression = (*change)->GetDefaultFromExpression();
+                if (expression.GetWritable()) {
+                    if (const auto* notNull = notNullOverrides.FindPtr(column.Name)) {
+                        description.SetNotNull(*notNull);
+                    }
                 }
-                *description.MutableDefaultFromExpression() = (*change)->GetDefaultFromExpression();
+                *description.MutableDefaultFromExpression() = expression;
                 expressions.erase(column.Name);
             } else if (column.IsDefaultFromExpression() && !column.DefaultExpression->Writable) {
                 description.MutableDefaultFromExpression()->SetWritable(false);
@@ -190,7 +196,7 @@ private:
             *AlterSchema.AddColumns() = *change;
         }
 
-        NSchemeHelpers::SetAlterTableVersionGuard(ModifyScheme(), entry.TableId.PathId, entry.TableId.SchemaVersion);
+        NSchemeHelpers::SetAlterTableVersionGuard(MutableModifyScheme(), entry.TableId.PathId, entry.TableId.SchemaVersion);
         StartValidation();
     }
 
@@ -236,9 +242,10 @@ private:
         if (TActivationContext::Now() >= Deadline) {
             return HandleTimeout();
         }
-        const auto& schema = TablePath.empty() ? GetRowTable(ModifyScheme()) : AlterSchema;
+        const bool isAlter = IsAlterTable();
+        const auto& schema = isAlter ? AlterSchema : *GetRowTable(ModifyScheme());
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(schema, Deadline,
-            TablePath.empty() ? nullptr : &ColumnsToValidate);
+            isAlter ? &ColumnsToValidate : nullptr);
         request->Record.SetLogicalDatabase(Database);
         request->Record.SetExpectedComputeDatabase(computeDatabase);
         const auto compiler = node == SelfId().NodeId() ? MakeKqpCompileServiceID(node) : MakeKqpColumnExpressionValidationID(node);
@@ -268,18 +275,17 @@ private:
             return Finish(StatusIds::INTERNAL_ERROR, "Missing column expression validation result");
         }
 
-        auto& operation = ModifyScheme();
-        auto& table = operation.HasAlterTable() ? *operation.MutableAlterTable()
-            : operation.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateTable ? *operation.MutableCreateTable()
-            : *operation.MutableCreateIndexedTable()->MutableTableDescription();
-        StatusIds::StatusCode status = StatusIds::SUCCESS;
+        auto& table = *GetRowTable(MutableModifyScheme());
         TString error;
-        if (!CopyValidatedExpressionDependencies(table, result.GetResult(), status, error)) {
-            return Finish(status, std::move(error));
+        if (!ApplyColumnExpressionValidationResult(table, result.GetResult(), error)) {
+            return Finish(StatusIds::INTERNAL_ERROR, std::move(error));
         }
-        if (TablePath.empty()) {
-            if (auto error = CheckStoredGeneratedDependencies(table)) {
-                return Finish(StatusIds::BAD_REQUEST, std::move(error));
+        if (!IsAlterTable()) {
+            const auto sequenceColumns = GetSequenceBackedColumns(table);
+            for (const auto& column : table.GetColumns()) {
+                if (auto error = CheckStoredGeneratedSequenceDependency(column, sequenceColumns)) {
+                    return Finish(StatusIds::BAD_REQUEST, std::move(error));
+                }
             }
         }
         Finish(StatusIds::SUCCESS);
@@ -328,8 +334,8 @@ private:
 } // namespace
 
 bool TableProposalHasExpressions(const TEvTxUserProxy::TEvProposeTransaction& proposal) {
-    const auto& operation = proposal.Record.GetTransaction().GetModifyScheme();
-    return AnyOf(GetRowTable(operation).GetColumns(), [](const auto& column) {
+    const auto* table = GetRowTable(proposal.Record.GetTransaction().GetModifyScheme());
+    return table && AnyOf(table->GetColumns(), [](const auto& column) {
         return column.HasDefaultFromExpression();
     });
 }

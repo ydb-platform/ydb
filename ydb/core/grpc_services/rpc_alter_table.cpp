@@ -516,7 +516,7 @@ private:
         Ydb::StatusIds::StatusCode code;
         TString error;
         const auto& path = overridePath.GetOrElse(TablePath);
-        if (!BuildAlterTableModifyScheme(path, req, modifyScheme, Profiles, ResolvedPathId, code, error, /*allowExpressions=*/true)) {
+        if (!BuildAlterTableForExpressionValidation(path, req, modifyScheme, Profiles, ResolvedPathId, code, error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);

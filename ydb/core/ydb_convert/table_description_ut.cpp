@@ -541,7 +541,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         NKikimrSchemeOp::TTableDescription table;
         auto status = Ydb::StatusIds::SUCCESS;
         TString error;
-        UNIT_ASSERT_C(FillColumnDescription(table, scheme.columns(), status, error, /*allowExpressions=*/true), error);
+        UNIT_ASSERT_C(FillColumnsForExpressionValidation(table, scheme.columns(), status, error), error);
         UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), source.ColumnsSize());
         const auto checkExpression = [](const auto& expected, const auto& actual) {
             UNIT_ASSERT_VALUES_EQUAL(actual.GetExprText(), expected.GetExprText());
@@ -555,6 +555,19 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         }
 
         actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(false);
+        NKikimrSchemeOp::TTableDescription rejected;
+        UNIT_ASSERT(!FillColumnDescription(rejected, scheme.columns(), status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported for column: d");
+        rejected.Clear();
+        UNIT_ASSERT(!FillColumnsForExpressionValidation(rejected, scheme.columns(), status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Not null columns feature is not supported");
+        NKikimrSchemeOp::TModifyScheme rejectedCreate;
+        UNIT_ASSERT(!FillTableDescription(rejectedCreate, scheme, TTableProfiles{}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported for column: d");
+
         for (bool fullSchema : {true, false}) {
             NKikimrSchemeOp::TTableDescription expressions;
             if (fullSchema) {
@@ -584,7 +597,50 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
                     UNIT_ASSERT_VALUES_EQUAL(actual.GetDependencyColumnNames(0), "key");
                 }
             }
+
+            auto invalid = scheme;
+            invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(Ydb::Table::GeneratedExpression::MODE_UNSPECIFIED);
+            UNIT_ASSERT(!FillTableDescription(create, invalid, TTableProfiles{}, status, error, false, &expressions));
+            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(error, "Invalid generated column mode for column: s");
         }
+
+        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
+        auto invalid = scheme;
+        invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(Ydb::Table::GeneratedExpression::MODE_UNSPECIFIED);
+        rejected.Clear();
+        UNIT_ASSERT(!FillColumnsForExpressionValidation(rejected, invalid.columns(), status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Invalid generated column mode for column: s");
+    }
+
+    Y_UNIT_TEST(InvalidExpressionResultLeavesAllDependenciesIntact) {
+        NKikimrSchemeOp::TTableDescription table;
+        auto& first = *table.AddColumns();
+        first.SetName("first");
+        first.SetType("Uint64");
+        first.MutableDefaultFromExpression()->SetExprText("old_dependency + 1ul");
+        first.MutableDefaultFromExpression()->AddDependencyColumnNames("old_dependency");
+        auto& second = *table.AddColumns();
+        second.SetName("second");
+        second.MutableDefaultFromExpression()->SetExprText("1ul");
+        const auto original = table.SerializeAsString();
+
+        NKikimrSchemeOp::TTableDescription incomplete;
+        auto& validated = *incomplete.AddColumns();
+        validated.SetName("first");
+        validated.MutableDefaultFromExpression()->AddDependencyColumnNames("new_dependency");
+        TString error;
+        UNIT_ASSERT(!ApplyColumnExpressionValidationResult(table, incomplete, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "Missing validated expression for column: second");
+        UNIT_ASSERT_VALUES_EQUAL(table.SerializeAsString(), original);
+
+        incomplete.AddColumns()->SetName("ordinary");
+        auto status = Ydb::StatusIds::SUCCESS;
+        UNIT_ASSERT(!CopyValidatedExpressionDependencies(table, incomplete, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Missing validated expression for column: second");
+        UNIT_ASSERT_VALUES_EQUAL(table.SerializeAsString(), original);
     }
 
     Y_UNIT_TEST_TWIN(PublicColumnExpressionsRejected, Generated) {

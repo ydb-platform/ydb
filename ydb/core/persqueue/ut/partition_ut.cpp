@@ -3908,6 +3908,22 @@ Y_UNIT_TEST_F(ShouldKeepNewerSeqNoWhenReleasedSchemaChangeIsLoaded, TPartitionFi
     UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(2, "ds2"), 7);
 }
 
+Y_UNIT_TEST_F(ShouldNotAdvanceSeqNoWhenReleasedSchemaChangeHasSourceWithUnknownSeqNo, TPartitionFixture)
+{
+    // given
+    const TRowVersion version(100, 0);
+
+    // when
+    CreatePartition({.Begin = 0, .End = 10, .MessageGroups = {
+        {"ds1", MakeExplicitMessageGroup(version, 0)},
+        {"ds2", MakeExplicitMessageGroup(version, 7)},
+    }});
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(1, "ds1"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(RequestMaxSeqNo(2, "ds2"), 0);
+}
+
 Y_UNIT_TEST_F(ShouldAnswerRetriedSchemaChangeAsAlreadyWrittenWhenItWasReleasedBeforeLoad, TPartitionFixture)
 {
     // given

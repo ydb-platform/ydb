@@ -1,5 +1,6 @@
 #include "sourceid.h"
 
+#include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 #include <ydb/library/actors/core/log.h>
 
@@ -530,7 +531,16 @@ TRowVersion TSourceIdStorage::GetCommittedSchemaChangeVersion() const {
 }
 
 void TSourceIdStorage::AdvanceSeqNoToReleasedSchemaChanges(const TRowVersion& released) {
+    const auto isSchemaChangeSeqNoUnknown = [this](const TString& sourceId) {
+        auto jt = InMemorySourceIds.find(sourceId);
+        return jt != InMemorySourceIds.end() && jt->second.LastSchemaChangeSeqNo == 0;
+    };
+
     for (auto it = SourceIdsBySchemaChange.begin(); it != SourceIdsBySchemaChange.end() && it->first <= released; ++it) {
+        if (AnyOf(it->second, isSchemaChangeSeqNoUnknown)) {
+            continue;
+        }
+
         for (const auto& sourceId : it->second) {
             auto jt = InMemorySourceIds.find(sourceId);
             if (jt == InMemorySourceIds.end()) {

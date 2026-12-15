@@ -20,12 +20,19 @@ PEERDIR(
     contrib/libs/brotli/enc
     contrib/libs/libc_compat
     contrib/libs/nghttp2
-    contrib/libs/nghttp3
-    contrib/libs/ngtcp2
     contrib/libs/openssl
     contrib/libs/zlib
     contrib/libs/zstd
 )
+
+IF (USE_SYSTEM_OPENSSL)
+    CFLAGS(GLOBAL -DARCADIA_CURL_DISABLE_HTTP3)
+ELSE()
+    PEERDIR(
+        contrib/libs/nghttp3
+        contrib/libs/ngtcp2
+    )
+ENDIF()
 
 IF (NOT EXPORT_CMAKE)
     ADDINCL(
@@ -36,7 +43,9 @@ ENDIF()
 ADDINCL(
     GLOBAL contrib/libs/curl/include
     contrib/libs/curl/lib
+    contrib/libs/nghttp3/lib/includes
     contrib/libs/ngtcp2/crypto/includes
+    contrib/libs/ngtcp2/lib/includes
     contrib/libs/zstd/include
 )
 

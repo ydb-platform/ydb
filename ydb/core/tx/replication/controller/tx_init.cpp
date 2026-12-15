@@ -122,6 +122,7 @@ class TController::TTxInit: public TTxBase {
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
             state.NotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
+            state.NotReplicated = ParseNotReplicated(rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicated>(TString()));
 
             if (!rowset.Next()) {
                 return false;
@@ -158,7 +159,8 @@ class TController::TTxInit: public TTxBase {
             StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedReasons>(TString()))
                 .Split('\n').Collect(&reasons);
             for (size_t i = 0; i < names.size(); ++i) {
-                object.NotReplicatedIndexes.push_back({names[i], i < reasons.size() ? reasons[i] : TString()});
+                object.NotReplicatedIndexes.push_back({names[i], i < reasons.size() && reasons[i]
+                    ? reasons[i] : TString("Reason not recorded by an earlier version")});
             }
             object.Kind = rowset.GetValueOrDefault<Schema::SchemaObjects::Kind>();
             object.PartitionCount = rowset.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>();

@@ -62,7 +62,7 @@ struct TSchemaRoundRequest {
         TString SrcPath;
         TString StreamName;
     };
-    TVector<TScanCheck> ScanChecks; // table targets whose initial scan is not confirmed yet
+    TVector<TScanCheck> ScanChecks; // table and index targets whose initial scan is not confirmed yet
     ui64 ScanCheckAfter = 0; // checks start after this target id and wrap around
 };
 

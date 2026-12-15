@@ -232,6 +232,35 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(object.NotReplicatedIndexes.empty());
     }
 
+    Y_UNIT_TEST(PersistNotReplicated) {
+        using Schema = TControllerSchema;
+        NTable::TDatabase database;
+        NIceDb::TNiceDb db(database);
+        ui64 stamp = 0;
+        auto run = [&](auto&& body) {
+            NTable::TDummyEnv env;
+            database.Begin(++stamp, env);
+            body();
+            database.Commit(stamp, true);
+        };
+        auto load = [&] {
+            TVector<TNotReplicated> entries;
+            run([&] {
+                auto row = db.Table<Schema::SchemaSync>().Key(7).Select();
+                UNIT_ASSERT(row.IsReady() && row.IsValid());
+                entries = ParseNotReplicated(row.GetValueOrDefault<Schema::SchemaSync::NotReplicated>(TString()));
+            });
+            return entries;
+        };
+
+        run([&] { db.Materialize<Schema>(); });
+        const TVector<TNotReplicated> entries = {{"/Root/src/topic", "Topics are not followed", true}, {"/Root/src/db", "", false}};
+        run([&] { PersistNotReplicated(db, 7, entries); });
+        UNIT_ASSERT_VALUES_EQUAL(load(), entries);
+        run([&] { PersistNotReplicated(db, 7, {}); });
+        UNIT_ASSERT(load().empty());
+    }
+
     Y_UNIT_TEST(PersistAndErase) {
         using Schema = TControllerSchema;
         NTable::TDatabase database;

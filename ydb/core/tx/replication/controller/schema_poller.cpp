@@ -110,12 +110,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         auto req = std::move(it->second);
         Inflight.erase(it);
+        SendPending();
+        return req;
+    }
+
+    void SendPending() {
         while (!Pending.empty() && Inflight.size() < Max<ui32>(Request.MaxInflight, 1)) {
             auto next = std::move(Pending.front());
             Pending.pop_front();
             SendRequest(std::move(next));
         }
-        return req;
     }
 
     bool MaybeRetry(TRequest& req, const NYdb::TStatus& status) {
@@ -629,6 +633,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         if (it->second.Kind == EKind::CheckScan) {
             Inflight.erase(it);
+            SendPending();
             return MaybeDone();
         }
         if (it->second.Kind == EKind::DescribeDatabase) {

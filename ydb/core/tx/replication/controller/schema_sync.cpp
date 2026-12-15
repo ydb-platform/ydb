@@ -231,6 +231,35 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
     }
 }
 
+void PersistNotReplicated(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicated>& entries) {
+    using Schema = TControllerSchema;
+    auto row = db.Table<Schema::SchemaSync>().Key(rid);
+    if (entries.empty()) {
+        row.Update(NIceDb::TNull<Schema::SchemaSync::NotReplicated>());
+        return;
+    }
+    NKikimrReplication::TSchemaSyncState proto;
+    for (const auto& entry : entries) {
+        auto& item = *proto.AddNotReplicatedDetails();
+        item.SetPath(entry.Path);
+        item.SetReason(entry.Reason);
+        item.SetTopic(entry.Topic);
+    }
+    row.Update(NIceDb::TUpdate<Schema::SchemaSync::NotReplicated>(proto.SerializeAsString()));
+}
+
+TVector<TNotReplicated> ParseNotReplicated(const TString& data) {
+    NKikimrReplication::TSchemaSyncState proto;
+    TVector<TNotReplicated> entries;
+    if (!proto.ParseFromString(data)) {
+        return entries; // informational: the next walk lists them again
+    }
+    for (const auto& item : proto.GetNotReplicatedDetails()) {
+        entries.push_back({item.GetPath(), item.GetReason(), item.GetTopic()});
+    }
+    return entries;
+}
+
 void EraseSchemaSync(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state) {
     for (const auto& [id, _] : state.Objects) {
         EraseSchemaObject(db, rid, id);

@@ -181,10 +181,9 @@ message DescribeReplicationResult {
         repeated Ydb.Issue.IssueMessage round_issues = 4;
         // Number of tracked objects, active ones included.
         uint64 object_count = 5;
-        // Tracked objects that are not active.
+        // Tracked objects that are not active, and active ones kept at DONE with not replicated indexes or an issue.
         repeated Object objects = 6;
         // Source paths in scope that are not replicated: other kinds, nested databases, indexes of kinds not followed.
-        // Index entries are not persisted: after a controller restart one shows again on the table's next schema change.
         repeated string not_replicated = 7;
         // not_replicated with reasons.
         repeated NotReplicatedPath not_replicated_details = 8;

@@ -69,7 +69,7 @@ struct TSchemaSyncState {
     TString RoundIssue;
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
-    TVector<TNotReplicated> NotReplicated; // last round only; kept as topic rows at DONE
+    TVector<TNotReplicated> NotReplicated; // the last walk's; kept as topic rows at DONE
     ui64 NotReplicatedCount = 0; // size of NotReplicated at the last walk, persisted
     THashSet<ui64> Unadoptable; // unlinked targets the last walk did not defer: not persisted, so a boot waits for a walk
     THashSet<ui64> Identified; // linked targets with a known source identity: rebuilt by each walk and at boot
@@ -103,6 +103,8 @@ bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);
 void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state); // the SchemaSync row only
+void PersistNotReplicated(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicated>& entries);
+TVector<TNotReplicated> ParseNotReplicated(const TString& data);
 void EraseSchemaSync(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state); // the row and every object row
 
 }

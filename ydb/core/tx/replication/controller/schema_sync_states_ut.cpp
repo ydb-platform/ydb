@@ -1,6 +1,7 @@
 #include "schema_sync_ut_env.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/charset/utf8.h>
@@ -378,18 +379,53 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.WaitFor([&] { return !DstExists(env, TSchemaSyncEnv::ReplicationPath); }, "replication dropped");
     }
 
-    // DONE keeps the last walk's topic that is not followed as a row with the reason.
-    Y_UNIT_TEST(DoneKeepsNotFollowedTopic) {
+    // An index listed by an earlier version, whose row has no reason, gets a fallback reason.
+    Y_UNIT_TEST(IndexFromOlderRowHasFallbackReason) {
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {
+            "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));"});
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().NotReplicatedDetailsSize() == 1; }, "index listed");
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+
+        const auto rows = env.LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SchemaObjects key '('('NotReplicatedReasons (Utf8 '""))))))
+        ))", env.GetReplicationId(), rows.GetList(0).GetStruct(0).GetOptional().GetUint64()));
+        env.RebootController();
+
+        const auto sync = env.Describe().GetSchemaSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(sync.NotReplicatedDetailsSize(), 1, sync.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedDetails(0).GetPath(), "/Root/src/t/by_async");
+        UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedDetails(0).GetReason(), "Reason not recorded by an earlier version");
+    }
+
+    // DONE keeps the last walk's topic that is not followed as a row with the reason; the walk's list survives a reboot.
+    Y_UNIT_TEST_TWIN(DoneKeepsNotFollowedTopic, RebootBeforeDone) {
         using TObject = NKikimrReplication::TSchemaSyncState;
         TSchemaSyncEnv env;
         env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
         env.CreateTopic(env.Source, "/Root/src/topic");
-        env.WaitFor([&] {
+        auto listed = [&] {
             const auto desc = env.Describe();
             return AnyOf(desc.GetSchemaSync().GetNotReplicatedDetails(), [](const auto& entry) {
                 return entry.GetPath() == "/Root/src/topic" && entry.GetReason() == "Topics are not followed";
             });
-        }, "topic listed with its reason");
+        };
+        env.WaitFor(listed, "topic listed with its reason");
+        if (RebootBeforeDone) {
+            // No round runs while paused, so only the persisted walk lists the topic.
+            SetState(env, "STATE = 'PAUSED'");
+            env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+            env.RebootController();
+            UNIT_ASSERT_C(listed(), env.Describe().ShortDebugString());
+        }
 
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
@@ -411,6 +447,40 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         UNIT_ASSERT_VALUES_EQUAL(env.SchemaObjectRows(), 1);
         env.Exec(env.Destination, TStringBuilder() << "DROP ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath << "`;");
         env.WaitFor([&] { return !DstExists(env, TSchemaSyncEnv::ReplicationPath); }, "replication dropped");
+    }
+
+    // Index scans are confirmed like table scans; DONE keeps a table whose index scan is not confirmed.
+    Y_UNIT_TEST(DoneListsTableWithUnconfirmedIndexScan) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
+            "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));"});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && env.ScanConfirmedTargets() == 2; },
+            "table and index scans confirmed");
+
+        // The index scan reads as unconfirmed; no round runs while paused to confirm it again.
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets key '('('InitialScanDone (Bool 'false))))))
+        ))", env.GetReplicationId(), TargetId(env, "/Root/src/t/by_value")));
+        env.RebootController();
+        UNIT_ASSERT_VALUES_EQUAL(env.ScanConfirmedTargets(), 1);
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                env.RebootController();
+            }
+            const auto desc = env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            const auto object = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_ACTIVE);
+            UNIT_ASSERT_C(object.has_value(), desc.ShortDebugString());
+            UNIT_ASSERT(!object->HasTargetId());
+            UNIT_ASSERT_VALUES_EQUAL(object->GetIssue(), "Replica may be incomplete: initial scan not confirmed at DONE");
+        }
     }
 
     // DONE before a round confirmed late's initial scan lists late with the reason; the confirmed t is not listed.

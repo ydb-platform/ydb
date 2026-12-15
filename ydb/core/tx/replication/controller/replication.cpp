@@ -21,6 +21,7 @@
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
@@ -298,10 +299,11 @@ class TReplication::TImpl: public TLagProvider {
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
         for (const auto& [tid, target] : Targets) {
-            if (target->GetKind() == ETargetKind::Table && target->GetStreamState() == EStreamState::Ready
-                && !ScanDoneTargets.contains(tid))
+            if (EqualToOneOf(target->GetKind(), ETargetKind::Table, ETargetKind::IndexTable)
+                && target->GetStreamState() == EStreamState::Ready && !ScanDoneTargets.contains(tid))
             {
-                request.ScanChecks.push_back({tid, target->GetSrcPath(), target->GetStreamName()});
+                // The stream's parent is the table that carries it, the impl table for an index.
+                request.ScanChecks.push_back({tid, TString(ExtractParent(target->GetStreamPath())), target->GetStreamName()});
             }
         }
         request.ScanCheckAfter = ScanCheckCursor;

@@ -14,6 +14,7 @@ class TController::TTxSchemaSyncRoundResult: public TTxBase {
     TReplication::TPtr Replication;
     TInstant Now;
     bool FellBack = false;
+    TVector<std::pair<ui64, ui64>> FailedTargets;
 
 public:
     explicit TTxSchemaSyncRoundResult(TController* self, TEvPrivate::TEvSchemaRoundResult::TPtr& ev)
@@ -104,6 +105,9 @@ public:
             if (FellBack) {
                 Replication->ReportSchemaSyncFallback(ctx);
             }
+            for (const auto& key : FailedTargets) {
+                Self->StopIndexedTableWorkers(key);
+            }
             Replication->Progress(ctx);
             Self->MaybeResumeDeferredAlter(Replication->GetId(), ctx);
         }
@@ -183,6 +187,7 @@ private:
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(*error);
             Self->SetReplicationError(*Replication, *target);
+            FailedTargets.emplace_back(rid, tid);
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));

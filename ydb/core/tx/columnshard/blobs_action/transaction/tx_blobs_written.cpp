@@ -9,6 +9,8 @@
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
+#include <utility>
+
 namespace NKikimr::NColumnShard {
 
 TTxBlobsWritingFinished::TTxBlobsWritingFinished(
@@ -280,8 +282,14 @@ void TNoTxWrite::CompleteEnqueue(const TActorContext& ctx) {
     InstallUncommittedPortions(*QueuedBatchOwner);
     // Keep each request counted until publication so a stalled queue still limits new writes.
     Self->Counters.GetWritesMonitor()->OnFinishWrite(BytesReservedInOverloadManager, /*writesCount=*/0);
+
+    const auto snapshot = *QueuedBatchOwner->GetNoTxCommitSnapshot();
+    auto& controller = Self->GetProgressTxController();
     auto write = std::make_shared<TQueuedNoTxWrite>(QueuedBatchOwner->GetWriteId(), std::move(PendingReplies), StartTime);
-    Self->GetProgressTxController().QueueNoTxWrite(*QueuedBatchOwner->GetNoTxCommitSnapshot(), std::move(write));
+    controller.QueueNoTxWrite(snapshot, write);
+    if (controller.CanReplyBeforeNoTxCommit(snapshot)) {
+        write->SendPendingSuccessReplies(ctx, { Self->Counters, StartTime, TransactionTime });
+    }
     Self->EnqueueProgressTx(ctx);
 }
 
@@ -306,9 +314,19 @@ void TNoTxWrite::FinishOperation(const TWriteOperation& op) {
 
 TQueuedNoTxWrite::TQueuedNoTxWrite(TOperationWriteId ownerId, std::vector<TPendingWriteReply>&& replies, TInstant startTime)
     : OwnerId(ownerId)
-    , Replies(std::move(replies))
+    , WritesCount(replies.size())
+    , PendingReplies(std::move(replies))
     , StartTime(startTime)
 {
+}
+
+void TQueuedNoTxWrite::SendPendingSuccessReplies(const TActorContext& ctx, const TWriteCompletionStats& stats) {
+    auto replies = std::exchange(PendingReplies, {});
+    for (auto& reply : replies) {
+        reply.Send(ctx);
+        reply.Meta->OnStage(NEvWrite::EWriteStage::Replied);
+        stats.RecordSuccess(*reply.Meta, EOperationBehaviour::NoTxWrite);
+    }
 }
 
 void TQueuedNoTxWrite::Execute(TColumnShard& shard, const NOlap::TSnapshot& snapshot, NTabletFlatExecutor::TTransactionContext& txc) {
@@ -318,6 +336,7 @@ void TQueuedNoTxWrite::Execute(TColumnShard& shard, const NOlap::TSnapshot& snap
     YDB_LOG_VERIFY(owner->GetNoTxCommitSnapshot() == snapshot);
     const auto lockId = owner->GetLockId();
     if (!shard.TablesManager.IsTableAvailableAt(owner->GetPathId().InternalPathId, snapshot)) {
+        YDB_LOG_VERIFY(!PendingReplies.empty(), {"snapshot", snapshot}, {"ownerId", OwnerId});
         operations.AbortTransactionOnExecute(shard, /*txId=*/0, lockId, txc);
         Aborted = true;
         return;
@@ -332,10 +351,10 @@ void TQueuedNoTxWrite::Complete(TColumnShard& shard, const TActorContext& ctx) {
     auto& operations = shard.GetOperationsManager();
     const auto owner = operations.GetOperationVerified(OwnerId);
     const auto lockId = owner->GetLockId();
-    shard.Counters.GetWritesMonitor()->OnFinishWrite(/*dataSize=*/0, Replies.size());
+    shard.Counters.GetWritesMonitor()->OnFinishWrite(/*dataSize=*/0, WritesCount);
     if (Aborted) {
         operations.AbortTransactionOnComplete(shard, /*txId=*/0, lockId);
-        for (auto& reply : Replies) {
+        for (auto& reply : PendingReplies) {
             const auto status = NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST;
             const TString reason = "Table is unavailable at the write commit snapshot";
             TrackWriteFailed(*reply.Meta, "no_tx_write", ToString(status), reason);
@@ -347,11 +366,7 @@ void TQueuedNoTxWrite::Complete(TColumnShard& shard, const TActorContext& ctx) {
     }
 
     operations.CommitTransactionOnComplete(shard, /*txId=*/0, lockId);
-    for (auto& reply : Replies) {
-        reply.Send(ctx);
-        reply.Meta->OnStage(NEvWrite::EWriteStage::Replied);
-        stats.RecordSuccess(*reply.Meta, owner->GetBehaviour());
-    }
+    SendPendingSuccessReplies(ctx, stats);
     shard.SetupCompaction({ owner->GetPathId().InternalPathId });
 }
 

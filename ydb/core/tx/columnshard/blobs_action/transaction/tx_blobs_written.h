@@ -110,13 +110,15 @@ public:
 
 class TQueuedNoTxWrite {
     const TOperationWriteId OwnerId;
-    std::vector<TPendingWriteReply> Replies;
+    const ui32 WritesCount;
+    std::vector<TPendingWriteReply> PendingReplies;
     const TInstant StartTime;
     TDuration TransactionTime;
     bool Aborted = false;
 
 public:
     TQueuedNoTxWrite(TOperationWriteId ownerId, std::vector<TPendingWriteReply>&& replies, TInstant startTime);
+    void SendPendingSuccessReplies(const TActorContext& ctx, const TWriteCompletionStats& stats);
     void Execute(TColumnShard& shard, const NOlap::TSnapshot& snapshot, NTabletFlatExecutor::TTransactionContext& txc);
     void Complete(TColumnShard& shard, const TActorContext& ctx);
 };

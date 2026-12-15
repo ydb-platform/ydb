@@ -203,6 +203,12 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
     }
 
+    void WriteNoTx(ui64 key, NEvWrite::EModificationType type) {
+        UNIT_ASSERT(WriteData(
+            Runtime, Sender, key, TableId, MakeTestBlob({ key, key + 1 }, Table.Schema), Table.Schema, false, nullptr, type, /*lockId=*/0));
+        ExpectNoTxReply(Sender);
+    }
+
     auto FinishNoTxWriteAfterDrop(NEvWrite::EModificationType modification) {
         constexpr ui64 otherTableId = TableId + 1;
         Y_UNUSED(SetupSchema(
@@ -426,39 +432,58 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 1);
     }
 
-    Y_UNIT_TEST(NoTxInsertSeesQueuedUpsertOfSameKey) {
+    Y_UNIT_TEST(NoTxInsertSeesEarlierUpsertButNotLaterDelete) {
         TTestShard shard;
-        const auto upsert = shard.QueueNoTxWriteAfterScan();
+        const auto step = shard.ProposeDistributedCommit();
+        shard.Plan(step, { TxId });
+        shard.WaitForLocalVote();
+        shard.WriteNoTx(1, NEvWrite::EModificationType::Upsert);
+
         auto sender = shard.Runtime.AllocateEdgeActor();
         const auto& schema = shard.Table.Schema;
         UNIT_ASSERT(WriteData(shard.Runtime, sender, TxId, TableId, MakeTestBlob({ 1, 2 }, schema), schema, false, nullptr,
             NEvWrite::EModificationType::Insert, /*lockId=*/0));
         shard.WaitForScanQueuedBySnapshot();
+        shard.WriteNoTx(1, NEvWrite::EModificationType::Delete);
 
-        AdvanceMediatorTime(shard.Runtime, shard.Sender, upsert.GetPlanStep());
-        shard.ExpectNoTxReply(shard.Sender);
+        shard.SendPeerVote(step);
+        shard.ExpectPlannedTxReply(TxId);
         const auto reply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, Timeout);
         UNIT_ASSERT(reply);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
     }
 
-    Y_UNIT_TEST(NoTxWriteWaitsForDistributedCommit) {
+    Y_UNIT_TEST(NoTxReplyWaitsForObservedStep) {
+        TTestShard shard;
+        const auto snapshot = shard.QueueNoTxWriteAfterScan();
+        shard.Runtime.WaitFor("uncommitted portion installed", [&] {
+            return !shard.InsertedPortions().empty();
+        }, Timeout);
+        UNIT_ASSERT(!shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, TDuration::Seconds(1)));
+
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
+        shard.ExpectNoTxReply(shard.Sender);
+    }
+
+    Y_UNIT_TEST(NoTxWriteRepliesBeforeDistributedCommit) {
         TTestShard shard;
         const auto step = shard.ProposeDistributedCommit();
         shard.Plan(step, { TxId });
         shard.WaitForLocalVote();
-        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, SecondTxId, TableId, MakeTestBlob({ 1, 2 }, shard.Table.Schema), shard.Table.Schema,
-            false, nullptr, NEvWrite::EModificationType::Upsert, /*lockId=*/0));
+        shard.WriteNoTx(1, NEvWrite::EModificationType::Upsert);
 
         const auto& controller = shard.Tablet().GetProgressTxController();
-        shard.Runtime.WaitFor("NoTx write queued behind distributed commit", [&] {
-            return controller.GetLastPendingNoTxSnapshot().has_value() && shard.InsertedPortions().size() == 2;
-        }, Timeout);
         UNIT_ASSERT(controller.GetLastPendingNoTxSnapshot() == NOlap::TSnapshot(step.Val(), TxId + 1));
+        UNIT_ASSERT_VALUES_EQUAL(shard.InsertedPortions().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 1);
 
         shard.SendPeerVote(step);
         shard.ExpectPlannedTxReply(TxId);
-        shard.ExpectNoTxReply(shard.Sender);
+        shard.Runtime.WaitFor("NoTx write published", [&] {
+            return !controller.GetLastPendingNoTxSnapshot();
+        }, Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
+        UNIT_ASSERT(!shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, TDuration::Seconds(1)));
     }
 
     Y_UNIT_TEST(PlannedTxWaitsForNoTxEnqueue) {

@@ -565,6 +565,7 @@ public:
     std::optional<TNextTx> GetNextTxToExecute() const override;
     void ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot);
     void QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write);
+    bool CanReplyBeforeNoTxCommit(const NOlap::TSnapshot& snapshot) const;
     void StartPlannedTx(const NOlap::TSnapshot& snapshot);
     std::shared_ptr<TQueuedNoTxWrite> TryStartNoTxWrite(const NOlap::TSnapshot& snapshot);
     void CompletePlannedTx(const NOlap::TSnapshot& snapshot);

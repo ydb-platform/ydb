@@ -254,6 +254,28 @@ void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared
     slot = std::move(write);
 }
 
+bool TTxController::CanReplyBeforeNoTxCommit(const NOlap::TSnapshot& snapshot) const {
+    // A fresh read after the reply could still get an earlier step.
+    if (snapshot.GetPlanStep() > SnapshotOrdering.GetMaxObservedStep()) {
+        return false;
+    }
+
+    // An earlier schema change can still invalidate the write.
+    for (const auto* queue : { &RunningPlannedTxs, &PlanQueue }) {
+        for (const auto& planned : *queue) {
+            // NoTx writes usually fit right after the first planned transaction, so we stop near the front of PlanQueue.
+            if (planned >= snapshot) {
+                break;
+            }
+            const auto tx = GetTxOperator(planned.GetTxId(), ETxOperatorStatus::Any);
+            if (tx->GetTxInfo().TxKind == NKikimrTxColumnShard::TX_KIND_SCHEMA) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void TTxController::StartPlannedTx(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(!PlanQueue.empty() && *PlanQueue.begin() == snapshot);
     YDB_LOG_VERIFY(RunningPlannedTxs.insert(PlanQueue.extract(PlanQueue.begin())).inserted);

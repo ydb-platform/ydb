@@ -18,8 +18,11 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
         const auto scheme = runtime.AllocateEdgeActor();
         const auto board = runtime.AllocateEdgeActor();
         const auto replica = runtime.AllocateEdgeActor();
+        const auto localActor = runtime.AllocateEdgeActor();
+        const TActorId localService(runtime.GetNodeId(), "testCompile1");
         runtime.RegisterService(MakeSchemeCacheID(), scheme);
         runtime.RegisterService(MakeStateStorageProxyID(), board);
+        runtime.RegisterService(localService, localActor);
 
         using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
         using TNavigate = NSchemeCache::TSchemeCacheNavigate;
@@ -28,6 +31,7 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
         const TString shared = "/Root/Shared";
         const TPathId tenantId(1, 2);
         const TPathId sharedId(1, 3);
+        runtime.GetAppData().TenantName = shared;
 
         const auto reply = [&](TEvNavigate::TPtr& ev, const TString& database, TNavigate::EKind kind,
             const TPathId& domain, const TPathId& resources, TMode mode = TMode::EServerlessComputeResourcesModeUnspecified)
@@ -44,26 +48,54 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             runtime.Send(ev->Sender, scheme, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
         };
 
+        enum class ELocalTenant { Skip, Available, Unknown };
         struct TScenario {
             TMode Mode;
             bool NoPublisher = false;
+            ELocalTenant LocalTenant = ELocalTenant::Skip;
         };
         const TVector<TScenario> modes = {
             {TMode::EServerlessComputeResourcesModeUnspecified},
             {TMode::EServerlessComputeResourcesModeShared},
             {TMode::EServerlessComputeResourcesModeExclusive},
             {TMode::EServerlessComputeResourcesModeUnspecified, true},
+            {TMode::EServerlessComputeResourcesModeShared, false, ELocalTenant::Available},
+            {TMode::EServerlessComputeResourcesModeExclusive, false, ELocalTenant::Available},
+            {TMode::EServerlessComputeResourcesModeShared, false, ELocalTenant::Unknown},
         };
-        for (const auto& [mode, noPublisher] : modes) {
+        for (const auto& [mode, noPublisher, localTenant] : modes) {
             const bool legacy = mode == TMode::EServerlessComputeResourcesModeUnspecified;
             const bool useShared = mode == TMode::EServerlessComputeResourcesModeShared;
             const auto& expected = useShared ? shared : tenant;
-            runtime.Register(CreateDiscoverer(&MakeEndpointsBoardPath, tenant, edge));
+            const auto preferLocal = localTenant == ELocalTenant::Skip ? TActorId{} : localService;
+            runtime.Register(CreateDiscoverer(&MakeEndpointsBoardPath, tenant, edge, preferLocal));
             auto navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
-            UNIT_ASSERT_VALUES_EQUAL(CanonizePath(navigate->Get()->Request->ResultSet.front().Path), tenant);
-            UNIT_ASSERT(!navigate->Get()->Request->ResultSet.front().SyncVersion);
+            auto& request = *navigate->Get()->Request;
+            UNIT_ASSERT_VALUES_EQUAL(request.ResultSet.size(), preferLocal ? 2u : 1u);
+            UNIT_ASSERT_VALUES_EQUAL(CanonizePath(request.ResultSet.front().Path), tenant);
+            UNIT_ASSERT(!request.ResultSet.front().SyncVersion);
+            if (preferLocal) {
+                auto& local = request.ResultSet.back();
+                UNIT_ASSERT_VALUES_EQUAL(CanonizePath(local.Path), shared);
+                if (localTenant == ELocalTenant::Unknown) {
+                    local.Status = TNavigate::EStatus::PathErrorUnknown;
+                    ++request.ErrorCount;
+                } else {
+                    local.Status = TNavigate::EStatus::Ok;
+                    local.Kind = TNavigate::KindExtSubdomain;
+                    local.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(sharedId, sharedId);
+                }
+            }
             reply(navigate, tenant, legacy ? TNavigate::KindSubdomain : TNavigate::KindExtSubdomain,
                 tenantId, legacy ? tenantId : sharedId, mode);
+            if (useShared && localTenant == ELocalTenant::Available) {
+                const auto data = runtime.GrabEdgeEvent<TEvDiscovery::TEvDiscoveryData>(edge, TDuration::Seconds(5));
+                UNIT_ASSERT(data);
+                UNIT_ASSERT_VALUES_EQUAL(data->Get()->Database, shared);
+                UNIT_ASSERT_VALUES_EQUAL(data->Get()->LocalNodeId, runtime.GetNodeId());
+                UNIT_ASSERT(data->Get()->InfoEntries.empty());
+                continue;
+            }
             if (useShared) {
                 navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
                 UNIT_ASSERT_VALUES_EQUAL(navigate->Get()->Request->ResultSet.front().TableId.PathId, sharedId);
@@ -96,6 +128,7 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             }
             const auto data = runtime.GrabEdgeEvent<TEvDiscovery::TEvDiscoveryData>(edge);
             UNIT_ASSERT_VALUES_EQUAL(data->Get()->Database, expected);
+            UNIT_ASSERT_VALUES_EQUAL(data->Get()->LocalNodeId, 0u);
             UNIT_ASSERT(data->Get()->InfoEntries.contains(edge));
         }
     }

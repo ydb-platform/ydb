@@ -124,17 +124,20 @@ DDisk allows only one active Sync per block set. A record that still
 needs that DDisk is flushed to the other DDisks and stays queued; the
 cleanup pass sends the rest after the pending Sync completes.
 
-Only completion of the transport request ends this wait; the flush
-request timeout ends only the caller's accounting of the request. A Sync
-that never completes keeps its block range blocked on its DDisk: for
-example, its source read never returns because the source node died
-during a cross-node flush. The record then cannot finish flushing and
-newer overlapping records wait behind it. While the host of that DDisk
-is disabled, records complete their flush on the remaining DDisks if at
-least three of them are enabled, but the range on that DDisk stays
-blocked for flushes and range synchronization after the host returns.
-A tablet restart ends the wait: the new generation opens new DDisk
-sessions, and DDisk rejects the rest of a Sync of a replaced session.
+Only completion of the transport request ends this wait. The flush
+request timeout ends only the caller's accounting of the request. The
+transport request completes when DDisk answers or when the node of the
+DDisk disconnects. A Sync that never completes keeps its block range
+blocked on its DDisk. For example, in a cross-node flush DDisk can wait
+for its source read indefinitely if the source node dies after it
+received the read, while the node of the DDisk stays connected. The
+record then cannot finish flushing and newer overlapping records wait
+behind it. While the host of that DDisk is disabled, records complete
+their flush on the remaining DDisks if at least three of them are
+enabled, but the range on that DDisk stays blocked for flushes and range
+synchronization after the host returns. A tablet restart ends the wait:
+the new generation opens new DDisk sessions, and DDisk rejects the rest
+of a Sync of a replaced session.
 
 Write completion starts flush work. Flush completion starts erase and state
 persistence. The cleanup timer retries small tails when no writes or flushes

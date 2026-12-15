@@ -1,7 +1,7 @@
 #include "service_table.h"
 #include <ydb/core/grpc_services/base/base.h>
 
-#include "rpc_scheme_base.h"
+#include "rpc_table_expression_preparation.h"
 #include "rpc_common/rpc_common.h"
 #include "operation_helpers.h"
 #include "table_settings.h"
@@ -29,8 +29,8 @@ using namespace Ydb;
 using TEvAlterTableRequest = TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest,
     Ydb::Table::AlterTableResponse>;
 
-class TAlterTableRPC : public TRpcSchemeRequestActor<TAlterTableRPC, TEvAlterTableRequest> {
-    using TBase = TRpcSchemeRequestActor<TAlterTableRPC, TEvAlterTableRequest>;
+class TAlterTableRPC : public TRpcTableSchemeRequestActor<TAlterTableRPC, TEvAlterTableRequest> {
+    using TBase = TRpcTableSchemeRequestActor<TAlterTableRPC, TEvAlterTableRequest>;
     using EOp = NKikimr::EAlterOperationKind;
 
 public:
@@ -515,13 +515,14 @@ private:
         modifyScheme->SetAllowAccessToPrivatePaths(overridePath.Defined());
         Ydb::StatusIds::StatusCode code;
         TString error;
-        if (!BuildAlterTableModifyScheme(overridePath.GetOrElse(TablePath), req, modifyScheme, Profiles, ResolvedPathId, code, error)) {
+        const auto& path = overridePath.GetOrElse(TablePath);
+        if (!BuildAlterTableModifyScheme(path, req, modifyScheme, Profiles, ResolvedPathId, code, error, /*allowExpressions=*/true)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
         }
 
-        ctx.Send(MakeTxProxyID(), proposeRequest.release());
+        ProposeTableTransaction(std::move(proposeRequest), ctx, path);
     }
 
     ui64 TxId = 0;

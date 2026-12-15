@@ -744,9 +744,9 @@ static bool CheckColumnExpressionSupport(const Ydb::Table::ColumnMeta& column,
 
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
-    Ydb::StatusIds::StatusCode& code, TString& error)
+    Ydb::StatusIds::StatusCode& code, TString& error, bool allowExpressions)
 {
-    if (!CheckColumnExpressionSupport(alter, code, error)) {
+    if (!allowExpressions && !CheckColumnExpressionSupport(alter, code, error)) {
         return false;
     }
     column->SetName(alter.name());
@@ -765,33 +765,18 @@ static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
         return false;
     }
 
-    switch (alter.default_value_case()) {
-        case Ydb::Table::ColumnMeta::kFromLiteral: {
-            FillColumnDefaultLiteral(alter.from_literal(), *column);
-            break;
-        }
-        case Ydb::Table::ColumnMeta::kFromSequence: {
-            auto fromSequence = column->MutableDefaultFromSequence();
-            TString sequenceName = alter.from_sequence().name();
-            if (IsStartWithSlash(sequenceName)) {
-                *fromSequence = sequenceName;
-            } else {
-                *fromSequence = JoinPath({workingDir, sequenceName});
-            }
-            break;
-        }
-        case Ydb::Table::ColumnMeta::kEmptyDefault: {
-            column->SetEmptyDefault(google::protobuf::NullValue());
-            break;
-        }
-        default: break;
+    if (!FillColumnDefault(alter, *column, code, error)) {
+        return false;
+    }
+    if (column->HasDefaultFromSequence() && !IsStartWithSlash(column->GetDefaultFromSequence())) {
+        column->SetDefaultFromSequence(JoinPath({workingDir, column->GetDefaultFromSequence()}));
     }
     return true;
 }
 
 static bool FillAlterColumnDescription(const NKikimrKqp::TKqpColumnMetadataProto& alter,
     NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
-    Ydb::StatusIds::StatusCode& code, TString& error)
+    Ydb::StatusIds::StatusCode& code, TString& error, bool /*allowExpressions*/)
 {
     column->SetName(alter.GetName());
     if (alter.HasNotNull()) {
@@ -821,7 +806,7 @@ template <typename TRequest>
 static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const TTableProfiles& profiles,
     const TPathId& resolvedPathId,
-    Ydb::StatusIds::StatusCode& code, TString& error)
+    Ydb::StatusIds::StatusCode& code, TString& error, bool allowExpressions = false)
 {
     std::pair<TString, TString> pathPair;
     const auto ops = GetAlterOperationKinds(req);
@@ -971,7 +956,14 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
             desc->AddDropColumns()->SetName(drop);
         }
 
-        if (!FillColumnDescription(*desc, req->add_columns(), code, error)) {
+        const auto fillAddedColumns = [&] {
+            if constexpr (std::is_same_v<TRequest, Ydb::Table::AlterTableRequest>) {
+                return FillColumnDescription(*desc, req->add_columns(), code, error, allowExpressions);
+            } else {
+                return FillColumnDescription(*desc, req->add_columns(), code, error);
+            }
+        };
+        if (!fillAddedColumns()) {
             return false;
         }
 
@@ -982,7 +974,7 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
         }
 
         for (const auto& alter : req->alter_columns()) {
-            if (!FillAlterColumnDescription(alter, desc->AddColumns(), workingDir, code, error)) {
+            if (!FillAlterColumnDescription(alter, desc->AddColumns(), workingDir, code, error, allowExpressions)) {
                 return false;
             }
         }
@@ -1087,9 +1079,9 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
 bool BuildAlterTableModifyScheme(const TString& path, const Ydb::Table::AlterTableRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const TTableProfiles& profiles,
     const TPathId& resolvedPathId,
-    Ydb::StatusIds::StatusCode& code, TString& error)
+    Ydb::StatusIds::StatusCode& code, TString& error, bool allowExpressions)
 {
-    return BuildAlterTableModifySchemeImpl(path, req, modifyScheme, profiles, resolvedPathId, code, error);
+    return BuildAlterTableModifySchemeImpl(path, req, modifyScheme, profiles, resolvedPathId, code, error, allowExpressions);
 }
 
 bool BuildAlterTableModifyScheme(const TString& path, const NKikimrKqp::TKqpAlterTableRequest* req,

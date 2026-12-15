@@ -4710,6 +4710,59 @@ Y_UNIT_TEST(FifoRetentionRetiresExpiredDelayedHeadBehindLiveEarlierOffset) {
     utils.AssertLoad();
 }
 
+// A new FIFO head is moved to the slow zone by an offset gap and retired by retention in the same batch,
+// behind a live earlier offset. The WAL must not record that move: the message is not in the previous
+// snapshot and no longer in AddedMessages, so replay would abort.
+Y_UNIT_TEST(StorageSerialization_WAL_NewHeadMovedAndRetiredInOneBatch) {
+    TUtils utils;
+    utils.Storage.SetRetentionPeriod(TDuration::Seconds(5));
+    const auto now = utils.TimeProvider->Now();
+
+    // The first message fixes the base write time. It is committed and dropped before the snapshot.
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 99, now));
+    UNIT_ASSERT(utils.Commit(0));
+    utils.Storage.Compact();
+
+    // A live message stays at the start of the slow zone, so Compact() cannot reach past it.
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 1, now + TDuration::Seconds(20)));
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 9, now + TDuration::Seconds(20)));
+    utils.AssertSlowZone({1});
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(4, true, 2, now + TDuration::Seconds(20)));
+    UNIT_ASSERT(utils.Storage.AddMessage(5, true, 3, now));
+    // the gap moves offsets 3, 4 and 5 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(7, true, 9, now + TDuration::Seconds(20)));
+    utils.AssertSlowZone({1, 3, 4, 5});
+
+    utils.TimeProvider->Tick(TDuration::Seconds(7));
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_C(!utils.GetMessage(5).has_value(), "expired head must be retired");
+    utils.AssertSlowZone({1, 3, 4});
+
+    const auto wal = utils.CreateWAL();
+    auto offsetsOf = [](const auto& diffs) {
+        TVector<ui64> offsets;
+        ui64 offset = 0;
+        for (auto diff : diffs) {
+            offset += diff;
+            offsets.push_back(offset);
+        }
+        return offsets;
+    };
+    const auto moved = offsetsOf(wal.GetMovedToSlowZone());
+    const auto deleted = offsetsOf(wal.GetDeletedFromSlowZone());
+    UNIT_ASSERT_C(!FindPtr(moved, 5), JoinSeq(",", moved));
+    UNIT_ASSERT_C(!FindPtr(deleted, 5), JoinSeq(",", deleted));
+    UNIT_ASSERT_C(FindPtr(moved, 4), JoinSeq(",", moved));
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(wal);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
 // The dead letter policy deletes messages of the slow zone whose processing deadline expired. ProccessDeadlines()
 // must not erase them from the slow zone while it iterates over it.
 Y_UNIT_TEST(DeadLetterPolicyDeleteInSlowZoneOnDeadline) {

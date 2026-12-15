@@ -4,7 +4,6 @@
 #include <ydb/core/formats/arrow/switch/switch_type.h>
 
 #include <ydb/library/actors/core/log.h>
-#include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
@@ -17,59 +16,11 @@ namespace NKikimr::NArrow {
 
 #define Y_VERIFY_OK(status) Y_ABORT_UNLESS(status.ok(), "%s", status.ToString().c_str())
 
-TColumnFilter::TSlicesIterator::TSlicesIterator(const TColumnFilter& owner, const std::optional<ui32> start, const std::optional<ui32> count)
-    : Owner(owner)
-    , StartIndex(start)
-    , Count(count) {
-    YDB_LOG_VERIFY(!!StartIndex == !!Count);
-    YDB_LOG_VERIFY(Owner.GetFilter().size());
-    if (StartIndex) {
-        YDB_LOG_VERIFY(*StartIndex + *Count <= owner.GetRecordsCountVerified(),
-            {"start", *StartIndex},
-            {"count", *count},
-            {"size", owner.GetRecordsCount()});
-    }
-}
-
 TColumnFilter::TApplyContext& TColumnFilter::TApplyContext::Slice(const ui32 start, const ui32 count) {
     YDB_LOG_VERIFY(!StartPos && !Count);
     StartPos = start;
     Count = count;
     return *this;
-}
-
-ui32 TColumnFilter::TSlicesIterator::GetSliceSize() const {
-    YDB_LOG_VERIFY(IsValid());
-    if (!StartIndex) {
-        return *CurrentIterator;
-    } else {
-        const ui32 startIndex = GetStartIndex();
-        const ui32 finishIndex = std::min<ui32>(CurrentStartIndex + *CurrentIterator, *StartIndex + *Count);
-        YDB_LOG_VERIFY(startIndex < finishIndex,
-            {"start", startIndex},
-            {"finish", finishIndex});
-        return finishIndex - startIndex;
-    }
-}
-
-void TColumnFilter::TSlicesIterator::Start() {
-    CurrentStartIndex = 0;
-    CurrentIsFiltered = Owner.GetStartValue();
-    CurrentIterator = Owner.GetFilter().begin();
-    if (StartIndex) {
-        while (IsValid() && CurrentStartIndex + *CurrentIterator < *StartIndex) {
-            YDB_LOG_VERIFY(Next());
-        }
-        YDB_LOG_VERIFY(IsValid());
-    }
-}
-
-bool TColumnFilter::TSlicesIterator::Next() {
-    YDB_LOG_VERIFY(IsValid());
-    CurrentIsFiltered = !CurrentIsFiltered;
-    CurrentStartIndex += *CurrentIterator;
-    ++CurrentIterator;
-    return IsValid();
 }
 
 bool TColumnFilter::TIterator::Next(const ui32 size) {
@@ -199,17 +150,6 @@ std::shared_ptr<arrow::Table> ApplyArrowFilterToTable(const std::shared_ptr<arro
     return res->table();
 }
 
-std::shared_ptr<arrow::Table> ApplySlicesToTable(const std::shared_ptr<arrow::Table>& table, TColumnFilter::TSlicesIterator slices) {
-    std::vector<std::shared_ptr<arrow::Table>> slicesData;
-    for (slices.Start(); slices.IsValid(); slices.Next()) {
-        if (!slices.IsFiltered()) {
-            continue;
-        }
-        slicesData.emplace_back(table->Slice(slices.GetStartIndex(), slices.GetSliceSize()));
-    }
-    return TStatusValidator::GetValid(arrow::ConcatenateTables(slicesData));
-}
-
 namespace {
 
 void VerifyFilterSize(const TColumnFilter& filter, const ui32 recordsCount, const TColumnFilter::TApplyContext& context) {
@@ -228,11 +168,6 @@ void VerifyFilterSize(const TColumnFilter& filter, const ui32 recordsCount, cons
                 {"batchSize", recordsCount});
         }
     }
-}
-
-bool ShouldTrySlices(const TColumnFilter& filter, const TColumnFilter::TApplyContext& context) {
-    return context.GetTrySlices() && filter.GetFilter().size() * 10 < filter.GetRecordsCountVerified() &&
-        filter.GetRecordsCountVerified() < filter.GetFilteredCountVerified() * 50;
 }
 
 class TArrowTableFilterable: public TColumnFilter::IFilterable {
@@ -258,10 +193,6 @@ public:
 
     void ApplyArrowFilter(const TColumnFilter& filter) override {
         Table = ApplyArrowFilterToTable(Table, filter);
-    }
-
-    void ApplySlicesFilter(TColumnFilter::TSlicesIterator slices) override {
-        Table = ApplySlicesToTable(Table, slices);
     }
 };
 
@@ -292,18 +223,6 @@ public:
         Y_ABORT_UNLESS(res->kind() == arrow::Datum::RECORD_BATCH);
         Batch = res->record_batch();
     }
-
-    void ApplySlicesFilter(TColumnFilter::TSlicesIterator slices) override {
-        YDB_LOG_VERIFY(slices.GetRecordsCount() == Batch->num_rows());
-        std::vector<std::shared_ptr<arrow::RecordBatch>> slicesData;
-        for (slices.Start(); slices.IsValid(); slices.Next()) {
-            if (!slices.IsFiltered()) {
-                continue;
-            }
-            slicesData.emplace_back(Batch->Slice(slices.GetStartIndex(), slices.GetSliceSize()));
-        }
-        Batch = NArrow::ToBatch(TStatusValidator::GetValid(arrow::Table::FromRecordBatches(slicesData)));
-    }
 };
 
 }   // namespace
@@ -320,9 +239,7 @@ void TColumnFilter::Apply(std::shared_ptr<IFilterable>& batch, const TApplyConte
     if (IsTotalAllowFilter()) {
         return;
     }
-    if (ShouldTrySlices(*this, context)) {
-        batch->ApplySlicesFilter(BuildSlicesIterator(context.GetStartPos(), context.GetCount()));
-    } else if (context.HasSlice()) {
+    if (context.HasSlice()) {
         batch->ApplyArrowFilter(Slice(*context.GetStartPos(), *context.GetCount()));
     } else {
         batch->ApplyArrowFilter(*this);

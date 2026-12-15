@@ -14,7 +14,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/services/services.pb.h>
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/size_literals.h>

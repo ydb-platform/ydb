@@ -83,6 +83,59 @@ Y_UNIT_TEST(ReplicationConfigPreservesLocalReplicateOffsets) {
     UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 3600);
 }
 
+Y_UNIT_TEST_TWIN(ReplicationConfigSavesSourceTopicId, HasSourceId) {
+    for (bool hasReplicatedId : {false, true}) {
+        TTestContext tc;
+        tc.Prepare();
+        tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
+        tc.Runtime->SetScheduledLimit(10000);
+        PQTabletPrepare({}, {}, tc);
+
+        NKikimrPQ::TPQTabletConfig::TTopicId localId;
+        localId.SetId(10);
+        localId.SetOwnerId(20);
+        localId.SetTxStep(30);
+        SendBalancerUpdate(tc, TBalancerUpdate{
+            .Partitions = {{0, {tc.TabletId, 1}}},
+            .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+            .TopicId = localId,
+        });
+        NotifyDatabasePath(tc);
+
+        TProposeCapture captured;
+        InstallProposeCapture(tc, captured);
+        auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+        auto* config = request->Record.MutableTabletConfig();
+        config->SetVersion(1);
+        config->AddPartitions()->SetPartitionId(0);
+        NKikimrPQ::TPQTabletConfig::TTopicId sourceId;
+        sourceId.SetId(100);
+        sourceId.SetOwnerId(200);
+        sourceId.SetTxStep(300);
+        if (HasSourceId) {
+            config->MutableId()->CopyFrom(sourceId);
+        }
+        NKikimrPQ::TPQTabletConfig::TTopicId originalId;
+        originalId.SetId(999);
+        originalId.SetOwnerId(888);
+        originalId.SetTxStep(777);
+        if (hasReplicatedId) {
+            config->MutableReplicatedTopicId()->CopyFrom(originalId);
+        }
+        ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+        WaitProposes(tc, captured);
+
+        const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
+            .GetAlterPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetId().SerializeAsString(), localId.SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(prepared.HasReplicatedTopicId(), hasReplicatedId || HasSourceId);
+        if (hasReplicatedId || HasSourceId) {
+            const auto& expected = hasReplicatedId ? originalId : sourceId;
+            UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedTopicId().SerializeAsString(), expected.SerializeAsString());
+        }
+    }
+}
+
 Y_UNIT_TEST(ReplicationConfigSavesAfterReplicationConfig) {
     TTestContext tc;
     tc.Prepare();
@@ -199,6 +252,7 @@ Y_UNIT_TEST(ReplicationConfigMapsDlqPathsToDestinationDatabase) {
         // A relative Root/dst/dlq would resolve to /Root/dst/dlq, losing the nested directories.
         {"/Root/src/Root/dst/dlq", "/Root/dst/Root/dst/dlq"},
         {"/Root/src2/dlq", "Root/src2/dlq"},
+        {"sqs://account/folder/queue", "sqs://account/folder/queue"},
         {"", ""},
     };
     for (size_t i = 0; i < paths.size(); ++i) {

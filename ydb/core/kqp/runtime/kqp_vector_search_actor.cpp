@@ -243,7 +243,15 @@ namespace NKikimr {
 
             bool IsHnsw() const {
                 // The compiler supplies efSearch for both prefixed and unprefixed HNSW.
-                return Settings.HasHnswEfSearch() || Settings.GetFullRangeHnsw();
+                return Settings.HasHnswEfSearch();
+            }
+
+            bool IsUnprefixedHnsw() const {
+                return IsHnsw() && !HasPrefix;
+            }
+
+            bool UsesHnswShardRouting() const {
+                return IsUnprefixedHnsw() && AppData()->FeatureFlags.GetEnableHnswIndex();
             }
 
             void StartSearch() {
@@ -286,8 +294,7 @@ namespace NKikimr {
                     return;
                 }
 
-                if (Settings.GetFullRangeHnsw() && !UsesHnswShardRouting()) {
-                    YQL_ENSURE(!HasPrefix, "Full-range HNSW cannot discard a prefix filter");
+                if (IsUnprefixedHnsw() && !UsesHnswShardRouting()) {
                     StartPosting();
                     return;
                 }
@@ -402,14 +409,6 @@ namespace NKikimr {
                 }
             }
 
-            // Insert a child into the round's bounded max-heap of the LevelTop nearest
-            // (keyed by distance). Once full, a child no nearer than the current worst is
-            // dropped, so the ranking structure never grows past LevelTop regardless of how
-            // many shards contribute.
-            bool UsesHnswShardRouting() const {
-                return !HasPrefix && Settings.GetFullRangeHnsw() && AppData()->FeatureFlags.GetEnableHnswIndex();
-            }
-
             bool UsesAdaptiveProbing() const {
                 const double ratio = Settings.GetHnswAdaptiveProbeRatio();
                 return UsesHnswShardRouting()
@@ -422,6 +421,7 @@ namespace NKikimr {
                     && Settings.GetIndexSettings().metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN;
             }
 
+            // Keep at most LevelTop centroids across all shards.
             void PushLevelCandidate(TClusterId id, TStringBuf centroid) {
                 const double distance = UsesSquaredCentroidDistance()
                     ? NKMeans::CalcSquaredEuclideanDistance(centroid, TargetVector)
@@ -560,7 +560,7 @@ namespace NKikimr {
                 toRead.insert(toRead.end(), DirectPostingParents.begin(), DirectPostingParents.end());
                 PendingMainKeys.clear();
                 Phase = EPhase::Posting;
-                if (toRead.empty() && !Settings.GetFullRangeHnsw()) {
+                if (toRead.empty() && !IsUnprefixedHnsw()) {
                     // No leaf clusters to scan: empty result (covered and non-covered alike).
                     FinalizeResults();
                 } else {
@@ -793,7 +793,7 @@ namespace NKikimr {
                 auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
                 const bool routeShards = UsesHnswShardRouting() && !parents.empty();
                 // Unprefixed indexes can have postings before there are centroids to route on.
-                const bool fullRange = !routeShards && Settings.GetFullRangeHnsw();
+                const bool fullRange = !routeShards && IsUnprefixedHnsw();
                 if (fullRange) {
                     // Let the read actor resolve the whole posting table and fan out
                     // across its current partitions, including after automatic splits.

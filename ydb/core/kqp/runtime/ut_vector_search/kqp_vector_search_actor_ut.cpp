@@ -224,8 +224,7 @@ namespace NKikimr::NKqp {
             }
 
             TSettingsBuilder& UnprefixedHnsw() {
-                Settings.SetFullRangeHnsw(true);
-                return *this;
+                return EfSearch(NKikimr::NKMeans::DefaultHnswEfSearch);
             }
 
             TSettingsBuilder& AdaptiveHnsw(double ratio, ui32 oneProbeEf = 100) {
@@ -1222,7 +1221,7 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT_VALUES_EQUAL(env.Observed().size(), 0u);
         }
 
-        Y_UNIT_TEST(FullRangeHnswPreservesReadConsistency) {
+        Y_UNIT_TEST(HnswFullRangePreservesReadConsistency) {
             for (const auto& [withSnapshot, followers] : {
                 std::pair{true, false}, std::pair{true, true},
                 std::pair{false, false}, std::pair{false, true}})
@@ -1422,9 +1421,10 @@ namespace NKikimr::NKqp {
                         case 0: settings.SetHnswAdaptiveProbeRatio(0); break;
                         case 1: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::quiet_NaN()); break;
                         case 2: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::infinity()); break;
-                        case 3: settings.SetFullRangeHnsw(false); break;
+                        case 3: settings.ClearHnswEfSearch(); break;
                     }
-                    CheckAdaptiveParents(std::move(settings), {{10, NearVec}, {11, FarVec}}, {10, 11}, 70, cached);
+                    const ui32 expectedEf = settings.GetHnswEfSearch();
+                    CheckAdaptiveParents(std::move(settings), {{10, NearVec}, {11, FarVec}}, {10, 11}, expectedEf, cached);
                 }
             }
         }
@@ -1495,7 +1495,7 @@ namespace NKikimr::NKqp {
             }
         }
 
-        Y_UNIT_TEST(FullRangeHnswDeduplicatesOverlappingPostings) {
+        Y_UNIT_TEST(HnswFullRangeDeduplicatesOverlappingPostings) {
             TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().Covered().Overlap(3).TopK(2).Build(),
                 {.EnableHnswIndex = false});
             env.Poll();
@@ -1511,7 +1511,7 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), (TVector<TString>{"7", "8"}));
         }
 
-        Y_UNIT_TEST(FullRangeHnswLooksUpUncoveredColumns) {
+        Y_UNIT_TEST(HnswFullRangeLooksUpUncoveredColumns) {
             TSearchEnv env(TSettingsBuilder().UnprefixedHnsw().PostingEmbedding().Followers().Lock(555).Build(),
                 {.EnableHnswIndex = false});
             env.Poll();
@@ -1864,13 +1864,19 @@ namespace NKikimr::NKqp {
 
         Y_UNIT_TEST(PrefixedDirectPostingSkipsLevelTraversal) {
             const ui64 directRoot = NTableIndex::NKMeans::PostingParentFlag | 5;
-            TSearchEnv env(TSettingsBuilder().Prefixed().Build(), {.Input = {{Target, directRoot, false}}});
-            env.Poll();
+            for (const bool enableHnsw : {false, true}) {
+                TSearchEnv env(TSettingsBuilder().Prefixed().EfSearch(70).Build(),
+                    {.Input = {{Target, directRoot, false}}, .EnableHnswIndex = enableHnsw});
+                env.Poll();
 
-            // A root carrying the posting flag has no level subtree: straight to posting.
-            UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
-            UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(RangeParents(*env.ObservedRead(EReadKind::Posting)), TVector<ui64>{directRoot});
+                // A root carrying the posting flag goes straight to its posting range.
+                UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Level), 0u);
+                UNIT_ASSERT_VALUES_EQUAL(env.CreatedReads(EReadKind::Posting), 1u);
+                const auto posting = env.ObservedRead(EReadKind::Posting);
+                UNIT_ASSERT(!posting->ExpandToFullShards);
+                UNIT_ASSERT(!posting->Settings.HasFullRange());
+                UNIT_ASSERT_VALUES_EQUAL(RangeParents(*posting), TVector<ui64>{directRoot});
+            }
         }
 
         Y_UNIT_TEST(PrefixedMixedRootsReadBothWays) {

@@ -382,8 +382,7 @@ message TKqpPhyCnVectorSearch {
     // __ydb_parent id alongside the target vector.
     bool HasPrefix = 13;
     NKikimrProto.TPathID HnswIndexId = 14;
-    // Unprefixed hnsw searches every partition-local graph.
-    bool FullRangeHnsw = 15;
+    reserved 15;
     // Absent means NKMeans::DefaultHnswEfSearch; proto3 cannot declare a nonzero default.
     optional uint32 HnswEfSearch = 16;
     // Zero disables one-level adaptive routing. The ratio applies to squared L2,

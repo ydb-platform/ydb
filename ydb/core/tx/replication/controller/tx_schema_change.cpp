@@ -327,9 +327,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             const TActorContext& ctx)
     {
         auto it = Self->SchemaBarriers.find(key);
-        if (it != Self->SchemaBarriers.end()) {
-            CompleteWorkerPastBarrierRecord(id, it->second, db, ctx);
-        }
 
         // Keep the last completed data-plane barrier for idempotent retries;
         // replace it only when every worker has finished and a newer schema
@@ -386,56 +383,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
 
         return &it->second;
-    }
-
-    void CompleteWorkerPastBarrierRecord(
-            const TWorkerId& id,
-            TSchemaBarrier& barrier,
-            NIceDb::TNiceDb& db,
-            const TActorContext& ctx)
-    {
-        const auto& record = Event->Get()->Record;
-        const auto offset = barrier.WorkerOffsets.find(id);
-        if (barrier.Phase != ESchemaBarrierPhase::Applied || offset == barrier.WorkerOffsets.end()
-            || barrier.AppliedWorkers.contains(id) || barrier.CompletedWorkers.contains(id)
-            || record.GetOffset() <= offset->second
-            || CompareSchemaChanges(record.GetSchema(), barrier.Schema) != ESchemaChangeRelation::Newer)
-        {
-            return;
-        }
-
-        YDB_LOG_NOTICE_CTX(ctx, "Complete schema barrier worker that read past its barrier record",
-            {"worker", id});
-        barrier.CompletedWorkers.insert(id);
-        db.Table<Schema::SchemaBarrierWorkers>()
-            .Key(id.ReplicationId(), id.TargetId(), id.WorkerId())
-            .Update(NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(true));
-    }
-
-    void AddWorkerToReadyBarrier(
-            const TWorkerId& id,
-            TSchemaBarrier& barrier,
-            const NKikimrReplication::TEvSchemaChangeReport& record,
-            NIceDb::TNiceDb& db,
-            const TActorContext& ctx)
-    {
-        if (!barrier.IsDestinationSchemaReady() || barrier.ExpectedWorkers.contains(id) || !Self->IsReadingWorker(id)
-            || !Self->IsValidWorker(id) || !Self->HasWorkerSession(id, Event->Sender.NodeId()))
-        {
-            return;
-        }
-
-        YDB_LOG_NOTICE_CTX(ctx, "Add worker to ready schema barrier",
-            {"worker", id});
-        barrier.ExpectedWorkers.insert(id);
-        barrier.ReportedWorkers.insert(id);
-        barrier.WorkerOffsets[id] = record.GetOffset();
-        SaveSchemaBarrierWorker(db, id);
-        db.Table<Schema::SchemaBarrierWorkers>()
-            .Key(id.ReplicationId(), id.TargetId(), id.WorkerId())
-            .Update(
-                NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Reported>(true),
-                NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(record.GetOffset()));
     }
 
     void FailBarrier(
@@ -802,10 +749,6 @@ public:
 
         auto& barrier = *barrierPtr;
         const auto relation = CompareSchemaChanges(schema, barrier.Schema);
-        if (relation == ESchemaChangeRelation::Same && GetSchemaReportStage(record) != ESchemaReportStage::Completed) {
-            AddWorkerToReadyBarrier(id, barrier, record, db, ctx);
-        }
-
         if (relation == ESchemaChangeRelation::Same && barrier.ExpectedWorkers.contains(id)) {
             if (schema.HasIndexes()) {
                 barrier.IndexMetadataWorkers.insert(id);

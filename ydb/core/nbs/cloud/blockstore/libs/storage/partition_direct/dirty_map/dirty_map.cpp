@@ -588,8 +588,8 @@ void TBlocksDirtyMap::ClearRangeSyncs(THostIndex host)
             return TInflightDDiskSyncMap::EEnumerateContinuation::Continue;
         });
 
-    // The triggers are set after the range syncs are removed: a range sync
-    // may end as soon as it starts.
+    // The triggers are set after the range syncs are removed, so that a
+    // subscriber never runs inside the enumeration.
     TVector<NThreading::TPromise<void>> triggers;
     for (ui64 syncId: syncIds) {
         auto sync = InflightDDiskSyncMap.ExtractRange(syncId);

@@ -337,9 +337,7 @@ void TInflightInfo::UpdateHosts(
                 disabled.Exclude(FlushConfirmed));
             FlushConfirmed = FlushConfirmed.Exclude(removed);
 
-            auto notRequestsFlushes =
-                DesiredDDisks.Exclude(Disabled).Exclude(FlushRequested);
-            if (!notRequestsFlushes.Empty()) {
+            if (NeedsFlushRequest()) {
                 // New desired added. Will flush to it.
                 ReadyQueue->Register(*this, IReadyQueue::EQueueType::Flush);
             }

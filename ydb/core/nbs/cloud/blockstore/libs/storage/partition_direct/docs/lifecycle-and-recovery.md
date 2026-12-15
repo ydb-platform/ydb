@@ -100,10 +100,8 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
 3. At least three desired, enabled DDisks must be available. Flush targets
    **all** desired enabled DDisks, which may be more than the initial three.
 4. Overlapping DDisk reads or range synchronization postpone the flush.
-   A Sync to a DDisk that has not completed yet postpones every other
-   flush of an overlapping range to that DDisk, and its range
-   synchronization, until it completes: DDisk allows only one active Sync
-   per block set.
+   A pending Sync of an overlapping range postpones the flush to its
+   DDisk; see below.
 5. The source is preferably the confirmed PB at the destination's host
    position; otherwise another confirmed PB is used. The same position is
    a logical pairing, not a physical locality guarantee.
@@ -111,10 +109,7 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
    confirms and at least three confirmations exist. A failure clears that
    destination's requested bit and requeues the record. A request timeout
    is reported as a failure, but the bit stays set until the transport
-   request completes, because the DDisk may still apply that Sync. When a
-   destination is disabled, its requested bits are dropped at once; a late
-   response of such a Sync is ignored, and the records it postponed are
-   requeued when it completes.
+   request completes, because the DDisk may still apply that Sync.
 7. PB locks postpone erase. Erase also waits for durable behind state
    when the record overlaps a tracked outdated range.
 
@@ -124,8 +119,9 @@ The requested and confirmed bits of a record count its flush progress.
 Disabling a host drops its unconfirmed requested bits at once and marks
 its pending Syncs orphaned: their responses no longer change the records.
 A pending Sync, orphaned or not, postpones every other Sync of an
-overlapping range to its DDisk and the DDisk's range synchronization.
-Only completion of the transport request ends this wait. A DDisk that
+overlapping range to its DDisk and the DDisk's range synchronization:
+DDisk allows only one active Sync per block set. The records it postponed
+are requeued when it completes. Only completion of the transport request ends this wait. A DDisk that
 never answers keeps the range blocked on it; once its host is disabled,
 the record can complete its flush on the remaining DDisks.
 

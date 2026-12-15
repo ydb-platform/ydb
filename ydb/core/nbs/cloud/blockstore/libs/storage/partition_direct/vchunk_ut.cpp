@@ -2105,11 +2105,13 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         onStop.GetValue(TDuration::Seconds(10));
     }
 
-    // A flush that timed out is retried, but its transport request is still
-    // pending at the destination DDisk. Once the retry is confirmed the newer
-    // overlapping record may be flushed. The stale request must not land on
-    // the destination after the newer data: DDisk lets only one Sync per block
-    // set be active and relies on the caller for that.
+    // A flush times out while its transport request is still pending at the
+    // destination DDisk. Neither a retry of the record nor the newer
+    // overlapping record may be flushed to that DDisk until the request
+    // completes: DDisk lets only one Sync per block set be active and relies
+    // on the caller for that. The test follows the reported sequence: if a
+    // retry or the newer record is flushed anyway, it is confirmed before the
+    // stale request completes.
     Y_UNIT_TEST_F(
         ShouldNotLetLateTimedOutFlushOverwriteNewerFlush,
         TBaseFixture)
@@ -2231,8 +2233,8 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             });
         DrainExecutor(executor);
 
-        // A is retried while the original request is still pending, and the
-        // retry is confirmed.
+        // A retry of A, if one is sent while the original request is still
+        // pending, is confirmed.
         flush();
         const size_t callsAfterRetry = ddisks.GetCallCount();
         UNIT_ASSERT_C(callsAfterRetry <= 4, "unexpected flush requests");
@@ -2244,8 +2246,8 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             completeCalls({3});
         }
 
-        // Once A is flushed, B may be flushed. Its requests are confirmed
-        // while the original request of A is still pending.
+        // B, if it is flushed while the original request of A is still
+        // pending, is confirmed.
         flush();
         completeCalls(ddisks.GetPendingCalls(keyB.Lsn));
 
@@ -2255,8 +2257,8 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             UNIT_ASSERT_VALUES_EQUAL(0, ErasePromises.size());
         }
 
-        // The original request of A finally completes. Then the remaining
-        // flushes, if any are withheld, run to the end.
+        // The original request of A finally completes. Then the withheld
+        // flushes run to the end.
         completeCalls({lateCall});
         for (int i = 0; i < 5; ++i) {
             flush();

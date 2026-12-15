@@ -1405,7 +1405,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // The response of the dropped request must not be taken as a
         // confirmation of the flushed record.
         dirtyMap->FlushFinished(route0, {key}, {});
-        dirtyMap->FlushFinished(route0, {}, {key});
+        UNIT_ASSERT(dirtyMap->MakeFlushHint(1).Empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetErasePendingCount());
     }
 
     Y_UNIT_TEST(ShouldStartRangeSyncAfterPendingFlushToReenabledHost)

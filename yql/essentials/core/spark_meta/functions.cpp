@@ -55,6 +55,20 @@ private:
     };
 
     const THashMap<TString, TFunction> Functions_ = {
+        {"array", {.BindingName = "", .MinArgs = 0, .MaxArgs = Max<ui32>()}},
+        {"get", {.BindingName = "get", .MinArgs = 2, .MaxArgs = 2}},
+        {"element_at", {.BindingName = "element_at", .MinArgs = 2, .MaxArgs = 2}},
+        {"try_element_at", {.BindingName = "try_element_at", .MinArgs = 2, .MaxArgs = 2}},
+        {"array_transform", {.BindingName = "array_transform", .MinArgs = 2, .MaxArgs = 2}},
+        {"array_transform_indexed", {.BindingName = "array_transform_indexed", .MinArgs = 2, .MaxArgs = 2}},
+        {"array_filter", {.BindingName = "array_filter", .MinArgs = 2, .MaxArgs = 2}},
+        {"array_filter_indexed", {.BindingName = "array_filter_indexed", .MinArgs = 2, .MaxArgs = 2}},
+        {"array_exists", {.BindingName = "array_exists", .MinArgs = 2, .MaxArgs = 2}},
+        {"array_forall", {.BindingName = "array_forall", .MinArgs = 2, .MaxArgs = 2}},
+        {"transform", {.BindingName = "array_transform", .MinArgs = 2, .MaxArgs = 2}},
+        {"filter", {.BindingName = "array_filter", .MinArgs = 2, .MaxArgs = 2}},
+        {"exists", {.BindingName = "array_exists", .MinArgs = 2, .MaxArgs = 2}},
+        {"forall", {.BindingName = "array_forall", .MinArgs = 2, .MaxArgs = 2}},
         {"count", {.BindingName = "", .MinArgs = 1, .MaxArgs = 1, .IsAggregate = true}},
         {"min", {.BindingName = "", .MinArgs = 1, .MaxArgs = 1, .IsAggregate = true}},
         {"max", {.BindingName = "", .MinArgs = 1, .MaxArgs = 1, .IsAggregate = true}},

@@ -4962,6 +4962,13 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_expr-singular_types_/sql.yql"
         }
     ],
+    "test_sql2yql.test[expr-spark_array_lambdas]": [
+        {
+            "checksum": "f1fb6e71eb00bc5946e9e0262e4f3155",
+            "size": 5378,
+            "uri": "https://storage.yandex-team.ru/get-devtools/1775319/a3ce131d1b16fb682279690916457f6c1b0f3c3e/resource.tar.gz#test_sql2yql.test_expr-spark_array_lambdas_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[expr-spark_func]": [
         {
             "checksum": "0c9962538c6dede3b16b2d10dcb55daf",
@@ -17619,6 +17626,11 @@
     "test_sql_format.test[expr-singular_types]": [
         {
             "uri": "file://test_sql_format.test_expr-singular_types_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[expr-spark_array_lambdas]": [
+        {
+            "uri": "file://test_sql_format.test_expr-spark_array_lambdas_/formatted.sql"
         }
     ],
     "test_sql_format.test[expr-spark_func]": [

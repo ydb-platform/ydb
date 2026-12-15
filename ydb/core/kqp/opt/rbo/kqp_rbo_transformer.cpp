@@ -899,7 +899,10 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     // rather than replacing differently shaped result/effect tuples in place.
     output = RBO.Optimize(Roots, rboCtx, onCheckpoint, RestoredFromSnapshot);
     traceOutput.Flush();
-    AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
+    const bool enableCompilerOptimizations = KqpCtx.Config->GetEnableCompilerOptimizations();
+    AddPlans(
+        enableCompilerOptimizations ? std::move(rboCtx.ExecutionJson) : rboCtx.ExecutionJson,
+        enableCompilerOptimizations ? std::move(rboCtx.ExplainJson) : rboCtx.ExplainJson);
     if (snapshot) {
         TransformCtx->PreCboSnapshot = snapshot->SerializeAsString();
     }
@@ -939,14 +942,15 @@ void TKqpNewRBOTransformer::AddPlans(std::optional<NJson::TJsonValue> execPlan, 
 
     Y_ENSURE(!TransformCtx->PlanJson.has_value(), "Only a single explain is supported");
 
+    const bool enableCompilerOptimizations = KqpCtx.Config->GetEnableCompilerOptimizations();
     auto planJson = NJson::TJsonValue(NJson::EJsonValueType::JSON_MAP);
     auto plans = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
-    plans.AppendValue(execPlan.value());
-    planJson["Plans"] = plans;
-    planJson["SimplifiedPlan"] = explainPlan.value();
+    plans.AppendValue(enableCompilerOptimizations ? std::move(execPlan.value()) : execPlan.value());
+    planJson["Plans"] = enableCompilerOptimizations ? std::move(plans) : plans;
+    planJson["SimplifiedPlan"] = enableCompilerOptimizations ? std::move(explainPlan.value()) : explainPlan.value();
     planJson["SimplifiedPlan"]["OptimizerStats"] = MakeNewRBOOptimizerStats(KqpCtx);
 
-    TransformCtx->PlanJson = planJson;
+    TransformCtx->PlanJson = enableCompilerOptimizations ? std::move(planJson) : planJson;
 }
 
 void TKqpNewRBOTransformer::Rewind() {

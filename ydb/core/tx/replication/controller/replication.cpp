@@ -1,6 +1,7 @@
 #include "lag_provider.h"
 #include "private_events.h"
 #include "replication.h"
+#include "schema_sync.h"
 #include "schema_sync_reporter.h"
 #include "schema_poller.h"
 #include "resource_id_resolver.h"
@@ -9,6 +10,7 @@
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
+#include "topic_mirror.h"
 #include "util.h"
 
 #include <ydb/core/base/appdata.h>
@@ -212,12 +214,19 @@ class TReplication::TImpl: public TLagProvider {
         }
         for (const auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Active) {
-                request.Known.push_back({object.SrcPath, object.SrcIdentity});
+                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
+        request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
+        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
+            == NKikimrReplication::TConsistencySettings::kRow;
+        if (request.FollowTopics) {
+            // The consumer name does not affect the check.
+            request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
+        }
 
         SchemaRoundRequested = false;
         SchemaPollerRevision = CredentialsRevision;
@@ -411,26 +420,33 @@ public:
             NKikimrReplication::TReplicationConfig& newConfig)
     {
         const auto& oldParams = oldConfig.GetSrcConnectionParams();
-        if (!oldParams.HasIamCredentials()) {
+        if (!oldParams.HasIamCredentials() || !newConfig.GetSrcConnectionParams().HasIamCredentials()) {
             return;
         }
 
         const auto& oldIam = oldParams.GetIamCredentials();
-        if (!oldIam.HasResourceId()) {
-            return;
-        }
-
-        if (!newConfig.HasSrcConnectionParams()) {
-            return;
-        }
-
         auto& newParams = *newConfig.MutableSrcConnectionParams();
-        if (!newParams.HasIamCredentials()) {
-            return;
-        }
-
         auto& newIam = *newParams.MutableIamCredentials();
-        newIam.SetResourceId(oldIam.GetResourceId());
+        const auto& oldToken = oldIam.GetInitialToken();
+        const auto& newToken = newIam.GetInitialToken();
+
+        // The initial credential authorizes discovery of the source database's cloud_id.
+        // UpdateSecret adds a runtime value alongside a secret reference. Compare the
+        // reference in that case so a state-only ALTER does not require the token again.
+        // While discovery is pending, SchemeShard can still send the previous source's ID.
+        if (!oldIam.HasResourceId()
+            || oldParams.GetEndpoint() != newParams.GetEndpoint()
+            || oldParams.GetDatabase() != newParams.GetDatabase()
+            || oldParams.GetEnableSsl() != newParams.GetEnableSsl()
+            || oldParams.GetCaCert() != newParams.GetCaCert()
+            || oldIam.GetServiceAccountId() != newIam.GetServiceAccountId()
+            || oldToken.GetTokenSecretName() != newToken.GetTokenSecretName()
+            || (!oldToken.HasTokenSecretName() && oldToken.GetToken() != newToken.GetToken()))
+        {
+            newIam.ClearResourceId();
+        } else {
+            newIam.SetResourceId(oldIam.GetResourceId());
+        }
     }
 
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
@@ -903,6 +919,7 @@ std::optional<TString> TReplication::ReleaseHeldTarget(ui64 id) {
 
 void TReplication::DisableSchemaSync() {
     Impl->Config.MutableSchemaSync()->SetEnabled(false);
+    Impl->Config.MutableSchemaSync()->ClearFollowTopics();
 }
 
 void TReplication::ReportSchemaSyncFallback(const TActorContext& ctx) {

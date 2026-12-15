@@ -34,6 +34,184 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 Y_UNIT_TEST_SUITE(KqpSinkTx) {
+    enum class EOverloadedStreamWriteScenario {
+        Retry,
+        RetryResolve,
+        LateWriteResult,
+    };
+
+    static void CheckCommitAfterOverloadedStreamWrite(EOverloadedStreamWriteScenario scenario) {
+        const auto previousSettings = GetWriteActorSettings();
+        Y_DEFER { SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(previousSettings)); };
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(true);
+        // Two 4 KiB payloads force a stream flush. One ACK releases enough memory to finish the sink.
+        config->MutableWriteActorSettings()->SetInFlightMemoryLimitPerActorBytes(6_KB);
+        if (scenario == EOverloadedStreamWriteScenario::RetryResolve) {
+            config->MutableWriteActorSettings()->SetMaxWriteAttempts(1);
+        }
+        settings.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                CREATE TABLE Items (Key Uint32 NOT NULL, V String NOT NULL, PRIMARY KEY (Key))
+                WITH (UNIFORM_PARTITIONS = 2);
+            )", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        runtime.SetFastSimulatedTime(false);
+        using TEvWrite = NEvents::TDataEvents::TEvWrite;
+        TBlockEvents<TEvPipeCache::TEvForward> writes(runtime, [](const auto& ev) {
+            return ev->Get()->Ev->Type() == TEvWrite::EventType;
+        });
+        TBlockEvents<TEvKqpBuffer::TEvCommit> commits(runtime);
+        auto future = kikimr.RunInThreadPool([&] {
+            auto params = TParamsBuilder().AddParam("$v").String(TString(4_KB, 'x')).Build().Build();
+            return session.ExecuteQuery(R"(
+                DECLARE $v AS String;
+                UPSERT INTO Items (Key, V) VALUES (1u, $v), (4000000000u, $v);
+            )", TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx(), std::move(params)).ExtractValueSync();
+        });
+        runtime.WaitFor("two streaming writes", [&] {
+            return writes.size() >= 2 || future.IsReady() || !commits.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(writes.size(), 2u);
+        UNIT_ASSERT_UNEQUAL(writes.front()->Get()->TabletId, writes.back()->Get()->TabletId);
+        TEvPipeCache::TEvForward::TPtr otherWrite;
+        if (scenario == EOverloadedStreamWriteScenario::RetryResolve) {
+            otherWrite = std::move(writes.front());
+            writes.pop_front();
+        } else {
+            writes.Unblock(1);
+        }
+        auto rejected = std::move(writes.front());
+        writes.pop_front();
+        const auto& original = static_cast<const TEvWrite&>(*rejected->Get()->Ev).Record;
+        UNIT_ASSERT_VALUES_EQUAL(original.OperationsSize(), 1);
+        UNIT_ASSERT(original.GetOperations(0).HasWriteSeqNum());
+        const auto waitForCommit = [&] {
+            runtime.WaitFor("commit with a write outstanding", [&] { return !commits.empty() || future.IsReady(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(commits.size(), 1u);
+        };
+        if (!otherWrite) {
+            waitForCommit();
+        }
+
+        const auto writer = rejected->Sender;
+        const auto shard = rejected->Get()->TabletId;
+        TBlockEvents<TEvTxProxySchemeCache::TEvResolveKeySetResult> resolves(runtime, [&](const auto& ev) {
+            return scenario == EOverloadedStreamWriteScenario::RetryResolve && ev->GetRecipientRewrite() == writer;
+        });
+        const auto reject = [&](const TEvPipeCache::TEvForward::TPtr& write, bool subscribe = false) {
+            const auto& record = static_cast<const TEvWrite&>(*write->Get()->Ev).Record;
+            auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(write->Get()->TabletId, record.GetTxId(),
+                NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED,
+                subscribe ? "decided to reject due to given RejectProbability" : "MaxTxInFly was exceeded");
+            if (subscribe) {
+                result->Record.SetOverloadSubscribed(record.GetOverloadSubscribe());
+            }
+            runtime.Send(new IEventHandle(write->Sender, write->GetRecipientRewrite(), result.release(), 0, write->Cookie));
+        };
+
+        TEvPipeCache::TEvForward::TPtr lateWrite;
+        if (scenario == EOverloadedStreamWriteScenario::LateWriteResult) {
+            // A broken pipe can cause a resend while the first attempt's result is still in transit.
+            runtime.Send(new IEventHandle(writer, rejected->GetRecipientRewrite(),
+                new TEvPipeCache::TEvDeliveryProblem(shard, /* notDelivered */ false)));
+            runtime.WaitFor("retry after delivery problem", [&] { return !writes.empty() || future.IsReady(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(writes.front()->Get()->TabletId, shard);
+            lateWrite = std::move(rejected);
+            rejected = std::move(writes.front());
+            writes.pop_front();
+            UNIT_ASSERT_UNEQUAL(lateWrite->Cookie, rejected->Cookie);
+        }
+
+        reject(rejected);
+        if (otherWrite) {
+            runtime.WaitFor("resolve after retry budget is exhausted", [&] {
+                return !resolves.empty() || future.IsReady();
+            }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(resolves.size(), 1u);
+
+            // OverloadReady resets the other shard's attempt counter. Its resend must still go out now.
+            UNIT_ASSERT_VALUES_EQUAL(otherWrite->Sender, writer);
+            const auto otherShard = otherWrite->Get()->TabletId;
+            const auto& otherRecord = static_cast<const TEvWrite&>(*otherWrite->Get()->Ev).Record;
+            reject(otherWrite, /* subscribe */ true);
+            runtime.Send(new IEventHandle(writer, otherWrite->GetRecipientRewrite(),
+                new TEvDataShard::TEvOverloadReady(otherShard, otherRecord.GetOverloadSubscribe())));
+            runtime.WaitFor("other shard retries while resolve is pending", [&] {
+                return !writes.empty() || future.IsReady();
+            }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(writes.front()->Get()->TabletId, otherShard);
+            writes.Unblock(1);
+            waitForCommit();
+        }
+        commits.Stop().Unblock();
+        if (scenario == EOverloadedStreamWriteScenario::RetryResolve) {
+            // Dispatch the commit while the new partitioning is still held by the test.
+            bool commitDispatched = false;
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back([&](IEventHandle& ev) {
+                commitDispatched |= ev.GetTypeRewrite() == TEvKqpBuffer::TEvCommit::EventType;
+                return false;
+            });
+            runtime.DispatchEvents(options, TDuration::MilliSeconds(50));
+            UNIT_ASSERT(commitDispatched);
+            UNIT_ASSERT(writes.empty());
+            UNIT_ASSERT(!future.IsReady());
+            resolves.Stop().Unblock();
+        }
+        runtime.WaitFor("uncommitted write retry", [&] { return !writes.empty() || future.IsReady(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(writes.front()->Get()->TabletId, rejected->Get()->TabletId);
+        const auto& retry = static_cast<const TEvWrite&>(*writes.front()->Get()->Ev).Record;
+        UNIT_ASSERT_VALUES_EQUAL(retry.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        UNIT_ASSERT_VALUES_EQUAL(retry.OperationsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(retry.GetOperations(0).GetWriteSeqNum().SerializeAsString(),
+            original.GetOperations(0).GetWriteSeqNum().SerializeAsString());
+
+        if (lateWrite) {
+            writes.Unblock(1);
+            runtime.WaitFor("distributed prepare", [&] { return !writes.empty() || future.IsReady(); }, TDuration::Seconds(30));
+            UNIT_ASSERT(!writes.empty());
+            const auto& prepare = static_cast<const TEvWrite&>(*writes.front()->Get()->Ev).Record;
+            UNIT_ASSERT(prepare.GetTxMode() == NKikimrDataEvents::TEvWrite::MODE_PREPARE
+                || prepare.GetTxMode() == NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE);
+            UNIT_ASSERT_VALUES_EQUAL(original.GetTxId(), 0u);
+            UNIT_ASSERT_VALUES_UNEQUAL(prepare.GetTxId(), original.GetTxId());
+            reject(lateWrite);
+        }
+        writes.Stop().Unblock();
+
+        auto result = runtime.WaitFuture(future);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto read = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT Key FROM Items ORDER BY Key", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson("[[1u];[4000000000u]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST(CommitWaitsForOverloadedStreamWrite) {
+        CheckCommitAfterOverloadedStreamWrite(EOverloadedStreamWriteScenario::Retry);
+    }
+
+    Y_UNIT_TEST(CommitWaitsForOverloadedStreamWriteResolve) {
+        CheckCommitAfterOverloadedStreamWrite(EOverloadedStreamWriteScenario::RetryResolve);
+    }
+
+    Y_UNIT_TEST(CommitIgnoresSupersededStreamWriteResult) {
+        CheckCommitAfterOverloadedStreamWrite(EOverloadedStreamWriteScenario::LateWriteResult);
+    }
+
     Y_UNIT_TEST(DataShardWritePayloadLimitConfig) {
         const auto previous = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
         Y_DEFER { SetWriteActorSettings(previous); };

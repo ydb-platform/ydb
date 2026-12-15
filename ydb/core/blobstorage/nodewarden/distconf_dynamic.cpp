@@ -83,6 +83,7 @@ namespace NKikimr::NStorage {
         if (drop) {
             Y_ABORT_UNLESS(!PartOfNodeQuorum());
             DynamicConfigSubscribers.clear();
+            DynamicBeatAcks.clear();
             UnsubscribeQueue.insert(ConnectedDynamicNodes.begin(), ConnectedDynamicNodes.end());
             ConnectedDynamicNodes.clear();
             BridgeCapableDynamicNodes.clear();
@@ -95,6 +96,7 @@ namespace NKikimr::NStorage {
         BridgeCapableDynamicNodes.erase(nodeId);
         DynamicNodeFeatureLevels.erase(nodeId);
         DynamicConfigSubscribers.erase(sessionId);
+        DynamicBeatAcks.erase(sessionId);
         UnsubscribeQueue.insert(nodeId);
     }
 

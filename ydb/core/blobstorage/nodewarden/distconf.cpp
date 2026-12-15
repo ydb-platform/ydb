@@ -25,6 +25,8 @@ namespace NKikimr::NStorage {
         YDB_LOG_DEBUG("Bootstrap",
             {"marker", "NWDC00"});
 
+        StartTimestamp = ConfigAppliedTimestamp = TActivationContext::Monotonic();
+
         auto ns = NNodeBroker::BuildNameserverTable(*Cfg->NameserviceConfig);
         auto nodes = MakeIntrusive<TIntrusiveVector<TEvInterconnect::TNodeInfo>>();
 
@@ -198,7 +200,9 @@ namespace NKikimr::NStorage {
                 UPDATE_PERMISSION(SchemeBoard)
 #undef UPDATE_PERMISSION
             }
+            const ui64 prevGeneration = StorageConfig ? StorageConfig->GetGeneration() : 0;
             StorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
+            OnPileLeaseConfigApplied(prevGeneration);
 
             if (IsSelfStatic) {
                 ApplyConfigUpdateToDynamicNodes(false);
@@ -259,6 +263,7 @@ namespace NKikimr::NStorage {
             }
 
             // there can be cases when config has been edited manually and has greater version than provided by the leader
+            const bool advancesLocal = !LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() < config.GetGeneration();
             LocalCommittedStorageConfig = CommittedStorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
 
             std::vector<TString> drives;
@@ -286,6 +291,9 @@ namespace NKikimr::NStorage {
             });
             if (!drives.empty()) {
                 PersistConfig({}, drives); // persist committed storage config
+            }
+            if (advancesLocal) {
+                PendingAcceptParents.clear();
             }
         } else if (CommittedStorageConfig->GetGeneration() == config.GetGeneration()) {
             Y_ABORT_UNLESS(CommittedStorageConfig->GetFingerprint() == config.GetFingerprint());
@@ -604,6 +612,10 @@ namespace NKikimr::NStorage {
             hFunc(TEvNodeConfigScatter, Handle);
             hFunc(TEvNodeConfigGather, Handle);
             hFunc(TEvNodeConfigInvokeOnRoot, HandleInvokeOnRoot);
+            hFunc(TEvNodeConfigBeat, Handle);
+            hFunc(TEvNodeConfigBeatAck, Handle);
+            cFunc(TEvPrivate::EvBeat, HandleBeat);
+            fFunc(TEvPrivate::EvPileLeaseGate, HandlePileLeaseGate);
             hFunc(NGroupSyncer::TEvGroupState::TEvPropose, Handle);
             hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
             hFunc(TEvInterconnect::TEvNodesInfo, Handle);
@@ -612,6 +624,7 @@ namespace NKikimr::NStorage {
             cFunc(TEvPrivate::EvErrorTimeout, HandleErrorTimeout);
             hFunc(TEvPrivate::TEvStorageConfigLoaded, Handle);
             hFunc(TEvPrivate::TEvStorageConfigStored, Handle);
+            hFunc(TEvNodeWardenWriteMetadataResult, Handle);
             hFunc(TEvPrivate::TEvScatterTaskTimeout, Handle);
             fFunc(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, HandleConfigConfirm);
             hFunc(TEvNodeWardenDynamicConfigSubscribe, Handle);
@@ -718,16 +731,17 @@ namespace NKikimr::NStorage {
 
     TBridgeInfo::TPtr TDistributedConfigKeeper::GenerateBridgeInfo(const NKikimrBlobStorage::TStorageConfig& config) {
         Y_ABORT_UNLESS(Cfg);
-        return GenerateBridgeInfo(config, *Cfg, SelfNode.NodeId());
+        return GenerateBridgeInfo(config, *Cfg, SelfNode.NodeId(), PileLease);
     }
 
     TBridgeInfo::TPtr TDistributedConfigKeeper::GenerateBridgeInfo(const NKikimrBlobStorage::TStorageConfig& config,
-            const TNodeWardenConfig& cfg, ui32 selfNodeId) {
+            const TNodeWardenConfig& cfg, ui32 selfNodeId, std::shared_ptr<NBridge::TPileLease> pileLease) {
         const auto registry = GetPileRegistry(config, cfg.BridgeConfig.get());
         Y_ABORT_UNLESS(registry);
 
         // prepare structure with all the piles of the registry
         auto bridgeInfo = std::make_shared<TBridgeInfo>();
+        bridgeInfo->PileLease = std::move(pileLease);
         const size_t numPiles = registry->PilesSize();
         bridgeInfo->Piles.resize(numPiles);
         for (size_t i = 0; i < numPiles; ++i) {

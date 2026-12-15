@@ -240,8 +240,7 @@ bool TTargetWithStream::CanDetachWithoutStream() const {
 void TTargetWithStream::Progress(const TActorContext& ctx) {
     auto replication = GetReplication();
 
-    if (GetKind() == TReplication::ETargetKind::Topic
-        && replication->GetState() == TReplication::EState::Removing)
+    if (CleansDstBeforeStream() && replication->GetState() == TReplication::EState::Removing)
     {
         switch (GetDstState()) {
         case EDstState::Alter:

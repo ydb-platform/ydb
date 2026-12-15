@@ -252,14 +252,9 @@ namespace NKikimr::NBlobDepot {
             return false;
         }
         if (!query->HotWriteCreditNeeded) {
-            const ui64 waiterBytes = bytes + HotWriteCreditWaiterOverhead;
-            if (waiterBytes > MaxPendingEventBytes - HotWriteCreditQueueBytes) {
-                query->EndWithError(NKikimrProto::TRYLATER_SIZE, "hot write credit queue size limit exceeded");
-                return false;
-            }
+            query->LimitHotWriteCreditWait();
             query->HotWriteCreditNeeded = bytes;
             query->HotWriteCreditFailOnSlowDown = failOnSlowDown;
-            HotWriteCreditQueueBytes += waiterBytes;
             QueriesWaitingForHotWriteCredit.PushBack(query);
         }
         ProcessHotWriteCreditQueue();
@@ -267,13 +262,9 @@ namespace NKikimr::NBlobDepot {
     }
 
     bool TBlobDepotAgent::RemoveHotWriteCreditWaiter(TQuery *query) {
-        const ui64 bytes = std::exchange(query->HotWriteCreditNeeded, 0);
-        if (!bytes) {
+        if (!std::exchange(query->HotWriteCreditNeeded, 0)) {
             return false;
         }
-        const ui64 waiterBytes = bytes + HotWriteCreditWaiterOverhead;
-        Y_DEBUG_ABORT_UNLESS(waiterBytes <= HotWriteCreditQueueBytes);
-        HotWriteCreditQueueBytes -= waiterBytes;
         static_cast<TIntrusiveListItem<TQuery, TPendingHotWriteCredit>&>(*query).Unlink();
         return true;
     }
@@ -293,9 +284,7 @@ namespace NKikimr::NBlobDepot {
                     ev->Record.SetEpoch(HotWriteCreditEpoch);
                     ev->Record.SetReturnBytes(std::exchange(HotWriteCreditAvailable, 0));
                     ev->Record.SetMinBytes(query->HotWriteCreditNeeded);
-                    if (const TInstant deadline = query->GetDeadline(); deadline != TInstant::Max()) {
-                        ev->Record.SetDeadlineUs(deadline.MicroSeconds());
-                    }
+                    ev->Record.SetDeadlineUs(query->GetDeadline().MicroSeconds());
                     ev->Record.SetFailOnSlowDown(query->HotWriteCreditFailOnSlowDown);
                     HotWriteCreditInFlight = true;
                     Issue(std::move(ev), this, std::make_shared<THotWriteCreditContext>(query->GetQueryNumber()));

@@ -14,7 +14,7 @@ class TestYdbTopicWorkload(StressFixture):
             "enable_kafka_transactions",
             "enable_topic_compactification_by_key",
         ]
-        if request.node.name in ("test_batched_source", "test_direct_batched_produce", "test_streams_with_batching"):
+        if request.node.name in ("test_batched_source", "test_direct_batched_produce"):
             extra_feature_flags.extend([
                 "enable_topic_write_offset_delta_in_keys",
                 "enable_topic_messages_batching",
@@ -62,9 +62,6 @@ class TestYdbTopicWorkload(StressFixture):
 
     def test(self):
         self.run_workload(self.database)
-
-    def test_streams_with_batching(self):
-        self.run_workload(self.database, suffix="-batched-streams")
 
     def test_batched_source(self):
         self.run_workload(

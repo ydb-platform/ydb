@@ -177,11 +177,32 @@ public:
 
     void Bootstrap(const TActorId& parent) {
         Parent = parent;
+        const auto& record = Request->Get()->Record;
+        const auto& database = record.GetLogicalDatabase();
+        const auto& computeDatabase = record.GetExpectedComputeDatabase();
+        const auto& root = AppData()->DomainsInfo->GetDomain()->Name;
+        if (record.HasLogicalDatabase() && (database != computeDatabase || database != CanonizePath(root))) {
+            const auto now = TActivationContext::Now();
+            if (now >= Deadline) {
+                return ReplyTimeout();
+            }
+            Schedule(Deadline - now, new TEvents::TEvWakeup());
+            if (database == computeDatabase) {
+                // Dedicated databases and Exclusive serverless databases both use their own path.
+                return NavigateComputeRoute(/*syncVersion=*/false);
+            }
+            // Discovery routes a database to another database's compute pool in Shared serverless mode.
+            RecheckComputeRoute = true;
+        }
+        StartValidation();
+    }
+
+private:
+    void StartValidation() {
         Become(&TThis::StateWork);
         RunBatch();
     }
 
-private:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             cFunc(TEvents::TEvWakeup::EventType, RunBatch);
@@ -242,38 +263,39 @@ private:
     }
 
     void FinishValidation(Ydb::StatusIds::StatusCode status) {
-        const auto& record = Request->Get()->Record;
-        const auto& database = record.GetLogicalDatabase();
-        const auto& computeDatabase = record.GetExpectedComputeDatabase();
-        const auto& root = AppData()->DomainsInfo->GetDomain()->Name;
-        if (!record.HasLogicalDatabase() || (database == computeDatabase && database == CanonizePath(root))) {
+        if (!RecheckComputeRoute) {
             return Reply(status, Ctx.IssueManager.GetIssues());
         }
 
-        const auto now = TActivationContext::Now();
-        if (now >= Deadline) {
+        // A serverless compute mode switch can invalidate both a result and a config error.
+        ValidationStatus = status;
+        NavigateComputeRoute(/*syncVersion=*/true);
+    }
+
+    void NavigateComputeRoute(bool syncVersion) {
+        if (TActivationContext::Now() >= Deadline) {
             return ReplyTimeout();
         }
 
+        const auto& record = Request->Get()->Record;
+        const auto& database = record.GetLogicalDatabase();
+        const auto& computeDatabase = record.GetExpectedComputeDatabase();
         auto navigate = MakeHolder<TNavigate>();
-        navigate->DatabaseName = root;
+        navigate->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
         const auto addEntry = [&](const TString& path) {
             auto& entry = navigate->ResultSet.emplace_back();
             entry.Path = SplitPath(path);
             entry.Operation = TNavigate::OpPath;
             entry.RedirectRequired = false;
-            entry.SyncVersion = true;
+            entry.SyncVersion = syncVersion;
         };
-        // Check the route after compiling, when either the result or a config error can be stale.
         addEntry(database);
         if (computeDatabase != database) {
             addEntry(computeDatabase);
         }
 
-        ValidationStatus = status;
         Become(&TThis::StateCheckComputeRoute);
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()), IEventHandle::FlagTrackDelivery);
-        Schedule(Deadline - now, new TEvents::TEvWakeup());
     }
 
     STATEFN(StateCheckComputeRoute) {
@@ -296,7 +318,13 @@ private:
             return ReplyRouteUnavailable();
         }
 
-        const auto& logical = *result.ResultSet.front().DomainInfo;
+        const auto& logicalEntry = result.ResultSet.front();
+        const auto& logical = *logicalEntry.DomainInfo;
+        if (!logicalEntry.SyncVersion) {
+            RecheckComputeRoute = logical.IsServerless();
+            return StartValidation();
+        }
+
         const auto& compiler = *result.ResultSet.back().DomainInfo;
         if (logical.GetComputeDomainKey() != compiler.DomainKey) {
             return Reply(Ydb::StatusIds::UNAVAILABLE, {TIssue("Database compute mapping changed during column expression validation")});
@@ -308,7 +336,7 @@ private:
         if (TActivationContext::Now() >= Deadline) {
             return ReplyTimeout();
         }
-        Reply(Ydb::StatusIds::UNAVAILABLE, {TIssue("Database compute mapping could not be rechecked")});
+        Reply(Ydb::StatusIds::UNAVAILABLE, {TIssue("Database compute route could not be resolved")});
     }
 
     void ReplyTimeout() {
@@ -404,6 +432,7 @@ private:
     std::optional<TGeneratedColumnValidation> Validation;
     NKikimrSchemeOp::TTableDescription Result;
     size_t NextExpression = 0;
+    bool RecheckComputeRoute = false;
     Ydb::StatusIds::StatusCode ValidationStatus = Ydb::StatusIds::SUCCESS;
 };
 

@@ -23,7 +23,7 @@ message TEvValidateColumnExpressionsRequest {
     optional TColumnExpressionValidationInput Input = 1;
     // Required. Absolute deadline in microseconds since the Unix epoch.
     optional uint64 DeadlineMicros = 2;
-    // Recheck the logical database's compute route before replying.
+    // Identify the database whose compute route is rechecked for serverless validation.
     optional string LogicalDatabase = 3;
     // Verify that a remotely selected compiler still serves this compute database.
     optional string ExpectedComputeDatabase = 4;

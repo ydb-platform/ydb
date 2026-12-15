@@ -583,13 +583,8 @@ auto ValidateColumnExpressions(TTestActorRuntime& runtime, const TActorId& servi
 }
 
 class TCompileAdmissionTest {
+    using TNavigate = NSchemeCache::TSchemeCacheNavigate;
     using TValidationLimits = NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig;
-
-    static TValidationLimits OneActiveValidation() {
-        TValidationLimits limits;
-        limits.SetMaxActiveRequests(1);
-        return limits;
-    }
 
     static TKikimrSettings MakeSettings(ui32 maxActive, ui32 queueSize,
         const TValidationLimits& validationLimits, ui32 compileTimeoutMs)
@@ -608,7 +603,7 @@ class TCompileAdmissionTest {
 
 public:
     explicit TCompileAdmissionTest(ui32 maxActive = 1, ui32 queueSize = 1,
-        const TValidationLimits& validationLimits = OneActiveValidation(),
+        const TValidationLimits& validationLimits = {},
         ui32 compileTimeoutMs = 60000)
         : Fixture(MakeSettings(maxActive, queueSize, validationLimits, compileTimeoutMs))
     {}
@@ -625,11 +620,30 @@ public:
         });
     }
 
-    auto BlockComputeRouteCheck(const TString& database) {
-        return NActors::TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet>(Runtime, [database](const auto& ev) {
+    auto BlockComputeRouteCheck(const TString& database, bool syncVersion = true) {
+        return NActors::TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet>(Runtime, [=](const auto& ev) {
             const auto& entries = ev->Get()->Request->ResultSet;
-            return !entries.empty() && entries.front().SyncVersion && CanonizePath(entries.front().Path) == database;
+            return !entries.empty() && entries.front().SyncVersion == syncVersion
+                && CanonizePath(entries.front().Path) == database;
         });
+    }
+
+    void AssignComputeDatabase(const TString& database) {
+        auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
+        pool->Record.AddSlots()->SetAssignedTenant(database);
+        Runtime.Send(new IEventHandle(CompileServiceActor, Edge, pool.Release()));
+    }
+
+    void ReplyToCachedDatabaseLookup(const TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr& lookup,
+        TNavigate::EKind kind, TPathId databaseId, TPathId resourcesId)
+    {
+        auto navigate = std::move(lookup->Get()->Request);
+        UNIT_ASSERT_VALUES_EQUAL(navigate->ResultSet.size(), 1u);
+        auto& entry = navigate->ResultSet.front();
+        entry.Status = TNavigate::EStatus::Ok;
+        entry.Kind = kind;
+        entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(databaseId, resourcesId);
+        Runtime.Send(lookup->Sender, Edge, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate.Release()));
     }
 
     void SendQuery(bool split = false, ui32 value = 42) {
@@ -1310,7 +1324,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const TString expression = TString("RandomNumber(1)") + TString(160, ' ');
         const auto charge = TCompileAdmissionTest::MakeValidationRequest(1, TInstant::Max(), expression)->Record.SpaceUsedLong();
         limits.SetMaxQueuedBytes(charge);
-        limits.SetMaxActiveRequests(1);
         TCompileAdmissionTest test(1, 3, limits);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
@@ -1571,6 +1584,28 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             assigned->Get()->Record.DebugString());
     }
 
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationSkipsVersionSyncForDedicatedDatabase, LegacySubdomain) {
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        TCompileAdmissionTest test;
+        const TString database = "/Root/Dedicated";
+        test.AssignComputeDatabase(database);
+        auto cached = test.BlockComputeRouteCheck(database, /*syncVersion=*/false);
+        auto checks = test.BlockComputeRouteCheck(database);
+        auto request = test.MakeValidationRequest();
+        request->Record.SetLogicalDatabase(database);
+        request->Record.SetExpectedComputeDatabase(database);
+        test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release()));
+        test.Runtime.WaitFor("database type lookup", [&] { return !cached.empty() || !checks.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(checks.empty());
+        const TPathId databaseId(1, 2);
+        test.ReplyToCachedDatabaseLookup(cached.front(), LegacySubdomain ? TNavigate::KindSubdomain : TNavigate::KindExtSubdomain,
+            databaseId, databaseId);
+
+        const auto response = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, response->Get()->Record.DebugString());
+        UNIT_ASSERT(checks.empty());
+    }
+
     Y_UNIT_TEST_QUAD(ColumnExpressionValidationRechecksComputeRoute, UseShared, MappingChanged) {
         using TNavigate = NSchemeCache::TSchemeCacheNavigate;
         using TMode = NKikimrSubDomains::EServerlessComputeResourcesMode;
@@ -1579,11 +1614,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const TString database = "/Root/Serverless";
         const TString computeDatabase = UseShared ? TString("/Root") : database;
         if constexpr (!UseShared) {
-            auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
-            pool->Record.AddSlots()->SetAssignedTenant(database);
-            test.Runtime.Send(new IEventHandle(test.CompileServiceActor, test.Edge, pool.Release()));
+            test.AssignComputeDatabase(database);
         }
 
+        const TPathId databaseId(1, 2);
+        const TPathId sharedId(1, 1);
+        auto cached = test.BlockComputeRouteCheck(database, /*syncVersion=*/false);
         auto checks = test.BlockComputeRouteCheck(database);
         // A BAD_REQUEST from the old exclusive pool must also be discarded after a switch.
         auto request = test.MakeValidationRequest(1, TInstant::Max(),
@@ -1591,13 +1627,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         request->Record.SetLogicalDatabase(database);
         request->Record.SetExpectedComputeDatabase(computeDatabase);
         test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 7));
+        if constexpr (!UseShared) {
+            test.Runtime.WaitFor("serverless database type lookup", [&] { return !cached.empty(); }, TDuration::Seconds(30));
+            test.ReplyToCachedDatabaseLookup(cached.front(), TNavigate::KindExtSubdomain, databaseId, sharedId);
+        }
         test.Runtime.WaitFor("compute route rechecked after validation", [&] { return !checks.empty(); }, TDuration::Seconds(30));
 
         const auto worker = checks.front()->Sender;
         auto navigate = std::move(checks.front()->Get()->Request);
         checks.clear();
-        const TPathId databaseId(1, 2);
-        const TPathId sharedId(1, 1);
         auto& logical = navigate->ResultSet.front();
         logical.Status = TNavigate::EStatus::Ok;
         logical.Kind = TNavigate::KindExtSubdomain;
@@ -1625,20 +1663,24 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
     }
 
-    Y_UNIT_TEST(ColumnExpressionValidationTimesOutWaitingForComputeRoute) {
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationTimesOutWaitingForComputeRoute, BeforeCompilation) {
         TCompileAdmissionTest test(1, 1, {}, 1000);
         const TString database = "/Root/Serverless";
-        auto checks = test.BlockComputeRouteCheck(database);
+        const TString computeDatabase = BeforeCompilation ? database : TString("/Root");
+        if constexpr (BeforeCompilation) {
+            test.AssignComputeDatabase(computeDatabase);
+        }
+        auto checks = test.BlockComputeRouteCheck(database, /*syncVersion=*/!BeforeCompilation);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
         auto request = test.MakeValidationRequest();
         request->Record.SetLogicalDatabase(database);
-        request->Record.SetExpectedComputeDatabase("/Root");
+        request->Record.SetExpectedComputeDatabase(computeDatabase);
         test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 1));
         test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
         test.Runtime.EnableScheduleForActor(bootstraps.front()->GetRecipientRewrite());
         bootstraps.Stop().Unblock();
-        test.Runtime.WaitFor("compute route recheck requested", [&] { return !checks.empty(); }, TDuration::Seconds(30));
+        test.Runtime.WaitFor("SchemeCache lookup requested", [&] { return !checks.empty(); }, TDuration::Seconds(30));
 
         test.Runtime.SimulateSleep(TDuration::Seconds(2));
         const auto response = test.ReceiveValidation();
@@ -1699,7 +1741,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationUsesSeparateActiveLimit, ValidationFirst) {
-        TCompileAdmissionTest test(4, 16, {});
+        TCompileAdmissionTest test(NKikimrConfig::TTableServiceConfig().GetCompileMaxActiveRequests(), 16);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
 
@@ -1719,7 +1761,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         };
         TVector<TActorId> validationSenders;
         const auto sendValidations = [&] {
-            for (ui32 i = 0; i < 6; ++i) {
+            for (ui32 i = 0; i < 2; ++i) {
                 validationSenders.push_back(test.Runtime.AllocateEdgeActor());
                 test.SendValidation(i + 1, validationSenders.back());
             }
@@ -1732,14 +1774,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         if constexpr (ValidationFirst) {
             sendValidations();
-            checkWorkers(5);
+            checkWorkers(1);
             sendQueries();
         } else {
             sendQueries();
             checkWorkers(4);
             sendValidations();
         }
-        checkWorkers(9);
+        checkWorkers(5);
 
         bootstraps.Stop().Unblock();
         for (ui32 i = 0; i < 5; ++i) {
@@ -1747,6 +1789,33 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
         for (const auto& sender : validationSenders) {
             UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(sender)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(FullCompileQueueKeepsIdleSlotsUsable, ValidationQueued) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+
+        const auto queued = test.Runtime.AllocateEdgeActor();
+        if constexpr (ValidationQueued) {
+            test.SendValidation(1);
+            test.SendValidation(2, queued);
+            test.SendQuery();
+        } else {
+            test.SendQuery();
+            test.SendQuery(false, 43);
+            test.SendValidation(1);
+        }
+        test.Runtime.WaitFor("both types hold their own slot", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
+
+        bootstraps.Stop().Unblock();
+        test.CheckQuerySucceeded();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        if constexpr (ValidationQueued) {
+            UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        } else {
+            test.CheckQuerySucceeded();
         }
     }
 

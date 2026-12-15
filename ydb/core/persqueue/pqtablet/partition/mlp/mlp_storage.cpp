@@ -6,6 +6,8 @@
 #include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
+#include <vector>
+
 #include <ranges>
 
 namespace NKikimr::NPQ::NMLP {
@@ -671,26 +673,38 @@ size_t TStorage::ProccessDeadlines() {
     NextVacuumRun = TrimToSeconds(now, false) + VACUUM_INTERVAL;
 
     auto deadlineDelta = (now - BaseDeadline).Seconds();
-    size_t count = 0;
 
-    auto unlockIfNeed = [&](auto offset, auto& message) {
-        if (message.DeadlineDelta < deadlineDelta) {
-            switch (message.GetStatus()) {
-                case EMessageStatus::Locked:
-                    ++Metrics.DeadlineExpiredMessageCount;
-                    ++count;
-                    DoUnlock(offset, message);
-                    break;
-                case EMessageStatus::Delayed:
-                    ++count;
-                    DoUndelay(offset);
-                    break;
-                default:
-                    break;
-            }
+    // DoUnlock may delete a slow-zone message. Collect offsets before any erase.
+    std::vector<ui64> expired;
+    IterateAllMessagesInOrder([&](ui64 offset, const TMessage& message) {
+        if (message.DeadlineDelta >= deadlineDelta) {
+            return;
         }
-    };
-    IterateAllMessagesInOrder(unlockIfNeed);
+        if (message.GetStatus() == EMessageStatus::Locked || message.GetStatus() == EMessageStatus::Delayed) {
+            expired.push_back(offset);
+        }
+    });
+
+    size_t count = 0;
+    for (ui64 offset : expired) {
+        auto [message, _] = GetMessageInt(offset);
+        if (!message || message->DeadlineDelta >= deadlineDelta) {
+            continue;
+        }
+        switch (message->GetStatus()) {
+            case EMessageStatus::Locked:
+                ++Metrics.DeadlineExpiredMessageCount;
+                ++count;
+                DoUnlock(offset, *message);
+                break;
+            case EMessageStatus::Delayed:
+                ++count;
+                DoUndelay(offset);
+                break;
+            default:
+                break;
+        }
+    }
 
     return count;
 }

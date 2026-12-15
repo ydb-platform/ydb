@@ -351,7 +351,7 @@ struct TLoginEncoder {
 
 struct TLoginSize {
     const TLoginEncoder& Encoder;
-    const size_t Limit;
+    size_t Limit;
     // Each key denotes one field. Reductions only ever take prefixes, so the
     // pair (key, source length) identifies the same bytes across attempts.
     TMap<std::pair<TString, size_t>, size_t> LargeValues{};
@@ -413,9 +413,11 @@ struct TLoginSize {
     }
 };
 
+enum class ELoginLimit { Queue, Receiver };
+
 // Compact the source fields before putting them in the queue. The session can
 // repeat this step with a smaller, negotiated limit without retaining two lines.
-static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_t limit) {
+static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_t limit, ELoginLimit target) {
     TLoginSize size{encode, limit};
     if (const auto bytes = size.Measure(parts)) {
         return bytes;
@@ -426,6 +428,15 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
     const bool authenticated = AnyOf(parts, [](const auto& field) {
         return field.first == "subject" && field.second && field.second != "{none}";
     });
+    if (target == ELoginLimit::Queue && !authenticated && AnyOf(parts, [](const auto& field) {
+            return field.first == "status" && field.second == "ERROR";
+        })) {
+        // An oversized failed LOGIN can repeat a client-supplied name in
+        // the diagnostic. Bound its preview in the shared queue independently
+        // of the transport limit. Records that fit were returned above.
+        constexpr size_t MaxFailurePreviewBytes = 8 * 1024;
+        size.Limit = Min(limit, MaxFailurePreviewBytes + encode.Envelope.Overhead);
+    }
     const TStringBuf identity = authenticated ? "subject" : "login_user";
     const bool partial = !parts.empty() && parts.back().first == "truncated_fields"
         && parts.back().second.Contains(identity);
@@ -511,7 +522,8 @@ static void WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBui
     const TLoginEncoder encode{build, time, backend.GetJsonEnvelope()};
     const auto limit = backend.MaxRecordBytes();
     const auto renderedBytes = rendered && rendered.size() - 1 <= limit ? encode.Measure(parts, rendered) : 0;
-    const size_t size = renderedBytes && renderedBytes <= limit ? renderedBytes : FitLogin(parts, encode, limit);
+    const size_t size = renderedBytes && renderedBytes <= limit
+        ? renderedBytes : FitLogin(parts, encode, limit, ELoginLimit::Queue);
     if (!size) {
         // Account for rejected input without expanding an unbounded name.
         backend.WriteDeferred(FieldBytes(parts), {});
@@ -522,7 +534,7 @@ static void WriteLimitedLogin(ILimitedAuditLogBackend& backend, TAuditLogItemBui
             return encode(fields);
         }
         auto compact = fields;
-        return FitLogin(compact, encode, limit) ? encode(compact) : TString{};
+        return FitLogin(compact, encode, limit, ELoginLimit::Receiver) ? encode(compact) : TString{};
     });
 }
 

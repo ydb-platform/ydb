@@ -342,22 +342,28 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(result, R"("truncated_fields":"reason")");
     }
 
-    Y_UNIT_TEST(LoggingLoginFitsEscapedDiagnostic) {
-        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, NKikimrConfig::TAppConfig{});
-        const TString name(480 * 1024, '"');
+    Y_UNIT_TEST_TWIN(LoggingOversizedLoginFailureLimitsQueuedPreview, Escaped) {
+        auto file = std::make_shared<TLogQueue>();
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON, NKikimrConfig::TAppConfig{}, file);
+        const TString name = Escaped ? TString(480 * 1024, '"') : TString(600000, 'a');
         const auto result = test.SendAuditLog({
             {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "127.0.0.1"},
             {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
             {"detailed_status", "UNAUTHORIZED"}, {"reason", "Cannot find user '" + name + "'"},
             {"database", "/Root"}, {"login_user", name},
         });
-        const auto bytes = NUnifiedAgent::SizeOf(AgentMessage(result));
-        UNIT_ASSERT_LE(bytes, 1024 * 1024);
-        UNIT_ASSERT_GT(bytes + 2, 1024 * 1024);
+        const auto full = file->Pop();
+        UNIT_ASSERT_GT(NUnifiedAgent::SizeOf(AgentMessage(full)), 1024 * 1024);
+        UNIT_ASSERT(!full.Contains("truncated_fields"));
+        UNIT_ASSERT_LE(result.size() - 1, 8 * 1024);
         NJson::TJsonValue json;
         UNIT_ASSERT(NJson::ReadJsonTree(result.substr(result.find('{')), &json));
-        UNIT_ASSERT_VALUES_EQUAL(json["login_user"].GetStringSafe(), name);
-        UNIT_ASSERT_VALUES_EQUAL(json["truncated_fields"].GetStringSafe(), "reason");
+        UNIT_ASSERT_VALUES_EQUAL(json["subject"].GetStringSafe(), "{none}");
+        UNIT_ASSERT_VALUES_EQUAL(json["remote_address"].GetStringSafe(), "127.0.0.1");
+        UNIT_ASSERT_VALUES_EQUAL(json["detailed_status"].GetStringSafe(), "UNAUTHORIZED");
+        UNIT_ASSERT(json["login_user"].GetStringSafe().StartsWith(name.substr(0, 1024)));
+        UNIT_ASSERT(json["reason"].GetStringSafe().StartsWith("Cannot find user '"));
+        UNIT_ASSERT_VALUES_EQUAL(json["truncated_fields"].GetStringSafe(), "reason login_user");
     }
 
     Y_UNIT_TEST(LoggingLoginRespectsSmallerReceiverLimit) {

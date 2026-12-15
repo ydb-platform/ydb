@@ -189,18 +189,30 @@ namespace NUnifiedAgent::NPrivate {
         };
 
         struct TReceiveLimit {
+            // Retry an intact record once, then try the measured limit.
+            // If that would drop the record, allow one final full-size probe.
+            static constexpr unsigned MaxRejections = 3;
+
             size_t Bytes = Max<size_t>();
             size_t RetryBytes = Max<size_t>();
             ui64 RetrySeqNo = 0;
-            bool Repeated = false;
+            unsigned Rejections = 0;
+
+            bool CanProbe(ui64 seqNo) const {
+                return seqNo != RetrySeqNo || Rejections < MaxRejections;
+            }
 
             void Update(TFMaybe<size_t> value, ui64 firstSeqNo) {
-                // Retain a measured rejection only while retrying the same
-                // head with the same advertised limit. A different receiver
-                // may accept the original record in full.
+                // A new receiver may accept the record in full. Keep the retry
+                // count on the queue head even if advertisements alternate.
                 const size_t advertised = value.GetOrElse(Bytes);
-                if (RetrySeqNo != firstSeqNo || advertised != Bytes) {
+                if (RetrySeqNo != firstSeqNo) {
                     *this = {.Bytes = advertised};
+                } else if (advertised != Bytes) {
+                    Bytes = advertised;
+                    if (CanProbe(firstSeqNo)) {
+                        RetryBytes = Max<size_t>();
+                    }
                 }
             }
 

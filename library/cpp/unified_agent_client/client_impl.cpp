@@ -867,7 +867,7 @@ namespace NUnifiedAgent::NPrivate {
         // Split a rejected batch immediately. After a second rejection use the
         // measured cap for all deferred records on this stream, including
         // pipelined writes. Ordinary records are always retried intact.
-        const bool useMeasuredLimit = !single || (deferred && ReceiveLimit.Repeated);
+        const bool useMeasuredLimit = !single || (deferred && ReceiveLimit.Rejections >= 2);
         SerializedRequestLimit = useMeasuredLimit ? Min(ReceiveLimit.Bytes, ReceiveLimit.RetryBytes) : ReceiveLimit.Bytes;
         const bool exceedsWireLimit = newSerializedRequestSize > SerializedRequestLimit;
         // Flush a non-empty batch before considering a shorter representation.
@@ -878,9 +878,21 @@ namespace NUnifiedAgent::NPrivate {
 
         TString formatted;
         if (deferred) {
-            const size_t limit = exceedsWireLimit ? SinglePayloadLimit(payload, deferred->Size) : deferred->Size;
+            auto payloadLimit = [&] {
+                return newSerializedRequestSize > SerializedRequestLimit
+                    ? SinglePayloadLimit(payload, deferred->Size) : deferred->Size;
+            };
+            size_t limit = payloadLimit();
             try {
                 formatted = deferred->Format(limit);
+                if (!formatted && exceedsWireLimit && SerializedRequestLimit < ReceiveLimit.Bytes
+                        && ReceiveLimit.CanProbe(seqNo)) {
+                    // Even an identical advertisement can mask a change in
+                    // the transport filter. Probe before skipping this record.
+                    SerializedRequestLimit = ReceiveLimit.Bytes;
+                    limit = payloadLimit();
+                    formatted = deferred->Format(limit);
+                }
             } catch (const std::exception& e) {
                 CountersInvalid = true;
                 return {true, newPayloadSize, newSerializedRequestSize, e.what()};
@@ -988,6 +1000,11 @@ namespace NUnifiedAgent::NPrivate {
         }
         Y_ABORT_UNLESS(requestBuilder.GetSerializedRequestSize() == target.ByteSizeLong(),
             "failed to calculate size for message [%s]", target.ShortDebugString().c_str());
+        // A probe supersedes the earlier estimate. A fresh rejection will
+        // restore it without resetting the retry count.
+        if (requestBuilder.GetSerializedRequestSize() > ReceiveLimit.RetryBytes) {
+            ReceiveLimit.RetryBytes = Max<size_t>();
+        }
         GrpcInflightMessages += messagesCount;
         GrpcInflightBytes += requestBuilder.GetRequestPayloadSize();
         YLOG_DEBUG(Sprintf("new write batch, [%zu] messages, [%zu] bytes, first seq_no [%" PRIu64 "], serialized size [%zu]",
@@ -1081,7 +1098,7 @@ namespace NUnifiedAgent::NPrivate {
         if (detail.ChopSuffix(")") && detail.TrySplit(" vs. ", actual, maximum)
                 && TryFromString(actual, sent) && TryFromString(maximum, limit)
                 && limit && limit < sent && limit < Bytes) {
-            Repeated = firstSeqNo == RetrySeqNo;
+            Rejections = firstSeqNo == RetrySeqNo ? Min(Rejections + 1, MaxRejections) : 1;
             RetrySeqNo = firstSeqNo;
             RetryBytes = limit;
         }

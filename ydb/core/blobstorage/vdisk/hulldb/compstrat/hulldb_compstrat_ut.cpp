@@ -12,6 +12,7 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/blobstorage_blob.h>
 #include <ydb/core/blobstorage/vdisk/ingress/blobstorage_ingress.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_leveledssts.h>
+#include <ydb/core/blobstorage/vdisk/hullop/blobstorage_buildslice.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
@@ -53,6 +54,8 @@ namespace NKikimr {
 
             TTestActorRuntimeBase runtime;
             runtime.Initialize();
+            runtime.GetLogSettings(0)->Append(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
+                NKikimrServices::EServiceKikimr_Name);
             const auto actor = runtime.Register(new TRunner(std::move(callback)));
             runtime.Send(new IEventHandle(actor, {}, new TEvents::TEvWakeup));
         }
@@ -1088,6 +1091,7 @@ namespace NKikimr {
                 ui8 PartIdx;
                 bool Huge;
                 ui8 Parts = 1; // from PartIdx on; several huge ones are a record with an outbound array
+                TIngress Ingress = {};
             };
 
             explicit TLevel0Hull(ui32 blobSize = 2 * Chunk)
@@ -1119,8 +1123,10 @@ namespace NKikimr {
                         parts.Set(partIdx);
                     }
                     const ui32 size = TDiskBlob::CalculateBlobSize(GType, id, parts, HeaderMode);
-                    TMemRecLogoBlob memRec(TIngress().ReplaceLocal(GType, parts));
-                    if (r.Huge && r.Parts > 1) {
+                    TMemRecLogoBlob memRec(r.Ingress.ReplaceLocal(GType, parts));
+                    if (!r.Parts) {
+                        memRec.SetNoBlob();
+                    } else if (r.Huge && r.Parts > 1) {
                         ui32 hugeSize = 0;
                         for (ui8 partIdx : parts) {
                             const ui32 partSize = TDiskBlob::CalculateBlobSize(GType, id,
@@ -1154,13 +1160,7 @@ namespace NKikimr {
                 sst->Info.FirstLsn = Lsn + 1;
                 Lsn += records.size();
                 sst->Info.LastLsn = Lsn;
-                // the placeholder ratio TWriter leaves, recalculated against the barriers by the selector
-                auto ratio = MakeIntrusive<NHullComp::TSstRatio>();
-                ratio->IndexItemsTotal = ratio->IndexItemsKeep = sst->Info.Items;
-                ratio->IndexBytesTotal = ratio->IndexBytesKeep = sst->Info.IdxTotalSize;
-                ratio->InplacedDataTotal = ratio->InplacedDataKeep = sst->Info.InplaceDataTotalSize;
-                ratio->HugeDataTotal = ratio->HugeDataKeep = sst->Info.HugeDataTotalSize;
-                sst->StorageRatio.Set(ratio, TInstant::Zero());
+                sst->ResetStorageRatio();
                 return sst;
             }
 
@@ -1473,6 +1473,46 @@ namespace NKikimr {
             }
         }
 
+        // After the huge threshold rises, a rewrite puts the same part inline. It takes half a chunk, so
+        // charging its huge copy too would make the only cross-level merge appear to save nothing.
+        Y_UNIT_TEST(EmergencyCrossLevelCountsDuplicatePartOnce) {
+            TLevel0Hull f;
+            f.PutLevel(1, {{2, 1, 0, true}}, 20);
+            f.PutLevel(0, {{2, 1, 0, false}}, 10);
+
+            TTask task;
+            AssertAction(f.Select(task, 2, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT_VALUES_EQUAL(task.CompactSsts.TargetLevel, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.HugeGarbageBytes, 0u);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0CountsDuplicatePartsOnce) {
+            TLevel0Hull f(TLevel0Hull::Chunk);
+            f.PutL0({{2, 1, 0, true, 2}}, 10);
+            f.PutL0({{2, 1, 0, false, 3}}, 11);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+        }
+
+        // The older inline copy of part 0 in Level 0 is outside the merge of levels 1 and 2. That merge
+        // must still budget for reading part 0 from its huge slot alongside inline part 1.
+        Y_UNIT_TEST(EmergencyCrossLevelCountsPartDuplicatedOutsideMerge) {
+            TLevel0Hull f;
+            f.PutL0({{2, 1, 0, false}}, 30);
+            f.PutLevel(1, {{2, 1, 0, true}}, 20);
+            f.PutLevel(0, {{2, 1, 1, false}}, 10);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActNothing);
+        }
+
         // Huge parts of tablets 100 and 300 on level 1, an inline record of tablet 200 on level 2: the key ranges
         // overlap, but no blob is in both SSTs. Merging them keeps the huge parts in their slots and writes one chunk
         // instead of two.
@@ -1558,6 +1598,55 @@ namespace NKikimr {
             UNIT_ASSERT(f.Contains(deleted, 0, sst));
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 1u);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0KeepsLastDoNotKeep) {
+            TLevel0Hull f;
+            TIngress keep, doNotKeep;
+            keep.SetKeep(TIngress::IngressMode(f.GType), CollectModeKeep);
+            doNotKeep.SetKeep(TIngress::IngressMode(f.GType), CollectModeDoNotKeep);
+            doNotKeep.Merge(keep);
+            f.PutLevel(f.Hull.LastLevelIdx(), {{1, 1, 0, false, 0, keep}, {2, 1, 0, false}}, 20);
+            const auto ingress = TBarrierIngress::CreateFromRaw(
+                f.Hull.Ctx.GetHullCtx()->IngressCache->BarrierIngressValueMask);
+            f.Hull.Ds->Barriers->PutToFresh(++f.Lsn, TKeyBarrier(1, 0, 1, 1, false), TMemRecBarrier(1, 1, ingress));
+
+            // A flag-only GC retry crosses a Fresh flush. Each copy can go while the other
+            // survives, but merging both must keep one marker against the external Keep.
+            const auto a = f.PutL0({{1, 1, 0, false, 0, doNotKeep}}, 10);
+            const auto b = f.PutL0({{1, 1, 0, false, 0, doNotKeep}}, 11);
+            TTask task;
+            AssertAction(f.Select(task, 0, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT(a->StorageRatio.Get()->CanDeleteSst());
+            UNIT_ASSERT(b->StorageRatio.Get()->CanDeleteSst());
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
+
+            // Apply the empty rewrite and select again before the periodic ratio refresh.
+            task.CompactSsts.CompactionFinished({}, {}, {}, false);
+            RunInActorContext([&] {
+                using TUtil = THullOpUtil<TKeyLogoBlob, TMemRecLogoBlob>;
+                auto& slice = f.Hull.Ds->LogoBlobs->CurSlice;
+                slice = TUtil::BuildSlice(f.Hull.Ctx.GetVCtx(), TActivationContext::AsActorContext(),
+                    f.Hull.Ctx.GetLevelIndexSettings(), slice.Get(), task, false).NewSlice;
+            });
+            AssertAction(f.Select(task, 0, true), NHullComp::ActNothing);
+            const auto& survivor = f.Contains(deleted, 0, a) ? b : a;
+            UNIT_ASSERT_VALUES_EQUAL(survivor->StorageRatio.Get()->IndexItemsKeep, 1u);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0ReclaimsDisjointSstsWithoutSpace) {
+            TLevel0Hull f;
+            f.PutL0({{1, 1, 0, true}}, 10);
+            f.PutL0({{1, 2, 0, true}}, 11);
+            f.Drop(1);
+
+            TTask task;
+            AssertAction(f.Select(task, 0, true), NHullComp::ActCompactSsts);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
         }
     }
 

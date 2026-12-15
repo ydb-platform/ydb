@@ -28,14 +28,14 @@ TString AddExecStatsToTxPlan(const TString& txPlan, const NYql::NDqProto::TDqExe
 // differ from the configured optimizer after fallback. Callers supply plans
 // from one compiled query (the data-loading part for split CTAS); scripting
 // serializes each subquery separately before assembling the script plan.
-TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId = "");
+TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId = "", bool enableCompilerOptimizations = false);
 
 TString SerializeScriptPlan(const TVector<const TString>& queryPlans);
 
 // Shared runtime query statistics, published under the root Query node's Stats.
 NJson::TJsonValue BuildQueryStats(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId);
 
-TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValue& queryStats = {});
-TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId = "");
+TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValue& queryStats = {}, bool enableCompilerOptimizations = false);
+TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId = "", bool enableCompilerOptimizations = false);
 
 } // namespace NKikimr::NKqp

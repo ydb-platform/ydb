@@ -522,7 +522,7 @@ namespace NKikimr::NBlobDepot {
             const ui64 QueryId;
             mutable TString QueryIdString;
             const TMonotonic StartTime;
-            const TInstant Deadline;
+            TInstant Deadline;
             TMonotonic DeadlineMonotonic;
             std::multimap<TMonotonic, TQuery*>::iterator QueryWatchdogMapIter;
             NLog::EPriority WatchdogPriority = NLog::PRI_WARN;
@@ -549,6 +549,7 @@ namespace NKikimr::NBlobDepot {
             ui32 RacingGeneration = 0;
             ui64 GetQueryNumber() const { return QueryId; }
             TInstant GetDeadline() const { return Deadline; }
+            void LimitHotWriteCreditWait();
             ui64 HotWriteCreditNeeded = 0;
             bool HotWriteCreditFailOnSlowDown = false;
             virtual void OnHotWriteCredit() { Y_ABORT(); }

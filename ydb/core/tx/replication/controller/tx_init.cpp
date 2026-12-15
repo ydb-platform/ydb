@@ -201,7 +201,7 @@ class TController::TTxInit: public TTxBase {
                 break;
             case TReplication::ETargetKind::CdcTopic: {
                 NKikimrReplicationController::TCdcTarget cdc;
-                Y_ABORT_UNLESS(cdc.ParseFromString(rowset.GetValue<Schema::Targets::Cdc>()));
+                Y_ABORT_UNLESS(cdc.ParseFromString(rowset.GetValue<Schema::Targets::CdcState>()));
                 config = TTargetCdcTopic::MakeConfig(srcPath, dstPath, cdc);
                 break;
             }

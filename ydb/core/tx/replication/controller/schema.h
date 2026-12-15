@@ -105,7 +105,7 @@ struct TControllerSchema: NIceDb::Schema {
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
         // CDC phase, path IDs and saved creation request for recovery.
-        struct Cdc: Column<23, NScheme::NTypeIds::String> {};
+        struct CdcState: Column<23, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -131,7 +131,7 @@ struct TControllerSchema: NIceDb::Schema {
             IndexBuild,
             SrcIsImpl,
             HeldError,
-            Cdc
+            CdcState
         >;
     };
 

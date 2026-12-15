@@ -336,7 +336,20 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Result->Objects[req->ObjectIdx].Issue = TStringBuilder() << "Waiting for source index build: " << index;
             return MaybeDone();
         }
-        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
+        auto& table = Result->Objects[req->ObjectIdx];
+        table.Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
+        for (const auto& changefeed : description.GetChangefeedDescriptions()) {
+            table.Streams.emplace_back(changefeed.GetName());
+        }
+        // The rule the destination creator applies.
+        if (!AppData()->FeatureFlags.GetEnableAsyncIndexReplication()) {
+            for (const auto& index : description.GetIndexDescriptions()) {
+                if (index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+                    table.NotReplicatedIndexes.emplace_back(index.GetIndexName());
+                }
+            }
+            Sort(table.NotReplicatedIndexes);
+        }
         MaybeDone();
     }
 
@@ -424,6 +437,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
 
         auto& topic = Result->Objects[req->ObjectIdx];
         topic.PartitionCount = rootPartitions;
+        topic.Streams.clear();
+        for (const auto& consumer : description.GetConsumers()) {
+            topic.Streams.emplace_back(consumer.GetConsumerName());
+        }
         topic.Targets.clear();
         topic.Targets.emplace_back(TReplication::ETargetKind::Topic,
             std::make_shared<TTargetTopic::TTopicConfig>(req->SrcPath, req->DstPath));

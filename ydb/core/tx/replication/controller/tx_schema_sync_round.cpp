@@ -2,9 +2,11 @@
 #include "schema_sync.h"
 #include "util.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/protos/replication.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -252,35 +254,59 @@ private:
 
 
     // Every target made with a catalog has a row, so an unlinked one was made before it (rolling upgrade).
-    TReplication::ITarget* FindLegacyTarget(const TSchemaObject& row) const {
-        auto& state = Replication->GetSchemaSync();
-        for (auto* target : Replication->GetTargets()) {
-            if (target->GetKind() == row.Kind && target->GetSrcPath() == row.SrcPath && target->GetDstPath() == row.DstPath
-                && !state.FindByTargetId(target->GetId())
-                && target->GetDstState() != TReplication::EDstState::Removing
-                && target->GetStreamState() != TReplication::EStreamState::Removing
-                && target->GetStreamState() != TReplication::EStreamState::Removed)
-            {
-                return target;
+    std::optional<THashMap<TString, TVector<TReplication::ITarget*>>> LegacyTargets; // by canonical dst path
+
+    TVector<TReplication::ITarget*>& LegacyTargetsAt(const TString& dstPath) {
+        if (!LegacyTargets) {
+            LegacyTargets.emplace();
+            THashSet<ui64> linked;
+            for (const auto& [_, object] : Replication->GetSchemaSync().Objects) {
+                linked.insert(object.TargetId);
+            }
+            for (auto* target : Replication->GetTargets()) {
+                if ((target->GetKind() == TReplication::ETargetKind::Table || target->GetKind() == TReplication::ETargetKind::Topic)
+                    && !linked.contains(target->GetId())
+                    && target->GetDstState() != TReplication::EDstState::Removing
+                    && target->GetStreamState() != TReplication::EStreamState::Removing
+                    && target->GetStreamState() != TReplication::EStreamState::Removed)
+                {
+                    (*LegacyTargets)[CanonizePath(target->GetDstPath())].push_back(target);
+                }
             }
         }
-        return nullptr;
+        return (*LegacyTargets)[CanonizePath(dstPath)];
     }
 
-    // Its index targets follow it through the base table.
+    // True when the row must not join: adopted (index targets follow the base table) or destination used outside the catalog.
     bool TryAdopt(TSchemaObject& row, const TSeenObject& seen, const TActorContext& ctx) {
-        auto* target = FindLegacyTarget(row);
-        if (!target) {
+        auto& legacy = LegacyTargetsAt(row.DstPath);
+        if (legacy.empty() || IsDstPathHeld(row)) {
             return false;
         }
+        auto* target = legacy.size() == 1 ? legacy.front() : nullptr;
+        if (!target || target->GetKind() != row.Kind || CanonizePath(target->GetSrcPath()) != row.SrcPath) {
+            row.Issue = "Destination path is used by a target outside the catalog";
+            return true;
+        }
+        if (!seen.Targets) {
+            return true; // not described: wait for a round that does
+        }
+        legacy.clear();
+        // A stream missing from the source means an earlier incarnation: the unknown identity makes the next walk replace it.
+        const bool sameSource = target->GetStreamState() != TReplication::EStreamState::Ready
+            || IsIn(seen.Streams, target->GetStreamName());
         row.TargetId = target->GetId();
         ++DstHolders[row.DstPath];
-        row.SrcIdentity = seen.Identity;
+        row.SrcIdentity = sameSource ? seen.Identity : TString();
+        if (!sameSource) {
+            Replication->RequestSchemaRound();
+        }
         row.PartitionCount = seen.PartitionCount;
+        SetNotReplicatedIndexes(row, seen.NotReplicatedIndexes);
         row.State = ESchemaObjectState::Active;
         row.Issue.clear();
         YDB_LOG_NOTICE_CTX(ctx, "Legacy target adopted", {"rid", Replication->GetId()}, {"srcPath", row.SrcPath},
-            {"tid", row.TargetId});
+            {"tid", row.TargetId}, {"sameSource", sameSource});
         return true;
     }
 

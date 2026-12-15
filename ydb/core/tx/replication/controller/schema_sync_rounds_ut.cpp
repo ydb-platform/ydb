@@ -5,6 +5,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NReplication::NController {
 
 namespace {
@@ -55,6 +57,39 @@ void SetControllerSchemaSync(TSchemaSyncEnv& env, bool enabled) {
     ))", rid, escaped.c_str()));
 }
 
+
+// A controller without the catalog makes the targets: unmarked destinations, no catalog rows.
+TSchemaSyncEnv::TFeatureFlags LegacyFlags() {
+    auto flags = TSchemaSyncEnv::DefaultFlags();
+    flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+    flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+    flags.FeatureFlags.SetEnableAsyncIndexReplication(false);
+    return flags;
+}
+
+THashSet<ui64> TargetIds(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+    THashSet<ui64> ids;
+    for (const auto& target : desc.GetTargets()) {
+        ids.insert(target.GetId());
+    }
+    return ids;
+}
+
+bool DstExists(TSchemaSyncEnv& env, const TString& path) {
+    return env.Destination.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
+}
+
+bool HasOwnerMark(TSchemaSyncEnv& env, const TString& path) {
+    return env.Destination.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().HasOwnerPathId();
+}
+
+// The upgrade: the catalog starts on the next controller boot.
+void StartCatalog(TSchemaSyncEnv& env) {
+    SetControllerSchemaSync(env, true);
+    env.RebootController();
+    env.WaitRound();
+    env.WaitRound();
+}
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
@@ -256,34 +291,24 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
     // A controller without the catalog made the targets (rolling upgrade): unmarked destinations, no catalog rows.
     Y_UNIT_TEST(LegacyTargetsAreAdopted) {
-        auto flags = TSchemaSyncEnv::DefaultFlags();
-        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
-        TSchemaSyncEnv env(false, flags, {
-            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));",
+        TSchemaSyncEnv env(false, LegacyFlags(), {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key),"
+            " INDEX by_value GLOBAL SYNC ON (value), INDEX by_async GLOBAL ASYNC ON (value));",
         });
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "legacy replication");
-        THashSet<ui64> legacy;
-        const auto before = env.Describe();
-        for (const auto& target : before.GetTargets()) {
-            legacy.insert(target.GetId());
-        }
+        const auto legacy = TargetIds(env.Describe());
         UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 2);
+        UNIT_ASSERT(!HasOwnerMark(env, "/Root/dst/t1"));
 
-        SetControllerSchemaSync(env, true);
-        env.RebootController();
-        env.WaitRound();
-        env.WaitRound();
+        StartCatalog(env);
 
         auto desc = env.Describe();
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
-        THashSet<ui64> targets;
-        for (const auto& target : desc.GetTargets()) {
-            targets.insert(target.GetId());
-        }
-        UNIT_ASSERT_C(targets == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), desc.ShortDebugString());
 
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
         env.WaitFor([&] {
@@ -294,9 +319,66 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         env.WaitFor([&] {
             desc = env.Describe();
             return desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0
-                && env.Destination.GetDescription("/Root/dst/t1").GetSchemeStatus() == NKikimrScheme::StatusPathDoesNotExist;
+                && !DstExists(env, "/Root/dst/t1");
         }, "adopted targets follow the source drop");
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+    }
+
+    // The legacy discoverer joins child names to the configured root as is: /Root/src//t1.
+    Y_UNIT_TEST(LegacyTargetUnderSlashedRootIsAdopted) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1}, "/Root/src/");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetTargets(0).GetSrcPath(), "/Root/src//t1", desc.ShortDebugString());
+        const auto legacy = TargetIds(desc);
+
+        StartCatalog(env);
+
+        desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+    }
+
+    // The source was re-created while the old controller ran: the legacy target's changefeed is gone.
+    Y_UNIT_TEST(LegacyTargetOfRecreatedSourceIsReplaced) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+
+        // Paused: the old controller does not fail on the dropped stream.
+        NKikimrSchemeOp::TReplicationDescription state;
+        state.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(state), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Exec(env.Source, CreateT1);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "new"u);)");
+
+        // Resumed in the controller's tables: an ALTER would restore the SchemeShard config without schema sync.
+        const auto rid = env.GetReplicationId();
+        env.LocalQuery(Sprintf(R"((
+            (let r '('('Id (Uint64 '%lu))))
+            (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'Replications r '('('State (Uint8 '%u)) '('DesiredState (Uint8 '%u))))
+                (UpdateRow 'Targets t '('('DstState (Uint8 '%u))))))
+        ))", rid, rid, *legacy.begin(), static_cast<ui32>(TReplication::EState::Ready),
+            static_cast<ui32>(TReplication::EState::Ready), static_cast<ui32>(TReplication::EDstState::Alter)));
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.TargetsSize() == 1 && !legacy.contains(desc.GetTargets(0).GetId())
+                && env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["new"]]])";
+        }, "the destination replaced from the new source");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(HasOwnerMark(env, "/Root/dst/t1"));
     }
 }
 

@@ -453,9 +453,10 @@ bool TActiveTransaction::BuildSnapshotTx()
         return false;
     }
 
-    size_t count = (
-        SnapshotTx->HasCreateVolatileSnapshot() +
-        SnapshotTx->HasDropVolatileSnapshot());
+    size_t count = 0;
+    count += SnapshotTx->HasChecksumCheckpoint();
+    count += SnapshotTx->HasCreateVolatileSnapshot();
+    count += SnapshotTx->HasDropVolatileSnapshot();
     if (count != 1) {
         return false;
     }

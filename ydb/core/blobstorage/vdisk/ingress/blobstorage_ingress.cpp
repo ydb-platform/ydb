@@ -522,7 +522,7 @@ namespace NKikimr {
 
         auto& topology = *cache->Topology;
         auto synced = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&topology, Data & cache->BarrierIngressValueMask);
-        return topology.GetQuorumChecker().CheckQuorumForGroup(synced);
+        return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(synced);
     }
 
     TString TBarrierIngress::ToString(const TIngressCache *cache) const {

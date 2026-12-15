@@ -9,9 +9,12 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 
 #include <util/generic/maybe.h>
+#include <util/generic/strbuf.h>
 #include <util/string/builder.h>
 
 namespace NYdb::NDump {
+
+bool HasParentPathComponent(TStringBuf path);
 
 inline void AddPath(NYdb::NIssue::TIssues& issues, const TString& path) {
     issues.AddIssue(NYdb::NIssue::TIssue(TStringBuilder() << "path: " << path)

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import pty
+import pexpect
 import re
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -242,12 +243,6 @@ class TestImpex(BaseCliTestWithDatabase):
         with (self.tmp_path / "tempinput0.{}".format(ftype)).open("r") as f:
             self.execute_ydb_cli_command(args, stdin=f)
 
-    def run_import_parquet(self, data):
-        path = self.tmp_path / "tempinput.parquet"
-        with path.open("w"):
-            pq.write_table(data, str(path), version="2.4")
-        self.execute_ydb_cli_command(["import", "file", "parquet", "-p", self.table_path, "-i", str(path), "--threads", "2"])
-
     def run_export(self, format):
         if format == "json":
             format = "json-unicode"
@@ -362,11 +357,22 @@ class TestImpex(BaseCliTestWithDatabase):
         self.run_import_multiple_files(ftype, FILES_COUNT, additional_args)
         return self.validate_gen_data()
 
-    @pytest.mark.skip("test is failing right now")
-    def test_format_parquet(self, tmp_path, request, table_type):
+    def test_parquet_import_in_terminal(self, tmp_path, request, table_type):
         self.init_test(tmp_path, table_type, request.node.name)
-        self.run_import_parquet(DATA_PARQUET)
-        return self.run_export("csv")
+        path = tmp_path / "orders.parquet"
+        pq.write_table(DATA_PARQUET, str(path), version="2.0")
+        args = ["-e", self.grpc_endpoint(), "-d", self.root_dir,
+                "import", "file", "parquet", "-p", self.table_path, str(path)]
+        with pexpect.spawn(ydb_bin(), args, encoding="utf-8", dimensions=(24, 120), timeout=60) as cli:
+            cli.expect_exact("100%")
+            cli.expect_exact("completed")
+            cli.expect(pexpect.EOF)
+        assert cli.exitstatus == 0
+
+        query = f"SELECT key, id, value FROM `{self.table_path}` ORDER BY key"
+        result = self.execute_ydb_cli_command(["sql", "-s", query, "--format", "json-unicode-array"])
+        rows = [(int(row["key"]), int(row["id"]), row["value"]) for row in json.loads(result.stdout)]
+        assert rows == list(zip(*(column.to_pylist() for column in ARRAYS)))
 
     @pytest.mark.parametrize("arrow_type,ydb_type,value", [
         (pa.large_string(), "Utf8", "abc"),

@@ -46,7 +46,10 @@ namespace NKikimr::NStorage {
         bool Detached = false;
         bool AdvancesConflictingGeneration = false;
         EPropositionMode PropositionMode = EPropositionMode::Normal;
+        bool CommitQuorumConfirmed = false;
         bool BridgeFailover = false;
+        std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs
+        std::function<void()> OnLeasesRetired; // restarts the proposition then
 
     public: // Error handling
         struct TExError : yexception {
@@ -95,6 +98,11 @@ namespace NKikimr::NStorage {
         // Query execution logic
 
         void ExecuteQuery();
+        bool NeedsConfigPrepare() const;
+        void PrepareConfigBallot(bool retryHigher = true);
+        void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
+        void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
+        bool AdoptVotingBase(const TProcessCollectConfigsResult& result);
         void IssueScatterTask(TEvScatter&& task, TGatherCallback callback, TMonotonic gatherDeadline = TMonotonic::Max());
         void Handle(TEvNodeConfigGather::TPtr ev);
 
@@ -219,7 +227,7 @@ namespace NKikimr::NStorage {
         void FinishConfigChange();
         void CollectCommittedConfig();
         void TryEnableDistconf();
-        void YieldIfValidatingReplace() const;
+        void HandleFailoverQueued() const;
         void ConnectToController();
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev);
         void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev);
@@ -291,6 +299,9 @@ namespace NKikimr::NStorage {
         void StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
                                   const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap);
         void Handle(TEvPrivate::TEvConfigProposed::TPtr ev);
+        TMonotonic RetirePileLeases(const NKikimrBlobStorage::TStorageConfig& proposed);
+        void WaitOutPileLeases(TMonotonic until, std::function<void()> callback);
+        void HandleLeasesRetired();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Query termination and result delivery

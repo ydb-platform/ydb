@@ -52,6 +52,7 @@ YTEST_FIELDS_BASE = (
     df.TestIosDeviceType.value,
     df.TestIosRuntimeType.value,
     df.TestRecipes.value,
+    df.TestRequiredGlobalResources.value,
     df.TestPersistentRecipes.value,
 )
 
@@ -85,6 +86,7 @@ PY_EXEC_FIELDS_BASE = (
     df.TestFiles.test_srcs,
     df.TestPartition.value,
     df.TestRecipes.value,
+    df.TestRequiredGlobalResources.value,
     df.TestPersistentRecipes.value,
     df.TestTimeout.from_unit_with_default,
     df.UseArcadiaPython.value,
@@ -96,6 +98,7 @@ CHECK_FIELDS_BASE = (
     df.ScriptRelPath.first_flat,
     df.TestEnv.value,
     df.TestName.first_flat,
+    df.TestRequiredGlobalResources.value,
     df.UseArcadiaPython.value,
 )
 
@@ -111,6 +114,7 @@ LINTER_FIELDS_BASE = (
     df.LintFileProcessingTime.from_macro_args,
     df.CustomDependencies.depends_with_linter,
     df.LintGlobalResources.value,
+    df.TestRequiredGlobalResources.from_linter,
 )
 
 tidy_config_map = None
@@ -432,7 +436,11 @@ def dump_test(unit, kw):
     valid_kw.setdefault(df.BuildFolderPath.KEY, _common.get_norm_unit_path(unit))
     string_handler = StringIO()
     for k, v in valid_kw.items():
-        print(k + ': ' + (v if isinstance(v, str) else str(v, encoding='utf-8')), file=string_handler)
+        value = v if isinstance(v, str) else str(v, encoding='utf-8')
+        if '\n' in value:
+            ymake.report_configure_error(f'Test metadata field [[alt1]]{k}[[rst]] must be a single line')
+            return None
+        print(k + ': ' + value, file=string_handler)
     print(BLOCK_SEPARATOR, file=string_handler)
     data = string_handler.getvalue()
     string_handler.close()
@@ -941,6 +949,7 @@ def ADD_PYTEST_BIN(fields: typing.Any, unit: ymake.Unit, *args: str):
         df.TestJar.value,
         df.DockerImage.value,
         df.ParallelTestsInSingleNode.value,
+        df.TestRequiredGlobalResources.value,
     )
 )
 def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
@@ -981,6 +990,7 @@ def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
         df.ModuleType.value,
         df.ModuleLang.value,
         df.Classpath.value,
+        df.TestRequiredGlobalResources.value,
     )
 )
 def JAVA_TEST_DEPS(fields: typing.Any, unit: ymake.Unit, *args: str):

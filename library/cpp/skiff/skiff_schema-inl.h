@@ -67,6 +67,13 @@ const TSkiffSchemaList& TComplexSchema<WireType>::GetChildren() const
     return Elements_;
 }
 
+// Clones only this schema: the children are shared.
+template <EWireType WireType>
+TSkiffSchemaPtr TComplexSchema<WireType>::Clone() const
+{
+    return std::make_shared<TComplexSchema<WireType>>(*this);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NSkiff

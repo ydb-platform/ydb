@@ -5,6 +5,7 @@
 #include <library/cpp/string_utils/url/url.h>
 #include <ydb/core/base/path.h>
 #include <ydb/library/http/rfc7239_forwarded.h>
+#include <ydb/services/sqs_topic/queue_url/utils.h>
 
 #include <util/generic/maybe.h>
 #include <util/string/ascii.h>
@@ -214,8 +215,56 @@ TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext) {
     return MakeSqsRequestEndpoint(request.Host, request.Headers, tlsSecure);
 }
 
+namespace {
+
+struct TQueueRequestTarget {
+    TString Path;
+    TString Database;
+};
+
+TMaybe<TQueueRequestTarget> AcceptQueuePath(TString path) {
+    auto parsed = NSqsTopic::ParseQueueUrlPath(path);
+    if (!parsed.has_value() || !parsed->Database.StartsWith('/')) {
+        return {};
+    }
+    return TQueueRequestTarget{std::move(path), std::move(parsed->Database)};
+}
+
+// Raw path first, so a literal percent in a field (consumer "c%31") keeps its length.
+// The SDK transport only rewrites "//" to "/%2F"; that is the other form we accept.
+TMaybe<TQueueRequestTarget> TryParseQueueRequestTarget(TStringBuf url) {
+    const TString raw{url.Before('?')};
+    if (auto parsed = AcceptQueuePath(raw)) {
+        return parsed;
+    }
+    TString restored = NSqsTopic::UndoJavaSdkDoubleSlash(raw);
+    if (restored == raw) {
+        return {};
+    }
+    return AcceptQueuePath(std::move(restored));
+}
+
+} // namespace
+
+TString QueueUrlPathFromRequestTarget(TStringBuf url) {
+    if (auto target = TryParseQueueRequestTarget(url)) {
+        return target->Path;
+    }
+    return {};
+}
+
+TString ParseDatabasePathFromRequestUrl(TStringBuf url, bool interpretQueueTarget) {
+    const TStringBuf rawPath = url.Before('?');
+    if (interpretQueueTarget) {
+        if (auto target = TryParseQueueRequestTarget(url)) {
+            return target->Database;
+        }
+    }
+    return CanonizePath(TString{rawPath});
+}
+
 TString ParseDatabasePathFromRequestUrl(TStringBuf url) {
-    return CanonizePath(TString{url.Before('?')});
+    return ParseDatabasePathFromRequestUrl(url, true);
 }
 
 } // namespace NKikimr::NHttpProxy

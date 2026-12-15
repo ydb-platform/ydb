@@ -124,8 +124,17 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
         auto index = MakeIntrusive<TIndex>(context.GetLevelIndexSettings(),
             std::make_shared<TRopeArena>(&TRopeArenaBackend::Allocate));
         index->LoadCompleted();
-        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        const NMonGroup::TCounterGroups counters{
+            MakeIntrusive<NMonitoring::TDynamicCounters>(),
+            MakeIntrusive<NMonitoring::TDynamicCounters>(),
+        };
         NMonGroup::TLsmAllLevelsStat stat(counters);
+        UNIT_ASSERT(stat.Group.Regular->FindSubgroup("level", "0"));
+        UNIT_ASSERT(stat.Group.Regular->FindSubgroup("level", "sorted"));
+        UNIT_ASSERT(!stat.Group.Regular->FindSubgroup("level", "1"));
+        UNIT_ASSERT(stat.Group.Extended->FindSubgroup("level", "1"));
+        UNIT_ASSERT(!stat.Group.Extended->FindSubgroup("level", "0"));
+        UNIT_ASSERT(!stat.Group.Extended->FindSubgroup("level", "sorted"));
 
         auto checkSorted = [&](const NMonGroup::TLsmLevelStats& expected) {
             UNIT_ASSERT_VALUES_EQUAL(stat.SortedLevels.SstNum().Val(), expected.SstNum);
@@ -184,7 +193,7 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
         index->UpdateLevelStat(stat);
         checkSorted({3, 90, 18, 27, 180, 270});
         UNIT_ASSERT_VALUES_EQUAL(index->GetAllLevelsDataInplaced(), 200);
-        UNIT_ASSERT(!stat.Group->FindSubgroup("level", ToString(MaxCounterLevels)));
+        UNIT_ASSERT(!stat.Group.Extended->FindSubgroup("level", ToString(MaxCounterLevels)));
 
         sorted.clear();
         index->UpdateLevelStat(stat);

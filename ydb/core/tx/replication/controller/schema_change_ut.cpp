@@ -1,5 +1,5 @@
-#include "controller_impl.h"
 #include "controller.h"
+#include "controller_impl.h"
 #include "dst_alterer.h"
 #include "dst_creator.h"
 #include "dst_schema_changer.h"
@@ -9,35 +9,37 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
-#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/replication/service/service.h>
-#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
-#include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
+
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
-#include <library/cpp/testing/unittest/registar.h>
 
+#include <library/cpp/testing/unittest/registar.h>
+#include <util/datetime/base.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
-#include <util/string/join.h>
 #include <util/string/printf.h>
-#include <util/datetime/base.h>
 
 #include <atomic>
 #include <functional>
 #include <memory>
 
 namespace NKikimr::NReplication::NController {
+
+using namespace NTestHelpers;
 
 namespace {
 
@@ -108,43 +110,6 @@ NKikimrReplication::TSchemaChange MakeFamilySchemaChange(const TString& media) {
     archive->SetCompression(TFamily::COMPRESSION_LZ4);
     archive->SetCacheMode(TFamily::CACHE_MODE_REGULAR);
     return schema;
-}
-
-TEvService::TEvSchemaChangeReport* MakeSchemaChangeReport(
-        const TWorkerId& id, const NKikimrReplication::TSchemaChange& schema,
-        bool applied = false, bool completed = false)
-{
-    auto* event = new TEvService::TEvSchemaChangeReport();
-    id.Serialize(*event->Record.MutableWorker());
-    event->Record.MutableSchema()->CopyFrom(schema);
-    event->Record.SetApplied(applied);
-    event->Record.SetCompleted(completed);
-    return event;
-}
-
-bool WaitFor(const std::function<bool()>& predicate, ui32 attempts = 50,
-    TDuration delay = TDuration::MilliSeconds(100))
-{
-    for (ui32 attempt = 0; attempt < attempts; ++attempt) {
-        if (predicate()) {
-            return true;
-        }
-
-        Sleep(delay);
-    }
-
-    return false;
-}
-
-using TTestEnv = NTestHelpers::TEnv<>;
-
-void CompleteSchemaChange(TTestEnv& env, ui64 controllerId, const TWorkerId& worker,
-        const NKikimrReplication::TSchemaChange& schema)
-{
-    env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema, true));
-    env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-    env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema, false, true));
-    env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
 }
 
 // TTestEnv uses real actor threads, so runtime observers cannot reliably
@@ -441,30 +406,6 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
-class TWorkerStartCounter: public TDecorator {
-public:
-    TWorkerStartCounter(THolder<IActor> actor, TActorId notify, std::shared_ptr<std::atomic<ui32>> starts)
-        : TDecorator(std::move(actor))
-        , Notify(notify)
-        , Starts(std::move(starts))
-    {}
-
-    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
-        if (ev->GetTypeRewrite() == TEvService::TEvRunWorker::EventType) {
-            ++*Starts;
-        } else if (ev->GetTypeRewrite() == TEvService::TEvHandshake::EventType) {
-            auto copy = MakeHolder<TEvService::TEvHandshake>();
-            copy->Record.CopyFrom(ev->Get<TEvService::TEvHandshake>()->Record);
-            ctx.Send(Notify, copy.Release());
-        }
-        return true;
-    }
-
-private:
-    const TActorId Notify;
-    const std::shared_ptr<std::atomic<ui32>> Starts;
-};
-
 class TRegisterGateInstaller : public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
 public:
     explicit TRegisterGateInstaller(THolder<IActor> installer)
@@ -527,25 +468,6 @@ void InstallRunWorkerBlocker(TTestEnv& env, ui64 controllerId, const THashSet<TW
         });
 }
 
-struct TReplicationTestInfo {
-    ui64 ControllerId = 0;
-    TPathId PathId;
-    NKikimrReplication::TReplicationConfig Config;
-    ui32 Generation = 0;
-};
-
-void CreateSourceTable(TTestEnv& env, const TString& name) {
-    env.CreateTable("/Root", *NTestHelpers::MakeTableDescription(NTestHelpers::TTestTableDescription{
-        .Name = name,
-        .KeyColumns = {"key"},
-        .Columns = {
-            {.Name = "key", .Type = "Uint32"},
-            {.Name = "value", .Type = "Utf8"},
-        },
-        .ReplicationConfig = Nothing(),
-    }));
-}
-
 void AssertDestinationMode(
         TTestEnv& env,
         const TString& path,
@@ -553,23 +475,6 @@ void AssertDestinationMode(
 {
     const auto actual = env.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().GetMode();
     UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, "Destination replication mode differs: " << path);
-}
-
-NYdb::NTable::TTableClient CreateTableClient(TTestEnv& env) {
-    auto settings = NYdb::NTable::TClientSettings()
-        .DiscoveryEndpoint(env.GetEndpoint())
-        .Database(env.GetDatabase());
-    return NYdb::NTable::TTableClient(env.GetDriver(), settings);
-}
-
-NKikimrMiniKQL::TResult ReadControllerQuery(
-        TTestActorRuntime& runtime,
-        ui64 controllerId,
-        const TString& query)
-{
-    NKikimrMiniKQL::TResult result;
-    UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, controllerId, query, result), NKikimrProto::OK);
-    return result;
 }
 
 ui32 ReadPersistedStreamState(TTestActorRuntime& runtime, ui64 controllerId, const TWorkerId& worker) {
@@ -599,106 +504,6 @@ TReplication::EDstState ReadPersistedDstState(
     const auto result = ReadControllerQuery(runtime, controllerId, query);
     const auto& row = result.GetValue().GetStruct(0).GetOptional().GetOptional();
     return static_cast<TReplication::EDstState>(row.GetStruct(0).GetOptional().GetUint32());
-}
-
-NYdb::NTable::TSession CreateTableSession(TTestEnv& env, NYdb::NTable::TTableClient& client) {
-    std::optional<NYdb::NTable::TSession> session;
-    const auto status = env.RunCall([&] {
-        return client.RetryOperationSync([&](NYdb::NTable::TTableClient& tableClient) {
-            auto result = tableClient.CreateSession().GetValueSync();
-            if (!result.IsSuccess()) {
-                return result;
-            }
-
-            session = result.GetSession();
-            return result;
-        });
-    });
-    UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
-    return *session;
-}
-
-TReplicationTestInfo StartReplication(
-        TTestEnv& env,
-        int targetCount = 1,
-        const TString& token = "root@builtin",
-        bool globalConsistency = false, bool withIndex = false,
-        NKikimrSchemeOp::EIndexType indexType = NKikimrSchemeOp::EIndexTypeGlobal, bool mockService = true,
-        TMaybe<bool> initialScan = Nothing(),
-        std::shared_ptr<std::atomic<ui32>> workerStarts = {})
-{
-    NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
-        .DiscoveryEndpoint(env.GetEndpoint())
-        .Database(env.GetDatabase()));
-    auto session = env.RunCall([&] {
-        auto result = client.CreateSession().GetValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
-        return result.GetSession();
-    });
-    for (int i = 1; i <= targetCount; ++i) {
-        if (withIndex) {
-            const auto status = env.RunCall([&] {
-                return session.ExecuteSchemeQuery(Sprintf(R"(
-                    CREATE TABLE `/Root/table%i` (
-                        key Uint32, value Utf8, PRIMARY KEY (key),
-                        INDEX by_value GLOBAL %s ON (value)
-                    );
-                )", i, indexType == NKikimrSchemeOp::EIndexTypeGlobalAsync ? "ASYNC" : "SYNC")).GetValueSync();
-            });
-            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
-        } else {
-            CreateSourceTable(env, Sprintf("table%i", i));
-        }
-    }
-
-    THolder<IActor> serviceActor(mockService
-        ? NTestHelpers::CreateReplicationMockService(env.GetSender())
-        : CreateReplicationService());
-    if (workerStarts) {
-        serviceActor.Reset(new TWorkerStartCounter(std::move(serviceActor), env.GetSender(), workerStarts));
-    }
-    const auto service = env.GetRuntime().Register(serviceActor.Release());
-    env.GetRuntime().RegisterService(MakeReplicationServiceId(env.GetRuntime().GetNodeId(0)), service);
-
-    TVector<TString> targets(::Reserve(targetCount));
-    for (int i = 1; i <= targetCount; ++i) {
-        targets.push_back(Sprintf("`/Root/table%i` AS `/Root/replica%i`", i, i));
-    }
-
-    TVector<TString> params = {Sprintf(R"(CONNECTION_STRING = "grpc://%s/?database=/Root")", env.GetEndpoint().c_str())};
-    if (token) {
-        params.push_back(Sprintf(R"(TOKEN = "%s")", token.c_str()));
-    }
-    if (globalConsistency) {
-        params.push_back(R"(CONSISTENCY_LEVEL = "GLOBAL")");
-        params.push_back(R"(COMMIT_INTERVAL = Interval("PT10S"))");
-    }
-    if (initialScan) {
-        params.push_back(TStringBuilder() << "INITIAL_SCAN = " << (*initialScan ? "TRUE" : "FALSE"));
-    }
-
-    const auto status = env.RunCall([&] {
-        return session.ExecuteSchemeQuery(Sprintf(R"(
-            CREATE ASYNC REPLICATION `replication` FOR %s WITH (%s);
-        )", JoinSeq(", ", targets).c_str(), JoinSeq(", ", params).c_str())).GetValueSync();
-    });
-    UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), NYdb::EStatus::SUCCESS, status.GetIssues().ToString());
-
-    const auto desc = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();
-    TReplicationTestInfo info;
-    info.ControllerId = desc.GetControllerId();
-    info.PathId = env.GetPathId("/Root/replication");
-    info.Config.CopyFrom(desc.GetConfig());
-
-    if (mockService || workerStarts) {
-        const auto handshake = env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
-        info.Generation = handshake->Get()->Record.GetController().GetGeneration();
-        if (mockService) {
-            env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
-        }
-    }
-
-    return info;
 }
 
 void SendHeartbeat(TTestEnv& env, ui64 controllerId, const TWorkerId& worker, const TRowVersion& version) {
@@ -751,15 +556,6 @@ THashSet<TWorkerId> GrabReleasedWorkers(TTestEnv& env, ui32 count) {
     return released;
 }
 
-void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers) {
-    auto status = MakeHolder<TEvService::TEvStatus>();
-    for (const auto& id : workers) {
-        id.Serialize(*status->Record.AddWorkers());
-    }
-
-    env.SendAsync(controllerId, status.Release());
-}
-
 std::pair<TWorkerId, TWorkerId> AttachBaseAndIndexWorkers(TTestEnv& env, const TReplicationTestInfo& info) {
     auto& runtime = env.GetRuntime();
     const auto first = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
@@ -769,21 +565,6 @@ std::pair<TWorkerId, TWorkerId> AttachBaseAndIndexWorkers(TTestEnv& env, const T
     const auto index = TWorkerId::Parse((firstIsIndex ? first : second)->Get()->Record.GetWorker());
     AttachWorkers(env, info.ControllerId, {base, index});
     return {base, index};
-}
-
-void WaitForAppliedSchemaBarrier(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
-    constexpr ui32 AppliedPhase = 3;
-    const bool applied = WaitFor([&] {
-        NKikimrMiniKQL::TResult result;
-        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
-            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
-            (return (AsList (SetResult 'Barrier (SelectRow 'Targets key '('SchemaBarrierPhase)))))
-        ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
-        const auto phase = result.GetValue().GetStruct(0).GetOptional().GetOptional()
-            .GetStruct(0).GetOptional().GetUint32();
-        return phase == AppliedPhase;
-    }, 100, TDuration::MilliSeconds(20));
-    UNIT_ASSERT_C(applied, "Schema barrier did not reach Applied");
 }
 
 NKikimrReplication::TIndexBuildState ReadIndexBuild(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
@@ -886,22 +667,6 @@ struct TIndexBuildTestEnv: public TTestEnv {
         return Send<TEvService::TEvTxIdResult>(Info.ControllerId, std::move(event));
     }
 };
-
-TWorkerId RegisterSecondWorkerAndCompleteSet(TTestEnv& env, ui64 controllerId, const TWorkerId& first) {
-    const TWorkerId second(first.ReplicationId(), first.TargetId(), first.WorkerId() + 1);
-    auto run = MakeHolder<TEvService::TEvRunWorker>();
-    second.Serialize(*run->Record.MutableWorker());
-    env.SendAsync(controllerId, run.Release());
-    env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
-    AttachWorkers(env, controllerId, {first, second});
-    return second;
-}
-
-TEvController::TEvDescribeReplicationResult::TPtr DescribeReplication(TTestEnv& env, const TReplicationTestInfo& info) {
-    auto request = MakeHolder<TEvController::TEvDescribeReplication>();
-    info.PathId.ToProto(request->Record.MutablePathId());
-    return env.Send<TEvController::TEvDescribeReplicationResult>(info.ControllerId, std::move(request));
-}
 
 THolder<TEvController::TEvAlterReplication> MakeAlterReplicationRequest(
         const TReplicationTestInfo& info, ui64 txId, bool sourceUnavailable = false)
@@ -1054,12 +819,6 @@ std::pair<TWorkerId, TWorkerId> AttachWorkersOfTwoTargets(TTestEnv& env, const T
     env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
     DescribeReplication(env, info);
     return {first, second};
-}
-
-ui32 RestartController(TTestEnv& env, ui64 controllerId) {
-    env.SendAsync(controllerId, new TEvents::TEvPoisonPill());
-    const auto handshake = env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
-    return handshake->Get()->Record.GetController().GetGeneration();
 }
 
 struct TSchemaAltererTestEnv {
@@ -1777,7 +1536,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
 
     class TCredentialResultGate {
         TTestEnv& Env;
-        bool Capture = true;
+        TActorId Delivering;
         TTestActorRuntime::TEventObserverHolder Observer;
 
         bool CompleteSecretLookup(IEventHandle::TPtr& ev) {
@@ -1829,7 +1588,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                 if (CompleteSecretLookup(ev) || CompleteResourceIdLookup(ev)) {
                     return;
                 }
-                if (!Capture || !ev->HasEvent()) {
+                if (ev->Sender == Delivering || !ev->HasEvent()) {
                     return;
                 }
 
@@ -1860,7 +1619,9 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                     ? new TEvPrivate::TEvResolveResourceIdResult(1, value)
                     : new TEvPrivate::TEvResolveResourceIdResult(1, false, "late resource id failure"));
             }
-            Capture = false;
+            // A secret reply can start resource discovery before DescribeReplication
+            // returns. Let only the injected resolver's reply through.
+            Delivering = original->Sender;
             auto& runtime = Env.GetRuntime();
             runtime.Send(new IEventHandle(
                 ResolveTablet(runtime, info.ControllerId),
@@ -1869,7 +1630,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                 0,
                 original->Cookie));
             auto description = DescribeReplication(Env, info);
-            Capture = true;
+            Delivering = {};
             return description;
         }
     };
@@ -1883,6 +1644,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         auto request = MakeAlterReplicationRequest(info, txId);
         auto& params = *request->Record.MutableConfig()->MutableSrcConnectionParams();
         if (resourceId) {
+            params.MutableIamCredentials()->SetServiceAccountId(name);
             params.MutableIamCredentials()->MutableInitialToken()->SetToken(name);
         } else {
             params.MutableOAuthToken()->ClearToken();
@@ -1898,6 +1660,78 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
     {
         const auto result = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(request));
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+    }
+
+    Y_UNIT_TEST_TWIN(AlterOAuthToIamResetsProxy, Deferred) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto schema = MakeSchemaChange();
+        if constexpr (Deferred) {
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+            runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema, true));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())->Get()->Record.GetApplied());
+        }
+        RequestPause(env, info, 140);
+        if constexpr (!Deferred) {
+            runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+            SendWorkerStopped(env, info.ControllerId, worker);
+            WaitForPaused(env, info);
+        }
+
+        // Identify the actual OAuth proxy via a source stats request.
+        TActorId proxy;
+        bool stopped = false;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() == TEvYdbProxy::EvDescribeTableRequest
+                && runtime.FindActor(ev->Sender)->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER)
+            {
+                proxy = ev->GetRecipientRewrite();
+            }
+            if (ev->GetTypeRewrite() == TEvents::TEvPoison::EventType && ev->GetRecipientRewrite() == proxy) {
+                stopped = true;
+            }
+        });
+        NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
+        UNIT_ASSERT(proxy);
+        TCredentialResultGate credentials(env);
+        auto update = MakeAlterReplicationRequest(info, 141);
+        auto& iam = *update->Record.MutableConfig()->MutableSrcConnectionParams()->MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+        Alter(env, info, std::move(update));
+        const auto description = DescribeReplication(env, info);
+        const auto& params = description->Get()->Record.GetConnectionParams();
+        UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetServiceAccountId(), "account");
+        UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetInitialToken().GetTokenSecretName(), "/Root/initial");
+        if constexpr (Deferred) {
+            UNIT_ASSERT(!stopped);
+            UNIT_ASSERT(credentials.Pending.empty());
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema, false, true));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())->Get()->Record.GetCompleted());
+        }
+        credentials.Wait(1);
+        UNIT_ASSERT(stopped);
+        UNIT_ASSERT(dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(credentials.Pending[0]->GetBase()));
+        const auto resolved = credentials.Deliver(info, 0, true);
+        UNIT_ASSERT(!resolved->Get()->Record.GetConnectionParams().GetIamCredentials().GetInitialToken().HasToken());
+        credentials.Wait(2);
+        UNIT_ASSERT(dynamic_cast<TEvPrivate::TEvResolveResourceIdResult*>(credentials.Pending[1]->GetBase()));
+    }
+
+    TString ExpectedDescription(const NKikimrReplication::TReplicationConfig& config) {
+        auto params = config.GetSrcConnectionParams();
+        if (params.HasIamCredentials()) {
+            params.MutableIamCredentials()->MutableInitialToken()->ClearToken();
+        }
+        if (params.HasStaticCredentials()) {
+            params.MutableStaticCredentials()->ClearPassword();
+        }
+        return params.SerializeAsString();
     }
 
     Y_UNIT_TEST_TWIN(LateResultsDuringAndAfterDone, ResourceId) {
@@ -1929,7 +1763,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                 UNIT_ASSERT_VALUES_EQUAL(description->Get()->Record.GetState().HasDone(), done);
                 UNIT_ASSERT_VALUES_EQUAL(
                     description->Get()->Record.GetConnectionParams().SerializeAsString(),
-                    config.GetSrcConnectionParams().SerializeAsString());
+                    ExpectedDescription(config));
             }
         };
         check(false);
@@ -1951,19 +1785,48 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         const auto config = replacement->Record.GetConfig();
         Alter(env, info, std::move(replacement));
         credentials.Wait(2);
+        auto& runtime = env.GetRuntime();
+        const TString replacementValue = ResourceId ? "replacement-cloud" : "root@builtin";
+        bool statsRequested = false;
+        auto statsObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>([&](const auto& ev) {
+            if (runtime.FindActor(ev->Sender)->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER) {
+                statsRequested = true;
+            }
+        });
+        bool described = false;
+        auto sourceObserver = runtime.AddObserver<NGRpcService::TEvProxyRuntimeEvent>([&](const auto& ev) {
+            if (ev->Get()->GetRpcMethodName().EndsWith("/DescribeTable")) {
+                UNIT_ASSERT(ev->Get()->GetYdbToken() == replacementValue);
+                described = true;
+            }
+        });
         for (const bool success : {false, true}) {
-            const auto description = credentials.Deliver(info, 0, success);
+            const auto description = credentials.Deliver(info, 0, success, "stale@builtin");
             UNIT_ASSERT(!description->Get()->Record.GetState().HasError());
             UNIT_ASSERT_VALUES_EQUAL(
                 description->Get()->Record.GetConnectionParams().SerializeAsString(),
-                config.GetSrcConnectionParams().SerializeAsString());
+                ExpectedDescription(config));
         }
-        const auto resolved = credentials.Deliver(info, 1, true);
+        if constexpr (!ResourceId) {
+            NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
+            UNIT_ASSERT(!statsRequested);
+            UNIT_ASSERT(!described);
+        }
+        const auto resolved = credentials.Deliver(info, 1, true, replacementValue);
         UNIT_ASSERT(!resolved->Get()->Record.GetState().HasError());
         if constexpr (ResourceId) {
-            UNIT_ASSERT_VALUES_EQUAL(resolved->Get()->Record.GetConnectionParams().GetIamCredentials().GetResourceId(), "root@builtin");
+            UNIT_ASSERT_VALUES_EQUAL(resolved->Get()->Record.GetConnectionParams().GetIamCredentials().GetResourceId(), replacementValue);
         } else {
-            UNIT_ASSERT_VALUES_EQUAL(resolved->Get()->Record.GetConnectionParams().GetOAuthToken().GetToken(), "root@builtin");
+            UNIT_ASSERT(!resolved->Get()->Record.GetConnectionParams().GetOAuthToken().HasToken());
+            NTestSuiteStatsDescription::DescribeStats(env, info, TDuration::Seconds(10));
+            UNIT_ASSERT(statsRequested);
+            // Stats can time out in simulated time while the SDK is still opening
+            // a session. Bound the wait for the source RPC in wall time.
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            runtime.WaitFor("source DescribeTable with replacement credentials", [&] {
+                return described || TInstant::Now() >= deadline;
+            });
+            UNIT_ASSERT_C(described, "Source did not receive DescribeTable within 30 seconds");
         }
         // A duplicate error after successful resolution must not undo it.
         UNIT_ASSERT(!credentials.Deliver(info, 1, false)->Get()->Record.GetState().HasError());
@@ -2002,7 +1865,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
             deferred = MakeResolutionRequest(info, 137, resourceId, "replacement-secret");
             deferred->Record.MutableSwitchState()->MutablePaused();
         }
-        const auto expected = deferred->Record.GetConfig().GetSrcConnectionParams().SerializeAsString();
+        const auto expected = ExpectedDescription(deferred->Record.GetConfig());
         Alter(env, info, std::move(deferred));
         const auto checkOldResults = [&](const TString& expected) {
             for (const bool success : {false, true}) {
@@ -2017,12 +1880,12 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
             auto restore = MakeAlterReplicationRequest(info, 139);
             restore->Record.MutableConfig()->CopyFrom(config);
             Alter(env, info, std::move(restore));
-            checkOldResults(config.GetSrcConnectionParams().SerializeAsString());
+            checkOldResults(ExpectedDescription(config));
             auto changeVariant = MakeAlterReplicationRequest(info, 140);
             auto& auth = *changeVariant->Record.MutableConfig()->MutableSrcConnectionParams()->MutableStaticCredentials();
             auth.SetUser("replacement-user");
             auth.SetPassword("replacement-password");
-            const auto params = changeVariant->Record.GetConfig().GetSrcConnectionParams().SerializeAsString();
+            const auto params = ExpectedDescription(changeVariant->Record.GetConfig());
             Alter(env, info, std::move(changeVariant));
             checkOldResults(params);
         }
@@ -3241,25 +3104,27 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         });
         const auto start = [&](ui64 tid) {
             if constexpr (Create) {
-                return runtime.Register(CreateStreamCreator(
-                    controller,
-                    proxy,
-                    999,
-                    tid,
-                    std::make_shared<TTargetTable::TTableConfig>("/Root/table1", "/Root/replica1"),
-                    "stream",
-                    "/Root/table1/stream",
-                    "consumer",
-                    TDuration::Hours(1)));
+                return runtime.Register(CreateStreamCreator({
+                    .Parent = controller,
+                    .Proxy = proxy,
+                    .ReplicationId = 999,
+                    .TargetId = tid,
+                    .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/table1", "/Root/replica1"),
+                    .StreamName = "stream",
+                    .StreamPath = "/Root/table1/stream",
+                    .ConsumerName = "consumer",
+                    .RetentionPeriod = TDuration::Hours(1),
+                }));
             } else {
-                return runtime.Register(CreateStreamRemover(
-                    controller,
-                    proxy,
-                    999,
-                    tid,
-                    TReplication::ETargetKind::Table,
-                    "/Root/table1",
-                    "stream"));
+                return runtime.Register(CreateStreamRemover({
+                    .Parent = controller,
+                    .Proxy = proxy,
+                    .ReplicationId = 999,
+                    .TargetId = tid,
+                    .Kind = TReplication::ETargetKind::Table,
+                    .SrcPath = "/Root/table1",
+                    .StreamName = "stream",
+                }));
             }
         };
         const auto cancel = [&](const TActorId& actor) {
@@ -3299,6 +3164,65 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         cancel(replacement);
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(proxy)->Sender, next);
         cancel(next);
+    }
+
+    Y_UNIT_TEST(DropStreamLimiterIsReleasedWhileRetrying) {
+        TTestBasicRuntime runtime;
+        TAppPrepare app;
+        app.AddDomain(TDomainsInfo::TDomain::ConstructDomainWithExplicitTabletIds(
+            "Root",
+            TTestTxConfig::DomainUid,
+            TTestTxConfig::SchemeShard,
+            50,
+            TVector<ui64>{},
+            TVector<ui64>{},
+            TVector<ui64>{TTestTxConfig::TxAllocator}).Release());
+        app.AddHive(0);
+        SetupTabletServices(runtime, &app);
+        runtime.GetAppData().ReplicationConfig.MutableSchemeOperationLimits()->SetInflightDropStreamLimit(1);
+        const ui64 controllerId = TTestTxConfig::TxTablet0;
+        const auto instance = StartTestTablet(
+            runtime,
+            CreateTestTabletInfo(controllerId, TTabletTypes::ReplicationController),
+            &CreateController);
+        runtime.EnableScheduleForActor(instance);
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvTablet::EvRestored, 1);
+        runtime.DispatchEvents(options);
+        const auto controller = ResolveTablet(runtime, controllerId);
+        // Two replications on one controller: the first source is unavailable.
+        const auto deadProxy = runtime.AllocateEdgeActor();
+        const auto liveProxy = runtime.AllocateEdgeActor();
+        const auto stuck = runtime.Register(CreateStreamRemover({
+            .Parent = controller,
+            .Proxy = deadProxy,
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/table1",
+            .StreamName = "stream",
+        }));
+        runtime.EnableScheduleForActor(stuck);
+        const auto failed = runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(deadProxy);
+        const auto waiting = runtime.Register(CreateStreamRemover({
+            .Parent = controller,
+            .Proxy = liveProxy,
+            .ReplicationId = 2,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/table2",
+            .StreamName = "stream",
+        }));
+        runtime.EnableScheduleForActor(waiting);
+        runtime.Send(new IEventHandle(stuck, deadProxy, new TEvYdbProxy::TEvAlterTableResponse(
+            NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {})), 0, failed->Cookie));
+        const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(liveProxy, TDuration::Seconds(5));
+        UNIT_ASSERT_C(request, "A retrying remover must not hold the only drop-stream slot");
+        UNIT_ASSERT_VALUES_EQUAL(request->Sender, waiting);
+        // The stuck remover queues again and gets the slot once the other one is done.
+        runtime.Send(new IEventHandle(waiting, liveProxy, new TEvYdbProxy::TEvAlterTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {})), 0, request->Cookie));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(deadProxy)->Sender, stuck);
     }
 
     void CredentialsDuringPausedStreamSetup(bool describeCapability) {
@@ -3643,8 +3567,15 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             const auto pipeCache = runtime.AllocateEdgeActor();
             runtime.RegisterService(MakeTxProxyID(), allocator);
             const TPathId pathId(1, 2);
-            const auto alterer = runtime.Register(CreateDstAlterer(parent, pathId.OwnerId,
-                1, 1, TReplication::ETargetKind::Table, pathId, TReplication::EState::Done));
+            const auto alterer = runtime.Register(CreateDstAlterer({
+                .Parent = parent,
+                .SchemeShardId = pathId.OwnerId,
+                .ReplicationId = 1,
+                .TargetId = 1,
+                .Kind = TReplication::ETargetKind::Table,
+                .DstPathId = pathId,
+                .DesiredState = TReplication::EState::Done,
+            }));
 
             runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
             NTxProxy::TTxProxyServices services;
@@ -3803,6 +3734,29 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT_C(result, "Controller dropped the schema change report");
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(result->Get()->Record.GetWorker()), worker);
+    }
+
+    Y_UNIT_TEST(ReportsAddedIndexesThatAreNotFollowed) {
+        auto schema = MakeSchemaChange(100, 10, 2, false);
+        for (const auto& [name, type] : {std::pair{"by_vector", "GlobalVectorKmeansTree"}, {"by_async", "GlobalAsync"}}) {
+            auto* index = schema.MutableIndexes()->AddItems();
+            index->SetName(name);
+            index->SetType(type);
+            index->AddIndexColumns("value");
+        }
+        TSchemaAltererTestEnv env(schema, 100);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncIndexReplication(false);
+
+        env.ReplyMatchingDescription();
+        const auto subscription = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(subscription->Get()->Ev->Type(),
+            NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+        env.CompleteAlter(100);
+        env.ReplyMatchingDescription();
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_async,by_vector");
+        env.ExpectUnlink();
     }
 
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
@@ -7234,6 +7188,122 @@ Y_UNIT_TEST_SUITE(DestinationCleanup) {
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/table1").GetSchemeStatus(), NKikimrScheme::StatusSuccess);
     }
 
+}
+
+Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
+    TReplicationTestInfo StartSchemaSyncReplication(TTestEnv& env) {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
+        UNIT_ASSERT_VALUES_EQUAL(env.RunCall([&] { return env.MkDir("/Root", "src"); }), NMsgBusProxy::MSTATUS_OK);
+        env.CreateTable("/Root/src", *NTestHelpers::MakeTableDescription(NTestHelpers::TTestTableDescription{
+            .Name = "t",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Utf8"},
+            },
+            .ReplicationConfig = Nothing(),
+        }));
+
+        const auto service = runtime.Register(NTestHelpers::CreateReplicationMockService(env.GetSender()));
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
+
+        const ui64 schemeShard = env.GetPathId("/Root").OwnerId;
+        const ui64 txId = 281474976715000;
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateReplication);
+        tx.SetWorkingDir("/Root");
+        auto& desc = *tx.MutableReplication();
+        desc.SetName("replication");
+        auto& config = *desc.MutableConfig();
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint(env.GetEndpoint());
+        params.SetDatabase("/Root");
+        params.MutableOAuthToken()->SetToken("root@builtin");
+        config.MutableConsistencySettings()->MutableRow();
+        auto& target = *config.MutableSpecific()->AddTargets();
+        target.SetSrcPath("/Root/src");
+        target.SetDstPath("/Root/dst");
+        config.MutableSchemaSync()->SetEnabled(true);
+
+        const auto edge = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, schemeShard, edge, request.Release());
+        auto result = runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.ShortDebugString());
+        ForwardToTablet(runtime, schemeShard, edge, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+        runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(edge);
+
+        const auto replication = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();
+        UNIT_ASSERT(replication.GetConfig().GetSchemaSync().GetEnabled());
+        TReplicationTestInfo info;
+        info.ControllerId = replication.GetControllerId();
+        info.PathId = env.GetPathId("/Root/replication");
+        info.Config.CopyFrom(replication.GetConfig());
+        const auto handshake = runtime.GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
+        info.Generation = handshake->Get()->Record.GetController().GetGeneration();
+        env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
+        return info;
+    }
+
+    // A config-only connection change while a state alter is deferred must not stall rounds.
+    Y_UNIT_TEST(ConnectionChangeDuringDeferredAlterKeepsRounds) {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
+        TTestEnv env(flags, true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartSchemaSyncReplication(env);
+
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema, true));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())->Get()->Record.GetApplied());
+
+        bool hold = true;
+        TAutoPtr<IEventHandle> held;
+        ui64 heldRound = 0;
+        ui32 laterRounds = 0;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (!ev->HasEvent()) {
+                return;
+            }
+            const auto* result = dynamic_cast<TEvPrivate::TEvSchemaRoundResult*>(ev->GetBase());
+            if (!result) {
+                return;
+            }
+            if (hold) {
+                hold = false;
+                heldRound = result->RoundId;
+                held = std::move(ev);
+            } else if (heldRound && result->RoundId > heldRound) {
+                ++laterRounds;
+            }
+        });
+        runtime.WaitFor("schema round result", [&] { return bool(held); }, TDuration::Seconds(60));
+
+        auto resume = MakeAlterReplicationRequest(info, 150);
+        resume->Record.MutableSwitchState()->MutableStandBy();
+        auto resumed = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(resume));
+        UNIT_ASSERT_VALUES_EQUAL(resumed->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        auto update = MakeAlterReplicationRequest(info, 151);
+        update->Record.MutableConfig()->MutableSrcConnectionParams()->MutableOAuthToken()->SetToken("user@builtin");
+        auto updated = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(update));
+        UNIT_ASSERT_VALUES_EQUAL(updated->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        runtime.Send(held.Release());
+        TDispatchOptions options;
+        options.CustomFinalCondition = [&] { return laterRounds > 0; };
+        options.FinalEvents.emplace_back([](IEventHandle&) { return false; });
+        runtime.DispatchEvents(options, TDuration::Seconds(30));
+        UNIT_ASSERT_C(laterRounds > 0, "no schema round after the stale result");
+    }
 }
 
 } // NKikimr::NReplication::NController

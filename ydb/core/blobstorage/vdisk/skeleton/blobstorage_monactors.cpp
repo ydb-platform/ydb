@@ -170,7 +170,10 @@ namespace NKikimr {
                 DIV_CLASS("row") {
                     DIV_CLASS("col-md-6") {
                         OutputCollapsible(str, "vdisk-counters", "Show/Hide counters", [&] {
-                            Db->VCtx->VDiskCounters->OutputHtml(str);
+                            Db->VCtx->VDiskCounters.Regular->OutputHtml(str);
+                        });
+                        OutputCollapsible(str, "vdisk-extended-counters", "Show/Hide extended counters", [&] {
+                            Db->VCtx->VDiskCounters.Extended->OutputHtml(str);
                         });
                     }
                     DIV_CLASS("col-md-6") {

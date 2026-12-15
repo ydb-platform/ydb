@@ -177,9 +177,10 @@ void TService::Handle(TEvRefreshSubscriberData::TPtr& ev) {
 void TService::Handle(TEvResetManagerRegistration::TPtr& ev) {
     const auto manager = ev->Get()->GetManager();
     const auto& typeId = manager->GetTypeId();
-    if (const auto it = RegistrationData->Registered.find(typeId); it != RegistrationData->Registered.end()) {
-        RegistrationData->Registered.erase(it);
-    } else if (const auto it = RegistrationData->InRegistration.find(typeId); it != RegistrationData->InRegistration.end()) {
+    if (RegistrationData->Registered.erase(typeId)) {
+        RegistrationData->InRegistration.emplace(typeId, manager);
+        RegisterWithSameMailbox(new TBehaviourRegistrator(manager, RegistrationData, Config.GetRequestConfig()));
+    } else if (RegistrationData->InRegistration.contains(typeId)) {
         PrepareManagers({ manager }, ev->ReleaseBase(), ev->Sender);
     }
 }

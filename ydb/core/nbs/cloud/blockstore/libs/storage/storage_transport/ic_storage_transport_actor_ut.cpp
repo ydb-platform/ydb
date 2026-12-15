@@ -6,6 +6,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <memory>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 namespace {
 
@@ -22,6 +24,8 @@ struct TRegistrationFixture
     TActorId Service = MakeBlobStoragePersistentBufferId(1, 1, 1);
     NThreading::TFuture<NKikimrBlobStorage::NDDisk::TEvConnectResult> Future;
 
+    NThreading::TFuture<ui32> DisconnectFuture;
+
     TRegistrationFixture()
     {
         Runtime.Start();
@@ -29,6 +33,11 @@ struct TRegistrationFixture
         Runtime.RegisterService(Service, Peer);
         Transport =
             Runtime.Register(new TICStorageTransportActor({}, 7, true), 1);
+        StartConnection();
+    }
+
+    void StartConnection(TStatus::E connectStatus = TStatus::OK)
+    {
         auto request = std::make_unique<TEvTransportPrivate::TEvConnect>(
             Service,
             NDDisk::TQueryCredentials::ToPersistentBuffer(
@@ -37,11 +46,12 @@ struct TRegistrationFixture
                 std::nullopt,
                 7));
         Future = request->ConnectPromise.GetFuture();
+        DisconnectFuture = request->DisconnectPromise.GetFuture();
         Runtime.Send(new IEventHandle(Transport, Peer, request.release()), 1);
         auto connect =
             Runtime.WaitForEdgeActorEvent<NDDisk::TEvConnect>(Peer, false);
         auto reply = std::make_unique<NDDisk::TEvConnectResult>();
-        reply->Record.SetStatus(TStatus::OK);
+        reply->Record.SetStatus(connectStatus);
         reply->Record.SetDDiskInstanceGuid(123);
         Runtime.Send(
             new IEventHandle(
@@ -150,12 +160,79 @@ Y_UNIT_TEST_SUITE(TICStorageTransportRegistrationTest)
         }
     }
 
+    Y_UNIT_TEST(FailsConnectWhenNodeDisconnects)
+    {
+        TRegistrationFixture fixture;
+        fixture.Runtime.Send(
+            new IEventHandle(
+                fixture.Transport,
+                fixture.Peer,
+                new TEvInterconnect::TEvNodeDisconnected(1)),
+            1);
+        fixture.Runtime.Sim([&] { return !fixture.Future.HasValue(); });
+        UNIT_ASSERT(fixture.Future.GetValue().GetStatus() == TStatus::ERROR);
+        UNIT_ASSERT(!fixture.DisconnectFuture.HasValue());
+    }
+
     Y_UNIT_TEST(PropagatesRegistrationFailure)
     {
         TRegistrationFixture fixture;
         fixture.IssueToken();
         fixture.Complete(TStatus::ERROR, TStatus::UNKNOWN);
         UNIT_ASSERT(fixture.Future.GetValue().GetStatus() == TStatus::ERROR);
+    }
+
+    Y_UNIT_TEST(DiscardsFailedDisconnectSubscriptions)
+    {
+        TRegistrationFixture fixture;
+        for (unsigned attempt = 0; attempt < 4; ++attempt) {
+            auto callbackState = std::make_shared<int>(0);
+            const std::weak_ptr<int> retained = callbackState;
+            fixture.DisconnectFuture.Subscribe(
+                [callbackState = std::move(callbackState)](
+                    const NThreading::TFuture<ui32>& future)
+                {
+                    Y_UNUSED(future);
+                    Y_UNUSED(callbackState);
+                });
+            fixture.DisconnectFuture = {};
+
+            if (attempt % 2 == 0) {
+                fixture.IssueToken();
+                fixture.Complete(TStatus::OVERFILL, TStatus::UNKNOWN);
+                UNIT_ASSERT(
+                    fixture.Future.GetValue().GetStatus() == TStatus::OVERFILL);
+                fixture.StartConnection(TStatus::ERROR);
+            } else {
+                fixture.Runtime.Sim([&] { return !fixture.Future.HasValue(); });
+                UNIT_ASSERT(
+                    fixture.Future.GetValue().GetStatus() == TStatus::ERROR);
+                if (attempt + 1 < 4) {
+                    fixture.StartConnection();
+                }
+            }
+
+            UNIT_ASSERT(retained.expired());
+        }
+    }
+
+    Y_UNIT_TEST(NotifiesSuccessfulConnectionOnDisconnect)
+    {
+        TRegistrationFixture fixture;
+        fixture.IssueToken();
+        fixture.Complete(TStatus::OK, TStatus::OK);
+        UNIT_ASSERT(!fixture.DisconnectFuture.HasValue());
+
+        const auto nodeId = fixture.Service.NodeId();
+        fixture.Runtime.Send(
+            new IEventHandle(
+                fixture.Transport,
+                fixture.Peer,
+                new TEvInterconnect::TEvNodeDisconnected(nodeId)),
+            1);
+        fixture.Runtime.Sim([&]
+                            { return !fixture.DisconnectFuture.HasValue(); });
+        UNIT_ASSERT_VALUES_EQUAL(fixture.DisconnectFuture.GetValue(), nodeId);
     }
 
     Y_UNIT_TEST(RetriesBusyRegistrationWithoutReconnecting)

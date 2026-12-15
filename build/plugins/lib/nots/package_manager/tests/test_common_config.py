@@ -225,6 +225,29 @@ def test_common_file_override_in_current_directory():
     }
 
 
+@pytest.mark.parametrize("overrides", [False, True])
+def test_workspace_peers_require_dependencies_or_effective_overrides(tmp_path, overrides):
+    from build.plugins.lib.nots.package_manager.common_config import load_effective_pnpm_config
+    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
+
+    project = tmp_path / "app"
+    project.mkdir()
+    (project / "package.json").write_text("{}")
+    (project / "pnpm-lock.yaml").write_text(
+        "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n"
+        "  peer@file:../peer:\n    resolution: {type: directory, directory: ../peer}\n"
+    )
+    if overrides:
+        (project / "nots.yaml").write_text("overrides: {peer: 'file:../peer'}\n")
+
+    pm = PackageManager("$B", "$B/app", str(project), module_path="app", sources_root=str(tmp_path))
+    pj = pm.load_package_json_from_dir(pm.sources_path)
+    _, _, settings = load_effective_pnpm_config(pj, pm.sources_root)
+    expected = ["peer"] if overrides else []
+    assert pm.get_workspace_package_paths() == expected
+    assert pm.get_workspace_package_paths(pj, settings) == expected
+
+
 @pytest.mark.parametrize("local", [False, True])
 def test_override_only_peers_are_available_without_dependencies(tmp_path, local):
     from build.plugins.lib.nots.package_manager.package_manager import PackageManager

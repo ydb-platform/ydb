@@ -20,8 +20,8 @@ static_assert(
     ChunkReplicaIndexBound <= (1LL << 5),
     "Replica index must fit into 5 bits.");
 static_assert(
-    MediumIndexBound <= (1LL << 7),
-    "Medium index must fit into 7 bits.");
+    MediumIndexFitsIntoBits(16),
+    "Medium index must fit into 16 bits.");
 
 Y_FORCE_INLINE TChunkReplicaWithMedium::TChunkReplicaWithMedium()
     : Value_(NNodeTrackerClient::InvalidNodeId.Underlying())
@@ -42,7 +42,7 @@ Y_FORCE_INLINE TChunkReplicaWithMedium::TChunkReplicaWithMedium(
 {
     YT_ASSERT(nodeId.Underlying() >= 0 && nodeId.Underlying() <= NNodeTrackerClient::MaxNodeId.Underlying());
     YT_ASSERT(replicaIndex >= 0 && replicaIndex < ChunkReplicaIndexBound);
-    YT_ASSERT(mediumIndex >= 0 && mediumIndex < MediumIndexBound);
+    YT_ASSERT(IsValidMediumIndex(mediumIndex));
 }
 
 Y_FORCE_INLINE TChunkReplicaWithMedium::TChunkReplicaWithMedium(

@@ -4,9 +4,7 @@
 
 #include <ydb/core/cms/console/grpc_library_helper.h>
 
-#include <ydb/core/kqp/event_log/audit_event_log_writer.h>
 #include <ydb/core/kqp/event_log/kqp_event_log_writer.h>
-#include <ydb/core/kqp/event_log/tli_event_log_writer.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
@@ -306,19 +304,7 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrCo
         TRY_CREATE_SINK(TemplateClass <LogClass>, GetSettings);
 
 #define TRY_CREATE_EVENT_SINKS(TemplateClass, GetSettings)                                                    \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TKqpEventLog, GetSettings);                     \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TDataShardTliEventLog, GetSettings);            \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TSessionTliEventLog, GetSettings);              \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TSchemeShardEventLog, GetSettings);     \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcProxyEventLog, GetSettings);       \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcConnEventLog, GetSettings);        \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcLoginEventLog, GetSettings);       \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TMonitoringEventLog, GetSettings);      \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TAuditServiceEventLog, GetSettings);    \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TBscEventLog, GetSettings);             \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TDistconfEventLog, GetSettings);        \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TWebLoginEventLog, GetSettings);        \
-        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TConsoleEventLog, GetSettings);
+        TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TKqpEventLog, GetSettings);
 
     // Write event logs to columnshard
     TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TColumnShardLogWriter, GetColumnShardDatabaseSettings);

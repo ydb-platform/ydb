@@ -159,6 +159,7 @@ class Workload(unittest.TestCase):
         self.duration = duration
         self.source_writer = source_writer
         self.topic_names = []
+        self.changelog_topics = []
         self.tmp_dirs = []
         self.archive_path = "https://storage.yandexcloud.net/ydb-ci/kafka/jdk-linux-x86_64.yandex.tgz"
         self.jar_path = "https://storage.yandexcloud.net/ydb-ci/kafka/e2e-kafka-api-tests-1.0-with-parameter-choice.jar"
@@ -247,7 +248,7 @@ class Workload(unittest.TestCase):
             for i, parameters in enumerate(testOptions):
                 use_transactions, use_idempotence, _ = parameters
                 targetTopicName = target_topic_names[i]
-                self.topic_names.append(f"{stream_consumers[i]}-state-store-changelog")
+                self.changelog_topics.append(f"{stream_consumers[i]}-state-store-changelog")
                 for j in range(self.num_workers):
                     label = (
                         f"target={targetTopicName}, worker={j}, "
@@ -815,12 +816,16 @@ class Workload(unittest.TestCase):
     def drop_topics(self):
         errors = []
         with ydb.QuerySessionPool(self.driver) as pool:
-            for topic in reversed(self.topic_names):
-                identifier = topic.replace("\\", "\\\\").replace("`", "``")
+            for topic in self.changelog_topics:
                 try:
-                    pool.execute_with_retries(f"DROP TOPIC IF EXISTS `{identifier}`;")
+                    pool.execute_with_retries(f"DROP TOPIC IF EXISTS `{topic}`;")
                 except ydb.Error as error:
                     errors.append(f"{topic}: {error}")
+        for topic in self.topic_names:
+            try:
+                self.driver.topic_client.drop_topic(topic)
+            except ydb.Error as error:
+                errors.append(f"{topic}: {error}")
         if errors:
             raise RuntimeError("Failed to drop Kafka topics: " + "; ".join(errors))
 

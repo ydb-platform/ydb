@@ -41,6 +41,16 @@
 #include <functional>
 
 namespace NYql {
+
+TColumnExpressionSql MakeColumnExpressionSql(EKikimrQueryType queryType, const TString& cluster,
+    const TKikimrConfiguration& config, TExprContext& ctx, const std::shared_ptr<IModuleResolver>& modules)
+{
+    // Stored expressions have no external query parameters to infer from the enclosing query text.
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder builder(queryType, cluster, {}, config.GetYqlBindingsMode(), nullptr);
+    builder.SetFromConfig(config);
+    return {builder.Build(ctx), builder.GetIsAmbiguityError(), modules};
+}
+
 namespace {
 
 using namespace NCommon;
@@ -341,15 +351,6 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
     }
 
     return IGraphTransformer::TStatus::Ok;
-}
-
-TColumnExpressionSql MakeColumnExpressionSql(EKikimrQueryType queryType, const TString& cluster, const TKikimrConfiguration& config,
-    TExprContext& ctx, const IModuleResolver::TPtr& modules)
-{
-    // Stored expressions have no external query parameters to infer from the enclosing query text.
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder builder(queryType, cluster, {}, config.GetYqlBindingsMode(), nullptr);
-    builder.SetFromConfig(config);
-    return {builder.Build(ctx), builder.GetIsAmbiguityError(), modules};
 }
 
 IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& table, const TString& cluster,

@@ -18,6 +18,7 @@
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
 
+#include <memory>
 #include <optional>
 
 class ITimeProvider;
@@ -79,6 +80,8 @@ class TTypeAnnotationNode;
 class IDataProvider;
 struct TTypeAnnotationContext;
 class TExprNode;
+class IModuleResolver;
+struct TColumnExpressionSql;
 
 namespace NProto {
 
@@ -143,6 +146,9 @@ enum class EKikimrQueryType {
     Query, // ExecuteQuery
     Script, // ExecuteScript
 };
+
+TColumnExpressionSql MakeColumnExpressionSql(EKikimrQueryType queryType, const TString& cluster,
+    const TKikimrConfiguration& config, TExprContext& ctx, const std::shared_ptr<IModuleResolver>& modules);
 
 struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,

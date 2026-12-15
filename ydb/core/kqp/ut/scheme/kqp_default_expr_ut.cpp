@@ -1365,12 +1365,23 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
         UNIT_ASSERT(!timedOut->Get()->Record.HasResult());
         UNIT_ASSERT_STRING_CONTAINS(timedOut->Get()->Record.DebugString(), "timed out");
+        const auto counters = test.Runtime.GetAppData().Counters->GetSubgroup("counters", "kqp");
+        const auto validationTimeout = counters->FindCounter("ColumnExpressionValidation/Requests/Timeout");
+        UNIT_ASSERT(validationTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(validationTimeout->Val(), 1u);
         test.SendValidation(2);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationSharesCompileQueue) {
         TCompileAdmissionTest test;
+        const auto counters = test.Runtime.GetAppData().Counters->GetSubgroup("counters", "kqp");
+        const auto compileRejected = counters->FindCounter("Compilation/Requests/Rejected");
+        const auto validationRejected = counters->FindCounter("ColumnExpressionValidation/Requests/Rejected");
+        UNIT_ASSERT(compileRejected && validationRejected);
+        const auto rejectedCompilesBefore = compileRejected->Val();
+        const auto rejectedValidationsBefore = validationRejected->Val();
+
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
 
@@ -1384,6 +1395,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 2u);
         UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(compileRejected->Val(), rejectedCompilesBefore);
+        UNIT_ASSERT_VALUES_EQUAL(validationRejected->Val(), rejectedValidationsBefore + 1);
 
         bootstraps.Stop().Unblock();
         test.CheckQuerySucceeded();
@@ -1428,7 +1441,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(3, probe);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
-        test.Runtime.SimulateSleep(TDuration::Seconds(2));
+        const auto queueDelay = TDuration::Seconds(2);
+        test.Runtime.SimulateSleep(queueDelay);
 
         if constexpr (RetryValidation) {
             test.SendValidation(4, sender);
@@ -1439,6 +1453,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto timedOut = test.ReceiveValidation(sender);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 2u);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+        const auto counters = test.Runtime.GetAppData().Counters->GetSubgroup("counters", "kqp");
+        const auto waitTime = counters->FindHistogram("ColumnExpressionValidation/QueueWaitTimeMs");
+        UNIT_ASSERT(waitTime);
+        const auto snapshot = waitTime->Snapshot();
+        ui64 longWaitCount = 0;
+        for (ui32 bucket = 0; bucket < snapshot->Count(); ++bucket) {
+            if (snapshot->UpperBound(bucket) >= queueDelay.MilliSeconds()) {
+                longWaitCount += snapshot->Value(bucket);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(longWaitCount, 1u);
+
         test.SendValidation(5, probe);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
 

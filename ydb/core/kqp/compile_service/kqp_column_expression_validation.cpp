@@ -347,11 +347,10 @@ private:
         Types = MakeIntrusive<TTypeAnnotationContext>();
         InitKqpCompilationContexts(Ctx, *Types, *config, Modules->ModuleResolver, registry);
 
-        TKqpTranslationSettingsBuilder builder(EKikimrQueryType::Query, cluster, {}, config->GetYqlBindingsMode(), nullptr);
-        builder.SetFromConfig(*config);
-        Sql = {builder.Build(Ctx), builder.GetIsAmbiguityError(), Modules->ModuleResolver,
-            /*CheckStandaloneGeneratedExpression=*/true, /*EnforceMemoryBudget=*/true,
-            [this] { return TActivationContext::Now() >= Deadline; }};
+        Sql = MakeColumnExpressionSql(EKikimrQueryType::Query, cluster, *config, Ctx, Types->Modules);
+        Sql.CheckStandaloneGeneratedExpression = true;
+        Sql.EnforceMemoryBudget = true;
+        Sql.DeadlineExpired = [this] { return TActivationContext::Now() >= Deadline; };
 
         if (TActivationContext::Now() >= Deadline) {
             return false;

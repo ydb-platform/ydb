@@ -583,8 +583,16 @@ auto ValidateColumnExpressions(TTestActorRuntime& runtime, const TActorId& servi
 }
 
 class TCompileAdmissionTest {
+    using TValidationLimits = NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig;
+
+    static TValidationLimits OneActiveValidation() {
+        TValidationLimits limits;
+        limits.SetMaxActiveRequests(1);
+        return limits;
+    }
+
     static TKikimrSettings MakeSettings(ui32 maxActive, ui32 queueSize,
-        const NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig& validationLimits, ui32 compileTimeoutMs)
+        const TValidationLimits& validationLimits, ui32 compileTimeoutMs)
     {
         auto config = DefaultExprAppConfig();
         config.MutableTableServiceConfig()->SetCompileMaxActiveRequests(maxActive);
@@ -600,7 +608,7 @@ class TCompileAdmissionTest {
 
 public:
     explicit TCompileAdmissionTest(ui32 maxActive = 1, ui32 queueSize = 1,
-        const NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig& validationLimits = {},
+        const TValidationLimits& validationLimits = OneActiveValidation(),
         ui32 compileTimeoutMs = 60000)
         : Fixture(MakeSettings(maxActive, queueSize, validationLimits, compileTimeoutMs))
     {}
@@ -624,14 +632,14 @@ public:
         });
     }
 
-    void SendQuery(bool split = false) {
+    void SendQuery(bool split = false, ui32 value = 42) {
         const TIntrusiveConstPtr<NACLib::TUserToken> token = new NACLib::TUserToken("root@builtin", {});
         const auto gucSettings = std::make_shared<TGUCSettings>();
         const auto context = MakeIntrusive<TUserRequestContext>("column-validation-limit", "/Root", "column-validation-limit");
         const auto type = split ? NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY : NKikimrKqp::QUERY_TYPE_SQL_DML;
         const TString sql = split
             ? "CREATE TABLE `/Root/SplitTable` (PRIMARY KEY (Key)) WITH (STORE = ROW) AS SELECT 1u AS Key;"
-            : "SELECT 42 AS compile_limit;";
+            : "SELECT " + ToString(value) + " AS compile_limit;";
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             sql, TKqpQuerySettings(type), nullptr, *gucSettings);
         auto request = MakeHolder<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
@@ -1302,6 +1310,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const TString expression = TString("RandomNumber(1)") + TString(160, ' ');
         const auto charge = TCompileAdmissionTest::MakeValidationRequest(1, TInstant::Max(), expression)->Record.SpaceUsedLong();
         limits.SetMaxQueuedBytes(charge);
+        limits.SetMaxActiveRequests(1);
         TCompileAdmissionTest test(1, 3, limits);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
@@ -1386,31 +1395,41 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         Y_DEFER { bootstraps.Stop().Unblock(); };
 
         test.SendQuery();
-        test.Runtime.WaitFor("admitted query compilation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-
         test.SendValidation(1);
+        test.Runtime.WaitFor("admitted compilation and validation", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
+        const auto queued = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, queued);
         const auto probe = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(2, probe);
+        test.SendValidation(3, probe);
         const auto busy = test.ReceiveValidation(probe);
-        UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 3u);
         UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(compileRejected->Val(), rejectedCompilesBefore);
         UNIT_ASSERT_VALUES_EQUAL(validationRejected->Val(), rejectedValidationsBefore + 1);
+
+        test.SendQuery(false, 43);
+        const auto rejectedQuery = test.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(test.Edge, TDuration::Seconds(30));
+        UNIT_ASSERT(rejectedQuery && rejectedQuery->Get()->CompileResult);
+        UNIT_ASSERT_VALUES_EQUAL(rejectedQuery->Get()->CompileResult->Status, Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(compileRejected->Val(), rejectedCompilesBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(validationRejected->Val(), rejectedValidationsBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 2u);
 
         bootstraps.Stop().Unblock();
         test.CheckQuerySucceeded();
         const auto validated = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(validated->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST(ExpiredColumnExpressionValidationIsNotDispatched) {
         TCompileAdmissionTest test;
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
-        test.SendQuery();
-        test.Runtime.WaitFor("admitted query compilation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        const auto active = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(0, active);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
 
         const auto deadline = test.Runtime.GetCurrentTime() + TDuration::Seconds(1);
         test.SendValidation(1, {}, 1, deadline);
@@ -1420,7 +1439,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.Runtime.SimulateSleep(TDuration::Seconds(2));
 
         bootstraps.Unblock(1);
-        test.CheckQuerySucceeded();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         const auto timedOut = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
@@ -1434,6 +1453,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto active = test.Runtime.AllocateEdgeActor();
         test.SendValidation(1, active);
         test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        if constexpr (!RetryValidation) {
+            test.SendQuery(false, 43);
+            test.Runtime.WaitFor("admitted query compilation", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
+        }
         bootstraps.Stop();
 
         const auto sender = test.Runtime.AllocateEdgeActor();
@@ -1449,7 +1472,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         } else {
             test.SendQuery();
         }
-        // Observe expiry and admission while the only active worker is still blocked.
+        // Observe expiry and admission while the active workers are still blocked.
         const auto timedOut = test.ReceiveValidation(sender);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 2u);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
@@ -1475,6 +1498,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         } else {
+            test.CheckQuerySucceeded();
             test.CheckQuerySucceeded();
         }
     }
@@ -1674,44 +1698,79 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
-    Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {
-        TCompileAdmissionTest test(1, SplitFirst ? 2 : 1);
-        ui32 workers = 0;
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationUsesSeparateActiveLimit, ValidationFirst) {
+        TCompileAdmissionTest test(4, 16, {});
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+
+        size_t workers = 0;
         TTestActorRuntime::TRegistrationObserver previousObserver;
         previousObserver = test.Runtime.SetRegistrationObserverFunc([&](auto& runtime, const auto& parent, const auto& actor) {
             previousObserver(runtime, parent, actor);
-            if (parent == test.CompileServiceActor) {
-                ++workers;
-            }
+            workers += parent == test.CompileServiceActor;
         });
         Y_DEFER { test.Runtime.SetRegistrationObserverFunc(previousObserver); };
 
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        const auto checkWorkers = [&](size_t expected) {
+            test.SendValidation(0, probe, 1, test.Runtime.GetCurrentTime());
+            UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+            UNIT_ASSERT_VALUES_EQUAL(workers, expected);
+        };
+        TVector<TActorId> validationSenders;
+        const auto sendValidations = [&] {
+            for (ui32 i = 0; i < 6; ++i) {
+                validationSenders.push_back(test.Runtime.AllocateEdgeActor());
+                test.SendValidation(i + 1, validationSenders.back());
+            }
+        };
+        const auto sendQueries = [&] {
+            for (ui32 i = 0; i < 5; ++i) {
+                test.SendQuery(false, i);
+            }
+        };
+
+        if constexpr (ValidationFirst) {
+            sendValidations();
+            checkWorkers(5);
+            sendQueries();
+        } else {
+            sendQueries();
+            checkWorkers(4);
+            sendValidations();
+        }
+        checkWorkers(9);
+
+        bootstraps.Stop().Unblock();
+        for (ui32 i = 0; i < 5; ++i) {
+            test.CheckQuerySucceeded();
+        }
+        for (const auto& sender : validationSenders) {
+            UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(sender)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        }
+    }
+
+    Y_UNIT_TEST(QueryBehindSplitStartsBeforeValidationCompletes) {
+        TCompileAdmissionTest test;
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
+        test.SendQuery(true);
+        test.Runtime.WaitFor("admitted split", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
         test.SendValidation();
-        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-        bootstraps.Stop();
+        test.Runtime.WaitFor("admitted column validation", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
 
-        test.SendQuery(SplitFirst);
-        if constexpr (SplitFirst) {
-            test.SendQuery();
-        }
-        // The probe reaches the compile service after it handles the query requests.
+        test.SendQuery();
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(0, probe);
         const auto busy = test.ReceiveValidation(probe);
         UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(workers, 1u, "A query was admitted while the only compile slot was occupied");
 
+        bootstraps.Stop().Unblock(1);
+        UNIT_ASSERT(test.Runtime.GrabEdgeEvent<TEvKqp::TEvSplitResponse>(test.Edge, TDuration::Seconds(30)));
+        test.CheckQuerySucceeded();
         bootstraps.Unblock();
         const auto validated = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
-        if constexpr (SplitFirst) {
-            const auto response = test.Runtime.GrabEdgeEvent<TEvKqp::TEvSplitResponse>(test.Edge, TDuration::Seconds(30));
-            UNIT_ASSERT(response);
-            UNIT_ASSERT_VALUES_EQUAL_C(workers, 3u, "The query behind the split was left in the queue");
-        }
-        test.CheckQuerySucceeded();
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationRejectsConcurrentRetry) {
@@ -1759,17 +1818,20 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.Runtime.WaitFor("column validation done", [&] { return !completions.empty(); }, TDuration::Seconds(30));
 
         test.SendQuery();
+        test.CheckQuerySucceeded();
+        const auto queued = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, queued);
         const auto probe = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(2, probe);
+        test.SendValidation(3, probe);
         const auto busy = test.ReceiveValidation(probe);
-        UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 3u);
         UNIT_ASSERT_VALUES_EQUAL(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
 
         completions.Stop().Unblock();
         const auto result = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 1u);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.DebugString());
-        test.CheckQuerySucceeded();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {

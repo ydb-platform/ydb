@@ -1385,9 +1385,10 @@ namespace NUnifiedAgent::NPrivate {
                 if (!init.session_binding_token().empty()) {
                     bindingToken.assign(init.session_binding_token().data(), init.session_binding_token().size());
                 }
+                const bool newSession = !Session.SessionId.Defined() || *Session.SessionId != init.GetSessionId();
                 Session.OnGrpcCallInitialized(init.GetSessionId(), init.GetLastSeqNo(), protocolVersion,
                     std::move(bindingToken));
-                Session.ReceiveLimit.Update(limit, *Session.AckSeqNo + 1);
+                Session.ReceiveLimit.Update(limit, *Session.AckSeqNo + 1, newSession);
             }
             Initialized_ = true;
             if (!WritePending) {

@@ -203,7 +203,7 @@ namespace NUnifiedAgent::NPrivate {
                 return seqNo != RetrySeqNo || Rejections < MaxRejections;
             }
 
-            void Update(TFMaybe<size_t> value, ui64 firstSeqNo) {
+            void Update(TFMaybe<size_t> value, ui64 firstSeqNo, bool newSession = false) {
                 // A stale advertisement can split a batch, but must not
                 // shorten a record on a stream without an advertised limit.
                 BatchBytes = value.GetOrElse(BatchBytes);
@@ -212,7 +212,9 @@ namespace NUnifiedAgent::NPrivate {
                     RetrySeqNo = 0;
                     Rejections = 0;
                     RetryBytes = Max<size_t>();
-                } else if (advertised != Bytes && Rejections < MaxRejections) {
+                } else if ((newSession || advertised != Bytes) && Rejections < MaxRejections) {
+                    // A replacement session may have a different transport
+                    // filter even if its advertisement stayed the same.
                     RetryBytes = Max<size_t>();
                 }
                 Bytes = advertised;

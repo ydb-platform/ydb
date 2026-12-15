@@ -198,7 +198,7 @@ static void MarkTruncated(TAuditLogParts& fields, TStringBuf key) {
     }
     if (fields.empty() || fields.back().first != "truncated_fields") {
         fields.emplace_back("truncated_fields", key);
-    } else if (!fields.back().second.Contains(key)) {
+    } else if (fields.back().second != "..." && !fields.back().second.Contains(key)) {
         fields.back().second += ' ';
         fields.back().second += key;
     }
@@ -483,16 +483,24 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
     };
     using TReductions = std::span<const TReduction>;
     const auto reductions = authenticated ? TReductions(bySid) : TReductions(byName);
-    const TStringBuf lastField = anonymousSuccess ? "subject" : identity;
-    auto reduce = [&](TAuditLogParts& fields, TStringBuf key, size_t length) -> size_t {
-        if (!Shorten(fields, key, length)) {
-            return 0;
-        }
+    auto keepIfFits = [&](TAuditLogParts& fields) {
         const auto bytes = size.Measure(fields);
         if (bytes) {
             parts = std::move(fields);
         }
         return bytes;
+    };
+    auto reduce = [&](TAuditLogParts& fields, TStringBuf key, size_t length) -> size_t {
+        return Shorten(fields, key, length) ? keepIfFits(fields) : 0;
+    };
+    auto keepAnonymous = [&](TAuditLogParts& fields) -> size_t {
+        // A successful anonymous login must remain distinguishable from
+        // a missing SID. Abbreviate the list of omitted fields first.
+        if (fields.empty() || fields.back().first != "truncated_fields") {
+            return 0;
+        }
+        fields.back().second = "...";
+        return keepIfFits(fields);
     };
     for (bool allowPrefix : {false, true}) {
         if (partial && !allowPrefix) {
@@ -510,6 +518,11 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
                 if (const auto bytes = reduce(withoutName, "login_user", 0)) {
                     return bytes;
                 }
+                if (anonymousSuccess) {
+                    if (const auto bytes = keepAnonymous(withoutName)) {
+                        return bytes;
+                    }
+                }
             }
             if (const auto bytes = reduce(fields, step.Key, step.Bytes)) {
                 return bytes;
@@ -522,7 +535,7 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
             }
         }
         if (allowPrefix) {
-            return reduce(fields, lastField, 0);
+            return anonymousSuccess ? keepAnonymous(fields) : reduce(fields, identity, 0);
         }
     }
     return 0;

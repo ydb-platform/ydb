@@ -462,24 +462,39 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_VALUES_EQUAL(NUnifiedAgent::SizeOf(AgentMessage(result)), 400);
     }
 
-    Y_UNIT_TEST_TWIN(LoggingAnonymousSuccessKeepsSubjectBeforeAttemptedName, NameFits) {
-        const size_t limit = NameFits ? 230 : 192;
-        NKikimrConfig::TAppConfig config;
-        auto* ua = config.MutableAuditConfig()->MutableUnifiedAgentBackend();
-        ua->MutableUAClientConfig()->SetGrpcMaxMessageSize(limit);
-        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
-        const auto result = test.SendAuditLog({
-            {"component", "kafka-login"}, {"operation", "LOGIN"}, {"status", "SUCCESS"},
-            {"subject", "{none}"}, {"login_user", NameFits ? "myserviceaccount" : "bob"}, {"database", "/Root"},
-            {"remote_address", "::1"}, {"sanitized_token", TString(300, 'b')},
-        });
-        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), limit);
-        UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}");
-        UNIT_ASSERT_STRING_CONTAINS(result, "status=SUCCESS");
-        if (NameFits) {
-            UNIT_ASSERT_STRING_CONTAINS(result, "login_user=myserviceaccount");
-        } else {
-            UNIT_ASSERT(!result.Contains("login_user="));
+    Y_UNIT_TEST(LoggingAnonymousSuccessKeepsSubjectBeforeAttemptedName) {
+        struct TCase {
+            size_t Limit;
+            TString Name;
+            TString Peer;
+            bool NameFits;
+        };
+        for (const auto& [limit, name, peer, nameFits] : {
+                TCase{230, "myserviceaccount", "::1", true},
+                TCase{192, "bob", "::1", false},
+                TCase{184, "ouruser", "127.0.0.1", false}}) {
+            NKikimrConfig::TAppConfig config;
+            auto* ua = config.MutableAuditConfig()->MutableUnifiedAgentBackend();
+            ua->MutableUAClientConfig()->SetGrpcMaxMessageSize(limit);
+            TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
+            const auto result = test.SendAuditLog({
+                {"component", "kafka-login"}, {"operation", "LOGIN"}, {"status", "SUCCESS"},
+                {"subject", "{none}"}, {"login_user", name}, {"database", "/Root"},
+                {"remote_address", peer}, {"sanitized_token", TString(300, 'b')},
+            });
+            UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), limit);
+            UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}");
+            UNIT_ASSERT_STRING_CONTAINS(result, "status=SUCCESS");
+            UNIT_ASSERT_STRING_CONTAINS(result, "truncated_fields=");
+            if (nameFits) {
+                UNIT_ASSERT_STRING_CONTAINS(result, "login_user=" + name);
+            } else {
+                UNIT_ASSERT(!result.Contains("login_user="));
+            }
+            const auto compact = test.FormatAgentPayload(128);
+            UNIT_ASSERT_STRING_CONTAINS(compact, "subject={none}");
+            UNIT_ASSERT_STRING_CONTAINS(compact, "status=SUCCESS");
+            UNIT_ASSERT_STRING_CONTAINS(compact, "truncated_fields=...");
         }
     }
 

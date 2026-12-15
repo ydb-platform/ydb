@@ -186,6 +186,7 @@ protected:
         struct TLimits {
             size_t Advertised = 0;
             size_t Enforced = 0;
+            TString SessionId = "test";
         };
         // Each entry describes one connection. The last receiver stays in service.
         TVector<TLimits> Streams{{}};
@@ -205,7 +206,7 @@ protected:
                 ctx->AddInitialMetadata("ua-max-receive-message-size", std::to_string(limits.Advertised));
             }
             NUnifiedAgentProto::Response response;
-            response.MutableInitialized()->SetSessionId("test");
+            response.MutableInitialized()->SetSessionId(limits.SessionId);
             if (!stream->Write(response)) {
                 return grpc::Status::CANCELLED;
             }
@@ -365,6 +366,23 @@ TEST_F(TGrpcSessionTest, RepeatedAdvertisementDoesNotOverrideTheReceiveFilter) {
 
 TEST_F(TGrpcSessionTest, AlternatingAdvertisementsCannotBlockTheQueue) {
     Receiver.Streams = {{512 * 1024}, {1024 * 1024}, {512 * 1024}, {1024 * 1024}, {512 * 1024}};
+    CheckConsecutiveOversizedRecords();
+}
+
+TEST_F(TGrpcSessionTest, NewSessionRevalidatesBeforeShorteningTheRecord) {
+    Receiver.Streams = {{0, 256}, {0, 256}, {0, 1024, "replacement"}};
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    TClientMessage record{};
+    record.DeferredPayload = Deferred(512, [](size_t available) { return TString(available, 'a'); });
+    Session->Send(std::move(record));
+    WaitUntilDrained();
+    EXPECT_EQ(Receiver.PayloadBytes.load(), 512u);
+    EXPECT_EQ(Counters->AcknowledgedMessages.Val(), 1);
+    EXPECT_EQ(Counters->GrpcCalls.Val(), 3);
+}
+
+TEST_F(TGrpcSessionTest, NewSessionsCannotRenewTheProbeBudget) {
+    Receiver.Streams = {{0, 0, "a"}, {0, 0, "b"}, {0, 0, "c"}, {0, 0, "d"}, {0, 0, "e"}};
     CheckConsecutiveOversizedRecords();
 }
 

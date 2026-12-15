@@ -37,6 +37,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         DescribeTopic,
         CheckKnown,
         ConfirmListed, // lists a directory again for the topics whose describe failed with SCHEME_ERROR
+        ListAncestor, // a directory between the database and a scope root, to tie the root to the database
     };
 
     static constexpr TStringBuf SysDirPrefix = ".sys:"; // a database identity read from <db>/.sys
@@ -50,6 +51,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         TBackoff Backoff = TBackoff(5);
         TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
         bool Recheck = false; // the identity check after the walk
+        TString Root; // ListAncestor: the scope root it leads to
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -75,6 +77,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 NYdb::NScheme::TDescribePathSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         case EKind::ConfirmListed:
+        case EKind::ListAncestor:
             Send(YdbProxy, new TEvYdbProxy::TEvListDirectoryRequest(req.SrcPath,
                 NYdb::NScheme::TListDirectorySettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
@@ -220,6 +223,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return FailMismatch(TStringBuilder() << "Source root identity changed: " << req->SrcPath
                     << " was created at " << *known << ", now at " << (identity ? identity : "unknown"));
             }
+            const auto database = CanonizePath(Request.SourceDatabase);
+            const auto& databaseIdentity = Result->SourceDatabaseIdentity;
+            if (req->SrcPath == database && identity && databaseIdentity && !databaseIdentity.StartsWith(SysDirPrefix)
+                && identity != databaseIdentity)
+            {
+                return FailMismatch(TStringBuilder() << "Source root " << req->SrcPath << " is not the described database: "
+                    << IdentityChange(databaseIdentity, identity));
+            }
             if (identity) {
                 Result->SourceRootIdentities[req->SrcPath] = identity;
             }
@@ -232,7 +243,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 }
                 [[fallthrough]];
             case NYdb::NScheme::ESchemeEntryType::Directory:
-                ListDirectory(req->SrcPath);
+                if (NeedsAnchor(req->SrcPath, identity)) {
+                    // A root identity is stored only once listings tie it to the database's.
+                    DirIdentities.emplace(database, databaseIdentity.StartsWith(SysDirPrefix) ? TString() : databaseIdentity);
+                    SendRequest(TRequest{.Kind = EKind::ListAncestor, .SrcPath = database, .Root = req->SrcPath});
+                } else {
+                    ListDirectory(req->SrcPath);
+                }
                 return MaybeDone();
             default:
                 RootNotDirectory = true;
@@ -273,6 +290,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         const auto& result = ev->Get()->Result;
         if (req->Kind == EKind::ConfirmListed) {
             return ConfirmListed(*req, result);
+        }
+        if (req->Kind == EKind::ListAncestor) {
+            return ListAncestor(*req, result);
         }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
@@ -551,10 +571,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         if (Result->SourceDatabaseIdentity) {
             SendRequest(TRequest{.Kind = EKind::DescribeDatabase, .SrcPath = CanonizePath(Request.SourceDatabase),
                 .Recheck = true});
-            return true;
         }
         for (const auto& [src, dst] : Roots) {
-            if (Result->SourceRootIdentities.contains(src)) {
+            // A walk checked its roots and listings already; a check-only round has only these.
+            if ((!Result->SourceDatabaseIdentity || Request.VerifyOnly) && Result->SourceRootIdentities.contains(src)) {
                 SendRequest(TRequest{.Kind = EKind::DescribeRoot, .SrcPath = src, .DstPath = dst, .Recheck = true});
             }
         }
@@ -563,17 +583,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
 
     // Each listing must come from the directory the walk reached: one served by another database authorizes nothing.
     bool CheckListing(const TString& path, const NYdb::NScheme::TListDirectoryResult& result) {
-        const auto expected = DirIdentities.Value(path, TString());
-        if (expected) {
+        if (const auto expected = DirIdentities.Value(path, TString())) {
             const auto listed = CreatedAtIdentity(result.GetEntry());
             if (listed != expected) {
                 FailMismatch(TStringBuilder() << "Source listing of " << path << " is from another database: created at "
                     << expected << ", listed at " << (listed ? listed : "unknown"));
                 return false;
             }
-            return true;
         }
-        // A tenant root has no plan step: its .sys child carries the database identity.
+        // The database's .sys child carries its identity when that came from .sys.
         const auto& identity = Result->SourceDatabaseIdentity;
         if (path != CanonizePath(Request.SourceDatabase) || !identity.StartsWith(SysDirPrefix)) {
             return true;
@@ -590,6 +608,46 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return false;
         }
         return true;
+    }
+
+    // A scope root below the database, with no stored pair of identities, is tied to the database by listings.
+    bool NeedsAnchor(const TString& root, const TString& identity) const {
+        const auto database = CanonizePath(Request.SourceDatabase);
+        return identity && Result->SourceDatabaseIdentity && root.StartsWith(database + "/")
+            && (!Request.SourceDatabaseIdentity || !Request.SourceRootIdentities.contains(root));
+    }
+
+    // Lists from the database down to the scope root: each listing is checked by the one above it.
+    void ListAncestor(TRequest& req, const NYdb::NScheme::TListDirectoryResult& result) {
+        if (!result.IsSuccess()) {
+            if (MaybeRetry(req, result)) {
+                return;
+            }
+            return Fail(TStringBuilder() << "Cannot list " << req.SrcPath << " to check source root " << req.Root
+                << ": " << StatusString(result));
+        }
+        if (!CheckListing(req.SrcPath, result)) {
+            return;
+        }
+        const TString name(TStringBuf(req.Root).substr(req.SrcPath.size() + 1).Before('/'));
+        const auto next = ChildOf(req.SrcPath, name);
+        const auto* entry = FindIfPtr(result.GetChildren(), [&](const auto& child) { return child.Name == name; });
+        const auto listed = entry ? CreatedAtIdentity(*entry) : TString();
+        if (next != req.Root) {
+            if (!listed) {
+                return Fail(TStringBuilder() << "Cannot tie source root " << req.Root << " to database "
+                    << CanonizePath(Request.SourceDatabase) << ": " << next << " is not listed with a creation step");
+            }
+            DirIdentities.emplace(next, listed);
+            return SendRequest(TRequest{.Kind = EKind::ListAncestor, .SrcPath = next, .Root = req.Root});
+        }
+        const auto described = DirIdentities.Value(req.Root, TString());
+        if (listed != described) {
+            return FailMismatch(TStringBuilder() << "Source root " << req.Root << " is not in the described database: "
+                << "described at " << described << ", listed at " << (listed ? listed : "unknown"));
+        }
+        ListDirectory(req.Root);
+        MaybeDone();
     }
 
     // A database root has TxId 1 everywhere, so the plan step tells clusters apart; a tenant root has none.
@@ -908,6 +966,10 @@ public:
             return Fail("Path-scoped rounds are not supported yet");
         }
         if (Request.VerifyOnly) {
+            if (!Request.SourceDatabaseIdentity && Request.SourceRootIdentities.empty()) {
+                // Nothing to check the source against: only a walk can establish its identity.
+                return Fail("No stored source identity to verify: a walk must check the source first");
+            }
             // The checks a walk ends with, against the stored identities.
             Result->Walked = false;
             Result->SourceDatabaseIdentity = Request.SourceDatabaseIdentity;

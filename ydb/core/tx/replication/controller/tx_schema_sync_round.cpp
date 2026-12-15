@@ -338,23 +338,20 @@ private:
         for (const auto& seen : result.Objects) {
             seenByPath[seen.SrcPath] = &seen;
         }
-        bool replicated = false;
-        bool matched = false;
+        // Creation TxIds can repeat across clusters: every replicated object must match, not just some.
         for (const auto& [_, object] : state.Objects) {
             if (object.State != ESchemaObjectState::Active || !object.TargetId) {
                 continue;
             }
-            replicated = true;
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
-            if (seen && seen->Identity == object.SrcIdentity) {
-                matched = true;
-            } else if (seen && seen->Finished) {
+            if (!seen) {
+                return TStringBuilder() << "Source identity not adopted: the replicated " << ObjectNoun(object) << ' '
+                    << object.SrcPath << " is not in the source";
+            }
+            if (seen->Identity != object.SrcIdentity) {
                 return TStringBuilder() << "Source identity not adopted: " << object.SrcPath
                     << " is another " << ObjectNoun(object) << " than the replicated one";
             }
-        }
-        if (replicated && !matched) {
-            return "Source identity not adopted: the source holds none of the replicated objects";
         }
         return {};
     }

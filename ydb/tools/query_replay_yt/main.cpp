@@ -31,7 +31,6 @@ constexpr size_t MaxOutputFieldBytes = 1024 * 1024; // 1 MiB per heavy text fiel
 constexpr TStringBuf TruncatedSuffix = "...[truncated]";
 constexpr TStringBuf FailedToFindUdfPrefix = "Failed to find UDF function: ";
 
-// "Failed to find UDF function: Unicode.IsUtf" → "Unicode"
 TString ExtractMissingUdfModule(const TString& message) {
     const size_t pos = message.find(FailedToFindUdfPrefix);
     if (pos == TString::npos) {
@@ -143,12 +142,9 @@ public:
         }
     }
 
-    // After a failed --udf-file: missing module that is absent from the registry
-    // is setup degradation. Modules already registered (e.g. static Math) stay
-    // compile_error.
     TString ResolveFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status,
         const TString& message) const {
-        if (UdfLoadFailed && status == TQueryReplayEvents::CompileError && FunctionRegistry) {
+        if (UdfLoadFailed && status == TQueryReplayEvents::CompileError) {
             const TString module = ExtractMissingUdfModule(message);
             if (!module.empty() && FunctionRegistry->GetModuleFunctions(module).empty()) {
                 return "udf_load_failed";
@@ -411,7 +407,6 @@ int main(int argc, const char** argv) {
 
     for (const auto& [udf, udfInJob] : GetJobFiles(config.UdfFiles)) {
         if (!NFs::Exists(udf)) {
-            // Let the mapper record udf_load_failed; do not abort upload/map setup.
             Cerr << "Skipping missing --udf-file for YT upload: " << udf << Endl;
             continue;
         }

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 import threading
 
+import ydb
+
 from ydb.tests.stress.common.common import WorkloadBase
 
 
@@ -33,6 +35,7 @@ class WorkloadInsertDelete(WorkloadBase):
             True,
         )
         i = 1
+        idempotent = ydb.RetrySettings(idempotent=True)
         while not self.is_stop_requested():
             self.client.query(
                 f"""
@@ -50,6 +53,7 @@ class WorkloadInsertDelete(WorkloadBase):
                 WHERE i64Val % 2 == 1
             """,
                 False,
+                retry_settings=idempotent,
             )
 
             actual = self.client.query(
@@ -57,6 +61,7 @@ class WorkloadInsertDelete(WorkloadBase):
                 SELECT COUNT(*) as cnt, SUM(i64Val) as vals, SUM(id) as ids FROM `{table_path}`
             """,
                 False,
+                retry_settings=idempotent,
             )[0].rows[0]
             expected = {"cnt": i, "vals": i * (i + 1) * 5, "ids": i * (i + 1)}
             if actual != expected:

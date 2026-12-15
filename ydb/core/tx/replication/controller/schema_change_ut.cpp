@@ -230,6 +230,56 @@ private:
     TVector<TEvPipeCache::TEvForward::TPtr> Pending;
 };
 
+class TIndexRemovalGate: public TActorBootstrapped<TIndexRemovalGate> {
+public:
+    TIndexRemovalGate(const TActorId& pipeCache, const TActorId& notify)
+        : PipeCache(pipeCache)
+        , Notify(notify)
+    {
+    }
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+    }
+
+private:
+    void Handle(TEvPipeCache::TEvForward::TPtr& ev) {
+        if (ev->Get()->Ev->Type() == NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType) {
+            const auto& record = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction*>(ev->Get()->Ev.Get())->Record;
+            const bool removesIndex = AnyOf(record.GetTransaction(), [](const auto& tx) {
+                return tx.HasDropIndex() || tx.HasCancelIndexBuild();
+            });
+            if (removesIndex) {
+                Send(Notify, new TEvents::TEvWakeup(record.GetTxId()));
+                Pending.emplace(record.GetTxId(), std::move(ev));
+                return;
+            }
+        }
+
+        Send(ev->Forward(PipeCache));
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        const auto held = Pending.find(ev->Get()->Tag);
+        UNIT_ASSERT(held != Pending.end());
+        Send(held->second->Forward(PipeCache));
+        Pending.erase(held);
+    }
+
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvPipeCache::TEvForward, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            Send(ev->Forward(PipeCache));
+        }
+    }
+
+    const TActorId PipeCache;
+    const TActorId Notify;
+    THashMap<ui64, TEvPipeCache::TEvForward::TPtr> Pending;
+};
+
 template <bool CreateStream, bool DropStream = false>
 class TProposalRecorder: public TActorBootstrapped<TProposalRecorder<CreateStream, DropStream>> {
     using TBase = TActorBootstrapped<TProposalRecorder<CreateStream, DropStream>>;
@@ -6958,6 +7008,48 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
         const auto state = DescribeReplication(env, env.Info)->Get()->Record.GetState();
         UNIT_ASSERT_C(!state.HasError(), state.DebugString());
+    }
+
+    Y_UNIT_TEST(ShouldFinishDoneWhenCancellationRemovesIndexBeforeDropIndex) {
+        // given
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        const auto pipeService = MakePipePerNodeCacheID(false);
+        const auto pipeCache = runtime.GetLocalServiceId(pipeService);
+        const auto gate = runtime.Register(new TIndexRemovalGate(pipeCache, env.GetSender()));
+        runtime.RegisterService(pipeService, gate);
+        env.AlterReplication(MakeDoneRequest(env.Info, 1107));
+        env.StopWorker(worker);
+        const auto cancel = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(cancel, "DONE did not propose the index build cancellation");
+
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        auto dropIndex = MakeSchemaChange(400, 20, 3, false);
+        dropIndex.MutableIndexes();
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, dropIndex));
+        const auto drop = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(drop, "Deferred DROP INDEX was not proposed");
+
+        runtime.RegisterService(pipeService, pipeCache);
+        env.SendAsync(gate, new TEvents::TEvWakeup(cancel->Get()->Tag));
+        UNIT_ASSERT_C(WaitFor([&] {
+            return env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize() == 0;
+        }, 150), "Cancellation did not remove the replica index");
+        env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(env.GetSchemeshardId("/Root/replica1"),
+            new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(cancel->Get()->Tag));
+
+        // when
+        env.SendAsync(gate, new TEvents::TEvWakeup(drop->Get()->Tag));
+
+        // then
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(release, "DROP INDEX barrier did not release the worker: "
+            << DescribeReplication(env, env.Info)->Get()->Record.GetState().DebugString());
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, dropIndex);
+        SendHeartbeat(env, env.Info.ControllerId, env.Base, TRowVersion(500, 0));
+        env.StopWorker(env.Base);
+        AssertEventuallyDone(env, env.Info);
     }
 
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {

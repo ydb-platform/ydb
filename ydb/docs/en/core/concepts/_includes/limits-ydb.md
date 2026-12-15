@@ -60,7 +60,7 @@ In previous versions of {{ ydb-short-name }}, queries were executed using an API
 || Parameter | Value | Explanation | Status on limit violation ||
 || Maximum number of rows in query result
 | 1000
-| Full results of some queries executed via the `ExecuteDataQuery` method may contain more rows than allowed. In this case, the maximum allowed number of rows will be returned in response to the query, and the result will have the `truncated` flag set.
+| Full results of some queries executed via the `ExecuteDataQuery` method may contain more rows than allowed. In this case, the maximum allowed number of rows will be returned in response to the query, and the result will have the `truncated` flag set. To read a full result with the Python SDK, use [Query Service](../../dev/example-app/python/index.md#full-result).
 | SUCCESS ||
 || Maximum size of query result
 | 50 MB

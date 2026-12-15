@@ -572,3 +572,19 @@ Example of a `SELECT` with unlimited data and implicit transaction control:
    ```
 
 {% endlist %}
+
+## Reading a full result with Query Service {#full-result}
+
+When migrating from Table Service to Query Service, check where the error occurs. In the synchronous Python SDK 3.31.2, the session returned by `driver.table_client.session().create()` does not support the context manager protocol. Using it in a `with` statement raises `TypeError` before the query is sent. If you manage the session directly, call `session.delete()` in a `finally` block. Once `transaction(...).execute(...)` sends the query, the SDK can raise `TruncatedResponseError` if the server [truncates the result](../../../concepts/limits-ydb.md#query).
+
+If the result fits in memory, run the query with `QuerySessionPool.execute_with_retries()` and read the rows from every result set. The example uses `ORDER BY` to specify the row order.
+
+```python
+def read_episode_titles(pool: ydb.QuerySessionPool):
+    result_sets = pool.execute_with_retries(
+        "SELECT title FROM episodes ORDER BY series_id, season_id, episode_id;"
+    )
+    return [row.title for result_set in result_sets for row in result_set.rows]
+```
+
+For large results, use [streaming](#iterating).

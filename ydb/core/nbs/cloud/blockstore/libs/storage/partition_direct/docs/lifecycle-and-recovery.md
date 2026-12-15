@@ -134,7 +134,20 @@ request timeout ends only the caller's accounting of the request. The
 transport request completes when DDisk answers, when the request fails
 before DDisk accepts it (it is not delivered, or the DDisk session is
 reset while the request waits for it), or when the node of the DDisk
-disconnects.
+disconnects. After a disconnect DDisk may still run the Sync. The DBG
+then opens a new DDisk session before it sends another Sync to that
+DDisk, and DDisk rejects the rest of a Sync of a replaced session.
+
+The direct-session transport (`UseDirectSessionTransport`, off by
+default) completes a request in one more case, and the registry does not
+protect against it. This transport creates a new reply route for a node
+each time it sends a connect request to that node, also when the
+interconnect session is unchanged, and fails the requests that wait on
+the previous route with a "Session broken" error. A retried PB
+connection is an example of such a connect request. The DDisk session
+stays the same, so DDisk may still apply a Sync that failed this way
+after the dirty map released its range, and can overwrite the data of a
+later Sync to the same blocks.
 
 A Sync that never completes keeps its block range blocked on its DDisk.
 For example, in a cross-node flush DDisk can wait for its source read

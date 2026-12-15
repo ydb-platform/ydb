@@ -91,6 +91,7 @@ ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/tests/integration/topic TxUsageTable.WriteToTopic_Invalid_Session
 ydb/public/sdk/cpp/tests/integration/topic/with_direct_read TxUsageTable.DirectRead_WriteToTopic_Invalid_Session
+ydb/services/datastreams/ut DataStreams.TestReservedResourcesMetering
 ydb/services/persqueue_v1/ut TPersQueueTest.DirectReadNotCached
 ydb/services/persqueue_v1/ut/direct_read_restore_ut TDirectReadRestoreRaceTest.StopDirectReadOnGenerationBumpWhileRestoreStuck
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootBalancerOnlyCombinedStress
@@ -103,6 +104,7 @@ ydb/tests/compatibility/common test_followers.py.TestFollowersCompatibility.test
 ydb/tests/compatibility/common test_vdisk_leader_election.py.TestVDiskLeaderElectionRolling.test_rolling_upgrade_and_downgrade_with_election_disabled[rolling_stable_to_current]
 ydb/tests/compatibility/federated_queries test_external_data_source.py.TestExternalDataTableMixedCluster.test_external_data_source[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/federated_queries test_external_data_source_secret.py.TestExternalDataSourceSecretCompatibilityMixedCluster.test_external_data_source_secret_object_schema_compatibility[mixed_prestable-27-1-1_and_stable-26-4-1]
+ydb/tests/compatibility/fq_streaming test_compatibility.py.TestStreamingCompatibility.test_compatibility[True-kikimr0]
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_exact_feature_config[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-strict]

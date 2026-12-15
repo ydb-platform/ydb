@@ -45,6 +45,15 @@ class TestYdbWorkload(StressFixture):
             result = pool.execute_with_retries(f"SELECT COUNT(*) AS n FROM `{queue.table_name}`")
             assert result[0].rows[0].n == 1
 
+    def test_column_compaction(self):
+        stats = WorkloadStats(*EventKind.list())
+        with InstrumentedQuerySessionPool(self.driver, size=1) as pool:
+            queue = YdbQueue(0, self.database, stats, self.driver, pool, "column", False, blob_min_size=8)
+            queue.write()
+            queue.compact_table()
+            queue.compact_table()
+            assert stats.by_events_stats[EventKind.COMPACT]["Success"].get() == 2
+
     @pytest.mark.parametrize('mode', ['row', 'column'])
     def test(self, mode: str):
         duration = int(self.base_duration)

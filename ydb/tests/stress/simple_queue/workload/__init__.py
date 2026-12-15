@@ -258,6 +258,7 @@ class YdbQueue(object):
         self._make_directory(self.working_dir)
         self._make_directory(self.copies_dir)
         self.mode = mode
+        self.cascade_compaction = True
         self.in_memory = in_memory
         print("Working dir %s" % self.working_dir)
         if table_name is None:
@@ -304,13 +305,16 @@ class YdbQueue(object):
     def update_stats(self, event):
         self.stats.save_event(event)
 
-    def send_query(self, query, parameters, event_kind):
+    def send_query(self, query, parameters, event_kind, *, propagate_bad_request=None):
         try:
             result_list = self.pool.execute_with_retries(query, parameters=parameters, retry_settings=ydb.RetrySettings(max_retries=0), settings=self.ops, operation_name=event_kind)
             self.update_stats(event_kind)
             return result_list
         except ydb.Error as e:
-            # print(f'{event_kind}: produced an error {e}')
+            if propagate_bad_request is not None and isinstance(e, ydb.BadRequest):
+                issues = list(e.issues or ())
+                if len(issues) == 1 and issues[0].message == propagate_bad_request and not issues[0].issues:
+                    raise
             self.stats.save_event(event_kind, e.status)
             return None
         except Exception as e:
@@ -489,8 +493,18 @@ class YdbQueue(object):
                 self.nullable_columns_with_default.get(self.table_name, set()).discard(val)
 
     def compact_table(self):
-        query = "ALTER TABLE `{}` COMPACT WITH (CASCADE = true)".format(self.table_name)
-        self.send_query(query, parameters=None, event_kind=EventKind.COMPACT)
+        query = f"ALTER TABLE `{self.table_name}` COMPACT"
+        if self.cascade_compaction:
+            unsupported = "Cascade compaction is not supported for column tables" if self.mode == "column" else None
+            try:
+                self.send_query(
+                    query + " WITH (CASCADE = true)", None, EventKind.COMPACT,
+                    propagate_bad_request=unsupported,
+                )
+                return
+            except ydb.BadRequest:
+                self.cascade_compaction = False
+        self.send_query(query, None, EventKind.COMPACT)
 
     def pending_table_drops(self):
         duplicates = set()

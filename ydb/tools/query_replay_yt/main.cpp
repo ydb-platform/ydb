@@ -18,11 +18,9 @@
 #include <ydb/library/yql/utils/actor_log/log.h>
 
 #include <util/string/split.h>
-#include <util/string/strip.h>
 #include <util/system/fs.h>
 #include <util/datetime/base.h>
 #include <util/generic/yexception.h>
-#include <cctype>
 #include <exception>
 
 using namespace NActors;
@@ -32,43 +30,6 @@ namespace {
 constexpr size_t MaxOutputFieldBytes = 1024 * 1024; // 1 MiB per heavy text field
 constexpr TStringBuf TruncatedSuffix = "...[truncated]";
 constexpr TStringBuf FailedToFindUdfPrefix = "Failed to find UDF function: ";
-
-// Best-effort module name from --udf-file path:
-// libunicode_udf.so → Unicode, libreservoir_sampling_udf.so → ReservoirSampling.
-TString GuessUdfModuleFromPath(const TString& path) {
-    TString name = path;
-    const size_t slash = name.rfind('/');
-    if (slash != TString::npos) {
-        name = name.substr(slash + 1);
-    }
-    if (name.StartsWith("lib")) {
-        name = name.substr(3);
-    }
-    if (name.EndsWith(".so")) {
-        name.resize(name.size() - 3);
-    }
-    if (name.EndsWith("_udf")) {
-        name.resize(name.size() - 4);
-    }
-    name = StripString(name);
-    if (name.empty()) {
-        return {};
-    }
-
-    TVector<TString> parts;
-    Split(name, "_", parts);
-    TString out;
-    for (TString part : parts) {
-        part = StripString(part);
-        if (part.empty()) {
-            continue;
-        }
-        part.to_lower();
-        part[0] = toupper(part[0]);
-        out += part;
-    }
-    return out;
-}
 
 // "Failed to find UDF function: Unicode.IsUtf" → "Unicode"
 TString ExtractMissingUdfModule(const TString& message) {
@@ -145,7 +106,6 @@ class TQueryReplayMapper
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
     bool UdfLoadFailed = false;
-    THashSet<TString> FailedUdfModules;
 
 public:
     static TString GetFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) {
@@ -183,16 +143,14 @@ public:
         }
     }
 
-    // udf_load_failed only when the missing module matches a failed --udf-file
-    // and that module is not already registered (e.g. static Math).
+    // After a failed --udf-file: missing module that is absent from the registry
+    // is setup degradation. Modules already registered (e.g. static Math) stay
+    // compile_error.
     TString ResolveFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status,
         const TString& message) const {
-        if (status == TQueryReplayEvents::CompileError && !FailedUdfModules.empty()) {
+        if (UdfLoadFailed && status == TQueryReplayEvents::CompileError && FunctionRegistry) {
             const TString module = ExtractMissingUdfModule(message);
-            if (!module.empty()
-                    && FailedUdfModules.contains(module)
-                    && FunctionRegistry
-                    && FunctionRegistry->GetModuleFunctions(module).empty()) {
+            if (!module.empty() && FunctionRegistry->GetModuleFunctions(module).empty()) {
                 return "udf_load_failed";
             }
         }
@@ -221,14 +179,6 @@ public:
         NKikimr::NMiniKQL::TUdfModuleRemappings remappings;
         THashSet<TString> usedUdfPaths;
 
-        auto noteFailedUdf = [&](const TString& path) {
-            UdfLoadFailed = true;
-            const TString module = GuessUdfModuleFromPath(path);
-            if (!module.empty()) {
-                FailedUdfModules.insert(module);
-            }
-        };
-
         auto tryLoadUdf = [&](const TString& path) -> bool {
             try {
                 THashSet<TString> loadedModules;
@@ -236,13 +186,13 @@ public:
                 if (loadedModules.empty()) {
                     Cerr << "Failed to load UDF '" << path
                         << "': no UDF modules registered" << Endl;
-                    noteFailedUdf(path);
+                    UdfLoadFailed = true;
                     return false;
                 }
                 return true;
             } catch (const yexception& e) {
                 Cerr << "Failed to load UDF '" << path << "': " << e.what() << Endl;
-                noteFailedUdf(path);
+                UdfLoadFailed = true;
                 return false;
             }
         };
@@ -258,7 +208,7 @@ public:
             } else {
                 Cerr << "Failed to load UDF '" << realPath << "': file not found"
                     << " (also missing as '" << udfPath << "' in job cwd)" << Endl;
-                noteFailedUdf(realPath);
+                UdfLoadFailed = true;
             }
         }
 

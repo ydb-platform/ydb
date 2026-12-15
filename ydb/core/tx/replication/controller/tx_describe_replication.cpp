@@ -41,16 +41,20 @@ struct TTopicToDescribe {
 
 using TTargetToDescribe = std::variant<TTableToDescribe, TTopicToDescribe>;
 
+// Source statistics are optional: a stats request gets the available results after this time.
+constexpr auto DescribeStatsTimeout = TDuration::Seconds(5);
+
 class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Reply() {
-        // The next round starts at the first target sent after the first batch (or never sent) that did not answer.
+        // The next round starts at the first target sent after the first batch (or never sent) without fresh stats.
         std::optional<ui64> cursor;
         auto it = Targets.lower_bound(Cursor);
         for (ui32 i = 0; Sent && i < Targets.size(); ++i, ++it) {
             if (it == Targets.end()) {
                 it = Targets.begin();
             }
-            if (i >= MaxInflight && !Result.contains(it->first)) {
+            const auto* result = Result.FindPtr(it->first);
+            if (i >= MaxInflight && (!result || !std::visit([](const auto& x) { return x.has_value(); }, *result))) {
                 cursor = it->first;
                 break;
             }
@@ -160,6 +164,7 @@ public:
             const TActorId& proxy,
             ui64 revision,
             ui64 cursor,
+            TInstant deadline,
             TMap<ui64, TTargetToDescribe>&& targets)
         : Sender(sender)
         , Parent(parent)
@@ -167,6 +172,7 @@ public:
         , YdbProxy(proxy)
         , Revision(revision)
         , Cursor(cursor)
+        , DeadlineAt(deadline)
         , Targets(std::move(targets))
         , LogPrefix(CreateActorLogPrefix("TargetDescriber", ReplicationId))
     {
@@ -174,13 +180,13 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
-        if (!YdbProxy || Targets.empty()) {
+        const auto now = TActivationContext::Now();
+        if (!YdbProxy || Targets.empty() || now >= DeadlineAt) {
             return Reply();
         }
 
-        // Source statistics are optional: even a live proxy may never receive
-        // a response from the source. Return the available results on timeout.
-        constexpr auto timeout = TDuration::Seconds(5);
+        // Even a live proxy may never receive a response from the source: return the available results on timeout.
+        const auto timeout = DeadlineAt - now;
         Deadline = NYdb::TDeadline::AfterDuration(timeout);
         Schedule(timeout, new TEvents::TEvWakeup());
         // Start where the previous round stopped, so a timeout cannot starve the same targets.
@@ -207,6 +213,7 @@ private:
     const TActorId YdbProxy;
     const ui64 Revision;
     const ui64 Cursor;
+    const TInstant DeadlineAt;
     const TMap<ui64, TTargetToDescribe> Targets;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -224,6 +231,8 @@ private:
 class TController::TTxDescribeReplication: public TTxBase {
     const TActorId Sender;
     TEvController::TEvDescribeReplication::TPtr PubEv;
+    // Carried from the caller's first request through replays.
+    const std::optional<TInstant> Deadline;
     TEvPrivate::TEvDescribeTargetsResult::TPtr PrivEv;
     TReplication::TPtr Replication;
     THolder<TEvController::TEvDescribeReplicationResult> Result;
@@ -285,10 +294,12 @@ class TController::TTxDescribeReplication: public TTxBase {
     }
 
 public:
-    explicit TTxDescribeReplication(TController* self, TEvController::TEvDescribeReplication::TPtr& ev)
+    explicit TTxDescribeReplication(TController* self, TEvController::TEvDescribeReplication::TPtr& ev,
+            std::optional<TInstant> deadline)
         : TTxBase("TxDescribeReplication", self)
         , Sender(ev->Sender)
         , PubEv(ev)
+        , Deadline(deadline)
     {
     }
 
@@ -565,7 +576,7 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
         if (Result) {
-            TVector<TEvController::TEvDescribeReplication::TPtr> queued;
+            TVector<std::pair<TEvController::TEvDescribeReplication::TPtr, TInstant>> queued;
             if (PrivEv) {
                 if (auto it = Self->TargetDescriberInfos.find(PrivEv->Sender); it != Self->TargetDescriberInfos.end()) {
                     for (const auto& waiter : it->second.Waiters) {
@@ -577,12 +588,20 @@ public:
                     Self->TargetDescriberInfos.erase(it);
                 }
             }
-            ctx.Send(Sender, Result.Release());
-            for (auto& ev : queued) {
-                Self->RunTxDescribeReplication(ev, ctx);
+            for (auto& [ev, deadline] : queued) {
+                if (deadline <= ctx.Now()) {
+                    // Out of time: answer with this round's stats instead of starting another round.
+                    auto result = MakeHolder<TEvController::TEvDescribeReplicationResult>();
+                    result->Record.CopyFrom(Result->Record);
+                    ctx.Send(ev->Sender, result.Release());
+                } else {
+                    Self->RunTxDescribeReplication(ev, ctx, deadline);
+                }
             }
+            ctx.Send(Sender, Result.Release());
         } else if (TargetsToDescribe) {
             Y_ABORT_UNLESS(Replication);
+            const auto deadline = Deadline.value_or(ctx.Now() + DescribeStatsTimeout);
             // Concurrent stats requests share a running describer that covers their targets.
             for (const auto& describer : Replication->GetTargetDescribers()) {
                 auto* info = Self->TargetDescriberInfos.FindPtr(describer);
@@ -596,7 +615,7 @@ public:
             // One describer per replication bounds its source requests: retry once the running one finishes.
             for (const auto& describer : Replication->GetTargetDescribers()) {
                 if (auto* info = Self->TargetDescriberInfos.FindPtr(describer)) {
-                    info->Queued.push_back(std::move(PubEv));
+                    info->Queued.emplace_back(std::move(PubEv), deadline);
                     return;
                 }
             }
@@ -612,6 +631,7 @@ public:
                 Replication->GetYdbProxy(),
                 Replication->GetCredentialsRevision(),
                 Replication->GetTargetDescriberCursor(),
+                deadline,
                 std::move(TargetsToDescribe)));
             Replication->AddTargetDescriber(describer);
             Self->TargetDescriberInfos.emplace(describer, std::move(info));
@@ -620,8 +640,10 @@ public:
 
 }; // TTxDescribeReplication
 
-void TController::RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx) {
-    Execute(new TTxDescribeReplication(this, ev), ctx);
+void TController::RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx,
+        std::optional<TInstant> deadline)
+{
+    Execute(new TTxDescribeReplication(this, ev, deadline), ctx);
 }
 
 void TController::RunTxDescribeReplication(TEvPrivate::TEvDescribeTargetsResult::TPtr& ev, const TActorContext& ctx) {

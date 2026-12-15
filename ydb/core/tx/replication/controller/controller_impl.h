@@ -314,7 +314,8 @@ private:
     void RunTxAlterReplication(TEvController::TEvAlterReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDropReplication(TEvController::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDropReplication(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
-    void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx);
+    void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx,
+        std::optional<TInstant> deadline = std::nullopt);
     void RunTxDescribeReplication(TEvPrivate::TEvDescribeTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDiscoveryTargetsResult(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
@@ -421,8 +422,8 @@ private:
         THashSet<ui64> Targets;
         // Stats requesters attached to the describer, besides its own sender.
         TVector<TActorId> Waiters;
-        // Stats requests replayed when the describer finishes.
-        TVector<TEvController::TEvDescribeReplication::TPtr> Queued;
+        // Stats requests replayed when the describer finishes, with their callers' deadlines.
+        TVector<std::pair<TEvController::TEvDescribeReplication::TPtr, TInstant>> Queued;
     };
     THashMap<TActorId, TTargetDescriberInfo> TargetDescriberInfos;
 

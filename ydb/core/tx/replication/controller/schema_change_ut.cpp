@@ -1540,7 +1540,8 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
     }
 
     void ReplyDescribeTable(TTestActorRuntime& runtime, TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev,
-        const TString& stream, ui32 completed, TDuration delay = TDuration::Zero())
+        const TString& stream, ui32 completed, TDuration delay = TDuration::Zero(),
+        NYdb::EStatus status = NYdb::EStatus::SUCCESS)
     {
         Ydb::Table::DescribeTableResult table;
         if (stream) {
@@ -1556,7 +1557,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             ev->Sender,
             ev->GetRecipientRewrite(),
             new TEvYdbProxy::TEvDescribeTableResponse(
-                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
+                NYdb::TStatus(status, {}),
                 std::move(table),
                 NYdb::NTable::TDescribeTableSettings()),
             0,
@@ -1702,12 +1703,49 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         UNIT_ASSERT_VALUES_EQUAL(requests[targets], late);
     }
 
+    Y_UNIT_TEST(LateTimeoutDoesNotStarveTargets) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        constexpr ui32 targets = 33;
+        runtime.SetScheduledLimit(1'000'000);
+        const auto info = StartPausedReplicationWithSourceStreams(env, targets);
+        TVector<ui64> requests;
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
+            [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
+                if (IsDescriberRequest(runtime, ev->Sender)) {
+                    requests.push_back(ev->Cookie);
+                    // The request sent after the first batch gets a deadline error before the describer's wakeup.
+                    if (requests.size() == targets) {
+                        ReplyDescribeTable(runtime, ev, TString(), 0, TDuration::Seconds(1), NYdb::EStatus::TIMEOUT);
+                    } else {
+                        ReplyDescribeTable(runtime, ev, TString(), 0, TDuration::Seconds(3));
+                    }
+                }
+            });
+        auto round = [&] {
+            env.SendAsync(info.ControllerId, MakeStatsRequest(info));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+                env.GetSender(),
+                TDuration::Seconds(30)));
+        };
+
+        round();
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), targets);
+        const auto late = requests.back();
+        round();
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2 * targets);
+        UNIT_ASSERT_VALUES_EQUAL(requests[targets], late);
+    }
+
     class TDescribeTargetsResultGate: public TDecorator {
     public:
         static constexpr ui64 Blocked = 26;
         static constexpr ui64 Release = 27;
         // Released + number of describer results that arrived while the first one was held.
         static constexpr ui64 Released = 1000;
+        static constexpr ui64 Query = 28;
+        // Counted + number of describer results that arrived after the release.
+        static constexpr ui64 Counted = 2000;
 
         TDescribeTargetsResultGate(THolder<IActor> actor, TActorId notify)
             : TDecorator(std::move(actor))
@@ -1726,8 +1764,12 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                 ctx.Send(Pending.Release());
                 return false;
             }
-            if (Pending && ev->GetTypeRewrite() == TEvPrivate::TEvDescribeTargetsResult::EventType) {
-                ++SeenWhileHeld;
+            if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Query) {
+                ctx.Send(Notify, new TEvents::TEvWakeup(Counted + SeenAfterRelease));
+                return false;
+            }
+            if (Used && ev->GetTypeRewrite() == TEvPrivate::TEvDescribeTargetsResult::EventType) {
+                ++(Pending ? SeenWhileHeld : SeenAfterRelease);
             }
             return true;
         }
@@ -1736,6 +1778,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const TActorId Notify;
         bool Used = false;
         ui64 SeenWhileHeld = 0;
+        ui64 SeenAfterRelease = 0;
         TAutoPtr<IEventHandle> Pending;
     };
 
@@ -1766,6 +1809,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             UNIT_ASSERT(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.TargetsSize(), 2);
         }
+        // The queued caller's deadline passed while it waited: it gets the finished round's stats, not a new round.
+        env.SendAsync(gate, new TEvents::TEvWakeup(TDescribeTargetsResultGate::Query));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
+            TDescribeTargetsResultGate::Counted + 1); // the released result itself
     }
 }
 

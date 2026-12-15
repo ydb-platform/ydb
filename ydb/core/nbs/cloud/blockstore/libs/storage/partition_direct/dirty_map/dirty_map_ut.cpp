@@ -104,6 +104,7 @@ void WriteToPrimaryHosts(
         MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 }
 
+// A flush Sync that a test left pending: its route and the key of its record.
 struct TPendingSync
 {
     THostRoute Route;

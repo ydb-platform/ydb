@@ -324,6 +324,16 @@ size_t TBaseFixture::ReplyUpdateRequests()
     return requests.size();
 }
 
+size_t TBaseFixture::ReplyUpdateDirtyMapStateRequests()
+{
+    auto requests =
+        std::move(PartitionDirectService->UpdateDirtyMapStateRequests);
+    for (auto& r: requests) {
+        r.Promise.SetValue(EPersistResult::Success);
+    }
+    return requests.size();
+}
+
 void TBaseFixture::FinishEraseRequests()
 {
     const auto executor = DirectBlockGroup->GetExecutor();
@@ -358,16 +368,6 @@ void TBaseFixture::CheckVChunkInvariants(TVChunk& vchunk)
 
     UNIT_ASSERT_VALUES_EQUAL("", error);
     UNIT_ASSERT_C(armed, "nothing will pick up the queued flush or erase work");
-}
-
-size_t TBaseFixture::ReplyUpdateDirtyMapStateRequests()
-{
-    auto requests =
-        std::move(PartitionDirectService->UpdateDirtyMapStateRequests);
-    for (auto& r: requests) {
-        r.Promise.SetValue(EPersistResult::Success);
-    }
-    return requests.size();
 }
 
 template <typename T>

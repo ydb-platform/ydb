@@ -30,6 +30,9 @@ constexpr ui16 BlockCount = 64;
 constexpr ui16 MaxRangeLength = 8;
 constexpr size_t MaxRecordCount = 40;
 constexpr size_t TraceLength = 60;
+// The runs are reproducible: a failure names its seed and step.
+constexpr ui64 SeedCount = 100;
+constexpr size_t StepCount = 3000;
 
 // Drives a dirty map with random operations and checks what it hands out
 // against a model of the DDisks:
@@ -38,7 +41,9 @@ constexpr size_t TraceLength = 60;
 // - a Sync is issued only to a desired enabled DDisk, and not over a locked
 //   DDisk range or a range that is being synchronized;
 // - a range sync of a DDisk starts only when the DDisk has no pending Sync over
-//   its range.
+//   its range;
+// - a DDisk that is up to date over a range is not offered for a read of the
+//   range while it has a pending Sync there.
 // After every operation the dirty map checks its own invariants. In the end
 // every blocker is released, and the map must flush and erase all records.
 class TFlushModel
@@ -376,10 +381,37 @@ private:
             return;
         }
         Trace(TStringBuilder() << "read " << range.Print());
-        for (auto& rangeHint: hint.RangeHints) {
-            rangeHint.Lock.Arm();
-        }
+        ArmReadHints(hint.RangeHints);
         Reads.push_back(std::move(hint.RangeHints));
+    }
+
+    void ArmReadHints(TVector<TReadRangeHint>& hints)
+    {
+        for (auto& hint: hints) {
+            hint.Lock.Arm();
+            if (hint.PBufferKey.Lsn != 0) {
+                continue;
+            }
+            for (THostIndex host = 0; host < HostCount; ++host) {
+                if (hint.HostMask.Get(host) &&
+                    IsUpToDate(host, hint.VChunkRange) &&
+                    HasPendingSync(host, hint.VChunkRange))
+                {
+                    Fail("a DDisk with a pending Sync is offered for a read");
+                }
+            }
+        }
+    }
+
+    // When no DDisk is up to date over a range, the dirty map offers the
+    // others for a read of it. The model does not judge that choice.
+    [[nodiscard]] bool IsUpToDate(THostIndex host, TBlockRange16 range) const
+    {
+        if (!Config.GetEnabledDDisks().Get(host)) {
+            return false;
+        }
+        const auto freshRange = DirtyMap->GetFreshRange(host);
+        return !freshRange || range.End < freshRange->Start;
     }
 
     void FinishRead()
@@ -457,9 +489,7 @@ private:
         sync.DestinationLock.back().Arm();
 
         auto hint = DirtyMap->MakeReadHint(sync.Range);
-        for (auto& rangeHint: hint.RangeHints) {
-            rangeHint.Lock.Arm();
-        }
+        ArmReadHints(hint.RangeHints);
         sync.SourceRead = std::move(hint.RangeHints);
         return true;
     }
@@ -753,9 +783,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapModelTest)
 {
     Y_UNIT_TEST(ShouldKeepFlushInvariantsUnderRandomOperations)
     {
-        for (ui64 seed = 0; seed < 32; ++seed) {
+        for (ui64 seed = 0; seed < SeedCount; ++seed) {
             TFlushModel model(seed);
-            model.Run(3000);
+            model.Run(StepCount);
         }
     }
 }

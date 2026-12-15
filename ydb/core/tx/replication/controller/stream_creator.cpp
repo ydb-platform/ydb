@@ -294,6 +294,13 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             return AlterTopic(ETopicOperation::SetRetention);
         }
 
+        if (consumer == consumers.end() && VerifyConsumerSettings) {
+            // A describe right after the add can be stale: add the consumer again.
+            TopicOperation = ETopicOperation::CreateConsumer;
+            Become(&TThis::StateAlterTopic);
+            return Retry();
+        }
+
         if (consumer != consumers.end()) {
             Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()));
         } else {

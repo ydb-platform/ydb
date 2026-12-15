@@ -10,12 +10,6 @@ A PB record is identified by `(TabletId, Generation, Lsn, DirectBlockGroupIndex)
 
 The log sequence number (LSN) is assigned by the client. It is a record identifier within the namespace, not a physical PB offset or a PDisk log LSN. An identical same-key write is idempotent and returns `OK`. A conflicting selector returns `INCORRECT_REQUEST`; conflicting payload data also returns `INCORRECT_REQUEST` when the stored checksums allow PB to detect the difference. Writes at or behind a persisted erase barrier return `OUTDATED`. A client must not use one LSN for different writes and expect overwrite semantics.
 
-{% note info %}
-
-Duplicate-payload conflict detection is under development. For a record written in the checksum-free on-disk format without payload checksums, PB currently compares only the selector metadata (`VChunkIndex`, `OffsetInBytes`, and `Size`). A same-key write with the same selector but different payload bytes can therefore be accepted as a duplicate and return `OK`. For any task that relies on or changes this behavior, inspect the latest `PreprocessPersistentBufferWrite` implementation and its focused tests before drawing conclusions.
-
-{% endnote %}
-
 The PB namespace contains a generation, while its erase barrier spans generations for one `(TabletId, DirectBlockGroupIndex)`. A client recovering an older generation can read or erase its records using the operation's record-generation field where available, while authenticating through its current session.
 
 ## Registration and Retirement
@@ -59,14 +53,11 @@ Erase is persistent state, including for records that are no longer present in t
 
 The client decides which records are safe to erase. For example, a partition may wait for all required data replicas and replacement PB copies; those conditions are outside the generic PB handler. A cutoff is particularly strong because it retires a prefix and older generations, so it must not be derived from an arbitrary completed write if earlier writes are still needed.
 
-## Integrity Formats {#integrity}
+## Checksums {#integrity}
 
-There are two related settings with different responsibilities:
+PB always stores checksums for record headers and data sectors and verifies them during recovery. Barrier and fast-erase headers also carry checksums.
 
-- `TDDiskConfig::EnableChecksums` controls payload checksum validation and forwarding through the DDisk/PB interface. Wire checksums are pure XXH3-64 values per 4 KiB block.
-- `TPersistentBufferFormat::EnableChecksums` controls the PB on-disk integrity format. Checksummed records store sector/header integrity information. The checksum-free format stores a record header unique ID in data sectors and preserves their original prefix bytes in metadata.
-
-The on-disk header flags identify the format of each record, so recovery and reads interpret an existing record according to its persisted format rather than the current setting alone. Sender payload checksums are an additional optional metadata array identified by `HAS_PAYLOAD_CHECKSUMS`; do not confuse them with the PB sector checksums or with DDisk's separate integrity chunks.
+`TDDiskConfig::EnableChecksums` controls payload checksum validation and forwarding through the DDisk/PB interface. The sender supplies one XXH3-64 value per 4 KiB block. When PB persists these values, it marks the optional array with `HAS_PAYLOAD_CHECKSUMS`. PB still protects its on-disk records when DDisk checksums are disabled.
 
 Header layout, signature correction, checksummed content length, and packed-record capacity are defined in [persistent_buffer_header.h](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/ddisk/persistent_buffer_header.h). A format change must preserve how replay distinguishes valid headers, data sectors, barriers, and erase records.
 

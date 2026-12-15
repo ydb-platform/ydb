@@ -1,12 +1,17 @@
+#include "bridge_common.h"
+
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
+#include <ydb/core/sys_view/common/events.h>
 
 #include <util/string/printf.h>
 #include <util/system/type_name.h>
+
+#include <set>
 
 constexpr bool VERBOSE = false;
 
@@ -136,6 +141,86 @@ Y_UNIT_TEST_SUITE(VDiskDbStat) {
         UNIT_ASSERT_VALUES_EQUAL(tabletReport->Get()->Record.GetStatus(), NKikimrProto::OK);
         UNIT_ASSERT_STRING_CONTAINS(tabletReport->Get()->Record.GetData(), "Collect:[1:17]");
         UNIT_ASSERT_VALUES_EQUAL(hugeReport->Get()->Record.GetStatus(), NKikimrProto::OK);
+    }
+}
+
+Y_UNIT_TEST_SUITE(VDiskPoolResourceStats) {
+    Y_UNIT_TEST(ReportsResourceValuesForStaticGroup) {
+        bool reported = false;
+        TEnvironmentSetup env(NBridgeTest::MakeUnbridgedSettings());
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvControllerUpdateDiskStatus) {
+                const auto& report = event->Get<TEvBlobStorage::TEvControllerUpdateDiskStatus>()->Record;
+                if (report.HasMetricsSequence()) {
+                    for (const auto& disk : report.GetVDisksMetrics()) {
+                        if (disk.HasVDiskId() && disk.GetVDiskId().GetGroupID() == 0 &&
+                                disk.HasDiskResourceAvailable() && disk.HasDiskResourceConsumed() && disk.HasBurstDurationRatio()) {
+                            UNIT_ASSERT_GT(disk.GetDiskResourceAvailable(), 0);
+                            reported = true;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        NBridgeTest::WaitUntil(env, [&] { return reported; }, "static VDisk resource metrics", TDuration::Seconds(1), 60);
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(ReportsResourceValuesAlongsideNormalVDiskMetrics) {
+        TEnvironmentSetup env({
+            .NodeCount = 1,
+            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) {
+                config.PDiskConfigOverlay.SetExpectedSlotCount(4);
+            },
+            .DiskType = NPDisk::DEVICE_TYPE_ROT,
+        });
+        env.CreateBoxAndPool(1, 2);
+        std::set<ui32> reportingGroups;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvControllerUpdateDiskStatus) {
+                const auto& report = event->Get<TEvBlobStorage::TEvControllerUpdateDiskStatus>()->Record;
+                if (!report.HasMetricsSequence()) {
+                    for (const auto& disk : report.GetVDisksMetrics()) {
+                        if (disk.HasDiskResourceAvailable() || disk.HasDiskResourceConsumed() || disk.HasBurstDurationRatio()) {
+                            UNIT_ASSERT(disk.HasVDiskId() && disk.HasState());
+                            UNIT_ASSERT(disk.HasDiskResourceAvailable() && disk.HasDiskResourceConsumed() && disk.HasBurstDurationRatio());
+                            reportingGroups.insert(disk.GetVDiskId().GetGroupID());
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        env.Sim(TDuration::Seconds(45));
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(reportingGroups.size(), 2);
+
+        using TEvSysView = NSysView::TEvSysView;
+        const auto readPool = [&]() {
+            const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+            env.Runtime->SendToPipe(env.TabletId, edge, new TEvSysView::TEvGetStoragePoolsRequest,
+                0, TTestActorSystem::GetPipeConfigWithRetries());
+            const auto response = env.WaitForEdgeActorEvent<TEvSysView::TEvGetStoragePoolsResponse>(edge);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.EntriesSize(), 1);
+            return record.GetEntries(0).GetInfo();
+        };
+
+        const auto initial = readPool();
+        UNIT_ASSERT_VALUES_EQUAL(initial.GetReportingVDiskCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(initial.GetExpectedVDiskCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(initial.GetDiskResourceAvailable(), 500'000'000);
+        UNIT_ASSERT(initial.HasBurstDurationRatio());
+
+        const std::vector<ui32> groups = env.GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        constexpr ui32 payloadSize = 1 << 20;
+        const TString payload(payloadSize, 'a');
+        env.PutBlob(groups.front(), TLogoBlobID(42, 1, 1, 0, payloadSize, 0), payload);
+        env.Sim(TDuration::Seconds(20));
+        const auto loaded = readPool();
+        UNIT_ASSERT_GT(loaded.GetDiskResourceConsumed(), 0);
     }
 }
 

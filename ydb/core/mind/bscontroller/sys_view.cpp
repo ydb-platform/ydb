@@ -588,11 +588,35 @@ void CopyInfo(TDstMap& dst, TDeletedSet& deleted, const TSrcMap& src, TChangedSe
 void TBlobStorageController::UpdateSystemViews() {
     const TMonotonic now = TActivationContext::Monotonic();
     const TDuration expiration = TDuration::Seconds(15);
+    struct TPoolResources {
+        ui32 Expected = 0;
+        ui32 Reporting = 0;
+        ui64 DiskResourceAvailable = 0;
+        ui64 DiskResourceConsumed = 0;
+        ui64 BurstDurationRatio = 0;
+    };
+    std::unordered_map<TBoxStoragePoolId, TPoolResources, THash<TBoxStoragePoolId>> poolResources;
     for (auto& [key, value] : VSlots) {
         if (!value->VDiskStatus && value->VDiskStatusTimestamp + expiration <= now) {
             value->VDiskStatus = NKikimrBlobStorage::ERROR;
             value->OnlyPhantomsRemain = false;
             SysViewChangedVSlots.insert(key);
+        }
+        if (value->Group && !value->Group->DDisk && IsDynamicGroup(value->GroupId)) {
+            TPoolResources& total = poolResources[value->Group->StoragePoolId];
+            ++total.Expected;
+            const auto& metrics = value->Metrics;
+            if (metrics.HasDiskResourceAvailable() && metrics.HasDiskResourceConsumed() && metrics.HasBurstDurationRatio()) {
+                ++total.Reporting;
+                total.DiskResourceAvailable += Min(metrics.GetDiskResourceAvailable(), Max<ui64>() - total.DiskResourceAvailable);
+                total.DiskResourceConsumed += Min(metrics.GetDiskResourceConsumed(), Max<ui64>() - total.DiskResourceConsumed);
+                total.BurstDurationRatio += Min(metrics.GetBurstDurationRatio(), Max<ui64>() - total.BurstDurationRatio);
+            }
+        }
+    }
+    for (const auto& [poolId, pool] : StoragePools) {
+        if (!pool.DDisk) {
+            SysViewChangedStoragePools.insert(poolId);
         }
     }
     for (auto& [key, value] : StaticVSlots) {
@@ -657,6 +681,19 @@ void TBlobStorageController::UpdateSystemViews() {
         CopyInfo(state.StoragePools, update->DeletedStoragePools, StoragePools, SysViewChangedStoragePools, finder,
             BridgeInfo.get());
         for (auto& [poolId, pb] : state.StoragePools) {
+            if (const auto it = poolResources.find(poolId); it != poolResources.end()) {
+                const TPoolResources& total = it->second;
+                pb.SetExpectedVDiskCount(total.Expected);
+                pb.SetReportingVDiskCount(total.Reporting);
+                if (total.Reporting) {
+                    pb.SetDiskResourceAvailable(total.DiskResourceAvailable);
+                    pb.SetDiskResourceConsumed(total.DiskResourceConsumed);
+                    pb.SetBurstDurationRatio(total.BurstDurationRatio);
+                }
+            } else {
+                pb.SetExpectedVDiskCount(0);
+                pb.SetReportingVDiskCount(0);
+            }
             if (const auto poolState = DatabaseSpace.GetPoolState(poolId)) {
                 if (poolState->BestColor) {
                     pb.SetBestSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(*poolState->BestColor));

@@ -75,6 +75,7 @@ PEERDIR(
     ydb/core/blobstorage/vdisk/scrub
     ydb/core/blobstorage/vdisk/synclog
     ydb/core/mind/bscontroller
+    ydb/core/sys_view/common
 )
 
 END()

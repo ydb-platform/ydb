@@ -14,7 +14,7 @@ PEERDIR(
 )
 
 SRCS(
-    skeleton_burst_counter_publisher_ut.cpp
+    skeleton_disk_resource_publisher_ut.cpp
     skeleton_oos_logic_ut.cpp
     skeleton_front_latency_ut.cpp
     skeleton_log_counters_ut.cpp

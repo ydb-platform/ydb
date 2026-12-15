@@ -27,9 +27,11 @@ public:
     void Take(ui64 volume);
     // Apply a live capacity change before charging the request.
     void Take(ui64 volume, ui64 capacityLimit);
-    // Cumulative {green, red} including idle time through this poll. An overlapping
-    // writer can finish adding its interval after the counters have been sampled.
+    // {green, red} since construction or the last TakeOverflowStats(), including idle time through this poll.
+    // An overlapping writer can finish adding its interval after the counters have been sampled.
     std::pair<ui64, ui64> OverflowStats();
+    // Take and clear each duration independently. A concurrent addition may land in either sample.
+    std::pair<ui64, ui64> TakeOverflowStats();
     void SetReplenishmentRate(ui64 volumePerSecond);
     void SetCapacity(ui64 capacityLimit);
 

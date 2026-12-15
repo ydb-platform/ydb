@@ -73,6 +73,7 @@ SRCS(
     vdisk_recoverylogwriter.h
     vdisk_response.cpp
     vdisk_response.h
+    vdisk_resource_values.h
     vdisk_syncneighbors.h
     vdisk_operation_broker.h
 )

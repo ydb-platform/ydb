@@ -821,6 +821,104 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         }, "stream created at the source");
     }
 
+    // A check-only round under PAUSE verifies the stored scope root too, not only the database.
+    Y_UNIT_TEST(PauseAfterRootMismatchKeepsCreateBlocked) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitFor([&] { return StoredRootIdentities(env).Contains("/Root/src="); }, "root identity stored");
+        UNIT_ASSERT(StoredDatabaseIdentity(env));
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.RmDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source root identity changed: /Root/src"); },
+            "root mismatch");
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.SetCreateStreamLimit(1);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "Source root identity changed: /Root/src");
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+    }
+
+    // Creation TxIds can repeat across clusters: one matching object does not let an upgraded catalog adopt a source.
+    Y_UNIT_TEST(UpgradedCatalogNeedsEveryObjectToAdopt) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        // Paused, nothing walks: the catalog loses its identities as one from before the upgrade.
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        // The source now holds t1 with the same TxId and no d/t2, as a foreign one with a colliding TxId would.
+        env.Exec(env.Source, "DROP TABLE `/Root/src/d/t2`;");
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        AssertReplicaKept(env, ids, "Source identity not adopted: the replicated table /Root/src/d/t2 is not in the source");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+    }
+
+    // A paused catalog without identities has nothing to verify: the waiting create needs a walk that checks the source.
+    Y_UNIT_TEST(PausedLegacyCatalogWaitsForSourceCheck) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitRound();
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        RebootWithoutDatabaseIdentity(env, "No stored source identity to verify", true);
+
+        env.SetCreateStreamLimit(1);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "No stored source identity to verify");
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+
+        // RESUME walks: the source holds every replicated object, so its identity is adopted and the create runs.
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
+        }, "stream created at the source");
+        UNIT_ASSERT(StoredDatabaseIdentity(env));
+    }
+
     // YDBBUGS-1536: rounds that cannot describe the root keep the targets.
     Y_UNIT_TEST(UndescribableRootKeepsTargets) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});

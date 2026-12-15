@@ -3,6 +3,7 @@
 #include "schema_sync.h"
 #include "topic_mirror.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
@@ -172,15 +173,27 @@ class TMockProxy: public TActor<TMockProxy> {
             return;
         }
         auto status = State->Inject(key);
-        if (!status && !State->Dirs.contains(path)) {
+        if (!status && !State->Dirs.contains(path) && !State->Paths.contains(path)) {
             status = NYdb::EStatus::SCHEME_ERROR;
         }
         if (status) {
             return Reply<TEvYdbProxy::TEvListDirectoryResponse>(ev, TProxyState::Status(*status),
                 NYdb::NScheme::TSchemeEntry(), std::vector<NYdb::NScheme::TSchemeEntry>());
         }
-        auto children = State->Calls[key] > 1 && State->Relisted.contains(path)
-            ? State->Relisted.at(path) : State->Dirs.at(path);
+        std::vector<NYdb::NScheme::TSchemeEntry> children;
+        if (State->Calls[key] > 1 && State->Relisted.contains(path)) {
+            children = State->Relisted.at(path);
+        } else if (State->Dirs.contains(path)) {
+            children = State->Dirs.at(path);
+        } else {
+            // A directory known only by its describable children, e.g. the database above the scope root.
+            for (const auto& [child, type] : State->Paths) {
+                if (ExtractParent(child) == TStringBuf(path) && child != path) {
+                    const auto createdAt = State->CreatedAt.Value(child, std::make_pair<ui64, ui64>(1, 1));
+                    children.push_back(Entry(TString(ExtractBase(child)), type, createdAt.first, createdAt.second));
+                }
+            }
+        }
         if (State->Calls[key] > 1) {
             EraseIf(children, [&](const auto& child) {
                 return State->ListedOnce.contains(TString(path) + "/" + TString(child.Name));
@@ -945,6 +958,104 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             UNIT_ASSERT(!result->Success);
             UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root identity changed: /Root/app was created at 100:7, now at 300:7");
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+        }
+        {
+            // The database still matches, but the scope root was replaced: the stored root is checked too.
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {100, 1};
+            f.State->CreatedAt["/Root/app"] = {300, 7};
+            auto request = f.Request();
+            request.SourceDatabaseIdentity = "100:1";
+            request.SourceRootIdentities = {{"/Root/app", "100:7"}};
+            request.VerifyOnly = true;
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT(result->SourceMismatch);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root identity changed: /Root/app was created at 100:7, now at 300:7");
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 1);
+        }
+        {
+            // A catalog from before identities were stored has nothing to verify: no check, no success.
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {100, 1};
+            auto request = f.Request({{"/Root/app/t", "5"}});
+            request.VerifyOnly = true;
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "No stored source identity to verify");
+            UNIT_ASSERT(result->SourceDatabaseIdentity.empty());
+            UNIT_ASSERT(result->SourceRootIdentities.empty());
+        }
+    }
+
+    // A first walk ties the scope root to the database it identified: a root and listing from B do not count for A.
+    Y_UNIT_TEST(FirstWalkTiesScopeRootToDatabase) {
+        auto setup = [](TFixture& f) {
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->CreatedAt["/Root"] = {100, 1}; // A answers the database describe and its recheck
+            f.State->CreatedAt["/Root/app"] = {200, 7}; // B answers the root describe and its listing
+            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9)};
+            f.State->Tables["/Root/app/t"] = TableProto(false);
+        };
+        auto fails = [](TFixture& f, TSchemaRoundRequest request, const TString& error) {
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT(result->SourceMismatch);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, error);
+            UNIT_ASSERT(result->Objects.empty());
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+        };
+        const TString notInDatabase = "Source root /Root/app is not in the described database: described at 200:7, listed at 100:7";
+        {
+            // A lists the database: its app is another directory.
+            TFixture f;
+            setup(f);
+            f.State->Dirs["/Root"] = {Entry("app", EType::Directory, 100, 7)};
+            fails(f, f.Request({{"/Root/app/t", "5"}}), notInDatabase);
+
+            // A stored root identity, with a database identity still to adopt, is tied the same way.
+            auto request = f.Request({{"/Root/app/t", "5"}});
+            request.SourceRootIdentities = {{"/Root/app", "200:7"}};
+            fails(f, std::move(request), notInDatabase);
+        }
+        {
+            // B lists the database too.
+            TFixture f;
+            setup(f);
+            f.State->ListedSelf["/Root"] = {200, 1};
+            f.State->Dirs["/Root"] = {Entry("app", EType::Directory, 200, 7)};
+            fails(f, f.Request(), "Source listing of /Root is from another database: created at 100:1, listed at 200:1");
+        }
+        {
+            // A tenant database: the .sys child of the listing ties it.
+            TFixture f;
+            setup(f);
+            f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->Paths["/Root/.sys"] = EType::Directory;
+            f.State->CreatedAt["/Root/.sys"] = {300, 5};
+            f.State->Dirs["/Root"] = {Entry(".sys", EType::Directory, 400, 5), Entry("app", EType::Directory, 200, 7)};
+            fails(f, f.Request(), "Source listing of /Root is from another database: /Root/.sys was created at 300:5, now at 400:5");
+        }
+        {
+            // One database answers everything: the root identity is stored, and later walks need no ancestor listing.
+            TFixture f;
+            setup(f);
+            f.State->Dirs["/Root"] = {Entry("app", EType::Directory, 200, 7)};
+            auto result = f.Run(f.Request());
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->SourceDatabaseIdentity, "100:1");
+            UNIT_ASSERT_VALUES_EQUAL(result->SourceRootIdentities.Value("/Root/app", ""), "200:7");
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root"), 1);
+
+            auto request = f.Request();
+            request.SourceDatabaseIdentity = "100:1";
+            request.SourceRootIdentities = {{"/Root/app", "200:7"}};
+            result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root"), 1);
         }
     }
 

@@ -110,15 +110,31 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
         return true;
     }
 
-    // The optional memory is given only within the elastic part of the limits
-    const double elasticPercent = optional ? ElasticMemoryPercent : 100;
-
     TTreeElement* leaf = GetLeaf();
     TTreeElement* failed = nullptr;
-    for (TTreeElement* node = leaf; node; node = NextParent(node)) {
-        if (!TryIncrease(node->MemoryUsage, bytes, GetElasticPart(node->MemoryFairShare, elasticPercent))) {
-            failed = node;
-            break;
+    if (optional && !SkippedDatabase) {
+        // Check ElasticMemoryPercent on the leaf's own share and on any ancestor subtree whose
+        // nominal share is compressed by sibling overshoot or an unpropagated limit shrink, while
+        // keeping compliant subtrees isolated from peers using their own mandatory cushions.
+        if (bytes <= static_cast<ui64>(std::numeric_limits<i64>::max()) && GetAvailability() < static_cast<i64>(bytes)) {
+            return false;
+        }
+        if (!TryIncrease(leaf->MemoryUsage, bytes, GetElasticPart(leaf->MemoryFairShare, ElasticMemoryPercent))) {
+            return false;
+        }
+        for (TTreeElement* node = NextParent(leaf); node; node = NextParent(node)) {
+            if (!TryIncrease(node->MemoryUsage, bytes, node->MemoryFairShare)) {
+                failed = node;
+                break;
+            }
+        }
+    } else {
+        const double elasticPercent = optional ? ElasticMemoryPercent : 100;
+        for (TTreeElement* node = leaf; node; node = NextParent(node)) {
+            if (!TryIncrease(node->MemoryUsage, bytes, GetElasticPart(node->MemoryFairShare, elasticPercent))) {
+                failed = node;
+                break;
+            }
         }
     }
 
@@ -126,6 +142,11 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
         for (TTreeElement* node = leaf; node != failed; node = NextParent(node)) {
             node->MemoryUsage -= bytes;
         }
+        return false;
+    }
+
+    if (optional && !SkippedDatabase && GetAvailability() < 0) {
+        DecreaseUsage(bytes);
         return false;
     }
 
@@ -168,10 +189,36 @@ void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
 }
 
 i64 TSchedulableMemory::GetAvailability() const {
-    i64 availability = std::numeric_limits<i64>::max();
-    for (const TTreeElement* node = GetLeaf(); node; node = NextParent(node)) {
-        availability = Min(availability, CalculateAvailability(
-            node->MemoryUsage, GetElasticPart(node->MemoryFairShare, ElasticMemoryPercent)));
+    const TTreeElement* boundedChild = GetLeaf();
+    if (SkippedDatabase) {
+        i64 availability = std::numeric_limits<i64>::max();
+        for (const TTreeElement* node = boundedChild; node; node = NextParent(node)) {
+            availability = Min(availability, CalculateAvailability(
+                node->MemoryUsage, GetElasticPart(node->MemoryFairShare, ElasticMemoryPercent)));
+        }
+        return availability;
+    }
+
+    i64 availability = CalculateAvailability(
+        boundedChild->MemoryUsage, GetElasticPart(boundedChild->MemoryFairShare, ElasticMemoryPercent));
+    for (const TTreeElement* node = boundedChild; ; ) {
+        const TTreeElement* parent = NextParent(node);
+        if (!parent) {
+            break;
+        }
+        const ui64 parentShare = parent->MemoryFairShare;
+        if (parentShare != NHdrf::Infinity()) {
+            const ui64 childUsage = boundedChild->MemoryUsage;
+            const ui64 parentUsage = parent->MemoryUsage;
+            const ui64 siblingsUsage = parentUsage > childUsage ? parentUsage - childUsage : 0;
+            const ui64 childReachable = parentShare > siblingsUsage ? parentShare - siblingsUsage : 0;
+            if (childReachable < boundedChild->MemoryFairShare) {
+                availability = Min(availability, CalculateAvailability(
+                    childUsage, GetElasticPart(childReachable, ElasticMemoryPercent)));
+            }
+            boundedChild = parent;
+        }
+        node = parent;
     }
     return availability;
 }

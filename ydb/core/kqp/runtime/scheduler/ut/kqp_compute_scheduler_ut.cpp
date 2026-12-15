@@ -4374,25 +4374,25 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(q2->MemoryFairShare.load(), 250);
 
         // Child1 fills its 250 share and overshoots unconditionally by 100 -> parentPool usage is 350/500.
-        // Elastic part (80%) of parentPool is 400 -> only 50 optional / 150 mandatory left on parentPool,
-        // even though q2/childPool2 have 200 optional / 250 mandatory and root has 150 optional / 350 mandatory.
+        // Remaining reachable budget on parentPool for child2/q2 is 500 - 350 = 150 -> 80% elastic part is 120
+        // (preserving 30 mandatory cushion inside the remaining 150), even though q2/childPool2 nominal share is 250.
         UNIT_ASSERT(m1.TryIncreaseUsage(250));
         m1.IncreaseUsage(100);
         UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 350);
         UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 350); // named-pool usage only (defaultPool skips TDatabase)
-        UNIT_ASSERT_VALUES_EQUAL(m2.GetAvailability(), 50);
+        UNIT_ASSERT_VALUES_EQUAL(m2.GetAvailability(), 120);
 
-        // Optional allocation past intermediate parentPool's elastic part (400) fails with clean rollback.
-        UNIT_ASSERT(!m2.TryIncreaseUsage(51, /* optional */ true));
+        // Optional allocation past q2's compressed elastic limit (120) fails before touching ancestors.
+        UNIT_ASSERT(!m2.TryIncreaseUsage(121, /* optional */ true));
         UNIT_ASSERT_VALUES_EQUAL(q2->MemoryUsage.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(childPool2->MemoryUsage.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 350);
         UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 350);
         UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 650);
 
-        // Mandatory allocation up to intermediate parentPool's limit (500) succeeds, then stops at 500.
-        UNIT_ASSERT(m2.TryIncreaseUsage(50, /* optional */ true));
-        UNIT_ASSERT(m2.TryIncreaseUsage(100, /* optional */ false));
+        // Optional up to 120 + mandatory 30 up to intermediate parentPool's limit (500) succeeds, then stops at 500.
+        UNIT_ASSERT(m2.TryIncreaseUsage(120, /* optional */ true));
+        UNIT_ASSERT(m2.TryIncreaseUsage(30, /* optional */ false));
         UNIT_ASSERT(!m2.TryIncreaseUsage(1, /* optional */ false));
         UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 500);
         UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 500);
@@ -4415,6 +4415,85 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         m1.DecreaseDemand(250);
         m2.DecreaseDemand(250);
         UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 0);
+    }
+
+    Y_UNIT_TEST(TargetedPressureAndCompressedSubtreeOvershootCushion) {
+        /*
+            Scenario:
+            - Cross-pool and same-pool peers using 100% of their own mandatory share (pushing pool or root
+              above 80%) do NOT reduce a compliant query's availability or block its optional allocations.
+            - When a neighbor overshoots its share unconditionally (e.g. 750 / 500 on a 1000 node, leaving 250
+              physical bytes for a sibling pool with 5 child queries of 100 share each), the compressed pool
+              (250 reachable < 500 nominal) caps aggregate optional allocations in that pool at 80% * 250 = 200,
+              so all 5 optional consumers combined stop at 200 and preserve the 50 mandatory cushion without drift.
+        */
+        auto scheduler = MakeScheduler(1'000);
+        scheduler->AddOrUpdatePool("db1", "pA", {.Weight = 1.0, .MemoryLimit = 1'000});
+        scheduler->AddOrUpdatePool("db1", "pB", {.Weight = 1.0, .MemoryLimit = 1'000});
+
+        // 1. Same-pool & cross-pool isolation when mandatory peers use 100% of their share.
+        auto qNoble = scheduler->AddOrUpdateQuery("db1", "pA", 1);
+        auto qPeerSamePool = scheduler->AddOrUpdateQuery("db1", "pA", 2);
+        auto qPeerOtherPool = scheduler->AddOrUpdateQuery("db1", "pB", 3);
+        TSchedulableMemory mNoble(qNoble, 80);
+        TSchedulableMemory mPeerSame(qPeerSamePool, 80);
+        TSchedulableMemory mPeerOther(qPeerOtherPool, 80);
+
+        mNoble.IncreaseDemand(250);
+        mPeerSame.IncreaseDemand(250);
+        mPeerOther.IncreaseDemand(500);
+        scheduler->UpdateFairShare();
+
+        // Mandatory peers use 100% of their shares (250 + 500 = 750; with qNoble's 190 -> 940 > 800 on Root,
+        // and 440 > 400 = 80% of pA!). qNoble (share 250 -> elastic 200) stays completely isolated.
+        UNIT_ASSERT(mPeerSame.TryIncreaseUsage(250, /* optional */ false));
+        UNIT_ASSERT(mPeerOther.TryIncreaseUsage(500, /* optional */ false));
+        UNIT_ASSERT_VALUES_EQUAL(mPeerSame.GetAvailability(), -50);
+        UNIT_ASSERT_VALUES_EQUAL(mPeerOther.GetAvailability(), -100);
+        UNIT_ASSERT_VALUES_EQUAL(mNoble.GetAvailability(), 200);
+        UNIT_ASSERT(mNoble.TryIncreaseUsage(200, /* optional */ true));
+        UNIT_ASSERT_VALUES_EQUAL(mNoble.GetAvailability(), 0);
+        UNIT_ASSERT(!mNoble.TryIncreaseUsage(1, /* optional */ true));
+
+        mNoble.DecreaseUsage(200);
+        mPeerSame.DecreaseUsage(250);
+        mNoble.DecreaseDemand(250);
+        mPeerSame.DecreaseDemand(250);
+        UNIT_ASSERT(scheduler->RemoveQuery(1));
+        UNIT_ASSERT(scheduler->RemoveQuery(2));
+
+        // 2. Non-preemptible overshoot in pB (750 / 500 share -> 250 left on Root) with 5 queries in pA (100 share each).
+        mPeerOther.IncreaseUsage(250); // pB now holds 750
+        std::vector<NHdrf::NDynamic::TQueryPtr> queries;
+        std::vector<std::unique_ptr<TSchedulableMemory>> memories;
+        for (ui64 i = 0; i < 5; ++i) {
+            queries.push_back(scheduler->AddOrUpdateQuery("db1", "pA", 10 + i));
+            memories.push_back(std::make_unique<TSchedulableMemory>(queries.back(), 80));
+            memories.back()->IncreaseDemand(100);
+        }
+        scheduler->UpdateFairShare();
+
+        // Each of the 5 queries has leaf elastic share 80 (80% of 100), while compressed pA (250 reachable < 500)
+        // caps pA's aggregate elastic budget at 80% * 250 = 200 regardless of whether queries allocate evenly or greedily.
+        for (size_t i = 0; i < memories.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(memories[i]->GetAvailability(), Min<i64>(80, 200 - i * 40));
+            UNIT_ASSERT(memories[i]->TryIncreaseUsage(40, /* optional */ true));
+        }
+        for (auto& mem : memories) {
+            UNIT_ASSERT_VALUES_EQUAL(mem->GetAvailability(), 0);
+            UNIT_ASSERT(!mem->TryIncreaseUsage(1, /* optional */ true));
+        }
+        // Total usage is 750 + 5 * 40 = 950 -> exact 50 mandatory cushion remains on Root!
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 950);
+        UNIT_ASSERT(memories[0]->TryIncreaseUsage(50, /* optional */ false));
+        UNIT_ASSERT(!memories[1]->TryIncreaseUsage(1, /* optional */ false));
+
+        memories[0]->DecreaseUsage(50);
+        for (auto& mem : memories) {
+            mem->DecreaseUsage(40);
+        }
+        mPeerOther.DecreaseUsage(750);
+        mPeerOther.DecreaseDemand(500);
     }
 
     Y_UNIT_TEST(ConcurrentDemandUpdatesNeverUnderflowOrDrift) {

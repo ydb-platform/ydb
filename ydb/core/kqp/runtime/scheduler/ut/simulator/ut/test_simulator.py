@@ -189,9 +189,9 @@ class TestSimulator(unittest.TestCase):
             ("avail 1", "96"), ("avail 2", "204"),
             ("state", r"ok p0:\d+:745:500 p1:\d+:255:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
             # When p1 demands 600, active pools split 500 / 500 while idle p2..p4 stay at 0
-            # (query 2 availability is capped by root elastic budget: 800 - 500 = 300)
+            # (query 2 stays isolated from p0's 500 usage and sees its full 80% * 500 = 400 elastic share)
             ("demand 2 600", "ok"), ("update", "ok"),
-            ("avail 1", "-100"), ("avail 2", "300"),
+            ("avail 1", "-100"), ("avail 2", "400"),
             ("state", r"ok p0:\d+:500:500 p1:\d+:500:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
             ("query_end 1", "ok"), ("query_end 2", "ok"), ("update", "ok"),
             # All pools idle -> leftover budget splits evenly across all 5 pools
@@ -240,10 +240,11 @@ class TestSimulator(unittest.TestCase):
             ("mem 1 200 0", "ok"),
             ("demand 3 100", "ok"),
             ("update", "ok"),
-            # q1's huge demand does not starve q2; both see remaining node budget (800 - 200 = 600 optional)
+            # q1's huge demand does not starve q2; default queries share remaining node elastic budget (800 - 200 = 600),
+            # while named p1 (share 800) gets its own 80% * 800 = 640 elastic share without double-charging default's 200
             ("avail 1", "600"),
             ("avail 2", "600"),
-            ("avail 3", "600"),
+            ("avail 3", "640"),
             ("state", r"ok default:\d+:1000:200 p1:\d+:800:0"),
             ("mem 2 600 1", "ok"),
             ("mem 2 1 1", "no"),
@@ -403,10 +404,11 @@ class TestSimulator(unittest.TestCase):
                     "qstate",
                     "ok 1:heavy:600:600:0:1000:480 2:light:200:200:0:1000:160 10:default:-1:-1:200:0:600",
                 ),
-                # force_mem overshoots light pool's 200 share unconditionally -> negative avail
+                # force_mem overshoots light pool's 200 share unconditionally -> negative avail on q2 (-90),
+                # while heavy's reachable share is compressed from 600 to 1000 - 200 - 250 = 550 (80% -> 440)
                 ("force_mem 2 250", "ok"),
                 ("avail 2", "-90"),
-                ("qstate", "ok 1:heavy:600:600:0:1000:350 2:light:200:200:250:1000:-90 10:default:-1:-1:200:0:350"),
+                ("qstate", "ok 1:heavy:600:600:0:1000:440 2:light:200:200:250:1000:-90 10:default:-1:-1:200:0:350"),
                 ("free 2 50", "ok"),
                 ("query_end 10", "ok"),
                 ("update", "ok"),

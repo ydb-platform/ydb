@@ -509,6 +509,22 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(line, "truncated_fields=");
     }
 
+    Y_UNIT_TEST(LoggingFailedLoginKeepsPeerBeforeAttemptedName) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableLogConfig()->MutableUAClientConfig()->SetGrpcMaxMessageSize(238);
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, config);
+        const auto result = test.SendAuditLog({
+            {"component", "grpc-login"}, {"subject", "{none}"}, {"remote_address", "192.0.2.1"},
+            {"sanitized_token", "{none}"}, {"operation", "LOGIN"}, {"status", "ERROR"},
+            {"detailed_status", "UNAUTHORIZED"}, {"reason", "Invalid password"},
+            {"database", "/Root"}, {"login_user", "bob"},
+        });
+        UNIT_ASSERT_LE(NUnifiedAgent::SizeOf(AgentMessage(result)), 238);
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject={none}, remote_address=192.0.2.1");
+        UNIT_ASSERT_STRING_CONTAINS(result, "status=ERROR, detailed_status=UNAUTHORIZED");
+        UNIT_ASSERT(!result.Contains("login_user="));
+    }
+
     Y_UNIT_TEST(LoggingLoginKeepsFailureWhenTheAttemptedNameIsTooLong) {
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT, NKikimrConfig::TAppConfig{});
         const TString name(93, 'a');

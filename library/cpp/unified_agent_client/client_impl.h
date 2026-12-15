@@ -195,14 +195,12 @@ namespace NUnifiedAgent::NPrivate {
             bool Repeated = false;
 
             void Update(TFMaybe<size_t> value, ui64 firstSeqNo) {
-                if (value.Defined()) {
-                    Bytes = *value;
-                }
-                // Recheck the transport on a new stream unless it is still
-                // retrying the rejected head. The advertised limit may be
-                // higher than the gRPC receive filter on every connection.
-                if (RetrySeqNo != firstSeqNo || Bytes <= RetryBytes) {
-                    *this = {.Bytes = Bytes};
+                // Retain a measured rejection only while retrying the same
+                // head with the same advertised limit. A different receiver
+                // may accept the original record in full.
+                const size_t advertised = value.GetOrElse(Bytes);
+                if (RetrySeqNo != firstSeqNo || advertised != Bytes) {
+                    *this = {.Bytes = advertised};
                 }
             }
 

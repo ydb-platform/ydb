@@ -177,8 +177,13 @@ TEST(TGrpcBatch, OnlyAReceiveSizeErrorTightensTheWireLimit) {
 class TGrpcSessionTest : public ::testing::Test {
 protected:
     struct TReceiver final : NUnifiedAgentProto::UnifiedAgentService::Service {
-        size_t Advertised = 0;
-        std::atomic<size_t> FirstLimit{0};
+        struct TLimits {
+            size_t Advertised = 0;
+            size_t Enforced = 0;
+        };
+        // Each entry describes one connection. The last receiver stays in service.
+        TVector<TLimits> Streams{{}};
+        std::atomic<size_t> NextStream{0};
         std::atomic<size_t> PayloadBytes{0};
         std::atomic<ui64> SeqNo{0};
 
@@ -188,8 +193,9 @@ protected:
             if (!stream->Read(&request) || !request.HasInitialize()) {
                 return grpc::Status::CANCELLED;
             }
-            if (Advertised) {
-                ctx->AddInitialMetadata("ua-max-receive-message-size", std::to_string(Advertised));
+            const auto limits = Streams[Min(NextStream.fetch_add(1), Streams.size() - 1)];
+            if (limits.Advertised) {
+                ctx->AddInitialMetadata("ua-max-receive-message-size", std::to_string(limits.Advertised));
             }
             NUnifiedAgentProto::Response response;
             response.MutableInitialized()->SetSessionId("test");
@@ -201,11 +207,10 @@ protected:
                 if (!batch.SeqNoSize()) {
                     return grpc::Status::CANCELLED;
                 }
-                const auto limit = FirstLimit.exchange(0);
-                if (limit && request.ByteSizeLong() > limit) {
+                if (limits.Enforced && request.ByteSizeLong() > limits.Enforced) {
                     return {grpc::StatusCode::RESOURCE_EXHAUSTED,
                         "SERVER: Received message larger than max (" + std::to_string(request.ByteSizeLong())
-                            + " vs. " + std::to_string(limit) + ")"};
+                            + " vs. " + std::to_string(limits.Enforced) + ")"};
                 }
                 PayloadBytes = batch.GetPayload(0).size();
                 SeqNo = batch.GetSeqNo(0);
@@ -279,7 +284,7 @@ protected:
 };
 
 TEST_F(TGrpcSessionTest, SkippedMessageReleasesItsBudgetWithoutAck) {
-    Receiver.Advertised = 217;
+    Receiver.Streams = {{.Advertised = 217}};
     ASSERT_NO_FATAL_FAILURE(Start(512));
     auto first = MakeDefaultRecordConverter()->Convert(TLogRecord(TLOG_INFO, "", 0));
     first.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
@@ -298,7 +303,7 @@ TEST_F(TGrpcSessionTest, SkippedMessageReleasesItsBudgetWithoutAck) {
 
 TEST_F(TGrpcSessionTest, RetryUnmodifiedRecordOnReplacementReceiver) {
     // Neither stream advertises a limit. Only the first rejects the record.
-    Receiver.FirstLimit = 256 * 1024;
+    Receiver.Streams = {{.Enforced = 256 * 1024}, {}};
     ASSERT_NO_FATAL_FAILURE(Start(1024 * 1024));
     Session->Send(TClientMessage{TString(400 * 1024, 'x')});
     WaitUntilDrained();
@@ -310,8 +315,26 @@ TEST_F(TGrpcSessionTest, RetryUnmodifiedRecordOnReplacementReceiver) {
 }
 
 TEST_F(TGrpcSessionTest, RepeatedAdvertisementDoesNotOverrideTheReceiveFilter) {
-    Receiver.Advertised = 512 * 1024;
+    Receiver.Streams = {{.Advertised = 512 * 1024}};
     CheckConsecutiveOversizedRecords();
+}
+
+TEST_F(TGrpcSessionTest, ChangedAdvertisementRevalidatesThePendingRecord) {
+    Receiver.Streams = {{1024, 256}, {1024, 256}, {2048, 2048}};
+    ASSERT_NO_FATAL_FAILURE(Start(4096));
+    for (size_t i = 1; i <= 2; ++i) {
+        TClientMessage record{};
+        record.DeferredPayload = std::make_shared<TDeferredPayload>(TDeferredPayload{
+            .Size = 512,
+            .Format = [](size_t available) { return available >= 350 ? TString(available, 'a') : TString{}; },
+        });
+        Session->Send(std::move(record));
+        WaitUntilDrained();
+        EXPECT_EQ(Receiver.PayloadBytes.load(), 512u);
+        EXPECT_EQ(Counters->AcknowledgedMessages.Val(), i);
+    }
+    EXPECT_EQ(Counters->DroppedMessages.Val(), 0);
+    EXPECT_EQ(Counters->GrpcCalls.Val(), 3);
 }
 
 TEST_F(TGrpcSessionTest, ReuseMeasuredLimitOnTheSameStream) {

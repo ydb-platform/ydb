@@ -462,20 +462,35 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
     using TReductions = std::span<const TReduction>;
     const auto reductions = authenticated ? TReductions(bySid) : TReductions(byName);
     const TStringBuf lastField = anonymousSuccess ? "subject" : identity;
+    auto reduce = [&](TAuditLogParts& fields, TStringBuf key, size_t length) -> size_t {
+        if (!Shorten(fields, key, length)) {
+            return 0;
+        }
+        const auto bytes = size.Measure(fields);
+        if (bytes) {
+            parts = std::move(fields);
+        }
+        return bytes;
+    };
     for (bool allowPrefix : {false, true}) {
         if (partial && !allowPrefix) {
             continue;
         }
         auto fields = parts;
         for (const auto& step : reductions) {
-            if (!allowPrefix && !authenticated && step.Key == "remote_address") {
-                break;
-            }
-            if (Shorten(fields, step.Key, step.Bytes)) {
-                if (const auto bytes = size.Measure(fields)) {
-                    parts = std::move(fields);
+            if (!authenticated && step.Key == "remote_address") {
+                if (!allowPrefix) {
+                    break;
+                }
+                // Prefer the peer over an unverified name. If the peer still
+                // cannot fit, keep the name available for the next attempt.
+                auto withoutName = fields;
+                if (const auto bytes = reduce(withoutName, "login_user", 0)) {
                     return bytes;
                 }
+            }
+            if (const auto bytes = reduce(fields, step.Key, step.Bytes)) {
+                return bytes;
             }
             if (allowPrefix && step.TryPrefix) {
                 if (const auto bytes = size.FitPrefix(fields, identity)) {
@@ -484,11 +499,8 @@ static size_t FitLogin(TAuditLogParts& parts, const TLoginEncoder& encode, size_
                 }
             }
         }
-        if (allowPrefix && Shorten(fields, lastField, 0)) {
-            if (const auto bytes = size.Measure(fields)) {
-                parts = std::move(fields);
-                return bytes;
-            }
+        if (allowPrefix) {
+            return reduce(fields, lastField, 0);
         }
     }
     return 0;

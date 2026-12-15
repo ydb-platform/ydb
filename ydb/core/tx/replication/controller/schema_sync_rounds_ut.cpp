@@ -1,7 +1,11 @@
 #include "schema_sync.h"
 #include "schema_sync_ut_env.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -37,8 +41,8 @@ void AlterSourceEndpoint(TSchemaSyncEnv& env) {
 }
 
 // Edits only the controller's copy of the config.
-void SetControllerSchemaSync(TSchemaSyncEnv& env, bool enabled) {
-    const auto rid = env.GetReplicationId();
+void SetControllerSchemaSync(TSchemaSyncEnv& env, bool enabled, ui64 rid = 0) {
+    rid = rid ? rid : env.GetReplicationId();
     const auto row = env.LocalQuery(Sprintf(R"((
         (let key '('('Id (Uint64 '%lu))))
         (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
@@ -81,6 +85,74 @@ bool DstExists(TSchemaSyncEnv& env, const TString& path) {
 
 bool HasOwnerMark(TSchemaSyncEnv& env, const TString& path) {
     return env.Destination.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().HasOwnerPathId();
+}
+
+// Holds the table navigates with SyncVersion of one path (the poller's destination describe) while closed.
+class TSchemeCacheGate: public TActor<TSchemeCacheGate> {
+public:
+    static constexpr ui64 ReleaseTag = 0x5c4e;
+
+    TSchemeCacheGate(const TActorId& cache, const TString& path, std::shared_ptr<std::atomic<bool>> closed,
+            std::shared_ptr<std::atomic<ui32>> held)
+        : TActor(&TThis::StateWork)
+        , Cache(cache)
+        , Path(path)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+            for (auto& event : Held) {
+                TActivationContext::Forward(event, Cache);
+            }
+            Held.clear();
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySet && Closed->load()) {
+            const auto& entries = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request->ResultSet;
+            if (AnyOf(entries, [&](const auto& entry) {
+                return entry.SyncVersion && entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpTable
+                    && CanonizePath(entry.Path) == Path;
+            })) {
+                Held.push_back(ev);
+                ++*HeldCount;
+                return;
+            }
+        }
+        TActivationContext::Forward(ev, Cache);
+    }
+
+private:
+    const TActorId Cache;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    TVector<TAutoPtr<IEventHandle>> Held;
+};
+
+// Pauses the legacy replication; then resumes it in the controller's tables with schema sync on, for the next boot.
+// An ALTER would restore the SchemeShard config without schema sync.
+template <typename TChange>
+void UpgradeWhilePaused(TSchemaSyncEnv& env, ui64 tid, TChange&& change, const TString& extra = {}) {
+    NKikimrSchemeOp::TReplicationDescription state;
+    state.MutableState()->MutablePaused();
+    UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(state), NKikimrScheme::StatusAccepted);
+    env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+    change();
+    const auto rid = env.GetReplicationId();
+    env.LocalQuery(Sprintf(R"((
+        (let r '('('Id (Uint64 '%lu))))
+        (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+        (let s '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+        (return (AsList
+            (UpdateRow 'Replications r '('('State (Uint8 '%u)) '('DesiredState (Uint8 '%u))))
+            (UpdateRow 'Targets t '('('DstState (Uint8 '%u))))
+            %s))
+    ))", rid, rid, tid, rid, tid, static_cast<ui32>(TReplication::EState::Ready),
+        static_cast<ui32>(TReplication::EState::Ready), static_cast<ui32>(TReplication::EDstState::Alter), extra.c_str()));
+    SetControllerSchemaSync(env, true);
 }
 
 // The upgrade: the catalog starts on the next controller boot.
@@ -315,13 +387,14 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]];[[2u];["b"]]])";
         }, "later writes");
 
+        // The unmarked destination may be shared with another replication: it is detached, not dropped.
         env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
         env.WaitFor([&] {
             desc = env.Describe();
-            return desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0
-                && !DstExists(env, "/Root/dst/t1");
+            return desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0;
         }, "adopted targets follow the source drop");
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(DstExists(env, "/Root/dst/t1"));
     }
 
     // The legacy discoverer joins child names to the configured root as is: /Root/src//t1.
@@ -342,7 +415,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
     }
 
     // The source was re-created while the old controller ran: the legacy target's changefeed is gone.
-    Y_UNIT_TEST(LegacyTargetOfRecreatedSourceIsReplaced) {
+    // Without a persisted capability the stream probe would fail on the missing feed before the first walk.
+    Y_UNIT_TEST_TWIN(LegacyTargetOfRecreatedSourceIsDetached, UnknownCapability) {
         TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
@@ -350,35 +424,133 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
 
         // Paused: the old controller does not fail on the dropped stream.
-        NKikimrSchemeOp::TReplicationDescription state;
-        state.MutableState()->MutablePaused();
-        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(state), NKikimrScheme::StatusAccepted);
-        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
-        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
-        env.Exec(env.Source, CreateT1);
-        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "new"u);)");
-
-        // Resumed in the controller's tables: an ALTER would restore the SchemeShard config without schema sync.
-        const auto rid = env.GetReplicationId();
-        env.LocalQuery(Sprintf(R"((
-            (let r '('('Id (Uint64 '%lu))))
-            (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
-            (return (AsList
-                (UpdateRow 'Replications r '('('State (Uint8 '%u)) '('DesiredState (Uint8 '%u))))
-                (UpdateRow 'Targets t '('('DstState (Uint8 '%u))))))
-        ))", rid, rid, *legacy.begin(), static_cast<ui32>(TReplication::EState::Ready),
-            static_cast<ui32>(TReplication::EState::Ready), static_cast<ui32>(TReplication::EDstState::Alter)));
-        SetControllerSchemaSync(env, true);
+        UpgradeWhilePaused(env, *legacy.begin(), [&] {
+            env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+            env.Exec(env.Source, CreateT1);
+            env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "new"u);)");
+        }, UnknownCapability ? "(UpdateRow 'SrcStreams s '('('SchemaChanges (Null))))" : "");
         env.RebootController();
 
+        // The stale target leaves; the kept unmarked destination blocks the new table's join.
         NKikimrReplication::TEvDescribeReplicationResult desc;
         env.WaitFor([&] {
             desc = env.Describe();
-            return desc.TargetsSize() == 1 && !legacy.contains(desc.GetTargets(0).GetId())
-                && env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["new"]]])";
-        }, "the destination replaced from the new source");
+            return desc.GetState().HasError() || (!AnyOf(desc.GetTargets(), [&](const auto& t) { return legacy.contains(t.GetId()); })
+                && desc.GetSchemaSync().ObjectsSize() == 1
+                && desc.GetSchemaSync().GetObjects(0).GetIssue().Contains("owned by another replication"));
+        }, "the stale target detached");
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
-        UNIT_ASSERT(HasOwnerMark(env, "/Root/dst/t1"));
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
+        UNIT_ASSERT(!HasOwnerMark(env, "/Root/dst/t1"));
+    }
+
+    // A stream created between the poller's describe and its result must not read as a re-created source.
+    Y_UNIT_TEST(LegacyStreamCreatedDuringRoundIsAdopted) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+        const auto tid = *legacy.begin();
+
+        // The legacy controller stopped before creating its stream: the next boot creates it.
+        UpgradeWhilePaused(env, tid, [&] {
+            const auto feed = env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().GetCdcStreams(0).GetName();
+            env.Exec(env.Source, Sprintf("ALTER TABLE `/Root/src/t1` DROP CHANGEFEED `%s`;", feed.c_str()));
+        }, Sprintf("(UpdateRow 'SrcStreams s '('('State (Uint8 '%u))))", static_cast<ui32>(TReplication::EStreamState::Creating)));
+
+        auto& runtime = env.Destination.GetRuntime();
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto held = std::make_shared<std::atomic<ui32>>(0);
+        const auto gate = runtime.Register(new TSchemeCacheGate(runtime.GetLocalServiceId(MakeSchemeCacheID()),
+            "/Root/dst/t1", closed, held));
+        runtime.RegisterService(MakeSchemeCacheID(), gate);
+        env.SetCreateStreamLimit(0);
+        env.RebootController();
+
+        // The round has described the source without the stream and waits for the destination describe.
+        env.WaitFor([&] { return held->load() > 0; }, "destination describe held");
+        Sleep(TDuration::Seconds(1));
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        const auto rid = env.GetReplicationId();
+        env.WaitFor([&] {
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let s '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow 'SrcStreams s '('State)))))
+            ))", rid, tid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+            return row.GetStruct(0).GetOptional().GetUint32() == static_cast<ui32>(TReplication::EStreamState::Ready);
+        }, "stream ready");
+        closed->store(false);
+        runtime.Send(new IEventHandle(gate, env.Destination.GetSender(), new TEvents::TEvWakeup(TSchemeCacheGate::ReleaseTag)));
+
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.GetSchemaSync().GetObjectCount() == 1 && desc.GetSchemaSync().ObjectsSize() == 0;
+        }, "adopted");
+        env.WaitRound();
+        const auto desc = env.WaitRound();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "the destination kept");
+    }
+
+    // Async indexes the destination lacks are reported whatever the flag says at adoption.
+    Y_UNIT_TEST_TWIN(LegacySkippedIndexesComeFromDestination, IndexReplicatedBefore) {
+        auto flags = LegacyFlags();
+        flags.FeatureFlags.SetEnableAsyncIndexReplication(IndexReplicatedBefore);
+        TSchemaSyncEnv env(false, flags, {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));",
+        });
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        const bool dstHasIndex = env.Destination.GetDescription("/Root/dst/t1").GetPathDescription().GetTable().TableIndexesSize() == 1;
+        UNIT_ASSERT_VALUES_EQUAL(dstHasIndex, IndexReplicatedBefore);
+        env.Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableAsyncIndexReplication(!IndexReplicatedBefore);
+
+        StartCatalog(env);
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), !IndexReplicatedBefore,
+            desc.ShortDebugString());
+    }
+
+    // Two legacy replications share an unmarked destination: a source drop of one must not remove it.
+    Y_UNIT_TEST(LegacySharedDestinationSurvivesSourceDrop) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        const auto rid = env.GetReplicationId();
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src2"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, "CREATE TABLE `/Root/src2/t1` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.CreateLegacyReplication("replication2", "/Root/src2");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src2/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["b"]]])"; }, "second replication");
+        UNIT_ASSERT(!HasOwnerMark(env, "/Root/dst/t1"));
+
+        SetControllerSchemaSync(env, true, rid);
+        env.RebootController();
+        env.WaitRound();
+        auto desc = env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || (desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0);
+        }, "source drop followed");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(DstExists(env, "/Root/dst/t1"));
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src2/t1` (key, value) VALUES (3u, "c"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["b"]];[[3u];["c"]]])";
+        }, "the other replication still writes");
     }
 }
 

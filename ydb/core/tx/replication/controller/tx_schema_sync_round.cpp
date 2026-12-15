@@ -288,13 +288,17 @@ private:
             row.Issue = "Destination path is used by a target outside the catalog";
             return true;
         }
-        if (!seen.Targets) {
+        if (!seen.Targets || (row.Kind == TReplication::ETargetKind::Table && !seen.DstIndexes)) {
             return true; // not described: wait for a round that does
+        }
+        const bool streamSeen = IsIn(seen.Streams, target->GetStreamName());
+        const bool streamReady = target->GetStreamState() == TReplication::EStreamState::Ready;
+        if (streamReady && !streamSeen && !Ev->Get()->LegacyReadyStreams.contains(target->GetId())) {
+            return true; // Ready after the describe: a pending row makes the next walk confirm it
         }
         legacy.clear();
         // A stream missing from the source means an earlier incarnation: the unknown identity makes the next walk replace it.
-        const bool sameSource = target->GetStreamState() != TReplication::EStreamState::Ready
-            || IsIn(seen.Streams, target->GetStreamName());
+        const bool sameSource = !streamReady || streamSeen;
         row.TargetId = target->GetId();
         ++DstHolders[row.DstPath];
         row.SrcIdentity = sameSource ? seen.Identity : TString();
@@ -302,7 +306,16 @@ private:
             Replication->RequestSchemaRound();
         }
         row.PartitionCount = seen.PartitionCount;
-        SetNotReplicatedIndexes(row, seen.NotReplicatedIndexes);
+        if (seen.DstIndexes) {
+            TVector<TString> skipped;
+            for (const auto& index : seen.Indexes) {
+                if (!IsIn(*seen.DstIndexes, index)) {
+                    skipped.push_back(index);
+                }
+            }
+            Sort(skipped);
+            SetNotReplicatedIndexes(row, skipped);
+        }
         row.State = ESchemaObjectState::Active;
         row.Issue.clear();
         YDB_LOG_NOTICE_CTX(ctx, "Legacy target adopted", {"rid", Replication->GetId()}, {"srcPath", row.SrcPath},

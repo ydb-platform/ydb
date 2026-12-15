@@ -7,6 +7,8 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -341,14 +343,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         for (const auto& changefeed : description.GetChangefeedDescriptions()) {
             table.Streams.emplace_back(changefeed.GetName());
         }
-        // The rule the destination creator applies.
-        if (!AppData()->FeatureFlags.GetEnableAsyncIndexReplication()) {
-            for (const auto& index : description.GetIndexDescriptions()) {
-                if (index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
-                    table.NotReplicatedIndexes.emplace_back(index.GetIndexName());
-                }
-            }
-            Sort(table.NotReplicatedIndexes);
+        for (const auto& index : description.GetIndexDescriptions()) {
+            table.Indexes.emplace_back(index.GetIndexName());
         }
         MaybeDone();
     }
@@ -585,8 +581,42 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
     }
 
+    void DescribeLegacyDestinations() {
+        auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = Request.Database;
+        for (const auto& path : Request.LegacyDstPaths) {
+            auto& entry = request->ResultSet.emplace_back();
+            entry.Path = SplitPath(path);
+            entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath;
+            entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
+            entry.SyncVersion = true;
+        }
+        DescribingDestinations = true;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+    }
+
+    // An entry that cannot be described stays unknown: its adoption waits for a round that can.
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        DescribingDestinations = false;
+        for (const auto& entry : ev->Get()->Request->ResultSet) {
+            if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok
+                || entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindTable)
+            {
+                continue;
+            }
+            auto& indexes = DstIndexes[CanonizePath(entry.Path)];
+            for (const auto& index : entry.Indexes) {
+                indexes.push_back(index.GetName());
+            }
+        }
+        if (FailedError) {
+            return MaybeReportFailure();
+        }
+        MaybeDone();
+    }
+
     void MaybeDone() {
-        if (Inflight || Waiting || Pending) {
+        if (Inflight || Waiting || Pending || DescribingDestinations) {
             return;
         }
         if (ConfirmQueue) {
@@ -615,6 +645,12 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             Result->Objects = std::move(objects);
         }
+        for (auto& object : Result->Objects) {
+            if (const auto* indexes = DstIndexes.FindPtr(object.DstPath)) {
+                object.DstIndexes = *indexes;
+            }
+        }
+        Result->LegacyReadyStreams = Request.LegacyReadyStreams;
         YDB_LOG_INFO("Schema round completed",
             {"roundId", RoundId},
             {"objects", Result->Objects.size()},
@@ -640,7 +676,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     }
 
     void MaybeReportFailure() {
-        if (!Inflight.empty()) {
+        if (!Inflight.empty() || DescribingDestinations) {
             return;
         }
         auto result = MakeHolder<TResult>(ReplicationId, RoundId, *FailedError);
@@ -679,6 +715,9 @@ public:
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         Become(&TThis::StateWork);
+        if (Request.LegacyDstPaths) {
+            DescribeLegacyDestinations();
+        }
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");
         }
@@ -710,6 +749,7 @@ public:
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
@@ -742,6 +782,8 @@ private:
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
     bool RootNotDirectory = false;
+    bool DescribingDestinations = false;
+    THashMap<TString, TVector<TString>> DstIndexes; // legacy destinations by canonical path
     THolder<TResult> Result;
 
 }; // TSchemaPoller

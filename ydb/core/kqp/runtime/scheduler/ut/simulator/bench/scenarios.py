@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from engine import (
+    BaseQueryAgent,
     BoundedBufferQuery,
     DefaultPoolBurst,
     DiscreteEventSim,
@@ -21,6 +22,7 @@ from engine import (
     MiB,
     NegligentQuery,
     NobleV2Query,
+    QueryOutcome,
     SEC,
     Sample,
     ScenarioMetrics,
@@ -378,6 +380,338 @@ def s9_cpu_memory_coupling(lib: Path, update_us: int) -> ScenarioMetrics:
         )
 
 
+def s10_elastic_contraction_spiral(lib: Path, update_us: int) -> ScenarioMetrics:
+    """S10: Grown Noble v2 (declared_demand=0, 400M) vs hog declaring 1000M.
+
+    Exposes the 0.8^n contraction spiral: when effective demand is only Max(usage, declared),
+    usage=400 -> share=400 -> elastic=320 -> spills to 320 -> share=320 -> ... -> min_mem.
+    """
+    with DiscreteEventSim(lib, total_cpu=8, total_memory=1000 * MiB, update_period_us=update_us) as sim:
+        sim.add_pool("pNoble", mem_limit=1000 * MiB, weight=1.0)
+        sim.add_pool("pHog", mem_limit=1000 * MiB, weight=1.0)
+
+        q1 = NobleV2Query(
+            sim, 1, "pNoble",
+            min_mem=8 * MiB, initial_demand=0, declared_demand=0,
+            chunk_bytes=40 * MiB, target_bytes=400 * MiB, spill_rate_bytes=100 * MiB,
+            work_steps=70, step_period_us=50 * MS,
+        )
+        q2 = NobleV2Query(
+            sim, 2, "pHog",
+            min_mem=8 * MiB, initial_demand=1000 * MiB, declared_demand=1000 * MiB,
+            chunk_bytes=40 * MiB, target_bytes=400 * MiB,
+            work_steps=50, step_period_us=50 * MS,
+        )
+        sim.schedule(0, q1.start)
+        sim.schedule(800 * MS, q2.start)
+        sim.run(4800 * MS)
+
+        q1_min_usage = min(
+            (int(s.queries[1]["usage"]) for s in sim.samples if 1000 * MS <= s.time_us <= 3200 * MS and 1 in s.queries),
+            default=0,
+        )
+        return sim.summarize(
+            "S10_elastic_contraction_spiral",
+            "Grown Noble v2 (demand=0, 400M) vs hog declaring 1000M (tests 0.8^n spiral)",
+            fairness_window_us=(1000 * MS, 3200 * MS),
+            extra={"q1_min_usage_MiB": round(q1_min_usage / MiB, 1)},
+        )
+
+
+def s11_growing_spiller_beyond_plan(lib: Path, update_us: int) -> ScenarioMetrics:
+    """S11: Noble v2 starts with underestimated plan demand=0 wanting 380M while Pool B demands 1000M.
+
+    Tests whether a growing proactive spiller stays trapped at min_mem spilling 100% of input,
+    or converges up to its entitled 400M elastic fair-share.
+    """
+    with DiscreteEventSim(lib, total_cpu=8, total_memory=1000 * MiB, update_period_us=update_us) as sim:
+        sim.add_pool("pGrow", mem_limit=1000 * MiB, weight=1.0)
+        sim.add_pool("pHog", mem_limit=1000 * MiB, weight=1.0)
+
+        q_hog = NobleV2Query(
+            sim, 1, "pHog",
+            min_mem=8 * MiB, initial_demand=1000 * MiB, declared_demand=1000 * MiB,
+            chunk_bytes=40 * MiB, target_bytes=400 * MiB,
+            work_steps=70, step_period_us=50 * MS,
+        )
+        q_grow = NobleV2Query(
+            sim, 2, "pGrow",
+            min_mem=8 * MiB, initial_demand=0, declared_demand=0,
+            chunk_bytes=20 * MiB, target_bytes=380 * MiB,
+            work_steps=60, step_period_us=50 * MS,
+        )
+        sim.schedule(0, q_hog.start)
+
+        def arrive_grow() -> None:
+            q_grow.start()
+            sim.watch_convergence(
+                lambda s: 2 in s.queries and int(s.queries[2]["usage"]) >= 320 * MiB
+            )
+
+        sim.schedule(500 * MS, arrive_grow)
+        sim.run(4800 * MS)
+        return sim.summarize(
+            "S11_growing_spiller_beyond_plan",
+            "Growing Noble v2 (demand=0 -> 380M) vs pHog (demand=1000M)",
+            fairness_window_us=(1000 * MS, 3500 * MS),
+            extra={"q_grow_peak_MiB": round(sim.outcomes[2].peak_usage / MiB, 1)},
+        )
+
+
+def s12_non_preemptible_overshoot_cushion(lib: Path, update_us: int) -> ScenarioMetrics:
+    """S12: Non-preemptible neighbor overshoot (750M / 500M share) + mandatory cushion in remaining 250M.
+
+    Pool pOver holds 750M (unconditional overshoot), leaving only 250M physical RAM on the 1000M node.
+    Pool pPeer runs Noble v2 + Semi-Noble v1, and a 32M mandatory newcomer arrives at t=1.5s:
+      - Stage 1 (80% on Root=800M) leaves only 50M elastic for pPeer (crushing pPeer utilization).
+      - Dropping Elastic on Root lets optional memory eat all 250M to 1000/1000 -> newcomer OOMs!
+      - 80% of effectiveShare(250M) gives pPeer 200M elastic + 50M mandatory/YellowZone cushion -> 0 OOM.
+    """
+    with DiscreteEventSim(lib, total_cpu=8, total_memory=1000 * MiB, update_period_us=update_us) as sim:
+        sim.add_pool("pOver", mem_limit=1000 * MiB, weight=1.0)
+        sim.add_pool("pPeer", mem_limit=1000 * MiB, weight=1.0)
+
+        q_over = NegligentQuery(
+            sim, 1, "pOver",
+            profile="plateau",
+            force_spike=True,
+            min_mem=16 * MiB, initial_demand=750 * MiB, declared_demand=750 * MiB,
+            chunk_bytes=64 * MiB, target_bytes=750 * MiB,
+            work_steps=75, step_period_us=50 * MS,
+        )
+        q_noble = NobleV2Query(
+            sim, 2, "pPeer",
+            min_mem=8 * MiB, initial_demand=200 * MiB, declared_demand=200 * MiB,
+            chunk_bytes=16 * MiB, target_bytes=200 * MiB, spill_rate_bytes=32 * MiB,
+            work_steps=50, step_period_us=50 * MS,
+        )
+        q_semi = SemiNobleQuery(
+            sim, 3, "pPeer",
+            irreversible=False,
+            min_mem=8 * MiB, initial_demand=120 * MiB, declared_demand=120 * MiB,
+            chunk_bytes=16 * MiB, target_bytes=120 * MiB,
+            work_steps=50, step_period_us=50 * MS,
+        )
+        q_new = BoundedBufferQuery(
+            sim, 4, "pPeer",
+            min_mem=32 * MiB, initial_demand=32 * MiB, declared_demand=32 * MiB,
+            chunk_bytes=8 * MiB, buffer_limit=32 * MiB,
+            work_steps=25, step_period_us=50 * MS,
+        )
+        sim.schedule(0, q_over.start)
+        sim.schedule(400 * MS, q_noble.start)
+        sim.schedule(500 * MS, q_semi.start)
+        sim.schedule(1500 * MS, q_new.start)
+        sim.run(5000 * MS)
+
+        peer_peak = max(
+            (s.pools["pPeer"]["usage"] for s in sim.samples if "pPeer" in s.pools),
+            default=0,
+        )
+        return sim.summarize(
+            "S12_overshoot_mandatory_cushion",
+            "pOver holds 750M/500M; pPeer (Noble+SemiNoble+32M newcomer) shares remaining 250M",
+            extra={
+                "newcomer": sim.outcomes[4].status,
+                "noble_peak_MiB": round(sim.outcomes[2].peak_usage / MiB, 1),
+                "peer_peak_MiB": round(peer_peak / MiB, 1),
+            },
+        )
+
+
+def s13_constrained_pool_on_huge_node(lib: Path, update_us: int) -> ScenarioMetrics:
+    """S13: Constrained 400M pool on a 4000M (90% empty) node — sibling targeted pressure.
+
+    Inside pSmall (limit=400M, 2 queries -> 200M share each, 160M elastic):
+    q_noble wants 150M (<= 160M), while q_negl uses 195M mandatory (<= 200M share).
+    Pool usage reaches 345M (> 80% * 400M = 320M) while Root is at 8.6% — q_noble must NOT spill!
+    """
+    with DiscreteEventSim(lib, total_cpu=8, total_memory=4000 * MiB, update_period_us=update_us) as sim:
+        sim.add_pool("pSmall", mem_limit=400 * MiB, weight=1.0)
+
+        q_noble = NobleV2Query(
+            sim, 1, "pSmall",
+            min_mem=8 * MiB, initial_demand=200 * MiB, declared_demand=200 * MiB,
+            chunk_bytes=16 * MiB, target_bytes=150 * MiB,
+            work_steps=60, step_period_us=50 * MS,
+        )
+        q_negl = NegligentQuery(
+            sim, 2, "pSmall",
+            profile="plateau",
+            min_mem=8 * MiB, initial_demand=200 * MiB, declared_demand=200 * MiB,
+            chunk_bytes=20 * MiB, target_bytes=195 * MiB,
+            work_steps=60, step_period_us=50 * MS,
+        )
+        sim.schedule(0, q_noble.start)
+        sim.schedule(0, q_negl.start)
+        sim.run(4200 * MS)
+        return sim.summarize(
+            "S13_constrained_pool_huge_node",
+            "400M pool on 4000M node: Noble (150M/160M) vs Negligent (195M/200M)",
+            extra={
+                "noble_peak_MiB": round(sim.outcomes[1].peak_usage / MiB, 1),
+                "negl_status": sim.outcomes[2].status,
+            },
+        )
+
+
+def s14_benign_mapjoin_80_100_band(lib: Path, update_us: int) -> ScenarioMetrics:
+    """S14: Control + isolation — benign MapJoin at 450M/500M alongside Noble v2 at 380M/500M.
+
+    Total node usage reaches 830M (> 800M = 80% Root), while both pools stay strictly within
+    their 500M fair shares: MapJoin (450/500) must NOT OOM, and Noble v2 (380/400) must NOT spill.
+    """
+    with DiscreteEventSim(lib, total_cpu=8, total_memory=1000 * MiB, update_period_us=update_us) as sim:
+        sim.add_pool("pMap", mem_limit=500 * MiB, weight=1.0)
+        sim.add_pool("pNoble", mem_limit=500 * MiB, weight=1.0)
+
+        q_map = NegligentQuery(
+            sim, 1, "pMap",
+            profile="plateau",
+            min_mem=8 * MiB, initial_demand=450 * MiB, declared_demand=450 * MiB,
+            chunk_bytes=25 * MiB, target_bytes=450 * MiB,
+            work_steps=60, step_period_us=50 * MS,
+        )
+        q_noble = NobleV2Query(
+            sim, 2, "pNoble",
+            min_mem=8 * MiB, initial_demand=400 * MiB, declared_demand=400 * MiB,
+            chunk_bytes=20 * MiB, target_bytes=380 * MiB,
+            work_steps=60, step_period_us=50 * MS,
+        )
+        sim.schedule(0, q_map.start)
+        sim.schedule(0, q_noble.start)
+        sim.run(4500 * MS)
+        return sim.summarize(
+            "S14_benign_mapjoin_80_100_band",
+            "Control: MapJoin (450M/500M) + Noble v2 (380M/500M), Root=830M -> 0 OOM, 0 spill",
+            fairness_window_us=(600 * MS, 3000 * MS),
+            extra={
+                "mapjoin": sim.outcomes[1].status,
+                "noble_peak_MiB": round(sim.outcomes[2].peak_usage / MiB, 1),
+            },
+        )
+
+
+def s15_rehash_2x_spike_isolation(lib: Path, update_us: int) -> ScenarioMetrics:
+    """S15: 2x-rehash hash-table doubling spike in Pool B vs irreversible GraceJoin in Pool A.
+
+    q_rehash in pSpike doubles up to 490M (within its 500M share), pushing Root to 320+490=810M (>800M).
+    q_grace (320M <= 400M elastic share) in pSafe must NOT suffer irreversible YellowZone spilling;
+    a second runaway rehash query trying 480M -> 960M in pSpike cleanly OOMs on its own 500M share.
+    """
+    with DiscreteEventSim(lib, total_cpu=8, total_memory=1000 * MiB, update_period_us=update_us) as sim:
+        sim.add_pool("pSafe", mem_limit=1000 * MiB, weight=1.0)
+        sim.add_pool("pSpike", mem_limit=1000 * MiB, weight=1.0)
+
+        q_grace = SemiNobleQuery(
+            sim, 1, "pSafe",
+            irreversible=True,
+            min_mem=8 * MiB, initial_demand=350 * MiB, declared_demand=350 * MiB,
+            chunk_bytes=20 * MiB, target_bytes=320 * MiB,
+            work_steps=65, step_period_us=50 * MS,
+        )
+        q_rehash_ok = NegligentQuery(
+            sim, 2, "pSpike",
+            profile="rehash",
+            rehash_every_steps=4,
+            min_mem=30 * MiB, initial_demand=500 * MiB, declared_demand=500 * MiB,
+            chunk_bytes=32 * MiB, target_bytes=490 * MiB,
+            work_steps=25, step_period_us=50 * MS,
+        )
+        q_rehash_runaway = NegligentQuery(
+            sim, 3, "pSpike",
+            profile="rehash",
+            rehash_every_steps=3,
+            min_mem=32 * MiB, initial_demand=500 * MiB, declared_demand=500 * MiB,
+            chunk_bytes=32 * MiB, target_bytes=900 * MiB,
+            work_steps=30, step_period_us=50 * MS,
+        )
+        sim.schedule(0, q_grace.start)
+        sim.schedule(0, q_rehash_ok.start)
+        sim.schedule(1500 * MS, q_rehash_runaway.start)
+        sim.run(4500 * MS)
+        return sim.summarize(
+            "S15_rehash_2x_spike_isolation",
+            "GraceJoin (320M in pSafe) vs 2x-rehash (490M ok + 900M runaway in pSpike)",
+            extra={
+                "grace_irreversible": sim.outcomes[1].irreversible_spill,
+                "rehash_ok": sim.outcomes[2].status,
+                "rehash_runaway": sim.outcomes[3].status,
+            },
+        )
+
+
+def s16_local_cold_start_across_tick(lib: Path, update_us: int) -> ScenarioMetrics:
+    """S16: Local TKqpExecuter -> WaitResolveState -> TKqpPlanner cold-start across UpdateFairShare.
+
+    Query registers in idle pB with initial_demand=0 while pA saturates all 1000M, waits 200ms
+    across UpdateFairShare() ticks for shard resolution, and then allocates mandatory startup
+    memory directly without re-registering (regression test for Step 3).
+    """
+
+    class LocalPlannedQuery(NegligentQuery):
+        def __init__(self, *args, resolve_delay_us: int = 200 * MS, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.resolve_delay_us = resolve_delay_us
+
+        def start(self) -> None:
+            self.alive = True
+            self.outcome = QueryOutcome(
+                qid=self.qid,
+                pool=self.pool,
+                op_class=self.op_class,
+                start_us=self.sim.now_us,
+                work_total=self.work_steps,
+            )
+            self.sim.outcomes[self.qid] = self.outcome
+            self.sim.active_agents[self.qid] = self
+            # Executer registers at HandleReady with InitialMemoryDemand = 0 before shard resolve.
+            self.sim.client.query(self.qid, self.pool, self.elastic_pct, 0)
+            self.sim.schedule_after(self.resolve_delay_us, self._start_local_tasks)
+
+        def _start_local_tasks(self) -> None:
+            if not self.alive:
+                return
+            assert self.outcome is not None
+            # Local TKqpPlanner::ExecuteDataComputeTask allocates mandatory memory directly.
+            if self.min_mem > 0:
+                if not self.sim.client.mem(self.qid, self.min_mem, optional=False):
+                    self._fail_oom()
+                    return
+                self.usage += self.min_mem
+                self.outcome.peak_usage = max(self.outcome.peak_usage, self.usage)
+            if self.declared_demand > 0:
+                self.sim.client.demand(self.qid, self.declared_demand)
+            self._schedule_next_work(self.step_period_us)
+
+    with DiscreteEventSim(lib, total_cpu=8, total_memory=1000 * MiB, update_period_us=update_us) as sim:
+        sim.add_pool("pA", mem_limit=1000 * MiB, weight=3.0)
+        sim.add_pool("pB", mem_limit=1000 * MiB, weight=1.0)
+
+        q1 = NobleV2Query(
+            sim, 1, "pA",
+            min_mem=8 * MiB, initial_demand=1000 * MiB, declared_demand=1000 * MiB,
+            chunk_bytes=24 * MiB, target_bytes=200 * MiB,
+            work_steps=55, step_period_us=50 * MS,
+        )
+        q_local = LocalPlannedQuery(
+            sim, 2, "pB",
+            resolve_delay_us=max(200 * MS, update_us + 50 * MS),
+            profile="plateau",
+            min_mem=64 * MiB, initial_demand=0, declared_demand=200 * MiB,
+            chunk_bytes=32 * MiB, target_bytes=200 * MiB,
+            work_steps=30, step_period_us=50 * MS,
+        )
+        sim.schedule(0, q1.start)
+        sim.schedule(450 * MS, q_local.start)
+        sim.run(3200 * MS)
+        return sim.summarize(
+            "S16_local_cold_start_across_tick",
+            "Local executer registers demand=0, survives UpdateFairShare, starts 64M locally",
+            extra={"local_status": sim.outcomes[2].status, "local_peak_MiB": round(sim.outcomes[2].peak_usage / MiB, 1)},
+        )
+
+
 SCENARIOS: dict[str, Callable[[Path, int], ScenarioMetrics]] = {
     "S1": s1_growth_beyond_initial_demand,
     "S2": s2_idle_pools_headroom,
@@ -388,6 +722,13 @@ SCENARIOS: dict[str, Callable[[Path, int], ScenarioMetrics]] = {
     "S7": s7_irreversible_spiller_noise,
     "S8": s8_limit_shrink,
     "S9": s9_cpu_memory_coupling,
+    "S10": s10_elastic_contraction_spiral,
+    "S11": s11_growing_spiller_beyond_plan,
+    "S12": s12_non_preemptible_overshoot_cushion,
+    "S13": s13_constrained_pool_on_huge_node,
+    "S14": s14_benign_mapjoin_80_100_band,
+    "S15": s15_rehash_2x_spike_isolation,
+    "S16": s16_local_cold_start_across_tick,
 }
 
 

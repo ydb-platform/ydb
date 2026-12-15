@@ -2464,6 +2464,34 @@ Y_UNIT_TEST(CompactStorage_WithDLQ) {
     UNIT_ASSERT_VALUES_EQUAL(metrics.TotalDeletedByRetentionMessageCount, 0);
 }
 
+// Both expired slow-zone locks are deleted. The fast-zone message stays.
+Y_UNIT_TEST(SlowZoneDeadlineDeleteErasesIteratedMap) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.KeepMessageOrder = false});
+    storage.SetMaxMessageProcessingCount(1);
+    storage.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_DELETE);
+
+    const auto now = timeProvider->Now();
+    UNIT_ASSERT(storage.AddMessage(0, true, 1, now));
+    UNIT_ASSERT(storage.AddMessage(1, true, 2, now));
+    UNIT_ASSERT(storage.AddMessage(3, true, 3, now));
+
+    TStorage::TPosition position;
+    auto first = storage.Next(now + TDuration::Seconds(1), position);
+    auto second = storage.Next(now + TDuration::Seconds(1), position);
+    UNIT_ASSERT(first.has_value());
+    UNIT_ASSERT(second.has_value());
+
+    timeProvider->Tick(TDuration::Seconds(5));
+    storage.ProccessDeadlines();
+
+    std::vector<ui64> offsets;
+    for (auto it = storage.begin(); it != storage.end(); ++it) {
+        offsets.push_back((*it).Offset);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(offsets, (std::vector<ui64>{3}));
+}
+
 Y_UNIT_TEST(ProccessDeadlines) {
     auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
 

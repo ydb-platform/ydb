@@ -3,6 +3,10 @@
 #include "replication.h"
 #include "required.h"
 
+#include <util/generic/hash_set.h>
+
+#include <optional>
+
 namespace NKikimrSchemeOp {
     class TTableReplicationConfig;
 }
@@ -50,6 +54,7 @@ struct TDstCreatorSettings {
     TString StreamPath;
     bool StrictOwnership = false;
     bool ProbeOnly = false; // report only whether the destination is ours
+    std::optional<THashSet<TString>> IndexTargets; // names of the table's indexes that have targets; unset skips the check
 };
 
 struct TDstTopicCreatorSettings {

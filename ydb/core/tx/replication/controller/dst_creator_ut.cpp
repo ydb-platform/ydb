@@ -2223,7 +2223,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     }
 
     TEvPrivate::TEvCreateDstResult::TPtr CreateStrict(TEnv<>& env, TReplication::ETargetKind kind,
-            const TString& src, const TString& dst)
+            const TString& src, const TString& dst, std::optional<THashSet<TString>> indexTargets = std::nullopt)
     {
         env.GetRuntime().Register(CreateDstCreator({
             .Parent = env.GetSender(),
@@ -2244,6 +2244,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .StreamName = {},
             .StreamPath = {},
             .StrictOwnership = true,
+            .IndexTargets = std::move(indexTargets),
         }));
         return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
     }
@@ -2297,6 +2298,25 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable");
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DstPathId, env.GetPathId("/Root/Dst/by_value/indexImplTable"));
+    }
+
+    // An index that appeared after the round's describe has no target: a READY copy would stay empty.
+    Y_UNIT_TEST(StrictOwnershipRefusesIndexWithoutTarget) {
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        TEnv env(flags);
+        CreateIndexedPair(env, false);
+
+        auto ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
+            THashSet<TString>{});
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusNotAvailable, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "by_value");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
+            THashSet<TString>{"by_value"});
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetPathDescription().GetTable().TableIndexesSize(), 1);
     }
 
     Y_UNIT_TEST(StrictOwnershipErrorReportsOwnDestination) {

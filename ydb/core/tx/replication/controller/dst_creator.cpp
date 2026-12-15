@@ -271,6 +271,23 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
     }
 
+    std::optional<TString> FindIndexWithoutTarget(const NYdb::NTable::TTableDescription& description) const {
+        if (!IndexTargets || Kind != TReplication::ETargetKind::Table || Switchover) {
+            return std::nullopt;
+        }
+        for (const auto& index : description.GetIndexDescriptions()) {
+            if (index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+                continue;
+            }
+            const auto type = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+                AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+            if (type && NTableIndex::HasReplicatedImplTables(*type) && !IndexTargets->contains(TString{index.GetIndexName()})) {
+                return TString{index.GetIndexName()};
+            }
+        }
+        return std::nullopt;
+    }
+
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
         if (ev->Cookie != RetryGeneration) {
             return;
@@ -300,6 +317,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return Error(NKikimrScheme::StatusNotAvailable, TStringBuilder()
                     << "Source index is being built: " << index);
             }
+        }
+        if (const auto missing = FindIndexWithoutTarget(description)) {
+            // Created here, it would be READY and never filled.
+            return Error(NKikimrScheme::StatusNotAvailable, TStringBuilder()
+                << "Source index has no replication target yet: " << *missing);
         }
         description.SerializeTo(scheme);
 
@@ -1356,6 +1378,7 @@ public:
         , Database(settings.Database)
         , StrictOwnership(settings.StrictOwnership)
         , ProbeOnly(settings.ProbeOnly)
+        , IndexTargets(settings.IndexTargets)
     {
     }
 
@@ -1485,6 +1508,7 @@ private:
     bool AssignOwner = false;
     const bool StrictOwnership;
     const bool ProbeOnly;
+    const std::optional<THashSet<TString>> IndexTargets;
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;
@@ -1572,6 +1596,21 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         }, std::move(topicMirror));
     }
 
+    // Schema sync joins a table with the index targets of the round's describe; a later describe may see more.
+    std::optional<THashSet<TString>> indexTargets;
+    if (IsSchemaSync(replication->GetConfig()) && target->GetKind() == TReplication::ETargetKind::Table) {
+        indexTargets.emplace();
+        const TString prefix = target->GetSrcPath() + "/";
+        for (const auto* other : replication->GetTargets()) {
+            if (other->GetKind() == TReplication::ETargetKind::IndexTable
+                && other->GetDstState() != TReplication::EDstState::Removing
+                && other->GetSrcPath().StartsWith(prefix))
+            {
+                indexTargets->emplace(TStringBuf(other->GetSrcPath()).Skip(prefix.size()).Before('/'));
+            }
+        }
+    }
+
     return CreateDstCreator({
         .Parent = ctx.SelfID,
         .SchemeShardId = replication->GetSchemeShardId(),
@@ -1592,6 +1631,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         .StreamPath = target->GetStreamName() ? target->GetStreamPath() : TString(),
         .StrictOwnership = IsSchemaSync(replication->GetConfig()),
         .ProbeOnly = probeOnly,
+        .IndexTargets = std::move(indexTargets),
     });
 }
 

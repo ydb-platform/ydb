@@ -943,24 +943,24 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         UNIT_ASSERT_EXCEPTION(scheduler.AddOrUpdateQuery("db2", "pool2", 1, {.CpuGuarantee = 1}), TCpuGuaranteeError);
     }
 
-    Y_UNIT_TEST(ResizeCannotPartiallyApplyReservations) {
+    Y_UNIT_TEST(AutoscalingReleasesUnsubscribedPoolGuarantees) {
         auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
         TComputeScheduler scheduler(counters, TOptions{.DelayParams = kDefaultDelayParams});
         scheduler.SetTotalCpuLimit(4);
         // Same value as the default at creation, but this reservation is absolute.
         scheduler.AddOrUpdateDatabase("db", {.CpuGuarantee = 4});
-        scheduler.AddOrUpdatePool("db", "a", {.CpuGuarantee = 2});
-        scheduler.AddOrUpdatePool("db", "b", {.CpuGuarantee = 2});
-        auto* a = scheduler.GetReadQuery("db", "a").first->GetParent();
-        auto* b = scheduler.GetReadQuery("db", "b").first->GetParent();
-        THashMap<NHdrf::TFullPoolId, NHdrf::TStaticAttributes> updates;
-        updates[NHdrf::TFullPoolId{"db", "a"}].CpuGuarantee = 3;
-        updates[NHdrf::TFullPoolId{"db", "b"}].CpuGuarantee = 3;
-        UNIT_ASSERT_EXCEPTION(scheduler.SetTotalCpuLimit(8, updates), TCpuGuaranteeError);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler.GetTotalCpuLimit(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(a->GetCpuGuarantee(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(b->GetCpuGuarantee(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(a->GetParent()->GetCpuGuarantee(), 4);
+        scheduler.AddOrUpdatePool("db", "active", {.CpuLimit = 2, .CpuGuarantee = 2});
+        scheduler.AddOrUpdatePool("other", "unwatched", {.CpuGuarantee = 4});
+        auto* active = scheduler.GetReadQuery("db", "active").first->GetParent();
+        auto* unwatched = scheduler.GetReadQuery("other", "unwatched").first->GetParent();
+
+        scheduler.ResizeCpuWithoutPoolGuarantees(2, {{NHdrf::TFullPoolId{"db", "active"}, 1}});
+        UNIT_ASSERT_VALUES_EQUAL(scheduler.GetTotalCpuLimit(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(active->GetCpuLimit(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(active->GetCpuGuarantee(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(unwatched->GetCpuGuarantee(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(active->GetParent()->GetCpuGuarantee(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(unwatched->GetParent()->GetCpuGuarantee(), 2);
     }
 
     Y_UNIT_TEST(ImplicitDatabase) {

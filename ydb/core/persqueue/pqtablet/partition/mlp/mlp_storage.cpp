@@ -362,7 +362,7 @@ void TStorage::MarkReceiveAttemptOffsetInvalid(ui64 offset) {
     InvalidatedReceiveAttemptOffsets_.insert(offset);
 }
 
-void TStorage::DropReceiveAttemptsBehindHead() {
+void TStorage::PruneRestoredReceiveAttempts() {
     if (!KeepMessageOrder || ReceiveAttempts_.empty()) {
         return;
     }
@@ -1140,7 +1140,6 @@ void TStorage::RemoveMessage(ui64 offset, const TMessage& message) {
 void TStorage::RemoveFirstMessageFromFastZone() {
     AFL_ENSURE(!Messages.empty());
     auto& message = Messages.front();
-    Batch.NoteFastGroupChange(message);
     RemoveMessage(FirstOffset, message);
     Messages.pop_front();
     ++FirstOffset;
@@ -1738,7 +1737,7 @@ void TStorage::MoveBaseDeadline(TInstant newBaseDeadline, TInstant newBaseWriteT
 }
 
 void TStorage::FinishInitialization() {
-    DropReceiveAttemptsBehindHead();
+    PruneRestoredReceiveAttempts();
     InitMetrics();
 }
 
@@ -1868,15 +1867,11 @@ void TStorage::TBatch::NoteSlowRemoval(ui64 offset, const TMessage& message) {
     if (!Storage->KeepMessageOrder || !message.HasMessageGroupId) {
         return;
     }
-    auto& range = SlowGroupRemovals[message.MessageGroupIdHash];
-    if (!range.Any) {
-        range.MinOffset = offset;
-        range.MaxOffset = offset;
-        range.Any = true;
-        return;
+    auto [it, inserted] = SlowGroupRemovals.try_emplace(message.MessageGroupIdHash, TSlowRemovalRange{offset, offset});
+    if (!inserted) {
+        it->second.MinOffset = Min(it->second.MinOffset, offset);
+        it->second.MaxOffset = Max(it->second.MaxOffset, offset);
     }
-    range.MinOffset = Min(range.MinOffset, offset);
-    range.MaxOffset = Max(range.MaxOffset, offset);
 }
 
 void TStorage::TBatch::NoteFastGroupChange(const TMessage& message) {

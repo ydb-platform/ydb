@@ -223,7 +223,6 @@ public:
         struct TSlowRemovalRange {
             ui64 MinOffset = 0;
             ui64 MaxOffset = 0;
-            bool Any = false;
         };
         absl::flat_hash_map<ui32, TSlowRemovalRange> SlowGroupRemovals;
         absl::flat_hash_set<ui32> FastGroupChanges;
@@ -387,7 +386,7 @@ private:
     void MarkReceiveAttemptOffsetInvalid(ui64 offset);
     // After every snapshot and WAL has been applied. An earlier pass would drop an attempt whose
     // offset is still a tail, even when a later record makes that offset the head.
-    void DropReceiveAttemptsBehindHead();
+    void PruneRestoredReceiveAttempts();
     void CleanupReceiveAttempts(TInstant now);
     void ClearReceiveAttempts();
     void RecordReceiveAttemptUpsert(const TString& receiveAttemptId, const TReceiveAttempt& attempt);

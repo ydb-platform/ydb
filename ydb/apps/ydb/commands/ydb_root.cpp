@@ -2,6 +2,7 @@
 #include "ydb_update.h"
 #include "ydb_version.h"
 
+#include <ydb/public/lib/ydb_cli/commands/ydb_root_common.h>
 #include <ydb/public/lib/ydb_cli/common/scheme_path_completer.h>
 #include <ydb/public/lib/ydb_cli/common/ydb_updater.h>
 
@@ -13,23 +14,30 @@
 
 namespace NYdb::NConsoleClient {
 
-TYdbClientCommandRoot::TYdbClientCommandRoot(const TString& name, const TClientSettings& settings)
-    : TClientCommandRootCommon(name, settings)
-{
-    if (settings.StorageUrl.has_value()) {
-        AddCommand(std::make_unique<TCommandUpdate>());
-    }
-    AddCommand(std::make_unique<TCommandVersion>());
-}
+namespace {
 
-int TYdbClientCommandRoot::Run(TConfig& config) {
-    if (config.StorageUrl.has_value() && config.NeedToCheckForUpdate) {
-        TYdbUpdater updater(config.StorageUrl.value());
-        updater.PrintUpdateMessageIfNeeded(config.ForceVersionCheck);
+class TYdbClientCommandRoot final : public TClientCommandRootCommon {
+public:
+    TYdbClientCommandRoot(const TString& name, const TClientSettings& settings)
+        : TClientCommandRootCommon(name, settings)
+    {
+        if (settings.StorageUrl.has_value()) {
+            AddCommand(std::make_unique<TCommandUpdate>());
+        }
+        AddCommand(std::make_unique<TCommandVersion>());
     }
 
-    return TClientCommandRootCommon::Run(config);
-}
+    int Run(TConfig& config) override {
+        if (config.StorageUrl.has_value() && config.NeedToCheckForUpdate) {
+            TYdbUpdater updater(config.StorageUrl.value());
+            updater.PrintUpdateMessageIfNeeded(config.ForceVersionCheck);
+        }
+
+        return TClientCommandRootCommon::Run(config);
+    }
+};
+
+} // anonymous namespace
 
 int NewYdbClient(int argc, char** argv) {
     auto schemeCtx = DetectSchemeCompletion(argc, const_cast<const char**>(argv));

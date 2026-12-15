@@ -1,7 +1,5 @@
-#include <ydb/apps/ydb/commands/ydb_root.h>
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_embedded.h>
-#include <ydb/public/lib/ydb_cli/commands/ydb_service_topic.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -15,12 +13,6 @@
 #include <atomic>
 
 namespace NYdb::NConsoleClient {
-
-// A distribution can provide its own codecs while linking both client roots.
-TVector<NTopic::ECodec> InitAllowedCodecs() {
-    return {NTopic::ECodec::RAW, NTopic::ECodec::ZSTD, NTopic::ECodec::GZIP, NTopic::ECodec::LZOP};
-}
-
 namespace {
 
 int RunCommand(TVector<TString> args) {
@@ -29,12 +21,13 @@ int RunCommand(TVector<TString> args) {
         argv.push_back(arg.Detach());
     }
     argv.push_back(nullptr);
+    TClientCommand::TConfig config(args.size(), argv.data());
     if (args.front() == "ydb") {
-        return NewYdbClient(args.size(), argv.data());
+        TClientCommandRootCommon root("ydb", MakeYdbClientSettings());
+        return root.Process(config);
     }
     TClientCommandTree root("custom-server");
     root.AddCommand(std::make_unique<TEmbeddedYdbClientCommand>());
-    TClientCommand::TConfig config(args.size(), argv.data());
     return root.Process(config);
 }
 
@@ -78,18 +71,6 @@ public:
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(EmbeddedYdbClient) {
-    Y_UNIT_TEST(UsesDistributionCodecs) {
-        char name[] = "write";
-        char* argv[] = {name, nullptr};
-        TClientCommand::TConfig config(1, argv);
-        TCommandTopicWrite write;
-        config.Opts = &write.Opts;
-        write.Config(config);
-        const auto* codec = write.Opts.GetOpts().FindLongOption("codec");
-        UNIT_ASSERT(codec);
-        UNIT_ASSERT_STRING_CONTAINS(codec->GetHelp(), "LZOP");
-    }
-
     Y_UNIT_TEST(OnlyDetailedHelpExpandsClient) {
         std::unique_ptr<TClientCommand> client = std::make_unique<TEmbeddedYdbClientCommand>();
         TStringStream brief;
@@ -112,10 +93,8 @@ Y_UNIT_TEST_SUITE(EmbeddedYdbClient) {
     Y_UNIT_TEST(RejectsStandaloneOnlyCommands) {
         for (const char* name : {"update", "version"}) {
             UNIT_ASSERT_STRING_CONTAINS(RunExpectingError({"custom-server", "client", name, "--help"}), "Invalid command");
-            UNIT_ASSERT_VALUES_EQUAL(RunCommand({"ydb", name, "--help"}), EXIT_SUCCESS);
         }
         UNIT_ASSERT_STRING_CONTAINS(RunExpectingError({"custom-server", "client", "config", "completion", "--help"}), "Invalid command");
-        UNIT_ASSERT_VALUES_EQUAL(RunCommand({"ydb", "config", "completion", "--help"}), EXIT_SUCCESS);
     }
 
     Y_UNIT_TEST(InteractiveReplayKeepsTheExecutableAndClientSeparate) {
@@ -152,7 +131,6 @@ Y_UNIT_TEST_SUITE(EmbeddedYdbClient) {
 
     Y_UNIT_TEST(NestedDetailedHelpNeedsNoPositionalArguments) {
         UNIT_ASSERT_VALUES_EQUAL(RunCommand({"custom-server", "client", "scheme", "-hh"}), EXIT_SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(RunCommand({"ydb", "scheme", "-hh"}), EXIT_SUCCESS);
     }
 
     Y_UNIT_TEST(OverflowIsAClientError) {

@@ -300,9 +300,6 @@ public:
         if (Mode == EClustersMode::Accumulate) {
             NextClusterSizes.resize(Clusters.size());
             NextClusters.resize(Clusters.size());
-            for (auto& aggregate : NextClusters) {
-                aggregate.resize(Dimensions, 0);
-            }
         }
         return true;
     }
@@ -366,9 +363,6 @@ public:
         NextClusterSizes.resize(Clusters.size());
         NextClusters.clear();
         NextClusters.resize(Clusters.size());
-        for (auto& aggregate : NextClusters) {
-            aggregate.resize(Dimensions, 0);
-        }
         return false;
     }
 
@@ -445,8 +439,14 @@ public:
     void AggregateToCluster(ui32 pos, const TArrayRef<const char>& embedding, ui64 weight) override {
         Y_ENSURE(Mode == EClustersMode::Accumulate, "Assignment-only clusters cannot accumulate vectors");
         auto& aggregate = NextClusters.at(pos);
-        auto* coords = aggregate.data();
         Y_ENSURE(IsExpectedFormat(embedding));
+        if (weight == 0) {
+            return;
+        }
+        if (aggregate.empty()) {
+            aggregate.resize(Dimensions, 0);
+        }
+        auto* coords = aggregate.data();
 
         if constexpr (TMetric::AggregateNormalized) {
             const auto norm = GetEmbeddingNorm(embedding);

@@ -165,6 +165,11 @@ class IDataShardInMemoryRestoreActor;
 class IDataShardInMemoryStateActor;
 
 ///
+struct TIndexBuildUploadTarget {
+    ui32 TableId;
+    NTable::TDatabase::TChangeCounter Head;
+};
+
 class TDataShard
     : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TDataShard>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
@@ -249,7 +254,10 @@ class TDataShard
     class TTxCompleteVacuum;
 
     template <typename T> friend class TTxDirectBase;
+    template <typename TRequest, typename TResponse> friend class TCommonUploadOps;
     class TTxUploadRows;
+    class TTxCheckIndexBuildUpload;
+    class TCheckIndexBuildUpload;
     class TTxEraseRows;
 
     class TTxReadViaPipeline;
@@ -402,6 +410,7 @@ class TDataShard
             EvRebuildHnswIndex,
             EvStartHnswSnapshotScan,
             EvHnswSnapshotFinished,
+            EvIndexBuildUploadChecked,
             EvEnd
         };
 
@@ -667,6 +676,21 @@ class TDataShard
         };
 
         struct TEvReadonlyLeaseConfirmation: public TEventLocal<TEvReadonlyLeaseConfirmation, EvReadonlyLeaseConfirmation> {};
+
+        struct TEvIndexBuildUploadChecked
+            : public TEventLocal<TEvIndexBuildUploadChecked, EvIndexBuildUploadChecked>
+        {
+            TEvIndexBuildUploadChecked(TEvDataShard::TEvUploadRowsRequest::TPtr request, TIndexBuildUploadTarget target,
+                    NKikimrTxDataShard::TError::EKind status)
+                : Request(std::move(request))
+                , Target(target)
+                , Status(status)
+            {}
+
+            TEvDataShard::TEvUploadRowsRequest::TPtr Request;
+            const TIndexBuildUploadTarget Target;
+            const NKikimrTxDataShard::TError::EKind Status;
+        };
 
         struct TEvPlanPredictedTxs : public TEventLocal<TEvPlanPredictedTxs, EvPlanPredictedTxs> {};
 
@@ -1376,6 +1400,7 @@ class TDataShard
             Sys_SubDomainTablesMetricsLevel = 48,
             Sys_DatabaseFreeze = 49,
             Sys_LocksFormatVersion = 50,
+            Sys_IndexBuildUploadGeneration = 51,
 
             // reserved
             SysPipeline_Flags = 1000,
@@ -1512,6 +1537,7 @@ class TDataShard
     void Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvUploadRowsRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvIndexBuildUploadChecked::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvEraseRowsRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvOverloadUnsubscribe::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, const TActorContext& ctx);
@@ -3993,6 +4019,7 @@ protected:
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
+            HFunc(TEvPrivate::TEvIndexBuildUploadChecked, Handle);
             HFunc(TEvDataShard::TEvEraseRowsRequest, Handle);
             HFunc(TEvDataShard::TEvOverloadUnsubscribe, Handle);
             HFunc(TEvDataShard::TEvConditionalEraseRowsRequest, Handle);

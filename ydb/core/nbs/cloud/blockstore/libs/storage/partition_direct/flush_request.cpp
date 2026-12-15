@@ -158,11 +158,12 @@ void TFlushRequestExecutor::OnFlushResponse(const TDBGFlushResponse& response)
             flushFailed.size());
     }
 
-    TransportPromise.SetValue(TResponse{
+    TResponse result{
         .Route = Route,
-        .FlushOk = flushOk,
-        .FlushFailed = flushFailed});
-    Reply(std::move(flushOk), std::move(flushFailed));
+        .FlushOk = std::move(flushOk),
+        .FlushFailed = std::move(flushFailed)};
+    TransportPromise.SetValue(result);
+    Promise.TrySetValue(std::move(result));
 }
 
 void TFlushRequestExecutor::Reply(

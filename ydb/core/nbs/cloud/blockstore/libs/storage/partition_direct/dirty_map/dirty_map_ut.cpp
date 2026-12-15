@@ -1383,11 +1383,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         const auto range = TBlockRange16::WithLength(10, 10);
         const auto key = MakeKey(10);
-        dirtyMap->RegisterInflightWrite(key, range);
-        dirtyMap->WriteFinished(
-            key,
-            range,
-            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        WriteToPrimaryHosts(*dirtyMap, key, range);
 
         auto hint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(3, hint.GetAllHints().size());
@@ -1411,11 +1407,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const auto keyA = MakeKey(10);
         const auto keyB = MakeKey(20);
         for (const auto key: {keyA, keyB}) {
-            dirtyMap->RegisterInflightWrite(key, range);
-            dirtyMap->WriteFinished(
-                key,
-                range,
-                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+            WriteToPrimaryHosts(*dirtyMap, key, range);
         }
 
         auto hintA = dirtyMap->MakeFlushHint(1);
@@ -1474,11 +1466,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const auto range = TBlockRange16::WithLength(10, 10);
         const auto keyA = MakeKey(10);
         const auto keyB = MakeKey(20);
-        dirtyMap->RegisterInflightWrite(keyA, range);
-        dirtyMap->WriteFinished(
-            keyA,
-            range,
-            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        WriteToPrimaryHosts(*dirtyMap, keyA, range);
 
         // The flush of A to DDisk 0 stays pending, the others confirm.
         auto hintA = dirtyMap->MakeFlushHint(1);
@@ -1506,34 +1494,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // B is flushed to every desired DDisk but DDisk 0, where the Sync of
         // A is still pending.
-        dirtyMap->RegisterInflightWrite(keyB, range);
-        dirtyMap->WriteFinished(
-            keyB,
-            range,
-            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
-        auto hintB = dirtyMap->MakeFlushHint(1);
-        THostMask destinations;
-        for (const auto& [route, flushHint]: hintB.GetAllHints()) {
-            destinations.Set(route.DestinationHostIndex);
-            UNIT_ASSERT_VALUES_EQUAL(
-                keyB.Print(),
-                MakePBufferKeys(flushHint.Segments).at(0).Print());
-        }
+        WriteToPrimaryHosts(*dirtyMap, keyB, range);
+        const auto hintB = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
             THostMask::MakeAll(4).Exclude(THostMask::MakeOne(0)).Print(),
-            destinations.Print());
+            GetDestinations(hintB, keyB).Print());
 
         // Once the Sync of A completes, B is flushed to DDisk 0 too. The
         // response of the dropped request does not change A.
         dirtyMap->FlushFinished(route0, {keyA}, {});
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetErasePendingCount());
-        auto retryB = dirtyMap->MakeFlushHint(1);
-        UNIT_ASSERT_VALUES_EQUAL(1, retryB.GetAllHints().size());
-        const auto& [retryRoute, retryHint] = *retryB.GetAllHints().begin();
-        UNIT_ASSERT_VALUES_EQUAL(0, retryRoute.DestinationHostIndex);
+        const auto retryB = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
-            keyB.Print(),
-            MakePBufferKeys(retryHint.Segments).at(0).Print());
+            THostMask::MakeOne(0).Print(),
+            GetDestinations(retryB, keyB).Print());
     }
 
     Y_UNIT_TEST(ShouldFlushRecordPostponedByOrphanedSyncsAfterHostsReturn)
@@ -1625,11 +1599,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         const auto range = TBlockRange16::WithLength(10, 10);
         const auto key = MakeKey(10);
-        dirtyMap->RegisterInflightWrite(key, range);
-        dirtyMap->WriteFinished(
-            key,
-            range,
-            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        WriteToPrimaryHosts(*dirtyMap, key, range);
 
         auto hint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT(!hint.Empty());
@@ -1660,11 +1630,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         ui16 start = 10;
         for (const auto key: keys) {
             const auto range = TBlockRange16::WithLength(start, 10);
-            dirtyMap->RegisterInflightWrite(key, range);
-            dirtyMap->WriteFinished(
-                key,
-                range,
-                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+            WriteToPrimaryHosts(*dirtyMap, key, range);
             start += 10;
         }
 
@@ -1708,11 +1674,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         for (ui16 i = 0; i < batchSize; ++i) {
             const auto key = MakeKey(10 + i);
             const auto range = TBlockRange16::WithLength(i * 10, 10);
-            dirtyMap->RegisterInflightWrite(key, range);
-            dirtyMap->WriteFinished(
-                key,
-                range,
-                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+            WriteToPrimaryHosts(*dirtyMap, key, range);
         }
 
         auto hint = dirtyMap->MakeFlushHint(batchSize);
@@ -1733,11 +1695,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // A single new record does not fill a batch.
         const auto key = MakeKey(100);
         const auto range = TBlockRange16::WithLength(200, 10);
-        dirtyMap->RegisterInflightWrite(key, range);
-        dirtyMap->WriteFinished(
-            key,
-            range,
-            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        WriteToPrimaryHosts(*dirtyMap, key, range);
         UNIT_ASSERT_VALUES_EQUAL(
             "",
             dirtyMap->MakeFlushHint(batchSize).DebugPrint());
@@ -1750,11 +1708,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         const auto range = TBlockRange16::WithLength(10, 10);
         const auto key = MakeKey(10);
-        dirtyMap->RegisterInflightWrite(key, range);
-        dirtyMap->WriteFinished(
-            key,
-            range,
-            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        WriteToPrimaryHosts(*dirtyMap, key, range);
         auto hint = dirtyMap->MakeFlushHint(1);
         const THostRoute route0{
             .SourceHostIndex = 0,

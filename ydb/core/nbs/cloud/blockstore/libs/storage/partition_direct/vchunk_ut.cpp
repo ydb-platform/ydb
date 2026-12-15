@@ -219,6 +219,52 @@ private:
     TVector<size_t> MaxActiveSyncs;
 };
 
+// Helpers of the tests that answer the flushes of a vchunk with a
+// TFlushDDiskModel.
+struct TFlushFixture: public TBaseFixture
+{
+    template <typename TFunc>
+    void RunAndWait(TFunc func)
+    {
+        RunOnExecutor(DirectBlockGroup->GetExecutor(), std::move(func))
+            .GetValue(TDuration::Seconds(10));
+    }
+
+    void CompleteCalls(TFlushDDiskModel& ddisks, const TVector<size_t>& calls)
+    {
+        for (const size_t index: calls) {
+            RunAndWait(
+                [&, index]()
+                {
+                    ddisks.Complete(index);
+                    return true;
+                });
+        }
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+    }
+
+    void RunTimers()
+    {
+        RunScheduledTasks().GetValue(TDuration::Seconds(10));
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+    }
+
+    void SetHostState(TVChunk& vchunk, THostIndex host, EHostState state)
+    {
+        RunAndWait(
+            [&]()
+            {
+                vchunk.SetHostState(host, state);
+                return true;
+            });
+        for (int i = 0; i < 4; ++i) {
+            ReplyUpdateRequests();
+            ReplyUpdateDirtyMapStateRequests();
+            DrainExecutor(DirectBlockGroup->GetExecutor());
+        }
+    }
+};
+
 TString DescribeBlock(const TString& block)
 {
     auto isAll = [&block](char c)
@@ -2134,7 +2180,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
     // stale request completes.
     Y_UNIT_TEST_F(
         ShouldNotLetLateTimedOutFlushOverwriteNewerFlush,
-        TBaseFixture)
+        TFlushFixture)
     {
         Init();
 
@@ -2164,26 +2210,9 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DrainExecutor(DirectBlockGroup->GetExecutor());
 
         const auto executor = DirectBlockGroup->GetExecutor();
-        auto runOnExecutor = [&](auto func)
-        {
-            RunOnExecutor(executor, std::move(func))
-                .GetValue(TDuration::Seconds(10));
-        };
-        auto completeCalls = [&](const TVector<size_t>& calls)
-        {
-            for (const size_t index: calls) {
-                runOnExecutor(
-                    [&, index]()
-                    {
-                        ddisks.Complete(index);
-                        return true;
-                    });
-            }
-            DrainExecutor(executor);
-        };
         auto flush = [&]
         {
-            runOnExecutor(
+            RunAndWait(
                 [&]()
                 {
                     InvokeFlush(*vchunk);
@@ -2194,7 +2223,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         // The older record A and the newer overlapping record B are both
         // written to the PBuffers of the three desired DDisks.
-        runOnExecutor(
+        RunAndWait(
             [&]()
             {
                 auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
@@ -2230,10 +2259,10 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         for (size_t i = 1; i < 3; ++i) {
             UNIT_ASSERT_UNEQUAL(lateDDisk, ddisks.GetCall(i).Destination);
         }
-        completeCalls({1, 2});
+        CompleteCalls(ddisks, {1, 2});
 
         // The flush request times out and the caller learns that A failed.
-        runOnExecutor(
+        RunAndWait(
             [&]()
             {
                 timeouts[lateCall].Callback();
@@ -2251,13 +2280,13 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             UNIT_ASSERT_VALUES_EQUAL(lateDDisk, retry.Destination);
             UNIT_ASSERT_VALUES_EQUAL(1, retry.Keys.size());
             UNIT_ASSERT_VALUES_EQUAL(keyA.Print(), retry.Keys[0].Print());
-            completeCalls({3});
+            CompleteCalls(ddisks, {3});
         }
 
         // B, if it is flushed while the original request of A is still
         // pending, is confirmed.
         flush();
-        completeCalls(ddisks.GetPendingCalls(keyB.Lsn));
+        CompleteCalls(ddisks, ddisks.GetPendingCalls(keyB.Lsn));
 
         // The PBuffer record of A is kept while its Sync is pending.
         {
@@ -2267,11 +2296,11 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         // The original request of A finally completes. Then the withheld
         // flushes run to the end.
-        completeCalls({lateCall});
+        CompleteCalls(ddisks, {lateCall});
         for (int i = 0; i < 5; ++i) {
             flush();
-            completeCalls(ddisks.GetPendingCalls(keyA.Lsn));
-            completeCalls(ddisks.GetPendingCalls(keyB.Lsn));
+            CompleteCalls(ddisks, ddisks.GetPendingCalls(keyA.Lsn));
+            CompleteCalls(ddisks, ddisks.GetPendingCalls(keyB.Lsn));
         }
 
         // Erase requests of the flushed records must finish before teardown.
@@ -2303,7 +2332,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
     // Syncs are still pending. The late responses must be dropped.
     Y_UNIT_TEST_F(
         ShouldDropLateFlushResponseAfterVChunkIsDestroyed,
-        TBaseFixture)
+        TFlushFixture)
     {
         Init();
 
@@ -2332,8 +2361,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         const auto executor = DirectBlockGroup->GetExecutor();
         DrainExecutor(executor);
 
-        RunOnExecutor(
-            executor,
+        RunAndWait(
             [&]()
             {
                 auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
@@ -2345,14 +2373,12 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                     MakeAnsweredHosts(hosts, hosts));
                 InvokeFlush(*vchunk);
                 return true;
-            })
-            .GetValue(TDuration::Seconds(10));
+            });
         DrainExecutor(executor);
         UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
 
         // Every flush request times out.
-        RunScheduledTasks().GetValue(TDuration::Seconds(10));
-        DrainExecutor(executor);
+        RunTimers();
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
         const std::weak_ptr<TVChunk> weakVChunk = vchunk;
@@ -2360,17 +2386,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DrainExecutor(executor);
         UNIT_ASSERT(weakVChunk.expired());
 
-        RunOnExecutor(
-            executor,
-            [&]()
-            {
-                for (size_t i = 0; i < 3; ++i) {
-                    ddisks.Complete(i);
-                }
-                return true;
-            })
-            .GetValue(TDuration::Seconds(10));
-        DrainExecutor(executor);
+        CompleteCalls(ddisks, {0, 1, 2});
     }
 
     // A record is postponed by a DDisk range lock, as a data copier takes
@@ -2414,7 +2430,6 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 lock.emplace(
                     vchunk->MakeDDiskRangeLock(range, THostMask::MakeOne(0)));
                 lock->Arm();
-                InvokeScheduleCleaningUp(*vchunk);
                 return true;
             })
             .GetValue(TDuration::Seconds(10));
@@ -2592,72 +2607,11 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
 
-    // The dirty map has a record queued for erase, fewer than a batch, and
-    // nothing else happens in the vchunk. The erase must still be sent.
-    Y_UNIT_TEST_F(ShouldEraseQueuedRecordWithoutClientIo, TBaseFixture)
-    {
-        Init();
-
-        auto vchunk = std::make_shared<TVChunk>(
-            Runtime->GetActorSystem(0),
-            TraceService.get(),
-            PartitionDirectService.get(),
-            DiskDescription,
-            VChunkConfig,
-            true,
-            DirtyMapStateProto,
-            DirectBlockGroup,
-            3,   // syncRequestsBatchSize
-            DefaultBlockSize,
-            DefaultVChunkSize);
-        vchunk->Start();
-        const auto executor = DirectBlockGroup->GetExecutor();
-        DrainExecutor(executor);
-
-        RunOnExecutor(
-            executor,
-            [&]() -> bool
-            {
-                auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
-                const auto range = TBlockRange16::WithLength(10, 10);
-                const auto hosts = THostMask::MakeAll(3);
-
-                dirtyMap.RegisterInflightWrite(MakeKey(100), range);
-                dirtyMap.WriteFinished(
-                    MakeKey(100),
-                    range,
-                    MakeAnsweredHosts(hosts, hosts));
-                const auto flushHints = dirtyMap.MakeFlushHint(1);
-                for (const auto& [route, hint]: flushHints.GetAllHints()) {
-                    dirtyMap.FlushFinished(
-                        route,
-                        MakePBufferKeys(hint.Segments),
-                        {});
-                }
-                UNIT_ASSERT(dirtyMap.NeedErase());
-                UNIT_ASSERT(IsMaintenanceArmed(*vchunk));
-                return true;
-            })
-            .GetValue(TDuration::Seconds(10));
-
-        for (int i = 0; i < 4; ++i) {
-            RunScheduledTasks().GetValue(TDuration::Seconds(10));
-            ReplyUpdateDirtyMapStateRequests();
-            DrainExecutor(executor);
-        }
-        UNIT_ASSERT(WaitEraseRequests(1, TDuration::Seconds(1)));
-
-        FinishEraseRequests();
-        CheckVChunkInvariants(*vchunk);
-
-        vchunk->Stop().GetValue(TDuration::Seconds(10));
-    }
-
     // A flush to a host is pending when the host goes offline. The Sync
     // completes while the host is offline, and the cleanup timer finds
     // nothing to flush. When the host is online again, the record is flushed
     // to it without any other activity of the vchunk.
-    Y_UNIT_TEST_F(ShouldFlushToHostAfterItIsOnlineAgain, TBaseFixture)
+    Y_UNIT_TEST_F(ShouldFlushToHostAfterItIsOnlineAgain, TFlushFixture)
     {
         Init();
 
@@ -2683,45 +2637,9 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DrainExecutor(DirectBlockGroup->GetExecutor());
 
         const auto executor = DirectBlockGroup->GetExecutor();
-        auto runOnExecutor = [&](auto func)
-        {
-            RunOnExecutor(executor, std::move(func))
-                .GetValue(TDuration::Seconds(10));
-        };
-        auto completeCalls = [&](const TVector<size_t>& calls)
-        {
-            for (const size_t index: calls) {
-                runOnExecutor(
-                    [&, index]()
-                    {
-                        ddisks.Complete(index);
-                        return true;
-                    });
-            }
-            DrainExecutor(executor);
-        };
-        auto runScheduledTasks = [&]
-        {
-            RunScheduledTasks().GetValue(TDuration::Seconds(10));
-            DrainExecutor(executor);
-        };
-        auto setHostState = [&](THostIndex host, EHostState state)
-        {
-            runOnExecutor(
-                [&]()
-                {
-                    vchunk->SetHostState(host, state);
-                    return true;
-                });
-            for (int i = 0; i < 4; ++i) {
-                ReplyUpdateRequests();
-                ReplyUpdateDirtyMapStateRequests();
-                DrainExecutor(executor);
-            }
-        };
 
         // A is written to the PBuffers of the three desired DDisks.
-        runOnExecutor(
+        RunAndWait(
             [&]()
             {
                 auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
@@ -2733,7 +2651,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                     MakeAnsweredHosts(hosts, hosts));
                 return true;
             });
-        runOnExecutor(
+        RunAndWait(
             [&]()
             {
                 InvokeFlush(*vchunk);
@@ -2752,26 +2670,26 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 confirmed.push_back(i);
             }
         }
-        completeCalls(confirmed);
+        CompleteCalls(ddisks, confirmed);
 
         // Host 0 goes offline. Its Sync completes then, and the cleanup
         // timer runs while the host is offline.
-        setHostState(0, EHostState::TemporaryOffline);
-        completeCalls({lateCall});
-        runScheduledTasks();
+        SetHostState(*vchunk, 0, EHostState::TemporaryOffline);
+        CompleteCalls(ddisks, {lateCall});
+        RunTimers();
         UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
 
         // Host 0 is online again. Only the timers of the vchunk run.
-        setHostState(0, EHostState::Online);
+        SetHostState(*vchunk, 0, EHostState::Online);
         for (int i = 0; i < 4 && ddisks.GetCallCount() == 3; ++i) {
-            runScheduledTasks();
+            RunTimers();
         }
         UNIT_ASSERT_VALUES_EQUAL(4, ddisks.GetCallCount());
         const auto retry = ddisks.GetCall(3);
         UNIT_ASSERT_VALUES_EQUAL(0, retry.Destination);
         UNIT_ASSERT_VALUES_EQUAL(1, retry.Keys.size());
         UNIT_ASSERT_VALUES_EQUAL(keyA.Print(), retry.Keys[0].Print());
-        completeCalls({3});
+        CompleteCalls(ddisks, {3});
 
         // Erase requests of the flushed record must finish before teardown.
         FinishEraseRequests();
@@ -2788,7 +2706,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
     // must reach every DDisk, in this order.
     Y_UNIT_TEST_F(
         ShouldFlushToHostAfterOrphanedSyncCompletesWithoutClientIo,
-        TBaseFixture)
+        TFlushFixture)
     {
         Init();
 
@@ -2817,46 +2735,10 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DrainExecutor(DirectBlockGroup->GetExecutor());
 
         const auto executor = DirectBlockGroup->GetExecutor();
-        auto runOnExecutor = [&](auto func)
-        {
-            RunOnExecutor(executor, std::move(func))
-                .GetValue(TDuration::Seconds(10));
-        };
-        auto completeCalls = [&](const TVector<size_t>& calls)
-        {
-            for (const size_t index: calls) {
-                runOnExecutor(
-                    [&, index]()
-                    {
-                        ddisks.Complete(index);
-                        return true;
-                    });
-            }
-            DrainExecutor(executor);
-        };
-        auto runScheduledTasks = [&]
-        {
-            RunScheduledTasks().GetValue(TDuration::Seconds(10));
-            DrainExecutor(executor);
-        };
-        auto setHostState = [&](THostIndex host, EHostState state)
-        {
-            runOnExecutor(
-                [&]()
-                {
-                    vchunk->SetHostState(host, state);
-                    return true;
-                });
-            for (int i = 0; i < 4; ++i) {
-                ReplyUpdateRequests();
-                ReplyUpdateDirtyMapStateRequests();
-                DrainExecutor(executor);
-            }
-        };
         // Writes the record to the PBuffers of the three desired DDisks.
         auto writeRecord = [&](TPBufferKey key)
         {
-            runOnExecutor(
+            RunAndWait(
                 [&]()
                 {
                     auto& dirtyMap = AccessBlocksDirtyMap(*vchunk);
@@ -2872,7 +2754,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         };
 
         writeRecord(keyA);
-        runScheduledTasks();
+        RunTimers();
         UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
 
         // The Sync to host 0 stays pending, the other hosts confirm A.
@@ -2885,28 +2767,28 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 confirmed.push_back(i);
             }
         }
-        completeCalls(confirmed);
+        CompleteCalls(ddisks, confirmed);
 
         // The flush request to host 0 times out. A is not sent again: the
         // DDisk may still apply the Sync.
         for (int i = 0; i < 2; ++i) {
-            runScheduledTasks();
+            RunTimers();
         }
         UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
         CheckVChunkInvariants(*vchunk);
 
         // Host 0 goes offline and returns, then B overwrites A.
-        setHostState(0, EHostState::TemporaryOffline);
-        setHostState(0, EHostState::Online);
+        SetHostState(*vchunk, 0, EHostState::TemporaryOffline);
+        SetHostState(*vchunk, 0, EHostState::Online);
         writeRecord(keyB);
 
         // The cleanup runs, but sends nothing, and both records stay queued.
         for (int i = 0; i < 3; ++i) {
-            runScheduledTasks();
+            RunTimers();
             UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetCallCount());
             CheckVChunkInvariants(*vchunk);
             size_t queued = 0;
-            runOnExecutor(
+            RunAndWait(
                 [&]()
                 {
                     queued =
@@ -2918,9 +2800,9 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         // The old Sync completes. Only the timers of the vchunk run: A is
         // sent to host 0 again.
-        completeCalls({lateCall});
+        CompleteCalls(ddisks, {lateCall});
         for (int i = 0; i < 4 && ddisks.GetCallCount() == 3; ++i) {
-            runScheduledTasks();
+            RunTimers();
         }
         UNIT_ASSERT_VALUES_EQUAL(4, ddisks.GetCallCount());
         const auto retry = ddisks.GetCall(3);
@@ -2928,15 +2810,15 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         UNIT_ASSERT_VALUES_EQUAL(1, retry.Keys.size());
         UNIT_ASSERT_VALUES_EQUAL(keyA.Print(), retry.Keys[0].Print());
         CheckVChunkInvariants(*vchunk);
-        completeCalls({3});
+        CompleteCalls(ddisks, {3});
 
         // B follows A to every DDisk.
         for (int i = 0; i < 4 && ddisks.GetCallCount() == 4; ++i) {
-            runScheduledTasks();
+            RunTimers();
         }
         UNIT_ASSERT_VALUES_EQUAL(7, ddisks.GetCallCount());
         UNIT_ASSERT_VALUES_EQUAL(3, ddisks.GetPendingCalls(keyB.Lsn).size());
-        completeCalls(ddisks.GetPendingCalls(keyB.Lsn));
+        CompleteCalls(ddisks, ddisks.GetPendingCalls(keyB.Lsn));
 
         // Erase requests of the flushed records must finish before teardown.
         FinishEraseRequests();

@@ -31,6 +31,8 @@
 #include <yql/essentials/minikql/mkql_node_serialization.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 #include <util/string/printf.h>
 
 using namespace NKikimr;
@@ -460,6 +462,109 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
     }
 
+    Y_UNIT_TEST(GeneratedBuildRejectsMixedDefaultsAndUnknownDependencies) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto sender = runtime.AllocateEdgeActor();
+        for (ui32 variant = 0; variant < 6; ++variant) {
+            auto request = MakeStoredGeneratedIncrementRequest(runtime, ++txId);
+            auto* settings = request->Record.MutableSettings()->mutable_column_build_operation();
+            auto* column = settings->mutable_column(0);
+            TString expected;
+            if (variant == 0) {
+                column->mutable_default_from_literal()->mutable_value()->set_int32_value(7);
+                expected = "Expected a STORED GENERATED expression without DEFAULT or sequence";
+            } else if (variant == 1) {
+                column->set_default_from_sequence("/MyRoot/seq");
+                expected = "Expected a STORED GENERATED expression without DEFAULT or sequence";
+            } else if (variant == 2 || variant == 3 || variant == 4) {
+                auto* added = settings->add_column();
+                added->SetColumnName("extra");
+                added->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::INT32);
+                if (variant == 2 || variant == 4) added->mutable_default_from_literal()->mutable_value()->set_int32_value(7);
+                else added->set_default_from_sequence("/MyRoot/seq");
+                if (variant == 4) {
+                    auto* sequence = settings->add_column();
+                    sequence->SetColumnName("serial");
+                    sequence->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::INT32);
+                    sequence->set_default_from_sequence("/MyRoot/seq");
+                }
+                expected = "ADD GENERATED cannot be combined with other column additions";
+            } else {
+                column->mutable_default_from_expression()->AddDependencyColumnNames("absent");
+                expected = "Generated expression references an unknown column: absent";
+            }
+            const auto rejected = SendStoredGeneratedBuildRequest(runtime, sender, std::move(request), Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), expected);
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, GetBuildIndexRequest("/MyRoot", txId));
+            const auto get = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(get->Get()->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot").EntriesSize(), 0);
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedDuplicateDependenciesAndSequenceOptionContract, Duplicate) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        SeedGeneratedInt32Rows(runtime, shard);
+        auto request = MakeStoredGeneratedIncrementRequest(runtime, ++txId);
+        auto* column = request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0);
+        if (Duplicate) {
+            column->mutable_default_from_expression()->AddDependencyColumnNames("a");
+        } else {
+            // The documented option transforms sequence values only. With no
+            // sequence source it must not transform the generated result.
+            column->set_bit_reverse_sequence_value(true);
+        }
+        SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), std::move(request));
+        env.TestWaitNotification(runtime, txId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Duplicate
+            ? Ydb::Table::IndexBuildState::STATE_REJECTED : Ydb::Table::IndexBuildState::STATE_DONE);
+        if (Duplicate) {
+            UNIT_ASSERT_STRING_CONTAINS(build.DebugString(), "Generated column input schema has a different number of columns");
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        } else {
+            CheckGeneratedInt32Values(runtime, shard, 42);
+            UNIT_ASSERT(!build.GetIndexBuild().GetSettings().column_build_operation().column(0).has_bit_reverse_sequence_value());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedBuildExpressionVersionContract, Unsupported) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        SeedGeneratedInt32Rows(runtime, shard);
+        auto request = MakeStoredGeneratedIncrementRequest(runtime, ++txId);
+        request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0)
+            ->mutable_default_from_expression()->SetExprTextVersion(Unsupported ? 2 : 1);
+        SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), std::move(request));
+        env.TestWaitNotification(runtime, txId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Unsupported
+            ? Ydb::Table::IndexBuildState::STATE_REJECTED : Ydb::Table::IndexBuildState::STATE_DONE);
+        if (Unsupported) {
+            UNIT_ASSERT_STRING_CONTAINS(build.DebugString(), "Unsupported expression text version 2");
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        } else {
+            CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "g", "a + 1", true, {"a"});
+            CheckGeneratedInt32Values(runtime, shard, 42);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(BuildStoredGeneratedKeepsProtocolWhenFeatureIsDisabled, EnableDefaults) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(EnableDefaults));
@@ -496,6 +601,23 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(false);
         runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(false);
+        const auto admitted = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId).GetIndexBuild();
+        const auto checkAdmitted = [&] {
+            const auto get = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+            const auto list = TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
+            UNIT_ASSERT_VALUES_EQUAL(list.EntriesSize(), 1);
+            for (const auto* info : {&get.GetIndexBuild(), &list.GetEntries(0)}) {
+                // Restart may materialize already-effective scan defaults.
+                UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equivalent(info->GetSettings(), admitted.GetSettings()));
+                UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(info->GetSettings().column_build_operation(),
+                    admitted.GetSettings().column_build_operation()));
+            }
+        };
+        checkAdmitted();
+        initiation.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.WaitFor("generated initiation recovered with flags disabled", [&] { return !initiation.empty(); });
+        checkAdmitted();
         initiation.Stop().Unblock();
         env.TestWaitNotification(runtime, buildId);
 
@@ -520,6 +642,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedColumn(after, "g", "a + 1", true, {"a"});
         UNIT_ASSERT(!FindColumn(after, "g")->GetIsBuildInProgress());
         CheckGeneratedInt32Values(runtime, shard, 42);
+        CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", true);
+        auto next = MakeStoredGeneratedIncrementRequest(runtime, ++txId);
+        next->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0)->SetColumnName("g2");
+        SendStoredGeneratedBuildRequest(runtime, sender, std::move(next), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g2"));
 
         TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", "by_a", {"a"});
         env.TestWaitNotification(runtime, txId);
@@ -569,6 +698,78 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto schema = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(FindColumn(schema, "a")->GetDefaultFromSequence(), "/MyRoot/seq");
         UNIT_ASSERT(!FindColumn(schema, "g"));
+    }
+
+    Y_UNIT_TEST(GeneratedInternalAlterChecksActualDescriptorAndLockOwner) {
+        for (ui32 variant = 0; variant < 3; ++variant) {
+            TTestBasicRuntime runtime;
+            TTestEnv env(runtime);
+            const auto timecast = AdvanceFakeMediatorSteps(runtime);
+            EnableStoredGeneratedBackfill(runtime);
+            ui64 txId = 100;
+            CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> alters(runtime, [](const auto& event) {
+                return event->Get()->Record.TransactionSize()
+                    && event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
+            });
+            const auto buildId = ++txId;
+            SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), MakeStoredGeneratedIncrementRequest(runtime, buildId));
+            runtime.WaitFor("real generated internal ALTER", [&] { return !alters.empty(); });
+            auto& record = alters.front()->Get()->Record;
+            const auto actualTxId = record.GetTxId();
+            auto* tx = record.MutableTransaction(0);
+            UNIT_ASSERT(tx->GetInternal());
+            UNIT_ASSERT(tx->GetLockGuard().GetOwnerTxId());
+            UNIT_ASSERT_VALUES_EQUAL(tx->GetAlterTable().ColumnsSize(), 1);
+            if (variant == 0) {
+                tx->MutableAlterTable()->MutableColumns(0)->MutableDefaultFromExpression()->SetExprText("a + 2");
+            } else if (variant == 1) {
+                tx->MutableAlterTable()->MutableColumns(0)->SetFamilyName("default");
+            } else {
+                tx->MutableLockGuard()->SetOwnerTxId(tx->GetLockGuard().GetOwnerTxId() + 1);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), actualTxId);
+            alters.Stop().Unblock();
+            env.TestWaitNotification(runtime, buildId);
+            const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+            UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED,
+                build.DebugString());
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+            // Rejection cleans the original lock, so the unmodified next build works.
+            SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), MakeStoredGeneratedIncrementRequest(runtime, ++txId));
+            env.TestWaitNotification(runtime, txId);
+            UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId)
+                .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        }
+    }
+
+    Y_UNIT_TEST(GeneratedDependencyDroppedBeforeLockIsRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> locks(runtime, [](const auto& event) {
+            return event->Get()->Record.TransactionSize()
+                && event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId).release());
+        runtime.WaitFor("generated lock before dependency drop", [&] { return !locks.empty(); });
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" DropColumns { Name: "a" })");
+        env.TestWaitNotification(runtime, txId);
+        locks.Stop().Unblock();
+        const auto created = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(created->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED);
+        UNIT_ASSERT_STRING_CONTAINS(build.DebugString(), "references an unknown column: a");
+        const auto table = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(!FindColumn(table, "a"));
+        UNIT_ASSERT(!FindColumn(table, "g"));
     }
 
     Y_UNIT_TEST_TWIN(GeneratedScanEmptyOrPartialLastBatch, Empty) {

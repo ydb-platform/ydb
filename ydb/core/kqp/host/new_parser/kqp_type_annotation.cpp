@@ -333,6 +333,25 @@ private:
                 throw TAnnotationError{};
             }
         }
+        // Type parameters in polymorphic lambdas become literals only after Apply
+        // expansion. Resolve literal atoms locally; arbitrary compile-time evaluation
+        // still belongs to the legacy pipeline.
+        TOptimizeExprSettings atomSettings(nullptr);
+        bool deferredAtom = false;
+        if (OptimizeExpr(root, root, [&](const TNode& node, TExprContext&) -> TNode {
+            if (!node->IsCallable("EvaluateAtom")) { return node; }
+            if (node->ChildrenSize() == 1 && node->Head().IsCallable("String")
+                && node->Head().ChildrenSize() == 1 && node->Head().Head().IsAtom()) {
+                return node->Head().HeadPtr();
+            }
+            deferredAtom = true;
+            return node;
+        }, Ctx, atomSettings).Level == IGraphTransformer::TStatus::Error) {
+            throw TAnnotationError{};
+        }
+        // OptimizeExpr converts callback exceptions into issues, so request frontend
+        // fallback outside the callback to preserve the enclosing host contract.
+        if (deferredAtom) { Unsupported(range, "non-literal bound Decimal parameters"); }
         // Expansion rebuilds enclosing lambdas and can clear their argument
         // annotations. Restore the relational scope on the rewritten root.
         if (root->IsLambda()) { UpdateLambdaAllArgumentsTypes(root, argumentTypes, Ctx); }

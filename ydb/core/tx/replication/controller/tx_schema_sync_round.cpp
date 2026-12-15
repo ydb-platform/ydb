@@ -53,6 +53,9 @@ public:
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
+        if (result.Success) {
+            Replication->SetSourceVerified();
+        }
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
@@ -83,7 +86,7 @@ public:
             return true;
         }
 
-        if (!state.SourceDatabaseIdentity) {
+        if (!state.SourceDatabaseIdentity && result.Walked) {
             state.SourceRootIdentities.insert(result.SourceRootIdentities.begin(), result.SourceRootIdentities.end());
             state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
         }

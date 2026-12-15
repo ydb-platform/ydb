@@ -240,6 +240,9 @@ public:
     // Schema sync rounds: one poller at a time, started by Progress when due.
     bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
     void FinishSchemaRound(TMonotonic now, bool success);
+    // A round succeeded on the current source connection: source streams may be created through it.
+    void SetSourceVerified();
+    bool IsSourceVerified() const;
     // A deferred alter can bump the revision without ResetCredentials: forget its poller and rerun the round.
     bool DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId);
     void RequestSchemaRound();

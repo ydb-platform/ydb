@@ -30,6 +30,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
 
     enum class EKind {
         DescribeDatabase,
+        DescribeSysDir, // the database's .sys, when its root has no plan step
         DescribeRoot,
         List,
         DescribeTable,
@@ -46,6 +47,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
         TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
+        bool Recheck = false; // the identity check after the walk
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -64,6 +66,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         const ui64 id = NextId++;
         switch (req.Kind) {
         case EKind::DescribeDatabase:
+        case EKind::DescribeSysDir:
         case EKind::DescribeRoot:
         case EKind::CheckKnown:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(req.SrcPath,
@@ -156,41 +159,30 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& result = ev->Get()->Result;
-        if (req->Kind == EKind::DescribeDatabase) {
+        if (req->Kind == EKind::DescribeDatabase || req->Kind == EKind::DescribeSysDir) {
             if (!result.IsSuccess() && MaybeRetry(*req, result)) {
                 return;
             }
-            if (result.IsSuccess()) {
-                Result->SourceDatabaseIdentity = CreatedAtIdentity(result.GetEntry());
-            } else if (Request.SourceDatabaseIdentity) {
+            const bool sysDir = req->Kind == EKind::DescribeSysDir;
+            if (!result.IsSuccess() && !sysDir && (Request.SourceDatabaseIdentity || req->Recheck)) {
                 return Fail(TStringBuilder() << "Cannot describe source database " << req->SrcPath << ": " << StatusString(result));
             }
-            if (Request.SourceDatabaseIdentity && Result->SourceDatabaseIdentity != Request.SourceDatabaseIdentity) {
-                // Another database answers at the same endpoint and path: its objects are not ours.
-                return Fail(TStringBuilder() << "Source database identity changed: " << req->SrcPath
-                    << " was created at " << Request.SourceDatabaseIdentity
-                    << ", now at " << (Result->SourceDatabaseIdentity ? Result->SourceDatabaseIdentity : "unknown"));
+            if (!sysDir && !req->Recheck) {
+                if (result.IsSuccess() && result.GetEntry().Version) {
+                    Result->Version = *result.GetEntry().Version;
+                } else {
+                    YDB_LOG_INFO("Source database version unavailable, walking",
+                        {"database", req->SrcPath},
+                        {"status", StatusString(result)});
+                }
             }
-            if (result.IsSuccess() && result.GetEntry().Version) {
-                Result->Version = *result.GetEntry().Version;
-            } else {
-                YDB_LOG_INFO("Source database version unavailable, walking",
-                    {"database", req->SrcPath},
-                    {"status", StatusString(result)});
+            const auto identity = result.IsSuccess() ? CreatedAtIdentity(result.GetEntry()) : TString();
+            if (!identity && !sysDir && result.IsSuccess()) {
+                // A tenant root has no plan step; its .sys directory is made by a transaction of the tenant.
+                return SendRequest(TRequest{.Kind = EKind::DescribeSysDir, .SrcPath = ChildOf(req->SrcPath, ".sys"),
+                    .Recheck = req->Recheck});
             }
-            const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
-            if (!Request.WalkDue && Result->Version && (Result->Version == Request.KnownVersion || throttled)) {
-                // Nothing visible changed since the last walk, or a change waits for the throttle; it is not stored.
-                Result->Walked = false;
-                YDB_LOG_DEBUG("Schema round skipped the walk",
-                    {"roundId", RoundId},
-                    {"version", *Result->Version},
-                    {"knownVersion", *Request.KnownVersion});
-                Result->Version = Request.KnownVersion;
-                Send(Parent, Result.Release());
-                return PassAway();
-            }
-            return StartWalk();
+            return DatabaseIdentified(identity, *req);
         }
         if (req->Kind == EKind::DescribeRoot) {
             if (!result.IsSuccess()) {
@@ -198,6 +190,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     return;
                 }
                 return Fail(TStringBuilder() << "Cannot describe root " << req->SrcPath << ": " << StatusString(result));
+            }
+            if (req->Recheck) {
+                const auto identity = CreatedAtIdentity(result.GetEntry());
+                const auto known = Result->SourceRootIdentities.Value(req->SrcPath, TString());
+                if (identity != known) {
+                    return Fail(TStringBuilder() << "Source root identity changed during the walk: " << req->SrcPath
+                        << " was created at " << known << ", now at " << (identity ? identity : "unknown"));
+                }
+                return MaybeDone();
             }
             if (!Request.SourceDatabaseIdentity) {
                 // Without a database identity the scope root tells another database apart.
@@ -476,6 +477,54 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         MaybeDone();
     }
 
+    void DatabaseIdentified(const TString& identity, const TRequest& req) {
+        const auto database = CanonizePath(Request.SourceDatabase);
+        if (req.Recheck) {
+            if (identity != Result->SourceDatabaseIdentity) {
+                return Fail(TStringBuilder() << "Source database identity changed during the walk: " << database
+                    << " was created at " << Result->SourceDatabaseIdentity << ", now at " << (identity ? identity : "unknown"));
+            }
+            return MaybeDone();
+        }
+        Result->SourceDatabaseIdentity = identity;
+        if (Request.SourceDatabaseIdentity && identity != Request.SourceDatabaseIdentity) {
+            // Another database answers at the same endpoint and path: its objects are not ours.
+            return Fail(TStringBuilder() << "Source database identity changed: " << database
+                << " was created at " << Request.SourceDatabaseIdentity
+                << ", now at " << (identity ? identity : "unknown"));
+        }
+        // A new identity is stored only after a walk that checked the stored roots.
+        const bool newIdentity = identity && !Request.SourceDatabaseIdentity;
+        const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
+        if (!Request.WalkDue && !newIdentity && Result->Version && (Result->Version == Request.KnownVersion || throttled)) {
+            // Nothing visible changed since the last walk, or a change waits for the throttle; it is not stored.
+            Result->Walked = false;
+            YDB_LOG_DEBUG("Schema round skipped the walk",
+                {"roundId", RoundId},
+                {"version", *Result->Version},
+                {"knownVersion", *Request.KnownVersion});
+            Result->Version = Request.KnownVersion;
+            Send(Parent, Result.Release());
+            return PassAway();
+        }
+        StartWalk();
+    }
+
+    // The walk counts only if the identity it started with still answers: a switch during it discards the round.
+    bool StartRecheck() {
+        if (Result->SourceDatabaseIdentity) {
+            SendRequest(TRequest{.Kind = EKind::DescribeDatabase, .SrcPath = CanonizePath(Request.SourceDatabase),
+                .Recheck = true});
+            return true;
+        }
+        for (const auto& [src, dst] : Roots) {
+            if (Result->SourceRootIdentities.contains(src)) {
+                SendRequest(TRequest{.Kind = EKind::DescribeRoot, .SrcPath = src, .DstPath = dst, .Recheck = true});
+            }
+        }
+        return !Inflight.empty() || !Pending.empty();
+    }
+
     // A database root has TxId 1 everywhere, so the plan step tells clusters apart; a tenant root has none.
     static TString CreatedAtIdentity(const NYdb::NScheme::TSchemeEntry& entry) {
         if (!entry.CreatedAt.PlanStep) {
@@ -602,12 +651,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Inflight.erase(it);
             return MaybeReportFailure();
         }
-        if (it->second.Kind == EKind::DescribeDatabase && !Request.SourceDatabaseIdentity) {
+        if ((it->second.Kind == EKind::DescribeDatabase || it->second.Kind == EKind::DescribeSysDir)
+            && !it->second.Recheck && !Request.SourceDatabaseIdentity)
+        {
             // The version is an optimisation: a source that does not answer it is walked.
-            YDB_LOG_INFO("Source database version timed out, walking",
-                {"database", it->second.SrcPath});
+            YDB_LOG_INFO("Source database describe timed out, walking",
+                {"path", it->second.SrcPath});
+            const auto req = std::move(it->second);
             Inflight.erase(it);
-            return StartWalk();
+            return DatabaseIdentified({}, req);
         }
         const TString path = it->second.SrcPath;
         Inflight.erase(it); // its timer fired and its SDK call ends with it: nothing to wait for
@@ -675,6 +727,12 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         if (!Checking) {
             StartKnownChecks();
             if (Inflight) {
+                return;
+            }
+        }
+        if (!Rechecked) {
+            Rechecked = true;
+            if (StartRecheck()) {
                 return;
             }
         }
@@ -832,6 +890,7 @@ private:
     THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed topic describes by directory, not yet listed again
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
+    bool Rechecked = false;
     bool RootNotDirectory = false;
     static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1
     bool DescribingDestinations = false;

@@ -357,11 +357,20 @@ private:
 };
 
 template <typename TTargetEvent>
+ui64 GetEventTargetId(const TTargetEvent& ev) {
+    return ev.TargetId;
+}
+
+ui64 GetEventTargetId(const TEvService::TEvRunWorker& ev) {
+    return TWorkerId::Parse(ev.Record.GetWorker()).TargetId();
+}
+
+template <typename TTargetEvent, ui64 FirstTag = 32>
 class TTargetEventGate: public TDecorator {
 public:
-    static constexpr ui64 Blocked = 32;
-    static constexpr ui64 Release = 33;
-    static constexpr ui64 Released = 34;
+    static constexpr ui64 Blocked = FirstTag;
+    static constexpr ui64 Release = FirstTag + 1;
+    static constexpr ui64 Released = FirstTag + 2;
 
     TTargetEventGate(THolder<IActor> actor, ui64 targetId, TActorId notify)
         : TDecorator(std::move(actor))
@@ -371,7 +380,7 @@ public:
 
     bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
         if (Blocking && ev->GetTypeRewrite() == TTargetEvent::EventType
-            && ev->Get<TTargetEvent>()->TargetId == TargetId)
+            && GetEventTargetId(*ev->Get<TTargetEvent>()) == TargetId)
         {
             // Retain the registrar's original event, including its sender.
             Pending.push_back(std::move(ev));
@@ -407,6 +416,7 @@ private:
 
 using TCompleteWorkerSetGate = TTargetEventGate<TEvPrivate::TEvCompleteWorkerSet>;
 using TDropDstResultGate = TTargetEventGate<TEvPrivate::TEvDropDstResult>;
+using TRunWorkerGate = TTargetEventGate<TEvService::TEvRunWorker, 35>;
 
 class TDstAlterResultGate: public TDecorator {
 public:
@@ -3756,6 +3766,71 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         UNIT_ASSERT_C(WaitFor([&] {
             return ReadPersistedWorkerSetComplete(env, info.ControllerId, rejectedWorker);
         }, 300), "A worker set rejected during Error was not registered again after the replication recovered");
+    }
+
+    Y_UNIT_TEST(ShouldRegisterRejectedWorkerWhenDeferredPauseRecoversReplicationBeforeCompletion) {
+        // given
+        TTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 2);
+        const auto workers = AttachWorkersOfTwoTargets(env, info);
+        const auto barrierWorker = workers.first;
+        const auto rejectedWorker = workers.second;
+        RequestPause(env, info, 709);
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT(stop);
+            SendWorkerStopped(env, info.ControllerId, TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        WaitForPaused(env, info);
+        InstallControllerGate(env, info.ControllerId,
+            [targetId = rejectedWorker.TargetId()](THolder<IActor> actor, TActorId notify) {
+                return new TCompleteWorkerSetGate(std::move(actor), targetId, notify);
+            });
+        const auto controller = InstallControllerGate(env, info.ControllerId,
+            [targetId = rejectedWorker.TargetId()](THolder<IActor> actor, TActorId notify) {
+                return new TRunWorkerGate(std::move(actor), targetId, notify);
+            });
+        RequestStandBy(env, info, 710);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30)));
+        const auto blockedRun = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(blockedRun);
+        UNIT_ASSERT_VALUES_EQUAL(blockedRun->Get()->Tag, TRunWorkerGate::Blocked);
+        const auto blockedCompletion = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(blockedCompletion);
+        UNIT_ASSERT_VALUES_EQUAL(blockedCompletion->Get()->Tag, TCompleteWorkerSetGate::Blocked);
+        AttachWorkers(env, info.ControllerId, {barrierWorker});
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, barrierWorker);
+        }, 300));
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, schema));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30)));
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, schema, true));
+        const auto applied = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(applied && applied->Get()->Record.GetApplied());
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(barrierWorker,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "reader failed"));
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
+        env.SendAsync(controller, new TEvents::TEvWakeup(TRunWorkerGate::Release));
+        const auto releasedRun = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(releasedRun);
+        UNIT_ASSERT_VALUES_EQUAL(releasedRun->Get()->Tag, TRunWorkerGate::Released);
+        DescribeReplication(env, info);
+        UNIT_ASSERT(!ReadWorkerHeartbeatStep(env, info.ControllerId, rejectedWorker).has_value());
+        RequestPause(env, info, 711);
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
+
+        // when
+        env.SendAsync(controller, new TEvents::TEvWakeup(TCompleteWorkerSetGate::Release));
+
+        // then
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, rejectedWorker);
+        }, 300), "The worker set was not completed after its rejected worker was registered again");
+        UNIT_ASSERT_C(ReadWorkerHeartbeatStep(env, info.ControllerId, rejectedWorker).has_value(),
+            "The worker set was completed without the worker whose RunWorker was rejected");
     }
 
     Y_UNIT_TEST(DoneAfterDestinationNameConflict) {

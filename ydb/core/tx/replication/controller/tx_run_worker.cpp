@@ -40,6 +40,10 @@ public:
         const auto& record = Event->Get()->Record;
         Id = TWorkerId::Parse(record.GetWorker());
         if (!Self->IsValidWorker(Id)) {
+            auto* target = Self->FindTarget(Id);
+            if (target && !Self->CanRunTargetWorkers(Id.ReplicationId(), Id.TargetId())) {
+                target->MarkWorkerRunRejected();
+            }
             return true;
         }
 
@@ -198,6 +202,7 @@ void TController::RunTxRemoveWorker(const TWorkerId& id, const TActorContext& ct
 class TController::TTxCompleteWorkerSet: public TTxBase {
     TEvPrivate::TEvCompleteWorkerSet::TPtr Event;
     bool Accepted = false;
+    bool RestartRegistration = false;
 
 public:
     TTxCompleteWorkerSet(TController* self, TEvPrivate::TEvCompleteWorkerSet::TPtr& ev)
@@ -216,8 +221,10 @@ public:
             // A late registrar completion must not recreate a removed target.
             return true;
         }
-        if (!Self->CanRunTargetWorkers(key.first, key.second)) {
+        const bool canRunWorkers = Self->CanRunTargetWorkers(key.first, key.second);
+        if (!canRunWorkers || replication->FindTarget(key.second)->IsWorkerRunRejected()) {
             replication->FindTarget(key.second)->ResetWorkerRegistar();
+            RestartRegistration = canRunWorkers;
             return true;
         }
 
@@ -228,9 +235,19 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext&) override {
+    void Complete(const TActorContext& ctx) override {
         if (Accepted) {
             Self->CompleteWorkerSets.insert({Event->Get()->ReplicationId, Event->Get()->TargetId});
+        }
+
+        if (!RestartRegistration) {
+            return;
+        }
+
+        const auto replication = Self->Find(Event->Get()->ReplicationId);
+        auto* target = replication ? replication->FindTarget(Event->Get()->TargetId) : nullptr;
+        if (target) {
+            target->Progress(ctx);
         }
     }
 };

@@ -289,6 +289,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
             Reset(WorkerRegistar);
         }
         if (Replication->GetState() == TReplication::EState::Ready && !WorkerRegistar) {
+            WorkerRunRejected = false;
             WorkerRegistar = ctx.Register(CreateWorkerRegistar(ctx));
             WorkerRegistarProxy = Replication->GetYdbProxy();
         }
@@ -346,6 +347,7 @@ void TTargetBase::Shutdown(const TActorContext& ctx) {
 
 void TTargetBase::ResetWorkerRegistar() {
     Reset(WorkerRegistar);
+    WorkerRunRejected = false;
 }
 
 void TTargetBase::Reset(TActorId& id) {

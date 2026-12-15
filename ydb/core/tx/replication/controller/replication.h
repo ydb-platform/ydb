@@ -133,6 +133,8 @@ public:
         virtual void Progress(const TActorContext& ctx) = 0;
         virtual void Shutdown(const TActorContext& ctx) = 0;
         virtual void ResetWorkerRegistar() = 0;
+        virtual void MarkWorkerRunRejected() = 0;
+        virtual bool IsWorkerRunRejected() const = 0;
 
         virtual void UpdateConfig(const NKikimrReplication::TReplicationConfig&) = 0;
 

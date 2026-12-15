@@ -1526,8 +1526,6 @@ TExprNode::TPtr BuildWindowOperators(TExprNode::TPtr input, const THashMap<TStri
 }
 
 bool CanHashDistinctProjection(const TExprNode& setItem) {
-    // Keep the existing lowering if a projected value cannot be a DqPhyHashCombine key.
-    // An outer query may discard that value and still use the grouped rows.
     const auto type = setItem.GetTypeAnn();
     if (!type) {
         return false;
@@ -2510,9 +2508,10 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         starResult = result->Child(1)->ChildrenSize() == 1 && result->Child(1)->Head().Head().IsList();
 
         auto sort = GetSetting(setItem->Tail(), "sort");
-        // Different groups can produce the same SELECT expression. Deduplicate its evaluated value.
-        const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty()
-            && CanHashDistinctProjection(*originalSetItems.Child(i));
+        // Different groups can project the same row. Including unselected grouping keys would keep duplicates.
+        const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty();
+        Y_ENSURE(!groupedDistinct || CanHashDistinctProjection(*originalSetItems.Child(i)),
+                 "New RBO cannot hash all projected columns for grouped SELECT DISTINCT");
         const bool bindDistinctSort = groupedDistinct && sort && GetSetting(setItem->Tail(), "final_extra_sort_keys");
         const bool distinctInAggregate = distinctAll && !groupedDistinct;
 

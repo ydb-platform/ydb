@@ -74,9 +74,16 @@ namespace NKikimr::NBsController {
 
         void CheckS3RouteChange(const TS3Backend& previous, const TS3Backend& next, const TString& name, bool confirmed) {
             const auto& bucket = next.GetSettings().GetBucket();
-            if (!confirmed && !bucket.empty() && previous.GetSettings().GetBucket() == bucket &&
-                    NBlobDepot::MakeS3BasePath(previous.GetSettings(), name) == NBlobDepot::MakeS3BasePath(next.GetSettings(), name) &&
-                    !MessageDifferencer::Equals(NBlobDepot::GetS3Route(previous), NBlobDepot::GetS3Route(next))) {
+            if (bucket.empty() || previous.GetSettings().GetBucket().empty()) {
+                return;
+            }
+            if (previous.GetSettings().GetBucket() != bucket ||
+                    NBlobDepot::MakeS3BasePath(previous.GetSettings(), name) != NBlobDepot::MakeS3BasePath(next.GetSettings(), name)) {
+                throw TExError() << "Cannot change the S3 bucket or key prefix. To correct an unused destination, "
+                    "clear S3 settings and retry after BlobDepot verifies it is empty. "
+                    "Restore the original settings if S3 data, writes or cleanup remain";
+            }
+            if (!confirmed && !MessageDifferencer::Equals(NBlobDepot::GetS3Route(previous), NBlobDepot::GetS3Route(next))) {
                 throw TExError() << "Changing the configured S3 route requires ConfirmS3RouteChange to confirm that "
                     "the new route accesses the same objects, including in-flight writes";
             }
@@ -93,8 +100,15 @@ namespace NKikimr::NBsController {
                 }
             }
             if (next.GetSettings().GetBucket().empty()) {
+                if (config.HasS3BackendSettings()) {
+                    auto& route = *config.MutableDetachedS3Route();
+                    route = NBlobDepot::GetS3Route(previous);
+                    route.MutableSettings()->SetBucket(previous.GetSettings().GetBucket());
+                    route.MutableSettings()->SetObjectKeyPattern(previous.GetSettings().GetObjectKeyPattern());
+                }
                 config.ClearS3BackendSettings();
             } else {
+                config.ClearDetachedS3Route();
                 config.MutableS3BackendSettings()->CopyFrom(next);
             }
         }
@@ -435,7 +449,8 @@ namespace NKikimr::NBsController {
             replacement = &patched;
         }
         if (replacement) {
-            CheckS3RouteChange(previous, *replacement, config.GetName(), confirmRouteChange);
+            CheckS3RouteChange(config.HasS3BackendSettings() ? previous : config.GetDetachedS3Route(),
+                *replacement, config.GetName(), confirmRouteChange);
             SetS3BackendSettings(config, *replacement);
         }
 
@@ -1178,6 +1193,10 @@ namespace NKikimr::NBsController {
                 ++ApplyConfigTxId;
             }
             ev->Record.SetTxId(ApplyConfigTxId);
+            if (config.HasDetachedS3Route()) {
+                config.ClearDetachedS3Route();
+                ev->Record.SetCheckS3Empty(true);
+            }
             *ev->Record.MutableConfig() = std::move(config);
             NTabletPipe::SendData(SelfId(), BlobDepotPipeId, ev.release());
         }
@@ -1219,7 +1238,8 @@ namespace NKikimr::NBsController {
             }
             NTabletPipe::CloseAndForgetClient(SelfId(), BlobDepotPipeId);
 
-            Self->Execute(std::make_unique<TTxUpdateGroup>(this, [applied = std::move(ConfigBeingApplied)](TGroupInfo& group, TConfigState& state) {
+            const bool s3Empty = ev->Get()->Record.GetS3Empty();
+            Self->Execute(std::make_unique<TTxUpdateGroup>(this, [applied = std::move(ConfigBeingApplied), s3Empty](TGroupInfo& group, TConfigState& state) {
                 // A later reconfiguration can commit before the tablet acknowledges this one.
                 // Bootstrap will send the newer configuration while NeedAlter is still set.
                 if (*group.BlobDepotConfig != applied) {
@@ -1227,6 +1247,10 @@ namespace NKikimr::NBsController {
                 }
                 group.VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::WORKING;
                 auto config = GetConfig(&group);
+                if (config.HasDetachedS3Route() && s3Empty) {
+                    config.ClearDetachedS3Route();
+                    group.BlobDepotConfig = config.SerializeAsString();
+                }
                 Y_ABORT_UNLESS(config.HasTabletId());
                 group.BlobDepotId = config.GetTabletId();
                 group.NeedAlter = false;

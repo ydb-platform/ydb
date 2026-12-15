@@ -263,6 +263,7 @@ namespace NKikimr::NStorage {
             }
 
             // there can be cases when config has been edited manually and has greater version than provided by the leader
+            const bool advancesLocal = !LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() < config.GetGeneration();
             LocalCommittedStorageConfig = CommittedStorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
 
             std::vector<TString> drives;
@@ -290,6 +291,9 @@ namespace NKikimr::NStorage {
             });
             if (!drives.empty()) {
                 PersistConfig({}, drives); // persist committed storage config
+            }
+            if (advancesLocal) {
+                PendingAcceptParents.clear();
             }
         } else if (CommittedStorageConfig->GetGeneration() == config.GetGeneration()) {
             Y_ABORT_UNLESS(CommittedStorageConfig->GetFingerprint() == config.GetFingerprint());
@@ -620,6 +624,7 @@ namespace NKikimr::NStorage {
             cFunc(TEvPrivate::EvErrorTimeout, HandleErrorTimeout);
             hFunc(TEvPrivate::TEvStorageConfigLoaded, Handle);
             hFunc(TEvPrivate::TEvStorageConfigStored, Handle);
+            hFunc(TEvNodeWardenWriteMetadataResult, Handle);
             hFunc(TEvPrivate::TEvScatterTaskTimeout, Handle);
             fFunc(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, HandleConfigConfirm);
             hFunc(TEvNodeWardenDynamicConfigSubscribe, Handle);

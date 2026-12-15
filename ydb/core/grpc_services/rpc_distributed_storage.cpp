@@ -417,6 +417,30 @@ void ConvertGroup(const NKikimrBlobStorage::TBaseConfig::TGroup& from, Ydb::Dist
     }
 }
 
+void ConvertPDiskFilter(const NKikimrBlobStorage::TPDiskFilter& filter, Ydb::DistributedStorage::PDiskFilter& to) {
+    for (const auto& property : filter.GetProperty()) {
+        switch (property.GetPropertyCase()) {
+            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
+                to.set_device_type(ConvertDeviceType(property.GetType()));
+                break;
+            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kSharedWithOs:
+                to.set_shared_with_os(property.GetSharedWithOs());
+                break;
+            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kReadCentric:
+                to.set_read_centric(property.GetReadCentric());
+                break;
+            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
+                to.set_kind(property.GetKind());
+                break;
+            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation:
+                CopyNodeLocation(to.mutable_location(), property.GetLocation());
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb::DistributedStorage::StoragePool& to) {
     to.set_box_id(from.GetBoxId());
     to.set_storage_pool_id(from.GetStoragePoolId());
@@ -441,27 +465,13 @@ void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb:
     }
 
     for (const auto& filter : from.GetPDiskFilter()) {
-        auto* f = to.add_pdisk_filters();
-        for (const auto& property : filter.GetProperty()) {
-            switch (property.GetPropertyCase()) {
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
-                    f->set_device_type(ConvertDeviceType(property.GetType()));
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kSharedWithOs:
-                    f->set_shared_with_os(property.GetSharedWithOs());
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kReadCentric:
-                    f->set_read_centric(property.GetReadCentric());
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
-                    f->set_kind(property.GetKind());
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation:
-                    CopyNodeLocation(f->mutable_location(), property.GetLocation());
-                    break;
-                default:
-                    break;
-            }
+        ConvertPDiskFilter(filter, *to.add_pdisk_filters());
+    }
+    for (const auto& list : from.GetAdditionalPDiskFilters()) {
+        auto* output = to.add_additional_pdisk_filters();
+        output->set_purpose(static_cast<Ydb::DistributedStorage::PDiskFilterList::Purpose>(list.GetPurpose()));
+        for (const auto& filter : list.GetFilters()) {
+            ConvertPDiskFilter(filter, *output->add_filters());
         }
     }
 

@@ -207,12 +207,15 @@ namespace NKikimr {
                 // merges, is left out.
                 struct TDbRecordMerger : TIndexRecordMerger {
                     using TIndexRecordMerger::TIndexRecordMerger;
-                    ui32 InplacedRecords = 0;
+                    using TRecordMergerBase<TKey, TMemRec>::GType;
+                    NMatrix::TVectorType HugeParts{0, static_cast<ui8>(GType.TotalPartCount())};
+                    NMatrix::TVectorType CommonInlineParts = ~HugeParts;
                     ui64 HugeDataSize = 0;
 
                     void Clear() {
                         TIndexRecordMerger::Clear();
-                        InplacedRecords = 0;
+                        HugeParts.Clear();
+                        CommonInlineParts = ~HugeParts;
                         HugeDataSize = 0;
                     }
 
@@ -221,8 +224,12 @@ namespace NKikimr {
                         TIndexRecordMerger::AddFromSegment(memRec, outbound, key, circaLsn, segment);
                         TDiskDataExtractor diskData;
                         memRec.GetDiskData(&diskData, outbound);
-                        InplacedRecords += diskData.GetInplacedDataSize() != 0;
-                        HugeDataSize += diskData.GetHugeDataSize();
+                        if (diskData.GetInplacedDataSize()) {
+                            CommonInlineParts &= memRec.GetLocalParts(GType);
+                        } else if (const ui32 size = diskData.GetHugeDataSize()) {
+                            HugeParts |= memRec.GetLocalParts(GType);
+                            HugeDataSize += size;
+                        }
                     }
                 };
 
@@ -252,13 +259,11 @@ namespace NKikimr {
                         // calculate data overhead
                         ratio->InplacedDataKeep += inplacedDataSize;
                         ratio->HugeDataKeep += hugeDataSize;
-                        // a merge with another SST holding the blob writes it inline if either has it inline
-                        const bool otherInplaced = dbMerger.InplacedRecords > ui32(inplacedDataSize != 0);
-                        const ui64 otherHugeDataSize = dbMerger.HugeDataSize > hugeDataSize
-                            ? dbMerger.HugeDataSize - hugeDataSize
-                            : 0;
-                        *ratio->InlinableHugeDataKeep += (otherInplaced ? hugeDataSize : 0)
-                            + (inplacedDataSize ? otherHugeDataSize : 0);
+                        // Any inline SST can be the only one in a merge with the huge parts. If every
+                        // such SST already holds them all, the merge writes no extra inline data.
+                        if (!dbMerger.CommonInlineParts.IsSupersetOf(dbMerger.HugeParts)) {
+                            *ratio->InlinableHugeDataKeep += inplacedDataSize ? dbMerger.HugeDataSize : hugeDataSize;
+                        }
                     }
                 };
 

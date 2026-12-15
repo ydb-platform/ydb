@@ -24,6 +24,7 @@ namespace NKikimr::NBlobDepot {
     inline constexpr TDuration MaxS3PutTimeout = TDuration::Days(1);
     inline constexpr ui32 MaxCoolingObjectBytes = 64 << 20;
     inline constexpr ui32 MaxCoolingUploadsInFlight = 32;
+    inline constexpr size_t MaxCoolingReadsPerUploader = 16;
     inline constexpr ui64 MaxCoolingUploadBufferBytes = 512ULL << 20;
 
     TDuration GetS3PutTimeout(const NKikimrSchemeOp::TS3Settings& settings,

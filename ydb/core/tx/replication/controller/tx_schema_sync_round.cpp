@@ -250,6 +250,8 @@ private:
             row.Issue = "Destination path is held by an earlier object";
         } else if (row.State == ESchemaObjectState::Blocked && Now < row.RetryAfter) {
             return;
+        } else if (!seen.Targets && seen.Issue) {
+            row.Issue = seen.Issue;
         } else if (CanJoin(state) && seen.Targets) {
             Join(db, row, seen, ctx);
         }
@@ -315,6 +317,7 @@ private:
                 if (!object.TargetId) {
                     retry.push_back(id);
                 } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished) {
+                    // A table's issue only explains a deferred join.
                     UpdateTopicIssue(db, object, seen->Issue, ctx);
                     if (!seen->Issue) {
                         FollowPartitions(db, object, *seen, ctx);

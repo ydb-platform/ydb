@@ -124,11 +124,11 @@ struct TEnvironmentSetup {
     }
 
     TString RenderInternalTables(const TString& query) {
-        auto edge = Runtime->AllocateEdgeActor();
+        TActorId edge = Runtime->AllocateEdgeActor();
         Runtime->SendToPipe(TabletId, edge, new NMon::TEvRemoteHttpInfo(
             TStringBuilder() << "/app?TabletID=" << TabletId << "&page=InternalTables&" << query),
             NodeId, GetPipeConfigWithRetries());
-        auto result = Runtime->GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(edge);
+        NMon::TEvRemoteHttpInfoRes::TPtr result = Runtime->GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(edge);
         return result->Get()->Html;
     }
 
@@ -667,38 +667,38 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         bool activeZone;
         env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
         env.DisableLogging();
-        auto nodes = env.GetNodes();
+        TVector<TEnvironmentSetup::TNodeRecord> nodes = env.GetNodes();
         NKikimrBlobStorage::TConfigRequest request;
         env.DefineBox(1, "first-box", {{"/dev/first", NKikimrBlobStorage::ROT, false, false, 0}}, {nodes[0]}, request);
         env.DefineBox(2, "empty-box", {{"/dev/second", NKikimrBlobStorage::ROT, false, false, 0}}, {nodes[1]}, request);
         env.DefineStoragePool(1, 1, "first-pool", 0, NKikimrBlobStorage::ROT, false, request, "none");
         env.DefineStoragePool(1, 2, "second-pool", 0, NKikimrBlobStorage::ROT, false, request, "none");
-        auto response = env.Invoke(request);
+        NKikimrBlobStorage::TConfigResponse response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
 
-        auto all = env.RenderInternalTables("");
+        TString all = env.RenderInternalTables("");
         UNIT_ASSERT_STRING_CONTAINS(all, "/dev/first");
         UNIT_ASSERT_STRING_CONTAINS(all, "/dev/second");
         UNIT_ASSERT(!all.Contains(">Next</a>"));
-        auto first = env.RenderInternalTables("RowsCount=1");
+        TString first = env.RenderInternalTables("RowsCount=1");
         UNIT_ASSERT(first.Contains("/dev/first") != first.Contains("/dev/second"));
         UNIT_ASSERT_STRING_CONTAINS(first, "table=pdisks&RowsCount=1&RowsOffset=1");
-        auto last = env.RenderInternalTables("table=pdisks&RowsCount=1&RowsOffset=1");
+        TString last = env.RenderInternalTables("table=pdisks&RowsCount=1&RowsOffset=1");
         UNIT_ASSERT(last.Contains("/dev/first") != first.Contains("/dev/first"));
         UNIT_ASSERT(last.Contains("/dev/second") != first.Contains("/dev/second"));
         UNIT_ASSERT(!last.Contains(">Next</a>"));
         UNIT_ASSERT_STRING_CONTAINS(last, "table=pdisks&RowsCount=1&RowsOffset=0");
-        auto pastEnd = env.RenderInternalTables("RowsOffset=18446744073709551615&RowsCount=999999");
+        TString pastEnd = env.RenderInternalTables("RowsOffset=18446744073709551615&RowsCount=999999");
         UNIT_ASSERT(!pastEnd.Contains("/dev/"));
         UNIT_ASSERT_STRING_CONTAINS(pastEnd, "table=pdisks&RowsCount=1000&RowsOffset=0");
 
         // The page boundary can split a box. A box without pools still contributes one row.
-        auto middle = env.RenderInternalTables("table=boxes&RowsCount=1&RowsOffset=1");
+        TString middle = env.RenderInternalTables("table=boxes&RowsCount=1&RowsOffset=1");
         UNIT_ASSERT_STRING_CONTAINS(middle, "second-pool");
         UNIT_ASSERT(!middle.Contains("first-pool"));
         UNIT_ASSERT(!middle.Contains("empty-box"));
         UNIT_ASSERT_STRING_CONTAINS(middle, "table=boxes&RowsCount=1&RowsOffset=2");
-        auto empty = env.RenderInternalTables("table=boxes&RowsCount=1&RowsOffset=2");
+        TString empty = env.RenderInternalTables("table=boxes&RowsCount=1&RowsOffset=2");
         UNIT_ASSERT_STRING_CONTAINS(empty, "No storage pools");
         UNIT_ASSERT(!empty.Contains("first-box"));
         UNIT_ASSERT(!empty.Contains(">Next</a>"));
@@ -715,17 +715,17 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         }
         NKikimrBlobStorage::TConfigRequest request;
         env.DefineBox(1, "box", disks, env.GetNodes(), request);
-        auto response = env.Invoke(request);
+        NKikimrBlobStorage::TConfigResponse response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
 
         auto diskCount = [](const TString& html) {
             return StringSplitter(html).SplitByString("/dev/paged-").Count() - 1;
         };
-        auto first = env.RenderInternalTables("");
+        TString first = env.RenderInternalTables("");
         UNIT_ASSERT_VALUES_EQUAL(diskCount(first), 1000);
         UNIT_ASSERT_STRING_CONTAINS(first, "table=pdisks&RowsCount=1000&RowsOffset=1000");
         UNIT_ASSERT_VALUES_EQUAL(diskCount(env.RenderInternalTables("RowsCount=999999")), 1000);
-        auto last = env.RenderInternalTables("RowsOffset=1000");
+        TString last = env.RenderInternalTables("RowsOffset=1000");
         UNIT_ASSERT_VALUES_EQUAL(diskCount(last), 1);
         UNIT_ASSERT(!last.Contains(">Next</a>"));
     }

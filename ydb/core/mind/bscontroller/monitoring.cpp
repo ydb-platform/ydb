@@ -1200,10 +1200,10 @@ void TBlobStorageController::RenderMonPage(IOutputStream& out) {
 }
 
 void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TCgiParameters& cgi) {
-    auto table = cgi.Has("table") ? cgi.Get("table") : "pdisks";
-    auto offset = FromStringWithDefault<size_t>(cgi.Get("RowsOffset"), 0);
+    TString table = cgi.Has("table") ? cgi.Get("table") : "pdisks";
+    size_t offset = FromStringWithDefault<size_t>(cgi.Get("RowsOffset"), 0);
     constexpr size_t MaxRows = 1000;
-    auto count = std::clamp<size_t>(FromStringWithDefault<size_t>(cgi.Get("RowsCount"), MaxRows), 1, MaxRows);
+    size_t count = std::clamp<size_t>(FromStringWithDefault<size_t>(cgi.Get("RowsCount"), MaxRows), 1, MaxRows);
     bool hasNext = false;
 
     // Slice ordered maps before formatting metrics or constructing any row HTML.
@@ -1351,7 +1351,7 @@ void TBlobStorageController::RenderInternalTables(IOutputStream& out, const TCgi
                                     TABLED() { out << NKikimrBlobStorage::TVDiskKind::EVDiskKind_Name(it->second.VDiskKind); }
                                     TABLED() { out << it->second.Kind; }
                                     TABLED() { out << it->second.NumGroups; }
-                                    const auto poolState = DatabaseSpace.GetPoolState(it->first);
+                                    std::optional<TDatabaseSpaceTracker::TPoolState> poolState = DatabaseSpace.GetPoolState(it->first);
                                     TABLED() { RenderSpaceColor(out, poolState ? poolState->BestColor : std::nullopt); }
                                     TABLED() { RenderSpaceColor(out, poolState ? poolState->WorstColor : std::nullopt); }
                                     TABLED() { out << (poolState && poolState->Exhausted ? "<strong>YES</strong>" : ""); }

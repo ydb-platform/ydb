@@ -117,7 +117,10 @@ public:
                 tablet->Statistics.SetLastAliveTimestamp(now.MilliSeconds());
                 if (tablet->IsLeader()) {
                     TLeaderTabletInfo& leader(tablet->AsLeader());
-                    leader.NotifyTabletCreated(txc, SideEffects);
+                    // ActorsToNotify also holds callers waiting for channel reassignment.
+                    if (leader.ChannelProfileNewGroup.none()) {
+                        leader.NotifyTabletCreated(txc, SideEffects);
+                    }
                     leader.KnownGeneration = Generation;
                     db.Table<Schema::Tablet>().Key(TabletId).Update(NIceDb::TUpdate<Schema::Tablet::LeaderNode>(tablet->NodeId),
                                                                     NIceDb::TUpdate<Schema::Tablet::KnownGeneration>(Generation),

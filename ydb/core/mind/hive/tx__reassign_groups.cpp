@@ -43,7 +43,6 @@ public:
                 if (!std::exchange(tablet->IsMarkedForReassign, true)) {
                     Self->UpdateCounterTabletsReassigning(+1);
                 }
-                tablet->ChannelProfileNewGroup |= ChannelProfileNewGroup;
                 tablet->ActorsToNotify.push_back(Sender);
                 db.Table<Schema::Tablet>().Key(tablet->Id).Update(
                             NIceDb::TUpdate<Schema::Tablet::ActorsToNotify>(tablet->ActorsToNotify),
@@ -52,6 +51,7 @@ public:
                 const ui32 channels = tablet->GetChannelCount();
                 for (ui32 channelId = 0; channelId < channels; ++channelId) {
                     if (ChannelProfileNewGroup.none() || ChannelProfileNewGroup.test(channelId)) {
+                        tablet->ChannelProfileNewGroup.set(channelId);
                         db.Table<Schema::TabletChannel>().Key(TabletId, channelId).Update(NIceDb::TUpdate<Schema::TabletChannel::NeedNewGroup>(true));
                     }
                 }

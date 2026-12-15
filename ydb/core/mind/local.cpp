@@ -635,6 +635,10 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                 ctx.Send(pr.second.Tablet, new TEvTablet::TEvUpdateConfig(ResourceProfiles));
             }
             for (const auto& pr : OnlineTablets) {
+                if (pr.second.IsPromoting) {
+                    // StartPromotion already reported this follower as superseded and added its in-boot leader.
+                    continue;
+                }
                 auto* tablet = eventSyncTablets->Record.AddOnlineTablets();
                 tablet->SetTabletId(pr.first.first);
                 tablet->SetFollowerId(pr.first.second);

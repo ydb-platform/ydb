@@ -82,6 +82,7 @@ bool TGranuleFinishAccessorsLoading::DoExecute(NTabletFlatExecutor::TTransaction
 }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 bool TGranuleFinishCommonLoading::DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
     AFL_VERIFY(!Started);
     Started = true;
@@ -93,6 +94,10 @@ bool TGranuleFinishCommonLoading::DoExecute(NTabletFlatExecutor::TTransactionCon
 >>>>>>> f64b7371bcf (CS fast start: C7: load portions in batches after the shard starts, behind a flag (#60181))
 bool TGranuleOptimizerLoading::DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
     Self->AddPortionsToOptimizer(Self->GetActivePortions());
+=======
+bool TRegisterActivePortions::DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
+    Self->RegisterActivePortions(Self->GetActivePortions(), /*onLoad=*/true);
+>>>>>>> 4abf06f2ed2 (Fix ColumnShard eviction after restart and scan cleanup test timing (#62889))
     return true;
 }
 

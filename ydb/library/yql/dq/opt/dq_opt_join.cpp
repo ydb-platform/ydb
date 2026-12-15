@@ -1615,9 +1615,9 @@ TExprBase DqBuildHashJoin(
             }
 
             if (commonType) {
-                // Convert block join keys before shuffling when shuffle elimination is disabled.
+                // Hash shuffles must see the common key type before the block join runs.
                 const bool mixedKeyTypes = !IsSameAnnotation(*RemoveOptionalType(keyType1), *RemoveOptionalType(keyType2));
-                if (!useBlockHashJoin || (!shuffleElimination && mixedKeyTypes)) {
+                if (!useBlockHashJoin || mixedKeyTypes) {
                     if (!IsSameAnnotation(*keyType1, *commonType)) {
                         TString rename = (TString("_yql_dq_key_left_") + ToString(i));
                         leftColumnRemap[leftJoinKeys[i].StringValue()] = rename;

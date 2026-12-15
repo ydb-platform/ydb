@@ -938,7 +938,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto client = kikimr.GetQueryClient();
         auto session = client.GetSession().GetValueSync().GetSession();
         const auto schema = session.ExecuteQuery(R"(
-            CREATE TABLE `/Root/ints` (id Int64 NOT NULL, PRIMARY KEY (id))
+            CREATE TABLE `/Root/ints` (id Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (id))
                 PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
             CREATE TABLE `/Root/decimals` (id Int64 NOT NULL, k Decimal(22,2) NOT NULL, PRIMARY KEY (id))
                 PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
@@ -946,31 +946,34 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
 
         const auto insertInts = session.ExecuteQuery(R"(
-            UPSERT INTO `/Root/ints` (id) VALUES
-                (1), (2), (3), (4), (5), (6), (7), (8),
-                (9), (10), (11), (12), (13), (14), (15), (16);
+            UPSERT INTO `/Root/ints` (id, k) VALUES
+                (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8),
+                (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14), (15, 15), (16, 16);
         )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(insertInts.IsSuccess(), insertInts.GetIssues().ToString());
         const auto insertDecimals = session.ExecuteQuery(R"(
             UPSERT INTO `/Root/decimals` (id, k)
-            SELECT id, CAST(id AS Decimal(22,2)) FROM `/Root/ints`;
+            SELECT id, CAST(k AS Decimal(22,2)) FROM `/Root/ints`;
         )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(insertDecimals.IsSuccess(), insertDecimals.GetIssues().ToString());
 
-        const TString query = TStringBuilder()
-            << "PRAGMA ydb.UseBlockHashJoin = '" << (UseBlockHashJoin ? "true" : "false") << "';\n"
-            << R"(
-                PRAGMA ydb.OptShuffleElimination = 'false';
-                PRAGMA ydb.CostBasedOptimizationLevel = '4';
-                PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+        // Both tables are partitioned by id, so joining on k needs two shuffles.
+        for (const bool shuffleElimination : {false, true}) {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.UseBlockHashJoin = '" << (UseBlockHashJoin ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.OptShuffleElimination = '" << (shuffleElimination ? "true" : "false") << "';\n"
+                << R"(
+                    PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                    PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
 
-                SELECT COUNT(*) AS matches
-                FROM `/Root/ints` AS a
-                JOIN `/Root/decimals` AS b ON a.id = b.k;
-            )";
-        const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]");
+                    SELECT COUNT(*) AS matches
+                    FROM `/Root/ints` AS a
+                    JOIN `/Root/decimals` AS b ON a.k = b.k;
+                )";
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), TStringBuilder() << result.GetIssues().ToString() << "\n" << query);
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
+        }
     }
 
     Y_UNIT_TEST_TWIN(ShuffleEliminationManyKeysJoinPredicate, EnableSeparationComputeActorsFromRead) {

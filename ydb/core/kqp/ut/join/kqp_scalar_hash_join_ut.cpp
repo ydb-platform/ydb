@@ -121,6 +121,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
             CREATE TABLE `/Root/CR` (
                 id Int32 NOT NULL,
                 k Int64,
+                k32 Int32,
                 PRIMARY KEY (id)
             ) WITH (STORE = COLUMN);
         )", TTxControl::NoTx()).GetValueSync();
@@ -128,11 +129,11 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
 
         result = client.ExecuteQuery(R"(
             INSERT INTO `/Root/CL` (id, k) VALUES (1, 1), (2, 2), (3, NULL);
-            INSERT INTO `/Root/CR` (id, k) VALUES (1, 1), (2, 2), (3, NULL);
+            INSERT INTO `/Root/CR` (id, k, k32) VALUES (1, 1, 1), (2, 2, 2), (3, NULL, NULL);
         )", TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
-        const auto makeQuery = [](TStringBuf left, TStringBuf right, bool useScalarHashJoin) {
+        const auto makeQuery = [](TStringBuf left, TStringBuf right, TStringBuf rightKey, bool useScalarHashJoin) {
             return TStringBuilder() << R"(
                 PRAGMA TablePathPrefix='/Root';
                 PRAGMA ydb.UseBlockHashJoin='true';
@@ -142,8 +143,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
                 PRAGMA ydb.OptimizerHints='JoinType(L R Shuffle)';
                 SELECT L.id AS lid, R.id AS rid
                 FROM )" << left << R"( AS L
-                INNER JOIN )" << right << R"( AS R ON L.k = R.k;
-            )";
+                INNER JOIN )" << right << " AS R ON L.k = R." << rightKey << ';';
         };
         const auto explain = [&](const TString& query) {
             auto explainResult = client.ExecuteQuery(query, TTxControl::NoTx(),
@@ -155,18 +155,21 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
         struct TCase {
             TStringBuf Left;
             TStringBuf Right;
+            TStringBuf RightKey;
             bool UseScalarHashJoin;
             bool ExpectScalarHashJoin;
         };
         const std::vector<TCase> cases = {
-            {"L", "R", true, !ForceBlockChannels},
-            {"L", "R", false, false},
-            {"CL", "CR", true, false},
-            {"L", "CR", true, !ForceBlockChannels},
-            {"CL", "R", true, !ForceBlockChannels},
+            {"L", "R", "k", true, !ForceBlockChannels},
+            {"L", "R", "k", false, false},
+            {"CL", "CR", "k32", true, false},
+            // The cast before shuffling makes one input scalar in AUTO mode.
+            {"CL", "CR", "k", true, !ForceBlockChannels},
+            {"L", "CR", "k", true, !ForceBlockChannels},
+            {"CL", "R", "k", true, !ForceBlockChannels},
         };
-        for (const auto& [left, right, useScalarHashJoin, expectScalarHashJoin] : cases) {
-            const TString ast = explain(makeQuery(left, right, useScalarHashJoin));
+        for (const auto& [left, right, rightKey, useScalarHashJoin, expectScalarHashJoin] : cases) {
+            const TString ast = explain(makeQuery(left, right, rightKey, useScalarHashJoin));
             UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("ScalarHashJoin"), expectScalarHashJoin, ast);
             UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("BlockHashJoin"), !expectScalarHashJoin, ast);
         }

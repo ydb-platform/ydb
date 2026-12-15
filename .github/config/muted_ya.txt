@@ -36,6 +36,7 @@ ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VC
 ydb/core/client/ut TObjectStorageListingTest.TestSkipShards
 ydb/core/external_sources/hive_metastore/ut unittest.sole chunk
 ydb/core/external_sources/s3/ut unittest.sole chunk
+ydb/core/grpc_services/ut_cms CmsDatabaseReadOnly.OperationWaitsForTopicAckAndDisablingReadOnlyRestoresWrites
 ydb/core/http_proxy/ut/inside_ydb_ut TestYmqHttpProxy.TestDeferredTopicCreation_MessagingWhileTopicPending
 ydb/core/kqp/executer_actor/ut KqpExecuter.ResultChannelFlowControlPauseResume+ClientStats
 ydb/core/kqp/executer_actor/ut KqpExecuter.ResultChannelFlowControlPauseResume-ClientStats

@@ -1450,6 +1450,8 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
 
         const ui64 remaining = MaxWriteCreditBytes - MaxBlobSize;
         env.RequestHotWriteCredit(head, false, MaxWriteCreditBytes);
+        // A reply on the same pipe confirms that the tablet queued the head request before the other pipe sends.
+        env.QueryBlocks(head, 12345);
         env.RequestHotWriteCredit(next, false, remaining);
         UNIT_ASSERT(!env.Runtime.GrabEdgeEventRethrow<TEvBlobDepot::TEvHotWriteCreditResult>(next.Edge,
             TDuration::MilliSeconds(10)));

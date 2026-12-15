@@ -587,6 +587,24 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(), "multiple destinations");
     }
 
+    Y_UNIT_TEST(RejectsSharedTopicDestination) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        TEnv env(flags);
+        env.MkDir("/Root", "Nested");
+        env.CreateTopic("/Root/Nested", *MakeTopicDescription(DummyTopic()));
+        env.CreateTopic("/Root", *MakeTopicDescription(DummyTopic()));
+
+        auto config = CreateConfig({{"/Root/Nested", "/Root/Replicated"}, {"/Root/Topic", "/Root/Replicated//Topic"}});
+        config.MutableConsistencySettings()->MutableRow();
+        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT(result->Get()->ToAdd.empty());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(), "Multiple source topics");
+    }
+
     Y_UNIT_TEST(RejectsStaticCredentialsOnlyWhenDirectoryContainsTopics) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableTopicReplication(true);

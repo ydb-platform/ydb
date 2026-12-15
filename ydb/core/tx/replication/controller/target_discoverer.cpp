@@ -302,9 +302,12 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 }
 
                 const auto dst = CanonizePath(path.second);
-                const auto [mapping, inserted] = TopicDestinations.emplace(CanonicalSourcePath(path.first), dst);
+                const auto [mapping, inserted] = TopicDestinationBySource.emplace(CanonicalSourcePath(path.first), dst);
                 if (!inserted && mapping->second != dst) {
                     return RejectTarget(ev->Cookie, "A source topic cannot be replicated to multiple destinations");
+                }
+                if (inserted && !TopicDestinations.emplace(dst).second) {
+                    return RejectTarget(ev->Cookie, "Multiple source topics cannot share a destination");
                 }
 
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,
@@ -536,7 +539,8 @@ private:
 
     bool TopicReplicationEnabled = false;
     TString TopicMirrorError;
-    THashMap<TString, TString> TopicDestinations;
+    THashMap<TString, TString> TopicDestinationBySource;
+    THashSet<TString> TopicDestinations;
 
     THashSet<ui32> Pending;
     THashSet<ui32> TopicParents;

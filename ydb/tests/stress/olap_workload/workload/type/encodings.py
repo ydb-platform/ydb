@@ -2,7 +2,6 @@
 import threading
 
 from ydb.tests.stress.common.common import WorkloadBase
-from ydb.tests.stress.common.instrumented_pools import idempotent_retry_settings
 
 
 class WorkloadEncodings(WorkloadBase):
@@ -55,7 +54,6 @@ class WorkloadEncodings(WorkloadBase):
 
         states = ["DICT", "OFF", "", "DICT", "", "OFF"]
         current_state = 0
-        idempotent = idempotent_retry_settings()
         while not self.is_stop_requested():
             query = f"INSERT INTO `{table_path}` (`id`, `i64Val`) VALUES "
             for v in i_values:
@@ -68,39 +66,31 @@ class WorkloadEncodings(WorkloadBase):
 
             total_rows += len(expected_values) + 1
 
-            self.client.query(
+            self.client.idempotent_query(
                 f"""
                     DELETE FROM `{table_path}`
                     WHERE i64Val % 2 == 1
                 """,
-                False,
-                retry_settings=idempotent,
             )
 
-            distinct_no_optimization = self.client.query(
+            distinct_no_optimization = self.client.idempotent_query(
                 f"""
                     PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "false";
                     SELECT SOME(i64Val) AS res FROM `{table_path}` GROUP BY i64Val;
                 """,
-                False,
-                retry_settings=idempotent,
             )
 
-            distinct_with_optimization = self.client.query(
+            distinct_with_optimization = self.client.idempotent_query(
                 f"""
                     PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";
                     SELECT SOME(i64Val) AS res FROM `{table_path}` GROUP BY i64Val;
                 """,
-                False,
-                retry_settings=idempotent,
             )
 
-            total_rows_actual = self.client.query(
+            total_rows_actual = self.client.idempotent_query(
                 f"""
                     SELECT count(*) AS res FROM `{table_path}`;
                 """,
-                False,
-                retry_settings=idempotent,
             )[0].rows[0]['res']
 
             if total_rows != total_rows_actual:

@@ -3,12 +3,28 @@ import ydb
 import threading
 
 from ydb.tests.stress.common.common import run_thread_workloads
+from ydb.tests.stress.common.instrumented_client import InstrumentedYdbClient
+from ydb.tests.stress.common.instrumented_pools import extended_retries_enabled, extended_retry_settings
 
 from ydb.tests.stress.olap_workload.workload.type.tables_create_drop import WorkloadTablesCreateDrop
 from ydb.tests.stress.olap_workload.workload.type.insert_delete import WorkloadInsertDelete
 from ydb.tests.stress.olap_workload.workload.type.transactions import WorkloadTransactions
 from ydb.tests.stress.olap_workload.workload.type.rename_tables import WorkloadRenameTables
 from ydb.tests.stress.olap_workload.workload.type.encodings import WorkloadEncodings
+
+
+class OlapClient(InstrumentedYdbClient):
+    def __init__(self, endpoint, database):
+        super().__init__(endpoint, database, use_query_service=True)
+        settings = extended_retry_settings if extended_retries_enabled() else ydb.RetrySettings
+        self._idempotent_retries = settings(idempotent=True)
+
+    def idempotent_query(self, statement, *, parameters=None, log_error=True):
+        """Only for DML safe to replay after an unknown commit outcome."""
+        return self.query(
+            statement, is_ddl=False, parameters=parameters, log_error=log_error,
+            retry_settings=self._idempotent_retries,
+        )
 
 
 class WorkloadRunner:

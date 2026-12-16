@@ -16,6 +16,8 @@
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/actors/core/subsystems/stats.h>
 
+#include <cmath>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE_SCHEDULER
 
 using namespace NKikimr;
@@ -47,7 +49,9 @@ public:
             YDB_LOG_INFO("Disabled on start");
         }
 
-        Scheduler->SetTotalCpuLimit(ReadUserPoolCpuLimit());
+        StaticCpuLimit = CalculateTotalCpuLimit();
+        CpuAutoscalingEnabled = AppData()->FeatureFlags.GetEnableComputeSchedulerCpuAutoscaling();
+        UpdateCpuLimit();
 
         Become(&TComputeSchedulerService::State);
         Schedule(UpdateFairSharePeriod, new NActors::TEvents::TEvWakeup());
@@ -80,8 +84,13 @@ public:
 
     void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
         const auto& event = ev->Get()->Record;
+        const auto& flags = event.GetConfig().GetFeatureFlags();
+        if (CpuAutoscalingEnabled != flags.GetEnableComputeSchedulerCpuAutoscaling()) {
+            CpuAutoscalingEnabled = flags.GetEnableComputeSchedulerCpuAutoscaling();
+            UpdateCpuLimit();
+        }
 
-        Scheduler->ToggleEnabled(event.GetConfig().GetFeatureFlags().GetEnableResourcePoolsScheduler());
+        Scheduler->ToggleEnabled(flags.GetEnableResourcePoolsScheduler());
         if (Scheduler->IsEnabled()) {
             YDB_LOG_INFO("Become enabled");
         } else {
@@ -216,7 +225,29 @@ public:
     }
 
     void Handle(NActors::TEvents::TEvWakeup::TPtr&) {
-        const ui64 cpu = ReadUserPoolCpuLimit();
+        if (CpuAutoscalingEnabled) {
+            UpdateCpuLimit();
+        }
+        Scheduler->UpdateFairShare();
+        Schedule(UpdateFairSharePeriod, new NActors::TEvents::TEvWakeup());
+    }
+
+private:
+    ui64 CalculateTotalCpuLimit() {
+        auto poolId = SelfId().PoolID();
+        NActors::TExecutorPoolStats poolStats;
+        TVector<NActors::TExecutorThreadStats> threadsStats;
+        NActors::GetActorSystemStats().GetPoolStats(poolId, poolStats, threadsStats);
+        return Max<ui64>(poolStats.MaxThreadCount, 1);
+    }
+
+    void UpdateCpuLimit() {
+        ui64 cpu = StaticCpuLimit;
+        if (CpuAutoscalingEnabled) {
+            NActors::TExecutorPoolState state;
+            NActors::GetActorSystemStats().GetExecutorPoolState(AppData()->UserPoolId, state);
+            cpu = static_cast<ui64>(std::max(1.f, std::ceil(state.PossibleMaxLimit)));
+        }
         if (cpu != Scheduler->GetTotalCpuLimit()) {
             Scheduler->SetTotalCpuLimit(cpu);
             for (const auto& [id, params] : PoolSubscribtions) {
@@ -227,15 +258,6 @@ public:
             }
             UpdatePoolsGuarantee();
         }
-        Scheduler->UpdateFairShare();
-        Schedule(UpdateFairSharePeriod, new NActors::TEvents::TEvWakeup());
-    }
-
-private:
-    ui64 ReadUserPoolCpuLimit() const {
-        NActors::TExecutorPoolState state;
-        NActors::GetActorSystemStats().GetExecutorPoolState(AppData()->UserPoolId, state);
-        return static_cast<ui64>(std::max(1.f, std::ceil(state.PossibleMaxLimit)));
     }
 
     static ui64 ToCpuLimit(double percent, ui64 totalCpu) {
@@ -265,6 +287,8 @@ private:
 private:
     TComputeSchedulerPtr Scheduler;
     const TDuration UpdateFairSharePeriod;
+    ui64 StaticCpuLimit = 1;
+    bool CpuAutoscalingEnabled = false;
 
     struct TPoolParams {
         bool IsFirstRemoval = false;

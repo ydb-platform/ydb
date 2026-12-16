@@ -3,6 +3,7 @@
 #include "tree/dynamic.h"
 
 #include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/cms/console/console.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/library/actors/core/mon_stats.h>
@@ -18,13 +19,18 @@ using namespace NWorkloadManager;
 
 Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
 
-    Y_UNIT_TEST(WakeupRescalesExistingPool) {
+    Y_UNIT_TEST_TWIN(WakeupRescalesExistingPool, AutoscalingOnStart) {
         float potential = 4;
+        ui32 potentialReads = 0;
         TTestBasicRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
+        if (AutoscalingOnStart) {
+            runtime.GetAppData().FeatureFlags.SetEnableComputeSchedulerCpuAutoscaling(true);
+        }
         const auto userPoolId = runtime.GetAppData().UserPoolId;
         runtime.StubExecutorPoolState = [&](ui32 id, NActors::TExecutorPoolState& state) {
             UNIT_ASSERT_VALUES_EQUAL(id, userPoolId);
+            ++potentialReads;
             state.CurrentLimit = 1;
             state.MaxLimit = 16;
             state.PossibleMaxLimit = potential;
@@ -39,7 +45,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
         runtime.GrabEdgeEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(config);
 
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 4);
+        // The test executor reports no MaxThreadCount, so the static limit is one core.
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), AutoscalingOnStart ? 4 : 1);
         scheduler->AddOrUpdateDatabase("db", {});
         NResourcePool::TPoolSettings settings;
         settings.TotalCpuLimitPercentPerNode = 50;
@@ -48,17 +55,41 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         auto query = scheduler->GetReadQuery("db", "pool").first;
         UNIT_ASSERT(query);
         auto* pool = query->GetParent();
-        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), AutoscalingOnStart ? 2 : 1);
 
+        auto configure = [&](bool enabled) {
+            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            request->Record.MutableConfig()->MutableFeatureFlags()->SetEnableComputeSchedulerCpuAutoscaling(enabled);
+            runtime.Send(service, config, request.Release());
+            runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(config);
+        };
         auto tick = [&](float capacity, ui64 expected) {
             potential = capacity;
             runtime.Send(service, workload, new NActors::TEvents::TEvWakeup());
             UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), expected);
             UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->TotalLimit, expected);
         };
+        if (!AutoscalingOnStart) {
+            tick(4, 1);
+            UNIT_ASSERT_VALUES_EQUAL(potentialReads, 0);
+            configure(true);
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 4);
+            UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 2);
+        }
         tick(7.25f, 8);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 4);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 8);
+        configure(false);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 1);
+        const auto reads = potentialReads;
+        tick(4, 1);
+        UNIT_ASSERT_VALUES_EQUAL(potentialReads, reads);
+        configure(true);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 4);
         tick(0, 1);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuGuarantee(), 1);

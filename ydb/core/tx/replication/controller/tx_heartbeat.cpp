@@ -64,51 +64,23 @@ size_t TController::CountHeartbeatParticipants() const {
 }
 
 bool TController::IsBeforeFirstInitialScanCommit(const TReplication& replication) const {
-    return replication.GetConfig().GetInitialScan() && !CommittingTxId && IndexBuilds.empty()
-        && CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) == TRowVersion::Min()
-        && !(RestartedBeforeFirstCommit && AnyOf(SchemaBarriers, [this](const auto& item) {
-            return HasUncommittedWriteTxBeforeSchemaChange(item.second);
-        }));
-}
-
-bool TController::MayBeProposedBeforeRestart(const TAssignedWriteTx& writeTx) const {
-    return RestartedBeforeFirstCommit && !WorkersByHeartbeat.empty()
-        && WorkersByHeartbeat.begin()->first >= writeTx.Version;
+    return replication.GetConfig().GetInitialScan() && IndexBuilds.empty()
+        && !ReplicationsWithProposedFirstCommit.contains(replication.GetId())
+        && CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) == TRowVersion::Min();
 }
 
 bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const {
-    if (!IsBeforeFirstInitialScanCommit(replication)) {
-        return false;
-    }
-
-    const auto targets = CollectHeartbeatTargets(replication);
-    if (targets.size() < 2) {
+    if (!IsBeforeFirstInitialScanCommit(replication) || CollectHeartbeatTargets(replication).size() < 2) {
         return false;
     }
 
     const auto participants = CountHeartbeatParticipants();
-    if (participants && participants == WorkersWithHeartbeat.size()
-        && AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets))
-    {
-        return false;
-    }
-
-    const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
-    const bool mayBeProposed = earliest && MayBeProposedBeforeRestart(*earliest);
-    return !mayBeProposed || AnyOf(targets, [&](const auto* target) {
-        return AllOf(target->GetWorkers(), [&](ui64 workerId) {
-            return !WorkersWithHeartbeat.contains(TWorkerId(replication.GetId(), target->GetId(), workerId));
-        });
-    });
+    return !participants || participants != WorkersWithHeartbeat.size()
+        || !AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets);
 }
 
 bool TController::ShouldJoinFirstWriteTx(const TReplication& replication) const {
-    const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
-    if (!earliest || !IsBeforeFirstInitialScanCommit(replication) || MayBeProposedBeforeRestart(*earliest)) {
-        return false;
-    }
-
-    return CollectHeartbeatTargets(replication).size() >= 2;
+    return IsBeforeFirstInitialScanCommit(replication) && CollectHeartbeatTargets(replication).size() >= 2;
 }
 
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
@@ -276,7 +248,10 @@ public:
         }
 
         Self->CommittingTxId = nextWriteTx->WriteTxId;
-        Self->RestartedBeforeFirstCommit = false;
+        if (Self->ReplicationsWithProposedFirstCommit.insert(replication->GetId()).second) {
+            db.Table<Schema::Replications>().Key(replication->GetId()).Update(
+                NIceDb::TUpdate<Schema::Replications::FirstCommitProposed>(true));
+        }
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
         return true;

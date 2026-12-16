@@ -6554,7 +6554,7 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
 
-    Y_UNIT_TEST(ShouldShareWriteTxWithLaggingWorkerWhenEveryTargetHasHeartbeat) {
+    void CheckLaggingWorkerSharesFirstWriteTx(bool restart) {
         // given
         TEnv env(MakeIndexReplicationFlags());
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
@@ -6573,6 +6573,11 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
             return ReadWorkerHeartbeatStep(env, info.ControllerId, index) == 20000u
                 && ReadWorkerHeartbeatStep(env, info.ControllerId, base) == 20000u;
         }));
+        if (restart) {
+            RestartController(env, info.ControllerId);
+            AttachWorkers(env, info.ControllerId, {base, index, lagging});
+            DescribeReplication(env, info);
+        }
         const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
 
         // when
@@ -6585,6 +6590,14 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), laggingTxId);
         UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), 2);
         runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    Y_UNIT_TEST(ShouldShareWriteTxWithLaggingWorkerWhenEveryTargetHasHeartbeat) {
+        CheckLaggingWorkerSharesFirstWriteTx(false);
+    }
+
+    Y_UNIT_TEST(ShouldShareWriteTxWithLaggingWorkerAfterRestartWhenEveryTargetHasHeartbeat) {
+        CheckLaggingWorkerSharesFirstWriteTx(true);
     }
 
     Y_UNIT_TEST(ShouldJoinFirstWriteTxWhenLowerVersionArrivesAfterHeartbeatQuorum) {
@@ -6607,7 +6620,32 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         UNIT_ASSERT_VALUES_EQUAL(lowerTxId, scanTxId);
     }
 
-    Y_UNIT_TEST(ShouldShareWriteTxWithLaggingScanAfterSchemaBarrierWithoutRestart) {
+    Y_UNIT_TEST(ShouldJoinFirstWriteTxWhenLowerVersionArrivesAfterSchemaBarrierAndRestart) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 30000);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(second, MakeSchemaChange(31000)));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {first, second});
+        DescribeReplication(env, info);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(10000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(40000, 0));
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadWorkerHeartbeatStep(env, info.ControllerId, first) == 10000u
+                && ReadWorkerHeartbeatStep(env, info.ControllerId, second) == 40000u;
+        }));
+
+        // when
+        const auto lowerTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(lowerTxId, scanTxId);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldShareWriteTxWithLaggingScanAfterSchemaBarrier, Restart) {
         // given
         TEnv env;
         const auto info = StartReplication(env, 2, "root@builtin", true);
@@ -6615,6 +6653,11 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         const auto sharedTxId = AssignWriteTx(env, info.ControllerId, 5000);
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, MakeSchemaChange(6000)));
         env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        if (Restart) {
+            RestartController(env, info.ControllerId);
+            AttachWorkers(env, info.ControllerId, {first, second});
+            DescribeReplication(env, info);
+        }
 
         // when
         const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
@@ -6623,7 +6666,7 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         UNIT_ASSERT_VALUES_EQUAL(laggingTxId, sharedTxId);
     }
 
-    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposedBeforeHeartbeatResetAndRestart) {
+    Y_UNIT_TEST_TWIN(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposedBeforeHeartbeatResetAndRestart, IndexMetadata) {
         // given
         TEnv env;
         const auto info = StartReplication(env, 2, "root@builtin", true);
@@ -6636,7 +6679,11 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         SendHeartbeat(env, info.ControllerId, first, TRowVersion(20000, 0));
         SendHeartbeat(env, info.ControllerId, second, TRowVersion(20000, 0));
         runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, MakeSchemaChange(21000)));
+        auto schema = MakeSchemaChange(21000, 10, 2, !IndexMetadata);
+        if (IndexMetadata) {
+            schema.MutableIndexes();
+        }
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, schema));
         runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         UNIT_ASSERT(ReadWorkerHeartbeatStep(env, info.ControllerId, second) == 0u);
         RestartController(env, info.ControllerId);
@@ -6649,6 +6696,28 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         // then
         UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, proposedTxId);
         runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenReplicationRowHasNoFirstCommitMark) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), info.ControllerId, Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('FirstCommitProposed (Null))))))
+        ))", first.ReplicationId()), result), NKikimrProto::OK);
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {first, second});
+        DescribeReplication(env, info);
+
+        // when
+        const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(laggingTxId, scanTxId);
     }
 }
 

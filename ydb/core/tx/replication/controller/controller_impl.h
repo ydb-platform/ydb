@@ -216,7 +216,6 @@ private:
     bool IsHeartbeatParticipant(const TWorkerId& id) const;
     size_t CountHeartbeatParticipants() const;
     bool IsBeforeFirstInitialScanCommit(const TReplication& replication) const;
-    bool MayBeProposedBeforeRestart(const TAssignedWriteTx& writeTx) const;
     bool ShouldShareFirstWriteTx(const TReplication& replication) const;
     bool ShouldJoinFirstWriteTx(const TReplication& replication) const;
     void AllocateTxIds(const TActorContext& ctx);
@@ -417,6 +416,7 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> IndexReadyActors;
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
+    THashSet<ui64> ReplicationsWithProposedFirstCommit;
     TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version
     TMap<TRowVersion, THashSet<ui32>> PendingTxId;
     bool AssignTxIdInFlight = false;
@@ -427,7 +427,6 @@ private:
     bool PendingRecheck = false;
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
-    bool RestartedBeforeFirstCommit = false;
     THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
     static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
     static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);

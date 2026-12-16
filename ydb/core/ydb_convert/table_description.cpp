@@ -733,7 +733,7 @@ static bool FillColumnDefault(const Ydb::Table::ColumnMeta& column, NKikimrSchem
 }
 
 enum class ERowColumnConversion {
-    Public,
+    RejectExpressions,
     PrepareExpressions,
     RestoreValidated,
 };
@@ -753,62 +753,89 @@ static bool CheckColumnExpressionSupport(const Ydb::Table::ColumnMeta& column,
     return true;
 }
 
-static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
-    NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
-    Ydb::StatusIds::StatusCode& code, TString& error, ERowColumnConversion conversion)
+static void NormalizeSequenceDefaultPath(NKikimrSchemeOp::TColumnDescription& column, const TString& workingDir) {
+    if (column.HasDefaultFromSequence() && !IsStartWithSlash(column.GetDefaultFromSequence())) {
+        column.SetDefaultFromSequence(JoinPath({workingDir, column.GetDefaultFromSequence()}));
+    }
+}
+
+static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter, NKikimrSchemeOp::TColumnDescription& column,
+    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion)
 {
-    if (conversion == ERowColumnConversion::Public && !CheckColumnExpressionSupport(alter, code, error)) {
+    if (conversion == ERowColumnConversion::RejectExpressions && !CheckColumnExpressionSupport(alter, status, error)) {
         return false;
     }
-    column->SetName(alter.name());
 
+    column.SetName(alter.name());
     if (alter.Hasnot_null()) {
-        column->SetNotNull(alter.Getnot_null());
+        column.SetNotNull(alter.Getnot_null());
     }
-
     if (!alter.family().empty()) {
-        column->SetFamilyName(alter.family());
+        column.SetFamilyName(alter.family());
     }
 
     if (alter.has_compression()) {
-        code = Ydb::StatusIds::BAD_REQUEST;
+        status = Ydb::StatusIds::BAD_REQUEST;
         error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
         return false;
     }
-
-    if (!FillColumnDefault(alter, *column, code, error)) {
-        return false;
-    }
-    if (column->HasDefaultFromSequence() && !IsStartWithSlash(column->GetDefaultFromSequence())) {
-        column->SetDefaultFromSequence(JoinPath({workingDir, column->GetDefaultFromSequence()}));
-    }
-    return true;
+    return FillColumnDefault(alter, column, status, error);
 }
 
-static bool FillAlterColumnDescription(const NKikimrKqp::TKqpColumnMetadataProto& alter,
-    NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
-    Ydb::StatusIds::StatusCode& code, TString& error)
+static bool FillAlterColumnDescription(const NKikimrKqp::TKqpColumnMetadataProto& alter, NKikimrSchemeOp::TColumnDescription& column,
+    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion)
 {
-    column->SetName(alter.GetName());
+    column.SetName(alter.GetName());
     if (alter.HasNotNull()) {
-        column->SetNotNull(alter.GetNotNull());
+        column.SetNotNull(alter.GetNotNull());
     }
+
     if (alter.FamilySize() > 1) {
-        code = Ydb::StatusIds::BAD_REQUEST;
+        status = Ydb::StatusIds::BAD_REQUEST;
         error = "Unsupported number of families";
         return false;
     }
     if (alter.FamilySize() && !alter.GetFamily(0).empty()) {
-        column->SetFamilyName(alter.GetFamily(0));
+        column.SetFamilyName(alter.GetFamily(0));
     }
+
     if (alter.HasCompression()) {
-        code = Ydb::StatusIds::BAD_REQUEST;
+        status = Ydb::StatusIds::BAD_REQUEST;
         error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
         return false;
     }
-    FillColumnDefault(alter, *column);
-    if (column->HasDefaultFromSequence() && !IsStartWithSlash(column->GetDefaultFromSequence())) {
-        column->SetDefaultFromSequence(JoinPath({workingDir, column->GetDefaultFromSequence()}));
+    FillColumnDefault(alter, column);
+    return true;
+}
+
+static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,
+    const google::protobuf::RepeatedPtrField<NKikimrKqp::TKqpColumnMetadataProto>& columns,
+    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion)
+{
+    return FillColumnDescription(out, columns, status, error);
+}
+
+template <typename TRequest>
+static bool FillAlterTableColumns(const TRequest& request, NKikimrSchemeOp::TTableDescription& table, const TString& workingDir,
+    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion)
+{
+    for (const auto& name : request.drop_columns()) {
+        table.AddDropColumns()->SetName(name);
+    }
+
+    if (!FillRowColumns(table, request.add_columns(), status, error, conversion)) {
+        return false;
+    }
+    for (auto& column : *table.MutableColumns()) {
+        NormalizeSequenceDefaultPath(column, workingDir);
+    }
+
+    for (const auto& change : request.alter_columns()) {
+        auto& column = *table.AddColumns();
+        if (!FillAlterColumnDescription(change, column, status, error, conversion)) {
+            return false;
+        }
+        NormalizeSequenceDefaultPath(column, workingDir);
     }
     return true;
 }
@@ -817,7 +844,7 @@ template <typename TRequest>
 static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const TTableProfiles& profiles,
     const TPathId& resolvedPathId,
-    Ydb::StatusIds::StatusCode& code, TString& error, ERowColumnConversion conversion = ERowColumnConversion::Public)
+    Ydb::StatusIds::StatusCode& code, TString& error, ERowColumnConversion conversion = ERowColumnConversion::RejectExpressions)
 {
     std::pair<TString, TString> pathPair;
     const auto ops = GetAlterOperationKinds(req);
@@ -963,39 +990,8 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
         auto desc = modifyScheme->MutableAlterTable();
         desc->SetName(name);
 
-        for (const auto &drop : req->drop_columns()) {
-            desc->AddDropColumns()->SetName(drop);
-        }
-
-        const auto fillAddedColumns = [&] {
-            if constexpr (std::is_same_v<TRequest, Ydb::Table::AlterTableRequest>) {
-                return FillRowColumns(*desc, req->add_columns(), code, error, conversion);
-            } else {
-                return FillColumnDescription(*desc, req->add_columns(), code, error);
-            }
-        };
-        if (!fillAddedColumns()) {
+        if (!FillAlterTableColumns(*req, *desc, workingDir, code, error, conversion)) {
             return false;
-        }
-
-        for (auto& col : *desc->MutableColumns()) {
-            if (col.HasDefaultFromSequence() && !IsStartWithSlash(col.GetDefaultFromSequence())) {
-                col.SetDefaultFromSequence(JoinPath({workingDir, col.GetDefaultFromSequence()}));
-            }
-        }
-
-        for (const auto& alter : req->alter_columns()) {
-            auto* column = desc->AddColumns();
-            const auto fillAlteredColumn = [&] {
-                if constexpr (std::is_same_v<TRequest, Ydb::Table::AlterTableRequest>) {
-                    return FillAlterColumnDescription(alter, column, workingDir, code, error, conversion);
-                } else {
-                    return FillAlterColumnDescription(alter, column, workingDir, code, error);
-                }
-            };
-            if (!fillAlteredColumn()) {
-                return false;
-            }
         }
 
         bool hadPartitionConfig = desc->HasPartitionConfig();
@@ -1698,64 +1694,73 @@ bool HasColumnExpressions(const google::protobuf::RepeatedPtrField<Ydb::Table::C
     });
 }
 
-static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,
-    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
+static bool FillRowColumnNullability(const Ydb::Table::ColumnMeta& column, NKikimrSchemeOp::TColumnDescription& out,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    const bool notOptional = !column.type().has_optional_type();
+    const bool isPgType = column.type().has_pg_type();
+    if (!column.has_not_null()) {
+        if (!isPgType) {
+            out.SetNotNull(notOptional);
+        }
+        return true;
+    }
+
+    if (!isPgType && notOptional != column.not_null()) {
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "Not consistent column type and not_null option for column: " + column.name();
+        return false;
+    }
+    out.SetNotNull(column.not_null());
+    return true;
+}
+
+static bool FillRowColumn(const Ydb::Table::ColumnMeta& column, NKikimrSchemeOp::TColumnDescription& out,
     Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion)
 {
-    for (const auto& column : in) {
-        if (conversion == ERowColumnConversion::Public && !CheckColumnExpressionSupport(column, status, error)) {
+    out.SetName(column.name());
+    if (!FillRowColumnNullability(column, out, status, error)) {
+        return false;
+    }
+    if (conversion != ERowColumnConversion::RestoreValidated && out.GetNotNull() && !AppData()->FeatureFlags.GetEnableNotNullColumns()) {
+        status = Ydb::StatusIds::UNSUPPORTED;
+        error = "Not null columns feature is not supported yet";
+        return false;
+    }
+
+    NScheme::TTypeInfo typeInfo;
+    TString typeMod;
+    if (!ExtractColumnTypeInfo(typeInfo, typeMod, column.type(), status, error)) {
+        return false;
+    }
+    out.SetType(NScheme::TypeName(typeInfo, typeMod));
+    if (NScheme::NTypeIds::IsParametrizedType(typeInfo.GetTypeId())) {
+        NScheme::ProtoFromTypeInfo(typeInfo, typeMod, *out.MutableTypeInfo());
+    }
+
+    if (!column.family().empty()) {
+        out.SetFamilyName(column.family());
+    }
+    if (column.has_compression()) {
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
+        return false;
+    }
+    return FillColumnDefault(column, out, status, error);
+}
+
+static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,
+    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& columns,
+    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion)
+{
+    for (const auto& column : columns) {
+        if (conversion == ERowColumnConversion::RejectExpressions && !CheckColumnExpressionSupport(column, status, error)) {
             return false;
         }
-        NKikimrSchemeOp::TColumnDescription* cd = out.AddColumns();
-        cd->SetName(column.name());
-
-        bool notOptional = !column.type().has_optional_type();
-        if (!column.has_not_null()) {
-            if (!column.type().has_pg_type()) {
-                cd->SetNotNull(notOptional);
-            }
-        } else {
-            if (!column.type().has_pg_type() && notOptional != column.not_null()) {
-                status = Ydb::StatusIds::BAD_REQUEST;
-                error = "Not consistent column type and not_null option for column: " + column.name();
-                return false;
-            }
-            cd->SetNotNull(column.not_null());
-        }
-
-        if (conversion != ERowColumnConversion::RestoreValidated
-            && cd->GetNotNull() && !AppData()->FeatureFlags.GetEnableNotNullColumns()) {
-            status = Ydb::StatusIds::UNSUPPORTED;
-            error = "Not null columns feature is not supported yet";
-            return false;
-        }
-
-        NScheme::TTypeInfo typeInfo;
-        TString typeMod;
-        if (!ExtractColumnTypeInfo(typeInfo, typeMod, column.type(), status, error)) {
-            return false;
-        }
-        cd->SetType(NScheme::TypeName(typeInfo, typeMod));
-
-        if (NScheme::NTypeIds::IsParametrizedType(typeInfo.GetTypeId())) {
-            NScheme::ProtoFromTypeInfo(typeInfo, typeMod, *cd->MutableTypeInfo());
-        }
-
-        if (!column.family().empty()) {
-            cd->SetFamilyName(column.family());
-        }
-
-        if (column.has_compression()) {
-            status = Ydb::StatusIds::BAD_REQUEST;
-            error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
-            return false;
-        }
-
-        if (!FillColumnDefault(column, *cd, status, error)) {
+        if (!FillRowColumn(column, *out.AddColumns(), status, error, conversion)) {
             return false;
         }
     }
-
     return true;
 }
 
@@ -1763,7 +1768,7 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error)
 {
-    return FillRowColumns(out, in, status, error, ERowColumnConversion::Public);
+    return FillRowColumns(out, in, status, error, ERowColumnConversion::RejectExpressions);
 }
 
 bool FillColumnsForExpressionValidation(NKikimrSchemeOp::TTableDescription& out,
@@ -3708,80 +3713,78 @@ TString CheckStoredGeneratedSequenceDependency(const NKikimrSchemeOp::TColumnDes
     return {};
 }
 
-enum class EValidatedColumnSchema {
-    ExpressionsOnly,
-    FullOrCompact,
-};
+using TColumnExpression = NKikimrSchemeOp::TDefaultExpressionColumnDescription;
+using TExpressionsByColumn = THashMap<TStringBuf, const TColumnExpression*>;
 
-static bool CopyExpressionDependencies(NKikimrSchemeOp::TTableDescription& table,
-    const NKikimrSchemeOp::TTableDescription& validatedSchema, EValidatedColumnSchema schema, TString& error)
+static bool MatchValidationResult(const NKikimrSchemeOp::TTableDescription& proposal,
+    const NKikimrSchemeOp::TTableDescription& result, TExpressionsByColumn& matches, TString& error)
 {
-    THashMap<TStringBuf, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
-    const bool strict = schema == EValidatedColumnSchema::ExpressionsOnly;
-    if (strict) {
-        for (const auto& column : table.GetColumns()) {
-            if (column.HasDefaultFromExpression() && !expressions.emplace(column.GetName(), nullptr).second) {
-                error = "Duplicate expression column in proposal: " + column.GetName();
-                return false;
-            }
+    for (const auto& column : proposal.GetColumns()) {
+        if (column.HasDefaultFromExpression() && !matches.emplace(column.GetName(), nullptr).second) {
+            error = "Duplicate expression column in proposal: " + column.GetName();
+            return false;
         }
     }
 
-    for (const auto& column : validatedSchema.GetColumns()) {
-        if (!strict) {
-            if (column.HasDefaultFromExpression()) {
-                expressions.emplace(column.GetName(), &column.GetDefaultFromExpression());
-            }
-        } else {
-            auto* expression = expressions.FindPtr(column.GetName());
-            if (!expression) {
-                error = "Unexpected validated column: " + column.GetName();
-                return false;
-            }
-            if (*expression) {
-                error = "Duplicate validated column: " + column.GetName();
-                return false;
-            }
-            if (!column.HasDefaultFromExpression()) {
-                error = "Missing validated expression for column: " + column.GetName();
-                return false;
-            }
-            *expression = &column.GetDefaultFromExpression();
+    for (const auto& column : result.GetColumns()) {
+        auto* match = matches.FindPtr(column.GetName());
+        if (!match) {
+            error = "Unexpected validated column: " + column.GetName();
+            return false;
         }
+        if (*match) {
+            error = "Duplicate validated column: " + column.GetName();
+            return false;
+        }
+        if (!column.HasDefaultFromExpression()) {
+            error = "Missing validated expression for column: " + column.GetName();
+            return false;
+        }
+        *match = &column.GetDefaultFromExpression();
     }
+    return true;
+}
 
-    TVector<std::pair<NKikimrSchemeOp::TColumnDescription*,
-        const NKikimrSchemeOp::TDefaultExpressionColumnDescription*>> matched;
+static bool CopyMatchedDependencies(NKikimrSchemeOp::TTableDescription& table, const TExpressionsByColumn& matches, TString& error) {
+    TVector<std::pair<NKikimrSchemeOp::TColumnDescription*, const TColumnExpression*>> updates;
     for (auto& column : *table.MutableColumns()) {
         if (!column.HasDefaultFromExpression()) {
             continue;
         }
 
-        const auto* expression = expressions.FindPtr(column.GetName());
-        if (!expression || !*expression) {
+        const auto* expression = matches.Value(column.GetName(), nullptr);
+        if (!expression) {
             error = "Missing validated expression for column: " + column.GetName();
             return false;
         }
-        matched.emplace_back(&column, *expression);
-    }
-    for (const auto& [column, expression] : matched) {
-        column->MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
-            expression->GetDependencyColumnNames());
+        updates.emplace_back(&column, expression);
     }
 
+    // Match every expression before changing any dependency list.
+    for (const auto& [column, expression] : updates) {
+        column->MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(expression->GetDependencyColumnNames());
+    }
     return true;
 }
 
 bool ApplyColumnExpressionValidationResult(NKikimrSchemeOp::TTableDescription& table,
     const NKikimrSchemeOp::TTableDescription& result, TString& error)
 {
-    return CopyExpressionDependencies(table, result, EValidatedColumnSchema::ExpressionsOnly, error);
+    TExpressionsByColumn matches;
+    return MatchValidationResult(table, result, matches, error) && CopyMatchedDependencies(table, matches, error);
 }
 
 bool CopyValidatedExpressionDependencies(NKikimrSchemeOp::TTableDescription& table,
     const NKikimrSchemeOp::TTableDescription& validatedSchema, Ydb::StatusIds::StatusCode& status, TString& error)
 {
-    if (CopyExpressionDependencies(table, validatedSchema, EValidatedColumnSchema::FullOrCompact, error)) {
+    TExpressionsByColumn matches;
+    for (const auto& column : validatedSchema.GetColumns()) {
+        if (column.HasDefaultFromExpression()) {
+            matches.emplace(column.GetName(), &column.GetDefaultFromExpression());
+        }
+    }
+
+    if (CopyMatchedDependencies(table, matches, error)) {
         return true;
     }
     status = Ydb::StatusIds::BAD_REQUEST;

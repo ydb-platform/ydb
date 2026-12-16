@@ -487,8 +487,8 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         env.RebootController();
         const auto isListed = [&] {
             const auto result = PublicDescribe(env);
-            const auto notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicated;
-            return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/table/by_async";
+            const auto notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicatedDetails;
+            return notReplicated.size() == 1 && notReplicated[0].Path == "/Root/src/table/by_async";
         };
         UNIT_ASSERT_C(isListed(), env.Describe().ShortDebugString());
         env.WaitRound();

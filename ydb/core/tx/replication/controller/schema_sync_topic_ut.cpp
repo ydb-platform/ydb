@@ -677,7 +677,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WaitInitialRound();
         env.CreateTopic(env.Source, SrcTopic);
         const auto isListed = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
-            return AnyOf(desc.GetSchemaSync().GetNotReplicated(), [](const auto& path) { return path.EndsWith("/topic"); });
+            return AnyOf(desc.GetSchemaSync().GetNotReplicatedDetails(), [](const auto& path) { return path.GetPath().EndsWith("/topic"); });
         };
         env.WaitFor([&] { return isListed(env.Describe()); }, "topic listed as not replicated");
 

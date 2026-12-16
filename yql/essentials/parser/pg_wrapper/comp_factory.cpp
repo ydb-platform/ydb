@@ -2,12 +2,16 @@
 #include "pg_ops.h"
 
 #include <yql/essentials/core/pg_settings/guc_settings.h>
+#ifndef YQL_PG_CODEC_ONLY
 #include <yql/essentials/parser/pg_wrapper/comp_factory_utils.h>
+#endif
 #include <yql/essentials/parser/pg_wrapper/interface/interface.h>
 #include <yql/essentials/parser/pg_wrapper/interface/sign.h>
 #include <yql/essentials/parser/pg_wrapper/memory_context.h>
 #include <yql/essentials/parser/pg_wrapper/pg_catalog_consts.h>
+#ifndef YQL_PG_CODEC_ONLY
 #include <yql/essentials/minikql/computation/mkql_block_impl.h>
+#endif
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack_impl.h>
@@ -24,8 +28,10 @@
 #include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/dynumber/dynumber.h>
 #include <yql/essentials/types/uuid/uuid.h>
+#ifndef YQL_PG_CODEC_ONLY
 #include <yql/essentials/public/udf/arrow/block_reader.h>
 #include <yql/essentials/public/udf/arrow/block_builder.cpp>
+#endif
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <yql/essentials/providers/common/codec/yql_codec_buf.h>
 #include <yql/essentials/public/result_format/yql_codec_results.h>
@@ -38,8 +44,10 @@
 #include <util/generic/guid.h>
 #include <util/system/getpid.h>
 
+#ifndef YQL_PG_CODEC_ONLY
 #include "arrow.h"
 #include "arrow_impl.h"
+#endif
 
 #define DAY PG_DAY
 #define SECOND PG_SECOND
@@ -64,8 +72,6 @@ extern void MkqlCheck(MemoryContext context);
 namespace NYql {
 
 using namespace NKikimr::NMiniKQL;
-
-TVPtrHolder TVPtrHolder::Instance;
 
 // use 'false' for native format
 static __thread bool NeedCanonizeFp = false;
@@ -159,6 +165,7 @@ extern "C" void MkqlCheck(MemoryContext context) {
     Y_UNUSED(context);
 }
 
+#ifndef YQL_PG_CODEC_ONLY
 Datum MakeArrayOfText(const TVector<TString>& arr) {
     TVector<Datum> elems(arr.size());
     for (size_t i = 0; i < elems.size(); ++i) {
@@ -3165,6 +3172,8 @@ TComputationNodeFactory GetPgFactory() {
         };
 }
 
+#endif
+
 namespace NCommon {
 
 TString PgValueToNativeText(const NUdf::TUnboxedValuePod& value, ui32 pgTypeId) {
@@ -3914,6 +3923,7 @@ ui32 ConvertToPgType(NUdf::EDataSlot slot) {
     }
 }
 
+#ifndef YQL_PG_CODEC_ONLY
 TMaybe<NUdf::EDataSlot> ConvertFromPgType(ui32 typeId) {
     switch (typeId) {
     case BOOLOID:
@@ -3979,6 +3989,8 @@ bool ParsePgIntervalModifier(const TString& str, i32& ret) {
 
     return true;
 }
+
+#endif
 
 template<typename TBuf>
 void DoPGPack(bool stable, const TPgType* type, const NUdf::TUnboxedValuePod& value, TBuf& buf) {
@@ -4240,6 +4252,7 @@ NUdf::TUnboxedValue DecodePresortPGValue(TPgType* type, TStringBuf& input, TVect
     }
 }
 
+#ifndef YQL_PG_CODEC_ONLY
 void* PgInitializeContext(const std::string_view& contextType) {
     if (contextType == "Agg") {
         auto ctx = (AggState*)TWithDefaultMiniKQLAlloc::AllocWithSize(sizeof(AggState));
@@ -4270,6 +4283,8 @@ void PgDestroyContext(const std::string_view& contextType, void* ctx) {
         Y_ABORT("Unsupported context type");
     }
 }
+
+#endif
 
 template <bool PassByValue, bool IsArray>
 class TPgHashBase {
@@ -4699,7 +4714,9 @@ void PgDestroyMainContext(void* ctx) {
 void PgAcquireThreadContext(void* ctx) {
     if (ctx) {
         pg_thread_init();
-        TExtensionsRegistry::Instance().InitThread();
+        if (TlsAllocState->EnablePgExtensions) {
+            TExtensionsRegistry::Instance().InitThread();
+        }
         auto main = (TMainContext*)ctx;
         main->PrevCurrentMemoryContext = CurrentMemoryContext;
         main->PrevErrorContext = ErrorContext;
@@ -4731,6 +4748,7 @@ void PgReleaseThreadContext(void* ctx) {
     }
 }
 
+#ifndef YQL_PG_CODEC_ONLY
 class TExtensionLoader : public NYql::NPg::IExtensionLoader {
 public:
     void Load(ui32 extensionIndex, const TString& name, const TString& path) final {
@@ -4742,6 +4760,8 @@ public:
 std::unique_ptr<NYql::NPg::IExtensionLoader> CreateExtensionLoader() {
     return std::make_unique<TExtensionLoader>();
 }
+
+#endif
 
 void PgSetGUCSettings(void* ctx, const TGUCSettings::TPtr& GUCSettings) {
     if (ctx && GUCSettings) {
@@ -4779,6 +4799,7 @@ extern "C" void yql_raise_error() {
 
 namespace NYql {
 
+#ifndef YQL_PG_CODEC_ONLY
 class TPgBuilderImpl : public NUdf::IPgBuilder {
 public:
      NUdf::TUnboxedValue ValueFromText(ui32 typeId, const NUdf::TStringRef& value, NUdf::TStringValue& error) const override {
@@ -4846,6 +4867,7 @@ public:
 std::unique_ptr<NUdf::IPgBuilder> CreatePgBuilder() {
     return std::make_unique<TPgBuilderImpl>();
 }
+#endif
 
 } // namespace NYql
 
@@ -4895,6 +4917,7 @@ void get_type_io_data(Oid typid,
 
 } // extern "C"
 
+#ifndef YQL_PG_CODEC_ONLY
 namespace NKikimr::NPg {
 
 constexpr char INTERNAL_TYPE_AND_MOD_SEPARATOR = ':';
@@ -5558,3 +5581,4 @@ TString PgValueCoerce(const NUdf::TUnboxedValuePod& value, ui32 pgTypeId, i32 ty
 }
 
 } // namespace NYql::NCommon
+#endif

@@ -159,4 +159,50 @@ Y_UNIT_TEST(ReleaseAllResources) {
 }
 } // Y_UNIT_TEST_SUITE(TKeyTypeContanerHelper)
 
+Y_UNIT_TEST_SUITE(TUnboxedValueBatchTest) {
+Y_UNIT_TEST(WideRowIterationAccountsForWidthAfterPop) {
+    TScopedAlloc alloc(__LOCATION__);
+    TTypeEnvironment env(alloc);
+    auto* itemType = TDataType::Create(NUdf::TDataType<ui64>::Id, env);
+    TType* types[] = {itemType, itemType, itemType};
+    auto* rowType = TMultiType::Create(3, types, env);
+    TUnboxedValueBatch batch(rowType);
+    // Three columns per row give 342 rows per page; keep rows on both pages after Pop().
+    const ui64 rowCount = 345;
+    for (ui64 row = 0; row < rowCount; ++row) {
+        batch.PushRow([&](ui32 column) {
+            return NUdf::TUnboxedValuePod(row * 3 + column);
+        });
+    }
+    batch.Pop();
+
+    ui64 expectedRow = 1;
+    batch.ForEachRowWide([&](const NUdf::TUnboxedValue* values, ui32 width) {
+        UNIT_ASSERT_VALUES_EQUAL(width, 3);
+        for (ui32 column = 0; column < width; ++column) {
+            UNIT_ASSERT_VALUES_EQUAL(values[column].Get<ui64>(), expectedRow * width + column);
+        }
+        ++expectedRow;
+    });
+    UNIT_ASSERT_VALUES_EQUAL(expectedRow, rowCount);
+}
+
+Y_UNIT_TEST(RowIterationStopsAtLastPageBoundary) {
+    TScopedAlloc alloc(__LOCATION__);
+    for (const ui64 rowCount : {1024ULL, 2048ULL}) {
+        TUnboxedValueBatch batch;
+        for (ui64 row = 0; row < rowCount; ++row) {
+            batch.emplace_back(NUdf::TUnboxedValuePod(row));
+        }
+
+        ui64 expectedRow = 0;
+        batch.ForEachRow([&](const NUdf::TUnboxedValue& value) {
+            UNIT_ASSERT_VALUES_EQUAL(value.Get<ui64>(), expectedRow);
+            ++expectedRow;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(expectedRow, rowCount);
+    }
+}
+} // Y_UNIT_TEST_SUITE(TUnboxedValueBatchTest)
+
 } // namespace NKikimr::NMiniKQL

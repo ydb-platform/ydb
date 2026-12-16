@@ -5,6 +5,7 @@
 #include <yql/essentials/public/decimal/yql_decimal.h>
 #include <yql/essentials/public/decimal/yql_decimal_serialize.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
@@ -263,11 +264,10 @@ TString WriteYsonValue(const NUdf::TUnboxedValuePod& value, TType* type, const T
 
 TCodecContext::TCodecContext(
     const TTypeEnvironment& env,
-    const IFunctionRegistry& functionRegistry,
     const NKikimr::NMiniKQL::THolderFactory* holderFactory /* = nullptr */
     )
     : Env(env)
-    , Builder(Env, functionRegistry)
+    , Builder(Env)
     , HolderFactory(holderFactory)
 {
 }

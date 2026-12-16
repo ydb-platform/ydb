@@ -21,6 +21,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataCanc
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataGroupIdMismatch
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataReservesCreditBeforeWakingTheCopy
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataWaitsForHotWriteCapacity
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.OldAndNewBlob
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.RecordTouchedOnOverwrite
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopy
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopyOverwrittenBeforeIndexUpdate
@@ -102,6 +103,7 @@ ydb/services/persqueue_v1/ut TPersQueueTest.DirectReadNotCached
 ydb/services/persqueue_v1/ut/direct_read_restore_ut TDirectReadRestoreRaceTest.StopDirectReadOnGenerationBumpWhileRestoreStuck
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootBalancerOnlyCombinedStress
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootTabletOnlyCombinedStress
+ydb/services/scheme_secret/ut/fast DescribeSchemaSecretsService.GroupGrants
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_prestable-27-1-1_to_stable-26-4-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_prestable-27-1-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_stable-26-3-1-COLUMN]

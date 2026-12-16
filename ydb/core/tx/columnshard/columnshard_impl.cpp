@@ -1624,7 +1624,6 @@ public:
         // Partial metadata must not survive retries: cleanup can remove a portion between attempts.
         std::vector<TPortionConstructorV2> constructors;
         TBlobGroupSelector selector(Self->Info());
-        bool reask = false;
         YDB_LOG_CREATE_CONTEXT(
             {"event", "TTxAskPortionChunks::Execute"});
         for (auto&& i : PortionsByPath) {
@@ -1641,41 +1640,33 @@ public:
                     {
                         auto rowset = db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(i.first.GetRawValue(), p).Select();
                         if (!rowset.IsReady()) {
-                            reask = true;
-                        } else {
-                            YDB_LOG_VERIFY(!rowset.EndOfSet(),
-                                {"pathId", i.first},
-                                {"portionId", p},
-                                {"debug", portion->DebugString(true)});
-                            NOlap::TColumnChunkLoadContextV2 info(rowset, selector);
-                            constructor.SetRecords(std::move(info));
+                            return false;
                         }
+                        YDB_LOG_VERIFY(!rowset.EndOfSet(),
+                            {"pathId", i.first},
+                            {"portionId", p},
+                            {"debug", portion->DebugString(true)});
+                        NOlap::TColumnChunkLoadContextV2 info(rowset, selector);
+                        constructor.SetRecords(std::move(info));
                     }
                     if (!portion->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())->GetIndexesCount()) {
                         constructor.SetIndexes({});
                     } else {
                         auto rowset = db.Table<NColumnShard::Schema::IndexIndexes>().Prefix(i.first.GetRawValue(), p).Select();
                         if (!rowset.IsReady()) {
-                            reask = true;
-                        } else {
-                            std::vector<NOlap::TIndexChunkLoadContext> indexes;
-                            while (!rowset.EndOfSet()) {
-                                indexes.emplace_back(NOlap::TIndexChunkLoadContext(rowset, &selector));
-                                if (!rowset.Next()) {
-                                    reask = true;
-                                    break;
-                                }
-                            }
-                            if (rowset.IsReady()) {
-                                constructor.SetIndexes(std::move(indexes));
+                            return false;
+                        }
+                        std::vector<NOlap::TIndexChunkLoadContext> indexes;
+                        while (!rowset.EndOfSet()) {
+                            indexes.emplace_back(NOlap::TIndexChunkLoadContext(rowset, &selector));
+                            if (!rowset.Next()) {
+                                return false;
                             }
                         }
+                        constructor.SetIndexes(std::move(indexes));
                     }
                 }
             }
-        }
-        if (reask) {
-            return false;
         }
 
         YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "Dump stage",

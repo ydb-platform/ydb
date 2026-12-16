@@ -224,10 +224,15 @@ struct TControllerSchema: NIceDb::Schema {
         struct MissingCount: Column<8, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
         struct Issue: Column<9, NScheme::NTypeIds::Utf8> {};
         struct NotReplicatedIndexes: Column<10, NScheme::NTypeIds::Utf8> {}; // index names joined by '/'
+        struct Kind: Column<11, NScheme::NTypeIds::Uint8> {
+            using Type = TReplication::ETargetKind;
+            static constexpr Type Default = TReplication::ETargetKind::Table;
+        };
+        struct PartitionCount: Column<12, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<ReplicationId, Id, SrcPath, DstPath, SrcIdentity, State, TargetId, MissingCount, Issue,
-            NotReplicatedIndexes>;
+            NotReplicatedIndexes, Kind, PartitionCount>;
     };
 
     struct SchemaSync: Table<13> {

@@ -1743,7 +1743,7 @@ struct TControlledFrameCache {
     ~TControlledFrameCache() {
         // The simulated node retains its context even after the DDisk actor stops.
         // Restore its cache pointers before releasing the cache itself.
-        auto* previousContext = NActors::TlsThreadContext;
+        NActors::TThreadContext* previousContext = NActors::TlsThreadContext;
         NActors::TlsThreadContext = Context;
         Y_DEFER { NActors::TlsThreadContext = previousContext; };
         Scope.reset();
@@ -1849,6 +1849,49 @@ void AssertTabletSyncStats(TTestContext& ctx, const TDiskHandle& disk, ui64 tabl
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDDiskActorTest) {
+    Y_UNIT_TEST(PersistentBufferLatencyOpenBucket) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(1, 1);
+        const auto interfaceCounters = disk.DiskCounters->GetSubgroup("subsystem", "interface");
+
+        auto recordLatencies = [&](const TString& operation, ui64 finite, ui64 overflow) {
+            auto histogram = interfaceCounters->GetSubgroup("operation", operation)->FindHistogram("ResponseTime");
+            UNIT_ASSERT(histogram);
+            auto snapshot = histogram->Snapshot();
+            const double bound = snapshot->UpperBound(snapshot->Count() - 2);
+            histogram->Collect(bound, finite);
+            histogram->Collect(bound + 1, overflow);
+            return bound;
+        };
+        const double writeBound = recordLatencies("WritePersistentBuffer", 100, 0);
+        const double readBound = recordLatencies("ReadPersistentBuffer", 99, 1);
+        const double eraseBound = recordLatencies("ErasePersistentBuffer", 0, 1);
+        AdvanceDDiskTestTime(ctx, TDuration::Seconds(2));
+
+        const auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(
+            ctx, disk.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, false));
+        const auto& stats = info->Get()->OpStats;
+        UNIT_ASSERT_VALUES_EQUAL(stats.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(stats[0].Name, "WritePersistentBuffer");
+        UNIT_ASSERT(!stats[0].LatencyP50.IsLowerBound);
+        UNIT_ASSERT(!stats[0].LatencyP99.IsLowerBound);
+        UNIT_ASSERT(!stats[0].LatencyMax.IsLowerBound);
+        UNIT_ASSERT_VALUES_EQUAL(stats[0].LatencyMax.Milliseconds, writeBound);
+
+        UNIT_ASSERT_VALUES_EQUAL(stats[1].Name, "ReadPersistentBuffer");
+        UNIT_ASSERT(!stats[1].LatencyP50.IsLowerBound);
+        UNIT_ASSERT(!stats[1].LatencyP99.IsLowerBound);
+        UNIT_ASSERT_VALUES_EQUAL(stats[1].LatencyP99.Milliseconds, readBound);
+        UNIT_ASSERT(stats[1].LatencyMax.IsLowerBound);
+        UNIT_ASSERT_VALUES_EQUAL(stats[1].LatencyMax.Milliseconds, readBound);
+
+        UNIT_ASSERT_VALUES_EQUAL(stats[2].Name, "ErasePersistentBuffer");
+        for (const auto& latency : {stats[2].LatencyP50, stats[2].LatencyP99, stats[2].LatencyMax}) {
+            UNIT_ASSERT(latency.IsLowerBound);
+            UNIT_ASSERT_VALUES_EQUAL(latency.Milliseconds, eraseBound);
+        }
+    }
+
     Y_UNIT_TEST(TabletStatsShutdownWithPendingBatch) {
         TTestContext ctx;
         const auto disk = ctx.CreateDDisk(125, 1);
@@ -12674,6 +12717,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             persistentBufferChunks, persistentBufferUniqueId, chunkData);
         const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("RegisteredTablets", false)->Val(), 2);
+        SendToDDisk(ctx, disk2.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, false));
+        auto info = WaitFromDDisk<NDDisk::TEvPersistentBufferInfo>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->AllocatedChunks, persistentBufferChunks.size());
+        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("AllocatedChunks", false)->Val(),
+            persistentBufferChunks.size());
         readRestored(disk2, creds2, 1, firstPayload);
     }
 
@@ -15925,6 +15973,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         constexpr ui32 SectorsPerChunk = TTestContext::ChunkSize / BlockSize;
         UNIT_ASSERT_VALUES_EQUAL(GetPBFreeSectors(ctx, disk),
             freeSectorsBeforeErase + 129 - SectorsPerChunk);
+        UNIT_ASSERT_VALUES_EQUAL(GetPBAllocatedChunks(ctx, disk), PersistentBufferInitChunks);
+        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk)->GetCounter("AllocatedChunks", false)->Val(),
+            PersistentBufferInitChunks);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

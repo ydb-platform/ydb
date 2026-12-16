@@ -574,8 +574,14 @@ private:
         } else if (name == "decimal") {
             args.push_back(Atom(pos, "Decimal"));
             for (const auto& parameter : type.Parameters) {
-                const auto integer = Integer(parameter, type.Name.Range);
-                args.push_back(integer->HeadPtr());
+                if (const auto* literal = std::get_if<TLiteral>(&parameter->Value)) {
+                    args.push_back(Integer(literal->Spelling, parameter->Range)->HeadPtr());
+                } else {
+                    if (!Bindings.Names) { Unsupported(parameter->Range, "bound Decimal parameters outside scalar expressions"); }
+                    // Lambda application must substitute the bound value before
+                    // Decimal's shared type rules validate precision and scale.
+                    args.push_back(Call(Pos(parameter->Range), "EvaluateAtom", {Expression(*parameter)}));
+                }
             }
             result = Call(pos, "DataType", std::move(args));
         } else if (name == "set") {

@@ -590,6 +590,90 @@ bool TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(const TGroupVDisks& faile
     return domains.GetNumSetItems() + 1 >= GetFailureTolerance(type);
 }
 
+ui32 TBlobStorageGroupInfo::GetReplTokenPriority(const TGroupVDisks& failedDisks) const {
+    Y_ABORT_UNLESS(failedDisks.GetTopology() == &GetTopology());
+    const auto failedDomains = TGroupFailDomains::CreateFromGroupDiskSet(failedDisks,
+        TGroupFailDomains::EDiskCondition::ANY);
+
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
+        const ui32 failureTolerance = GetFailureTolerance(Type);
+        const ui32 numFailedDomains = failedDomains.GetNumSetItems();
+        return numFailedDomains <= failureTolerance ? failureTolerance + 1 - numFailedDomains : 0;
+    }
+
+    // State-aware Mirror-3-dc policies are defined for exactly three realms. Wider legacy topologies use the
+    // topology-only failure model.
+    if (Topology->FailRealms.size() != 3) {
+        ui32 numRealmsWithFailure = 0;
+        ui32 numRealmsWithTwoFailures = 0;
+        TVector<ui32> costsToTwoFailures;
+        costsToTwoFailures.reserve(Topology->FailRealms.size());
+        for (const TFailRealm& realm : Topology->FailRealms) {
+            ui32 numFailedDomains = 0;
+            for (const TFailDomain& domain : realm.FailDomains) {
+                numFailedDomains += failedDomains[domain.FailDomainOrderNumber];
+            }
+            numRealmsWithFailure += numFailedDomains >= 1;
+            numRealmsWithTwoFailures += numFailedDomains >= 2;
+            if (numFailedDomains < 2 && realm.FailDomains.size() >= 2) {
+                costsToTwoFailures.push_back(2 - numFailedDomains);
+            }
+        }
+        if (!CheckGeometryFailModelForGroupDomains(failedDomains)) {
+            return 0;
+        }
+
+        ui32 tokenPriority = 3 - numRealmsWithFailure;
+        const ui32 realmsNeededWithTwoFailures = 2 - numRealmsWithTwoFailures;
+        if (costsToTwoFailures.size() >= realmsNeededWithTwoFailures) {
+            std::sort(costsToTwoFailures.begin(), costsToTwoFailures.end());
+            ui32 failuresToTwoRealmsWithTwoFailures = 0;
+            for (ui32 i = 0; i < realmsNeededWithTwoFailures; ++i) {
+                failuresToTwoRealmsWithTwoFailures += costsToTwoFailures[i];
+            }
+            tokenPriority = Min(tokenPriority, failuresToTwoRealmsWithTwoFailures);
+        }
+        return tokenPriority;
+    }
+
+    // Mirror-3-dc changes its failure model together with the group generation. Check the remaining fail domains
+    // against the active policy instead of applying the NORMAL rule to excluded or recovering realms.
+    if (!CheckFailureModelForGroup(failedDisks)) {
+        return 0;
+    }
+
+    Y_ABORT_UNLESS(Mirror3dcQuorum);
+    std::array<ui32, 3> failedByRealm{};
+    std::array<ui32, 3> capacity{};
+    for (ui32 realmIdx = 0; realmIdx != Topology->FailRealms.size(); ++realmIdx) {
+        const TFailRealm& realm = Topology->FailRealms[realmIdx];
+        capacity[realmIdx] = Min<ui32>(3, realm.FailDomains.size());
+        for (const TFailDomain& domain : realm.FailDomains) {
+            failedByRealm[realmIdx] += failedDomains[domain.FailDomainOrderNumber];
+        }
+        failedByRealm[realmIdx] = Min(failedByRealm[realmIdx], capacity[realmIdx]);
+    }
+
+    const ui32 initialFailures = failedByRealm[0] + failedByRealm[1] + failedByRealm[2];
+    ui32 tokenPriority = Max<ui32>();
+    // CheckFailureModel distinguishes at most three failed domains per realm, so this examines at most 4^3 states.
+    for (ui32 first = failedByRealm[0]; first <= capacity[0]; ++first) {
+        for (ui32 second = failedByRealm[1]; second <= capacity[1]; ++second) {
+            for (ui32 third = failedByRealm[2]; third <= capacity[2]; ++third) {
+                const std::array candidate{first, second, third};
+                const ui32 numAdditionalFailures = first + second + third - initialFailures;
+                if (!numAdditionalFailures || numAdditionalFailures >= tokenPriority) {
+                    continue;
+                }
+                if (!Mirror3dcQuorum->CheckFailureModel(candidate)) {
+                    tokenPriority = numAdditionalFailures;
+                }
+            }
+        }
+    }
+    return tokenPriority;
+}
+
 TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetGeometryBlobState(const TSubgroupPartLayout& parts,
         const TSubgroupVDisks& failedDisks) {
     switch (failedDisks.GetTopology()->GType.GetErasure()) {

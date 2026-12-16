@@ -22,6 +22,17 @@ TSchemaObject* FindObject(TMap<ui64, TSchemaObject>& objects, TPred&& pred) {
     return nullptr;
 }
 
+NKikimrReplication::TSchemaSyncState::EObjectKind SerializeKind(TReplication::ETargetKind kind) {
+    switch (kind) {
+    case TReplication::ETargetKind::Table:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE;
+    case TReplication::ETargetKind::Topic:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC;
+    default:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_UNSPECIFIED;
+    }
+}
+
 void SetTimestamp(google::protobuf::Timestamp& out, TInstant value) {
     out.set_seconds(value.Seconds());
     out.set_nanos(value.MicroSecondsOfSecond() * 1000);
@@ -75,6 +86,7 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
         item.SetSrcPath(object.SrcPath);
         item.SetDstPath(object.DstPath);
         item.SetState(static_cast<NKikimrReplication::TSchemaSyncState::EObjectState>(object.State));
+        item.SetKind(SerializeKind(object.Kind));
         if (object.TargetId) {
             item.SetTargetId(object.TargetId);
         }
@@ -102,7 +114,9 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(object.TargetId),
         NIceDb::TUpdate<Schema::SchemaObjects::MissingCount>(object.MissingCount),
         NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue),
-        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", object.NotReplicatedIndexes)));
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", object.NotReplicatedIndexes)),
+        NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
+        NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount));
 }
 
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId) {

@@ -19,9 +19,44 @@ bool HasOptimizerFallbackIssue(const NYdb::NIssue::TIssues& issues) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
-    Y_UNIT_TEST(SharedVolatileBindingsUseExplicitFrontendFallback) {
+    Y_UNIT_TEST_TWIN(DecimalLambdasAndOrderedColumns, NativeParser) {
         NKikimrConfig::TAppConfig app;
         auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(NativeParser);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TCapturedLog logs(true);
+        auto settings = TKikimrSettings(app).SetLogCapture(logs);
+        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
+        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto logStart = logs.Snapshot().size();
+        const auto result = session.ExecuteQuery(R"(
+            PRAGMA OrderedColumns = 'true';
+            $todecimal = ($x, $p, $s) -> { return cast(cast($x as string?) as decimal($p,$s)); };
+            SELECT $todecimal(Key, '22', '9') = CAST(Key AS Decimal(22,9)) AS z,
+                $todecimal('12.34', '12', '2') = Decimal('12.34', 12, 2) AS a
+            FROM `/Root/TwoShard` ORDER BY Key LIMIT 1;
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[[%true];[%true]]]");
+        const auto& columns = result.GetResultSet(0).GetColumnsMeta();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].Name, "z");
+        UNIT_ASSERT_VALUES_EQUAL(columns[1].Name, "a");
+        if (NativeParser) {
+            const auto evidence = logs.Snapshot().substr(logStart);
+            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+            UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(SharedVolatileBindingsUseExplicitFrontendFallback, CompilerOptimizations) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableCompilerOptimizations(CompilerOptimizations);
         config->SetEnableNewYqlParser(true);
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackOnRowTables(false);
@@ -323,9 +358,10 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         }
     }
 
-    Y_UNIT_TEST(NativeCatalogAndResultContract) {
+    Y_UNIT_TEST_TWIN(NativeCatalogAndResultContract, CompilerOptimizations) {
         NKikimrConfig::TAppConfig appConfig;
         auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableCompilerOptimizations(CompilerOptimizations);
         config->SetEnableNewYqlParser(true);
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackOnRowTables(false);

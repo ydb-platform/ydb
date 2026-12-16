@@ -826,16 +826,11 @@ namespace NKikimr {
                     builder.SetPrecomputedReplicationTracker(std::move(tracker));
                 }
 
+                const TStoragePoolInfo::TPlacementFilters filters = StoragePool.GetPlacementFilters();
                 State.PDisks.ForEach([&](const TPDiskId& id, const TPDiskInfo& info) {
                     bool usable = info.BoxId == boxId && !State.PDisksToRemove.contains(id);
                     if (usable) {
-                        usable = false;
-                        for (const auto& filter : StoragePool.PDiskFilters) {
-                            if (filter.MatchPDisk(info, State.HostRecords->GetLocation(id.NodeId))) {
-                                usable = true;
-                                break;
-                            }
-                        }
+                        usable = filters.Matches(info.Kind, info.SharedWithOs, info.ReadCentric, State.HostRecords->GetLocation(id.NodeId));
                     }
                     if (!usable && !RequiredPDisks.contains(id)) {
                         return;
@@ -1083,13 +1078,8 @@ namespace NKikimr {
                         << "," << storagePool.DomainLevelBegin << "," << storagePool.DomainLevelEnd
                         << "," << storagePool.NumFailRealms << "," << storagePool.NumFailDomainsPerFailRealm
                         << "," << storagePool.NumVDisksPerFailDomain;
-                    for (const auto& filter : storagePool.PDiskFilters) {
-                        identifier << " Filter# " << filter.Type << "," << filter.SharedWithOs
-                            << "," << filter.ReadCentric << "," << filter.Kind;
-                        if (filter.Location) {
-                            identifier << " Location# " << filter.Location->size() << ":" << *filter.Location;
-                        }
-                    }
+                    const TString filterData = storagePool.GetPlacementFilters().Serialize();
+                    identifier << " Filters# " << filterData.size() << ":" << filterData;
                     auto& [numGroups, id] = filterMap[identifier];
                     numGroups += storagePool.NumGroups;
                     id = storagePoolId;

@@ -7,6 +7,8 @@
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/util/pb.h>
 
+#include <library/cpp/monlib/metrics/histogram_snapshot.h>
+
 #define XXH_INLINE_ALL
 #include <contrib/libs/xxhash/xxhash.h>
 
@@ -91,6 +93,7 @@ namespace NKikimr::NDDisk {
         }
 
         if (auto deallocateChunkIdx = PersistentBufferSpaceAllocator.LockedChunkIdx; PersistentBufferSpaceAllocator.DeallocateChunk()) {
+            *Counters.PersistentBuffer.AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
             auto ddiskActorId = MakeBlobStorageDDiskId(SelfId().NodeId(), BaseInfo.PDiskId, BaseInfo.VDiskSlotId);
             Send(ddiskActorId, new TEvPrivate::TEvDeallocatePersistentBufferChunk(deallocateChunkIdx));
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::ProcessDeallocatePersistentBufferChunk deallocate chunk",
@@ -681,11 +684,9 @@ namespace NKikimr::NDDisk {
                     PersistentBufferBarriersManager.AddErase(header, chunkIdx, sectorIdx);
                     continue;
                 }
-                auto& pbh = PersistentBufferHeaders[{chunkIdx, sectorIdx}];
                 auto* pos = headerRope.Begin().ContiguousDataMut() + sizeof(TPersistentBufferHeader);
                 for (ui32 batchIdx = 0; batchIdx < header->BatchSize; ++batchIdx) {
                     TPersistentBufferLsnRecordHeader* recordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(pos);
-                    pbh.insert({recordHeader->TabletId, recordHeader->Generation, recordHeader->Lsn, recordHeader->DirectBlockGroupIndex});
                     auto& buffer = PersistentBuffers[{recordHeader->TabletId, recordHeader->Generation, recordHeader->DirectBlockGroupIndex}];
                     auto [it, inserted] = buffer.Records.try_emplace(recordHeader->Lsn);
                     if (!inserted) {
@@ -774,13 +775,14 @@ namespace NKikimr::NDDisk {
             // When BatchSize > 1, multiple records share the same header sector (Sectors[0]).
             // MarkOccupied must be called for that sector only once; subsequent records in the
             // same batch must only mark their data sectors.
-            std::unordered_set<TPersistentBufferLocation> markedHeaderSectors;
-            for (auto& [_, pb] : PersistentBuffers) {
-                for (auto& [__, record] : pb.Records) {
+            for (const auto& [id, pb] : PersistentBuffers) {
+                for (const auto& [lsn, record] : pb.Records) {
                     Y_ABORT_UNLESS(!record.Sectors.empty());
                     const auto& hs = record.Sectors[0];
                     const TPersistentBufferLocation headerLoc{.ChunkIdx = hs.ChunkIdx, .SectorIdx = hs.SectorIdx};
-                    if (markedHeaderSectors.insert(headerLoc).second) {
+                    auto [header, firstRecord] = PersistentBufferHeaders.try_emplace(headerLoc);
+                    header->second.insert({id.TabletId, id.Generation, lsn, id.DirectBlockGroupIndex});
+                    if (firstRecord) {
                         // First time seeing this header sector — mark all sectors.
                         PersistentBufferSpaceAllocator.MarkOccupied(record.Sectors);
                     } else {
@@ -2503,7 +2505,7 @@ namespace NKikimr::NDDisk {
             {"cookie", ev->Cookie});
         auto reply = std::make_unique<TEvPersistentBufferInfo>();
         reply->StartedAt = StartedAt;
-        reply->AllocatedChunks = PersistentBufferAllocatedChunks.size();
+        reply->AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
         reply->ChunkSize = DiskFormat->ChunkSize;
         reply->MaxChunks = PersistentBufferFormat.MaxChunks;
         reply->SectorSize = SectorSize;
@@ -2568,31 +2570,42 @@ namespace NKikimr::NDDisk {
                 total += deltaBuckets[i];
             }
             if (total > 0) {
-                // Linear interpolation inside the matching bucket gives much
-                // better precision than reporting the bucket upper bound.
-                // Histogram bucket bounds are already in milliseconds.
-                auto percentile = [&](double frac) -> double {
+                auto lowerBound = [&](ui32 bucket) {
+                    return bucket == 0 ? 0.0 : histSnap->UpperBound(bucket - 1);
+                };
+                auto bucketLatency = [&](ui32 bucket) -> TEvPersistentBufferInfo::TLatency {
+                    const double upper = histSnap->UpperBound(bucket);
+                    if (upper == NMonitoring::HISTOGRAM_INF_BOUND) {
+                        return {lowerBound(bucket), true};
+                    }
+                    return {upper, false};
+                };
+                // Interpolate only within finite buckets. For the open bucket
+                // the histogram only tells us that its lower bound was exceeded.
+                auto percentile = [&](double frac) -> TEvPersistentBufferInfo::TLatency {
                     const double target = frac * static_cast<double>(total);
                     double acc = 0.0;
                     for (ui32 i = 0; i < nBuckets; ++i) {
                         const double bucketCount = static_cast<double>(deltaBuckets[i]);
                         const double next = acc + bucketCount;
                         if (next >= target && bucketCount > 0) {
-                            const double lowerMs = i == 0 ? 0.0 : histSnap->UpperBound(i - 1);
-                            const double upperMs = histSnap->UpperBound(i);
-                            const double withinBucket = (target - acc) / bucketCount;
-                            return lowerMs + withinBucket * (upperMs - lowerMs);
+                            auto latency = bucketLatency(i);
+                            if (!latency.IsLowerBound) {
+                                const double lowerMs = lowerBound(i);
+                                const double withinBucket = (target - acc) / bucketCount;
+                                latency.Milliseconds = lowerMs + withinBucket * (latency.Milliseconds - lowerMs);
+                            }
+                            return latency;
                         }
                         acc = next;
                     }
-                    return histSnap->UpperBound(nBuckets - 1);
+                    return bucketLatency(nBuckets - 1);
                 };
-                stats.LatencyP50Ms = percentile(0.5);
-                stats.LatencyP99Ms = percentile(0.99);
-                // Max: upper bound of the last non-empty bucket.
+                stats.LatencyP50 = percentile(0.5);
+                stats.LatencyP99 = percentile(0.99);
                 for (ui32 i = 0; i < nBuckets; ++i) {
                     if (deltaBuckets[i] > 0) {
-                        stats.LatencyMaxMs = histSnap->UpperBound(i);
+                        stats.LatencyMax = bucketLatency(i);
                     }
                 }
             }

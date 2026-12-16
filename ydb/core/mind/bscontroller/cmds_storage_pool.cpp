@@ -8,8 +8,8 @@
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
 #include <ydb/core/protos/blob_depot_config.pb.h>
 
-#include <array>
 #include <algorithm>
+#include <array>
 
 namespace NKikimr::NBsController {
 
@@ -218,6 +218,12 @@ namespace NKikimr::NBsController {
         const TString &erasureSpecies = cmd.GetErasureSpecies();
         if (!TBlobStorageGroupType::ParseErasureName(storagePool.ErasureSpecies, erasureSpecies)) {
             throw TExError() << "invalid ErasureSpecies# " << erasureSpecies;
+        }
+        if (existing) {
+            // A resize can replay the creation template after the system has updated these lists.
+            storagePool.SerializedAdditionalPDiskFilters = current->second.SerializedAdditionalPDiskFilters;
+        } else {
+            storagePool.UpdateAdditionalPDiskFilters(cmd.GetAdditionalPDiskFilters());
         }
 
         // Resolve the default only at creation; updates preserve the stored mode.
@@ -484,6 +490,23 @@ namespace NKikimr::NBsController {
             ForEachStoragePoolGroup(id, [&](const TGroupInfo& group) {
                 GroupContentChanged.insert(group.ID);
             });
+        }
+    }
+
+    void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TUpdateStoragePoolPDiskFilters& cmd,
+            TStatus& /*status*/) {
+        const TBoxStoragePoolId id(cmd.GetBoxId(), cmd.GetStoragePoolId());
+        const auto it = StoragePools.Get().find(id);
+        if (it == StoragePools.Get().end()) {
+            throw TExError() << "StoragePoolId# " << id << " not found";
+        }
+        if (it->second.DDisk) {
+            throw TExError() << "additional PDisk filters apply only to VDisk pools";
+        }
+        const ui64 nextGeneration = CheckGeneration(cmd, StoragePools.Get(), id);
+        TStoragePoolInfo& pool = StoragePools.Unshare().at(id);
+        if (pool.UpdateAdditionalPDiskFilters(cmd.GetAdditionalPDiskFilters(), cmd.GetResetPurposes())) {
+            pool.Generation = nextGeneration;
         }
     }
 

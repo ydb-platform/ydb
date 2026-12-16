@@ -1374,11 +1374,14 @@ void TQueryCacheView::TEntry::SerializeTo(NKikimrKqp::TCompileCacheQueryInfo* to
         if (AccessCount) {
             to->SetAccessCount(*AccessCount);
         }
+        to->SetKind(NKikimrKqp::TCompileCacheQueryInfo::PLAN);
     } else {
         const auto& info = *std::get<std::shared_ptr<const TPreCboCacheEntryInfo>>(Info);
         SerializeCompileCacheQuery(to, info.Uid, &info.Query, info.CompiledAt, info.Duration,
             info.Issues, info.CompileMeta, AccessCount.value(), LastTouched.MicroSeconds());
+        to->SetKind(NKikimrKqp::TCompileCacheQueryInfo::PRE_CBO_GRAPH);
     }
+    to->SetSizeBytes(SizeBytes);
 }
 
 void TQueryCacheView::Clear() {
@@ -1648,7 +1651,13 @@ TQueryCacheRecord LookupCachedQuery(TKqpQueryCache& cache, const TMaybe<TString>
 
 TVector<TQueryCacheView::TEntry> TKqpQueryCacheV1::ListEntries() const {
     TGuard<TAdaptiveLock> guard(Lock);
-    return CacheView.ListEntries();
+    auto entries = CacheView.ListEntries();
+    for (auto& entry : entries) {
+        if (auto it = Index.find(TItem(entry.GetUid())); it != Index.end()) {
+            entry.SizeBytes = it->Value.CompileResult->PreparedQuery->ByteSize() + it->Value.ReplayMessage.size();
+        }
+    }
+    return entries;
 }
 
 size_t TKqpQueryCacheV1::EraseExpiredQueries() {

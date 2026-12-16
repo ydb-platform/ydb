@@ -113,6 +113,19 @@ public:
             insert({TSchema::Syntax::ColumnId, [] (const TCompileCacheQuery& info, ui32) {  // 13
                 return TCell(info.GetSyntax());
             }});
+
+            // NULL in rows from nodes that predate the field.
+            insert({TSchema::Kind::ColumnId, [] (const TCompileCacheQuery& info, ui32) {  // 14
+                if (!info.HasKind()) {
+                    return TCell();
+                }
+                const auto& name = TCompileCacheQuery::EKind_Name(info.GetKind());
+                return TCell(name.data(), name.size());
+            }});
+
+            insert({TSchema::SizeBytes::ColumnId, [] (const TCompileCacheQuery& info, ui32) {  // 15
+                return info.HasSizeBytes() ? TCell::Make<ui64>(info.GetSizeBytes()) : TCell();
+            }});
         }
     };
 

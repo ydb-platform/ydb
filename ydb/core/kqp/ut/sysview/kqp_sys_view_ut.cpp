@@ -1058,6 +1058,40 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_VALUES_EQUAL(accessCounts, TVector<ui64>{3});
     }
 
+    // Kind and SizeBytes reach the scan for both cache versions. Without the new RBO every entry is a plan.
+    Y_UNIT_TEST_TWIN(CompileCacheKindAndSize, CompileCacheV2) {
+        auto serverSettings = TKikimrSettings().SetKqpSettings({ NKikimrKqp::TKqpSetting() });
+        serverSettings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+
+        const std::string query = R"(--!syntax_v1
+            SELECT COUNT(*) FROM `/Root/EightShard` WHERE Key = 101;
+        )";
+        {
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        auto result = session.ExecuteQuery(R"(--!syntax_v1
+            SELECT Query, Kind, SizeBytes FROM `/Root/.sys/compile_cache_queries`
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        ui32 rows = 0;
+        NYdb::TResultSetParser parser(result.GetResultSet(0));
+        while (parser.TryNextRow()) {
+            if (parser.ColumnParser("Query").GetOptionalUtf8().value_or("") == query) {
+                ++rows;
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Kind").GetOptionalUtf8().value_or(""), "PLAN");
+                UNIT_ASSERT_GT(parser.ColumnParser("SizeBytes").GetOptionalUint64().value_or(0), 0);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(rows, 1);
+    }
+
     Y_UNIT_TEST(TopQueriesOrderByDesc) {
         // Test ORDER BY DESC for top_queries sys views
         TKikimrRunner kikimr("", KikimrDefaultUtDomainRoot, 3);

@@ -97,6 +97,10 @@ NKikimrKqp::TCompileCacheQueryInfo Row(const TKqpQueryCache& cache, const TStrin
     return row;
 }
 
+TString Kind(const NKikimrKqp::TCompileCacheQueryInfo& row) {
+    return NKikimrKqp::TCompileCacheQueryInfo::EKind_Name(row.GetKind());
+}
+
 TPreCboGraphPtr MakePreCboGraph(ui64 bytes) {
     return std::make_shared<const NTest::TFakePreCboGraph>(bytes);
 }
@@ -381,6 +385,31 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         UNIT_ASSERT(cache.EraseByUid("a"));
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), 0);
     }
+
+    // A sys view row shows the entry kind and what the entry adds to Bytes(), replay message included.
+    Y_UNIT_TEST_TWIN(RowsReportKindAndSize, V2) {
+        TClockFixture clock;
+        auto cacheHolder = CreateKqpQueryCache(V2, /*size=*/10, TDuration::Zero());
+        TKqpQueryCache& cache = *cacheHolder;
+
+        auto a = MakeResult("a", "SELECT 1", 40);
+        auto b = MakeResult("b", "SELECT 2", 60);
+        cache.Publish(a, {.OnMiss = ECacheMissPolicy::Insert});
+        cache.Publish(b, {.OnMiss = ECacheMissPolicy::Insert});
+        const TString message = "replay-message";
+        cache.AttachReplayMessage("b", message);
+
+        UNIT_ASSERT_VALUES_EQUAL(Kind(Row(cache, "a")), "PLAN");
+        UNIT_ASSERT_VALUES_EQUAL(Row(cache, "a").GetSizeBytes(), PlanBytes(a));
+        UNIT_ASSERT_VALUES_EQUAL(Kind(Row(cache, "b")), "PLAN");
+        UNIT_ASSERT_VALUES_EQUAL(Row(cache, "b").GetSizeBytes(), PlanBytes(b) + message.size());
+
+        ui64 listed = 0;
+        for (const auto& entry : cache.ListEntries()) {
+            listed += entry.SizeBytes;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(listed, cache.Bytes());
+    }
 }
 
 Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
@@ -413,13 +442,18 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(row.GetUserSID(), "user@builtin");
         UNIT_ASSERT_VALUES_EQUAL(row.GetAccessCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(row.GetCompiledQueryAt(), compiled->CompiledAt.MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(Kind(row), "PRE_CBO_GRAPH");
+        UNIT_ASSERT_VALUES_EQUAL(row.GetSizeBytes(), 100);
 
         // Plan and graph replace each other under the same uid; the counter is kept.
         auto recompiled = MakeResult("a", "SELECT 1", 60);
         cache.Publish(recompiled, {.Deliveries = {.Count = 2}, .OnMiss = ECacheMissPolicy::Skip});
         UNIT_ASSERT_EQUAL(cache.FindByUid("a", false), recompiled);
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), PlanBytes(recompiled));
-        UNIT_ASSERT_VALUES_EQUAL(Row(cache, "a").GetAccessCount(), 3);
+        row = Row(cache, "a");
+        UNIT_ASSERT_VALUES_EQUAL(row.GetAccessCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(Kind(row), "PLAN");
+        UNIT_ASSERT_VALUES_EQUAL(row.GetSizeBytes(), PlanBytes(recompiled));
         cache.Publish(recompiled, {.PreCboGraph = MakePreCboGraph(70), .OnMiss = ECacheMissPolicy::Skip});
         UNIT_ASSERT(cache.LookupByUid("a", false).GetPreCboEntry());
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), 70);

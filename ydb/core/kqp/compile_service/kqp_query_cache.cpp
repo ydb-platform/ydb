@@ -266,9 +266,9 @@ public:
         out.reserve(SizeLocked());
         ForEachLocked([&](const TString&, const TQueryCacheEntryV2& entry, TInstant touchedAt) {
             if (auto* source = entry.Record.GetPreCboEntry()) {
-                out.push_back({source->Info, touchedAt, entry.AccessCount});
+                out.push_back({source->Info, touchedAt, entry.AccessCount, entry.Size()});
             } else {
-                out.push_back({entry.Record.GetPlan(), touchedAt, entry.AccessCount});
+                out.push_back({entry.Record.GetPlan(), touchedAt, entry.AccessCount, entry.Size()});
             }
         });
         return out;

@@ -314,6 +314,26 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 5);
     }
 
+    // The sys view row tells a graph from a plan under the same uid and shows what the record occupies.
+    Y_UNIT_TEST(RowReportsKindAndSize) {
+        TPreCboFixture f(true);
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>(4096);
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+        auto row = f.Row(uid);
+        UNIT_ASSERT_VALUES_EQUAL(NKikimrKqp::TCompileCacheQueryInfo::EKind_Name(row.GetKind()), "PRE_CBO_GRAPH");
+        UNIT_ASSERT_VALUES_EQUAL(row.GetSizeBytes(), 4096);
+
+        f.Output = nullptr;
+        f.Send();
+        const auto plan = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(plan->Uid, uid);
+        row = f.Row(uid);
+        UNIT_ASSERT_VALUES_EQUAL(NKikimrKqp::TCompileCacheQueryInfo::EKind_Name(row.GetKind()), "PLAN");
+        UNIT_ASSERT_VALUES_EQUAL(row.GetSizeBytes(), plan->PreparedQuery->ByteSize());
+    }
+
     // EXECUTE_PREPARED sends only the uid: a graph record is compiled under its uid and query, and
     // only for its own user.
     Y_UNIT_TEST_TWIN(SnapshotByUid, CompileCacheV2) {

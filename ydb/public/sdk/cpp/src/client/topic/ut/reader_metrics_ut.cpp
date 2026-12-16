@@ -1811,7 +1811,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
                 throw std::runtime_error("update failed before recording");
             }
         });
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         const auto a = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "a"}});
         const auto b = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "b"}});
         for (const char* path : {"/Root/a", "/Root/b", "/Root/c"}) {
@@ -1837,9 +1837,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(ThrownHistogramRegistrationIsNotRepeatedInTheSameCycle) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
-        auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
+        auto& node = AddNode(state, {EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
         auto thrown = NThreading::NewPromise();
         std::map<std::string, int> cycleRequests; // per histogram name
         registry->OnHistogram = [&](const std::string& name, const NMetrics::TLabels&, std::shared_ptr<NMetrics::IHistogram>)
@@ -1874,7 +1874,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             }
             return histogram;
         };
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
         const auto labels = UnitHistogramLabels("gzip");
         for (int i = 0; i < 8'000; ++i) { // each task hands over a processing pair, then a compression pair
@@ -1994,8 +1994,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             chunks.push_back(values);
             throw std::runtime_error("update failed before recording");
         });
-        TReaderState state(registry, std::chrono::hours(1));
-        auto& node = state.AddNode();
+        TReaderState state(registry, {}, std::chrono::hours(1));
+        auto& node = AddNode(state);
         node.MarkDirty();
         // A processing pair, then a compression pair; marked after the node, so the first cycle visits them first.
         RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 4'096);

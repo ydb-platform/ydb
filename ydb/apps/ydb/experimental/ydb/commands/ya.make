@@ -17,7 +17,6 @@ PEERDIR(
     library/cpp/digest/old_crc
     library/cpp/json
     library/cpp/threading/future
-    ydb/apps/ydb/commands
     ydb/library/workload/imdb
     ydb/public/api/protos
     ydb/public/lib/json_value

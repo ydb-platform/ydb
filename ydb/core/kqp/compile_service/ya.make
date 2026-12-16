@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    kqp_column_expression_validation.cpp
     kqp_compile_actor.cpp
     kqp_compile_service.cpp
     kqp_query_cache.cpp
@@ -21,8 +22,13 @@ PEERDIR(
     ydb/core/kqp/counters
     ydb/core/kqp/federated_query
     ydb/core/kqp/host
+    ydb/core/kqp/provider
+    ydb/core/kqp/provider/generated_columns
     ydb/core/kqp/tracing
+    ydb/core/mind
     ydb/core/path_aliasing
+    ydb/core/scheme
+    ydb/core/tx/scheme_cache
     ydb/core/ydb_convert
     ydb/library/actors/interconnect
     ydb/library/query_actor

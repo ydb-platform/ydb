@@ -99,6 +99,10 @@ struct TDirectoryEntry {
     TMaybe<NKikimrSysView::ESysViewType> SysViewType;
 };
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
 }   // anonymous namespace
 
 const TSchemeLimits TSchemeShard::DefaultLimits = {};
@@ -8398,6 +8402,77 @@ void TSchemeShard::FillSeqNo(NKikimrTxColumnShard::TSchemaTxBody& tx, TMessageSe
     tx.MutableSeqNo()->SetRound(seqNo.Round);
 }
 
+<<<<<<< HEAD
+=======
+// The owning index is the source of truth for posting-table settings and the
+// embedding column. Use the assigned table column id, including during creation.
+void FillHnswPostingTableDescription(
+    const TSchemeShard& ss, TPathId tableId, bool pendingIndex,
+    NKikimrSchemeOp::TTableDescription* tableDescr
+) {
+    const auto& path = ss.PathsById.at(tableId);
+    if (path->Name != NTableIndex::NKMeans::PostingTable) {
+        return;
+    }
+    const auto indexIt = ss.Indexes.find(path->ParentPathId);
+    if (indexIt == ss.Indexes.end()) {
+        return;
+    }
+    // This metadata is derived from the owning index. In particular, a copied
+    // posting table must not retain a graph identity from the source table.
+    tableDescr->ClearLocalHnswIndex();
+    tableDescr->ClearHnswInitialBuildId();
+    tableDescr->ClearHnswInitialBuildDeadlineUs();
+    const auto index = pendingIndex && indexIt->second->AlterData
+        ? indexIt->second->AlterData : indexIt->second;
+    if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw || index->IndexKeys.empty()) {
+        return;
+    }
+    const auto* hnsw = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
+        &index->SpecializedIndexDescription);
+    if (!hnsw) {
+        return;
+    }
+    const auto& table = ss.Tables.at(tableId);
+    for (const auto& [columnId, column] : table->Columns) {
+        if (column.Name != index->IndexKeys.back() || column.IsDropped()) {
+            continue;
+        }
+        auto* description = tableDescr->MutableLocalHnswIndex();
+        path->ParentPathId.ToProto(description->MutableIndexId());
+        description->SetSchemaVersion(index->AlterVersion);
+        *description->MutableHnswIndexDescription() = *hnsw;
+        description->MutableHnswIndexDescription()->SetEmbeddingColumnId(columnId);
+        break;
+    }
+
+    if (!tableDescr->HasLocalHnswIndex() || !AppData()->FeatureFlags.GetEnableHnswIndex()
+            || hnsw->GetSettings().settings().vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
+        return;
+    }
+    const auto& indexPath = ss.PathsById.at(path->ParentPathId);
+    for (const auto& [buildId, build] : ss.IndexBuilds) {
+        if (build->IndexType != NKikimrSchemeOp::EIndexTypeGlobalHnsw
+                || build->State != TIndexBuildInfo::EState::Applying
+                || !build->HnswWaitStartedAt || build->TablePathId != indexPath->ParentPathId) {
+            continue;
+        }
+        const bool replaced = build->SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+            && build->ApplyTxDone && build->IndexName == indexPath->Name;
+        if (build->GetBuildIndexName() != indexPath->Name && !replaced) {
+            continue;
+        }
+        const auto timeout = TDuration::Seconds(AppData()->SchemeShardConfig.GetHnswIndexBuildWaitTimeoutSeconds());
+        const auto deadline = build->HnswWaitStartedAt + timeout;
+        if (timeout && AppData()->TimeProvider->Now() < deadline) {
+            tableDescr->SetHnswInitialBuildId(ui64(buildId));
+            tableDescr->SetHnswInitialBuildDeadlineUs(deadline.MicroSeconds());
+        }
+        break;
+    }
+}
+
+>>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
 TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo) const {
     Y_VERIFY_S(Tables.contains(pathId), "Unknown table " << pathId);
     Y_VERIFY_S(PathsById.contains(pathId), "Unknown path " << pathId);
@@ -8516,33 +8591,6 @@ bool TSchemeShard::FillSplitPartitioning(TVector<TString>& rangeEnds, const TCon
     return true;
 }
 
-void TSchemeShard::ApplyPartitionConfigStoragePatch(
-        NKikimrSchemeOp::TPartitionConfig& config,
-        const NKikimrSchemeOp::TPartitionConfig& patch) const
-{
-    THashMap<ui32, ui32> familyRooms;
-    for (const auto& family : patch.GetColumnFamilies()) {
-        familyRooms[family.GetId()] = family.GetRoom();
-    }
-
-    // Patch column families
-    for (size_t i = 0; i < config.ColumnFamiliesSize(); ++i) {
-        auto& family = *config.MutableColumnFamilies(i);
-        auto it = familyRooms.find(family.GetId());
-        if (it != familyRooms.end()) {
-            family.SetRoom(it->second);
-        } else {
-            family.ClearRoom();
-        }
-    }
-
-    // Copy storage rooms as is
-    config.ClearStorageRooms();
-    if (patch.StorageRoomsSize()) {
-        config.MutableStorageRooms()->CopyFrom(patch.GetStorageRooms());
-    }
-}
-
 std::optional<TTempDirInfo> TSchemeShard::ResolveTempDirInfo(const TPathId& pathId) {
     auto path = TPath::Init(pathId, this);
     if (!path) {
@@ -8565,6 +8613,7 @@ std::optional<TTempDirInfo> TSchemeShard::ResolveTempDirInfo(const TPathId& path
 }
 
 // Fills CreateTable transaction for datashard with the specified range
+<<<<<<< HEAD
 void TSchemeShard::FillTableDescriptionForShardIdx(
         TPathId tableId, TShardIdx shardIdx, NKikimrSchemeOp::TTableDescription* tableDescr,
         TString rangeBegin, TString rangeEnd,
@@ -8618,6 +8667,12 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
         return;
     }
 
+=======
+void TSchemeShard::FillChildrenDescriptionTemplate(
+    TPathId tableId, const TPathElement::TPtr& pinfo, bool newTable,
+    NKikimrSchemeOp::TTableDescription* children
+) {
+>>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
     // Fill indexes & cdc streams (if any)
     for (const auto& child : pinfo->GetChildren()) {
         const auto& childName = child.first;
@@ -8635,7 +8690,7 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
                 Y_ABORT_UNLESS(Indexes.contains(childPathId));
                 auto info = Indexes.at(childPathId);
                 DescribeTableIndex(childPathId, childName, newTable ? info->AlterData : info, false, false,
-                    *tableDescr->MutableTableIndexes()->Add()
+                    *children->MutableTableIndexes()->Add()
                 );
                 break;
             }
@@ -8648,7 +8703,7 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
                     << ": pathId# " << childPathId
                     << ", name# " << childName);
                 auto info = CdcStreams.at(childPathId);
-                DescribeCdcStream(childPathId, childName, info, *tableDescr->MutableCdcStreams()->Add());
+                DescribeCdcStream(childPathId, childName, info, *children->MutableCdcStreams()->Add());
                 break;
             }
 
@@ -8657,7 +8712,7 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
                     << ": path#d# " << childPathId
                     << ", name# " << childName);
                 auto info = Sequences.at(childPathId);
-                DescribeSequence(childPathId, childName, info, *tableDescr->MutableSequences()->Add());
+                DescribeSequence(childPathId, childName, info, *children->MutableSequences()->Add());
                 break;
             }
 
@@ -8674,6 +8729,49 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
                     << ", childType# " << static_cast<ui32>(childPath->PathType));
         }
     }
+}
+
+void TSchemeShard::FillTableDescriptionForShardIdx(
+    TPathId tableId, TShardIdx shardIdx, NKikimrSchemeOp::TTableDescription* tableDescr,
+    TString rangeBegin, TString rangeEnd,
+    bool rangeBeginInclusive, bool rangeEndInclusive, bool newTable
+) {
+    Y_VERIFY_S(Tables.contains(tableId), "Unknown table id " << tableId);
+    const TTableInfo::TPtr tinfo = Tables.at(tableId);
+    TPathElement::TPtr pinfo = *PathsById.FindPtr(tableId);
+
+    // Destination-specific enrichments, computed against the live context and
+    // shipped to the shared fill pipeline as plain data.
+    NKikimrSchemeOp::TTableDescription descriptionPatch;
+    FillHnswPostingTableDescription(*this, tableId, newTable, &descriptionPatch);
+
+    NKikimrSchemeOp::TTableDescription childrenTemplate;
+    if (!AppData()->DisableRichTableDescriptionForTest) {
+        FillChildrenDescriptionTemplate(tableId, pinfo, newTable, &childrenTemplate);
+    }
+
+    // The path is needed only to prime a cold description cache.
+    TString path;
+    if (!tinfo->TableDescription.HasPath()) {
+        path = PathToString(pinfo);
+    }
+
+    NSchemeShard::FillTableDescriptionForShardIdx(
+        {
+            .TableInfo = *tinfo,
+            .ShardIdx = shardIdx,
+            .RangeBegin = std::move(rangeBegin),
+            .RangeEnd = std::move(rangeEnd),
+            .RangeBeginInclusive = rangeBeginInclusive,
+            .RangeEndInclusive = rangeEndInclusive,
+            .DescriptionPatch = &descriptionPatch,
+            .ChildrenTemplate = &childrenTemplate,
+            .Path = std::move(path),
+            .Name = pinfo->Name,
+            .PathId = tableId,
+        },
+        tableDescr
+    );
 }
 
 // Fills CreateTable transaction that is sent to datashards
@@ -8898,20 +8996,24 @@ void TSchemeShard::OnShardRemoved(const TShardIdx& shardIdx) {
     RemoveShardMetrics(shardIdx);
 }
 
-void TSchemeShard::FillAsyncIndexInfo(const TPathId& tableId, NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
+bool TSchemeShard::IsAsyncIndexImplTable(const TPathId& tableId) {
     Y_ABORT_UNLESS(PathsById.contains(tableId));
 
     auto parent = TPath::Init(tableId, this).Parent();
     Y_ABORT_UNLESS(parent.IsResolved());
 
     if (!parent.Base()->IsTableIndex()) {
-        return;
+        return false;
     }
 
     Y_ABORT_UNLESS(Indexes.contains(parent.Base()->PathId));
     auto index = Indexes.at(parent.Base()->PathId);
 
-    if (index->Type == TTableIndexInfo::EType::EIndexTypeGlobalAsync) {
+    return index->Type == TTableIndexInfo::EType::EIndexTypeGlobalAsync;
+}
+
+void TSchemeShard::FillAsyncIndexInfo(const TPathId& tableId, NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
+    if (IsAsyncIndexImplTable(tableId)) {
         tx.MutableAsyncIndexInfo();
     }
 }

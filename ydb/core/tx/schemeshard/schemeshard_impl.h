@@ -1,6 +1,12 @@
 #pragma once
 
 #include "dedicated_pipe_pool.h"
+<<<<<<< HEAD
+=======
+#include "schemeshard_table_description.h"
+
+#include <ydb/core/persqueue/public/constants.h>
+>>>>>>> 13494e92681 (schemeshard, datashard: optimize copy-table proposal building (#55723))
 #include "olap/manager/manager.h"
 #include "operation_queue_timer.h"
 #include "schemeshard.h"
@@ -103,6 +109,14 @@ struct TIncrementalRestoreState;
 struct TIndexBuildInfo;
 struct TSetColumnConstraintOperationInfo;
 struct TIndexBuildShardStatus;
+
+// Dst-specific description enrichment for posting tables of KMeans/HNSW
+// indexes: clears the build-transient fields and derives `LocalHnswIndex`
+// from the owning (destination) index. No-op for other tables.
+void FillHnswPostingTableDescription(
+    const TSchemeShard& ss, TPathId tableId, bool pendingIndex,
+    NKikimrSchemeOp::TTableDescription* tableDescr
+);
 
 class TSchemeShard
     : public TActor<TSchemeShard>
@@ -1405,14 +1419,17 @@ public:
     void PublishToSchemeBoard(THashMap<TTxId, TDeque<TPathId>>&& paths, const TActorContext& ctx);
     void PublishToSchemeBoard(TTxId txId, TDeque<TPathId>&& paths, const TActorContext& ctx);
 
-    void ApplyPartitionConfigStoragePatch(
-        NKikimrSchemeOp::TPartitionConfig& config,
-        const NKikimrSchemeOp::TPartitionConfig& patch) const;
     void FillTableDescriptionForShardIdx(
         TPathId tableId, TShardIdx shardIdx, NKikimrSchemeOp::TTableDescription* tableDescr,
         TString rangeBegin, TString rangeEnd,
         bool rangeBeginInclusive, bool rangeEndInclusive,
         bool newTable = false);
+    // Pre-resolves the rich child descriptions (indexes/cdc streams/sequences)
+    // into a template for FillTableDescriptionForShardIdx.
+    void FillChildrenDescriptionTemplate(
+        TPathId tableId, const TPathElement::TPtr& pinfo, bool newTable,
+        NKikimrSchemeOp::TTableDescription* children
+    );
     void FillTableDescription(TPathId tableId, ui32 partitionIdx, ui64 schemaVersion, NKikimrSchemeOp::TTableDescription* tableDescr);
     static bool FillUniformPartitioning(TVector<TString>& rangeEnds, ui32 keySize, NScheme::TTypeInfo firstKeyColType,
                                         ui32 partitionCount, const NScheme::TTypeRegistry* typeRegistry, TString& errStr);
@@ -1426,6 +1443,7 @@ public:
     static void FillSeqNo(NKikimrTxDataShard::TFlatSchemeTransaction &tx, TMessageSeqNo seqNo);
     static void FillSeqNo(NKikimrTxColumnShard::TSchemaTxBody &tx, TMessageSeqNo seqNo);
 
+    bool IsAsyncIndexImplTable(const TPathId& tableId);
     void FillAsyncIndexInfo(const TPathId& tableId, NKikimrTxDataShard::TFlatSchemeTransaction& tx);
 
     void DescribeTable(const TTableInfo& tableInfo, const NScheme::TTypeRegistry* typeRegistry,

@@ -532,11 +532,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     }
 
     TSharedPageRef MakePageRef(TPage* page) const {
-        if (page->Type == EPage::Globs) {
-            auto body = page->Pin();
-            page->UnPin();
-            return MakeGlobsPageRef(std::move(body));
-        }
         return TSharedPageRef::MakeUsed(page, SharedCachePages->GCList, page->Type);
     }
 

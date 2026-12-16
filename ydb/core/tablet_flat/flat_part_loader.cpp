@@ -709,6 +709,7 @@ TIntrusiveConstPtr<NPage::TExtBlobs> TLoader::TLoaderEnv::TryGetBlobs(
             BlobsRequest = std::move(candidate);
         } else {
             Blobs = std::move(candidate);
+            GlobsPageRef.Drop();
         }
     }
     return Blobs;
@@ -743,6 +744,7 @@ void TLoader::TLoaderEnv::Save(NActors::IEventBase& event)
         Y_ENSURE(canonical && canonical->Label() == BlobsRequest->Label());
         Blobs.Reset(const_cast<NPage::TExtBlobs*>(canonical));
         BlobsRequest.Reset();
+        GlobsPageRef.Drop();
         return;
     }
     for (auto& page : result.Pages) {

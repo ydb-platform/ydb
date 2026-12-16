@@ -1584,6 +1584,57 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), 192);
     }
 
+    Y_UNIT_TEST(Metadata_GlobsReplyKeepsOversizedPage) {
+        NTable::NPage::TExtBlobsWriter writer;
+        for (ui32 i = 0; i < 128; ++i) {
+            writer.Put(TGlobId(TLogoBlobID(1, 1, i + 1, 1, 100, 1), 1));
+        }
+        auto raw = writer.Make();
+        const ui64 bodyBytes = raw.size();
+        const ui64 pageBytes = sizeof(TPage) + bodyBytes;
+        UNIT_ASSERT_GT(pageBytes, DefaultMemoryLimit);
+
+        TRecord record(0);
+        record.Push(TLogoBlobID(1, 1, 1, 1, bodyBytes, 0));
+        record.Push(ui32(EPage::Globs), raw.Slice());
+        auto rawSource = record.Finish();
+        const TLargeGlobId id(0, TLogoBlobID(1, 1, 10, 1, rawSource.size(), 0), rawSource.size());
+        const auto source =
+            MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(rawSource));
+        const auto location = source->GetLocation(0);
+
+        TSharedPageCacheMock sharedCache;
+        const auto firstReader = sharedCache.Runtime.AllocateEdgeActor();
+        const auto secondReader = sharedCache.Runtime.AllocateEdgeActor();
+        const auto& counters = *sharedCache.Counters;
+        sharedCache.Send(firstReader, new TEvRequest(EPriority::Fast, source, { location }));
+        sharedCache.CheckFetches({ TFetch{ bodyBytes, source, { location } } });
+        const auto fetchActors = sharedCache.TakeFetchActors(source, { location });
+        UNIT_ASSERT_VALUES_EQUAL(fetchActors.size(), 1);
+        auto result = MakeHolder<NBlockIO::TEvData>(NKikimrProto::OK, source, bodyBytes);
+        result->Pages.emplace_back(location.Offset, std::move(raw));
+        sharedCache.Send(fetchActors.begin()->first, result.Release(), NO_QUEUE_COOKIE);
+        const auto first = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(firstReader);
+        UNIT_ASSERT_VALUES_EQUAL(first->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(first->Get()->Pages.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PassiveBytes->Val(), pageBytes);
+        UNIT_ASSERT_VALUES_EQUAL(
+            counters.UsedBytes->Val(), pageBytes + source->GetMetadataMemoryUsage());
+
+        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, source, { location }));
+        sharedCache.CheckFetches({});
+        const auto second = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(secondReader);
+        UNIT_ASSERT_VALUES_EQUAL(second->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(second->Get()->Pages.size(), 1);
+        const TPinnedPageRef firstBody(first->Get()->Pages.front().Page);
+        const TPinnedPageRef secondBody(second->Get()->Pages.front().Page);
+        UNIT_ASSERT(firstBody.GetData().data() == secondBody.GetData().data());
+        UNIT_ASSERT_VALUES_EQUAL(counters.CacheMissPages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PassiveBytes->Val(), pageBytes);
+    }
+
     Y_UNIT_TEST_TWIN(Metadata_GlobsPromotionAndIndependentExpiry, PromoteDuringFetch) {
         using TExtBlobs = NTable::NPage::TExtBlobs;
 

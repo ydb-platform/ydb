@@ -249,6 +249,7 @@ namespace NTable {
 
             void CancelMetadata() noexcept override {
                 MetadataState = EMetadataState::Cancelled;
+                GlobsPageRef.Drop();
             }
 
             const NTabletFlatExecutor::IPageCacheProtocol& Protocol() const noexcept override {
@@ -337,9 +338,7 @@ namespace NTable {
                     if (auto cachedPage = Collections()[slot]->FindPage(location.Offset); cachedPage) {
                         if (auto sharedPageRef = cachedPage->SharedBody; sharedPageRef && sharedPageRef.Use()) {
                             if (location.Type == EPage::Globs) {
-                                savedPages.emplace(
-                                    location.Offset,
-                                    NSharedCache::TPinnedPageRef(sharedPageRef).GetData());
+                                SaveGlobsPage(slot, location.Offset, std::move(sharedPageRef));
                             } else {
                                 // Save page in case it's evicted on the next iteration
                                 AddSavedPage(slot, location.Offset, std::move(sharedPageRef));
@@ -371,8 +370,7 @@ namespace NTable {
                 needPages.erase(it);
 
                 if (pageType == EPage::Globs) {
-                    SavedPages[FetchSlot][loaded.Offset] =
-                        NSharedCache::TPinnedPageRef(loaded.Page).GetData();
+                    SaveGlobsPage(FetchSlot, loaded.Offset, std::move(loaded.Page));
                     return;
                 }
                 bool sticky = ShouldKeepSticky(pageType);
@@ -395,6 +393,11 @@ namespace NTable {
                 SavedPagesRefs.emplace_back(std::move(page));
             }
 
+            void SaveGlobsPage(ui32 slot, TPageOffset offset, NSharedCache::TSharedPageRef page) {
+                SavedPages[slot][offset] = NSharedCache::TPinnedPageRef(page).GetData();
+                GlobsPageRef = std::move(page);
+            }
+
             EMetadataState MetadataState = EMetadataState::Idle;
             size_t MetadataRemaining = 0;
             TVector<TIntrusivePtr<TPageCollection>> PageCollections;
@@ -406,6 +409,7 @@ namespace NTable {
             TIntrusiveConstPtr<NPageCollection::IPageCollection> MetadataRequest;
             TIntrusiveConstPtr<NPage::TExtBlobs> Blobs;
             TIntrusiveConstPtr<NPage::TExtBlobs> BlobsRequest;
+            NSharedCache::TSharedPageRef GlobsPageRef;
         };
 
         struct TRunOptions {

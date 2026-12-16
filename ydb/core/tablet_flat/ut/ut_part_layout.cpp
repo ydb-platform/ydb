@@ -1014,10 +1014,14 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
             loader.Save(reply);
         }
         TIntrusiveConstPtr<NPage::TExtBlobs> canonicalBlobs;
+        TIntrusivePtr<NSharedCache::TSharedPageHandle> globsHandle;
         while (auto fetch = loader.Run({})) {
             NSharedCache::TEvResult reply(fetch.PageCollection, NKikimrProto::OK, 0);
             if (fetch.MetaOnly) {
                 UNIT_ASSERT(!canonicalBlobs);
+                UNIT_ASSERT(globsHandle);
+                UNIT_ASSERT_VALUES_EQUAL(globsHandle->UseCount(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(globsHandle->PinCount(), 0);
                 const auto* candidate =
                     dynamic_cast<const NPage::TExtBlobs*>(fetch.PageCollection.Get());
                 UNIT_ASSERT(candidate);
@@ -1027,12 +1031,21 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
             } else {
                 const auto& bodies = pages.at(fetch.PageCollection->Label());
                 for (const auto& location : fetch.Pages) {
-                    reply.Pages.emplace_back(
-                        location.Offset, location.Size,
-                        NSharedCache::TSharedPageRef::MakePrivate(bodies.at(location.Offset)));
+                    const auto& body = bodies.at(location.Offset);
+                    auto page = NSharedCache::TSharedPageRef::MakePrivate(body);
+                    if (location.Type == NPage::EPage::Globs) {
+                        UNIT_ASSERT(!globsHandle);
+                        globsHandle = page.GetHandle();
+                        // Drop the wrapper's initial use to isolate reply and loader ownership
+                        globsHandle->UnUse();
+                    }
+                    reply.Pages.emplace_back(location.Offset, location.Size, std::move(page));
                 }
             }
             loader.Save(reply);
+            if (fetch.MetaOnly) {
+                UNIT_ASSERT_VALUES_EQUAL(globsHandle->UseCount(), 0);
+            }
         }
         for (ui32 slot : xrange(written.size())) {
             UNIT_ASSERT(loaderEnv->GetCollection(slot) == written[slot].PageCollection);

@@ -290,9 +290,13 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
         auto convertProps = ERuleProperties::RequireParents | ERuleProperties::RequireStatistics
             | ERuleProperties::RequireLiveness | ERuleProperties::RequireTypes;
         ComputeRequiredProps(root, convertProps, rboCtx, "Physical plan generaion");
+        const bool enableScalarHashJoinFallback = rboCtx.KqpCtx.Config->GetUseScalarHashJoinFallback();
         TUnorderedIUs live;
         for (const auto& item : root) {
             live.UnionWith(GetLiveOut(item.Current));
+            if (item.Current->Kind == EOperator::Join) {
+                ResolveHashJoinImplementation(CastOperator<TOpJoin>(*item.Current), enableScalarHashJoinFallback, ctx);
+            }
         }
         root.PlanProps.InfoUnitRegistry.FinalizeDisplayNames(live);
         if (needToLog) {

@@ -84,6 +84,13 @@ struct TOperatorAnalysisProps {
     std::optional<TUnorderedIUs> LiveOut;
 };
 
+enum class EHashJoinImplementation {
+    // Ordered by preference so a plan can take the least capable input's implementation.
+    None,
+    Scalar,
+    Block,
+};
+
 /**
  * Per-operator physical plan properties
  * TODO: Make this more generic and extendable
@@ -126,9 +133,8 @@ struct TPhysicalOpProps {
     std::optional<TRBOMetadata> Metadata;
     std::optional<TRBOStatistics> Statistics;
     std::optional<NKikimr::NKqp::EJoinAlgoType> JoinAlgo;
-    // Resolved physical implementation for a join. std::nullopt means that
-    // physical join selection has not run yet.
-    std::optional<bool> UseBlockHashJoin;
+    // Stage assignment nominates a core. Live input types determine the final choice.
+    std::optional<EHashJoinImplementation> HashJoinImplementation;
     std::optional<double> Cost;
 
     // CBO decision for this join's input edges.
@@ -152,7 +158,7 @@ private:
         Metadata = other.Metadata;
         Statistics = other.Statistics;
         JoinAlgo = other.JoinAlgo;
-        UseBlockHashJoin = other.UseBlockHashJoin;
+        HashJoinImplementation = other.HashJoinImplementation;
         Cost = other.Cost;
         LeftShuffleBy = other.LeftShuffleBy;
         RightShuffleBy = other.RightShuffleBy;

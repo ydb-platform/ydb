@@ -32,7 +32,7 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
     if (join.IsMarkJoin()) {
         // Only the block hash join has a mark, and the decorrelation builds a mark join only when it is enabled.
         Y_ENSURE(config.GetUseBlockHashJoin() && config.GetEnableBlockHashJoinMark(), "Mark joins are disabled");
-        props.UseBlockHashJoin = true;
+        props.HashJoinImplementation = EHashJoinImplementation::Block;
         // The mark of a row depends on every right row with its join keys, so a shuffle uses the join keys and
         // never the mark keys. Without join keys the right side is broadcast.
         const bool broadcast = join.JoinKeys.Items().empty() || props.JoinAlgo == EJoinAlgoType::MapJoin;
@@ -42,17 +42,19 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
 
     const auto joinKind = GetValidJoinKind(join.JoinKind);
     if (joinKind == "Cross") {
-        props.UseBlockHashJoin = config.GetUseBlockHashJoin() && config.GetUseBlockHashJoinForCross();
-        if (props.UseBlockHashJoin) {
+        const bool useBlockHashJoin = config.GetUseBlockHashJoin() && config.GetUseBlockHashJoinForCross();
+        props.HashJoinImplementation = useBlockHashJoin ? EHashJoinImplementation::Block : EHashJoinImplementation::None;
+        if (useBlockHashJoin) {
             props.JoinAlgo = EJoinAlgoType::GraceJoin;
         }
         return;
     }
 
     const auto joinAlgo = *props.JoinAlgo;
-    props.UseBlockHashJoin = config.GetUseBlockHashJoin()
+    const bool useBlockHashJoin = config.GetUseBlockHashJoin()
         && (joinAlgo == EJoinAlgoType::GraceJoin || joinAlgo == EJoinAlgoType::ReverseBlockJoin || joinAlgo == EJoinAlgoType::MapJoin)
         && (joinKind == "Inner" || joinKind == "Left" || joinKind == "LeftSemi" || joinKind == "LeftOnly");
+    props.HashJoinImplementation = useBlockHashJoin ? EHashJoinImplementation::Block : EHashJoinImplementation::None;
 }
 
 // A shared Read feeds a consumer stage through a UnionAll connection, any other

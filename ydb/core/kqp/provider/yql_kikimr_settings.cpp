@@ -119,6 +119,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, EnableBlockHashJoinEqualNulls);
     REGISTER_SETTING(*this, EnableBlockHashJoinMark);
     REGISTER_SETTING(*this, UseScalarHashJoin);
+    REGISTER_SETTING(*this, UseScalarHashJoinFallback);
     REGISTER_SETTING(*this, UseScalarHashJoinForMap);
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
     REGISTER_SETTING(*this, EnableOrderPreservingLookupJoin);
@@ -435,6 +436,10 @@ bool TKikimrConfiguration::GetEnableBlockHashJoinMark() const {
 
 bool TKikimrConfiguration::GetUseScalarHashJoin() const {
     return UseScalarHashJoin.Get().GetOrElse(TTableServiceConfig::GetUseScalarHashJoin());
+}
+
+bool TKikimrConfiguration::GetUseScalarHashJoinFallback() const {
+    return UseScalarHashJoinFallback.Get().GetOrElse(TTableServiceConfig::GetUseScalarHashJoinFallback());
 }
 
 bool TKikimrConfiguration::GetUseScalarHashJoinForMap() const {

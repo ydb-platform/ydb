@@ -101,6 +101,12 @@ struct TControllerSchema: NIceDb::Schema {
         };
         struct IndexBuild: Column<20, NScheme::NTypeIds::String> {};
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
+<<<<<<< HEAD
+=======
+        // Set while a schema-sync round has to decide on this worker error.
+        struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+        struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
+>>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -124,7 +130,13 @@ struct TControllerSchema: NIceDb::Schema {
             PendingDstPathOwnerId,
             PendingDstPathLocalId,
             IndexBuild,
+<<<<<<< HEAD
             SrcIsImpl
+=======
+            SrcIsImpl,
+            HeldError,
+            NotReplicatedIndexes
+>>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
         >;
     };
 

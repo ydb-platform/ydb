@@ -82,6 +82,9 @@ public:
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
 
+    const TVector<TString>& GetNotReplicatedIndexes() const override;
+    void SetNotReplicatedIndexes(const TVector<TString>& value) override;
+
     void AddWorker(ui64 id) override;
     void RemoveWorker(ui64 id) override;
     TVector<ui64> GetWorkers() const override;
@@ -109,6 +112,7 @@ private:
     EStreamState StreamState = EStreamState::Ready;
     std::optional<bool> StreamSchemaChanges;
     TString Issue;
+    TVector<TString> NotReplicatedIndexes;
     bool IndexBuild = false;
 
     TActorId DstCreator;

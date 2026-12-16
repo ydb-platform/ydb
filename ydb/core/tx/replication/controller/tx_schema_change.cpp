@@ -8,6 +8,13 @@
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
+<<<<<<< HEAD
+=======
+#include <contrib/libs/zstd/include/zstd.h>
+
+#include <util/string/join.h>
+
+>>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -1128,7 +1135,8 @@ public:
         return TXTYPE_SCHEMA_CHANGE_REPORT;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         auto it = Self->SchemaBarriers.find(key);
         if (it == Self->SchemaBarriers.end()) {
@@ -1200,6 +1208,7 @@ public:
         if (replication && it->second.Schema.HasIndexes()) {
             auto* base = replication->FindTarget(key.second);
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {
+                Self->SaveNotReplicatedIndexes(db, key.first, *base, Event->Get()->NotReplicatedIndexes, ctx);
                 for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
                     if (index.GetType() != "GlobalSync") {
                         continue;
@@ -1294,6 +1303,25 @@ public:
 
 void TController::RunTxSchemaChangeDstAlterResult(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxSchemaChangeDstAlterResult(this, ev), ctx);
+}
+
+void TController::SaveNotReplicatedIndexes(NIceDb::TNiceDb& db, ui64 rid, TReplication::ITarget& target,
+        const TVector<TString>& indexes, const TActorContext& ctx)
+{
+    if (target.GetNotReplicatedIndexes() == indexes) {
+        return;
+    }
+
+    target.SetNotReplicatedIndexes(indexes);
+    db.Table<Schema::Targets>().Key(rid, target.GetId()).Update(
+        NIceDb::TUpdate<Schema::Targets::NotReplicatedIndexes>(JoinSeq("/", indexes)));
+    if (!indexes.empty()) {
+        YDB_LOG_WARN_CTX(ctx, "Source indexes are not replicated",
+            {"rid", rid},
+            {"tid", target.GetId()},
+            {"srcPath", target.GetSrcPath()},
+            {"indexes", JoinSeq(",", indexes)});
+    }
 }
 
 } // NKikimr::NReplication::NController

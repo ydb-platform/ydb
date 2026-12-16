@@ -12717,6 +12717,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             persistentBufferChunks, persistentBufferUniqueId, chunkData);
         const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("RegisteredTablets", false)->Val(), 2);
+        SendToDDisk(ctx, disk2.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, false));
+        auto info = WaitFromDDisk<NDDisk::TEvPersistentBufferInfo>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->AllocatedChunks, persistentBufferChunks.size());
+        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("AllocatedChunks", false)->Val(),
+            persistentBufferChunks.size());
         readRestored(disk2, creds2, 1, firstPayload);
     }
 
@@ -15968,6 +15973,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         constexpr ui32 SectorsPerChunk = TTestContext::ChunkSize / BlockSize;
         UNIT_ASSERT_VALUES_EQUAL(GetPBFreeSectors(ctx, disk),
             freeSectorsBeforeErase + 129 - SectorsPerChunk);
+        UNIT_ASSERT_VALUES_EQUAL(GetPBAllocatedChunks(ctx, disk), PersistentBufferInitChunks);
+        UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk)->GetCounter("AllocatedChunks", false)->Val(),
+            PersistentBufferInitChunks);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

@@ -140,12 +140,6 @@ namespace NKikimr::NBlobDepot {
         if (TActivationContext::Monotonic() >= read.Deadline) {
             return; // The watchdog will complete the query with TIMEOUT.
         }
-        if (Mode != EMode::Connected || !S3BackendSettings || !S3WrapperId || read.ConnectionInstance != ConnectionInstance) {
-            ++*S3GetsError;
-            auto request = ExtractRequest(read.RequestId, OtherRequestInFlight);
-            request.value().Context->Obtain<TS3Read>().Complete(NKikimrProto::ERROR, {}, "S3 route changed before read");
-            return;
-        }
         ++S3GetsInFlight;
         *S3GetsInFlightCounter = S3GetsInFlight;
 
@@ -161,7 +155,8 @@ namespace NKikimr::NBlobDepot {
             {"currentMaxS3GetsInFlight", CurrentMaxS3GetsInFlight});
 
         read.ReplyActorId = RegisterWithSameMailbox(new TS3ReplyActor(SelfId(), read.RequestId, ES3Operation::Read));
-        if (!S3BackendSettings || !S3WrapperId) {
+        if (Mode != EMode::Connected || !S3BackendSettings || !S3WrapperId || read.ConnectionInstance != ConnectionInstance) {
+            // Let the caller finish issuing all reads before a failure can end the query.
             Send(read.ReplyActorId, new TEvents::TEvUndelivered(NWrappers::TEvExternalStorage::TEvGetObjectRequest::EventType,
                 TEvents::TEvUndelivered::ReasonActorUnknown));
             return;
@@ -172,7 +167,8 @@ namespace NKikimr::NBlobDepot {
             .WithRange(TStringBuilder() << "bytes=" << read.Offset << '-' << ui64(read.Offset) + read.Len - 1);
         request.SetContinueRequestHandler([active = read.weak_from_this()](const auto*) { return !active.expired(); });
         TActivationContext::Send(new IEventHandle(S3WrapperId, read.ReplyActorId,
-            new NWrappers::TEvExternalStorage::TEvGetObjectRequest(request, std::make_shared<TS3GetContext>(read.Deadline)),
+            new NWrappers::TEvExternalStorage::TEvGetObjectRequest(request,
+                std::make_shared<TS3GetContext>(read.Deadline, TS3GetContext::ESource::Agent)),
             IEventHandle::FlagTrackDelivery));
     }
 
@@ -204,7 +200,7 @@ namespace NKikimr::NBlobDepot {
         NKikimrProto::EReplyStatus status = NKikimrProto::ERROR;
         TString reason;
         if (!msg) {
-            reason = "wrapper actor terminated";
+            reason = result.Sender == SelfId() ? "S3 route changed before read" : "wrapper actor terminated";
         } else if (msg->IsSuccess()) {
             reason = TStringBuilder() << "S3 read returned " << msg->Body.size() << " bytes instead of " << read->Len;
         } else {

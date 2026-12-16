@@ -853,8 +853,8 @@ namespace NKikimr {
                 } merger{this};
 
                 TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator blobIter(iter.Get().SstPtr.Get());
-                for (blobIter.SeekToFirst(); blobIter.Valid(); blobIter.Next()) {
-                    blobIter.PutToMerger(&merger);
+                for (blobIter.SeekToFirst(); blobIter.Valid();) {
+                    blobIter.PutToMergerAndAdvance(&merger);
                 }
             }
         }

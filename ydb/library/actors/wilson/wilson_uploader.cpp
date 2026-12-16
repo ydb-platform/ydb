@@ -446,7 +446,7 @@ namespace NWilson {
                         str << "Current batch queue size: " << BatchQueue.size();
                     }
                     PARA() {
-                        str << "Sent spans: " << SentBytesCounter->Val();
+                        str << "Sent spans: " << SentSpansCounter->Val();
                     }
                     PARA() {
                         str << "Dropped spans: " << DroppedSpansCounter->Val();

@@ -272,7 +272,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         const auto start = test.Env.Runtime->GetClock();
         constexpr ui64 cookie = 42;
         test.Env.Runtime->Send(new IEventHandle(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
-        WaitUntil(test.Env, [&] { return test.HeldResults.size() == 2; }, "pile replies",
+        WaitUntil(test.Env, [&] { return !test.HeldResults.empty(); }, "first pile reply",
             TDuration::MilliSeconds(10), 100);
 
         // Eject the group while the original bridge still holds the read. Its retry goes to the public group service.
@@ -720,7 +720,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         test.Env.Sim(TDuration::MilliSeconds(1500)); // the read waits for the cluster state of its group state
         test.HoldResults = true;
         test.MakeRoutingAvailable();
-        WaitUntil(test.Env, [&] { return test.HeldResults.size() == 2; }, "dispatched read",
+        WaitUntil(test.Env, [&] { return !test.HeldResults.empty(); }, "dispatched read",
             TDuration::MilliSeconds(10), 100);
 
         // the group state made for the cluster state newer than the one disconnecting the pile makes the restarted read

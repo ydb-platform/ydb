@@ -233,7 +233,16 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(AllPointPrefixes);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
-        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        // FIXME: Remove these zero-statistics overrides once missing table statistics are handled properly.
+        NKikimrKqp::TKqpSetting statistics;
+        statistics.SetName("OptOverrideStatistics");
+        statistics.SetValue(R"({
+            "/Root/t1": {"n_rows": 0, "byte_size": 0},
+            "/Root/t2/idx_c_b/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/t3/idx_c/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/t4/idx_c_d/indexImplTable": {"n_rows": 0, "byte_size": 0}
+        })");
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false).SetKqpSettings({statistics}));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -1276,7 +1285,18 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
-        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        // FIXME: Remove these zero-statistics overrides once missing table statistics are handled properly.
+        NKikimrKqp::TKqpSetting statistics;
+        statistics.SetName("OptOverrideStatistics");
+        statistics.SetValue(R"({
+            "/Root/Table": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table/Index1_12/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table/Index1_212/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table2": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table2/Index2_21/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table2/Index2_212/indexImplTable": {"n_rows": 0, "byte_size": 0}
+        })");
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false).SetKqpSettings({statistics}));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

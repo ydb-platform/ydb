@@ -467,6 +467,20 @@
             "uri": "https://{canondata_backend}/1871002/ca56f1bd9a2cc1daa18e63133158c480accb5db7/resource.tar.gz#test.test_datetime-date_arithmetic-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[dynamic_library-computed_content-default.txt-Debug]": [
+        {
+            "checksum": "a6bb0cb368186cd21e93cea6e7fb7b1e",
+            "size": 333,
+            "uri": "https://{canondata_backend}/1031349/50ed81d09ed7448503102f3397751de651093d37/resource.tar.gz#test.test_dynamic_library-computed_content-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[dynamic_library-computed_content-default.txt-Results]": [
+        {
+            "checksum": "c82aa8993a66382b240ad0ce4a33c3d1",
+            "size": 696,
+            "uri": "https://{canondata_backend}/1031349/50ed81d09ed7448503102f3397751de651093d37/resource.tar.gz#test.test_dynamic_library-computed_content-default.txt-Results_/results.txt"
+        }
+    ],
     "test.test[expr-as_set-default.txt-Debug]": [
         {
             "checksum": "89aac424ce7f11f190a378ddd6588844",

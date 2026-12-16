@@ -119,13 +119,9 @@ public:
         // Read from any confirmed PBuffer.
         PBufferFlushing,
 
-        // Data flushed to DDisk.
+        // Data flushed to DDisk. Erase progress is in the erase masks.
         // Read from DDisk.
         PBufferFlushed,
-
-        // The data is now being erasing from the PBuffers.
-        // Read from DDisk.
-        PBufferErasing,
 
         // Erased from the PBuffers or covered by the restore barrier.
         // Read from DDisk.
@@ -149,7 +145,10 @@ public:
 
     // Transitions a pending write (see the byteCount-only constructor) to the
     // written state once a quorum of PBuffers confirmed it.
-    void OnWritten(THostMask writeRequested, THostMask writeConfirmed);
+    void OnWritten(TWriteHostsState hosts);
+
+    // Records the answers that came after the client reply.
+    void OnBelatedWrite(TWriteHostsState hosts);
 
     [[nodiscard]] EState GetState() const;
 
@@ -171,8 +170,7 @@ public:
     void RequestErase(THostIndex host);
     void ConfirmErase(THostIndex host);
     void EraseFailed(THostIndex host);
-    // Enabled hosts where a write was requested but erase is not yet
-    // requested/confirmed.
+    // Enabled hosts with all writes answered and no erase in flight or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
     [[nodiscard]] bool IsDataOnlyInPBuffers() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
@@ -211,11 +209,13 @@ private:
     void MaybeAdvanceToFlushed();
     void MaybeAdvanceToErased();
     void MaybeQueryErase();
+    // Copies are not needed and not all erased yet. Checks only the state.
+    [[nodiscard]] bool IsErasePhase() const;
     [[nodiscard]] bool AllPBuffersErased() const;
 
     [[nodiscard]] TPBufferKey GetPBufferKey() const;
 
-    // EState has 7 values, so 3 bits are enough to store it. The rest of the
+    // EState has 6 values, so 3 bits are enough to store it. The rest of the
     // ui32 word is given to PBuffersLockCount to maximize its capacity.
     static constexpr ui32 StateBits = 3;
     static_assert(
@@ -231,8 +231,8 @@ private:
 
     THostMask DesiredDDisks;
     THostMask Disabled;
-    THostMask WriteRequested;
-    THostMask WriteConfirmed;
+    // What is known about the copies of the write on the PBuffer hosts.
+    TWriteHostsState WriteHosts;
     THostMask FlushRequested;
     THostMask FlushConfirmed;
     THostMask EraseRequested;

@@ -1068,13 +1068,10 @@ void TSchemeShard::ClearDescribePathCaches(const TPathElement::TPtr node, bool f
     } else if (node->PathType == NKikimrSchemeOp::EPathType::EPathTypeTable) {
         Y_ABORT_UNLESS(Tables.contains(node->PathId));
         TTableInfo::TPtr tabletInfo = Tables.at(node->PathId);
-        tabletInfo->PreserializedTablePartitionsElems.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeysElems.clear();
-        tabletInfo->PreserializedTableSplitBoundariesElems.clear();
+        tabletInfo->PreserializedTablePartitionsChunks.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysChunks.clear();
+        tabletInfo->PreserializedTableSplitBoundariesChunks.clear();
         tabletInfo->PreserializedTablePartitionStatsElems.clear();
-        tabletInfo->PreserializedTablePartitionsCompact.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeysCompact.clear();
-        tabletInfo->PreserializedTableSplitBoundariesCompact.clear();
     }
 }
 
@@ -1720,9 +1717,15 @@ bool TSchemeShard::CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TS
     const auto& conditions = scheme.GetApplyIf();
 
     for (const auto& item: conditions) {
+        if (item.HasPathOwnerId() && !item.HasPathId()) {
+            errStr = "fail user constraint in ApplyIf section: PathOwnerId requires PathId";
+            return false;
+        }
+
         if (item.HasPathId()) {
-            TLocalPathId localPathId = item.GetPathId();
-            const auto pathId = TPathId(TabletID(), localPathId);
+            const auto ownerId = item.HasPathOwnerId() ? item.GetPathOwnerId() : TabletID();
+            const TLocalPathId localPathId = item.GetPathId();
+            const TPathId pathId(ownerId, localPathId);
 
             if (!PathsById.contains(pathId)) {
                 errStr = TStringBuilder()
@@ -4587,7 +4590,8 @@ void TSchemeShard::PersistTxShardStatus(NIceDb::TNiceDb& db, TOperationId opId, 
             NIceDb::TUpdate<Schema::TxShardStatus::Success>(status.Success),
             NIceDb::TUpdate<Schema::TxShardStatus::Error>(status.Error),
             NIceDb::TUpdate<Schema::TxShardStatus::BytesProcessed>(status.BytesProcessed),
-            NIceDb::TUpdate<Schema::TxShardStatus::RowsProcessed>(status.RowsProcessed)
+            NIceDb::TUpdate<Schema::TxShardStatus::RowsProcessed>(status.RowsProcessed),
+            NIceDb::TUpdate<Schema::TxShardStatus::DataDigest>(status.DataDigest)
         );
 }
 
@@ -4644,22 +4648,31 @@ void TSchemeShard::PersistCompletedBackupRestore(NIceDb::TNiceDb& db, TTxId txId
     TPathId pathId = txState.TargetPathId;
 
     if (IsLocalId(pathId)) {
-        db.Table<Schema::CompletedBackups>().Key(pathId.LocalPathId, txId, info.CompletionDateTime).Update(
+        auto row = db.Table<Schema::CompletedBackups>().Key(
+            pathId.LocalPathId, txId, info.CompletionDateTime);
+        row.Update(
             NIceDb::TUpdate<Schema::CompletedBackups::TotalShardCount>(info.TotalShardCount),
             NIceDb::TUpdate<Schema::CompletedBackups::SuccessShardCount>(info.SuccessShardCount),
             NIceDb::TUpdate<Schema::CompletedBackups::StartTime>(info.StartDateTime),
             NIceDb::TUpdate<Schema::CompletedBackups::DataTotalSize>(txState.DataTotalSize),
             NIceDb::TUpdate<Schema::CompletedBackups::Kind>(static_cast<ui8>(kind)));
+        if (info.TableDigest) {
+            row.Update<Schema::CompletedBackups::TableDigest>(info.TableDigest);
+        }
     } else {
-        db.Table<Schema::MigratedCompletedBackups>()
-            .Key(pathId.OwnerId, pathId.LocalPathId,
-                 txId,
-                 info.CompletionDateTime)
-            .Update(NIceDb::TUpdate<Schema::MigratedCompletedBackups::TotalShardCount>(info.TotalShardCount),
-                    NIceDb::TUpdate<Schema::MigratedCompletedBackups::SuccessShardCount>(info.SuccessShardCount),
-                    NIceDb::TUpdate<Schema::MigratedCompletedBackups::StartTime>(info.StartDateTime),
-                    NIceDb::TUpdate<Schema::MigratedCompletedBackups::DataTotalSize>(txState.DataTotalSize),
-                    NIceDb::TUpdate<Schema::MigratedCompletedBackups::Kind>(static_cast<ui8>(kind)));
+        auto row = db.Table<Schema::MigratedCompletedBackups>().Key(
+            pathId.OwnerId, pathId.LocalPathId, txId, info.CompletionDateTime);
+        row.Update(
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::TotalShardCount>(
+                info.TotalShardCount),
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::SuccessShardCount>(
+                info.SuccessShardCount),
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::StartTime>(info.StartDateTime),
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::DataTotalSize>(txState.DataTotalSize),
+            NIceDb::TUpdate<Schema::MigratedCompletedBackups::Kind>(static_cast<ui8>(kind)));
+        if (info.TableDigest) {
+            row.Update<Schema::MigratedCompletedBackups::TableDigest>(info.TableDigest);
+        }
     }
 }
 

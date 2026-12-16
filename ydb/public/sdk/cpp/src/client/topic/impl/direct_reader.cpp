@@ -101,7 +101,7 @@ TDirectReadSessionControlCallbacks::TDirectReadSessionControlCallbacks(TSingleCl
     {}
 
 void TDirectReadSessionControlCallbacks::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    std::shared_ptr<TLockFreeQueue<TDirectReadResponse>> responses
     // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
     // TDeferredActions<false>& deferred
 ) {
@@ -156,9 +156,11 @@ TDirectReadSessionManager::TDirectReadSessionManager(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    std::shared_ptr<TReaderMetrics> readerMetrics
 )
     : ReadSessionSettings(settings)
+    , ReaderMetrics(std::move(readerMetrics))
     , ServerSessionId(std::move(serverSessionId))
     , ClientContext(clientContext)
     , ProcessorFactory(processorFactory)
@@ -182,7 +184,7 @@ TDirectReadSessionContextPtr TDirectReadSessionManager::CreateDirectReadSession(
         ControlCallbacks,
         ClientContext->CreateContext(),
         ProcessorFactory,
-        Log);
+        Log, ReaderMetrics);
 }
 
 void TDirectReadSessionManager::Close() {
@@ -329,14 +331,16 @@ TDirectReadSession::TDirectReadSession(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    std::shared_ptr<TReaderMetrics> readerMetrics
 )
     : ClientContext(clientContext)
     , ReadSessionSettings(settings)
+    , ReaderMetrics(std::move(readerMetrics))
     , ServerSessionId(std::move(serverSessionId))
     , ProcessorFactory(processorFactory)
     , NodeId(nodeId)
-    , IncomingMessagesForControlSession(std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>())
+    , IncomingMessagesForControlSession(std::make_shared<TLockFreeQueue<TDirectReadResponse>>())
     , ControlCallbacks(controlCallbacks)
     , State(EState::CREATED)
     , Log(log)
@@ -564,6 +568,9 @@ void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t c
                     OnReadDoneImpl(std::move(*ServerMessage->mutable_stop_direct_read_partition_session()), deferred);
                     break;
                 case TDirectReadServerMessage::kDirectReadResponse:
+                    if (ReaderMetrics) {
+                        ReaderMetrics->AddReceivedBytes(ServerMessage->direct_read_response().bytes_size());
+                    }
                     partitionSessionId = ServerMessage->mutable_direct_read_response()->partition_session_id();
                     OnReadDoneImpl(std::move(*ServerMessage->mutable_direct_read_response()), deferred);
                     break;
@@ -777,7 +784,9 @@ void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::Dir
 
     ++partitionSession.NextDirectReadId;
 
-    IncomingMessagesForControlSession->Enqueue(std::move(response));
+    IncomingMessagesForControlSession->Enqueue(TDirectReadResponse{
+        std::move(response),
+        ReaderMetrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}});
 
     // ControlCallbacks->OnDirectReadDone(std::move(response), deferred);
 
@@ -968,6 +977,10 @@ bool TDirectReadSession::Reconnect(const TPlainStatus& status) {
                 LOG_LAZY(Log, TLOG_EMERG, GetLogPrefix() << "Got BAD_REQUEST, replace it with OVERLOADED");
             }
             TMaybe<TDuration> nextDelay = RetryState->GetNextRetryDelay(status.Status == EStatus::BAD_REQUEST ? EStatus::OVERLOADED : status.Status);
+            if (ReaderMetrics && !ClientContext->IsCancelled()) {
+                ReaderMetrics->RecordSessionError(
+                    nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status);
+            }
             if (!nextDelay) {
                 return false;
             }

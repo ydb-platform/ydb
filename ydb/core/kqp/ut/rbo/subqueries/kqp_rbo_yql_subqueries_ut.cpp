@@ -668,6 +668,16 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false, bool 
             ORDER BY t1.a;
          )",
          R"([[4];[5];[6];[8];[9];[10];[12]])"},
+
+        // The self-join and the IN subquery consume the same filtered source.
+        {R"(
+            $filtered = SELECT t.a FROM `/Root/t1` AS t
+                WHERE EXISTS (SELECT 1 FROM `/Root/t3` AS u WHERE u.a = t.a);
+            SELECT l.a FROM $filtered AS l JOIN $filtered AS r ON l.a = r.a
+            WHERE l.a IN (SELECT a FROM $filtered WHERE a < 4)
+            ORDER BY l.a;
+         )",
+         R"([[1];[2];[3]])"},
     };
 
     for (ui32 i = 0; i < cases.size(); ++i) {

@@ -11761,6 +11761,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         TKikimrRunner kikimr(featureFlags, "root@builtin");
         if (UseSchemaSecrets) {
             kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableSchemaSecrets(true);
@@ -11845,6 +11846,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     Y_UNIT_TEST_TWIN(CreateAsyncReplicationWithPasswordSecret, UseSchemaSecrets) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         TKikimrRunner kikimr(featureFlags);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -11871,6 +11873,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     Y_UNIT_TEST_QUAD(CreateAsyncReplicationWithIamAuth, UseQueryService, UseSchemaSecrets) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         TKikimrRunner kikimr(featureFlags);
         auto queryClient = kikimr.GetQueryClient();
         auto db = kikimr.GetTableClient();
@@ -12041,6 +12044,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         TKikimrRunner kikimr(featureFlags);
         auto repl = TReplicationClient(kikimr.GetDriver(), TCommonClientSettings().Database("/Root"));
         auto db = kikimr.GetTableClient();
@@ -13309,6 +13313,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
         TKikimrSettings serverSettings;
         serverSettings.FeatureFlags.SetDisableOldSecretCreation(false);
+        serverSettings.FeatureFlags.SetDisableOldSecrets(false);
         serverSettings.PQConfig.SetRequireCredentialsInNewProtocol(false);
         TKikimrRunner kikimr(serverSettings);
         auto repl = TReplicationClient(kikimr.GetDriver(), TCommonClientSettings().Database("/Root"));
@@ -13681,6 +13686,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
         TKikimrSettings serverSettings;
         serverSettings.FeatureFlags.SetDisableOldSecretCreation(false);
+        serverSettings.FeatureFlags.SetDisableOldSecrets(false);
         serverSettings.PQConfig.SetRequireCredentialsInNewProtocol(false);
         TKikimrRunner kikimr(serverSettings);
         auto repl = TReplicationClient(kikimr.GetDriver(), TCommonClientSettings().Database("/Root"));
@@ -15198,6 +15204,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             .EnableMetadataObjectsOnServerless(false)
             .Create([](Tests::TServerSettings& settings) {
                 settings.FeatureFlags.SetDisableOldSecretCreation(false);
+                settings.FeatureFlags.SetDisableOldSecrets(false);
             });
 
         auto checkDisabled = [](const auto& result) {

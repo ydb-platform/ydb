@@ -480,6 +480,7 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(result["conclusion"], expected)
                 self.assertEqual(result["description"], f"patch {percent}% (target 80%)")
                 self.assertEqual(result["upload_name"], UPLOAD)
+                self.assertEqual(result["report_totals"], {"lines": len(kinds), "hits": kinds.count("H")})
                 self.assertIn(f"{kinds.count('H')}/{len(kinds)} covered", self.summary.read_text())
 
     def test_check_result_reports_effective_minimum_when_tolerance_is_nonzero(self):
@@ -497,6 +498,7 @@ class CliTest(unittest.TestCase):
         result = json.loads(output.read_text())
         self.assertEqual(result["conclusion"], "neutral")
         self.assertEqual(result["description"], "patch n/a (no measured lines)")
+        self.assertEqual(result["report_totals"], {"lines": 1, "hits": 1})
 
     def test_invalid_receipt_does_not_produce_a_check_result(self):
         output = self.root / "check.json"

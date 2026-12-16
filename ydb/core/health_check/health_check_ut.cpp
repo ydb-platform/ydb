@@ -12,6 +12,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include "health_check.h"
 #include <ydb/library/testlib/helpers.h>
@@ -60,6 +61,118 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
     Y_UNIT_TEST(Basic) {
         BasicTest(new NHealthCheck::TEvSelfCheckRequest());
+    }
+
+    Y_UNIT_TEST(BootstrapTabletReachability) {
+        TPortManager ports;
+        auto settings = TServerSettings(ports.GetPort()).SetNodeCount(4).SetUseRealThreads(false).SetDomainName("Root");
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto first = runtime.GetNodeId(0);
+        const auto second = runtime.GetNodeId(1);
+        const auto offline = runtime.GetNodeId(2);
+        const auto third = runtime.GetNodeId(3);
+        const auto absent = offline + 100;
+
+        auto config = std::make_shared<NKikimrConfig::TAppConfig>();
+        auto addTablet = [&](ui64 id, std::initializer_list<ui32> nodes) {
+            auto* tablet = config->MutableBootstrapConfig()->AddTablet();
+            tablet->SetType(NKikimrConfig::TBootstrap::NODE_BROKER);
+            tablet->MutableInfo()->SetTabletID(id);
+            for (ui32 node : nodes) {
+                tablet->AddNode(node);
+            }
+        };
+        addTablet(100, {first, second});
+        addTablet(101, {first});
+        addTablet(102, {second, first, offline, first});
+        addTablet(103, {second, offline});
+        addTablet(104, {absent, offline});
+        addTablet(105, {first, second, offline, absent});
+        addTablet(106, {first, second, third, offline, absent, absent + 1});
+
+        TActorId selfCheck;
+        auto configObserver = runtime.AddObserver<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>([&](auto&& ev) {
+            if (ev->Get()->ConfigItemKinds == TVector<ui32>{NKikimrConsole::TConfigItem::BootstrapConfigItem}) {
+                auto* response = new NConsole::TEvConfigsDispatcher::TEvGetConfigResponse();
+                response->Config = config;
+                selfCheck = ev->Sender;
+                runtime.Send(new IEventHandle(selfCheck, ev->Recipient, response), selfCheck.NodeId() - first);
+                ev.Reset();
+            }
+        });
+        auto nodeObserver = runtime.AddObserver<TEvWhiteboard::TEvSystemStateResponse>([&](auto&& ev) {
+            if (ev->Recipient == selfCheck && ev->Sender.NodeId() == offline) {
+                const auto actor = ev->Recipient;
+                runtime.Send(new IEventHandle(actor, actor, new TEvInterconnect::TEvNodeDisconnected(offline)));
+                ev.Reset();
+            }
+        });
+
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        TAutoPtr<IEventHandle> handle;
+        const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        using TFlag = Ydb::Monitoring::StatusFlag;
+        THashMap<TString, TFlag::Status> expected{
+            {"102", TFlag::BLUE}, {"103", TFlag::ORANGE}, {"104", TFlag::RED},
+            {"105", TFlag::YELLOW}, {"106", TFlag::BLUE}};
+        TString redTabletIssueId;
+        for (const auto& issue : result.issue_log()) {
+            const auto& location = issue.location().compute().tablet();
+            if (issue.type() != "TABLET" || location.type() != "NodeBroker") {
+                continue;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(location.id_size(), 1);
+            const auto it = expected.find(location.id(0));
+            UNIT_ASSERT(it != expected.end());
+            UNIT_ASSERT_VALUES_EQUAL(issue.status(), it->second);
+            if (issue.status() == TFlag::RED) {
+                redTabletIssueId = issue.id();
+            }
+            expected.erase(it);
+        }
+        UNIT_ASSERT_C(expected.empty(), result.ShortDebugString());
+        UNIT_ASSERT(AnyOf(result.issue_log(), [&](const auto& issue) {
+            return issue.type() == "COMPUTE" && issue.status() == TFlag::RED && IsIn(issue.reason(), redTabletIssueId);
+        }));
+
+        nodeObserver.Remove();
+        config->MutableBootstrapConfig()->ClearTablet();
+        addTablet(105, {first, second, absent, absent + 1});
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        const auto quorumLoss = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        UNIT_ASSERT_VALUES_EQUAL_C(quorumLoss.self_check_result(), Ydb::Monitoring::SelfCheck::DEGRADED, quorumLoss.ShortDebugString());
+
+        auto bridge = std::make_shared<TBridgeInfo>();
+        bridge->Piles.push_back({.BridgePileId = TBridgePileId::FromPileIndex(0), .Name = "secondary", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+        bridge->Piles.push_back({.BridgePileId = TBridgePileId::FromPileIndex(1), .Name = "primary", .State = NKikimrBridge::TClusterState::SYNCHRONIZED, .IsPrimary = true});
+        bridge->SelfNodePile = &bridge->Piles[0];
+        bridge->PrimaryPile = &bridge->Piles[1];
+        bridge->StaticNodeIdToPile[first] = bridge->SelfNodePile;
+        bridge->StaticNodeIdToPile[second] = bridge->SelfNodePile;
+        bridge->StaticNodeIdToPile[third] = bridge->PrimaryPile;
+        bridge->StaticNodeIdToPile[absent] = bridge->PrimaryPile;
+        auto bridgeObserver = runtime.AddObserver<TEvNodeWardenStorageConfig>([&](auto&& ev) {
+            ev->Get()->BridgeInfo = bridge;
+        });
+        config->MutableBootstrapConfig()->ClearTablet();
+        addTablet(107, {first, second});
+        addTablet(108, {first, second, absent});
+        addTablet(109, {first, second, third});
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        const auto bridgeResult = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        THashSet<TString> missingPrimary{"107", "108"};
+        for (const auto& issue : bridgeResult.issue_log()) {
+            const auto& compute = issue.location().compute();
+            if (issue.type() == "TABLET" && compute.tablet().type() == "NodeBroker") {
+                UNIT_ASSERT_VALUES_EQUAL(issue.status(), TFlag::RED);
+                UNIT_ASSERT_VALUES_EQUAL(compute.pile().name(), "primary");
+                UNIT_ASSERT_VALUES_EQUAL(compute.tablet().id_size(), 1);
+                UNIT_ASSERT(missingPrimary.erase(compute.tablet().id(0)));
+            }
+        }
+        UNIT_ASSERT_C(missingPrimary.empty(), bridgeResult.ShortDebugString());
     }
 
     Y_UNIT_TEST(BasicNodeCheckRequest) {
@@ -728,7 +841,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             size_t bridgeGroupCount = 1, bool ordinary = false,
             std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates = {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED},
             bool inlinePile = false, bool bridgeModeEnabled = false, EBridgePileRegistry registry = EBridgePileRegistry::Current,
-            std::optional<NKikimrBlobStorage::EVDiskStatus> ordinaryGroupStatus = {}, bool separateOrdinaryPool = false)
+            std::optional<NKikimrBlobStorage::EVDiskStatus> ordinaryGroupStatus = {}, bool separateOrdinaryPool = false,
+            std::optional<size_t> incorrectLayoutPile = {})
     {
         TPortManager tp;
         ui16 port = tp.GetPort(2134);
@@ -810,6 +924,13 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                     } else {
                         AddBridgeGroupsToSysViewResponse(x, bridgeGroupCount, 2, inlinePile);
                     }
+                    if (incorrectLayoutPile) {
+                        for (auto& entry : *(*x)->Get()->Record.mutable_entries()) {
+                            if (entry.info().bridgepileid() == *incorrectLayoutPile + 1) {
+                                entry.mutable_info()->set_layoutcorrect(false);
+                            }
+                        }
+                    }
                     if (ordinaryGroupStatus) {
                         auto sample = (*x)->Get()->Record.entries(0);
                         auto* group = (*x)->Get()->Record.add_entries();
@@ -866,9 +987,11 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     }
 
     Ydb::Monitoring::SelfCheckResult RequestHcInBridgeMode(const TVector<TVDisks>& groupVdisks,
-            std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates, bool inlinePile = false)
+            std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates, bool inlinePile = false,
+            std::optional<size_t> incorrectLayoutPile = {})
     {
-        return RequestHcWithBridgeVdisks(groupVdisks, 1, false, pileStates, inlinePile, true);
+        return RequestHcWithBridgeVdisks(groupVdisks, 1, false, pileStates, inlinePile, true,
+            EBridgePileRegistry::Current, {}, false, incorrectLayoutPile);
     }
 
     struct TLocationFilter {
@@ -1552,10 +1675,34 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
     }
 
+    Y_UNIT_TEST(BridgeGroupIncorrectLayoutInOnePile) {
+        const auto result = RequestHcInBridgeMode({2, TVDisks{8, NKikimrBlobStorage::READY}},
+            {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED}, false, 0);
+        CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1,
+            TLocationFilter().Pool("/Root:test").Pile("pile0"));
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE,
+            "Group layout is incorrect in some piles (affected pile: pile0)");
+        CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1,
+            TLocationFilter().Pool("/Root:test").Pile("pile0"));
+        CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 0,
+            TLocationFilter().Pool("/Root:test").Pile("pile1"));
+        CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP"});
+    }
+
+    Y_UNIT_TEST(BridgeGroupIncorrectLayoutAndLostRedundancy) {
+        const auto result = RequestHcInBridgeMode({TVDisks{8, NKikimrBlobStorage::READY}, TVDisks{2, NKikimrBlobStorage::ERROR}},
+            {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED}, false, 0);
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE,
+            "Group has no redundancy in some piles");
+    }
+
     Y_UNIT_TEST(BridgeGroupDeadInOnePile) {
-        auto result = RequestHcWithBridgeVdisks({TVDisks{3, NKikimrBlobStorage::ERROR}, TVDisks{8, NKikimrBlobStorage::READY}});
+        const auto result = RequestHcInBridgeMode({TVDisks{3, NKikimrBlobStorage::ERROR}, TVDisks{8, NKikimrBlobStorage::READY}},
+            {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED});
         Cerr << result.ShortDebugString() << Endl;
-        CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1);
+        CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1,
+            TLocationFilter().Pool("/Root:test").Pile("pile0"));
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, "Group dead in some piles (affected pile: pile0)");
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 1, TLocationFilter().Pool("/Root:test").Pile("pile0"));
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test").Pile("pile1"));
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
@@ -1609,7 +1756,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test").Pile("pile0"));
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1, TLocationFilter().Pool("/Root:test").Pile("pile1"));
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test"));
-        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, "Group failed in pile pile1");
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, "Group dead in some piles (affected pile: pile1)");
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
     };
 
@@ -1641,7 +1788,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 0, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 1, TLocationFilter().Pool("/Root:test").Pile("pile0"));
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test").Pile("pile1"));
-        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, "Group failed in pile pile0");
+        const char* groupMessage = otherState == NKikimrBridge::TClusterState::SUSPENDED
+            ? "Group dead in all participating piles (affected pile: pile0)"
+            : "Group dead in some piles (affected pile: pile0)";
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, groupMessage);
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
     };
 

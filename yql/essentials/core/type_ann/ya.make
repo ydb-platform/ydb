@@ -34,6 +34,7 @@ PEERDIR(
     yql/essentials/core
     yql/essentials/core/expr_nodes
     yql/essentials/core/issue
+    yql/essentials/public/exception_utils
     yql/essentials/public/issue/protos
     yql/essentials/core/sql_types
     yql/essentials/core/poly_args

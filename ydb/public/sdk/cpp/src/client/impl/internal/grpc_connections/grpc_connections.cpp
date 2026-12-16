@@ -3,6 +3,7 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
+#include <ydb/public/sdk/cpp/src/client/impl/observability/metric_exporter.h>
 
 #include <string>
 #include <utility>
@@ -325,6 +326,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , TcpKeepAliveSettings_(params->GetTcpKeepAliveSettings())
     , TcpNoDelay_(params->GetTcpNoDelay())
     , SocketIdleTimeout_(TDeadline::SafeDurationCast(params->GetSocketIdleTimeout()))
+    , GrpcChannelCloseTimeout_(params->GetGrpcChannelCloseTimeout())
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     , ChannelPool_(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_)
 #endif
@@ -338,6 +340,13 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , Log(params->GetLog())
     , DriverScope_(GetSdkRuntime().CreateDriverScope(GRpcClientLow_))
 {
+    if (MetricRegistry_) {
+        MetricExporter_ = std::make_shared<NObservability::TMetricExporter>(
+            [scope = DriverScope_](const std::function<void()>& work) {
+                scope->RunGuarded(work, [] {});
+            });
+        MetricExporter_->Start();
+    }
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     if (SocketIdleTimeout_ != TDeadline::Duration::max()) {
         auto channelPoolUpdateWrapper = [this]
@@ -526,6 +535,9 @@ void TGRpcConnectionsImpl::Stop(bool wait) {
     if (wait) {
         StopResponseQueue();
         DriverScope_->WaitCallbacksDrained();
+        if (MetricExporter_) {
+            MetricExporter_->Stop();
+        }
     }
 }
 

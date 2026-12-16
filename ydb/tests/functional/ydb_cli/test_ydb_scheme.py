@@ -4,10 +4,11 @@ import pytest
 import yatest
 
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin, set_ydb_cli_test_canondata_root
+from ydb.tests.library.common.wait_for import retry_assertions, wait_for
 
 CLUSTER_CONFIG = dict(
-    extra_feature_flags=["enable_views", "enable_external_data_sources"],
-    extra_grpc_services=["view", "secret"],
+    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_data_shard_detailed_metrics"],
+    extra_grpc_services=["view", "secret", "replication"],
     query_service_config=dict(available_external_data_sources=["ObjectStorage"]),
 )
 
@@ -146,6 +147,179 @@ class TestSchemeDescribe:
         ], output
         assert all(int(row[5]) >= 0 and row[6] for row in partitions), output
 
+    def test_describe_replication_topology(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        endpoint = f"{node.host}:{node.grpc_port}"
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE orders (id Uint64, PRIMARY KEY (id));")
+            session.execute_scheme(f"""
+                CREATE ASYNC REPLICATION mirror FOR `{ydb_database}/orders` AS `{ydb_database}/replica`
+                WITH (ENDPOINT = "{endpoint}", DATABASE = "{ydb_database}", CONSISTENCY_LEVEL = "GLOBAL",
+                      COMMIT_INTERVAL = Interval("PT1S"));
+            """)
+
+            describe = ["scheme", "describe", "mirror", "--stats"]
+
+            def check_discovered_target():
+                topology = json.loads(execute_ydb_cli_command(
+                    node, ydb_database, describe + ["--format", "proto-json-base64"],
+                ))
+                assert topology.get("items"), topology
+                source, = topology["items"]
+                assert (source["source_path"], source["destination_path"]) == (
+                    f"{ydb_database}/orders", f"{ydb_database}/replica",
+                )
+
+            # The controller discovers source tables asynchronously after CREATE returns.
+            retry_assertions(check_discovered_target, timeout_seconds=60)
+            output = execute_ydb_cli_command(node, ydb_database, describe)
+            assert f"Endpoint: {endpoint}" in output
+            assert f"Database: {ydb_database}" in output
+            assert "consistency level: global" in output.lower()
+            assert "Commit interval: 1.000000s" in output
+            header, item = [
+                [cell.strip() for cell in line.split("│")[1:-1]]
+                for line in output.splitlines() if line.startswith("│")
+            ]
+            assert header == ["#", "Source", "Destination", "Changefeed", "Lag", "Progress"], output
+            assert item[1] == "orders"
+            assert item[2].rsplit("/", 1)[-1] == "replica"
+            session.execute_scheme("DROP ASYNC REPLICATION mirror CASCADE;")
+
+    def test_restore_topic_transfer(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "pipeline"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TOPIC `pipeline/inbox`;")
+            session.execute_scheme("CREATE TABLE `pipeline/events` (id Uint64, PRIMARY KEY(id));")
+            session.execute_scheme(f"""
+                CREATE TRANSFER `pipeline/ingest` FROM `pipeline/inbox` TO `pipeline/events`
+                USING ($msg) -> {{ RETURN [<| id: CAST($msg._offset AS Uint64) |>]; }}
+                WITH (ENDPOINT = "{node.host}:{node.grpc_port}", DATABASE = "{ydb_database}",
+                      BATCH_SIZE_BYTES = 2048, FLUSH_INTERVAL = Interval("PT2S"));
+            """)
+            backup = self.tmp_path / "backup"
+            execute_ydb_cli_command(node, ydb_database, ["tools", "dump", "--path", "pipeline", "--output", str(backup)])
+            execute_ydb_cli_command(node, ydb_database, ["tools", "restore", "--path", "restored", "--input", str(backup)])
+            listing = execute_ydb_cli_command(node, ydb_database, ["scheme", "ls", "-l", "restored"])
+            rows = [line.split("│")[1:-1] for line in listing.splitlines() if line.startswith("│")]
+            assert {row[-1].strip(): row[0].strip() for row in rows[1:]} == {
+                "ingest": "transfer", "inbox": "topic", "events": "table",
+            }, listing
+            details = execute_ydb_cli_command(node, ydb_database, ["scheme", "describe", "restored/ingest"])
+            assert f"Source path: {ydb_database}/restored/inbox" in details
+            assert f"Destination path: {ydb_database}/restored/events" in details
+            assert "Transformation lambda:" in details and "$msg._offset" in details
+            assert "Batch size, bytes: 2048" in details
+            assert "Batch flush interval: 2.000000s" in details
+            session.execute_scheme("DROP TRANSFER `restored/ingest`;")
+            session.execute_scheme("DROP TRANSFER `pipeline/ingest`;")
+
+    def test_manage_database_ownership_labels(self, ydb_cluster, ydb_database):
+        def attributes(*args):
+            return execute_ydb_cli_command(
+                ydb_cluster.nodes[1], ydb_database, ["-y", "admin", "database", "attribute", *args],
+            )
+
+        attributes("set", "owner=checkout", "lifecycle=trial")
+        assert {"owner: checkout", "lifecycle: trial"} <= set(attributes("get").splitlines())
+        attributes("set", "owner=payments")
+        attributes("delete", "lifecycle")
+        current = attributes("get").splitlines()
+        assert "owner: payments" in current
+        assert all(not line.startswith("lifecycle:") for line in current)
+
+    def test_migrate_orders_index_and_retention(self, ydb_cluster, ydb_database, ydb_client_session):
+        def cli(*args):
+            return execute_ydb_cli_command(ydb_cluster.nodes[1], ydb_database, list(args))
+
+        def table_rows(output):
+            return [
+                [cell.strip() for cell in line.split("│")[1:-1]]
+                for line in output.splitlines() if line.startswith("│")
+            ]
+
+        cli("scheme", "mkdir", "migration")
+        table = "migration/orders"
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme(f"""
+                CREATE TABLE `{table}` (
+                    id Uint64,
+                    customer Utf8,
+                    amount Uint64 FAMILY archive,
+                    imported_at Uint64,
+                    INDEX by_customer GLOBAL ON (customer),
+                    PRIMARY KEY (id),
+                    FAMILY archive (COMPRESSION = "lz4")
+                ) WITH (METRICS_LEVEL = "TABLE", READ_REPLICAS_SETTINGS = "ANY_AZ:1");
+            """)
+            # The future timestamps keep the fixture out of expiry during the schema migration.
+            session.transaction().execute(f"""
+                UPSERT INTO `{table}` (id, customer, amount, imported_at) VALUES
+                    (1, 'alice'u, 20, 4102444800), (2, 'bob'u, 50, 4102444801);
+            """, commit_tx=True)
+
+            cli("table", "attribute", "add", table, "--attribute", "application=checkout",
+                "--attribute", "migration=covering-index")
+            cli("table", "ttl", "set", table, "--column", "imported_at", "--unit", "seconds",
+                "--expire-after", "86400", "--run-interval", "30m")
+
+            started = cli("table", "index", "add", "global-sync", table,
+                          "--index-name", "by_customer_v2", "--columns", "customer", "--cover", "amount")
+            operation_id, = [row[0] for row in table_rows(started) if row[0].startswith("ydb://buildindex/")]
+            operation = {}
+
+            def index_ready():
+                nonlocal operation
+                output = cli("operation", "get", operation_id)
+                header, row, *_ = table_rows(output)
+                operation = dict(zip(header, row))
+                return operation["ready"] == "true"
+
+            assert wait_for(index_ready, timeout_seconds=60), operation
+            assert operation["id"] == operation_id
+            assert operation["status"] == "SUCCESS", operation
+            assert operation["state"] == "Done", operation
+            assert float(operation["progress"].rstrip("%")) == 100
+            assert operation["table"] == f"{ydb_database}/{table}"
+            assert operation["index"] == "by_customer_v2"
+            cli("operation", "forget", operation_id)
+
+            cli("table", "index", "rename", table, "--index-name", "by_customer_v2",
+                "--to", "by_customer", "--replace")
+            description = cli("scheme", "describe", table)
+            rows = table_rows(description)
+            assert [row[2:] for row in rows if row[0] == "by_customer"] == [["customer", "amount"]], description
+            assert all(row[0] != "by_customer_v2" for row in rows), description
+            assert ["application", "checkout"] in rows
+            assert ["migration", "covering-index"] in rows
+            assert any(row[0] == "archive" and row[2] == "LZ4" for row in rows), description
+            assert "Metrics level: TABLE" in description
+            assert "Read replicas total count in all AZs: 1" in description
+            assert "Ttl settings (value since unix epoch):" in description
+            assert "Column name: imported_at" in description
+            assert "Column unit: Seconds" in description
+            assert "Expire after: 86400.000000s" in description
+            assert "Run interval: 1800.000000s" in description
+
+            result, = session.transaction().execute(
+                f"SELECT id, amount FROM `{table}` VIEW by_customer WHERE customer = 'alice'u;",
+                commit_tx=True,
+            )
+            assert [(row.id, row.amount) for row in result.rows] == [(1, 20)]
+
+            cli("table", "index", "drop", table, "--index-name", "by_customer")
+            cli("table", "ttl", "reset", table)
+            cli("table", "attribute", "drop", table, "--attributes", "migration")
+            description = cli("scheme", "describe", table)
+            assert "Indexes:" not in description
+            assert "Ttl settings" not in description
+            assert ["application", "checkout"] in table_rows(description)
+            assert all(row[0] != "migration" for row in table_rows(description)), description
+
+        cli("table", "drop", table)
+        cli("scheme", "rmdir", "migration")
+
     def test_describe_external_data_source(self, ydb_cluster, ydb_database, ydb_client_session):
         database_path = ydb_database
         external_data_source = "external_data_source"
@@ -197,6 +371,13 @@ class TestSchemeDescribe:
             assert isinstance(references, list)
             assert len(references) == 1
             assert references[0] == expected_reference
+
+            output = execute_ydb_cli_command(
+                ydb_cluster.nodes[1], database_path, ["scheme", "describe", external_data_source]
+            )
+            assert "Properties:" in output
+            references_line, = [line for line in output.splitlines() if line.startswith("│") and "REFERENCES" in line]
+            assert json.loads(references_line.split("│")[2].strip()) == [expected_reference]
 
 
 class TestSecretSchemeDescribe:

@@ -107,7 +107,7 @@ bool IsSuitableToExtractAndPushRanges(IOperator* input, const NYql::EStorageType
 
     const auto read = CastOperator<TOpRead>(maybeRead);
     const auto tableType = read->GetTableStorageType();
-    return !read->GetRanges() && (tableType == applicableTableType);
+    return !read->RangeInfo && (tableType == applicableTableType);
 }
 
 TPredicateExtractorSettings PrepareExtractorSettings(TKqpOptimizeContext& kqpCtx) {
@@ -990,6 +990,24 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     }
 
     if (!chosen.ComputeNode) {
+        // The read stays a full scan of the main table, but its predicate may still pin the leading key columns of an index,
+        // e.g. a constant column every index starts with. A lookup join can probe that index by those constants followed by
+        // its join keys, so the cost-based lookup join selection gets the point prefixes, kept on the read without ranges.
+
+        const bool lookupJoinCanUsePrefixes = allPointPrefixes && IsCostBasedLookupJoinSelectionEnabled(kqpCtx)
+            && kqpCtx.Config->IsAutoIndexSelectionForIndexLookupJoinEnabled()
+            && kqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin() && (kqpCtx.IsDataQuery() || kqpCtx.IsGenericQuery());
+
+        if (winnerIdx == 0 && !forcedIndexMeta && lookupJoinCanUsePrefixes
+            && read->GetTableStorageType() == NYql::EStorageType::RowStorage && !pointPrefixes.empty()) {
+            // Annotated in place and the input returned: the plan, its types and metadata do not change
+            read->RangeInfo = TOpRead::TRangeInfo {
+                .KeyColumns = mainMeta.KeyColumnNames,
+                .PointPrefixes = std::move(pointPrefixes),
+                .MainTable = mainMeta.Name,
+            };
+        }
+
         return input;
     }
 
@@ -1098,7 +1116,7 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
     const auto read = CastOperator<TOpRead>(current);
     if (read->GetTableStorageType() != NYql::EStorageType::RowStorage
         || (read->ForceIndex.empty() && (read->ForcePrimary || kqpCtx.Config->IsAutoIndexSelectionDisabled()))
-        || read->RangeInfo || read->Limit || read->SortDir != ESortDir::None) {
+        || read->HasRanges() || read->Limit || read->SortDir != ESortDir::None) {
         return input;
     }
 

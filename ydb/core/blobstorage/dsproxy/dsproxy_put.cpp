@@ -504,6 +504,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             Done = true;
             return true;
         }
+        SendLatencyReport();
         return false;
     }
 

@@ -426,6 +426,20 @@
             "uri": "https://{canondata_backend}/1781765/c86437d7e27544a4f43e5795d694d3afae23f25c/resource.tar.gz#test.test_datetime-date_in-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[dynamic_library-pending_computed_file_alias--Debug]": [
+        {
+            "checksum": "8290cb35d9eff669277b0b82c611a5f1",
+            "size": 620,
+            "uri": "https://{canondata_backend}/212715/71b297db459aef265cd0d0257fc3a35fc9926a04/resource.tar.gz#test.test_dynamic_library-pending_computed_file_alias--Debug_/opt.yql"
+        }
+    ],
+    "test.test[dynamic_library-pending_computed_file_alias--Results]": [
+        {
+            "checksum": "c82aa8993a66382b240ad0ce4a33c3d1",
+            "size": 696,
+            "uri": "https://{canondata_backend}/212715/71b297db459aef265cd0d0257fc3a35fc9926a04/resource.tar.gz#test.test_dynamic_library-pending_computed_file_alias--Results_/results.txt"
+        }
+    ],
     "test.test[expr-as_dict_list_key-default.txt-Debug]": [
         {
             "checksum": "ff658d5641b9151169dcd16d393149d2",
@@ -1411,6 +1425,20 @@
             "checksum": "b49dd6704351f0af988d5397e620f874",
             "size": 1445,
             "uri": "https://{canondata_backend}/1781765/c86437d7e27544a4f43e5795d694d3afae23f25c/resource.tar.gz#test.test_window-range_pg_win_range_unbounded_non_compact--Results_/results.txt"
+        }
+    ],
+    "test.test[window-session_full_reverse_order--Debug]": [
+        {
+            "checksum": "54eb6e82d884f3a5702b1e5b7c674f8c",
+            "size": 1580,
+            "uri": "https://{canondata_backend}/21014256/75b8d29c7b5e1e67c1fae408be02a5e196f69816/resource.tar.gz#test.test_window-session_full_reverse_order--Debug_/opt.yql"
+        }
+    ],
+    "test.test[window-session_full_reverse_order--Results]": [
+        {
+            "checksum": "463d80ba39e349d22273854e4d8d4d4e",
+            "size": 1521,
+            "uri": "https://{canondata_backend}/21014256/75b8d29c7b5e1e67c1fae408be02a5e196f69816/resource.tar.gz#test.test_window-session_full_reverse_order--Results_/results.txt"
         }
     ],
     "test.test[window-udaf_no_merge-default.txt-Debug]": [

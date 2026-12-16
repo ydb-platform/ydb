@@ -56,6 +56,25 @@ size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_Mess
 
 } // namespace
 
+inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
+    const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
+    if (const auto& metricsTopic = partitionStream.GetMetricsTopic()) {
+        metricsTopic->DeliveredMessages.Add(event.GetLogicalMessagesCount());
+    }
+}
+
+inline void CountDeliveredMessages(const TReadSessionEvent::TEvent& event) {
+    if (const auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
+        CountDeliveredMessages(*data);
+    }
+}
+
+inline void CountDeliveredMessages(const std::vector<TReadSessionEvent::TEvent>& events) {
+    for (const auto& event : events) {
+        CountDeliveredMessages(event);
+    }
+}
+
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
 static const bool ExperimentalDirectRead = !std::string{std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") ? std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") : ""}.empty();
 static const bool DecompressEverything = !std::string{std::getenv("PQ_DECOMPRESS_EVERYTHING") ? std::getenv("PQ_DECOMPRESS_EVERYTHING") : ""}.empty();
@@ -88,6 +107,10 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
             std::lock_guard guard(sessionShared->Lock);
             if (!AddToCommitRanges(startOffset, endOffset, true)) // Add range for real commit always.
                 return;
+
+            if (MetricsTopic && !sessionShared->Aborting && !sessionShared->Closing && sessionShared->IsActualPartitionStreamImpl(this)) {
+                OnUserCommitQueued(startOffset, endOffset);
+            }
 
             Y_ABORT_UNLESS(!Commits.Empty());
             for (auto c : Commits) {
@@ -431,6 +454,10 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
         }
         if (!status.Ok()) {
             auto nextDelay = RetryState->GetNextRetryDelay(status.Status);
+            if (ReaderMetrics && !ClientContext->IsCancelled()) {
+                ReaderMetrics->RecordSessionError(
+                    nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status);
+            }
 
             if (!nextDelay) {
                 return false;
@@ -1084,6 +1111,9 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::T
                         OnReadDoneImpl(std::move(*ServerMessage->mutable_init_response()), deferred);
                         break;
                     case TServerMessage<false>::kReadResponse:
+                        if (ReaderMetrics) {
+                            ReaderMetrics->AddReceivedBytes(ServerMessage->read_response().bytes_size());
+                        }
                         OnReadDoneImpl(std::move(*ServerMessage->mutable_read_response()), deferred);
                         break;
                     case TServerMessage<false>::kStartPartitionSessionRequest:
@@ -1396,6 +1426,7 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
     Ydb::Topic::StreamReadMessage::ReadResponse&& msg,
     TDeferredActions<false>& deferred
 ) {
+    const auto receivedAt = ReaderMetrics ? ReaderMetrics->ResponseReceivedAt() : std::chrono::steady_clock::time_point{};
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     if (Closing || Aborting) {
@@ -1484,10 +1515,16 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                                                                                  Settings.Decompress_,
                                                                                  serverBytesSize,
                                                                                  committedOffset);
+        if (ReaderMetrics) {
+            decompressionInfo->ReceivedAt = receivedAt;
+        }
         // TODO (ildar-khisam@): share serverBytesSize between partitions data according to their actual sizes;
         //                       for now whole serverBytesSize goes with first (and only) partition data.
         serverBytesSize = 0;
         Y_ABORT_UNLESS(decompressionInfo);
+        if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
+            metricsTopic->ReceivedMessages.Add(static_cast<ui64>(decompressionInfo->GetMessagesInflight()));
+        }
 
         if (!decompressionInfo->PlanDecompressionTasks(AverageCompressionRatio,
                                                        partitionStream,
@@ -1543,16 +1580,17 @@ inline void TSingleClusterReadSessionImpl<false>::StopPartitionSessionImpl(
 
 template <>
 inline void TSingleClusterReadSessionImpl<false>::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    std::shared_ptr<TLockFreeQueue<TDirectReadResponse>> responses
     // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
     // TDeferredActions<false>& deferred
 ) {
     TDeferredActions<false> deferred;
     with_lock (Lock) {
-        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
-        if (Aborting || !responses->Dequeue(&response)) {
+        TDirectReadResponse item;
+        if (Aborting || !responses->Dequeue(&item)) {
             return;
         }
+        auto& response = item.Response;
 
         auto partitionStreamIt = PartitionStreams.find(response.partition_session_id());
         if (partitionStreamIt == PartitionStreams.end()) {
@@ -1594,6 +1632,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnDirectReadDone(
             r.set_bytes_size(response.bytes_size());
             auto* data = r.add_partition_data();
             data->Swap(response.mutable_partition_data());
+            if (ReaderMetrics) {
+                ReaderMetrics->SetDirectReceivedAt(item.ReceivedAt);
+            }
             OnReadDoneImpl(std::move(r), deferred);
             stopIfGotLastResponse();
         }
@@ -1641,7 +1682,8 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
             std::make_shared<TDirectReadSessionControlCallbacks>(this->SelfContext),
             ClientContext->CreateContext(),
             DirectReadProcessorFactory,
-            Log
+            Log,
+            ReaderMetrics
         );
     }
 
@@ -1687,6 +1729,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         msg.committed_offset(),
         msg.has_partition_location() ? std::optional<TPartitionLocation>(msg.partition_location()) : std::nullopt,
         SelfContext);
+    if (ReaderMetrics) {
+        partitionStream->SetMetricsTopic(ReaderMetrics->GetTopic(msg.partition_session().path()));
+    }
 
     NextPartitionStreamId += PartitionStreamIdStep;
     PartitionStreams.insert_or_assign(partitionSessionId, partitionStream);
@@ -1836,6 +1881,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         auto partitionStreamIt = PartitionStreams.find(rangeProto.partition_session_id());
         if (partitionStreamIt != PartitionStreams.end()) {
             auto partitionStream = partitionStreamIt->second;
+            if (rangeProto.committed_offset() > 0) {
+                partitionStream->OnCommitAcknowledged(static_cast<ui64>(rangeProto.committed_offset()));
+            }
             partitionStream->UpdateMaxCommittedOffset(rangeProto.committed_offset());
             bool pushRes = EventsQueue->PushEvent(partitionStream,
                                     TReadSessionEvent::TCommitOffsetAcknowledgementEvent(
@@ -2126,6 +2174,9 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
 
     if (!Aborting) {
         Aborting = true;
+        if (ReaderMetrics) {
+            ReaderMetrics->MarkSessionErrorsTerminal();
+        }
         CallCloseCallbackImpl(deferred);
 
         Cancel(ConnectContext);
@@ -3018,6 +3069,9 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
         auto action = [func = TParent::Settings.EventHandlers_.DataReceivedHandler_,
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
+            if constexpr (!UseMigrationProtocol) {
+                CountDeliveredMessages(data);
+            }
             func(data);
             eventsInfo.OnUserRetrievedEvent();
         };
@@ -3027,6 +3081,9 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
         auto action = [func = TParent::Settings.EventHandlers_.CommonHandler_,
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
+            if constexpr (!UseMigrationProtocol) {
+                CountDeliveredMessages(data);
+            }
             typename TParent::TEvent event(std::move(data));
 
             func(event);
@@ -3610,6 +3667,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
     i64 maxOffset = 0;
     i64 dataProcessed = 0;
     size_t messagesProcessed = 0;
+    std::optional<TReaderDecompressionMetrics::TTask> timings;
     for (const TMessageRange& messages : Messages) {
         auto& batch = *parent->ServerMessage.mutable_batches(messages.Batch);
         for (size_t i = messages.MessageRange.first; i < messages.MessageRange.second; ++i) {
@@ -3640,7 +3698,9 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                         if (batchCodec != Ydb::Topic::CODEC_RAW
                             && batchCodec != Ydb::Topic::CODEC_UNSPECIFIED
                         ) {
+                            TReaderDecompressionMetrics::TTask::Start(timings, PartitionStream->GetMetricsTopic(), parent->ReceivedAt);
                             const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(batch.codec()));
+                            auto timer = TReaderDecompressionMetrics::TTask::TimeCodec(timings, batch.codec());
                             codecResult = codecImpl->DecompressData(data.data());
                         } else {
                             codecResult.Messages.push_back(TDecompressedMessage{
@@ -3668,6 +3728,11 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
             auto decompressedData = parent->BuildDecompressedData(PartitionStream, messages.Batch, i, codecResult);
             DecompressedSize += decompressedData.DataSize;
             messagesProcessed += decompressedData.MessagesTaken;
+            if constexpr (!UseMigrationProtocol) {
+                if (timings) {
+                    timings->Prepared(batch.codec(), decompressedData.Messages.size());
+                }
+            }
             parent->PutDecompressedData(messages.Batch, i, std::move(decompressedData));
         }
     }
@@ -3693,6 +3758,9 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
     parent->SourceDataNotProcessed -= dataProcessed;
     auto expected = EDecompressionTaskState::InProcess;
     if (Ready->State.compare_exchange_strong(expected, EDecompressionTaskState::Ready)) {
+        if (timings) {
+            timings->Ready();
+        }
         if (auto session = parent->CbContext->LockShared()) {
             session->GetEventsQueue()->SignalReadyEvents(PartitionStream);
         }

@@ -170,7 +170,7 @@ namespace {
 #endif
         InitPersistentBuffer();
         for (auto idx : initPersistentBufferChunks) {
-            auto [it, inserted] = PersistentBufferDataSectorsInfo.insert({idx, {}});
+            auto [it, inserted] = PersistentBufferDataSectorChecksums.insert({idx, {}});
             it->second.resize(SectorInChunk);
             if (!inserted) {
                 YDB_LOG_ERROR("TDDiskActor::TDDiskActor persistent buffer has duplicated chunk index in log",

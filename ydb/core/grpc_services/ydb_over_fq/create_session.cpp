@@ -34,10 +34,10 @@ private:
     }
 };
 
-class TDeleteSessionRPC: public TRpcOperationRequestActor<TCreateSessionRPC,
+class TDeleteSessionRPC: public TRpcOperationRequestActor<TDeleteSessionRPC,
                              TGrpcRequestOperationCall<Ydb::Table::DeleteSessionRequest, Ydb::Table::DeleteSessionResponse>> {
 public:
-    using TBase = TRpcOperationRequestActor<TCreateSessionRPC,
+    using TBase = TRpcOperationRequestActor<TDeleteSessionRPC,
         TGrpcRequestOperationCall<Ydb::Table::DeleteSessionRequest, Ydb::Table::DeleteSessionResponse>>;
     using TBase::Become;
     using TBase::GetProtoRequest;

@@ -441,7 +441,7 @@ Y_UNIT_TEST_SUITE(BridgeStaleParts) {
     // the pile gets back while BSC doesn't know it has been out: the part of the pile is SYNCED by its previous sync, but
     // lacks the data written meanwhile; the bridge proxy must not take its reply as the answer
     Y_UNIT_TEST(StaleSyncedPartNotTrusted) {
-        TEnvironmentSetup env(MakeTwoPileSettings());
+        TEnvironmentSetup env(MakeLocalPileFirstSettings(false));
         const ui32 groupId = CreatePoolAndGetGroup(env);
         const auto pileGroups = GetPileGroups(env, groupId);
         UNIT_ASSERT_VALUES_EQUAL(pileGroups.size(), 2);
@@ -891,7 +891,7 @@ Y_UNIT_TEST_SUITE(BridgeStaleParts) {
     // the pile back in the data quorum, but not synchronized yet, fails the read made to it; the read is answered by the
     // synchronized pile anyway, as the failed pile isn't the one to trust, even when its answer comes first
     Y_UNIT_TEST(UntrustedPileErrorDoesNotFailRead) {
-        TEnvironmentSetup env(MakeTwoPileSettings());
+        TEnvironmentSetup env(MakeLocalPileFirstSettings(false));
         const ui32 groupId = CreatePoolAndGetGroup(env);
         const auto pileGroups = GetPileGroups(env, groupId);
 

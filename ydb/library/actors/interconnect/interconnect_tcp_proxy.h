@@ -54,6 +54,8 @@ namespace NActors {
             TDuration Ping;
             i64 ClockSkew = 0;
             TString Encryption;
+            TString Compression;
+            EInterconnectSessionVersion SessionVersion = EInterconnectSessionVersion::None;
             enum XDCFlags {
                 NONE = 0,
                 MSG_ZERO_COPY_SEND = 1,

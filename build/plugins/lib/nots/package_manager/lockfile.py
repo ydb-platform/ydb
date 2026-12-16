@@ -13,6 +13,7 @@ except Exception:
 
 LOCKFILE_VERSION = "lockfileVersion"
 WS_PREFIX = "workspace:"
+LINK_REFERENCE = re.compile(r"^link:|(?:^|\()(?:@[^/()]+/)?[^@/():]+@link:")
 
 
 class LockfilePackageMetaInvalidError(RuntimeError):
@@ -126,6 +127,7 @@ class Lockfile(object):
         # Packages without dependencies may omit the lockfile or keep an empty one.
         self.data = {LOCKFILE_VERSION: "9.0"} if data is None or data == {} else data
         self._validate_version()
+        self._validate_no_link_protocol()
 
     def _validate_version(self):
         version = (
@@ -138,6 +140,24 @@ class Lockfile(object):
                 "`ya tool nots --clean update-lockfile`"
             )
         self.data[LOCKFILE_VERSION] = "9.0"
+
+    def _validate_no_link_protocol(self):
+        # A link can appear as a specifier, a resolved version, or in a pnpm package or peer ID.
+        def find_link(value, location):
+            if isinstance(value, str) and LINK_REFERENCE.search(value):
+                raise ValueError(
+                    f"{self.path}: {location} uses unsupported protocol in {value!r}. "
+                    "Remove link: dependencies. If the project has no dependencies or overrides, "
+                    "remove the stale pnpm-lock.yaml. Otherwise, regenerate it with "
+                    "`ya tool nots install --lockfile-only`."
+                )
+            if isinstance(value, dict):
+                for key, entry in value.items():
+                    find_link(key, location)
+                    find_link(entry, f"{location}.{key}")
+
+        for section in ("importers", "packages", "snapshots", "overrides", "catalogs"):
+            find_link(self.data.get(section), section)
 
     def write(self, path=None):
         """

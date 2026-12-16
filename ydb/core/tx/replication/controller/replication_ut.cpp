@@ -106,6 +106,71 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().GetResourceId(), "");
     }
 
+    Y_UNIT_TEST(IamResourceIdAfterAlter) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Source");
+        auto& iam = *params.MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+
+        const auto check = [&](auto change, const TString& expectedId) {
+            auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+            // A resolved secret has both the reference and its runtime value.
+            replication->UpdateSecret("resolved");
+            replication->UpdateResourceId("cloud");
+            auto next = config;
+            change(*next.MutableSrcConnectionParams());
+            replication->SetConfig(std::move(next));
+            const auto& updated = replication->GetConfig().GetSrcConnectionParams().GetIamCredentials();
+            UNIT_ASSERT_VALUES_EQUAL(updated.HasResourceId(), !expectedId.empty());
+            UNIT_ASSERT_VALUES_EQUAL(replication->IsCredentialsReady(), !expectedId.empty());
+            UNIT_ASSERT_VALUES_EQUAL(updated.GetResourceId(), expectedId);
+        };
+        check([](auto&) {}, "cloud");
+        check([](auto& p) { p.SetEndpoint("other:2135"); }, "");
+        check([](auto& p) { p.SetDatabase("/Other"); }, "");
+        check([](auto& p) { p.SetEnableSsl(true); }, "");
+        check([](auto& p) { p.SetCaCert("other"); }, "");
+        check([](auto& p) { p.MutableIamCredentials()->SetServiceAccountId("other"); }, "");
+        check([](auto& p) { p.MutableIamCredentials()->MutableInitialToken()->SetTokenSecretName("/Root/other"); }, "");
+
+        iam.MutableInitialToken()->ClearTokenSecretName();
+        iam.MutableInitialToken()->SetToken("resolved");
+        check([](auto&) {}, "cloud");
+        check([](auto& p) { p.MutableIamCredentials()->MutableInitialToken()->SetToken("other"); }, "");
+    }
+
+    Y_UNIT_TEST(IamResourceIdStaysUnresolvedAcrossAlters) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Source");
+        auto& iam = *params.MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+        iam.SetResourceId("original-cloud");
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+
+        // Older SchemeShards send the original ID on both the source change and resume.
+        params.SetEndpoint("other:2135");
+        const auto apply = [&] {
+            auto next = config;
+            replication->SetConfig(std::move(next));
+        };
+        apply();
+        UNIT_ASSERT(!replication->IsCredentialsReady());
+        apply();
+        UNIT_ASSERT(!replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().HasResourceId());
+        UNIT_ASSERT(!replication->IsCredentialsReady());
+
+        replication->UpdateResourceId("new-cloud");
+        apply();
+        UNIT_ASSERT(replication->IsCredentialsReady());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().GetResourceId(), "new-cloud");
+    }
+
     Y_UNIT_TEST(InitialScanIsImmutable) {
         NKikimrReplication::TReplicationConfig config;
         config.SetInitialScan(false);
@@ -114,6 +179,29 @@ Y_UNIT_TEST_SUITE(Replication) {
         config.ClearInitialScan();
         replication->SetConfig(std::move(config));
         UNIT_ASSERT(!replication->GetConfig().GetInitialScan());
+    }
+
+    Y_UNIT_TEST(SchemaSyncModeIsImmutable) {
+        NKikimrReplication::TReplicationConfig config;
+        config.MutableSchemaSync()->SetEnabled(true);
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root/db");
+        UNIT_ASSERT(IsSchemaSync(replication->GetConfig()));
+
+        config.ClearSchemaSync();
+        replication->SetConfig(std::move(config));
+        UNIT_ASSERT(IsSchemaSync(replication->GetConfig()));
+
+        NKikimrReplication::TReplicationConfig plain;
+        auto other = MakeIntrusive<TReplication>(ui64(2), TPathId(1, 3), plain, "/Root/db");
+        plain.MutableSchemaSync()->SetEnabled(true);
+        other->SetConfig(std::move(plain));
+        UNIT_ASSERT(!IsSchemaSync(other->GetConfig()));
+    }
+
+    Y_UNIT_TEST(SchemaSyncDefaults) {
+        const NKikimrReplication::TReplicationDefaults defaults;
+        UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncPollIntervalSeconds(), 60);
+        UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncWalkIntervalSeconds(), 600);
     }
 
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {
@@ -274,6 +362,32 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(replication->GetLag());
         UNIT_ASSERT_VALUES_EQUAL(*replication->GetLag(), TDuration::Seconds(1));
         replication->RemoveTarget(base);
+        UNIT_ASSERT(!replication->GetLag());
+    }
+
+    Y_UNIT_TEST(LateTargetDoesNotHideLag) {
+        NKikimrReplication::TReplicationConfig config;
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root/db");
+        const auto first = replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/src/a", "/dst/a"));
+        auto* target = replication->FindTarget(first);
+        target->AddWorker(1);
+        target->UpdateLag(1, TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        const auto late = replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/src/b", "/dst/b"));
+        replication->MarkLateTarget(late);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        replication->FindTarget(late)->AddWorker(1);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        replication->FindTarget(late)->UpdateLag(1, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(5));
+
+        // Once reported, a silent worker makes the lag unknown again, as for any target.
+        replication->FindTarget(late)->InvalidateLag(1);
         UNIT_ASSERT(!replication->GetLag());
     }
 

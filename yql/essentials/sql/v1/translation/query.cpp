@@ -3004,7 +3004,7 @@ public:
             for (const auto& value : Values_) {
                 Node_ = L(Node_, value.Build());
             }
-        } else if (Name_ == TStringBuf("AddFileByUrl") || Name_ == TStringBuf("SetFileOption") || Name_ == TStringBuf("AddFolderByUrl") || Name_ == TStringBuf("ImportUdfs") || Name_ == TStringBuf("SetPackageVersion") || Name_ == TStringBuf("Layer")) {
+        } else if (Name_ == TStringBuf("AddFileByUrl") || Name_ == TStringBuf("SetFileOption") || Name_ == TStringBuf("AddFolderByUrl") || Name_ == TStringBuf("ImportUdfs") || Name_ == TStringBuf("SetPackageVersion") || Name_ == TStringBuf("Layer") || Name_ == TStringBuf("DynamicLibrary")) {
             Node_ = L(Node_, BuildQuotedAtom(Pos_, Name_));
             for (const auto& value : Values_) {
                 Node_ = L(Node_, value.Build());

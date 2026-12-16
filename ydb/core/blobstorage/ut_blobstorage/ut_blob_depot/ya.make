@@ -23,6 +23,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
         )
     ELSE()
         PEERDIR(
+            ydb/core/tablet_flat/test/libs/exec
             ydb/core/wrappers/ut_helpers
             ydb/library/actors/http
             ydb/library/aws_init

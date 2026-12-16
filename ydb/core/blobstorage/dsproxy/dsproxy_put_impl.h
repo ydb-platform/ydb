@@ -290,6 +290,9 @@ public:
                 }
                 auto ev = std::make_unique<TEvBlobStorage::TEvVMultiPut>(vdiskId, deadline, Blackboard.PutHandleClass,
                     false);
+                if (Blackboard.GroupQueues->UsesPerPoolHugeBlobSize.load(std::memory_order_relaxed)) {
+                    ev->Record.SetUsesPerPoolHugeBlobSize(true);
+                }
 
                 ui8 orderNumber = it->first;
                 auto vput = History.CreateVPut(itemsCount, orderNumber);

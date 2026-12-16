@@ -537,15 +537,17 @@ namespace NKikimr::NStorage {
                     failedVDisks |= {&GroupInfo->GetTopology(), failedVDiskId};
                 }
             }
-            const auto& checker = GroupInfo->GetQuorumChecker();
+            const auto& topology = GroupInfo->GetTopology();
 
             auto check = [&](auto failed, const char *base) {
-                const bool wasDegraded = checker.IsDegraded(failed) && checker.CheckFailModelForGroup(failed);
-                failed |= {&GroupInfo->GetTopology(), vdiskId};
+                const bool wasDegraded = TBlobStorageGroupInfo::IsDegraded(failed)
+                    && TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed);
+                failed |= {&topology, vdiskId};
 
-                if (!checker.CheckFailModelForGroup(failed)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) {
                     throw TExError() << "ReassignGroupDisk would render group inoperable (" << base << ')';
-                } else if (!cmd.GetIgnoreDegradedGroupsChecks() && !wasDegraded && checker.IsDegraded(failed)) {
+                } else if (!cmd.GetIgnoreDegradedGroupsChecks() && !wasDegraded
+                        && TBlobStorageGroupInfo::IsDegraded(failed)) {
                     throw TExError() << "ReassignGroupDisk would drive group into degraded state (" << base << ')';
                 }
             };
@@ -660,7 +662,7 @@ namespace NKikimr::NStorage {
                     vslot.GetVDiskIdx())};
             }
         }
-        if (!info->GetQuorumChecker().CheckFailModelForGroup(dataless)) {
+        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(dataless)) {
             const TString pileName = Self->BridgeInfo && bridgePileId->GetPileIndex() < Self->BridgeInfo->Piles.size()
                 ? Self->BridgeInfo->Piles[bridgePileId->GetPileIndex()].Name
                 : TString();

@@ -139,7 +139,7 @@ ui32 TDictionaryArray::GetIndexImpl(const ui32 index) const {
             result = arr->Value(index);
             return true;
         }
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return false;
     }));
     YDB_LOG_VERIFY(result);

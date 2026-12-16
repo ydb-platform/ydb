@@ -1553,6 +1553,72 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
             UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(json1, "__type"), "AWS.SimpleQueueService.NonExistentQueue");
         }
 
+        // AWS Java SDK v1 posts operations that carry QueueUrl to the path of that absolute URL.
+        Y_UNIT_TEST_F(TestAwsSdkSendMessageUsesQueueUrlPath, TFixture) {
+            const TString queueName = "SdkQueueUrlJson";
+            auto created = CreateQueue({{"QueueName", queueName}});
+            const TString queueUrl = GetByPath<TString>(created, "QueueUrl");
+            const TString queuePath = GetPathFromFullQueueUrl(queueUrl);
+            UNIT_ASSERT(queuePath.StartsWith("/v1/"));
+            UNIT_ASSERT(queuePath.Contains("//"));
+
+            auto ok = SendMessage({
+                {"QueueUrl", queueUrl},
+                {"MessageBody", "via-database-endpoint"},
+            });
+            UNIT_ASSERT(!GetByPath<TString>(ok, "MessageId").empty());
+
+            NJson::TJsonMap request{
+                {"QueueUrl", queueUrl},
+                {"MessageBody", "via-queue-url-path"},
+            };
+            auto res = SendHttpRequest(
+                queuePath,
+                "AmazonSQS.SendMessage",
+                request,
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, res.Body);
+            NJson::TJsonMap json;
+            UNIT_ASSERT(NJson::ReadJsonTree(res.Body, &json, true));
+            UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
+
+            // Java SDK 1.12.797 escapes the database's leading slash as %2F.
+            // The JSON body still carries QueueUrl with a literal slash.
+            const TString encodedPath = EncodeJavaSdkQueueTarget(queuePath);
+            UNIT_ASSERT_C(encodedPath.Contains("%2F"), encodedPath);
+            UNIT_ASSERT_C(!encodedPath.Contains("//"), encodedPath);
+            auto encoded = SendHttpRequest(
+                encodedPath,
+                "AmazonSQS.SendMessage",
+                NJson::TJsonMap{
+                    {"QueueUrl", queueUrl},
+                    {"MessageBody", "via-encoded-queue-url-path"},
+                },
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(encoded.HttpCode, 200, encoded.Body);
+            NJson::TJsonMap encodedJson;
+            UNIT_ASSERT(NJson::ReadJsonTree(encoded.Body, &encodedJson, true));
+            UNIT_ASSERT(!GetByPath<TString>(encodedJson, "MessageId").empty());
+
+            const TString otherDatabaseQueueUrl =
+                "http://example.amazonaws.com/v1/6//Other/4/name/16/ydb-sqs-consumer";
+            auto mismatch = SendHttpRequest(
+                queuePath,
+                "AmazonSQS.SendMessage",
+                NJson::TJsonMap{
+                    {"QueueUrl", otherDatabaseQueueUrl},
+                    {"MessageBody", "other-database"},
+                },
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(mismatch.HttpCode, 400, mismatch.Body);
+            NJson::TJsonMap mismatchJson;
+            UNIT_ASSERT(NJson::ReadJsonTree(mismatch.Body, &mismatchJson, true));
+            UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(mismatchJson, "__type"), "AccessDeniedException");
+            UNIT_ASSERT_VALUES_EQUAL(
+                GetByPath<TString>(mismatchJson, "message"),
+                "Queue url database  /Other doesn't belong to /Root");
+        }
+
         Y_UNIT_TEST_F(TestSendMessageTooBig, TFixture) {
             auto driver = MakeDriver(*this);
             const TSqsTopicPaths path;
@@ -3412,27 +3478,38 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
     Y_UNIT_TEST_F(TestGetQueueAttributesAbsoluteDlq, TFixture) {
         auto driver = MakeDriver(*this);
         UNIT_ASSERT(CreateDlqTopic(driver));
+        NYdb::TClient schemeClient(*(KikimrServer->ServerSettings));
+        schemeClient.TestMkDir("/Root", "Root");
+        UNIT_ASSERT(CreateDlqTopic(driver, "/Root/Root/DeadLetterQueue"));
+
         NYdb::NTopic::TCreateTopicSettings settings;
-        auto& consumer = settings.BeginAddSharedConsumer("consumer");
-        auto&& dlq = consumer.BeginDeadLetterPolicy();
-        dlq.Enable();
-        dlq.BeginCondition().MaxProcessingAttempts(5).EndCondition();
-        dlq.MoveAction("/Root/DeadLetterQueue");
-        dlq.EndDeadLetterPolicy();
-        consumer.EndAddConsumer();
+        for (const TString& name : {TString("consumer"), TString("nested")}) {
+            auto& consumer = settings.BeginAddSharedConsumer(name);
+            auto&& dlq = consumer.BeginDeadLetterPolicy();
+            dlq.Enable();
+            dlq.BeginCondition().MaxProcessingAttempts(5).EndCondition();
+            dlq.MoveAction(name == "consumer" ? "/Root/DeadLetterQueue" : "/Root/Root/DeadLetterQueue");
+            dlq.EndDeadLetterPolicy();
+            consumer.EndAddConsumer();
+        }
         UNIT_ASSERT(CreateTopic(driver, "topic", settings));
 
-        for (bool enableRelativePaths : {false, true}) {
-            ActorRuntime->GetAppData().FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
+        const auto readTarget = [&](const TString& consumer) {
             auto json = GetQueueAttributes({
-                {"QueueUrl", "/v1/5//Root/5/topic/8/consumer"},
+                {"QueueUrl", TStringBuilder() << "/v1/5//Root/5/topic/" << consumer.size() << "/" << consumer},
                 {"AttributeNames", NJson::TJsonArray{"RedrivePolicy"}},
             });
             NJson::TJsonValue policy;
             UNIT_ASSERT(NJson::ReadJsonTree(json["Attributes"]["RedrivePolicy"].GetString(), &policy));
-            UNIT_ASSERT_VALUES_EQUAL(policy["deadLetterTargetArn"].GetString(), enableRelativePaths
+            return policy["deadLetterTargetArn"].GetString();
+        };
+        for (bool enableRelativePaths : {false, true}) {
+            ActorRuntime->GetAppData().FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
+            UNIT_ASSERT_VALUES_EQUAL(readTarget("consumer"), enableRelativePaths
                 ? "yrn:yc:ymq:ru-central1::/v1/5//Root/15/DeadLetterQueue/8/consumer"
                 : "yrn:yc:ymq:ru-central1::/v1/5//Root/21//Root/DeadLetterQueue/8/consumer");
+            UNIT_ASSERT_VALUES_EQUAL(readTarget("nested"),
+                "yrn:yc:ymq:ru-central1::/v1/5//Root/26//Root/Root/DeadLetterQueue/6/nested");
         }
     }
 

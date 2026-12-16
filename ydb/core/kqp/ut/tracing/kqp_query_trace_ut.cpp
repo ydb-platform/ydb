@@ -991,24 +991,14 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         check(first, 17, firstTrace, false);
         check(second, 93, secondTrace, true);
 
-        // A published plan is bound in the session actor: no compile actor runs for the third table.
+        // A published plan is reused for the third table without the optimizer.
         const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(42) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
             NYdb::NQuery::TTxControl::NoTx()));
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
         const auto write = runtime.WaitFuture(client.ExecuteQuery("UPSERT INTO " + path(42) + " (id) VALUES (42u)", tx));
         UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
         const TString thirdTrace = "00-42424242424242424242424242424242-4242424242424242-01";
-        const auto third = runtime.WaitFuture(read(42, thirdTrace));
-        UNIT_ASSERT_C(third.IsSuccess(), third.GetIssues().ToString());
-        auto rows = third.GetResultSetParser(0);
-        UNIT_ASSERT(rows.TryNextRow());
-        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser(0).GetUint32(), 42);
-        const auto trace = kikimr.RunCall([&] {
-            return WaitForExternalTrace(runtime, thirdTrace, {"Bind FDW plan"});
-        });
-        const auto* bound = FindAttribute(*FindSpan(trace, "Bind FDW plan"), "ydb.compile.fdw_temp_table_plan_hit");
-        UNIT_ASSERT_C(bound && bound->value().bool_value(), trace.PrintTraces());
-        UNIT_ASSERT_C(FindSpan(trace, "Compile query") == nullptr, trace.PrintTraces());
+        check(read(42, thirdTrace), 42, thirdTrace, true);
     }
 
     Y_UNIT_TEST_TWIN(CompilerPhasesAtProductionLevel, NewRbo) {

@@ -37,11 +37,6 @@ void SkipSpaces(TStringBuf& text) {
     }
 }
 
-// A path character inside a name: a match followed by one of these is a longer name, not the path.
-bool IsPathChar(char c) {
-    return IsNameChar(c) || c == '-' || c == '.';
-}
-
 TString EscapeSlashes(TStringBuf text) {
     TString result;
     for (const char c : text) {
@@ -51,29 +46,6 @@ TString EscapeSlashes(TStringBuf text) {
         result += c;
     }
     return result;
-}
-
-// Replaces whole-path occurrences of `from` with `to`; a match glued to a longer name or path stays.
-void ReplacePath(TString& text, TStringBuf from, TStringBuf to) {
-    TString result;
-    size_t done = 0;
-    for (size_t pos = text.find(from); pos != TString::npos; pos = text.find(from, pos + 1)) {
-        if (pos < done || (pos > 0 && (IsPathChar(text[pos - 1]) || text[pos - 1] == '/'))) {
-            continue;
-        }
-        const size_t end = pos + from.size();
-        if (end < text.size() && IsPathChar(text[end])) {
-            continue;
-        }
-        result.append(text.data() + done, pos - done);
-        result += to;
-        done = end;
-    }
-    if (done == 0) {
-        return;
-    }
-    result.append(text.data() + done, text.size() - done);
-    text = std::move(result);
 }
 
 } // namespace
@@ -143,42 +115,17 @@ TMaybe<TTableBindings> TTableBindings::Parse(TStringBuf json, TString& error) {
     return result;
 }
 
-TMaybe<TStringBuf> TTableBindings::ExtractPragmaValue(TStringBuf text) {
+bool TTableBindings::FirstLineDeclaresBindings(TStringBuf text) {
     TStringBuf line = text.Before('\n');
     SkipSpaces(line);
     if (!SkipKeyword(line, "PRAGMA")) {
-        return Nothing();
+        return false;
     }
     SkipSpaces(line);
-    if (!SkipKeyword(line, "ydb.") || !SkipKeyword(line, PragmaName)) {
-        return Nothing();
+    if (!SkipKeyword(line, "ydb.") && !SkipKeyword(line, "kikimr.")) {
+        return false;
     }
-    SkipSpaces(line);
-    if (!line.SkipPrefix("=")) {
-        return Nothing();
-    }
-    SkipSpaces(line);
-    if (!line.SkipPrefix("'")) {
-        return Nothing();
-    }
-    const size_t end = line.find('\'');
-    if (end == TStringBuf::npos) {
-        return Nothing();
-    }
-    const TStringBuf value = line.Head(end);
-    if (value.Contains('\\')) {
-        return Nothing();
-    }
-    line.Skip(end + 1);
-    SkipSpaces(line);
-    if (!line.SkipPrefix(";")) {
-        return Nothing();
-    }
-    SkipSpaces(line);
-    if (!line.empty()) {
-        return Nothing();
-    }
-    return value;
+    return SkipKeyword(line, PragmaName) && (line.empty() || !IsNameChar(line.front()));
 }
 
 TStringBuf TTableBindings::StripFirstLine(TStringBuf text) {
@@ -254,15 +201,6 @@ TString TTableBindings::Render(TStringBuf text) const {
         return TString(text);
     }
     result.append(text.data() + done, text.size() - done);
-    return result;
-}
-
-TString TTableBindings::Normalize(TStringBuf text) const {
-    TString result(text);
-    for (const auto& [logical, physical] : ByLogical) {
-        ReplacePath(result, physical, logical);
-        ReplacePath(result, EscapeSlashes(physical), EscapeSlashes(logical));
-    }
     return result;
 }
 

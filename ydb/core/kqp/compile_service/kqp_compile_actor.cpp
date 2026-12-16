@@ -11,7 +11,6 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/host/kqp_host.h>
-#include <ydb/core/kqp/common/simple/table_bindings.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 
@@ -544,38 +543,6 @@ private:
 
     // A plan bound outside the compiler is served to EXPLAIN from the query cache, so it carries the
     // explain plan of this compilation with the bound tables under their logical names.
-    // False when the plan with its explain outputs exceeds the size limit.
-    bool StoreExplainInCapturedPlan(TFdwGenericPlan& captured) const {
-        if (!KqpCompileResult->PreparedQuery || !KqpCompileResult->Query) {
-            return true;
-        }
-        // The actor's QueryId was moved into the result; the text lives there now.
-        const auto& compiled = KqpCompileResult->PreparedQuery->GetPhysicalQuery();
-        const auto value = TTableBindings::ExtractPragmaValue(KqpCompileResult->Query->Text());
-        if (compiled.GetQueryPlan().empty() || !value) {
-            return true;
-        }
-        TString error;
-        const auto bindings = TTableBindings::Parse(*value, error);
-        NKikimrKqp::TPreparedQuery stored;
-        if (!bindings || !stored.ParseFromString(captured.PreparedQuery)) {
-            return true;
-        }
-        // The query plan serves EXPLAIN from the cache, the transaction plans serve Full and Profile statistics.
-        auto& physical = *stored.MutablePhysicalQuery();
-        physical.SetQueryPlan(bindings->Normalize(compiled.GetQueryPlan()));
-        physical.SetQueryAst(bindings->Normalize(compiled.GetQueryAst()));
-        for (int i = 0; i < physical.TransactionsSize() && i < compiled.TransactionsSize(); ++i) {
-            physical.MutableTransactions(i)->SetPlan(bindings->Normalize(compiled.GetTransactions(i).GetPlan()));
-        }
-        captured.PreparedQuery = stored.SerializeAsString();
-        YDB_LOG_DEBUG("Stored the explain plan in the captured generic plan",
-            {"self", SelfId()},
-            {"planBytes", physical.GetQueryPlan().size()},
-            {"totalBytes", captured.ByteSize()});
-        return captured.ByteSize() <= TFdwGenericPlan::MaxBytes;
-    }
-
     void Reply(std::optional<TString> preCboSnapshot = std::nullopt) {
         Y_ENSURE(KqpCompileResult);
         YDB_LOG_DEBUG("Send response",
@@ -592,9 +559,6 @@ private:
         responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         if (FdwPlan && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
-            if (FdwPlan->Captured && !StoreExplainInCapturedPlan(*FdwPlan->Captured)) {
-                FdwPlan->Captured.reset();
-            }
             responseEv->CapturedGenericPlan = std::move(FdwPlan->Captured);
         }
         responseEv->ReplayMessage = std::move(ReplayMessage);

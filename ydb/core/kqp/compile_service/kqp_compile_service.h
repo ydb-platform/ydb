@@ -21,7 +21,22 @@ class TPathNormalizer;
 namespace NKqp {
 
 class TKqpDbCounters;
-class TFdwPlanBuild;
+// A generic plan under construction: the waiters of FindOrStartFdwBuild get the plan, or nothing when
+// the compilation ends without one.
+class TFdwPlanBuild {
+public:
+    ~TFdwPlanBuild() {
+        Finish({});
+    }
+
+    void Finish(TFdwPlanPtr plan) {
+        if (auto notify = std::exchange(OnFinish, {})) {
+            notify(std::move(plan));
+        }
+    }
+
+    std::function<void(TFdwPlanPtr)> OnFinish;
+};
 
 enum class ECompileActorAction {
     COMPILE,
@@ -108,23 +123,6 @@ public:
     bool Insert(const std::shared_ptr<const TFdwGenericPlan>& plan);
     TFdwPlanFuture FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build);
     void EraseIfCurrent(const TFdwGenericPlan& candidate);
-    // Every generic plan compiled from this text, whatever the schemas of its tables were. The caller
-    // picks the one whose signature fits its own tables and promotes it with TouchFdwPlan.
-    TVector<TFdwPlanPtr> FindFdwPlansByText(const TFdwGenericPlanKey& textKey);
-    void TouchFdwPlan(const TFdwGenericPlan& plan);
-    // Publishes a query a session bound to a generic plan outside the compiler: promotes the plan, then
-    // inserts the result. Answers with the entry another session published for the same text meanwhile,
-    // and with nothing when the config generation moved on: the cache was cleared under the caller.
-    TKqpCompileResult::TConstPtr InsertBound(const TKqpCompileResult::TConstPtr& compileResult, const TFdwGenericPlan& plan,
-        ui64 expectedGeneration);
-
-    // The compile service bumps it on every table service config change; keys of generic plans carry it.
-    ui64 GetConfigGeneration() const {
-        return AtomicGet(ConfigGeneration);
-    }
-    void SetConfigGeneration(ui64 generation) {
-        AtomicSet(ConfigGeneration, generation);
-    }
 
     TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) {
         TGuard<TAdaptiveLock> guard(Lock);
@@ -179,9 +177,6 @@ public:
 private:
     TKqpCompileResult::TConstPtr FindByUidImpl(const TString& uid, bool promote, std::optional<bool> disablePgCompatibility = std::nullopt);
     TKqpCompileResult::TConstPtr FindByQueryImpl(const TKqpQueryId& query, bool promote);
-    // Callers hold Lock.
-    bool InsertImpl(const TKqpCompileResult::TConstPtr& compileResult);
-    void TouchFdwPlanImpl(const TFdwGenericPlan& plan);
     bool EraseByUidImpl(const TString& uid);
 
     size_t SizeImpl() const {
@@ -225,8 +220,6 @@ private:
         NThreading::TPromise<TFdwPlanPtr> Result;
     };
     THashMap<TFdwGenericPlanKey, TVector<std::shared_ptr<TPendingFdwPlan>>> PendingFdwPlans;
-    THashMap<TFdwGenericPlanKey, TVector<TFdwPlanPtr>> FdwPlansByText; // text key -> entries of Index
-    TAtomic ConfigGeneration = 0;
     TList List;
     THashSet<TItem, TItem::THash> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;

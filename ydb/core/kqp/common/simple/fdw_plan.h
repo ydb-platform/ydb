@@ -63,49 +63,21 @@ struct TFdwTableSize {
     }
 };
 
-// The text-level part of a generic plan key: the optimizer choice and the query text below the
-// bindings line. The same bytes are produced by the compiler and by the session actor.
-inline TString MakeFdwTextKey(bool newRbo, TStringBuf logicalText) {
-    TString key;
-    key.reserve(logicalText.size() + 1);
-    key.push_back(newRbo ? '1' : '0');
-    key.append(logicalText);
-    return key;
-}
-
-// A table of the plan that keeps its identity: every table the request did not bind.
-struct TFdwFixedTable {
-    TString Path; // canonical
-    ui64 OwnerId = 0;
-    ui64 TableId = 0;
-    ui64 SchemaVersion = 0;
-};
-
 struct TFdwGenericPlan {
-    // Full identity of the entry: TextKey plus the signatures of the bound and the fixed tables.
+    // Identity of the entry: the optimizer choice, the query text below the bindings line and the
+    // signatures of the bound and the fixed tables.
     TFdwGenericPlanKey Key;
-    // The part of the key a request can compute from its text alone, before compilation.
-    TFdwGenericPlanKey TextKey;
-    // Schema signature of the bound tables in the order of their logical names.
-    TString BoundSignature;
-    TVector<TFdwFixedTable> FixedTables;
     TString Graph;
     TVector<TFdwTableSize> Sizes;
-    // Serialized NKikimrKqp::TPreparedQuery with logical table references: the parameter descriptions
-    // and the physical query, so that a session can bind it without the compiler.
-    TString PreparedQuery;
+    TString PhysicalQuery; // Serialized TKqpPhyQuery with logical table references.
     TString ExplainJson; // NewRBO emits its explain plan together with the physical graph.
 
     static constexpr size_t MaxBytes = 256 * 1024;
 
     size_t ByteSize() const {
-        size_t bytes = Key.ByteSize() + TextKey.ByteSize() + BoundSignature.size() + Graph.size() + PreparedQuery.size()
-            + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize) + FixedTables.size() * sizeof(TFdwFixedTable);
+        size_t bytes = Key.ByteSize() + Graph.size() + PhysicalQuery.size() + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize);
         for (const auto& size : Sizes) {
             bytes += size.ColumnEstimates.size() * sizeof(double);
-        }
-        for (const auto& table : FixedTables) {
-            bytes += table.Path.size();
         }
         return bytes;
     }
@@ -127,7 +99,7 @@ struct TFdwPlanRequest {
     // Canonical paths of the tables of the query, logical names included, in operation order.
     TVector<TString> Paths;
     std::shared_ptr<const TFdwGenericPlan> Candidate;
-    std::shared_ptr<TFdwGenericPlan> Captured; // mutable until the compile actor publishes it
+    std::shared_ptr<const TFdwGenericPlan> Captured;
     bool Reused = false;
 };
 

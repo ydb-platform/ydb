@@ -41,9 +41,6 @@ Y_UNIT_TEST_SUITE(TableBindings) {
         // JSON text escapes the slashes; the replacement follows the spelling of the text.
         UNIT_ASSERT_VALUES_EQUAL(bindings->Render(R"({"Table":"__ydb_bind\/1","Path":"\/Root\/__ydb_bind\/0","Tables":["__ydb_bind\/10"]})"),
             R"({"Table":"\/Root\/other\/t","Path":"\/Root\/_temp\/_pool_17","Tables":["__ydb_bind\/10"]})");
-        // Normalize is the inverse: physical paths become logical names, longer names stay.
-        UNIT_ASSERT_VALUES_EQUAL(bindings->Normalize(R"(`/Root/_temp/_pool_17` /Root/_temp/_pool_170 "\/Root\/other\/t" /Root/other/t/by_v/indexImplTable)"),
-            R"(`__ydb_bind/0` /Root/_temp/_pool_170 "__ydb_bind\/1" __ydb_bind/1/by_v/indexImplTable)");
     }
 
     Y_UNIT_TEST(RejectsBadInput) {
@@ -76,19 +73,17 @@ Y_UNIT_TEST_SUITE(TableBindings) {
         UNIT_ASSERT_C(TTableBindings::Parse(tables(R"("__ydb_bind/0_9f2c1a7e":"/Root/_temp/_pool_1")"), error), error);
     }
 
-    Y_UNIT_TEST(ExtractsPragma) {
-        const TString value = R"({"version":1,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_17"}})";
-        const TString text = "PRAGMA ydb.TableBindings = '" + value + "';\nPRAGMA TablePathPrefix = \"/Root\";\nSELECT 1";
-        const auto extracted = TTableBindings::ExtractPragmaValue(text);
-        UNIT_ASSERT(extracted);
-        UNIT_ASSERT_VALUES_EQUAL(*extracted, value);
+    Y_UNIT_TEST(DetectsPragma) {
+        const TString text = "PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{\"__ydb_bind/0\":\"/Root/_temp/_pool_17\"}}';\nPRAGMA TablePathPrefix = \"/Root\";\nSELECT 1";
+        UNIT_ASSERT(TTableBindings::FirstLineDeclaresBindings(text));
         UNIT_ASSERT_VALUES_EQUAL(TTableBindings::StripFirstLine(text), "PRAGMA TablePathPrefix = \"/Root\";\nSELECT 1");
-        UNIT_ASSERT(TTableBindings::ExtractPragmaValue("  pragma YDB.tablebindings='{}' ;\n"));
-        UNIT_ASSERT(!TTableBindings::ExtractPragmaValue("PRAGMA TablePathPrefix = \"/Root\";\nPRAGMA ydb.TableBindings = '{}';"));
-        UNIT_ASSERT(!TTableBindings::ExtractPragmaValue("PRAGMA ydb.TableBindings = '{}'; SELECT 1\n"));
-        UNIT_ASSERT(!TTableBindings::ExtractPragmaValue("PRAGMA ydb.TableBindings = \"{}\";\n"));
-        UNIT_ASSERT(!TTableBindings::ExtractPragmaValue("PRAGMA ydb.TableBindings = '{\\'}';\n"));
-        UNIT_ASSERT(!TTableBindings::ExtractPragmaValue("SELECT 1"));
+        UNIT_ASSERT(TTableBindings::FirstLineDeclaresBindings("  pragma KIKIMR.tablebindings='{}' ;\n"));
+        UNIT_ASSERT(TTableBindings::FirstLineDeclaresBindings("PRAGMA ydb.TableBindings\n = '{}';"));
+        // Only the first line counts, and only the exact setting name.
+        UNIT_ASSERT(!TTableBindings::FirstLineDeclaresBindings("PRAGMA TablePathPrefix = \"/Root\";\nPRAGMA ydb.TableBindings = '{}';"));
+        UNIT_ASSERT(!TTableBindings::FirstLineDeclaresBindings("PRAGMA ydb.TableBindingsMode = '1';\n"));
+        UNIT_ASSERT(!TTableBindings::FirstLineDeclaresBindings("PRAGMA TableBindings = '{}';\n"));
+        UNIT_ASSERT(!TTableBindings::FirstLineDeclaresBindings("SELECT 1"));
         UNIT_ASSERT_VALUES_EQUAL(TTableBindings::StripFirstLine("SELECT 1"), "");
     }
 }

@@ -34,9 +34,9 @@ public:
     // Parses the JSON object. On failure returns nothing and describes the problem in `error`.
     static TMaybe<TTableBindings> Parse(TStringBuf json, TString& error);
 
-    // The pragma value when the text starts with the bindings pragma, otherwise nothing. This is a
-    // textual check for the request path; the translator parses the same pragma for compilation.
-    static TMaybe<TStringBuf> ExtractPragmaValue(TStringBuf text);
+    // True when the first line of the text is a `PRAGMA ydb.TableBindings` declaration. A presence
+    // check for the request path; the translator parses the pragma and its value for compilation.
+    static bool FirstLineDeclaresBindings(TStringBuf text);
 
     // The text after the first line: the part shared by requests that differ only in the bindings.
     static TStringBuf StripFirstLine(TStringBuf text);
@@ -82,10 +82,6 @@ public:
     // physical path. Display only: the physical path keeps the spelling of the bindings. JSON text
     // with escaped slashes (`__ydb_bind\/0`) is handled, the replacement is escaped the same way.
     TString Render(TStringBuf text) const;
-
-    // The inverse of Render for a text to store with a generic plan: every bound physical path
-    // becomes its logical name, in plain and in JSON-escaped spelling.
-    TString Normalize(TStringBuf text) const;
 
     // Canonical JSON in the pragma format, with the entries in the order of the logical names.
     TString ToJson() const;

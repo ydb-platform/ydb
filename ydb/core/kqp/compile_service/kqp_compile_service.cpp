@@ -62,21 +62,6 @@ struct TKqpCompileSettings {
 };
 
 // Shared by the compile actor doing the lookup and the service publishing its result.
-class TFdwPlanBuild {
-public:
-    ~TFdwPlanBuild() {
-        Finish({});
-    }
-
-    void Finish(TFdwPlanPtr plan) {
-        if (auto notify = std::exchange(OnFinish, {})) {
-            notify(std::move(plan));
-        }
-    }
-
-    std::function<void(TFdwPlanPtr)> OnFinish;
-};
-
 struct TKqpCompileRequest {
     TKqpCompileRequest(const TActorId& sender, const TString& uid, TKqpQueryId query, const TKqpCompileSettings& compileSettings,
         const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TString& clientAddress, TKqpDbCountersPtr dbCounters, const TGUCSettings::TPtr& gUCSettings,
@@ -533,7 +518,6 @@ private:
 
             QueryCache->Clear();
             ++ConfigGeneration;
-            QueryCache->SetConfigGeneration(ConfigGeneration);
         }
 
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
@@ -1046,7 +1030,7 @@ private:
         if (request.CompileSettings.KeepInCache && !request.CompileSettings.IsQueryActionPrepare
             && !request.RecompileByUid && !request.CollectDiagnostics
             && AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache()
-            && TTableBindings::ExtractPragmaValue(request.Query.Text())) {
+            && TTableBindings::FirstLineDeclaresBindings(request.Query.Text())) {
             fdwPlan = std::make_shared<TFdwPlanRequest>();
             fdwPlan->QueryContext = request.Query.CompilationContextKey();
             fdwPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
@@ -1228,24 +1212,6 @@ TVector<TKqpQueryCacheSnapshot::TEntry> TKqpQueryCacheSnapshot::GetSnapshot() co
 
 bool TKqpQueryCache::Insert(const TKqpCompileResult::TConstPtr& compileResult) {
     TGuard<TAdaptiveLock> guard(Lock);
-    return InsertImpl(compileResult);
-}
-
-TKqpCompileResult::TConstPtr TKqpQueryCache::InsertBound(const TKqpCompileResult::TConstPtr& compileResult,
-        const TFdwGenericPlan& plan, ui64 expectedGeneration) {
-    TGuard<TAdaptiveLock> guard(Lock);
-    if (GetConfigGeneration() != expectedGeneration) {
-        return nullptr;
-    }
-    TouchFdwPlanImpl(plan);
-    if (auto existing = FindByQueryImpl(*compileResult->Query, /*promote=*/true)) {
-        return existing;
-    }
-    InsertImpl(compileResult);
-    return compileResult;
-}
-
-bool TKqpQueryCache::InsertImpl(const TKqpCompileResult::TConstPtr& compileResult) {
     auto ts = TInstant::Now();
     InsertQuery(compileResult);
 
@@ -1270,12 +1236,6 @@ bool TKqpQueryCache::AddToLru(TItem& item) {
 void TKqpQueryCache::Forget(const TItem& unlinked) {
     if (const auto& plan = unlinked.Value.GenericPlan) {
         DecBytes(plan->ByteSize());
-        if (const auto it = FdwPlansByText.find(plan->TextKey); it != FdwPlansByText.end()) {
-            EraseIf(it->second, [&](const TFdwPlanPtr& entry) { return entry.get() == plan.get(); });
-            if (it->second.empty()) {
-                FdwPlansByText.erase(it);
-            }
-        }
     } else {
         const auto& result = *unlinked.Value.CompileResult;
         DecBytes(result.PreparedQuery->ByteSize() + unlinked.Value.ReplayMessage.size());
@@ -1562,7 +1522,6 @@ void TKqpQueryCache::Clear() {
     List = TList(List.GetMaxSize());
     Index.clear();
     QueryIndex.clear();
-    FdwPlansByText.clear();
     ByteSize = 0;
     Snapshot.Clear();
     WarmupPendingHitUids.clear();
@@ -1618,29 +1577,7 @@ bool TKqpQueryCache::Insert(const std::shared_ptr<const TFdwGenericPlan>& plan) 
     auto [it, inserted] = Index.emplace(std::move(item));
     Y_ABORT_UNLESS(inserted);
     IncBytes(plan->ByteSize());
-    FdwPlansByText[plan->TextKey].push_back(plan);
     return AddToLru(const_cast<TItem&>(*it));
-}
-
-TVector<TFdwPlanPtr> TKqpQueryCache::FindFdwPlansByText(const TFdwGenericPlanKey& textKey) {
-    TGuard<TAdaptiveLock> guard(Lock);
-    const auto* plans = FdwPlansByText.FindPtr(textKey);
-    return plans ? *plans : TVector<TFdwPlanPtr>{};
-}
-
-void TKqpQueryCache::TouchFdwPlan(const TFdwGenericPlan& plan) {
-    TGuard<TAdaptiveLock> guard(Lock);
-    TouchFdwPlanImpl(plan);
-}
-
-void TKqpQueryCache::TouchFdwPlanImpl(const TFdwGenericPlan& plan) {
-    const TItem lookup(plan.Key);
-    const auto it = Index.find(lookup);
-    if (it != Index.end() && it->Value.GenericPlan.get() == &plan) {
-        auto& item = const_cast<TItem&>(*it);
-        item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
-        List.Promote(&item);
-    }
 }
 
 TFdwPlanFuture TKqpQueryCache::FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build) {

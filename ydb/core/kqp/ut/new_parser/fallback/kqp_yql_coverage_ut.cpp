@@ -19,6 +19,11 @@ struct TCoverageFixture {
 
     TKikimrSettings Settings(bool native, bool optimizerFallback) {
         NKikimrConfig::TAppConfig app;
+        // The KQP proxy initializes YQL's filter during bootstrap, before the
+        // runner applies LogSettings to the actor logger. Configure both filters.
+        auto* yqlLog = app.MutableLogConfig()->AddEntry();
+        yqlLog->SetComponent("KQP_YQL");
+        yqlLog->SetLevel(NActors::NLog::PRI_INFO);
         auto* config = app.MutableTableServiceConfig();
         config->SetEnableNewYqlParser(native);
         config->SetEnableNewRBO(true);
@@ -56,8 +61,15 @@ struct TCoverageFixture {
         UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
         if (requireNative) {
             UNIT_ASSERT(Native);
-            const auto evidence = Logs.Snapshot().substr(start);
-            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+            // The logger actor may flush the compilation record after the query response.
+            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+            TString evidence;
+            do {
+                evidence = Logs.Snapshot().substr(start);
+                if (evidence.Contains("New YQL native execution contract built")) { break; }
+                Sleep(TDuration::MilliSeconds(10));
+            } while (TInstant::Now() < deadline);
+            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), sql << "\n" << evidence);
             UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
         }
         return result;

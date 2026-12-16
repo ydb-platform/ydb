@@ -3,6 +3,7 @@
 #include "private_events.h"
 #include "schema_sync.h"
 #include "target_base.h"
+#include "util.h"
 
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 
@@ -17,6 +18,7 @@
 #include <library/cpp/protobuf/interop/cast.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/string/builder.h>
 
 #include <variant>
 
@@ -420,9 +422,19 @@ public:
             };
             if (target->GetIssue()) {
                 addIssue(target->GetIssue());
+            } else if (const auto* heldError = replication->GetHeldError(tid)) {
+                auto& issue = *item.AddIssues();
+                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
+                TString message = TStringBuilder() << "Worker stopped, waiting for a schema sync round: " << *heldError;
+                issue.set_message(TruncatedIssue(message));
             }
             if (const auto* issue = topicIssues.FindPtr(tid); issue && *issue != target->GetIssue()) {
                 addIssue(*issue);
+            }
+            for (const auto& index : target->GetNotReplicatedIndexes()) {
+                auto& issue = *item.AddIssues();
+                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
+                issue.set_message(TStringBuilder() << "Source index was left out of the destination: " << index);
             }
 
             const auto* stats = PrivEv ? PrivEv->Get()->Result.FindPtr(tid) : nullptr;

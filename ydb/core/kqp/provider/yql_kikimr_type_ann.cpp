@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <type_traits>
 
 namespace NYql {
 namespace {
@@ -1229,6 +1230,39 @@ public:
     }
 
 private:
+    template <typename TSettings>
+    static bool ParseDataPlacementSettings(TCoNameValueTupleList settings, TSettings& result,
+        TStringBuf entity, TExprContext& ctx)
+    {
+        for (auto setting : settings) {
+            const auto name = setting.Name().Value();
+            if constexpr (std::is_same_v<TSettings, TTier>) {
+                if (name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor") {
+                    auto& target = name == "key_index_in_descriptor"
+                        ? result.KeyIndexInDescriptor : result.GroupIndexesInDescriptor;
+                    target = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
+                    continue;
+                }
+            }
+            if (name == "name") {
+                result.Name = TString(setting.Value().Cast<TCoAtom>().Value());
+            } else if (name == "data") {
+                result.Data = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+            } else if (name == "compression") {
+                result.Compression = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+            } else if (name == "compression_level") {
+                result.CompressionLevel = FromString<i32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+            } else if (name == "cache_mode") {
+                result.CacheMode = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+            } else {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << "Unknown " << entity << " setting name: " << name));
+                return false;
+            }
+        }
+        return true;
+    }
+
     virtual TStatus HandleWriteTable(TKiWriteTable node, TExprContext& ctx) override {
         if (!EnsureWorldType(node.World().Ref(), ctx)) {
             return TStatus::Error;
@@ -2259,31 +2293,36 @@ private:
         for (auto columnFamily : create.ColumnFamilies()) {
             if (auto maybeTupleList = columnFamily.Maybe<TCoNameValueTupleList>()) {
                 TColumnFamily family;
-                for (auto familySetting : maybeTupleList.Cast()) {
-                    auto name = familySetting.Name().Value();
-                    if (name == "name") {
-                        family.Name = TString(familySetting.Value().Cast<TCoAtom>().Value());
-                    } else if (name == "data") {
-                        family.Data = TString(
-                            familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else if (name == "compression") {
-                        family.Compression = TString(
-                            familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else if (name == "compression_level") {
-                        family.CompressionLevel = FromString<i32>(familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
-                    } else if (name == "cache_mode") {
-                        family.CacheMode = TString(
-                            familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else {
-                        ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                            TStringBuilder() << "Unknown column family setting name: " << name));
-                        return TStatus::Error;
-                    }
+                if (!ParseDataPlacementSettings(maybeTupleList.Cast(), family, "column family", ctx)) {
+                    return TStatus::Error;
                 }
                 meta->ColumnFamilies.push_back(family);
+            }
+        }
+
+        // ParseWriteTableSettings forwards the KQP-specific "tiers" option through Other.
+        for (const auto& setting : create.Settings()) {
+            if (setting.Name().Value() != "tiers") {
+                continue;
+            }
+            const auto tiers = setting.Value().Maybe<TExprList>();
+            if (!tiers) {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Pos()), "Expected a list of tiers"));
+                return TStatus::Error;
+            }
+            if (!tiers.Cast().Empty() && meta->TableType == ETableType::ExternalTable) {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Pos()), "TIER is only supported for row tables"));
+                return TStatus::Error;
+            }
+            for (const auto& entry : tiers.Cast()) {
+                const auto tier = entry.Maybe<TCoNameValueTupleList>();
+                if (!tier) {
+                    ctx.AddError(TIssue(ctx.GetPosition(entry.Pos()), "Expected a list of tier settings"));
+                    return TStatus::Error;
+                }
+                if (!ParseDataPlacementSettings(tier.Cast(), meta->Tiers.emplace_back(), "tier", ctx)) {
+                    return TStatus::Error;
+                }
             }
         }
 
@@ -3035,6 +3074,12 @@ private:
                 if (table->Metadata->IsOlap()) {
                     ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
                         "Column FAMILY is not supported for column tables"));
+                    return TStatus::Error;
+                }
+            } else if (name == "addTiers" || name == "alterTiers") {
+                if (table->Metadata->IsOlap()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
+                        "TIER is not supported for column tables"));
                     return TStatus::Error;
                 }
             } else if (name == "addStatistics") {

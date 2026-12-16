@@ -319,6 +319,10 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
                 .Done().Ptr();
                 // clang-format on
             } else {
+                // An explicit pragma overrides the single-shard default for an unsorted LIMIT, including with zero.
+                if (MaxSequentialReadsInFlight) {
+                    settings.SequentialInFlight = *MaxSequentialReadsInFlight;
+                }
                 // clang-format off
                 sourceSettings = Build<TKqpReadRangesSourceSettings>(Ctx, Pos)
                     .Table(Read.TableCallable)

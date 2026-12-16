@@ -506,6 +506,7 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
         result.push_back(new TUpdateMainTableOnIndexMove(NextPartId(nextId, result), mainTableAlter));
     }
 
+    bool replacingGlobalSyncIndex = false;
     {
         TPath::TChecker checks = dstIndexPath.Check();
         checks
@@ -527,11 +528,15 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
             if (NCdcStreamAtTable::HasCdcStreamOnImplTables(dstIndexPath)) {
                 return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams")};
             }
+
+            replacingGlobalSyncIndex = tx.GetInternal() && context.SS->IsActiveIndexRebuildReplacement(*srcIndexPath.Base());
             AddDropIndex(result, nextId, dstIndexPath);
         }
     }
 
-    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), MoveTableIndexTask(srcIndexPath, dstIndexPath)));
+    auto moveIndex = MoveTableIndexTask(srcIndexPath, dstIndexPath);
+    moveIndex.SetInternal(replacingGlobalSyncIndex);
+    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), moveIndex));
 
     for(const auto& implTable : srcIndexPath.Base()->GetChildren()) {
         TString srcImplTableName = implTable.first;
@@ -544,7 +549,9 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
 
         TPath dstImplTable = dstIndexPath.Child(srcImplTableName);
 
-        result.push_back(CreateMoveTable(NextPartId(nextId, result), MoveTableTask(srcImplTable, dstImplTable)));
+        auto moveTable = MoveTableTask(srcImplTable, dstImplTable);
+        moveTable.SetInternal(replacingGlobalSyncIndex);
+        result.push_back(CreateMoveTable(NextPartId(nextId, result), moveTable));
         AddMoveSequences(nextId, result, srcImplTable, dstImplTable.PathString(), GetLocalSequences(context, srcImplTable));
     }
 

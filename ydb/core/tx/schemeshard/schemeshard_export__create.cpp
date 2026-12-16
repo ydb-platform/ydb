@@ -610,7 +610,7 @@ private:
         auto& item = exportInfo.Items[itemIdx];
 
         auto propose = BackupPropose(Self, txId, exportInfo, itemIdx);
-        if (NeedsS3IndexSchemaCheck(exportInfo, item)) {
+        if (NeedsIndexSchemaCheck(exportInfo, item)) {
             const auto snapshot = TPath::Resolve(ExportItemPathName(Self, exportInfo, itemIdx), Self);
             if (snapshot.IsResolved() && !snapshot.IsDeleted()) {
                 const auto& description = propose->Record.GetTransaction(0).GetBackup().GetTable();
@@ -1100,8 +1100,9 @@ private:
         return itemPath.Base()->PathId;
     }
 
-    static bool NeedsS3IndexSchemaCheck(const TExportInfo& exportInfo, const TExportInfo::TItem& item) {
-        return exportInfo.Kind == TExportInfo::EKind::S3 && exportInfo.IncludeIndexData
+    static bool NeedsIndexSchemaCheck(const TExportInfo& exportInfo, const TExportInfo::TItem& item) {
+        return (exportInfo.Kind == TExportInfo::EKind::S3 || exportInfo.Kind == TExportInfo::EKind::FS)
+            && exportInfo.IncludeIndexData
             && item.SourcePathType == NKikimrSchemeOp::EPathTypeTable;
     }
 
@@ -1188,7 +1189,7 @@ private:
                     << item.SourcePathName << '/' << *planned.begin() << "'";
             }
 
-            if (NeedsS3IndexSchemaCheck(exportInfo, item)) {
+            if (NeedsIndexSchemaCheck(exportInfo, item)) {
                 const auto description = DescribeExportPath(Self, item.SourcePathId);
                 if (auto issue = FindIndexSchemaMismatch(item, description, std::move(copiedIndexTables))) {
                     return issue;

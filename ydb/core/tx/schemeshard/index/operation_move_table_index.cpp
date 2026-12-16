@@ -412,9 +412,11 @@ public:
             }
 
             if (checks) {
-                checks
-                    .DepthLimit()
-                    .IsValidLeafName(context.UserToken.Get());
+                // An internal rebuild replaces an existing private index path.
+                if (!Transaction.GetInternal()) {
+                    checks.DepthLimit();
+                }
+                checks.IsValidLeafName(context.UserToken.Get());
             }
 
             if (!checks) {

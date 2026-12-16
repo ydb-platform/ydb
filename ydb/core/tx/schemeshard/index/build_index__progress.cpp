@@ -5326,6 +5326,7 @@ public:
 struct TSchemeShard::TIndexBuilder::TTxReplyModify: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
+    bool ScheduleCleanupRetry = false;
 public:
     explicit TTxReplyModify(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& modifyResult)
         : TTxReply(self, InvalidIndexBuildId)
@@ -5580,11 +5581,25 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
-            if (shouldRetry()) {
+            const bool waitForCopy = shouldRetry();
+            bool retryCleanup = false;
+            if (record.GetStatus() != NKikimrScheme::StatusAccepted && buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
+                // Keep the build active while the finalized replacement still exists.
+                const auto replacement = TPath::Init(buildInfo.TablePathId, Self).Child(buildInfo.RebuildIndexName);
+                retryCleanup = replacement.IsResolved() && !replacement.IsDeleted() && Self->IsActiveIndexRebuildReplacement(*replacement.Base());
+            }
+
+            if (waitForCopy || retryCleanup) {
                 buildInfo.ApplyTxId = InvalidTxId;
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
                 buildInfo.ApplyTxDone = false;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
+                Self->TxIdToIndexBuilds.erase(txId);
+
+                if (!waitForCopy) {
+                    ScheduleCleanupRetry = true;
+                    return true;
+                }
             } else {
                 buildInfo.ApplyTxStatus = record.GetStatus();
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
@@ -5712,6 +5727,12 @@ public:
         Progress(BuildId);
 
         return true;
+    }
+
+    void DoComplete(const TActorContext& ctx) override {
+        if (ScheduleCleanupRetry) {
+            ctx.Schedule(TDuration::Seconds(1), new TEvPrivate::TEvRetryIndexBuildCleanup(BuildId));
+        }
     }
 };
 

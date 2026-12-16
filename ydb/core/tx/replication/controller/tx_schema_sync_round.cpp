@@ -89,7 +89,7 @@ public:
         for (const ui64 tid : result.ScanDone) {
             if (Replication->FindTarget(tid) && !Replication->IsInitialSyncDone(tid)) {
                 Replication->MarkInitialSyncDone(tid);
-                db.Table<Schema::Targets>().Key(rid, tid).Update(NIceDb::TUpdate<Schema::Targets::InitialScanDone>(true));
+                db.Table<Schema::Targets>().Key(rid, tid).Update(NIceDb::TUpdate<Schema::Targets::InitialSyncDone>(true));
             }
         }
 

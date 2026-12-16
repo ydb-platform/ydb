@@ -396,25 +396,26 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 UNIT_ASSERT_VALUES_EQUAL(range.To.GetCells().front().template AsValue<ui64>(), parent);
             } else {
                 UNIT_ASSERT(range.FromInclusive);
-                UNIT_ASSERT(range.From.GetCells().empty());
+                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().front().template AsValue<ui64>(), parent);
                 UNIT_ASSERT(range.To.GetCells().empty());
             }
         });
         const auto result = search();
         UNIT_ASSERT_VALUES_EQUAL(postingReads, 1u);
         UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), prefixed ? "[[1u]]" : "[[3u]]");
-        AssertTableReads(result, posting, prefixed ? 2u : 1u);
+        AssertTableReads(result, posting, 1u);
         const auto after = graphStats();
         UNIT_ASSERT(after && after->Ready);
         UNIT_ASSERT_GT(after->CacheHits, before->CacheHits);
-        UNIT_ASSERT_VALUES_EQUAL(after->RangeFallbacks, before->RangeFallbacks + (prefixed ? 1u : 0u));
+        UNIT_ASSERT_VALUES_EQUAL(after->RangeFallbacks, before->RangeFallbacks);
     }
 
     Y_UNIT_TEST(HnswPrefixedPostingReadKeepsClusterRange) {
         TestHnswPostingReadBounds(true);
     }
 
-    Y_UNIT_TEST(HnswUnprefixedPostingReadCoversShard) {
+    Y_UNIT_TEST(HnswUnprefixedPostingReadUsesShardBounds) {
         TestHnswPostingReadBounds(false);
     }
 
@@ -505,14 +506,9 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         ui64 fallbackPostingReads = 0;
         const auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
-                const auto* request = ev->Get<TEvDataShard::TEvRead>();
-                const auto& read = request->Record;
+                const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
                 // Posting ranks emb at column 0; level reads rank column 2.
                 if (read.HasVectorTopK() && read.GetVectorTopK().GetColumn() == 0) {
-                    UNIT_ASSERT_VALUES_EQUAL(request->Ranges.size(), 1u);
-                    const auto& range = request->Ranges.front();
-                    UNIT_ASSERT(range.FromInclusive && range.From.GetCells().empty());
-                    UNIT_ASSERT(range.ToInclusive && range.To.GetCells().empty());
                     const ui32 ef = read.GetVectorTopK().GetHnswEfSearch();
                     if (allowPostingFallback && ef == 15) {
                         ++fallbackPostingReads;

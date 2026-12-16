@@ -266,6 +266,11 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         Tests::TServerSettings settings(ports.GetPort());
         settings.SetUseRealThreads(false);
         settings.AppConfig->MutableDomainsConfig()->MutableSecurityConfig()->AddAdministrationAllowedSIDs("admins");
+        const auto auditLines = std::make_shared<std::vector<std::string>>();
+        settings.SetAuditLogBackendLines(auditLines);
+        auto* auditConfig = settings.AppConfig->MutableAuditConfig()->AddLogClassConfig();
+        auditConfig->SetLogClass(NKikimrConfig::TAuditConfig::TLogClassConfig::ClusterAdmin);
+        auditConfig->SetEnableLogging(true);
         settings.CreateTicketParser = NKikimr::CreateTicketParser;
         Tests::TServer server(settings);
         auto* runtime = server.GetRuntime();
@@ -273,6 +278,23 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const auto sendRequest = [&](const NACLib::TUserToken& user) {
             runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new NMon::TEvHttpInfo(request, user.SerializeAsString())), 0);
             return runtime->GrabEdgeEvent<NMon::TEvHttpInfoRes>()->Answer;
+        };
+        const auto isClearAudit = [](const std::string& line) {
+            return line.find("operation=CLEAR CACHED TICKET ERRORS") != std::string::npos;
+        };
+        const auto checkAudit = [&](const TString& subject, const TString& status, size_t removed) {
+            runtime->WaitFor("ticket cache audit record", [&] { return AnyOf(*auditLines, isClearAudit); }, TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(CountIf(*auditLines, isClearAudit), 1);
+            const TString line(*FindIf(*auditLines, isClearAudit));
+            UNIT_ASSERT_STRING_CONTAINS(line, "component=ticket-parser");
+            UNIT_ASSERT_STRING_CONTAINS(line, "subject=" + subject);
+            UNIT_ASSERT_STRING_CONTAINS(line, "remote_address=localhost");
+            UNIT_ASSERT_STRING_CONTAINS(line, "node_id=" + ToString(runtime->GetNodeId()));
+            UNIT_ASSERT_STRING_CONTAINS(line, "status=" + status);
+            UNIT_ASSERT_STRING_CONTAINS(line, "removed=" + ToString(removed));
+            UNIT_ASSERT_VALUES_EQUAL(line.Contains("reason=Access denied"), status == "ERROR");
+            UNIT_ASSERT(!line.Contains("raw-admin-token"));
+            auditLines->clear();
         };
         const auto authorize = [&](const TString& ticket) {
             runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvAuthorizeTicket({
@@ -295,7 +317,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const auto cacheMisses = counters->GetCounter("TicketsCacheMiss", true);
         const auto missesBeforeClear = cacheMisses->Val();
 
-        const NACLib::TUserToken admin("alice", {"admins"});
+        const NACLib::TUserToken admin("raw-admin-token", "alice", {"admins"});
         const NACLib::TUserToken viewer("bob", {});
         request.Query.InsertUnescaped("action", "clear_cache");
         const auto page = sendRequest(admin);
@@ -305,17 +327,24 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         request.Method = HTTP_METHOD_POST;
         UNIT_ASSERT_STRING_CONTAINS(sendRequest(viewer), "User Tokens"); // The action must come from the form.
+        UNIT_ASSERT(!AnyOf(*auditLines, isClearAudit));
         request.Form.InsertUnescaped("action", "clear_cache");
         UNIT_ASSERT_STRING_CONTAINS(sendRequest(viewer), "403 Forbidden");
+        checkAudit("bob", "ERROR", 0);
         UNIT_ASSERT(authorize("user@system")->HasError());
         UNIT_ASSERT_VALUES_EQUAL(cacheMisses->Val(), missesBeforeClear);
         UNIT_ASSERT_STRING_CONTAINS(sendRequest(admin), "303 See Other");
+        checkAudit("alice", "SUCCESS", 2);
 
         request.Method = HTTP_METHOD_GET;
         const auto afterClear = sendRequest(admin);
         UNIT_ASSERT_STRING_CONTAINS(afterClear, "User Tokens</td><td>2</td>");
         UNIT_ASSERT_STRING_CONTAINS(afterClear, "Refresh Queue</td><td>2</td>");
         UNIT_ASSERT_STRING_CONTAINS(afterClear, TStringBuilder() << "Refresh Queue Time</td><td>" << firstRefresh);
+
+        request.Method = HTTP_METHOD_POST;
+        UNIT_ASSERT_STRING_CONTAINS(sendRequest(admin), "303 See Other");
+        checkAudit("alice", "SUCCESS", 0);
 
         UNIT_ASSERT(!authorize("first@builtin")->HasError());
         UNIT_ASSERT(!authorize("second@builtin")->HasError());

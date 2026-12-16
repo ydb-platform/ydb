@@ -343,6 +343,13 @@ void TBlocksDirtyMap::WriteFinished(
     TBlockRange16 range,
     TWriteHostsState hosts)
 {
+    if (hosts.Requested.Empty()) {
+        // No request was sent, so there is no copy to erase or to cover.
+        RemovePBuffer(pBufferKey);
+        MaybeAdvanceRestoreBarrier();
+        return;
+    }
+
     // Every write is pre-registered as pending at generation time (see
     // RegisterInflightWrite), so the entry always exists here.
     auto item = Inflight.GetValue(pBufferKey);

@@ -382,6 +382,25 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             eraseHints.DebugPrint());
     }
 
+    // A write rejected before any request is sent has no copy anywhere.
+    Y_UNIT_TEST(ShouldForgetWriteWithoutRequests)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+
+        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->WriteFinished(MakeKey(5), range, TWriteHostsState{});
+
+        // The record does not stay and does not hold the PBuffer cleanup.
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+        UNIT_ASSERT(!dirtyMap->GetSafeBarrierForErase().has_value());
+    }
+
     Y_UNIT_TEST(ShouldEraseConfirmedCopiesOfWriteWithoutQuorum)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();

@@ -107,6 +107,8 @@ void TInflightInfo::OnWriteWithoutQuorum(TWriteHostsState hosts)
 {
     Y_ABORT_UNLESS(State == EState::PBufferPendingWrite);
     Y_ABORT_UNLESS(WriteHosts.WithCopy.Count() == 0);
+    // A record with no requested host has nothing to erase or to cover.
+    Y_ABORT_UNLESS(!hosts.Requested.Empty());
     Y_ABORT_UNLESS(hosts.WithCopy.Count() < QuorumDirectBlockGroupHostCount);
 
     Y_ABORT_UNLESS(hosts.WithCopy.Exclude(hosts.Requested).Empty());

@@ -500,14 +500,40 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         return nullptr;
     }
 
-    static TSharedPageRef MakeGlobsPageRef(TSharedData body) {
-        auto ref = TSharedPageRef::MakePrivate(std::move(body));
-        ref.SetType(EPage::Globs);
+    bool TryShareGlobsBody(TPage& page, const TSharedData& raw) {
+        if (page.BodyAccountedAsMetadata) {
+            return true;
+        }
+        const auto body = page.Pin();
+        page.UnPin();
+        if (body.data() != raw.data() && !page.TryMove(raw)) {
+            return false;
+        }
+        SetGlobsBodyAccountedAsMetadata(page, true);
+        return true;
+    }
+
+    TSharedPageRef GetGlobsPageRef(TCollection& source, const NTable::NPage::TExtBlobs& blobs) {
+        auto* page = EnsurePage(source, blobs.Origin->Location, ECacheMode::Regular);
+        if (!page->HasMissingBody()) {
+            TryShareGlobsBody(*page, blobs.Raw);
+            return MakePageRef(page);
+        }
+
+        page->ProvideBody(blobs.Raw);
+        page->State = PageStateEvicted;
+        Y_DEBUG_ABORT_UNLESS(!page->BodyAccountedAsMetadata);
+        page->BodyAccountedAsMetadata = true;
+        AddPassivePage(page);
+        auto ref = MakePageRef(page);
+        // The returned reference owns the use, so the passive page can leave when replies release it
+        const bool needsGc = page->UnUse();
+        Y_DEBUG_ABORT_UNLESS(!needsGc);
         return ref;
     }
 
     bool TryAddCachedGlobsPage(
-        const TCollection& collection,
+        TCollection& collection,
         const TPageLocation& location,
         TVector<TEvResult::TLoaded>& readyPages,
         TVector<TPageOffset>* pagesFromCacheTraceLog)
@@ -527,7 +553,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         if (pagesFromCacheTraceLog) {
             pagesFromCacheTraceLog->push_back(location.Offset);
         }
-        readyPages.emplace_back(location.Offset, location.Size, MakeGlobsPageRef(blobs->Raw));
+        readyPages.emplace_back(
+            location.Offset, location.Size, GetGlobsPageRef(collection, *blobs));
         return true;
     }
 
@@ -554,15 +581,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
                 page->Type == location.Type
                 && page->Size == location.Size
                 && page->Crc32 == location.Crc32);
-            if (page->State == PageStateLoaded || page->State == PageStateEvicted) {
-                const auto body = page->Pin();
-                page->UnPin();
-                if (body.data() == blobs->Raw.data() || page->TryMove(blobs->Raw)) {
-                    if (!page->BodyAccountedAsMetadata) {
-                        SetGlobsBodyAccountedAsMetadata(*page, true);
-                    }
-                    return;
-                }
+            if (!page->HasMissingBody() && TryShareGlobsBody(*page, blobs->Raw)) {
+                return;
             }
             if (page->State == PageStateLoaded) {
                 THashSet<TCollection*> recheck;
@@ -571,11 +591,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
                 CheckExpiredCollections(std::move(recheck));
             } else if (page->HasMissingBody()) {
                 CompletePageRequests(*source, location.Offset, [&] {
-                    return MakeGlobsPageRef(blobs->Raw);
+                    return GetGlobsPageRef(*source, *blobs);
                 });
-                RemoveAlivePage(page);
-                Y_ENSURE(source->PageSet.ErasePage(location.Offset));
-                TryDropExpiredCollection(*source);
+                if (page->HasMissingBody()) {
+                    RemoveAlivePage(page);
+                    Y_ENSURE(source->PageSet.ErasePage(location.Offset));
+                    TryDropExpiredCollection(*source);
+                }
             }
         }
     }

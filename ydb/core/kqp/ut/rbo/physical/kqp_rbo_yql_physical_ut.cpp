@@ -2626,6 +2626,92 @@ PRAGMA ydb.OptimizerHints = '
                              << JoinSeq(", ", hashFuncs) << "\n" << plan);
     }
 
+    Y_UNIT_TEST_TWIN(StageAssignmentCastsJoinKeys, SharedInput) {
+        NTests::TIdTestContext f;
+        f.Config->SetEnableQueryServiceSpilling(true);
+        f.Config->_KqpEnableSpilling = true;
+        f.QueryCtx->Type = EKikimrQueryType::Query;
+        const auto a = f.Id(), b = f.Id();
+        auto setTypes = [&](IOperator& op, TInfoUnitId wide) {
+            TVector<const TItemExprType*> fields;
+            for (const auto id : op.GetOutputIUs()) {
+                fields.push_back(f.ExprCtx.MakeType<TItemExprType>(f.ExprCtx.GetIndexAsString(id),
+                    f.ExprCtx.MakeType<TDataExprType>(id == wide ? EDataSlot::Int64 : EDataSlot::Int32)));
+            }
+            op.Type = f.ExprCtx.MakeType<TListExprType>(f.ExprCtx.MakeType<TStructExprType>(fields));
+        };
+        auto source = f.Read(SharedInput ? TUnorderedIUs{a, b} : TUnorderedIUs{a});
+        setTypes(*source, b);
+        TIntrusivePtr<IOperator> left = source, right;
+        auto rightKey = b;
+        if (SharedInput) {
+            auto hub = TReplicate::Create(source, f.Pos, f.Props.InfoUnitRegistry);
+            left = hub->AddOutput();
+            auto port = hub->AddOutput();
+            rightKey = port->GetRebindings().At(b);
+            right = port;
+            setTypes(*left, b);
+            setTypes(*right, rightKey);
+        } else {
+            right = f.Read({b});
+            setTypes(*right, b);
+        }
+        auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{a, rightKey}});
+        join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        auto root = f.Root(join, {{a, "original"}});
+        UNIT_ASSERT(join->GetLeftInput() == left);
+
+        TAssignStagesStage().RunStage(*root, f.RboCtx);
+
+        auto& cast = CastOperator<TOpMap>(*join->GetLeftInput());
+        UNIT_ASSERT(cast.GetInput() == left);
+        const auto converted = join->JoinKeys.Items().front().first;
+        UNIT_ASSERT(converted != a);
+        UNIT_ASSERT(cast.GetOutputIUs().Contains(a));
+        UNIT_ASSERT(cast.GetOutputIUs().Contains(converted));
+        const auto* edge = root->PlanProps.GetStageInputEdge(*join, 0);
+        UNIT_ASSERT(edge);
+        const auto* shuffle = dynamic_cast<const TShuffleConnection*>(&edge->Connection());
+        UNIT_ASSERT(shuffle && shuffle->Keys == TOrderedIUs<>{converted});
+        UNIT_ASSERT(edge->Producer().Id() == *cast.Props.StageId);
+        UNIT_ASSERT(cast.Props.StageId != join->Props.StageId);
+        if (SharedInput) {
+            UNIT_ASSERT(cast.Props.StageId != left->Props.StageId);
+            const auto* portEdge = root->PlanProps.GetStageInputEdge(cast, 0);
+            UNIT_ASSERT(portEdge && portEdge->OutputIndex() == *GetReplicateOutputIndex(*left));
+        } else {
+            UNIT_ASSERT(cast.Props.StageId == source->Props.StageId);
+        }
+        NTests::AssertIdInvariants(*root, root->PlanProps);
+    }
+
+    Y_UNIT_TEST_TWIN(JoinWithoutCommonKeyTypeFallsBack, Shuffle) {
+        const TVector<TString> tables = {"a", "b"};
+        for (const bool fallback : {false, true}) {
+            auto settings = MakeHashCompatibilitySettings(tables);
+            auto& config = *settings.AppConfig.MutableTableServiceConfig();
+            config.SetEnableFallbackOnDML(false);
+            config.SetEnableFallbackOnMultipleStatements(false);
+            config.SetEnableFallbackToYqlOptimizer(fallback);
+            TKikimrRunner kikimr(settings);
+            auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            CreateHashCompatibilityTables(tableSession, tables);
+            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.OptimizerHints = 'JoinType(a b " << (Shuffle ? "Shuffle" : "Broadcast")
+                << ") JoinOrder(a b)'; SELECT COUNT(*) FROM `/Root/a` AS a "
+                << "LEFT JOIN (SELECT CAST(k AS String) AS v FROM `/Root/b` AS b) AS bb ON a.id = bb.v";
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+            const auto issues = result.GetIssues().ToString();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), fallback, issues);
+            UNIT_ASSERT_STRING_CONTAINS(issues, "No common types for join keys.");
+            if (fallback) {
+                UNIT_ASSERT_STRING_CONTAINS(issues, "Compilation with the new RBO failed");
+                UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[0u]]");
+            }
+        }
+    }
+
     Y_UNIT_TEST_TWIN(ShuffleJoinCastsBeforePartitioning, BlockHash) {
         const TVector<TString> tables = {"a", "b", "c"};
         auto settings = MakeHashCompatibilitySettings(tables);

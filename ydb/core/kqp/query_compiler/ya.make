@@ -20,8 +20,12 @@ PEERDIR(
     ydb/library/yql/dq/tasks
     yql/essentials/minikql
     yql/essentials/providers/common/mkql
+<<<<<<< HEAD
     ydb/library/yql/providers/dq/common
     ydb/library/yql/providers/s3/expr_nodes
+=======
+    yql/essentials/utils
+>>>>>>> efb8e401788 (double/float nan has been fixed (#63309))
 )
 
 YQL_LAST_ABI_VERSION()

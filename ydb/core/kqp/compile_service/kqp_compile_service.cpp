@@ -515,6 +515,9 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
                 rule.Write = EWrite::Skip;
             } else if (!stale && uncacheable && (canShare || (!active.Attempt.SourceEntry && !active.Attempt.StaleEntry.expired()))) {
                 rule.Write = EWrite::DiscardRejected;
+                // A client PREPARE must not answer with the UID it has just discarded: compile the text
+                // again under a new UID. Once only: the retry has no rejected entry.
+                rule.RetryUnpublishedPrepare |= active.IsClientPrepare() && !active.Attempt.StaleEntry.expired();
             }
         } else {
             // V1 may replace a cached UID with an uncacheable plan on an ordinary recompile.

@@ -26,7 +26,8 @@ struct TConsumerReport {
     ui64 Used = 0;
     ui64 Demand = 0; // total desired footprint, invariant: Demand >= Used
     ui64 Reclaimable = 0; // releasable asynchronously on request, invariant: Reclaimable <= Used
-    // The consumer retains this share of its effective limit from Reclaimable
+    ui64 MetadataBytes = 0; // part of Used that occupies the active-pages reservation
+    // This share of the effective limit is reserved for MetadataBytes first, then Reclaimable.
     ui32 ActivePagesReservationPercent = 0;
     ui64 LimitCap = Max<ui64>(); // configured upper bound the consumer applies to a delivered limit
 };

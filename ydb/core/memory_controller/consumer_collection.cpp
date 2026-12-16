@@ -13,6 +13,7 @@ void TRegistrantConsumer::SetReport(TConsumerReport report) {
     Used.store(report.Used);
     Demand.store(report.Demand);
     Reclaimable.store(report.Reclaimable);
+    MetadataBytes.store(report.MetadataBytes);
     ActivePagesReservationPercent.store(report.ActivePagesReservationPercent);
     LimitCap.store(report.LimitCap);
 }
@@ -22,11 +23,13 @@ TConsumerReport TRegistrantConsumer::GetReport() const {
         .Used = Used.load(),
         .Demand = Demand.load(),
         .Reclaimable = Reclaimable.load(),
+        .MetadataBytes = MetadataBytes.load(),
         .ActivePagesReservationPercent = ActivePagesReservationPercent.load(),
         .LimitCap = LimitCap.load(),
     };
     report.Demand = Max(report.Demand, report.Used);
     report.Reclaimable = Min(report.Reclaimable, report.Used);
+    report.MetadataBytes = Min(report.MetadataBytes, report.Used - report.Reclaimable);
     return report;
 }
 
@@ -73,6 +76,7 @@ TConsumerCollection::TReport TConsumerCollection::GetReport() const {
         collectionReport.Total.Demand +=
             Min(report.Demand, Max<ui64>() - collectionReport.Total.Demand);
         collectionReport.Total.Reclaimable += report.Reclaimable;
+        collectionReport.Total.MetadataBytes += report.MetadataBytes;
         collectionReport.BootstrapConsumers += !consumer->DemandOnly;
         collectionReport.Entries.push_back({ registrant, report, consumer->DemandOnly, retiring });
     }
@@ -317,7 +321,8 @@ ui64 TConsumerCollection::TReport::GetUsageAfterReclaim(ui64 limitBytes) const {
             const auto& report = entry.Report;
             const ui64 reservation =
                 GetActivePagesReservationBytes(share, report.ActivePagesReservationPercent);
-            const ui64 activeReserved = Min(report.Reclaimable, reservation);
+            const ui64 activeReserved =
+                Min(report.Reclaimable, reservation - Min(reservation, report.MetadataBytes));
             usage -= report.Used;
             usage += Max(share, report.Used - report.Reclaimable + activeReserved);
         });

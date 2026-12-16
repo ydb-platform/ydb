@@ -25,6 +25,7 @@ private:
     std::atomic<ui64> Used{0};
     std::atomic<ui64> Demand{0};
     std::atomic<ui64> Reclaimable{0};
+    std::atomic<ui64> MetadataBytes{ 0 };
     std::atomic<ui32> ActivePagesReservationPercent{ 0 };
     std::atomic<ui64> LimitCap{ Max<ui64>() };
 };

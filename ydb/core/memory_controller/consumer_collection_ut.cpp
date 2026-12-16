@@ -178,6 +178,22 @@ Y_UNIT_TEST(IdleDemandOnlyRegistrantsDoNotShrinkPageCache) {
     for (ui64 i = 2; i <= 100; ++i) { UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(i)), 0); }
 }
 
+Y_UNIT_TEST(ReclaimReservationIncludesMetadata) {
+    TConsumerCollection collection;
+    auto cache = collection.Register(Registrant(1));
+    cache->SetReport(
+        {
+            .Used = 1000,
+            .Demand = 1000,
+            .Reclaimable = 400,
+            .MetadataBytes = 600,
+            .ActivePagesReservationPercent = 50,
+        });
+    const auto report = collection.GetReport();
+    UNIT_ASSERT_VALUES_EQUAL(report.GetTotal().MetadataBytes, 600);
+    UNIT_ASSERT_VALUES_EQUAL(report.GetUsageAfterReclaim(600), 600);
+}
+
 Y_UNIT_TEST(ReclaimGrantsNewHeadroomOnlyFromKindLimitAboveUsage) {
     constexpr ui64 MiB = 1024 * 1024;
     constexpr ui64 KiB = 1024;

@@ -2374,6 +2374,7 @@ public:
                     .Used = usedBytes,
                     .Demand = usedBytes,
                     .Reclaimable = StatActiveBytes,
+                    .MetadataBytes = StatMetadataBytes,
                     .ActivePagesReservationPercent = Config.GetActivePagesReservationPercent(),
                     .LimitCap = Config.HasMemoryLimit() ? Config.GetMemoryLimit() : Max<ui64>(),
                 });

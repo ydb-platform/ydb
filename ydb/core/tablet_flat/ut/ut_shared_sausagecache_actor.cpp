@@ -1584,10 +1584,15 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), metadataBytes);
         UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), usedBytes);
         UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, usedBytes);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, usedBytes);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.MetadataBytes, metadataBytes);
         UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, 0);
         sharedCache.CheckFetches({ TFetch{ 10, collection, { _P(0) } } });
         sharedCache.Provide(collection, { _P(0) }, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);
         sharedCache.CheckResults({ TFetch{ 0, collection, { _P(0) } } });
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, usedBytes);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, usedBytes);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.MetadataBytes, metadataBytes);
         UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, PAGE_TOTAL_SIZE);
     }
 

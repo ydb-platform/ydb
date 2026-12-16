@@ -1,4 +1,5 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/balance/defs.h>
 #include <ydb/core/blobstorage/vdisk/huge/blobstorage_hullhuge.h>
 #include <ydb/core/blobstorage/vdisk/repl/blobstorage_replbroker.h>
 #include <ydb/core/util/random.h>
@@ -474,13 +475,8 @@ struct TTwoPartsOnOneNodeTest {
 
 Y_UNIT_TEST_SUITE(VDiskBalancing) {
 
-    Y_UNIT_TEST_TWIN(CompactionKeepsHandoffDeletionWithItsKey, planned) {
-        std::set<TLogoBlobID> confirmed;
-        std::multiset<TDiskPart> releasedSlots;
-        bool releasedLogoBlobsLease = false;
-        TFeatureFlags flags;
-        flags.SetEnableVDiskPlannedCompaction(planned);
-        TEnvironmentSetup env({
+    TEnvironmentSetup::TSettings HandoffDeletionSettings(TFeatureFlags flags = {}) {
+        return {
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
             .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) {
@@ -489,21 +485,19 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
                 balancing->SetSecondsToSleepIfNothingToDo(1);
             },
             .FeatureFlags = flags,
-        });
-        env.CreateBoxAndPool(1, 1);
-        const auto info = env.GetGroupInfo(env.GetGroups().front());
-        const auto handoff = info->GetVDiskId(0);
-        const auto actorId = info->GetActorId(handoff);
+        };
+    }
 
+    auto PutHandoffBlobs(TEnvironmentSetup& env, const TIntrusivePtr<TBlobStorageGroupInfo>& info, const TVDiskID& handoff) {
         std::array<TLogoBlobID, 3> ids;
         ui32 step = 0;
         for (auto& id : ids) {
             do {
                 UNIT_ASSERT_LT(step, 1000);
                 id = TLogoBlobID(1, 1, ++step, 0, 4_MB, 0);
-            } while (info->GetVDiskInSubgroup(info->Type.TotalPartCount(), id.Hash()) != handoff);
+            } while (info->GetVDiskInSubgroup(info->Type.TotalPartCount(), id.Hash()) != handoff ||
+                    info->GetVDiskInSubgroup(0, id.Hash()) != info->GetVDiskInSubgroup(0, ids.front().Hash()));
         }
-        const auto& [a, b, c] = ids;
         std::map<TLogoBlobID, TString> handoffData;
         for (const auto& id : ids) {
             TDataPartSet parts;
@@ -514,6 +508,86 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
             }
             handoffData.emplace(id, parts.Parts.front().OwnedString.ConvertToString());
         }
+        return std::pair(std::move(ids), std::move(handoffData));
+    }
+
+    Y_UNIT_TEST_TWIN(DeleterIgnoresInvalidMainReplyItem, outOfRangeCookie) {
+        TEnvironmentSetup env(HandoffDeletionSettings());
+        env.CreateBoxAndPool(1, 1);
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const auto handoff = info->GetVDiskId(0);
+        const auto actorId = info->GetActorId(handoff);
+        const auto [ids, handoffData] = PutHandoffBlobs(env, info, handoff);
+        const auto& [a, b, c] = ids;
+
+        bool corrupted = false;
+        bool deleted = false;
+        TVector<TLogoBlobID> retry;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Recipient.NodeId() != actorId.NodeId()) {
+                return true;
+            }
+            switch (ev->GetTypeRewrite()) {
+                case TEvBlobStorage::EvVGetResult: {
+                    auto& record = ev->Get<TEvBlobStorage::TEvVGetResult>()->Record;
+                    if (!record.GetMsgQoS().HasBalancingVDiskId() || corrupted) {
+                        break;
+                    }
+                    // A and C share a main VDisk. Only A's confirmation is invalid.
+                    UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 2);
+                    auto* item = record.MutableResult(0);
+                    UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(item->GetBlobID()), a);
+                    UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(record.GetResult(1).GetBlobID()), c);
+                    UNIT_ASSERT_VALUES_EQUAL(item->GetParts(0), 1);
+                    if (outOfRangeCookie) {
+                        item->SetCookie(ui64{1} << 32);
+                    } else {
+                        LogoBlobIDFromLogoBlobID(b, item->MutableBlobID());
+                    }
+                    corrupted = true;
+                    break;
+                }
+                case TEvBlobStorage::EvBalancingSendPartsOnMain:
+                    retry = ev->Get<NBalancing::TEvBalancingSendPartsOnMain>()->Ids;
+                    break;
+                case TEvBlobStorage::EvDelLogoBlobDataSyncLog:
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvDelLogoBlobDataSyncLog>()->Id, c);
+                    break;
+                case TEvBlobStorage::EvDelLogoBlobDataSyncLogResult:
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvDelLogoBlobDataSyncLogResult>()->Id, c);
+                    deleted = true;
+                    break;
+            }
+            return true;
+        };
+        for (const auto& id : {a, c}) {
+            env.PutBlob(info->GetVDiskInSubgroup(0, id.Hash()), TLogoBlobID(id, 1), handoffData.at(id));
+        }
+        const auto deadline = env.Now() + TDuration::Minutes(5);
+        env.Runtime->Sim([&] { return env.Now() < deadline && !deleted; });
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT(corrupted);
+        UNIT_ASSERT(deleted);
+        UNIT_ASSERT_VALUES_EQUAL(retry.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(retry.front(), TLogoBlobID(a, 1));
+        for (const auto& id : {a, b}) {
+            env.CheckBlob(actorId, handoff, TLogoBlobID(id, 1), handoffData.at(id));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(CompactionKeepsHandoffDeletionWithItsKey, planned) {
+        std::set<TLogoBlobID> confirmed;
+        std::multiset<TDiskPart> releasedSlots;
+        bool releasedLogoBlobsLease = false;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskPlannedCompaction(planned);
+        TEnvironmentSetup env(HandoffDeletionSettings(flags));
+        env.CreateBoxAndPool(1, 1);
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const auto handoff = info->GetVDiskId(0);
+        const auto actorId = info->GetActorId(handoff);
+        const auto [ids, handoffData] = PutHandoffBlobs(env, info, handoff);
+        const auto& [a, b, c] = ids;
         env.CompactVDisk(actorId, /*freshOnly=*/true);
 
         using TLayout = TEvBlobStorage::TEvCaptureVDiskLayoutResult;

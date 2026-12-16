@@ -12,7 +12,7 @@ This procedure differs from [{#T}](virtual_storage_groups_decommit.md). Decommis
 
 ## How it works
 
-Storage groups are allocated to a database in *storage units*: one storage unit of a given kind corresponds to one storage group in the database's storage pool of that kind (for example, `/Root/db1:ssd` for the `ssd` kind). To remove storage groups, you decrease the number of storage units of the database with the [CMS](../../concepts/glossary.md#cms) `AlterDatabase` request. The rest happens automatically, in the background:
+Storage groups are allocated to a database in *storage units*: one storage unit of a given kind corresponds to one storage group in the database's storage pool of that kind (for example, `/Root/db1:ssd` for the `ssd` kind). To remove storage groups, you decrease the number of storage units of the database with the `admin database storage-units remove` command in the {{ ydb-short-name }} CLI. The cluster then carries out the following steps in the background.
 
 1. **Changing the required number of groups.** [Console](../../concepts/glossary.md#console) saves the new required number of storage units and replies to the request right away. The database switches to the `REMOVING_STORAGE_UNITS` state.
 1. **Selecting groups to remove.** Console asks [Hive](../../concepts/glossary.md#hive) to shrink the storage pool to the new size. Hive selects the groups that currently store the least amount of data and marks them as inactive. New data is no longer placed into inactive groups. If the database has its own Hive, the root Hive forwards the request to it, and both of them take part in the process.
@@ -37,149 +37,50 @@ The duration of the process depends mostly on the amount of data stored in the r
 
 ## Removing storage units
 
-Storage units are removed with the `AlterDatabase` call of the CMS gRPC service `Ydb.Cms.V1.CmsService`. The request and response formats are described in the [ydb_cms.proto](https://github.com/ydb-platform/ydb/blob/main/ydb/public/api/protos/ydb_cms.proto) file. You can make the call with any gRPC client. The examples below use [grpcurl](https://github.com/fullstorydev/grpcurl) together with the {{ ydb-short-name }} API protos from the [{{ ydb-short-name }} repository](https://github.com/ydb-platform/ydb).
+Use a [{{ ydb-short-name }} CLI profile](../../reference/ydb-cli/profile/index.md) with cluster administrator credentials. The examples use a profile named `prod-root` and specify the target database by its absolute path, `/Root/db1`. If your profile already connects to the target database, you can omit `--database-path`.
 
-The user making the requests must be a cluster administrator.
+### Check the current allocation
 
-### Getting an authentication token
-
-```bash
-{{ ydb-cli }} -e grpcs://<cluster-endpoint>:2135 -d /Root --user <user> auth get-token -f > ~/ydb_token
-```
-
-### Checking the current storage units
-
-Get the database status with the `GetDatabaseStatus` call:
+Check the database state and the number of requested and allocated storage units for the pool you want to shrink.
 
 ```bash
-grpcurl -cacert <path-to-ca-cert> \
-  -H "x-ydb-auth-ticket: $(cat ~/ydb_token)" \
-  -import-path <path-to-ydb-repo> \
-  -proto ydb/public/api/grpc/ydb_cms_v1.proto \
-  -d '{"path": "/Root/db1"}' \
-  <cluster-endpoint>:2135 \
-  Ydb.Cms.V1.CmsService/GetDatabaseStatus
+{{ ydb-cli }} -p prod-root admin database status --database-path /Root/db1 --format json
 ```
 
-The result contains, among other fields:
+For example, suppose the database is `RUNNING` and both `required_resources.storage_units` and `allocated_resources.storage_units` show eight groups of kind `ssd`. Before removing three groups, check that the five remaining groups can serve the workload and hold the data.
 
-* `state` — the database state;
-* `requiredResources.storageUnits` — the number of storage units of each kind that the database should have;
-* `allocatedResources.storageUnits` — the number of storage units of each kind that are actually allocated to the database now.
-
-Result example (only the relevant fields are shown):
-
-```json
-{
-  "path": "/Root/db1",
-  "state": "RUNNING",
-  "requiredResources": {
-    "storageUnits": [
-      { "unitKind": "ssd", "count": "8" }
-    ]
-  },
-  "allocatedResources": {
-    "storageUnits": [
-      { "unitKind": "ssd", "count": "8" }
-    ]
-  },
-  "generation": "3"
-}
-```
-
-{% note info %}
-
-The CMS API returns results wrapped into an operation: the `GetDatabaseStatusResult` message is packed into the `operation.result` field of the response. The examples in this article show only the contents of `operation.result`.
-
-{% endnote %}
-
-### Starting the removal
-
-Call `AlterDatabase` and list the storage units to remove in the `storage_units_to_remove` field. The example below removes 3 storage units of the `ssd` kind from the `/Root/db1` database:
+### Start the removal
 
 ```bash
-grpcurl -cacert <path-to-ca-cert> \
-  -H "x-ydb-auth-ticket: $(cat ~/ydb_token)" \
-  -import-path <path-to-ydb-repo> \
-  -proto ydb/public/api/grpc/ydb_cms_v1.proto \
-  -d '{
-        "path": "/Root/db1",
-        "storage_units_to_remove": [
-          { "unit_kind": "ssd", "count": 3 }
-        ]
-      }' \
-  <cluster-endpoint>:2135 \
-  Ydb.Cms.V1.CmsService/AlterDatabase
+{{ ydb-cli }} -p prod-root admin database storage-units remove --database-path /Root/db1 ssd:3
 ```
 
-Request parameters:
+Confirm the change when prompted. The argument `ssd:3` requests removal of three SSD groups, reducing the requested count from eight to five. To change several pools in one command, pass one space-separated `KIND:COUNT` argument per kind.
 
-* `path` — the full path to the database;
-* `storage_units_to_remove` — the list of storage units to remove:
-  * `unit_kind` — the kind of storage units, which is the same as the kind of the database's storage pool (for example, `ssd` for the `/Root/db1:ssd` pool);
-  * `count` — the number of storage units (storage groups) to remove;
-* `generation` — optional. If set, the request is applied only if the current database generation, returned by `GetDatabaseStatus`, matches this value. Use it to make sure that nobody changed the database since you checked its status;
-* `idempotency_key` — optional. If set, a repeated request with the same key is not applied again, which makes it safe to retry the request.
+The command checks that the requested group count decreased and reports an error if it cannot confirm the change. After a successful return, data movement and physical release of the groups can still be in progress.
 
-The request is completed as soon as the new number of storage units is saved. The operation status `SUCCESS` means that the removal has started, not that it has finished.
+### Track the removal
 
-If the request is rejected, the response contains the `BAD_REQUEST` or `UNSUPPORTED` status and a description of the error. For example, `Not enough units of kind 'ssd' to remove` means that the request would remove all storage units of that kind.
+Run the same `admin database status` command periodically. For the example above, check the `state` and the `count` for `unit_kind` equal to `ssd` in each resource list.
 
-### Tracking the progress
+| Stage | Database state | Requested groups | Allocated groups |
+| --- | --- | --- | --- |
+| Before removal | `RUNNING` | 8 | 8 |
+| Removal in progress | `REMOVING_STORAGE_UNITS` | 5 | 8 |
+| Removal complete | `RUNNING` | 5 | 5 |
 
-Call `GetDatabaseStatus` periodically. While the groups are being removed:
+If removal stalls, check the issues reported by `admin database status`.
 
-* `state` is `REMOVING_STORAGE_UNITS`;
-* `requiredResources.storageUnits` already shows the new, smaller number of storage units;
-* `allocatedResources.storageUnits` still shows the old number of storage units.
+### Change or cancel a removal in progress
 
-The removal is complete when `state` returns to `RUNNING` and the number of allocated storage units matches the number of required storage units:
-
-```json
-{
-  "path": "/Root/db1",
-  "state": "RUNNING",
-  "requiredResources": {
-    "storageUnits": [
-      { "unitKind": "ssd", "count": "5" }
-    ]
-  },
-  "allocatedResources": {
-    "storageUnits": [
-      { "unitKind": "ssd", "count": "5" }
-    ]
-  },
-  "generation": "4"
-}
-```
-
-If something prevents the removal from progressing, the problems are reported in the `issues` field of the `GetDatabaseStatus` result.
-
-You can also check the number of groups in the storage pool (the `Groups_TOTAL` column) with [{{ ydb-short-name }} DSTool](../../reference/ydb-dstool/index.md):
+To keep one of the three groups scheduled for removal, add one storage unit back with `storage-units add`. To cancel the entire reduction from eight to five, add back all three in a single command.
 
 ```bash
-ydb-dstool -e <bs_endpoint> pool list
+{{ ydb-cli }} -p prod-root admin database storage-units add --database-path /Root/db1 ssd:3
 ```
 
-### Changing or canceling the removal
+Groups that are still present can become active again. Data that has already moved stays in its new groups. To extend the removal instead, run `storage-units remove` with the additional number of groups to remove.
 
-The database can still be altered while the groups are being removed. To remove fewer groups than originally requested, or to cancel the removal, add the storage units back with the `storage_units_to_add` field of `AlterDatabase`:
+### Use the commands in scripts
 
-```bash
-grpcurl -cacert <path-to-ca-cert> \
-  -H "x-ydb-auth-ticket: $(cat ~/ydb_token)" \
-  -import-path <path-to-ydb-repo> \
-  -proto ydb/public/api/grpc/ydb_cms_v1.proto \
-  -d '{
-        "path": "/Root/db1",
-        "storage_units_to_add": [
-          { "unit_kind": "ssd", "count": 3 }
-        ]
-      }' \
-  <cluster-endpoint>:2135 \
-  Ydb.Cms.V1.CmsService/AlterDatabase
-```
-
-Groups that haven't been deleted yet become active again and continue to serve the database. Data that has already been moved to other groups stays there.
-
-Similarly, you can remove more storage units while a previous removal is still in progress: the new request extends the set of groups being removed.
+For both `storage-units remove` and `storage-units add`, place `--assume-yes` before `admin` to skip interactive confirmation. To guard against concurrent changes, pass the `generation` from the status check as `--expected-generation N`. The CLI generates an idempotency key and reuses it on network retries. If a script needs to retry the same change after restarting, supply an explicit `--idempotency-key KEY` on the first attempt and reuse it with the original generation on each retry.

@@ -540,12 +540,23 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
     THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
     request->Record.SetPartitionId(Partition);
     request->Record.SetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
-    if (const auto& boundary = EndPartitionSessionEvent->GetSplitBoundary()) {
-        request->Record.SetSplitBoundary(TString{*boundary});
-    }
     auto* relation = request->Record.MutableParticipatingPartitions();
     for (const auto& p : EndPartitionSessionEvent->GetChildPartitionIds()) {
         relation->AddChildPartitionIds(p);
+    }
+    const auto& ranges = EndPartitionSessionEvent->GetChildPartitionKeyRanges();
+    if (relation->ChildPartitionIdsSize() == 2 && ranges.size() == 2) {
+        // SchemeShard assigns the first child ID to the lower range.
+        for (size_t left : {0u, 1u}) {
+            const auto& boundary = ranges[left].ToBound;
+            if (boundary && !boundary->empty() && boundary == ranges[1 - left].FromBound) {
+                request->Record.SetSplitBoundary(TString{*boundary});
+                if (left == 1) {
+                    relation->MutableChildPartitionIds()->SwapElements(0, 1);
+                }
+                break;
+            }
+        }
     }
     Send(PartitionActor, std::move(request));
     EndPartitionSessionEvent = std::nullopt;

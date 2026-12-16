@@ -658,7 +658,7 @@ struct TEvPQProxy {
 
         std::vector<ui32> AdjacentPartitionIds;
         std::vector<ui32> ChildPartitionIds;
-        TMaybe<TString> SplitBoundary;
+        std::vector<NKikimrPQ::TPartitionKeyRange> ChildPartitionKeyRanges;
 
         ui64 EndOffset;
     };

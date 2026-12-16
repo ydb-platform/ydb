@@ -2624,8 +2624,14 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvReadingFinished::TPtr& e
             auto* r = result.mutable_end_partition_session();
             r->set_partition_session_id(partitionInfo.Partition.AssignId);
 
-            if (msg->SplitBoundary) {
-                r->set_split_boundary(*msg->SplitBoundary);
+            for (const auto& range : msg->ChildPartitionKeyRanges) {
+                auto* out = r->add_child_partition_key_ranges();
+                if (range.HasFromBound()) {
+                    out->set_from_bound(range.GetFromBound());
+                }
+                if (range.HasToBound()) {
+                    out->set_to_bound(range.GetToBound());
+                }
             }
             for (auto p : msg->AdjacentPartitionIds) {
                 r->add_adjacent_partition_ids(p);

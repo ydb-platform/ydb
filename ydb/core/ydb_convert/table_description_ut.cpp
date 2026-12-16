@@ -501,117 +501,188 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         }
     }
 
-    Y_UNIT_TEST(ColumnExpressionsInTableSchema) {
-        TActorSystemStub actorSystem;
-        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
-        NKikimrSchemeOp::TTableDescription source;
-        auto& key = *source.AddColumns();
+    struct TExpressionTableSchemas {
+        NKikimrSchemeOp::TTableDescription Source;
+        Ydb::Table::CreateTableRequest Request;
+    };
+
+    TExpressionTableSchemas MakeExpressionTableSchemas() {
+        TExpressionTableSchemas schemas;
+        auto& key = *schemas.Source.AddColumns();
         key.SetName("key");
         key.SetId(1);
         key.SetType("Uint64");
-        source.AddKeyColumnIds(1);
-        source.AddKeyColumnNames("key");
+        schemas.Source.AddKeyColumnIds(1);
+        schemas.Source.AddKeyColumnNames("key");
 
-        const auto addExpression = [&](const char* name, const char* type, const char* text, bool stored, bool writable) {
-            auto& column = *source.AddColumns();
+        enum class EExpressionKind {
+            Default,
+            Stored,
+            Virtual,
+        };
+        const auto addExpression = [&](const char* name, const char* text, EExpressionKind kind) -> NKikimrSchemeOp::TColumnDescription& {
+            auto& column = *schemas.Source.AddColumns();
             column.SetName(name);
-            column.SetId(source.ColumnsSize());
-            column.SetType(type);
+            column.SetId(schemas.Source.ColumnsSize());
+            column.SetType("Uint64");
+
             auto& expression = *column.MutableDefaultFromExpression();
             expression.SetExprText(text);
-            expression.SetStored(stored);
-            expression.SetWritable(writable);
-            if (!writable) {
+            expression.SetStored(kind != EExpressionKind::Virtual);
+            expression.SetWritable(kind == EExpressionKind::Default);
+            if (kind != EExpressionKind::Default) {
                 expression.AddDependencyColumnNames("key");
             }
+            return column;
         };
-        addExpression("d", "Uint64", "RandomNumber(1) * 0ul + 42ul", true, true);
-        source.MutableColumns(1)->SetNotNull(true);
-        addExpression("s", "Uint64", "key + 1ul", true, false);
-        addExpression("v", "Uint64", "key + 2ul", false, false);
+        addExpression("d", "RandomNumber(1) * 0ul + 42ul", EExpressionKind::Default).SetNotNull(true);
+        addExpression("s", "key + 1ul", EExpressionKind::Stored);
+        addExpression("v", "key + 2ul", EExpressionKind::Virtual);
 
-        Ydb::Table::CreateTableRequest scheme;
         NKikimrMiniKQL::TType splitKeyType;
-        FillColumnDescription(scheme, splitKeyType, source);
-        scheme.add_primary_key("key");
-        UNIT_ASSERT(scheme.columns(1).has_default_from_expression());
-        UNIT_ASSERT(scheme.columns(2).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED);
-        UNIT_ASSERT(scheme.columns(3).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
-        scheme.mutable_columns(3)->mutable_generated_from_expression()->clear_mode();
-        constexpr auto invalidMode = static_cast<Ydb::Table::GeneratedExpression::Mode>(-1);
+        FillColumnDescription(schemas.Request, splitKeyType, schemas.Source);
+        schemas.Request.add_primary_key("key");
+        return schemas;
+    }
 
-        NKikimrSchemeOp::TTableDescription table;
+    NKikimrSchemeOp::TTableDescription PrepareExpressionColumns(const Ydb::Table::CreateTableRequest& request) {
+        NKikimrSchemeOp::TTableDescription prepared;
         auto status = Ydb::StatusIds::SUCCESS;
         TString error;
-        UNIT_ASSERT_C(FillColumnsForExpressionValidation(table, scheme.columns(), status, error), error);
-        UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), source.ColumnsSize());
-        const auto checkExpression = [](const auto& expected, const auto& actual) {
-            UNIT_ASSERT_VALUES_EQUAL(actual.GetExprText(), expected.GetExprText());
-            UNIT_ASSERT_VALUES_EQUAL(actual.GetStored(), expected.GetStored());
-            UNIT_ASSERT_VALUES_EQUAL(actual.GetWritable(), expected.GetWritable());
-            UNIT_ASSERT_VALUES_EQUAL(actual.GetExprTextVersion(), expected.GetExprTextVersion());
-        };
+        UNIT_ASSERT_C(FillColumnsForExpressionValidation(prepared, request.columns(), status, error), error);
+        return prepared;
+    }
 
-        for (ui32 i = 1; i < table.ColumnsSize(); ++i) {
-            checkExpression(source.GetColumns(i).GetDefaultFromExpression(), table.GetColumns(i).GetDefaultFromExpression());
+    enum class EValidationSchema {
+        Full,
+        Compact,
+    };
+
+    NKikimrSchemeOp::TTableDescription MakeValidatedExpressionColumns(const NKikimrSchemeOp::TTableDescription& source,
+        const NKikimrSchemeOp::TTableDescription& prepared, EValidationSchema format)
+    {
+        NKikimrSchemeOp::TTableDescription validated;
+        if (format == EValidationSchema::Full) {
+            validated.CopyFrom(prepared);
         }
 
+        for (ui32 i = 1; i < source.ColumnsSize(); ++i) {
+            const auto& column = source.GetColumns(i);
+            auto& result = format == EValidationSchema::Full ? *validated.MutableColumns(i) : *validated.AddColumns();
+            result.SetName(column.GetName());
+            const auto& dependencies = column.GetDefaultFromExpression().GetDependencyColumnNames();
+            result.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(dependencies);
+        }
+        return validated;
+    }
+
+    void CheckExpressionDefinition(const NKikimrSchemeOp::TDefaultExpressionColumnDescription& actual,
+        const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expected)
+    {
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetExprText(), expected.GetExprText());
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetStored(), expected.GetStored());
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetWritable(), expected.GetWritable());
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetExprTextVersion(), expected.GetExprTextVersion());
+    }
+
+    Y_UNIT_TEST(ColumnExpressionsInTableSchema) {
+        TActorSystemStub actorSystem;
+        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
+        auto [source, request] = MakeExpressionTableSchemas();
+        using TGenerated = Ydb::Table::GeneratedExpression;
+        UNIT_ASSERT(request.columns(1).has_default_from_expression());
+        UNIT_ASSERT(request.columns(2).generated_from_expression().mode() == TGenerated::MODE_STORED);
+        UNIT_ASSERT(request.columns(3).generated_from_expression().mode() == TGenerated::MODE_VIRTUAL);
+        request.mutable_columns(3)->mutable_generated_from_expression()->clear_mode();
+
+        const auto prepared = PrepareExpressionColumns(request);
+
+        UNIT_ASSERT_VALUES_EQUAL(prepared.ColumnsSize(), source.ColumnsSize());
+        for (ui32 i = 1; i < prepared.ColumnsSize(); ++i) {
+            CheckExpressionDefinition(prepared.GetColumns(i).GetDefaultFromExpression(), source.GetColumns(i).GetDefaultFromExpression());
+        }
+    }
+
+    Y_UNIT_TEST(RowExpressionConversionChecksFeatureFlags) {
+        TActorSystemStub actorSystem;
         actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(false);
-        NKikimrSchemeOp::TTableDescription rejected;
-        UNIT_ASSERT(!FillColumnDescription(rejected, scheme.columns(), status, error));
+        auto schemas = MakeExpressionTableSchemas();
+        schemas.Request.mutable_columns(3)->mutable_generated_from_expression()->clear_mode();
+        const auto& request = schemas.Request;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+
+        NKikimrSchemeOp::TTableDescription publicColumns;
+        UNIT_ASSERT(!FillColumnDescription(publicColumns, request.columns(), status, error));
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
         UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported for column: d");
-        rejected.Clear();
-        UNIT_ASSERT(!FillColumnsForExpressionValidation(rejected, scheme.columns(), status, error));
+
+        NKikimrSchemeOp::TTableDescription validationColumns;
+        UNIT_ASSERT(!FillColumnsForExpressionValidation(validationColumns, request.columns(), status, error));
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
         UNIT_ASSERT_STRING_CONTAINS(error, "Not null columns feature is not supported");
-        NKikimrSchemeOp::TModifyScheme rejectedCreate;
-        UNIT_ASSERT(!FillTableDescription(rejectedCreate, scheme, TTableProfiles{}, status, error));
+
+        NKikimrSchemeOp::TModifyScheme create;
+        UNIT_ASSERT(!FillTableDescription(create, request, TTableProfiles{}, status, error));
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
         UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported for column: d");
+    }
 
-        for (bool fullSchema : {true, false}) {
-            NKikimrSchemeOp::TTableDescription expressions;
-            if (fullSchema) {
-                expressions.CopyFrom(table);
-            }
-            for (ui32 i : {1, 2, 3}) {
-                const auto& column = source.GetColumns(i);
-                auto& validated = fullSchema ? *expressions.MutableColumns(i) : *expressions.AddColumns();
-                validated.SetName(column.GetName());
-                validated.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
-                    column.GetDefaultFromExpression().GetDependencyColumnNames());
-            }
+    Y_UNIT_TEST_TWIN(RestoreValidatedExpressionColumns, FullSchema) {
+        TActorSystemStub actorSystem;
+        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
+        auto [source, request] = MakeExpressionTableSchemas();
+        request.mutable_columns(3)->mutable_generated_from_expression()->clear_mode();
+        const auto prepared = PrepareExpressionColumns(request);
+        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(false);
+        const auto validated = MakeValidatedExpressionColumns(source, prepared, FullSchema ? EValidationSchema::Full : EValidationSchema::Compact);
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        NKikimrSchemeOp::TModifyScheme create;
+        create.MutableCreateTable()->AddColumns()->SetName("stale");
 
+        UNIT_ASSERT_C(FillTableDescription(create, request, TTableProfiles{}, status, error, /*indexedTable=*/false, &validated), error);
+
+        const auto& restored = create.GetCreateTable();
+        UNIT_ASSERT_VALUES_EQUAL(restored.ColumnsSize(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetColumns(0).GetName(), "key");
+        UNIT_ASSERT(restored.GetColumns(1).GetNotNull());
+        for (ui32 i = 1; i < restored.ColumnsSize(); ++i) {
+            const auto& expected = source.GetColumns(i).GetDefaultFromExpression();
+            const auto& actual = restored.GetColumns(i).GetDefaultFromExpression();
+            CheckExpressionDefinition(actual, expected);
+            UNIT_ASSERT_VALUES_EQUAL(actual.DependencyColumnNamesSize(), expected.DependencyColumnNamesSize());
+            for (ui32 j = 0; j < expected.DependencyColumnNamesSize(); ++j) {
+                UNIT_ASSERT_VALUES_EQUAL(actual.GetDependencyColumnNames(j), expected.GetDependencyColumnNames(j));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(InvalidGeneratedColumnModeRejected) {
+        TActorSystemStub actorSystem;
+        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
+        auto [source, request] = MakeExpressionTableSchemas();
+        request.mutable_columns(3)->mutable_generated_from_expression()->clear_mode();
+        const auto prepared = PrepareExpressionColumns(request);
+        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(false);
+        auto invalid = request;
+        constexpr auto invalidMode = static_cast<Ydb::Table::GeneratedExpression::Mode>(-1);
+        invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(invalidMode);
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+
+        for (const auto format : {EValidationSchema::Full, EValidationSchema::Compact}) {
+            const auto validated = MakeValidatedExpressionColumns(source, prepared, format);
             NKikimrSchemeOp::TModifyScheme create;
-            create.MutableCreateTable()->AddColumns()->SetName("stale");
-            UNIT_ASSERT_C(FillTableDescription(create, scheme, TTableProfiles{}, status, error, false, &expressions), error);
-            const auto& restored = create.GetCreateTable();
-            UNIT_ASSERT_VALUES_EQUAL(restored.ColumnsSize(), 4);
-            UNIT_ASSERT_VALUES_EQUAL(restored.GetColumns(0).GetName(), "key");
-            UNIT_ASSERT(restored.GetColumns(1).GetNotNull());
-            for (ui32 i : {1, 2, 3}) {
-                const auto& expected = source.GetColumns(i).GetDefaultFromExpression();
-                const auto& actual = restored.GetColumns(i).GetDefaultFromExpression();
-                checkExpression(expected, actual);
-                UNIT_ASSERT_VALUES_EQUAL(actual.DependencyColumnNamesSize(), expected.DependencyColumnNamesSize());
-                if (i > 1) {
-                    UNIT_ASSERT_VALUES_EQUAL(actual.GetDependencyColumnNames(0), "key");
-                }
-            }
-
-            auto invalid = scheme;
-            invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(invalidMode);
-            UNIT_ASSERT(!FillTableDescription(create, invalid, TTableProfiles{}, status, error, false, &expressions));
+            UNIT_ASSERT_C(FillTableDescription(create, request, TTableProfiles{}, status, error, /*indexedTable=*/false, &validated), error);
+            UNIT_ASSERT(!FillTableDescription(create, invalid, TTableProfiles{}, status, error, /*indexedTable=*/false, &validated));
             UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
             UNIT_ASSERT_STRING_CONTAINS(error, "Invalid generated column mode for column: s");
         }
 
         actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
-        auto invalid = scheme;
-        invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(invalidMode);
-        rejected.Clear();
-        UNIT_ASSERT(!FillColumnsForExpressionValidation(rejected, invalid.columns(), status, error));
+        NKikimrSchemeOp::TTableDescription validationColumns;
+        UNIT_ASSERT(!FillColumnsForExpressionValidation(validationColumns, invalid.columns(), status, error));
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT_STRING_CONTAINS(error, "Invalid generated column mode for column: s");
     }
@@ -621,8 +692,9 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         auto& first = *table.AddColumns();
         first.SetName("first");
         first.SetType("Uint64");
-        first.MutableDefaultFromExpression()->SetExprText("old_dependency + 1ul");
-        first.MutableDefaultFromExpression()->AddDependencyColumnNames("old_dependency");
+        auto& expression = *first.MutableDefaultFromExpression();
+        expression.SetExprText("old_dependency + 1ul");
+        expression.AddDependencyColumnNames("old_dependency");
         auto& second = *table.AddColumns();
         second.SetName("second");
         second.MutableDefaultFromExpression()->SetExprText("1ul");
@@ -633,6 +705,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         validated.SetName("first");
         validated.MutableDefaultFromExpression()->AddDependencyColumnNames("new_dependency");
         TString error;
+
         UNIT_ASSERT(!ApplyColumnExpressionValidationResult(table, incomplete, error));
         UNIT_ASSERT_STRING_CONTAINS(error, "Missing validated expression for column: second");
         UNIT_ASSERT_VALUES_EQUAL(table.SerializeAsString(), original);

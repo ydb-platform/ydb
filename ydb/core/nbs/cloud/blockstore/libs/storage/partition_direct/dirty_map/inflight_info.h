@@ -181,8 +181,9 @@ public:
     [[nodiscard]] THostMask GetHostsErasedByBarrier() const;
     [[nodiscard]] bool IsDataOnlyInPBuffers() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
-    // Marks the record erased once the persisted restore barrier covers it.
-    void MarkCoveredByRestoreBarrier();
+    // Marks the record erased if the persisted restore barrier covers it.
+    // Returns whether it did.
+    [[nodiscard]] bool TryCoverByRestoreBarrier(TPBufferKey restoreBarrier);
 
     // Update state according to the changed configuration.
     void UpdateHosts(THostMask added, THostMask removed, THostMask disabled);

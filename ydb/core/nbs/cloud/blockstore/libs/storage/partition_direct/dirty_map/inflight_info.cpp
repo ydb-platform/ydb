@@ -313,11 +313,14 @@ bool TInflightInfo::CanBeCoveredByRestoreBarrier() const
            unerased.Exclude(GetHostsErasedByBarrier()).Empty();
 }
 
-void TInflightInfo::MarkCoveredByRestoreBarrier()
+bool TInflightInfo::TryCoverByRestoreBarrier(TPBufferKey restoreBarrier)
 {
-    Y_ABORT_UNLESS(CanBeCoveredByRestoreBarrier());
+    if (GetPBufferKey() > restoreBarrier || !CanBeCoveredByRestoreBarrier()) {
+        return false;
+    }
 
     SetState(EState::PBufferErased);
+    return true;
 }
 
 void TInflightInfo::UpdateHosts(

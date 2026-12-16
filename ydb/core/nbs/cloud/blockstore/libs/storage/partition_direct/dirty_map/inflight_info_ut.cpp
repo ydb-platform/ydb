@@ -954,7 +954,13 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             true,
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
-        inflightInfo.MarkCoveredByRestoreBarrier();
+        // A barrier below the key does not cover the record.
+        UNIT_ASSERT_VALUES_EQUAL(
+            false,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(122)));
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferErased,
             inflightInfo.GetState());
@@ -1119,7 +1125,9 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             true,
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
-        inflightInfo.MarkCoveredByRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferErased,
             inflightInfo.GetState());
@@ -1210,7 +1218,9 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             true,
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
-        inflightInfo.MarkCoveredByRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferErased,
             inflightInfo.GetState());
@@ -1442,7 +1452,9 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             true,
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
-        inflightInfo.MarkCoveredByRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferErased,
             inflightInfo.GetState());

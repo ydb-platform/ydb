@@ -56,16 +56,25 @@ struct TEnv {
     std::optional<TStatus::StatusCode> ThawStatus = TStatus::SUCCESS;
     TString FreezeProgress = "DRAIN_CDC: waiting for SchemeShard";
     TString ThawProgress = "OPEN: waiting for SchemeShard";
+    TString TransitionError;
     const ui64 SchemeShard = SCHEME_SHARD1_ID;
     TActorId FreezeWorker;
     TActorId ThawWorker;
     ui64 FreezeRequests = 0;
     ui64 ThawRequests = 0;
+    ui64 NavigationRequests = 0;
     TTestActorRuntime::TEventObserverHolder NavigationObserver;
     TTestActorRuntime::TEventObserverHolder SchemeShardObserver;
 
     TEnv() {
         NavigationObserver = Runtime.AddObserver<TNavigate>([this](auto& ev) {
+            const auto& navigation = *ev->Get()->Request;
+            if (navigation.DatabaseName == Database && navigation.ResultSet.size() == 1
+                && navigation.ResultSet.front().SyncVersion
+                && navigation.ResultSet.front().Path == NKikimr::SplitPath(Database))
+            {
+                ++NavigationRequests;
+            }
             Runtime.EnableScheduleForActor(ev->Sender);
         });
         SchemeShardObserver = Runtime.AddObserver<TFreeze>([this](auto& ev) {
@@ -84,6 +93,8 @@ struct TEnv {
             reply->Record.SetStatus(status.value_or(TStatus::SUCCESS));
             if (!status) {
                 reply->Record.SetIssue(freeze ? FreezeProgress : ThawProgress);
+            } else if (*status != TStatus::SUCCESS && !TransitionError.empty()) {
+                reply->Record.SetIssue(TransitionError);
             }
             const auto nodeIndex = ev->Sender.NodeId() - Runtime.GetFirstNodeId();
             Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.Release(), 0, ev->Cookie),
@@ -125,6 +136,22 @@ struct TEnv {
         auto response = Runtime.GrabEdgeEventRethrow<TEv>(sender ? sender : Sender, TDuration::Seconds(30));
         UNIT_ASSERT_C(response, "No reply for event type " << TEv::EventType);
         return response;
+    }
+
+    template <class TEv>
+    void AssertNoReply(const TActorId& recipient) {
+        auto events = Runtime.CaptureMailboxEvents(recipient.Hint(), recipient.NodeId());
+        const bool found = AnyOf(events, [](const auto& event) {
+            return event->GetTypeRewrite() == TEv::EventType;
+        });
+        Runtime.PushMailboxEventsFront(recipient.Hint(), recipient.NodeId(), events);
+        UNIT_ASSERT_C(!found, "Unexpected reply for event type " << TEv::EventType);
+    }
+
+    void AssertNoNewNavigation(ui64 before) {
+        // Run queued actor bootstraps. The read-only worker sends navigation before waiting for a pipe.
+        Runtime.SimulateSleep(TDuration::Zero());
+        UNIT_ASSERT_VALUES_EQUAL(NavigationRequests, before);
     }
 
     TActorId StartAlter(Ydb::Cms::AlterDatabaseRequest request, const TString& token = {}) {
@@ -239,7 +266,12 @@ ui64 CheckPendingTransitionIdempotency(TEnv& env, bool readOnly,
     const auto generation = env.DatabaseStatus().generation();
     for (const bool reboot : {false, true}) {
         if (reboot) {
+            const auto worker = readOnly ? env.FreezeWorker : env.ThawWorker;
             env.Reboot();
+            env.Runtime.WaitFor("resumed transition reaches SchemeShard", [&] {
+                const auto& resumed = readOnly ? env.FreezeWorker : env.ThawWorker;
+                return resumed && resumed != worker;
+            }, TDuration::Seconds(30));
         }
         if (progress) {
             env.WaitProgress(operation.id(), progress);
@@ -410,14 +442,18 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         // Use the new epoch with the retired worker's ID. Checking only the epoch
         // would allow this message to overwrite the active operation's metadata.
         TBlockEvents<TFreezeResult> freshProgress(env.Runtime, [&](const auto& ev) {
-            return ev->Sender == env.ThawWorker;
+            return ev->Sender == env.ThawWorker && ev->Get()->Record.GetIssue() == env.ThawProgress;
         });
         auto stale = MakeHolder<TFreezeResult>();
+        stale->Record.CopyFrom(oldProgress.front()->Get()->Record);
         const NOperationId::TOperationId id(readWrite.id());
         const auto epoch = id.GetValue("txid");
         UNIT_ASSERT_VALUES_EQUAL(epoch.size(), 1);
         stale->Record.SetEpoch(FromString<ui64>(*epoch.front()));
-        stale->Record.SetIssue("Obsolete progress");
+        const TString injectedProgress = "Injected progress";
+        stale->Record.SetIssue(injectedProgress);
+        auto current = MakeHolder<TFreezeResult>();
+        current->Record.CopyFrom(stale->Record);
         env.Runtime.Send(new IEventHandle(console, oldWorker, stale.Release()), 0, /* viaActorSystem */ true);
         env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
         const auto pending = env.Get(readWrite.id());
@@ -425,6 +461,9 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         Ydb::Cms::DatabaseReadOnlyMetadata metadata;
         UNIT_ASSERT(pending.has_metadata() && pending.metadata().UnpackTo(&metadata));
         UNIT_ASSERT_VALUES_EQUAL(metadata.details(), env.ThawProgress);
+
+        env.Runtime.Send(new IEventHandle(console, env.ThawWorker, current.Release()), 0, /* viaActorSystem */ true);
+        env.WaitProgress(readWrite.id(), injectedProgress);
 
         env.ThawStatus = TStatus::SUCCESS;
         freshProgress.Stop().Unblock();
@@ -452,7 +491,7 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
             }
         }
         env.Reboot();
-        const auto freezeRequests = env.FreezeRequests;
+        const auto navigationRequests = env.NavigationRequests;
         for (const auto& item : history) {
             const auto repeated = env.SetDataReadOnly(item.DataReadOnly, item.Key);
             UNIT_ASSERT_VALUES_EQUAL(repeated.id(), item.Id);
@@ -463,16 +502,14 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
             UNIT_ASSERT_VALUES_EQUAL(conflict.status(), Ydb::StatusIds::BAD_REQUEST);
         }
         // Replaying a historical read-only must not install a new fence.
-        UNIT_ASSERT_VALUES_EQUAL(env.FreezeRequests, freezeRequests);
+        env.AssertNoNewNavigation(navigationRequests);
         const auto active = env.SetDataReadOnly(true, "active-read-only");
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(active.id()).status(), Ydb::StatusIds::SUCCESS);
-        const auto thawRequests = env.ThawRequests;
+        const auto navigationBeforeReplay = env.NavigationRequests;
         const auto& oldReadWrite = history[1];
         UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, oldReadWrite.Key).id(), oldReadWrite.Id);
         env.AssertAlterStatus(TStatus::PRECONDITION_FAILED);
-        // Give any worker started by the replay time to reach SchemeShard.
-        env.Runtime.SimulateSleep(TDuration::Seconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(env.ThawRequests, thawRequests);
+        env.AssertNoNewNavigation(navigationBeforeReplay);
         const auto readWrite = env.SetDataReadOnly(false, "active-read-write");
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
     }
@@ -685,6 +722,9 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         env.FreezeStatus.reset();
         const auto readOnly = env.SetDataReadOnly(true);
         UNIT_ASSERT(!env.Get(readOnly.id()).ready());
+        const auto subscriber = env.Subscribe(readOnly.id());
+        const auto subscription = env.Receive<TEvConsole::TEvNotifyOperationCompletionResponse>(subscriber);
+        UNIT_ASSERT(!subscription->Get()->Record.GetResponse().operation().ready());
 
         TBlockEvents<TEvBlobStorage::TEvPut> commits(env.Runtime, [](const auto& ev) {
             return ev->Get()->Id.TabletID() == MakeConsoleID() && ev->Get()->Id.Channel() == 0;
@@ -693,16 +733,19 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         request.set_path(Database);
         request.set_data_read_only(false);
         request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
-        TBlockEvents<TEvConsole::TEvAlterTenantResponse> responses(env.Runtime);
         const auto sender = env.StartAlter(std::move(request));
         env.Runtime.WaitFor("Console cancellation awaiting commit", [&] { return !commits.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT(responses.empty());
         UNIT_ASSERT(!env.Get(readOnly.id()).ready());
-        UNIT_ASSERT(responses.empty());
+        env.AssertNoReply<TEvConsole::TEvAlterTenantResponse>(sender);
+        env.AssertNoReply<TEvConsole::TEvOperationCompletionNotification>(subscriber);
 
         commits.Stop().Unblock();
-        responses.Stop();
         const auto readWrite = env.FinishAlter(sender);
+        const auto cancellation = env.Receive<TEvConsole::TEvOperationCompletionNotification>(subscriber);
+        const auto& cancelled = cancellation->Get()->Record.GetResponse().operation();
+        UNIT_ASSERT(cancelled.ready());
+        UNIT_ASSERT_VALUES_EQUAL(cancelled.id(), readOnly.id());
+        UNIT_ASSERT_VALUES_EQUAL(cancelled.status(), TStatus::CANCELLED);
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
         env.Reboot();
@@ -715,6 +758,7 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         const auto readOnly = env.SetDataReadOnly(true);
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
         env.ThawStatus = TStatus::UNAVAILABLE;
+        env.TransitionError = "SchemeShard could not apply thaw";
         const auto failed = env.SetDataReadOnly(false);
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(failed.id()).status(), Ydb::StatusIds::UNAVAILABLE);
         Ydb::Cms::AlterDatabaseRequest attributes;
@@ -724,6 +768,11 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
             if (reboot) {
                 env.Reboot();
             }
+            const auto result = env.Get(failed.id());
+            UNIT_ASSERT(result.ready());
+            UNIT_ASSERT_VALUES_EQUAL(result.status(), TStatus::UNAVAILABLE);
+            UNIT_ASSERT_VALUES_EQUAL(result.issues_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result.issues(0).message(), env.TransitionError);
             UNIT_ASSERT_VALUES_EQUAL(env.Alter(attributes).status(), Ydb::StatusIds::PRECONDITION_FAILED);
             const auto state = env.DatabaseStatus();
             UNIT_ASSERT_VALUES_EQUAL(state.generation(), generation);
@@ -1016,7 +1065,6 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
             request.set_idempotency_key(key);
             request.set_generation(generation);
             request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
-            TBlockEvents<TEvConsole::TEvAlterTenantResponse> responses(env.Runtime);
             const auto sender = env.StartAlter(std::move(request));
             env.Runtime.WaitFor("new Console operation awaiting commit", [&] { return !commits.empty(); }, TDuration::Seconds(30));
             const auto unpublished = env.Get(expectedId);
@@ -1025,8 +1073,7 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
             UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
             UNIT_ASSERT_VALUES_EQUAL(env.Get(previous.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.FreezeRequests + env.ThawRequests, requestsBeforeCommit);
-            UNIT_ASSERT(responses.empty());
-            responses.Stop();
+            env.AssertNoReply<TEvConsole::TEvAlterTenantResponse>(sender);
 
             commits.Stop().Unblock();
             const auto accepted = env.FinishAlter(sender);
@@ -1066,9 +1113,17 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         const auto other = env.Alter(otherRequest);
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(other.id()).status(), Ydb::StatusIds::SUCCESS);
 
+        const auto seed = env.SetDataReadOnly(false);
+        UNIT_ASSERT_VALUES_EQUAL(env.Wait(seed.id()).status(), Ydb::StatusIds::SUCCESS);
+        Ydb::Cms::AlterDatabaseRequest expiredRetry;
+        expiredRetry.set_data_read_only(true);
+        expiredRetry.set_idempotency_key("history-0");
+        expiredRetry.set_generation(env.DatabaseStatus().generation());
+        UNIT_ASSERT(expiredRetry.generation() > 0);
         TVector<Ydb::Operations::Operation> operations;
         for (ui32 i = 0; i < 22; ++i) {
-            const auto operation = env.SetDataReadOnly(i % 2 == 0, TStringBuilder() << "history-" << i);
+            const auto operation = i == 0 ? env.Alter(expiredRetry)
+                : env.SetDataReadOnly(i % 2 == 0, TStringBuilder() << "history-" << i);
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
             operations.push_back(operation);
             // The twentieth entry still retains the first operation.
@@ -1093,14 +1148,21 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
             UNIT_ASSERT_VALUES_EQUAL(env.Get(other.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.Alter(otherRequest).id(), other.id());
             // Replaying a retained read-only key must not undo the latest read-write.
-            const auto freezeRequests = env.FreezeRequests;
+            const auto navigationRequests = env.NavigationRequests;
             const auto retained = env.SetDataReadOnly(true, "history-2");
             UNIT_ASSERT_VALUES_EQUAL(retained.id(), operations[2].id());
             UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
-            UNIT_ASSERT_VALUES_EQUAL(env.FreezeRequests, freezeRequests);
+            env.AssertNoNewNavigation(navigationRequests);
         }
-        // An expired key has no cached result and starts a fresh operation.
-        const auto reused = env.SetDataReadOnly(true, "history-0");
+        const auto rejected = env.Alter(expiredRetry);
+        UNIT_ASSERT(rejected.ready());
+        UNIT_ASSERT_VALUES_EQUAL(rejected.status(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT(rejected.id().empty());
+        UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+
+        // An expired key can start a fresh operation when no generation is specified.
+        expiredRetry.clear_generation();
+        const auto reused = env.Alter(expiredRetry);
         UNIT_ASSERT(reused.id() != operations.front().id());
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(reused.id()).status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
@@ -1127,15 +1189,13 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         request.set_data_read_only(false);
         request.set_idempotency_key("commit-history-20");
         request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
-        TBlockEvents<TEvConsole::TEvAlterTenantResponse> responses(env.Runtime);
         const auto sender = env.StartAlter(std::move(request));
         env.Runtime.WaitFor("history pruning awaiting commit", [&] { return !commits.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(env.Get(operations.front().id()).status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
-        UNIT_ASSERT(responses.empty());
+        env.AssertNoReply<TEvConsole::TEvAlterTenantResponse>(sender);
 
         commits.Stop().Unblock();
-        responses.Stop();
         const auto accepted = env.FinishAlter(sender);
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(accepted.id()).status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.Get(operations.front().id()).status(), Ydb::StatusIds::NOT_FOUND);
@@ -1207,8 +1267,10 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
             }
         };
         checkPolls(false);
+        TVector<TActorId> deniedSubscribers;
         for (const auto& token : {userToken, TString()}) {
             const auto subscriber = env.Subscribe(pending.id(), token);
+            deniedSubscribers.push_back(subscriber);
             const auto result = env.Receive<TEvConsole::TEvOperationCompletionNotification>(subscriber);
             const auto& denied = result->Get()->Record.GetResponse().operation();
             UNIT_ASSERT(denied.ready());
@@ -1225,6 +1287,9 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         UNIT_ASSERT_VALUES_EQUAL(completed.id(), pending.id());
         UNIT_ASSERT_VALUES_EQUAL(completed.status(), TStatus::SUCCESS);
         checkPolls(true);
+        for (const auto& deniedSubscriber : deniedSubscribers) {
+            env.AssertNoReply<TEvConsole::TEvOperationCompletionNotification>(deniedSubscriber);
+        }
     }
 
     Y_UNIT_TEST(DataReadOnlyResponseCounters) {
@@ -1242,7 +1307,9 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         };
         auto expectedRequests = requestCounter->Val();
         THashMap<TString, ui64> expectedResponses;
-        for (const auto* status : {"SUCCESS", "NOT_FOUND", "BAD_REQUEST", "CANCELLED", "PRECONDITION_FAILED"}) {
+        const auto* statusCodes = TStatus::StatusCode_descriptor();
+        for (int i = 0; i < statusCodes->value_count(); ++i) {
+            const TString status(statusCodes->value(i)->name());
             expectedResponses[status] = responses(status);
         }
         auto checkCounters = [&] {
@@ -1337,20 +1404,24 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         env.ThawStatus.reset();
         const auto readOnly = env.SetDataReadOnly(true);
         env.WaitProgress(readOnly.id(), "DRAIN_CDC");
-        const auto freezeSubscriber = env.Subscribe(readOnly.id());
-        const auto subscribed = env.Receive<TEvConsole::TEvNotifyOperationCompletionResponse>(freezeSubscriber);
-        UNIT_ASSERT(!subscribed->Get()->Record.GetResponse().operation().ready());
+        const TVector<TActorId> freezeSubscribers{env.Subscribe(readOnly.id()), env.Subscribe(readOnly.id())};
+        for (const auto& freezeSubscriber : freezeSubscribers) {
+            const auto subscribed = env.Receive<TEvConsole::TEvNotifyOperationCompletionResponse>(freezeSubscriber);
+            UNIT_ASSERT(!subscribed->Get()->Record.GetResponse().operation().ready());
+        }
 
         const auto readWrite = env.SetDataReadOnly(false);
         env.WaitProgress(readWrite.id(), "OPEN");
         const auto thawSubscriber = env.Subscribe(readWrite.id());
         const auto thawSubscribed = env.Receive<TEvConsole::TEvNotifyOperationCompletionResponse>(thawSubscriber);
         UNIT_ASSERT(!thawSubscribed->Get()->Record.GetResponse().operation().ready());
-        const auto cancellation = env.Receive<TEvConsole::TEvOperationCompletionNotification>(freezeSubscriber);
-        const auto& cancelled = cancellation->Get()->Record.GetResponse().operation();
-        UNIT_ASSERT(cancelled.ready());
-        UNIT_ASSERT_VALUES_EQUAL(cancelled.id(), readOnly.id());
-        UNIT_ASSERT_VALUES_EQUAL(cancelled.status(), TStatus::CANCELLED);
+        for (const auto& freezeSubscriber : freezeSubscribers) {
+            const auto cancellation = env.Receive<TEvConsole::TEvOperationCompletionNotification>(freezeSubscriber);
+            const auto& cancelled = cancellation->Get()->Record.GetResponse().operation();
+            UNIT_ASSERT(cancelled.ready());
+            UNIT_ASSERT_VALUES_EQUAL(cancelled.id(), readOnly.id());
+            UNIT_ASSERT_VALUES_EQUAL(cancelled.status(), TStatus::CANCELLED);
+        }
         UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), TStatus::CANCELLED);
         UNIT_ASSERT(!env.Get(readWrite.id()).ready());
 

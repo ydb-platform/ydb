@@ -412,6 +412,17 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         const auto dst = env.Destination.GetDescription("/Root/dst/table");
         UNIT_ASSERT_C(dst.GetPathDescription().HasTable(), dst.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().TableIndexesSize(), 0);
+
+        // Persisted per object: listed right after a reboot, before any round.
+        env.RebootController();
+        const auto isListed = [&] {
+            const auto result = PublicDescribe(env);
+            const auto notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicated;
+            return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/table/by_async";
+        };
+        UNIT_ASSERT_C(isListed(), env.Describe().ShortDebugString());
+        env.WaitRound();
+        UNIT_ASSERT_C(isListed(), env.Describe().ShortDebugString());
     }
 
     Y_UNIT_TEST(IndexLeftOutAtJoinIsListed) {

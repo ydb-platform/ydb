@@ -2,6 +2,7 @@
 #include "logging.h"
 #include "private_events.h"
 #include "target_base.h"
+#include "util.h"
 
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 
@@ -403,6 +404,11 @@ public:
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
                 issue.set_message(target->GetIssue());
+            } else if (const auto* heldError = replication->GetHeldError(tid)) {
+                auto& issue = *item.AddIssues();
+                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
+                TString message = TStringBuilder() << "Worker stopped, waiting for a schema sync round: " << *heldError;
+                issue.set_message(TruncatedIssue(message));
             }
             for (const auto& index : target->GetNotReplicatedIndexes()) {
                 auto& issue = *item.AddIssues();

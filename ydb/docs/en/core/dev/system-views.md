@@ -443,8 +443,6 @@ View structure:
 | `IsTruncated` | Flag indicating whether the query text was truncated due to exceeding the 10 KB limit.<br/>Type: `Bool`. |
 | `QueryType` | Query type, one of:<br/>`QUERY_TYPE_SQL_DML` — Table Service<br/>`QUERY_TYPE_SQL_GENERIC_QUERY` — Query Service<br/>`QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY` — Query Service in concurrent mode<br/>May be empty for old entries.<br/>Type: `Utf8`. |
 | `Syntax` | Query syntax, one of:<br/>`SYNTAX_YQL_V1` — YQL<br/>`SYNTAX_UNSPECIFIED` — for old entries without syntax information<br/>`SYNTAX_PG` — deprecated value for entries compiled before the removal of experimental PostgreSQL compatibility; new queries with this syntax are not accepted<br/>Type: `Utf8`. |
-| `Kind` | Entry kind, one of:<br/>`PLAN` — compiled query plan<br/>`PRE_CBO_GRAPH` — query graph saved before cost-based optimization. The plan is rebuilt from it without the stages that precede cost-based optimization<br/>Nodes of earlier versions return `NULL`.<br/>Type: `Utf8`. |
-| `SizeBytes` | Size of the entry in bytes, as the node's cache accounts for the memory it takes. Included in the `table.query.compilation.cache_size_bytes` metric. Nodes of earlier versions return `NULL`.<br/>Type: `Uint64`. |
 
 ### Example queries {#compile-cache-queries-examples}
 
@@ -498,36 +496,6 @@ SELECT
 FROM `.sys/compile_cache_queries`
 WHERE CompilationDurationMs > 1000
 ORDER BY CompilationDurationMs DESC
-```
-
-
-Cache memory by entry kind on each node:
-
-
-```yql
-SELECT
-    NodeId,
-    Kind,
-    COUNT(*) AS Entries,
-    SUM(SizeBytes) AS Bytes
-FROM `.sys/compile_cache_queries`
-GROUP BY NodeId, Kind
-ORDER BY NodeId, Kind
-```
-
-
-The largest cache entries:
-
-
-```yql
-SELECT
-    Query,
-    NodeId,
-    Kind,
-    SizeBytes
-FROM `.sys/compile_cache_queries`
-ORDER BY SizeBytes DESC
-LIMIT 20
 ```
 
 

@@ -1058,8 +1058,8 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_VALUES_EQUAL(accessCounts, TVector<ui64>{3});
     }
 
-    // Kind and SizeBytes reach the scan for both cache versions. Without the new RBO every entry is a plan.
-    Y_UNIT_TEST_TWIN(CompileCacheKindAndSize, CompileCacheV2) {
+    // Kind reaches the scan for both cache versions. Without the new RBO every entry is a plan.
+    Y_UNIT_TEST_TWIN(CompileCacheKind, CompileCacheV2) {
         auto serverSettings = TKikimrSettings().SetKqpSettings({ NKikimrKqp::TKqpSetting() });
         serverSettings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
         TKikimrRunner kikimr(serverSettings);
@@ -1076,7 +1076,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         }
 
         auto result = session.ExecuteQuery(R"(--!syntax_v1
-            SELECT Query, Kind, SizeBytes FROM `/Root/.sys/compile_cache_queries`
+            SELECT Query, Kind FROM `/Root/.sys/compile_cache_queries`
         )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
@@ -1086,7 +1086,6 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             if (parser.ColumnParser("Query").GetOptionalUtf8().value_or("") == query) {
                 ++rows;
                 UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Kind").GetOptionalUtf8().value_or(""), "PLAN");
-                UNIT_ASSERT_GT(parser.ColumnParser("SizeBytes").GetOptionalUint64().value_or(0), 0);
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(rows, 1);

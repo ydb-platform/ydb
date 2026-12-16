@@ -122,10 +122,6 @@ public:
                 const auto& name = TCompileCacheQuery::EKind_Name(info.GetKind());
                 return TCell(name.data(), name.size());
             }});
-
-            insert({TSchema::SizeBytes::ColumnId, [] (const TCompileCacheQuery& info, ui32) {  // 15
-                return info.HasSizeBytes() ? TCell::Make<ui64>(info.GetSizeBytes()) : TCell();
-            }});
         }
     };
 

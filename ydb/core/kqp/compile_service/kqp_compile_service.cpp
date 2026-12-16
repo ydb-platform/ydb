@@ -1381,7 +1381,6 @@ void TQueryCacheView::TEntry::SerializeTo(NKikimrKqp::TCompileCacheQueryInfo* to
             info.Issues, info.CompileMeta, AccessCount.value(), LastTouched.MicroSeconds());
         to->SetKind(NKikimrKqp::TCompileCacheQueryInfo::PRE_CBO_GRAPH);
     }
-    to->SetSizeBytes(SizeBytes);
 }
 
 void TQueryCacheView::Clear() {
@@ -1651,13 +1650,7 @@ TQueryCacheRecord LookupCachedQuery(TKqpQueryCache& cache, const TMaybe<TString>
 
 TVector<TQueryCacheView::TEntry> TKqpQueryCacheV1::ListEntries() const {
     TGuard<TAdaptiveLock> guard(Lock);
-    auto entries = CacheView.ListEntries();
-    for (auto& entry : entries) {
-        if (auto it = Index.find(TItem(entry.GetUid())); it != Index.end()) {
-            entry.SizeBytes = it->Value.CompileResult->PreparedQuery->ByteSize() + it->Value.ReplayMessage.size();
-        }
-    }
-    return entries;
+    return CacheView.ListEntries();
 }
 
 size_t TKqpQueryCacheV1::EraseExpiredQueries() {

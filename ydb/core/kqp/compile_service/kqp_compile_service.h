@@ -153,8 +153,6 @@ public:
         std::variant<TKqpCompileResult::TConstPtr, std::shared_ptr<const TPreCboCacheEntryInfo>> Info;
         TInstant LastTouched;
         std::optional<ui64> AccessCount = {};
-        // What the entry adds to TKqpQueryCache::Bytes().
-        ui64 SizeBytes = 0;
 
         const TString& GetUid() const {
             return std::visit([](const auto& info) -> const TString& { return info->Uid; }, Info);

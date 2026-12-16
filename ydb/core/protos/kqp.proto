@@ -478,10 +478,8 @@ message TCompileCacheQueryInfo {
         PLAN = 1;          // compiled physical plan
         PRE_CBO_GRAPH = 2; // optimizer graph saved before cost-based optimization
     }
-    // Kind and SizeBytes are unset in rows from nodes that predate them.
+    // Unset in rows from nodes that predate the field.
     optional EKind Kind = 15;
-    // What the entry adds to the node's compile cache bytes: the plan or graph plus an attached replay message.
-    optional uint64 SizeBytes = 16;
 }
 
 // Proxy-side session snapshot exported by .sys/query_sessions.

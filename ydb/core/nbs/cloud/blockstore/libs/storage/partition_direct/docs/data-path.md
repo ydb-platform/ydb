@@ -114,11 +114,13 @@ additional **direct** writes, first to eligible handoffs and then, when
 needed, to desired hosts. Requested/completed/failed masks prevent counting
 one destination twice. The request timeout bounds the client operation.
 
-Late successful responses still matter after the client reply, even when the
-quorum was never reached: they identify extra PB copies that need cleanup.
-`MaybeReplyOrNotifyBelated`, `TVChunk::OnBelatedWriteBlocksResponse`, and the
-belated erase queue implement that path. Changes to timeout handling must
-preserve it.
+Late responses still matter after the client reply. A success while the
+record is still in the dirty map confirms the host, and the erase is sent
+then. A failure leaves the host unconfirmed, and the restore barrier finishes
+the record. A success for a record that already left the dirty map goes to
+the belated erase queue. `MaybeReplyOrNotifyBelated`,
+`TVChunk::OnBelatedWriteBlocksResponse`, and `TBlocksDirtyMap::OnBelatedWrite`
+implement that path. Changes to timeout handling must preserve it.
 
 The proto enum's zero value is `IndirectWrite`; the C++ fallback for an absent
 configuration field is `DirectWrite`. Inspect the effective config rather

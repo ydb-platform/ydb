@@ -34,6 +34,11 @@ const TString Join = "SELECT a.id, b.value FROM `/Root/a` AS a JOIN `/Root/b` AS
 
 TKikimrSettings Settings(bool native, ui32 defaultLevel, TCapturedLog& logs, bool allowFallback = false) {
     NKikimrConfig::TAppConfig app;
+    // The KQP proxy initializes YQL's filter during bootstrap, before the
+    // runner applies LogSettings to the actor logger. Configure both filters.
+    auto* yqlLog = app.MutableLogConfig()->AddEntry();
+    yqlLog->SetComponent("KQP_YQL");
+    yqlLog->SetLevel(NActors::NLog::PRI_INFO);
     auto* config = app.MutableTableServiceConfig();
     config->SetEnableNewYqlParser(native);
     config->SetEnableNewRBO(true);

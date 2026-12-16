@@ -189,7 +189,7 @@ void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
     const auto& event = *ev->Get();
     const auto& schedulerPool = event.GetSchedulerPool();
     const auto scheduler = HasAppData() ? AppData()->KqpComputeScheduler : nullptr;
-    const bool schedulerDisabled = scheduler && !scheduler->IsEnabled();
+    const bool schedulerDisabled = !scheduler || !scheduler->IsEnabled();
     const bool useScheduler = HasAppData() && AppData()->FeatureFlags.GetEnableCompositeConveyorScheduling()
         && schedulerPool && !schedulerDisabled;
     const auto identity = useScheduler ? TSchedulerQueryIdentity{event.GetTxId()} : kServiceQueryIdentity;

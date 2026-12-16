@@ -505,7 +505,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     continue;
                 }
                 if constexpr (DoesExportTypeSupportSecrets()) {
-                    if (kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && this->GetProtoRequest()->settings().no_secrets()) {
+                    if (kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && this->GetProtoRequest()->settings().exclude_secrets()) {
                         ExportItems.erase(it);
                         continue;
                     }

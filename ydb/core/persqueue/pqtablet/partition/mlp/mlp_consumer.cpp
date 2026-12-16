@@ -896,7 +896,7 @@ void TConsumerActor::ProcessEventQueue() {
             skipMessageGroups.insert(static_cast<ui32>(Hash(skipMessageGroup)) & 0x7FFFFFFF);
         }
 
-        auto messages = Storage->Read(
+        auto read = Storage->Read(
             now,
             visibilityDeadline,
             position,
@@ -904,6 +904,11 @@ void TConsumerActor::ProcessEventQueue() {
             ev->Get()->GetMaxNumberOfMessages(),
             ev->Get()->GetReceiveAttemptId()
         );
+        if (read.Rejected) {
+            Send(ev->Sender, new TEvPQ::TEvMLPErrorResponse(PartitionId, Ydb::StatusIds::BAD_REQUEST, "Receive attempt names a message behind the head of its ordered group"), 0, ev->Cookie);
+            continue;
+        }
+        auto messages = std::move(read.Messages);
 
         const TDuration waitDuration = now - request.WaitForMessagesStartedAt;
         if (messages.empty() && ev->Get()->GetWaitDeadline() <= now) {
@@ -955,10 +960,7 @@ void TConsumerActor::Persist() {
         }
     };
 
-    // A batch that deletes a slow FIFO message and a later message of the same group cannot be
-    // replayed by the previous ApplyWAL: it unlinks the later message while the slow one is still the head.
-    auto withWAL = HasSnapshot && Storage->GetMessageCount() > 32 && !batch.GetPurged()
-        && !batch.IncompatibleWithPreviousReader();
+    auto withWAL = HasSnapshot && Storage->GetMessageCount() > 32 && !batch.GetPurged();
     if (withWAL) {
         auto key = MakeWALKey(PartitionId, Config.GetName(), ++LastWALIndex);
 

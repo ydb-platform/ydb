@@ -2696,6 +2696,8 @@ void PhyQuerySetTxPlans(NKqpProto::TKqpPhyQuery& queryProto, const TKqpPhysicalQ
             serializer.Serialize();
             NJsonWriter::TBuf writer;
             writer.SetIndentSpaces(2);
+            // SSA constants may contain NaN or infinities, which are not JSON numbers.
+            writer.SetWriteNanAsString(true);
             serializer.WriteToJson(writer);
             queryProto.MutableTransactions(txId)->SetPlan(writer.Str());
         });

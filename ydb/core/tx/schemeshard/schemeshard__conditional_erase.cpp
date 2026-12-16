@@ -136,8 +136,8 @@ struct TSchemeShard::TTxRunConditionalErase: public TSchemeShard::TRwTxBase {
             : Self->MaxTTLShardsInFlight
         );
 
-        if (HasUnsafeFulltextIndexes(tablePathId)) {
-            YDB_LOG_ERROR_CTX(ctx, "Skip TTL for table with an unavailable compact index",
+        if (HasUnsafeIndexes(tablePathId)) {
+            YDB_LOG_ERROR_CTX(ctx, "Skip TTL for table with an unsafe index",
                 {"pathId", tablePathId},
                 {"schemeshard", Self->TabletID()},
             );
@@ -226,6 +226,7 @@ struct TSchemeShard::TTxRunConditionalErase: public TSchemeShard::TRwTxBase {
             }
         }
 
+        FillVectorIndexes(shardInfo.PathId, request);
         FillFulltextIndexes(shardInfo.PathId, request);
 
         request.MutableExpiration()->SetColumnId(tableInfo->GetTTLColumnId());
@@ -301,6 +302,7 @@ private:
 
             auto index = GetIndex(childPath);
             if (index->Type == NKikimrSchemeOp::EIndexTypeGlobalAsync
+                || index->Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
                 || index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
                 || index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
                 || index->Type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact
@@ -320,7 +322,7 @@ private:
         return result;
     }
 
-    bool HasUnsafeFulltextIndexes(const TPathId& mainPathId) {
+    bool HasUnsafeIndexes(const TPathId& mainPathId) {
         Y_ABORT_UNLESS(Self->PathsById.contains(mainPathId));
         auto mainPath = Self->PathsById.at(mainPathId);
 
@@ -333,7 +335,17 @@ private:
             }
 
             auto index = GetIndex(childPath);
-            if (index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact ||
+            if (index->Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+                if (!Self->EnableVectorIndexTtl) {
+                    return true;
+                }
+                // WriteOnly vector indexes are TTL-unsafe without EnableConsistentVectorIndexBuild
+                if (index->State == NKikimrSchemeOp::EIndexStateWriteOnly) {
+                    return true;
+                } else if (index->State != NKikimrSchemeOp::EIndexStateReady) {
+                    return true;
+                }
+            } else if (index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact ||
                 index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance ||
                 index->Type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact) {
                 if (!AppData()->FeatureFlags.GetEnableFulltextIndexTtl()) {
@@ -348,6 +360,132 @@ private:
 
         }
         return false;
+    }
+
+    void FillVectorIndexes(
+        const TPathId& mainPathId,
+        NKikimrTxDataShard::TEvConditionalEraseRowsRequest& request
+    ) const {
+        if (!Self->EnableVectorIndexTtl) {
+            return;
+        }
+
+        Y_ABORT_UNLESS(Self->PathsById.contains(mainPathId));
+        auto mainPath = Self->PathsById.at(mainPathId);
+
+        Y_ABORT_UNLESS(Self->Tables.contains(mainPathId));
+        auto mainTable = Self->Tables.at(mainPathId);
+
+        THashMap<TString, ui32> mainColumns;
+
+        for (const auto& [_, childPathId] : mainPath->GetChildren()) {
+            Y_ABORT_UNLESS(Self->PathsById.contains(childPathId));
+            auto childPath = Self->PathsById.at(childPathId);
+
+            if (!childPath->IsTableIndex() || childPath->Dropped() || !childPath->IsCreateFinished()) {
+                continue;
+            }
+
+            auto index = GetIndex(childPath);
+            if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
+                continue;
+            }
+
+            // TTL erases posting rows by recomputing cluster ids from the level
+            // table, so it may only touch an index whose level table is complete.
+            if (index->State == NKikimrSchemeOp::EIndexStateWriteOnly) {
+                // Filtered above by HasUnsafeIndexes()
+                Y_ENSURE(false);
+            } else {
+                Y_ENSURE(index->State == NKikimrSchemeOp::EIndexStateReady);
+            }
+
+            const auto* vectorDescription = std::get_if<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(
+                &index->SpecializedIndexDescription);
+            if (!vectorDescription) {
+                continue;
+            }
+
+            const auto& indexKeys = index->IndexKeys;
+            if (indexKeys.empty()) {
+                continue;
+            }
+
+            TPathElement::TPtr postingPath;
+            TPathElement::TPtr levelPath;
+            TPathElement::TPtr prefixPath;
+            for (const auto& [__, implPathId] : childPath->GetChildren()) {
+                auto implPath = Self->PathsById.at(implPathId);
+                if (implPath->Dropped()) {
+                    continue;
+                }
+
+                if (implPath->Name == NTableIndex::NKMeans::PostingTable) {
+                    postingPath = implPath;
+                } else if (implPath->Name == NTableIndex::NKMeans::LevelTable) {
+                    levelPath = implPath;
+                } else if (implPath->Name == NTableIndex::NKMeans::PrefixTable) {
+                    prefixPath = implPath;
+                }
+            }
+
+            const bool isPrefixed = indexKeys.size() > 1;
+            if (!postingPath || !levelPath || (isPrefixed && !prefixPath)) {
+                // The index implementation tables are not created yet.
+                continue;
+            }
+
+            if (!Self->Tables.contains(postingPath->PathId)) {
+                continue;
+            }
+            auto postingTable = Self->Tables.at(postingPath->PathId);
+
+            const auto postingColumns = MakeColumnNameToId(postingTable->Columns);
+
+            auto& result = *request.AddVectorIndexes();
+            result.SetOwnerId(postingPath->PathId.OwnerId);
+            result.SetPathId(postingPath->PathId.LocalPathId);
+            result.SetSchemaVersion(postingTable->AlterVersion);
+
+            Y_ABORT_UNLESS(postingColumns.contains(NTableIndex::NKMeans::ParentColumn));
+            result.SetParentColumnId(postingColumns.at(NTableIndex::NKMeans::ParentColumn));
+
+            // The posting table key is (__ydb_parent, main table key columns).
+            for (const ui32 mainKeyId : mainTable->KeyColumnIds) {
+                const auto columnIt = mainTable->Columns.find(mainKeyId);
+                Y_ABORT_UNLESS(columnIt != mainTable->Columns.end());
+                Y_ABORT_UNLESS(postingColumns.contains(columnIt->second.Name));
+
+                auto& keyMap = *result.AddKeyMap();
+                keyMap.SetIndexColumnId(postingColumns.at(columnIt->second.Name));
+                keyMap.SetMainColumnId(mainKeyId);
+            }
+
+            const TString& embedding = indexKeys.back();
+            if (!mainColumns.size()) {
+                mainColumns = MakeColumnNameToId(mainTable->Columns);
+            }
+            Y_ABORT_UNLESS(mainColumns.contains(embedding));
+            result.SetEmbeddingColumnId(mainColumns.at(embedding));
+
+            for (size_t i = 0; i + 1 < indexKeys.size(); ++i) {
+                Y_ABORT_UNLESS(mainColumns.contains(indexKeys[i]));
+                result.AddPrefixColumnIds(mainColumns.at(indexKeys[i]));
+                result.AddPrefixColumnNames(indexKeys[i]);
+            }
+
+            result.SetLevelTablePath(TPath::Init(levelPath->PathId, Self).PathString());
+            if (prefixPath) {
+                result.SetPrefixTablePath(TPath::Init(prefixPath->PathId, Self).PathString());
+            }
+
+            const auto& settings = vectorDescription->GetSettings();
+            result.MutableSettings()->CopyFrom(settings.settings());
+            result.SetOverlapClusters(static_cast<ui32>(settings.overlap_clusters()
+                ? settings.overlap_clusters() : NTableIndex::NKMeans::DefaultOverlapClusters));
+            result.SetOverlapRatio(settings.has_overlap_ratio()
+                ? settings.overlap_ratio() : NTableIndex::NKMeans::DefaultOverlapRatio);
+        }
     }
 
     void FillFulltextIndexes(
@@ -573,6 +711,7 @@ private:
 
     static TVector<std::pair<ui32, ui32>> MakeColumnIds(TTableInfo::TPtr mainTable, TTableIndexInfo::TPtr index, TTableInfo::TPtr indexImplTable) {
         Y_ABORT_UNLESS(DoesIndexSupportTTL(index->Type));
+        Y_ABORT_UNLESS(index->Type != NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree);
         TVector<std::pair<ui32, ui32>> result;
         THashSet<TString> keys;
 

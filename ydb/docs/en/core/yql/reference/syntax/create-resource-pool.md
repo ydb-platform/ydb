@@ -22,6 +22,12 @@ WITH ( <parameter_name> [= <parameter_value>] [, ... ] )
 * `TOTAL_CPU_LIMIT_PERCENT_PER_NODE` (Double) — an optional field that sets the percentage of available CPU that all queries on the node in this resource pool can use. If the value is `-1`, there is no limit. Default value: `-1`. Valid values: $-1, [0, 100]$.
 * `TOTAL_CPU_GUARANTEE_PERCENT_PER_NODE` (Double) — an optional field that sets the percentage of available CPU guaranteed to the resource pool on each node. If the value is `-1`, there is no guarantee. Default value: `-1`. Valid values: $-1, [0, 100]$.
 
+{% note warning %}
+
+If you use CPU guarantees, keep the workload in the `default` pool to a minimum. By default, the scheduler does not account for queries in this pool when allocating CPU. A heavy workload in `default` can leave other pools with less CPU than their guaranteed share. To prevent this, use [classifiers](create-resource-pool-classifier.md) to route queries to other pools or explicitly specify a pool when running a query.
+
+{% endnote %}
+
 ## Notes {#remark}
 
 Queries are always executed in some resource pool. By default, all queries are sent to the resource pool `default`, which is created automatically and cannot be deleted — it is always present in the system.

@@ -109,7 +109,11 @@ struct TControllerSchema: NIceDb::Schema {
 =======
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+<<<<<<< HEAD
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+        struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
+>>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -135,10 +139,15 @@ struct TControllerSchema: NIceDb::Schema {
             IndexBuild,
             SrcIsImpl,
 <<<<<<< HEAD
+<<<<<<< HEAD
             NotReplicatedIndexes
 =======
             HeldError
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+            HeldError,
+            NotReplicatedIndexes
+>>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
         >;
     };
 

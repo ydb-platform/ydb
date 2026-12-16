@@ -411,6 +411,11 @@ public:
                 issue.set_message(target->GetIssue());
 >>>>>>> ad85e0130db (feat: report per-item issues in an async replication description (#60892))
             }
+            for (const auto& index : target->GetNotReplicatedIndexes()) {
+                auto& issue = *item.AddIssues();
+                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
+                issue.set_message(TStringBuilder() << "Source index was left out of the destination: " << index);
+            }
 
             const auto* stats = PrivEv ? PrivEv->Get()->Result.FindPtr(tid) : nullptr;
             if (stats && CanDescribeMirror(*replication, *target)) {

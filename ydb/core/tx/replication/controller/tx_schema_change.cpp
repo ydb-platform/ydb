@@ -10,6 +10,8 @@
 
 #include <util/string/join.h>
 
+#include <util/string/join.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {

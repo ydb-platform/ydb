@@ -4387,6 +4387,9 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
     }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
     Y_UNIT_TEST(ShouldWarnAboutSourceIndexWhenDestinationDoesNotReplicateIt) {
         // given
         TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
@@ -4483,8 +4486,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             description->Get()->Record.ShortDebugString());
     }
 
+<<<<<<< HEAD
 =======
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+>>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
     Y_UNIT_TEST(ReportsAddedIndexesThatAreNotFollowed) {
         auto schema = MakeSchemaChange(100, 10, 2, false);
         for (const auto& [name, type] : {std::pair{"by_vector", "GlobalVectorKmeansTree"}, {"by_async", "GlobalAsync"}}) {

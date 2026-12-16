@@ -275,6 +275,8 @@ private:
 =======
     ui64 PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
         const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
+    static void SaveNotReplicatedIndexes(NIceDb::TNiceDb& db, ui64 rid, TReplication::ITarget& target,
+        const TVector<TString>& indexes, const TActorContext& ctx);
     void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
     TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
     TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;

@@ -12,28 +12,29 @@
 #include <library/cpp/threading/chunk_queue/queue.h>
 
 #include <util/generic/algorithm.h>
-#include <library/cpp/deprecated/atomic/atomic.h>
 #include <util/system/rwlock.h>
 #include <util/system/hp_timer.h>
+
+#include <atomic>
 #include <vector>
 
 namespace NActors::NTests {
 
 struct TTestEndDecorator : TDecorator {
     TThreadParkPad* Pad;
-    TAtomic* ActorsAlive;
+    std::atomic<i64>* ActorsAlive;
 
-    TTestEndDecorator(THolder<IActor>&& actor, TThreadParkPad* pad, TAtomic* actorsAlive)
+    TTestEndDecorator(THolder<IActor>&& actor, TThreadParkPad* pad, std::atomic<i64>* actorsAlive)
         : TDecorator(std::move(actor))
         , Pad(pad)
         , ActorsAlive(actorsAlive)
     {
-        auto x = AtomicIncrement(*ActorsAlive);
-        ACTORLIB_DEBUG(EDebugLevel::Test, "TTestEndDecorator::TTestEndDecorator: alive ", x);
+        i64 alive = ++(*ActorsAlive);
+        ACTORLIB_DEBUG(EDebugLevel::Test, "TTestEndDecorator::TTestEndDecorator: alive ", alive);
     }
 
     virtual ~TTestEndDecorator() {
-        auto alive = AtomicDecrement(*ActorsAlive);
+        i64 alive = --(*ActorsAlive);
         ACTORLIB_DEBUG(EDebugLevel::Test, "TTestEndDecorator::~TTestEndDecorator: alive ", alive);
         if (alive == 0) {
             Pad->Unpark();
@@ -331,7 +332,7 @@ struct TActorBenchmark {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         double elapsedTime = 0;
         THolder<IActor> endActor{new TTestEndDecorator(
             THolder(new TSendReceiveActor(
@@ -361,7 +362,7 @@ struct TActorBenchmark {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         double elapsedTime = 0;
         ui32 followerPoolId = 0;
 
@@ -404,7 +405,7 @@ struct TActorBenchmark {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         double elapsedTime = 0;
 
         ui64 eventsPerPair = TSettings::TotalEventsAmountPerThread;
@@ -458,7 +459,7 @@ struct TActorBenchmark {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
 
         TEventSharedCounters sharedCounters(actorsPairsCount);
 
@@ -538,7 +539,7 @@ struct TActorBenchmark {
 
         TThreadParkPad pad;
         // Keep registration itself alive: a short-lived leader may finish before the next one is registered.
-        TAtomic actorsAlive = 1;
+        std::atomic<i64> actorsAlive = 1;
 
         TEventSharedCounters sharedCounters(actorsPairsCount);
 
@@ -587,7 +588,7 @@ struct TActorBenchmark {
             actorSystem.Register(leader.Release(), TMailboxType::HTSwap, leaderPoolId);
         }
 
-        intptr_t remaining = AtomicDecrement(actorsAlive);
+        i64 remaining = --actorsAlive;
         if (testDuration) {
             Sleep(testDuration);
             for (ui32 idx = 0; idx < actorsPairsCount; ++idx) {

@@ -1342,6 +1342,7 @@ Y_UNIT_TEST(SplitMergeChildrenSendsNeedSplit) {
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedScale.size(), 1u);
     UNIT_ASSERT(env.CapturedScale[0]->Record.GetScaleStatus() == NKikimrPQ::EScaleStatus::NEED_SPLIT);
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedScale[0]->Record.GetParticipatingPartitions().ChildPartitionIdsSize(), 2u);
+    UNIT_ASSERT(!env.CapturedScale[0]->Record.HasSplitBoundary());
 
     env.Factory.Session(0).PushEvent(TReadSessionEvent::TEndPartitionSessionEvent(
         env.Factory.Session(0).Partition, {}, {3}
@@ -1381,6 +1382,21 @@ Y_UNIT_TEST(SplitMergeDisabledAndUnsupportedShapes) {
     UNIT_ASSERT(emptyChildren.CapturedScale.empty());
 }
 
+Y_UNIT_TEST(SplitUsesCommonChildBound) {
+    TMirrorerEnv env;
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 0, 10);
+    env.Factory.Session(0).PushEvent(TReadSessionEvent::TEndPartitionSessionEvent(
+        env.Factory.Session(0).Partition, {}, {2, 1}, {{"a", "b"}, {"b", "z"}}
+    ));
+    env.Dispatch();
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedScale.size(), 1u);
+    const auto& split = env.CapturedScale.front()->Record;
+    UNIT_ASSERT_VALUES_EQUAL(split.GetSplitBoundary(), "b");
+    UNIT_ASSERT_VALUES_EQUAL(split.GetParticipatingPartitions().GetChildPartitionIds(0), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(split.GetParticipatingPartitions().GetChildPartitionIds(1), 1u);
+}
+
 Y_UNIT_TEST(SplitMergePostponedWhileWriteInFlight) {
     TMirrorerEnv env;
     env.Advance(TDuration::Seconds(1));
@@ -1389,8 +1405,9 @@ Y_UNIT_TEST(SplitMergePostponedWhileWriteInFlight) {
     env.Dispatch();
     UNIT_ASSERT(env.FindRequest(1));
 
+    const std::string boundary("\xA0\x00", 2);
     env.Factory.Session(0).PushEvent(TReadSessionEvent::TEndPartitionSessionEvent(
-        env.Factory.Session(0).Partition, {}, {1}
+        env.Factory.Session(0).Partition, {}, {1, 2}, {{boundary, std::nullopt}, {std::nullopt, boundary}}
     ));
     env.Dispatch();
     UNIT_ASSERT(env.CapturedScale.empty());
@@ -1398,6 +1415,10 @@ Y_UNIT_TEST(SplitMergePostponedWhileWriteInFlight) {
     env.AckWrite(0);
     env.Dispatch();
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedScale.size(), 1u);
+    const auto& split = env.CapturedScale.front()->Record;
+    UNIT_ASSERT_VALUES_EQUAL(split.GetSplitBoundary(), TString{boundary});
+    UNIT_ASSERT_VALUES_EQUAL(split.GetParticipatingPartitions().GetChildPartitionIds(0), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(split.GetParticipatingPartitions().GetChildPartitionIds(1), 1u);
 }
 
 Y_UNIT_TEST(RewindOnCommitLagAndFailedResult) {

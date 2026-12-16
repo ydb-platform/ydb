@@ -6,16 +6,65 @@
 namespace NKikimr {
 namespace NHive {
 
+void THive::PersistQueuedTabletMetrics(NIceDb::TNiceDb& db, TVector<TPersistedTabletMetrics>& persisted) {
+    persisted.clear();
+    const size_t count = std::min(ProcessTabletMetricsQueue.size(), MaxTabletMetricsBatch);
+    for (size_t i = 0; i < count; ++i) {
+        auto tabletId = ProcessTabletMetricsQueue.front();
+        ProcessTabletMetricsQueue.pop();
+        auto* tablet = FindTablet(tabletId);
+        if (tablet == nullptr) {
+            continue;
+        }
+        tablet->UpdateMetricsEnqueued = false;
+        const ui64 protoRevision = tablet->GetUnsubmittedProtoMetricsRevision();
+        const ui64 aggregatesRevision = tablet->GetUnsubmittedAggregatesRevision();
+        if (!protoRevision && !aggregatesRevision) {
+            continue;
+        }
+
+        auto row = db.Table<Schema::Metrics>().Key(tabletId);
+        const auto& aggregates = tablet->GetResourceMetricsAggregates();
+        auto updateAggregates = [&](const auto&... extraColumns) {
+            row.Update(extraColumns...,
+                NIceDb::TUpdate<Schema::Metrics::MaximumCPU>(aggregates.MaximumCPU),
+                NIceDb::TUpdate<Schema::Metrics::MaximumMemory>(aggregates.MaximumMemory),
+                NIceDb::TUpdate<Schema::Metrics::MaximumNetwork>(aggregates.MaximumNetwork));
+        };
+        if (protoRevision) {
+            NKikimrTabletBase::TMetrics protoMetrics;
+            tablet->GetResourceValues().ToProto(&protoMetrics);
+            NIceDb::TUpdate<Schema::Metrics::ProtoMetrics> update(protoMetrics);
+            if (aggregatesRevision) {
+                updateAggregates(update);
+            } else {
+                row.Update(update);
+            }
+        } else {
+            updateAggregates();
+        }
+        if (persisted.empty()) {
+            persisted.reserve(count);
+        }
+        tablet->MarkMetricsSubmitted(protoRevision, aggregatesRevision);
+        persisted.push_back({tabletId, protoRevision, aggregatesRevision});
+    }
+}
+
+void THive::ConfirmPersistedTabletMetrics(const TVector<TPersistedTabletMetrics>& persisted) {
+    // Revisions are unique across tablet incarnations within this Hive.
+    for (const auto& saved : persisted) {
+        if (auto* tablet = FindTablet(saved.TabletId)) {
+            tablet->ConfirmProtoMetricsPersistence(saved.ProtoRevision);
+            tablet->ConfirmAggregatesPersistence(saved.AggregatesRevision);
+        }
+    }
+}
+
 class TTxProcessTabletMetrics : public TTransactionBase<THive> {
     TSideEffects SideEffects;
-    struct TPersistedMetrics {
-        TFullTabletId TabletId;
-        ui64 ProtoRevision;
-        ui64 AggregatesRevision;
-    };
-    TVector<TPersistedMetrics> PersistedMetrics;
+    TVector<THive::TPersistedTabletMetrics> PersistedMetrics;
 
-    static constexpr size_t MAX_UPDATES_PROCESSED = 200;
 public:
     TTxProcessTabletMetrics(THive* hive)
         : TBase(hive)
@@ -28,46 +77,7 @@ public:
             {"logPrefix", GetLogPrefix()});
         NIceDb::TNiceDb db(txc.DB);
         SideEffects.Reset(Self->SelfId());
-        PersistedMetrics.clear();
-        for (size_t i = 0; !Self->ProcessTabletMetricsQueue.empty() && i < MAX_UPDATES_PROCESSED; ++i) {
-            auto tabletId = Self->ProcessTabletMetricsQueue.front();
-            Self->ProcessTabletMetricsQueue.pop();
-            auto* tablet = Self->FindTablet(tabletId);
-            if (tablet == nullptr) {
-                continue;
-            }
-            tablet->UpdateMetricsEnqueued = false;
-            const bool protoDirty = tablet->IsProtoMetricsDirty();
-            const ui64 aggregatesRevision = tablet->GetAggregatesRevision();
-            if (!protoDirty && !aggregatesRevision) {
-                continue;
-            }
-
-            auto row = db.Table<Schema::Metrics>().Key(tabletId);
-            const auto& aggregates = tablet->GetResourceMetricsAggregates();
-            auto updateAggregates = [&](const auto&... extraColumns) {
-                row.Update(extraColumns...,
-                    NIceDb::TUpdate<Schema::Metrics::MaximumCPU>(aggregates.MaximumCPU),
-                    NIceDb::TUpdate<Schema::Metrics::MaximumMemory>(aggregates.MaximumMemory),
-                    NIceDb::TUpdate<Schema::Metrics::MaximumNetwork>(aggregates.MaximumNetwork));
-            };
-            if (protoDirty) {
-                NKikimrTabletBase::TMetrics protoMetrics;
-                tablet->GetResourceValues().ToProto(&protoMetrics);
-                NIceDb::TUpdate<Schema::Metrics::ProtoMetrics> update(protoMetrics);
-                if (aggregatesRevision) {
-                    updateAggregates(update);
-                } else {
-                    row.Update(update);
-                }
-            } else {
-                updateAggregates();
-            }
-            if (PersistedMetrics.empty()) {
-                PersistedMetrics.reserve(MAX_UPDATES_PROCESSED);
-            }
-            PersistedMetrics.push_back({tabletId, tablet->GetProtoMetricsRevision(), aggregatesRevision});
-        }
+        Self->PersistQueuedTabletMetrics(db, PersistedMetrics);
         if (Self->ProcessTabletMetricsQueue.empty()) {
             Self->ProcessTabletMetricsScheduled = false;
         } else {
@@ -77,13 +87,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        // Revisions are unique across tablet incarnations within this Hive.
-        for (const auto& saved : PersistedMetrics) {
-            if (auto* tablet = Self->FindTablet(saved.TabletId)) {
-                tablet->ConfirmProtoMetricsPersistence(saved.ProtoRevision);
-                tablet->ConfirmAggregatesPersistence(saved.AggregatesRevision);
-            }
-        }
+        Self->ConfirmPersistedTabletMetrics(PersistedMetrics);
         SideEffects.Complete(ctx, Self->Requests);
     }
 };

@@ -566,6 +566,13 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
         tablet.UpdateResourceUsage(sample);
         const auto sent = tablet.GetProtoMetricsRevision();
         UNIT_ASSERT(tablet.IsProtoMetricsDirty()); // Execute without Complete remains dirty.
+        UNIT_ASSERT_VALUES_EQUAL(tablet.GetUnsubmittedProtoMetricsRevision(), sent);
+        tablet.MarkMetricsSubmitted(sent, tablet.GetUnsubmittedAggregatesRevision());
+        UNIT_ASSERT(tablet.IsProtoMetricsDirty());
+        // Resending identical groups before the first commit must preserve that revision.
+        tablet.UpdateResourceUsage(sample);
+        UNIT_ASSERT_VALUES_EQUAL(tablet.GetProtoMetricsRevision(), sent);
+        UNIT_ASSERT_VALUES_EQUAL(tablet.GetUnsubmittedProtoMetricsRevision(), 0);
         auto unchangedScalars = sample;
         unchangedScalars.ClearGroupReadThroughput();
         unchangedScalars.ClearGroupWriteThroughput();

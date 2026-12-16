@@ -3441,11 +3441,20 @@ std::optional<EResourceToBalance> THive::CheckScatter(const TResourceNormalizedV
 }
 
 void THive::EnqueueUpdateMetrics(TTabletInfo* tablet) {
-    if (std::exchange(tablet->UpdateMetricsEnqueued, true)) {
+    QueueTabletMetrics(tablet);
+    ScheduleProcessTabletMetrics();
+}
+
+void THive::QueueTabletMetrics(TTabletInfo* tablet) {
+    if ((!tablet->GetUnsubmittedProtoMetricsRevision() && !tablet->GetUnsubmittedAggregatesRevision())
+            || std::exchange(tablet->UpdateMetricsEnqueued, true)) {
         return;
     }
     ProcessTabletMetricsQueue.push(tablet->GetFullTabletId());
-    if (!std::exchange(ProcessTabletMetricsScheduled, true)) {
+}
+
+void THive::ScheduleProcessTabletMetrics() {
+    if (!ProcessTabletMetricsQueue.empty() && !std::exchange(ProcessTabletMetricsScheduled, true)) {
         Send(SelfId(), new TEvPrivate::TEvProcessTabletMetrics);
     }
 }
@@ -5103,6 +5112,11 @@ void THive::Handle(TEvHive::TEvSetDown::TPtr& ev) {
 }
 
 void THive::Handle(TEvPrivate::TEvProcessTabletMetrics::TPtr&) {
+    if (ProcessTabletMetricsQueue.empty()) {
+        // An incoming report may have persisted the pending batch in its own transaction.
+        ProcessTabletMetricsScheduled = false;
+        return;
+    }
     Execute(CreateProcessTabletMetrics());
 }
 

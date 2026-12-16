@@ -48,6 +48,8 @@
 #include <util/system/sanitizers.h>
 #include <util/system/datetime.h>
 #include <util/stream/file.h>
+#include <util/stream/str.h>
+#include <util/system/rusage.h>
 #include <util/system/env.h>
 
 #include <google/protobuf/text_format.h>
@@ -16857,10 +16859,17 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 NKikimrHive::TTabletMetrics* metric = metrics->Record.AddTabletMetrics();
                 metric->SetTabletID(info.first);
                 metric->MutableResourceUsage()->SetCPU(info.second);
+                metric->MutableResourceUsage()->SetStorage(1000ULL * info.second);
             }
             runtime.SendToPipe(hiveTablet, sender, metrics.Release());
             TAutoPtr<IEventHandle> handle;
-            runtime.GrabEdgeEvent<TEvLocal::TEvTabletMetricsAck>(handle);
+            const auto* ack = runtime.GrabEdgeEvent<TEvLocal::TEvTabletMetricsAck>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(ack->Record.TabletIdSize(), tabletsIdCpu.size());
+            UNIT_ASSERT_VALUES_EQUAL(ack->Record.FollowerIdSize(), tabletsIdCpu.size());
+            for (size_t i = 0; i < tabletsIdCpu.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(ack->Record.GetTabletId(i), tabletsIdCpu[i].first);
+                UNIT_ASSERT_VALUES_EQUAL(ack->Record.GetFollowerId(i), 0);
+            }
         };
 
         const auto tabletState = [&runtime, &hiveTablet](ui64 tabletId) {
@@ -16895,6 +16904,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         SendLockTabletExecution(runtime, hiveTablet, tabletIdExt, 0, NKikimrProto::OK, owner, 60000);
         UNIT_ASSERT_EQUAL(NKikimrHive::ETabletVolatileState::TABLET_VOLATILE_STATE_UNKNOWN, tabletState(tabletIdExt));
 
+        // The small reports must be durable at ACK even if the background drain cannot run.
+        const TActorId initialHive = ResolveTablet(runtime, hiveTablet);
+        TBlockEvents<NHive::TEvPrivate::TEvProcessTabletMetrics> blockDrain(runtime, [&](const auto& ev) {
+            return ev->Recipient == initialHive;
+        });
+
         // Send metrics for both tablets
         sendMetrics(runtime.AllocateEdgeActor(0), { std::make_pair(tabletId, 50) });
         sendMetrics(owner, { std::make_pair(tabletIdExt, 70) });
@@ -16908,6 +16923,14 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         // Check recovery before reconnect: reconnect itself restores UNKNOWN
         // and would hide a broken TTxLoadEverything transition.
         UNIT_ASSERT_EQUAL(NKikimrHive::ETabletVolatileState::TABLET_VOLATILE_STATE_UNKNOWN, tabletState(tabletIdExt));
+
+        auto query = MakeHolder<TEvHive::TEvRequestHiveInfo>(
+            TEvHive::TEvRequestHiveInfo::TRequestHiveInfoInitializer{.TabletId = tabletIdExt, .ReturnMetrics = true});
+        runtime.SendToPipe(hiveTablet, owner, query.Release(), 0, GetPipeConfigWithRetries());
+        const auto restored = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(owner);
+        UNIT_ASSERT_VALUES_EQUAL(restored->Get()->Record.TabletsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(restored->Get()->Record.GetTablets(0).GetMetrics().GetStorage(), 70000);
+        blockDrain.Stop();
 
         // Fresh metrics must affect the counter while the lock awaits reconnect.
         sendMetrics(runtime.AllocateEdgeActor(0), { std::make_pair(tabletId, 50) });
@@ -17909,6 +17932,163 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 }
 
 Y_UNIT_TEST_SUITE(THeavyPerfTest) {
+    Y_UNIT_TEST(ReplayTabletMetrics) {
+        // Each row is: microseconds from start, source node, single-line TEvTabletMetrics textproto (tab separated).
+        const TString path = GetEnv("HIVE_METRICS_REPLAY");
+        struct TReport {
+            ui64 OffsetUs;
+            ui32 Node;
+            NKikimrHive::TEvTabletMetrics Record;
+        };
+        TVector<TReport> reports;
+        TMap<ui32, ui32> nodeIndexes;
+        TMap<ui64, ui32> owners;
+        const TString smoke =
+            "0\t1\tTabletMetrics { TabletID: 1 ResourceUsage { Storage: 42 } }\n"
+            "1000\t1\tTabletMetrics { TabletID: 1 ResourceUsage { Storage: 0 } }\n";
+        THolder<IInputStream> input;
+        if (path.empty()) {
+            input = MakeHolder<TStringInput>(smoke);
+        } else {
+            input = MakeHolder<TFileInput>(path);
+        }
+        TString line;
+        size_t records = 0;
+        while (input->ReadLine(line)) {
+            TStringBuf row(line);
+            const ui64 offset = FromString<ui64>(row.NextTok('\t'));
+            const ui32 node = FromString<ui32>(row.NextTok('\t'));
+            UNIT_ASSERT(reports.empty() || offset >= reports.back().OffsetUs);
+            auto& report = reports.emplace_back(TReport{offset, node, {}});
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(std::string(row.data(), row.size()), &report.Record));
+            nodeIndexes.emplace(node, nodeIndexes.size());
+            for (const auto& metric : report.Record.GetTabletMetrics()) {
+                // The replay models stationary leaders; reject unsupported topology explicitly.
+                UNIT_ASSERT(metric.HasTabletID() && !metric.GetFollowerID());
+                const auto it = owners.emplace(metric.GetTabletID(), node).first;
+                UNIT_ASSERT(it->second == node);
+                ++records;
+            }
+        }
+        UNIT_ASSERT(!reports.empty() && records > 0);
+        class TReplayHive : public NHive::TTestHive {
+        public:
+            using TTestHive::TTestHive;
+            bool IsDrained() const {
+                return UpdateTabletMetricsInProgress == 0 && ProcessTabletMetricsQueue.empty() && !ProcessTabletMetricsScheduled;
+            }
+        };
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        TTestBasicRuntime runtime(nodeIndexes.size(), false);
+        Setup(runtime, true, 1, [](TAppPrepare& app) {
+            app.HiveConfig.SetMetricsWindowSize(600000);
+        });
+        TReplayHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                return hive = new TReplayHive(info, tablet);
+            });
+        NTestSuiteTHiveTest::MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto recipient = ResolveTablet(runtime, hiveTablet);
+        TMap<ui32, TActorId> senders;
+        for (const auto& [node, index] : nodeIndexes) {
+            senders.emplace(node, runtime.AllocateEdgeActor(index));
+        }
+        TMap<ui64, ui64> tablets;
+        const auto owner = MakeTabletID(false, 1);
+        for (const auto& [alias, node] : owners) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, tablets.size(), TTabletTypes::Dummy, BINDED_CHANNELS);
+            create->Record.AddAllowedNodeIDs(runtime.GetNodeId(nodeIndexes.at(node)));
+            tablets.emplace(alias, NTestSuiteTHiveTest::SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true));
+        }
+        TMap<ui64, ui64> expectedStorage;
+        for (auto& report : reports) {
+            for (auto& metric : *report.Record.MutableTabletMetrics()) {
+                metric.SetTabletID(tablets.at(metric.GetTabletID()));
+                if (metric.GetResourceUsage().HasStorage()) {
+                    expectedStorage[metric.GetTabletID()] = metric.GetResourceUsage().GetStorage();
+                }
+            }
+        }
+        const auto fence = runtime.AllocateEdgeActor();
+        THashSet<TActorId> replaySenders;
+        for (const auto& entry : senders) {
+            replaySenders.insert(entry.second);
+        }
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            TVector<bool> seen(reports.size(), false);
+            TVector<ui64> latencies;
+            size_t backgroundReports = 0;
+            size_t drains = 0;
+            auto background = runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+                if (ev->GetRecipientRewrite() == recipient && ev->Sender != fence && !replaySenders.contains(ev->Sender)) {
+                    ++backgroundReports;
+                }
+            });
+            auto flush = runtime.AddObserver<NHive::TEvPrivate::TEvProcessTabletMetrics>([&](auto& ev) {
+                if (ev->Recipient == recipient) {
+                    ++drains;
+                }
+            });
+            TInstant start = runtime.GetCurrentTime();
+            auto ack = runtime.AddObserver<TEvLocal::TEvTabletMetricsAck>([&](auto& ev) {
+                if (ev->Cookie == 0 || ev->Cookie > reports.size()) {
+                    return;
+                }
+                const size_t index = ev->Cookie - 1;
+                const auto& report = reports[index];
+                if (ev->Recipient != senders.at(report.Node)) {
+                    return;
+                }
+                const auto& reply = ev->Get()->Record;
+                UNIT_ASSERT(!seen[index]);
+                UNIT_ASSERT_VALUES_EQUAL(reply.TabletIdSize(), report.Record.TabletMetricsSize());
+                UNIT_ASSERT_VALUES_EQUAL(reply.FollowerIdSize(), report.Record.TabletMetricsSize());
+                for (size_t j = 0; j < reply.TabletIdSize(); ++j) {
+                    UNIT_ASSERT_VALUES_EQUAL(reply.GetTabletId(j), report.Record.GetTabletMetrics(j).GetTabletID());
+                    UNIT_ASSERT_VALUES_EQUAL(reply.GetFollowerId(j), 0);
+                }
+                seen[index] = true;
+                const auto elapsed = (runtime.GetCurrentTime() - start).MicroSeconds();
+                UNIT_ASSERT_GE(elapsed, report.OffsetUs);
+                latencies.push_back(elapsed - report.OffsetUs);
+                ev.Reset();
+            });
+            TVector<TAutoPtr<IEventHandle>> events;
+            for (size_t i = 0; i < reports.size(); ++i) {
+                const auto bytes = reports[i].Record.SerializeAsString();
+                auto wire = MakeIntrusive<NActors::TEventSerializedData>(TRope(TString(bytes)), NActors::TEventSerializationInfo{});
+                events.emplace_back(new IEventHandle(TEvHive::TEvTabletMetrics::EventType, 0,
+                    recipient, senders.at(reports[i].Node), std::move(wire), i + 1));
+            }
+            const auto before = TRusage::Get();
+            const auto wallStart = TInstant::Now();
+            for (size_t i = 0; i < reports.size(); ++i) {
+                runtime.Schedule(events[i], TDuration::MicroSeconds(reports[i].OffsetUs));
+            }
+            runtime.WaitFor("replay acknowledgements and metric queue", [&] {
+                return latencies.size() == reports.size() && hive->IsDrained();
+            }, TDuration::MicroSeconds(reports.back().OffsetUs) + TDuration::Minutes(5));
+            // An acknowledged final node heartbeat fences earlier executor commits.
+            runtime.Send(new IEventHandle(recipient, fence, new TEvHive::TEvTabletMetrics));
+            runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(fence);
+            const auto wall = TInstant::Now() - wallStart;
+            const auto after = TRusage::Get();
+            for (const auto& [id, storage] : expectedStorage) {
+                const auto* tablet = hive->FindTablet(id, 0);
+                UNIT_ASSERT(tablet);
+                UNIT_ASSERT_VALUES_EQUAL(tablet->GetResourceValues().Storage, storage);
+            }
+            const auto cpu = (after.Utime - before.Utime) + (after.Stime - before.Stime);
+            Sort(latencies);
+            Cerr << "HIVE_REPLAY pass=" << pass << " events=" << reports.size() << " records=" << records
+                 << " process_cpu_us=" << cpu.MicroSeconds() << " wall_us=" << wall.MicroSeconds()
+                 << " ack_virtual_p99_us=" << latencies[(latencies.size() * 99 + 99) / 100 - 1]
+                 << " background_reports=" << backgroundReports << " deferred_drains=" << drains
+                 << " ack_virtual_max_us=" << latencies.back() << " peak_rss_bytes=" << after.MaxRss << Endl;
+        }
+    }
+
     Y_UNIT_TEST(TTestLoadEverything) {
         TTestBasicRuntime runtime(2, false);
         Setup(runtime, true);

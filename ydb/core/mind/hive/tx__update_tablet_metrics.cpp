@@ -9,6 +9,7 @@ namespace NHive {
 class TTxUpdateTabletMetrics : public TTransactionBase<THive> {
     TEvHive::TEvTabletMetrics::TPtr Event;
     TAutoPtr<TEvLocal::TEvTabletMetricsAck> Reply;
+    TVector<THive::TPersistedTabletMetrics> PersistedMetrics;
 
     static bool HasOnlyNamedResources(const NKikimrTabletBase::TMetrics& metrics,
                                       std::vector<const google::protobuf::FieldDescriptor*>& fields) {
@@ -70,7 +71,7 @@ public:
                 if (!unchangedResend) {
                     tablet->Statistics.SetLastAliveTimestamp(now.MilliSeconds());
                     tablet->ActualizeTabletStatistics(now);
-                    Self->EnqueueUpdateMetrics(tablet);
+                    Self->QueueTabletMetrics(tablet);
 
                     if (tablet->IsLeader()) {
                         db.Table<Schema::Tablet>()
@@ -102,10 +103,18 @@ public:
             }
             db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::Statistics>(node->Statistics);
         }
+        // A small pending batch can share the heartbeat commit and its executor work.
+        // Leave larger backlogs to the bounded background drain.
+        if (Self->ProcessTabletMetricsQueue.size() <= Self->MaxTabletMetricsBatch) {
+            Self->PersistQueuedTabletMetrics(db, PersistedMetrics);
+        } else {
+            Self->ScheduleProcessTabletMetrics();
+        }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
+        Self->ConfirmPersistedTabletMetrics(PersistedMetrics);
         ctx.Send(Event->Sender, Reply.Release(), 0, Event->Cookie);
         Self->UpdateTabletMetricsInProgress--;
     }

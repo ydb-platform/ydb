@@ -29,10 +29,7 @@ bool SameThroughputRecord(
         return false;
     }
 
-    static const auto* reflection = lhs.GetReflection();
-    if (reflection->GetUnknownFields(lhs).field_count() == 0
-            && reflection->GetUnknownFields(rhs).field_count() == 0)
-    {
+    if (lhs.unknown_fields().empty() && rhs.unknown_fields().empty()) {
         return true;
     }
 
@@ -542,14 +539,14 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
     }
     if (metrics.GroupReadThroughputSize() > 0) {
         const auto& records = metrics.GetGroupReadThroughput();
-        if (IsProtoMetricsDirty() || !SameThroughputRecords(ResourceValues.GroupReadThroughput, records)) {
+        if (!SameThroughputRecords(ResourceValues.GroupReadThroughput, records)) {
             ResourceValues.GroupReadThroughput.assign(records.begin(), records.end());
             groupsChanged = true;
         }
     }
     if (metrics.GroupWriteThroughputSize() > 0) {
         const auto& records = metrics.GetGroupWriteThroughput();
-        if (IsProtoMetricsDirty() || !SameThroughputRecords(ResourceValues.GroupWriteThroughput, records)) {
+        if (!SameThroughputRecords(ResourceValues.GroupWriteThroughput, records)) {
             ResourceValues.GroupWriteThroughput.assign(records.begin(), records.end());
             groupsChanged = true;
         }

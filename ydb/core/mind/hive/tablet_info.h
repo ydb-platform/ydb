@@ -176,6 +176,8 @@ protected:
     TMetrics ResourceValues; // current values of various metrics
     ui64 ProtoMetricsRevision = 0;
     ui64 PersistedProtoMetricsRevision = 0;
+    // Both columns use the Hive's monotonic revision sequence. Execute submits all outstanding columns.
+    ui64 LastSubmittedMetricsRevision = 0;
     void MarkProtoMetricsDirty();
     // Zero after commit, otherwise a revision unique across tablet incarnations in this Hive.
     ui64 AggregatesRevision;
@@ -345,6 +347,18 @@ public:
 
     ui64 GetProtoMetricsRevision() const {
         return ProtoMetricsRevision;
+    }
+
+    ui64 GetUnsubmittedProtoMetricsRevision() const {
+        return IsProtoMetricsDirty() && ProtoMetricsRevision > LastSubmittedMetricsRevision ? ProtoMetricsRevision : 0;
+    }
+
+    ui64 GetUnsubmittedAggregatesRevision() const {
+        return AggregatesRevision > LastSubmittedMetricsRevision ? AggregatesRevision : 0;
+    }
+
+    void MarkMetricsSubmitted(ui64 protoRevision, ui64 aggregatesRevision) {
+        LastSubmittedMetricsRevision = std::max(protoRevision, aggregatesRevision);
     }
 
     void ConfirmProtoMetricsPersistence(ui64 revision) {

@@ -584,7 +584,18 @@ protected:
     std::queue<TTabletId> StopTenantTabletsQueue;
     std::queue<TTabletId> ResumeTenantTabletsQueue;
     bool NotEnoughResources = false;
+    struct TPersistedTabletMetrics {
+        TFullTabletId TabletId;
+        ui64 ProtoRevision;
+        ui64 AggregatesRevision;
+    };
+    static constexpr size_t MaxTabletMetricsBatch = 200;
     std::queue<TFullTabletId> ProcessTabletMetricsQueue;
+
+    void QueueTabletMetrics(TTabletInfo* tablet);
+    void ScheduleProcessTabletMetrics();
+    void PersistQueuedTabletMetrics(NIceDb::TNiceDb& db, TVector<TPersistedTabletMetrics>& persisted);
+    void ConfirmPersistedTabletMetrics(const TVector<TPersistedTabletMetrics>& persisted);
     ui64 LastMetricsRevision = 0;
 
     struct TPendingCreateTablet {

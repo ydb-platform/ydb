@@ -440,6 +440,7 @@ struct TEvPrivate {
         TVector<ui64> ScanDone; // targets whose source changefeed finished its initial scan
         ui64 LastScanCheck = 0; // the last target checked: the next round starts after it
         TString SourceDatabaseIdentity; // empty: unknown
+        TString DisputedCreation; // a followed topic whose listing and describe disagree on its creation
         TMap<TString, TString> SourceRootIdentities; // by source root, known ones only
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);

@@ -489,6 +489,59 @@ void AssertReplicaKept(TSchemaSyncEnv& env, const TString& ids, TStringBuf issue
     UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
 }
 
+// Serves navigates of one path with a later creation step: DescribeTopic disagrees with the listing, as another database would.
+class TCreationStepGate: public TActor<TCreationStepGate> {
+public:
+    TCreationStepGate(const TActorId& schemeCache, const TString& path)
+        : TActor(&TThis::StateWork)
+        , SchemeCache(schemeCache)
+        , Path(path)
+    {
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySet, Handle);
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            default:
+                TActivationContext::Forward(ev, SchemeCache);
+        }
+    }
+
+private:
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr& ev) {
+        const auto& entries = ev->Get()->Request->ResultSet;
+        if (entries.size() != 1 || CanonizePath(JoinPath(entries.front().Path)) != Path) {
+            Send(ev->Forward(SchemeCache));
+            return;
+        }
+        const ui64 id = ++LastId;
+        Requesters.emplace(id, std::make_pair(ev->Sender, ev->Cookie));
+        Send(SchemeCache, ev->Release().Release(), 0, id);
+    }
+
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto it = Requesters.find(ev->Cookie);
+        UNIT_ASSERT(it != Requesters.end());
+        const auto [sender, cookie] = it->second;
+        Requesters.erase(it);
+        auto result = ev->Release();
+        for (auto& entry : result->Request->ResultSet) {
+            if (entry.Self) {
+                auto self = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo>(*entry.Self);
+                self->Info.SetCreateStep(self->Info.GetCreateStep() + 1);
+                entry.Self = self;
+            }
+        }
+        Send(sender, result.Release(), 0, cookie);
+    }
+
+    const TActorId SchemeCache;
+    const TString Path;
+    ui64 LastId = 0;
+    THashMap<ui64, std::pair<TActorId, ui64>> Requesters;
+};
+
 void AssertRecovered(TSchemaSyncEnv& env, const TString& ids) {
     env.RebootController();
     env.WaitFor([&] { return !env.WaitRound().GetSchemaSync().HasRoundIssue(); }, "a clean round");
@@ -929,6 +982,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         AssertReplicaKept(env, ids, "Source identity not adopted: /Root/src/t1 is not a topic in the source");
         UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
         UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+    }
+
+    // TxIds repeat across clusters: a followed topic whose creation step is disputed proves no source.
+    Y_UNIT_TEST(UpgradedCatalogWaitsOutDisputedTopicCreation) {
+        const TString topic = "/Root/src/topic";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::TopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetSchemaSync().GetObjectCount() == 1 && !desc.GetSchemaSync().ObjectsSize();
+        }, "topic target");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        auto& runtime = env.Source.GetRuntime();
+        const auto schemeCache = runtime.GetLocalServiceId(MakeSchemeCacheID());
+        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TCreationStepGate(schemeCache, topic)));
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+
+        const TString issue = "Source identity not adopted: listing and describe disagree on the creation of " + topic;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+
+        // Once listing and describe agree, the source is adopted and the target stays.
+        runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
     }
 
     // A paused catalog without identities has nothing to verify: the waiting create needs a walk that checks the source.

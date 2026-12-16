@@ -2152,12 +2152,14 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
         UNIT_ASSERT_C(!result->Objects[0].Issue && result->Objects[0].Targets.empty(), "the topic is not decided on this round");
+        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/topic");
         UNIT_ASSERT(f.Calls("topic:/Root/app/topic") > 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
 
         f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 10);
         result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/topic").Issue, "merges");
+        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
     }
 
     Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {

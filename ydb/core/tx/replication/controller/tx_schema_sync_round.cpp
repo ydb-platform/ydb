@@ -381,6 +381,11 @@ private:
         {
             return {};
         }
+        if (result.DisputedCreation) {
+            // A TxId match is cluster-local: while the creation step is disputed it proves nothing.
+            return TStringBuilder() << "Source identity not adopted: listing and describe disagree on the creation of "
+                << result.DisputedCreation;
+        }
         THashMap<TString, const TSeenObject*> seenByPath;
         for (const auto& seen : result.Objects) {
             seenByPath[seen.SrcPath] = &seen;

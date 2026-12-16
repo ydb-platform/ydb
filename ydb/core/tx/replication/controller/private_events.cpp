@@ -319,6 +319,7 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " Walked: " << Walked
         << " SourceDatabaseIdentity: " << SourceDatabaseIdentity
         << " SourceMismatch: " << SourceMismatch
+        << " DisputedCreation: " << DisputedCreation
     << " }";
     return out;
 }

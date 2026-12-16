@@ -16,7 +16,6 @@
 
 namespace NKikimrTxDataShard {
     class TEvApplyReplicationChanges_TChange;
-    class TEvApplyReplicationChanges_TUpdates;
 }
 
 namespace NKikimrReplication {
@@ -26,9 +25,16 @@ namespace NKikimrReplication {
 namespace NKikimr::NReplication::NService {
 
 class TChangeRecordBuilder;
+class TYdbJsonDecoderBase;
+
+// Decoders are stateless and shared by all writers. Unsupported formats return nullptr.
+const TYdbJsonDecoderBase* GetJsonDecoder(Ydb::Table::ChangefeedFormat_Format format);
 
 class TChangeRecord: public NChangeExchange::TChangeRecordBase {
     friend class TChangeRecordBuilder;
+    friend class TYdbJsonDecoderBase;
+    friend class TYdbJsonDecoder;
+    friend class TInteroperableJsonDecoder;
 
 public:
     TChangeRecord();
@@ -54,16 +60,8 @@ public:
 
 private:
     bool ParseJsonBody();
-    bool DecodeInteroperableRecord();
-    bool DecodeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type,
-        TMemoryPool& pool, TString& error) const;
-    bool DecodeKey(TMemoryPool& pool, TString& error) const;
-    bool DecodeValues(NKikimrTxDataShard::TEvApplyReplicationChanges_TUpdates& updates, TStringBuf section,
-        TMemoryPool& pool, TString& error) const;
-    bool DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record,
-        TMemoryPool& pool, TString& error) const;
 
-    Ydb::Table::ChangefeedFormat_Format StreamFormat;
+    const TYdbJsonDecoderBase* Decoder;
     NJson::TJsonValue JsonBody;
     NFormats::TJsonNumberTokens JsonNumbers;
     bool JsonParsed = false;
@@ -72,7 +70,7 @@ private:
     ui64 WriteTxId = 0;
 
     mutable TMaybe<TOwnedCellVec> Key;
-    std::unique_ptr<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange> InteroperableRow;
+    std::unique_ptr<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange> DecodedRow;
 
 }; // TChangeRecord
 
@@ -85,9 +83,13 @@ public:
         return static_cast<TSelf&>(*this);
     }
 
-    TSelf& WithStreamFormat(Ydb::Table::ChangefeedFormat_Format format) {
-        GetRecord()->StreamFormat = format;
+    TSelf& WithDecoder(const TYdbJsonDecoderBase* decoder) {
+        GetRecord()->Decoder = decoder;
         return static_cast<TSelf&>(*this);
+    }
+
+    TSelf& WithStreamFormat(Ydb::Table::ChangefeedFormat_Format format) {
+        return WithDecoder(GetJsonDecoder(format));
     }
 
     TSelf& WithSchema(TLightweightSchema::TCPtr schema) {

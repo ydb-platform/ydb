@@ -436,6 +436,31 @@ void CheckChecksumControlRoundTrip(bool interoperable) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(InteroperableJsonChangeRecord) {
+    Y_UNIT_TEST(RetryUsesOriginalRowAndCurrentWriteTxId) {
+        const auto first = ReadInteroperableRow(NScheme::NTypeIds::Utf8,
+            R"({"key":["42"],"update":{"v":"value longer than an inline cell"}})");
+        TString error;
+        UNIT_ASSERT_C(first->IsValidJson(error), error);
+        TMemoryPool pool(256);
+        NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
+        first->RewriteTxId(10);
+        first->Serialize(applied, pool);
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetWriteTxId(), 10);
+
+        const auto second = ReadInteroperableRow(NScheme::NTypeIds::Uint32, R"({"key":["43"],"erase":{}})");
+        UNIT_ASSERT_C(second->IsValidJson(error), error);
+        UNIT_ASSERT_VALUES_EQUAL(second->GetKey()[0].AsValue<ui64>(), 43);
+        NKikimrTxDataShard::TEvApplyReplicationChanges::TChange retry;
+        second->Serialize(retry, pool);
+        UNIT_ASSERT(retry.HasErase());
+
+        first->RewriteTxId(11);
+        first->Serialize(retry, pool);
+        UNIT_ASSERT_VALUES_EQUAL(first->GetKey()[0].AsValue<ui64>(), 42);
+        applied.SetWriteTxId(11);
+        UNIT_ASSERT_VALUES_EQUAL(retry.SerializeAsString(), applied.SerializeAsString());
+    }
+
     Y_UNIT_TEST(KeyAndTimestamps) {
         const NScheme::TTypeInfo type(NScheme::NTypeIds::Uint32);
         const auto change = MakeRowChange(TCell::Make(ui32(1)));
@@ -763,6 +788,28 @@ Y_UNIT_TEST_SUITE(InteroperableJsonChangeRecord) {
 }
 
 Y_UNIT_TEST_SUITE(JsonChangeRecord) {
+    Y_UNIT_TEST(UnsupportedFormatDoesNotFallBackToJson) {
+        const auto record = TChangeRecordBuilder()
+            .WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON)
+            .WithBody(R"({"key":[1],"update":{}})").Build();
+        TString error;
+        UNIT_ASSERT(!record->IsValidJson(error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "unsupported CDC JSON format");
+        NKikimrReplication::TSchemaChange change;
+        UNIT_ASSERT(!record->TryGetSchemaChange(change, error));
+    }
+
+    Y_UNIT_TEST(KeyLookupDoesNotDecodeValues) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns = {NScheme::NTypeIds::Uint32};
+        schema->ValueColumns["v"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Date)};
+        const auto record = TChangeRecordBuilder().WithSchema(schema)
+            .WithBody(R"({"key":[42],"update":{"v":"invalid date"}})").Build();
+        TString error;
+        UNIT_ASSERT_C(record->IsValidJson(error), error);
+        UNIT_ASSERT_VALUES_EQUAL(record->GetKey()[0].AsValue<ui32>(), 42);
+    }
+
     Y_UNIT_TEST(JsonColumnUsesConfiguredStreamFormat) {
         CheckJsonColumnUsesConfiguredStreamFormat(false);
     }

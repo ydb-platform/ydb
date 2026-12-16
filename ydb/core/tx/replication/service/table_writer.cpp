@@ -11,12 +11,12 @@
 namespace NKikimr::NReplication::NService {
 
 class TParser: public IChangeRecordParser {
-    const Ydb::Table::ChangefeedFormat::Format StreamFormat;
+    const TYdbJsonDecoderBase* const Decoder;
     TLightweightSchema::TCPtr Schema;
 
 public:
     explicit TParser(Ydb::Table::ChangefeedFormat::Format format)
-        : StreamFormat(format)
+        : Decoder(GetJsonDecoder(format))
     {}
 
     void SetSchema(TLightweightSchema::TCPtr schema) override {
@@ -25,7 +25,7 @@ public:
 
     TChangeRecord::TPtr Parse(const TString& source, ui64 id, TString&& body) override {
         return TChangeRecordBuilder()
-            .WithStreamFormat(StreamFormat)
+            .WithDecoder(Decoder)
             .WithSourceId(source)
             .WithOrder(id)
             .WithBody(std::move(body))

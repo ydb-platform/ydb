@@ -24,6 +24,7 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/singleton.h>
 #include <util/generic/vector.h>
 #include <util/string/cast.h>
 
@@ -123,29 +124,70 @@ private:
     TVector<const NJson::TJsonValue*> SchemaMaps;
 };
 
-bool ReadMetadataUint64(const NJson::TJsonValue& value, bool interoperable, ui64& result) {
-    if (interoperable) {
-        const auto& text = value.GetString();
-        return value.IsString() && !text.empty() && text.front() >= '0' && text.front() <= '9'
-            && TryFromString(text, result);
+} // namespace
+
+class TYdbJsonDecoderBase {
+public:
+    using TChange = NKikimrTxDataShard::TEvApplyReplicationChanges_TChange;
+    using EKind = TChangeRecord::EKind;
+
+    virtual ~TYdbJsonDecoderBase() = default;
+    virtual bool PrepareRecord(TChangeRecord& record, TString& error) const = 0;
+    virtual bool DecodeKey(const TChangeRecord& record, TMemoryPool& pool, TString& error) const = 0;
+    virtual bool DecodeOperation(const TChangeRecord& record, TChange& out, TMemoryPool& pool, TString& error) const = 0;
+
+    bool TryGetSchemaChange(const TChangeRecord& record, NKikimrReplication::TSchemaChange& schema, TString& error) const;
+
+protected:
+    virtual bool ReadMetadataUint64(const NJson::TJsonValue& value, ui64& result) const = 0;
+    bool ReadVirtualTimestamp(const NJson::TJsonValue& value, TRowVersion& version) const;
+
+    static bool ParseJson(TChangeRecord& record, const TLightweightSchema* tokenSchema, TString& error);
+
+    template <typename TDecodeCell>
+    static bool DecodeKeyImpl(const TChangeRecord& record, TString& error, TDecodeCell decodeCell);
+
+    template <typename TDecodeValue>
+    static bool DecodeOperationImpl(const TChangeRecord& record, TChange& out, TString& error, TDecodeValue decodeValue);
+
+private:
+    TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue& value,
+        NKikimrChangeExchange::TCdcChecksumMetadata& metadata) const;
+    bool ParseChecksumCheckpoint(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) const;
+    bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumResult& result) const;
+};
+
+bool TYdbJsonDecoderBase::ParseJson(TChangeRecord& record, const TLightweightSchema* tokenSchema, TString& error) {
+    NJson::TStringBufStreamWrapper input(record.GetBody());
+    TChangeRecordParser parser(record.JsonBody, tokenSchema, input, record.JsonNumbers);
+    if (NFormats::ReadJsonWithFullPrecision(input, parser)) {
+        return true;
     }
-    if (!value.IsUInteger()) {
-        return false;
+
+    if (parser.DuplicateName) {
+        error = TStringBuilder() << (parser.MapKind == "indexes" ? "duplicate index: " : "duplicate column family: ")
+            << parser.DuplicateName;
+    } else if (parser.DuplicateSetting) {
+        error = TStringBuilder() << (parser.MapKind == "indexes" ? "duplicate index setting: " : "duplicate column family setting: ")
+            << parser.DuplicateSetting;
+    } else {
+        error = "cannot parse JSON";
     }
-    result = value.GetUInteger();
-    return true;
+    return false;
 }
 
-bool ReadVirtualTimestamp(const NJson::TJsonValue& value, bool interoperable, TRowVersion& version) {
+bool TYdbJsonDecoderBase::ReadVirtualTimestamp(const NJson::TJsonValue& value, TRowVersion& version) const {
     return value.IsArray() && value.GetArray().size() == 2
-        && ReadMetadataUint64(value[0], interoperable, version.Step)
-        && ReadMetadataUint64(value[1], interoperable, version.TxId);
+        && ReadMetadataUint64(value[0], version.Step)
+        && ReadMetadataUint64(value[1], version.TxId);
 }
 
-TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue& value, bool interoperable, NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
+TMaybe<NYql::NDigest::EAlgorithm> TYdbJsonDecoderBase::ParseChecksumMetadata(const NJson::TJsonValue& value,
+        NKikimrChangeExchange::TCdcChecksumMetadata& metadata) const
+{
     TRowVersion snapshot;
     if (!value.IsMap() || !value["algorithm"].IsString() || !value["algorithm_version"].IsUInteger() ||
-        value["algorithm_version"].GetUInteger() != 1 || !ReadVirtualTimestamp(value["ts"], interoperable, snapshot) ||
+        value["algorithm_version"].GetUInteger() != 1 || !ReadVirtualTimestamp(value["ts"], snapshot) ||
         !snapshot.Step || !snapshot.TxId) {
         return Nothing();
     }
@@ -162,13 +204,17 @@ TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue&
     return algorithm;
 }
 
-bool ParseChecksumCheckpoint(const NJson::TJsonValue& json, bool interoperable, NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) {
-    return !json.Has("checksum_result") && ParseChecksumMetadata(json["checksum_checkpoint"], interoperable, *checkpoint.MutableMeta());
+bool TYdbJsonDecoderBase::ParseChecksumCheckpoint(const NJson::TJsonValue& json,
+        NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) const
+{
+    return !json.Has("checksum_result") && ParseChecksumMetadata(json["checksum_checkpoint"], *checkpoint.MutableMeta());
 }
 
-bool ParseChecksumResult(const NJson::TJsonValue& json, bool interoperable, NKikimrChangeExchange::TCdcChecksumResult& result) {
+bool TYdbJsonDecoderBase::ParseChecksumResult(const NJson::TJsonValue& json,
+        NKikimrChangeExchange::TCdcChecksumResult& result) const
+{
     const auto& value = json["checksum_result"];
-    const auto algorithm = ParseChecksumMetadata(value, interoperable, *result.MutableMeta());
+    const auto algorithm = ParseChecksumMetadata(value, *result.MutableMeta());
     Ydb::StatusIds::StatusCode status;
     if (json.Has("checksum_checkpoint")
         || !algorithm
@@ -195,7 +241,7 @@ bool ParseChecksumResult(const NJson::TJsonValue& json, bool interoperable, NKik
 
     if (status == Ydb::StatusIds::SUCCESS) {
         ui64 rowCount;
-        if (!ReadMetadataUint64(value["row_count"], interoperable, rowCount) || !value["hash"].IsString() ||
+        if (!ReadMetadataUint64(value["row_count"], rowCount) || !value["hash"].IsString() ||
             !NYql::NDigest::IsValidHexDigest(*algorithm, value["hash"].GetString())) {
             return false;
         }
@@ -206,9 +252,114 @@ bool ParseChecksumResult(const NJson::TJsonValue& json, bool interoperable, NKik
     return true;
 }
 
-} // namespace
+template <typename TDecodeCell>
+bool TYdbJsonDecoderBase::DecodeKeyImpl(const TChangeRecord& record, TString& error, TDecodeCell decodeCell) {
+    const auto& key = record.JsonBody["key"];
+    const auto& columns = record.Schema->KeyColumns;
+    if (!key.IsArray() || key.GetArray().size() != columns.size()) {
+        error = "key does not match the primary key schema";
+        return false;
+    }
 
-static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) {
+    TVector<TCell> cells(columns.size());
+    for (size_t i = 0; i < cells.size(); ++i) {
+        if (!decodeCell(cells[i], key.GetArray()[i], columns[i])) {
+            error = TStringBuilder() << "invalid key component " << i << ": " << error;
+            return false;
+        }
+    }
+    record.Key.ConstructInPlace(cells);
+    return true;
+}
+
+template <typename TDecodeValue>
+bool TYdbJsonDecoderBase::DecodeOperationImpl(const TChangeRecord& record, TChange& out, TString& error, TDecodeValue decodeValue) {
+    const auto& json = record.JsonBody;
+    const auto decodeValues = [&](auto& updates, TStringBuf section) {
+        const auto& values = json[section].GetMap();
+        TVector<TCell> cells(Reserve(values.size()));
+        for (const auto& [name, value] : values) {
+            const auto* column = record.Schema->ValueColumns.FindPtr(name);
+            if (!column) {
+                error = TStringBuilder() << "unknown column " << name;
+                return false;
+            }
+            updates.AddTags(column->Tag);
+            if (!decodeValue(cells.emplace_back(), value, column->Type, section, name)) {
+                error = TStringBuilder() << "invalid value for column " << name << ": " << error;
+                return false;
+            }
+        }
+        updates.SetData(TSerializedCellVec::Serialize(cells));
+        return true;
+    };
+
+    if (json["update"].IsMap()) {
+        return decodeValues(*out.MutableUpsert(), "update");
+    }
+    if (json["reset"].IsMap()) {
+        return decodeValues(*out.MutableReset(), "reset");
+    }
+    if (json.Has("erase")) {
+        out.MutableErase();
+        return true;
+    }
+    error = "missing or invalid row operation";
+    return false;
+}
+
+class TYdbJsonDecoder final: public TYdbJsonDecoderBase {
+    bool ReadMetadataUint64(const NJson::TJsonValue& value, ui64& result) const override {
+        if (!value.IsUInteger()) {
+            return false;
+        }
+        result = value.GetUInteger();
+        return true;
+    }
+
+    bool PrepareRecord(TChangeRecord& record, TString& error) const override {
+        // Embedded Json columns need their original number tokens.
+        return ParseJson(record, record.Schema.Get(), error) && ValidateYsonMetadata(record.JsonBody, error);
+    }
+
+    static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error);
+
+    static bool DecodeCell(const TChangeRecord& record, TCell& cell, const NJson::TJsonValue& value,
+            const NScheme::TTypeInfo& type, TMemoryPool& pool, TString& error)
+    {
+        if (type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
+            const auto text = record.JsonNumbers.Serialize(value, record.GetBody());
+            const auto bytes = pool.AppendString(TStringBuf(text));
+            cell = TCell(bytes.data(), bytes.size());
+            return true;
+        }
+        return NFormats::MakeCell(cell, value, type, pool, error);
+    }
+
+    bool DecodeKey(const TChangeRecord& record, TMemoryPool& pool, TString& error) const override {
+        return DecodeKeyImpl(record, error, [&](TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type) {
+            return DecodeCell(record, cell, value, type, pool, error);
+        });
+    }
+
+    bool DecodeOperation(const TChangeRecord& record, TChange& out, TMemoryPool& pool, TString& error) const override {
+        return DecodeOperationImpl(record, out, error, [&](TCell& cell, const NJson::TJsonValue& value,
+                const NScheme::TTypeInfo& type, TStringBuf section, const TString& name) {
+            if (type.GetTypeId() == NScheme::NTypeIds::Yson) {
+                // Legacy JSON carries the original bytes separately from the lossy projection.
+                const auto& yson = record.JsonBody["yson"][section];
+                if (yson.Has(name)) {
+                    const auto bytes = Base64StrictDecode(yson[name].GetString());
+                    cell = TCell(pool.Append(bytes.data(), bytes.size()), bytes.size());
+                    return true;
+                }
+            }
+            return DecodeCell(record, cell, value, type, pool, error);
+        });
+    }
+};
+
+bool TYdbJsonDecoder::ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) {
     if (!json.Has("yson")) {
         return true;
     }
@@ -246,8 +397,102 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
     return true;
 }
 
+class TInteroperableJsonDecoder final: public TYdbJsonDecoderBase {
+    bool ReadMetadataUint64(const NJson::TJsonValue& value, ui64& result) const override {
+        if (!value.IsString()) {
+            return false;
+        }
+        const auto& text = value.GetString();
+        return !text.empty() && text.front() >= '0' && text.front() <= '9' && TryFromString(text, result);
+    }
+
+    bool PrepareRecord(TChangeRecord& record, TString& error) const override {
+        if (!ParseJson(record, nullptr, error)) {
+            return false;
+        }
+
+        const auto& json = record.JsonBody;
+        if (json.Has("yson")) {
+            error = "unexpected YSON metadata in INTEROPERABLE_JSON";
+            return false;
+        }
+
+        const auto kind = record.GetKind();
+        const bool heartbeat = kind == EKind::CdcHeartbeat;
+        if (heartbeat || (kind == EKind::CdcDataChange && json.Has("ts"))) {
+            TRowVersion version;
+            if (!ReadVirtualTimestamp(json[heartbeat ? "resolved" : "ts"], version)) {
+                error = "invalid virtual timestamp";
+                return false;
+            }
+        }
+
+        if (kind != EKind::CdcDataChange || !record.Schema) {
+            return true;
+        }
+
+        // Reject malformed rows before routing and keep the decoded operation for retries.
+        TMemoryPool pool(256);
+        if (!DecodeKey(record, pool, error)) {
+            return false;
+        }
+        auto row = std::make_unique<TChange>();
+        if (!DecodeOperation(record, *row, pool, error)) {
+            return false;
+        }
+        row->SetKey(TSerializedCellVec::Serialize(*record.Key));
+        record.DecodedRow = std::move(row);
+        return true;
+    }
+
+    static bool DecodeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type,
+            TMemoryPool& pool, TString& error)
+    {
+        if (NFormats::MakeInteroperableJsonCell(cell, value, type, pool, error)) {
+            return true;
+        }
+        if (error.empty()) {
+            error = TStringBuilder() << "expected " << NScheme::TypeName(type);
+        }
+        return false;
+    }
+
+    bool DecodeKey(const TChangeRecord& record, TMemoryPool& pool, TString& error) const override {
+        return DecodeKeyImpl(record, error, [&](TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type) {
+            return DecodeCell(cell, value, type, pool, error);
+        });
+    }
+
+    bool DecodeOperation(const TChangeRecord& record, TChange& out, TMemoryPool& pool, TString& error) const override {
+        const auto& json = record.JsonBody;
+        if (json.Has("update") + json.Has("reset") + json.Has("erase") != 1) {
+            error = "expected exactly one row operation";
+            return false;
+        }
+        if (json.Has("erase") && (!json["erase"].IsMap() || !json["erase"].GetMap().empty())) {
+            error = "expected an empty object for erase";
+            return false;
+        }
+        return DecodeOperationImpl(record, out, error, [&](TCell& cell, const NJson::TJsonValue& value,
+                const NScheme::TTypeInfo& type, TStringBuf, const TString&) {
+            return DecodeCell(cell, value, type, pool, error);
+        });
+    }
+};
+
+const TYdbJsonDecoderBase* GetJsonDecoder(Ydb::Table::ChangefeedFormat_Format format) {
+    switch (format) {
+        case Ydb::Table::ChangefeedFormat::FORMAT_JSON:
+            return Singleton<TYdbJsonDecoder>();
+        case Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON:
+            return Singleton<TInteroperableJsonDecoder>();
+        default:
+            return nullptr;
+    }
+}
+
 TChangeRecord::TChangeRecord()
-    : StreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_JSON)
+    : Decoder(Singleton<TYdbJsonDecoder>())
 {}
 
 TChangeRecord::~TChangeRecord() = default;
@@ -262,34 +507,13 @@ bool TChangeRecord::ParseJsonBody() {
     JsonBody.SetType(NJson::JSON_UNDEFINED);
     JsonNumbers = {};
     Key.Clear();
-    InteroperableRow.reset();
+    DecodedRow.reset();
     JsonError.clear();
-    NJson::TStringBufStreamWrapper input(GetBody());
-    // Only legacy JSON embeds Json columns as subtrees with number tokens to preserve.
-    const auto* tokenSchema = StreamFormat == Ydb::Table::ChangefeedFormat::FORMAT_JSON ? Schema.Get() : nullptr;
-    TChangeRecordParser parser(JsonBody, tokenSchema, input, JsonNumbers);
-    if (NFormats::ReadJsonWithFullPrecision(input, parser)) {
-        switch (StreamFormat) {
-        case Ydb::Table::ChangefeedFormat::FORMAT_JSON:
-            return ValidateYsonMetadata(JsonBody, JsonError);
-        case Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON:
-            return DecodeInteroperableRecord();
-        default:
-            JsonError = "unsupported CDC JSON format";
-            return false;
-        }
+    if (!Decoder) {
+        JsonError = "unsupported CDC JSON format";
+        return false;
     }
-
-    if (parser.DuplicateName) {
-        JsonError = TStringBuilder() << (parser.MapKind == "indexes" ? "duplicate index: " : "duplicate column family: ")
-            << parser.DuplicateName;
-    } else if (parser.DuplicateSetting) {
-        JsonError = TStringBuilder() << (parser.MapKind == "indexes" ? "duplicate index setting: " : "duplicate column family setting: ")
-            << parser.DuplicateSetting;
-    } else {
-        JsonError = "cannot parse JSON";
-    }
-    return false;
+    return Decoder->PrepareRecord(*this, JsonError);
 }
 
 ui64 TChangeRecord::GetGroup() const {
@@ -369,143 +593,14 @@ NChangeExchange::IChangeRecord::EKind TChangeRecord::GetKind() const {
     return EKind::CdcDataChange;
 }
 
-bool TChangeRecord::DecodeInteroperableRecord() {
-    if (JsonBody.Has("yson")) {
-        JsonError = "unexpected YSON metadata in INTEROPERABLE_JSON";
-        return false;
-    }
-
-    const auto kind = GetKind();
-    const bool heartbeat = kind == EKind::CdcHeartbeat;
-    if (heartbeat || (kind == EKind::CdcDataChange && JsonBody.Has("ts"))) {
-        TRowVersion version;
-        const auto& timestamp = JsonBody[heartbeat ? "resolved" : "ts"];
-        if (!ReadVirtualTimestamp(timestamp, true, version)) {
-            JsonError = "invalid virtual timestamp";
-            return false;
-        }
-    }
-
-    if (kind != EKind::CdcDataChange || !Schema) {
-        return true;
-    }
-
-    // Reject malformed rows before the writer routes them. Keep the decoded operation for retries.
-    TMemoryPool pool(256);
-    if (!DecodeKey(pool, JsonError)) {
-        return false;
-    }
-    auto row = std::make_unique<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange>();
-    if (!DecodeOperation(*row, pool, JsonError)) {
-        return false;
-    }
-    row->SetKey(TSerializedCellVec::Serialize(*Key));
-    InteroperableRow = std::move(row);
-    return true;
-}
-
-bool TChangeRecord::DecodeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type,
-        TMemoryPool& pool, TString& error) const
-{
-    if (StreamFormat == Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON) {
-        if (NFormats::MakeInteroperableJsonCell(cell, value, type, pool, error)) {
-            return true;
-        }
-        if (error.empty()) {
-            error = TStringBuilder() << "expected " << NScheme::TypeName(type);
-        }
-        return false;
-    }
-    if (type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
-        const auto text = JsonNumbers.Serialize(value, GetBody());
-        const auto bytes = pool.AppendString(TStringBuf(text));
-        cell = TCell(bytes.data(), bytes.size());
-        return true;
-    }
-    return NFormats::MakeCell(cell, value, type, pool, error);
-}
-
-bool TChangeRecord::DecodeKey(TMemoryPool& pool, TString& error) const {
-    const auto& key = JsonBody["key"];
-    if (!key.IsArray() || key.GetArray().size() != Schema->KeyColumns.size()) {
-        error = "key does not match the primary key schema";
-        return false;
-    }
-
-    TVector<TCell> cells(Schema->KeyColumns.size());
-    for (size_t i = 0; i < cells.size(); ++i) {
-        if (!DecodeCell(cells[i], key.GetArray()[i], Schema->KeyColumns[i], pool, error)) {
-            error = TStringBuilder() << "invalid key component " << i << ": " << error;
-            return false;
-        }
-    }
-    Key.ConstructInPlace(cells);
-    return true;
-}
-
-bool TChangeRecord::DecodeValues(NKikimrTxDataShard::TEvApplyReplicationChanges_TUpdates& updates, TStringBuf section,
-        TMemoryPool& pool, TString& error) const
-{
-    const auto& values = JsonBody[section].GetMap();
-    const auto& yson = JsonBody["yson"][section];
-    TVector<TCell> cells(Reserve(values.size()));
-    for (const auto& [name, value] : values) {
-        const auto* column = Schema->ValueColumns.FindPtr(name);
-        if (!column) {
-            error = TStringBuilder() << "unknown column " << name;
-            return false;
-        }
-        updates.AddTags(column->Tag);
-        if (column->Type.GetTypeId() == NScheme::NTypeIds::Yson && yson.Has(name)) {
-            // Legacy JSON carries the original bytes separately from the lossy projection.
-            const auto bytes = Base64StrictDecode(yson[name].GetString());
-            cells.emplace_back(pool.Append(bytes.data(), bytes.size()), bytes.size());
-            continue;
-        }
-        if (!DecodeCell(cells.emplace_back(), value, column->Type, pool, error)) {
-            error = TStringBuilder() << "invalid value for column " << name << ": " << error;
-            return false;
-        }
-    }
-    updates.SetData(TSerializedCellVec::Serialize(cells));
-    return true;
-}
-
-bool TChangeRecord::DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record,
-        TMemoryPool& pool, TString& error) const
-{
-    if (StreamFormat == Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON) {
-        if (JsonBody.Has("update") + JsonBody.Has("reset") + JsonBody.Has("erase") != 1) {
-            error = "expected exactly one row operation";
-            return false;
-        }
-        if (JsonBody.Has("erase") && (!JsonBody["erase"].IsMap() || !JsonBody["erase"].GetMap().empty())) {
-            error = "expected an empty object for erase";
-            return false;
-        }
-    }
-    if (JsonBody["update"].IsMap()) {
-        return DecodeValues(*record.MutableUpsert(), "update", pool, error);
-    }
-    if (JsonBody["reset"].IsMap()) {
-        return DecodeValues(*record.MutableReset(), "reset", pool, error);
-    }
-    if (JsonBody.Has("erase")) {
-        record.MutableErase();
-        return true;
-    }
-    error = "missing or invalid row operation";
-    return false;
-}
-
 void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record, TMemoryPool& pool) const {
     pool.Clear();
-    if (InteroperableRow) {
-        record.CopyFrom(*InteroperableRow);
+    if (DecodedRow) {
+        record.CopyFrom(*DecodedRow);
     } else {
         record.SetKey(TSerializedCellVec::Serialize(GetKey(pool)));
         TString error;
-        const bool ok = DecodeOperation(record, pool, error);
+        const bool ok = Decoder->DecodeOperation(*this, record, pool, error);
         Y_ABORT_UNLESS(ok, "Cannot transform row: %s", error.c_str());
     }
     record.SetSourceOffset(GetOrder());
@@ -517,7 +612,7 @@ void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TCh
 TConstArrayRef<TCell> TChangeRecord::GetKey(TMemoryPool& pool) const {
     if (!Key) {
         TString error;
-        const bool ok = DecodeKey(pool, error);
+        const bool ok = Decoder->DecodeKey(*this, pool, error);
         Y_ABORT_UNLESS(ok, "Cannot transform key: %s", error.c_str());
     }
     return *Key;
@@ -537,22 +632,24 @@ void TChangeRecord::RewriteTxId(ui64 value) {
 }
 
 bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema, TString& error) const {
-    if (!IsValidJson(error)) {
-        return false;
-    }
+    return IsValidJson(error) && Decoder->TryGetSchemaChange(*this, schema, error);
+}
 
-    const bool interoperable = StreamFormat == Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON;
-    const auto kind = GetKind();
+bool TYdbJsonDecoderBase::TryGetSchemaChange(const TChangeRecord& record, NKikimrReplication::TSchemaChange& schema,
+        TString& error) const
+{
+    const auto& json = record.JsonBody;
+    const auto kind = record.GetKind();
     if (kind == EKind::CdcChecksumCheckpoint || kind == EKind::CdcChecksumResult) {
         schema.Clear();
         const bool parsed = kind == EKind::CdcChecksumCheckpoint
-            ? ParseChecksumCheckpoint(JsonBody, interoperable, *schema.MutableChecksumCheckpoint())
-            : ParseChecksumResult(JsonBody, interoperable, *schema.MutableChecksumResult());
+            ? ParseChecksumCheckpoint(json, *schema.MutableChecksumCheckpoint())
+            : ParseChecksumResult(json, *schema.MutableChecksumResult());
         if (!parsed) {
             error = "Invalid or unsupported CDC checksum control record";
             return false;
         }
-        TRowVersion(GetStep(), GetTxId()).ToProto(schema.MutableVersion());
+        TRowVersion(record.GetStep(), record.GetTxId()).ToProto(schema.MutableVersion());
         schema.SetSourceSchemaVersion(1);
         return true;
     }
@@ -563,12 +660,12 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     }
 
     TRowVersion timestamp;
-    if (!ReadVirtualTimestamp(JsonBody["ts"], interoperable, timestamp) || !timestamp) {
+    if (!ReadVirtualTimestamp(json["ts"], timestamp) || !timestamp) {
         error = "schema record has an invalid timestamp";
         return false;
     }
 
-    const auto& changes = JsonBody["tableChanges"];
+    const auto& changes = json["tableChanges"];
     if (!changes.IsArray() || changes.GetArray().size() != 1) {
         error = "schema record must contain exactly one table change";
         return false;
@@ -582,7 +679,7 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
 
     const auto& table = change["table"];
     ui64 schemaVersion;
-    if (!ReadMetadataUint64(table["schemaVersion"], interoperable, schemaVersion) || schemaVersion == 0
+    if (!ReadMetadataUint64(table["schemaVersion"], schemaVersion) || schemaVersion == 0
         || !table.Has("columns") || !table["columns"].IsMap()
         || !table.Has("primaryKeyColumnNames") || !table["primaryKeyColumnNames"].IsArray())
     {

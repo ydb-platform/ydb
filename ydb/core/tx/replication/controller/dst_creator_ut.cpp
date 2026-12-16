@@ -803,6 +803,46 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(copied.GetWritable());
     }
 
+    Y_UNIT_TEST(CreateTableWithImplicitVirtualColumn) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableGeneratedVirtual(true);
+        TEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        const auto proxy = runtime.AllocateEdgeActor();
+        const auto creator = runtime.Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root"), proxy,
+            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+            "/Root/Source", "/Root/Replica", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
+        const auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+
+        Ydb::Table::DescribeTableResult source;
+        auto& key = *source.add_columns();
+        key.set_name("key");
+        key.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+        source.add_primary_key("key");
+        auto& generated = *source.add_columns();
+        generated.set_name("generated");
+        generated.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+        generated.mutable_generated_from_expression()->set_expression("key + 1ul");
+        const auto& settings = std::get<NYdb::NTable::TDescribeTableSettings>(describe->Get()->GetArgs());
+        runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source), settings), 0, describe->Cookie));
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        const auto replica = env.GetDescription("/Root/Replica");
+        const auto* column = FindIfPtr(replica.GetPathDescription().GetTable().GetColumns(), [](const auto& column) {
+            return column.GetName() == "generated";
+        });
+        UNIT_ASSERT_C(column && column->HasDefaultFromExpression(), replica.ShortDebugString());
+        const auto& expression = column->GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), "key + 1ul");
+        UNIT_ASSERT(!expression.GetStored());
+        UNIT_ASSERT(!expression.GetWritable());
+        UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
+    }
+
     Y_UNIT_TEST(CreateTableWithLiteralDefaults) {
         TEnv env;
         auto source = MakeTableDescription(TTestTableDescription{

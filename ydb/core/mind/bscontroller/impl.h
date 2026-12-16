@@ -1951,6 +1951,7 @@ private:
             EvRetryBridgePileOperation,
             EvRetryBridgeGroupModes,
             EvCheckBridgeGroupModes,
+            EvProcessSyncers,
             EvRetrySyncers,
             EvReconcileDataCenterStates,
         };
@@ -2545,6 +2546,7 @@ private:
     ui64 NextStaticSyncerCommitCookie = 0;
     std::set<std::tuple<TNodeId, TSyncerState*>> NodeToSyncerState;
     TIntrusiveList<TSyncerState, TSyncersRequiringAction> SyncersRequiringAction; // filled by EnqueueSyncer only
+    bool SyncersScheduled = false;
     TMonotonic SyncersRetryAt = TMonotonic::Max(); // when ProcessSyncers is scheduled to start the syncers that failed
     // syncers beyond this number wait for their turn, which comes after each stage; those of static groups only count, as
     // there are few of them and they matter the most; 0 means no limit
@@ -2764,6 +2766,8 @@ private:
     void CheckSyncerDisconnectedNodes();
 
     void EnqueueSyncer(TSyncerState& syncerState);
+    void ScheduleSyncers();
+    void HandleProcessSyncers();
     void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);
     void OnBackupPileMemberReady(TGroupId groupId, TBridgePileId pileId);
     void SendSyncersToNodes(const THashSet<TNodeId>& nodeIds);
@@ -3018,6 +3022,7 @@ public:
         }
         Loaded = true;
         LoadedAt = TActivationContext::Monotonic();
+        ScheduleSyncers();
         UpdateBackupPileConfigs();
         UpdatePileOverrides();
         ApplyStorageConfig();

@@ -94,6 +94,16 @@ struct TWriteHostsState
         return Confirmed.Union(Uncertain);
     }
 
+    // Returns the state of the given hosts only.
+    [[nodiscard]] TWriteHostsState Filter(THostMask hosts) const
+    {
+        return {
+            .Requested = Requested.LogicalAnd(hosts),
+            .WithCopy = WithCopy.LogicalAnd(hosts),
+            .Confirmed = Confirmed.LogicalAnd(hosts),
+            .Uncertain = Uncertain.LogicalAnd(hosts)};
+    }
+
     // Adds what has become known about the hosts.
     void Merge(TWriteHostsState other)
     {

@@ -2,6 +2,7 @@
 #include "logging.h"
 #include "private_events.h"
 #include "target_base.h"
+#include "util.h"
 
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 
@@ -409,7 +410,15 @@ public:
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
                 issue.set_message(target->GetIssue());
+<<<<<<< HEAD
 >>>>>>> ad85e0130db (feat: report per-item issues in an async replication description (#60892))
+=======
+            } else if (const auto* heldError = replication->GetHeldError(tid)) {
+                auto& issue = *item.AddIssues();
+                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
+                TString message = TStringBuilder() << "Worker stopped, waiting for a schema sync round: " << *heldError;
+                issue.set_message(TruncatedIssue(message));
+>>>>>>> 31a1b7e8741 (fix: show a held worker error in async replication describe (#63124))
             }
             for (const auto& index : target->GetNotReplicatedIndexes()) {
                 auto& issue = *item.AddIssues();

@@ -921,6 +921,11 @@ bool TReplication::IsTargetHeld(ui64 id) const {
     return Impl->HeldTargets.contains(id);
 }
 
+const TString* TReplication::GetHeldError(ui64 id) const {
+    const auto* hold = Impl->HeldTargets.FindPtr(id);
+    return hold ? &hold->Error : nullptr;
+}
+
 bool TReplication::HasHeldTargets() const {
     return !Impl->HeldTargets.empty();
 }

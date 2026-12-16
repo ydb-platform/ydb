@@ -7,9 +7,27 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/charset/utf8.h>
+#include <util/generic/size_literals.h>
+
 namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(Replication) {
+    Y_UNIT_TEST(TruncatedIssueKeepsUtf8) {
+        for (size_t pad = 0; pad < 4; ++pad) {
+            TString issue = TString(2_KB - 6 + pad, 'x') + "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC";
+            TruncatedIssue(issue);
+            UNIT_ASSERT_LE(issue.size(), 2_KB);
+            UNIT_ASSERT_C(IsUtf(issue), pad);
+            UNIT_ASSERT(issue.EndsWith("..."));
+        }
+
+        TString shortIssue = "\xE2\x82\xAC";
+        UNIT_ASSERT_VALUES_EQUAL(TruncatedIssue(shortIssue), "\xE2\x82\xAC");
+        TString ascii(3_KB, 'x');
+        UNIT_ASSERT_VALUES_EQUAL(TruncatedIssue(ascii).size(), 2_KB);
+    }
+
     Y_UNIT_TEST(SourceRetryClassification) {
         struct TCase {
             NYdb::EStatus Status;

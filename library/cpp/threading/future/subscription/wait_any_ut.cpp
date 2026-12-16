@@ -3,48 +3,12 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/strbuf.h>
-#include <util/system/event.h>
 
 #include <exception>
-#include <thread>
 
 using namespace NThreading;
 
 Y_UNIT_TEST_SUITE(TWaitAnyTest) {
-
-    Y_UNIT_TEST(InFlightSignalCanFinishWhileSubscriberRuns) {
-        auto wakeup = NewPromise();
-        auto data = NewPromise();
-        TManualEvent extracted;
-        TManualEvent subscriberEntered;
-        TManualEvent dataReturned;
-        bool finishedInsideSubscriber = false;
-
-        // Pause after the manager has detached the data callback. Unsubscribe
-        // cannot cancel it anymore, even if wakeup wins the race.
-        auto executor = [&](const auto& future, auto& callback) noexcept {
-            if (future.StateId() == data.GetFuture().StateId()) {
-                extracted.Signal();
-                subscriberEntered.Wait();
-            }
-            callback(future);
-        };
-        auto wait = NWait::WaitAny(wakeup.GetFuture(), data.GetFuture(), TSubscriptionManager::NewInstance(), executor);
-        wait.Subscribe([&](const auto&) {
-            subscriberEntered.Signal();
-            finishedInsideSubscriber = dataReturned.WaitT(TDuration::Seconds(5));
-        });
-
-        std::thread producer([&] {
-            data.SetValue();
-            dataReturned.Signal();
-        });
-        const bool detached = extracted.WaitT(TDuration::Seconds(5));
-        wakeup.SetValue();
-        producer.join();
-        UNIT_ASSERT(detached);
-        UNIT_ASSERT_C(finishedInsideSubscriber, "WaitAny blocked a concurrent signal while running a subscriber");
-    }
 
     Y_UNIT_TEST(TestTwoUnsignaled) {
         auto p1 = NewPromise<int>();

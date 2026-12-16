@@ -442,12 +442,15 @@ NThreading::TFuture<void> TFederatedReadSessionImpl::WaitEvent() {
                 return self->BlockedWait;
             }
             std::vector<NThreading::TFuture<void>> waiters;
-            if (!self->Wakeup.Initialized()) self->Wakeup = NThreading::NewPromise<void>();
+            if (!self->Wakeup.Initialized()) {
+                self->Wakeup = NThreading::NewPromise<void>();
+            }
             waiters.push_back(self->Wakeup.GetFuture());
             for (const auto& sub : self->SubSessions) {
                 waiters.emplace_back(sub.Session->WaitEvent());
             }
-            self->BlockedWait = NThreading::NWait::WaitAny(waiters);
+            self->BlockedWait = NThreading::NWait::WaitAny(
+                waiters, NThreading::TSubscriptionManager::Default(), TReadSessionWaitExecutor{});
             return self->BlockedWait;
         }
         return NThreading::MakeFuture();

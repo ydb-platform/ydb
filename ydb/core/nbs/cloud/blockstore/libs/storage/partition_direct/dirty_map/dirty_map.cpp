@@ -454,15 +454,9 @@ void TBlocksDirtyMap::OnBelatedWrite(
     }
 
     item->Value.OnBelatedWrite(hosts);
-    // An error leaves nothing to erase by lsn. If the persisted restore
-    // barrier already covers the record, it is forgotten.
-    if (item->Value.TryCoverByRestoreBarrier(RestoreBarrier)) {
-        ReadyToErase.erase(pBufferKey);
-        RemovePBuffer(pBufferKey);
-    } else {
-        // No erase completion will advance the barrier over it, so do it here.
-        MaybeAdvanceRestoreBarrier();
-    }
+    // An error leaves nothing to erase by lsn, so no erase completion will
+    // finish the record.
+    FinishByRestoreBarrier(pBufferKey, item->Value);
 }
 
 void TBlocksDirtyMap::SetReadablePrefixDebugOnly(
@@ -600,12 +594,7 @@ void TBlocksDirtyMap::UnlockPBuffer(TPBufferKey pBufferKey)
     auto item = Inflight.GetValue(pBufferKey);
     Y_ABORT_UNLESS(item.has_value());
     item->Value.UnlockPBuffer();
-    if (item->Value.TryCoverByRestoreBarrier(RestoreBarrier)) {
-        ReadyToErase.erase(pBufferKey);
-        RemovePBuffer(pBufferKey);
-    } else {
-        MaybeAdvanceRestoreBarrier();
-    }
+    FinishByRestoreBarrier(pBufferKey, item->Value);
 }
 
 ILockableRanges::TLockRangeHandle TBlocksDirtyMap::LockDDiskRange(
@@ -1282,6 +1271,18 @@ void TBlocksDirtyMap::MaybeAdvanceRestoreBarrier()
     if (target > TargetRestoreBarrier) {
         TargetRestoreBarrier = target;
         ++StateGeneration;
+    }
+}
+
+void TBlocksDirtyMap::FinishByRestoreBarrier(
+    TPBufferKey pBufferKey,
+    TInflightInfo& inflight)
+{
+    if (inflight.TryCoverByRestoreBarrier(RestoreBarrier)) {
+        ReadyToErase.erase(pBufferKey);
+        RemovePBuffer(pBufferKey);
+    } else {
+        MaybeAdvanceRestoreBarrier();
     }
 }
 

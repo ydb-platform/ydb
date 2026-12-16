@@ -229,6 +229,11 @@ private:
     void RemovePBuffer(TPBufferKey pBufferKey);
     // Raises the restore barrier target, keeping it below unflushed records.
     void MaybeAdvanceRestoreBarrier();
+    // Forgets the record if the persisted restore barrier covers it. Otherwise
+    // raises the barrier target, so that the record is covered after a persist.
+    void FinishByRestoreBarrier(
+        TPBufferKey pBufferKey,
+        TInflightInfo& inflight);
     // Removes the waiting records covered by the persisted restore barrier.
     void ForgetBelowRestoreBarrier();
 

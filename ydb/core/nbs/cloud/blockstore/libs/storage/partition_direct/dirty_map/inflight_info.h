@@ -191,8 +191,8 @@ public:
     [[nodiscard]] THostMask GetHostsErasedByLsn() const;
     // The other requested hosts: they are left to the restore barrier.
     [[nodiscard]] THostMask GetHostsErasedByBarrier() const;
-    // The record has data that is not flushed to DDisk yet. A discarded
-    // record has none.
+    // The data of the record still has to be flushed to DDisk. A discarded
+    // record is never flushed.
     [[nodiscard]] bool HasUnflushedData() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
     // Marks the record erased if the persisted restore barrier covers it.

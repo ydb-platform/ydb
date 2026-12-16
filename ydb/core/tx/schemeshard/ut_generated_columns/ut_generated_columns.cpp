@@ -4729,7 +4729,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         });
         uploads.Unblock(1);
         runtime.WaitFor("successful conditional upload reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrTxDataShard::TError::OK);
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
         check();
         // A lost successful reply kills the uploader and makes the scan recreate its bounded upload attempt.
         const auto oldUploader = replies.front()->GetRecipientRewrite();
@@ -4751,7 +4751,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         replies.Unblock(1);
         uploads.Stop().Unblock();
         runtime.WaitFor("same-build retry reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrTxDataShard::TError::OK);
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
         check();
         replies.Stop().Unblock();
         env.TestWaitNotification(runtime, buildId);

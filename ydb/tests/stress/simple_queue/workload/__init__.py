@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from functools import partial
 import copy
 import os
 import random
@@ -495,7 +494,7 @@ class YdbQueue(object):
         query = "ALTER TABLE `{}` COMPACT WITH (CASCADE = true)".format(self.table_name)
         self.send_query(query, parameters=None, event_kind=EventKind.COMPACT)
 
-    def pending_table_drops(self):
+    def drop_table(self):
         duplicates = set()
         while len(self.drop_queue) > 0:
             candidate = self.drop_queue.popleft()
@@ -503,7 +502,7 @@ class YdbQueue(object):
                 continue
 
             duplicates.add(candidate)
-            yield partial(self.send_query, "DROP TABLE `{}`".format(candidate), None, EventKind.DROP_TABLE)
+            self.send_query("DROP TABLE `{}`".format(candidate), None, EventKind.DROP_TABLE)
 
     def batch_update(self):
         blob = next(self.blobs_iter)
@@ -540,10 +539,11 @@ class WorkloadWorker:
         return set([random.randint(0, self.round_size) for _ in range(size)])
 
     def loop(self):
+        started_at = time.time()
         round_id_it = itertools.count(start=1)
         queue_it = itertools.cycle(self.ydb_queues)
 
-        while True:
+        while not self.stop_event.is_set() and time.time() - started_at < self.duration:
 
             for ydb_queue in self.ydb_queues:
                 yield ydb_queue.list_working_dir
@@ -573,6 +573,9 @@ class WorkloadWorker:
             print("Round schedule %s" % schedule)
             for step_id in range(self.round_size):
 
+                if self.stop_event.is_set() or time.time() - started_at > self.duration:
+                    break
+
                 ydb_queue = next(queue_it)
 
                 if step_id % 100 == 0:
@@ -591,15 +594,11 @@ class WorkloadWorker:
                         break
 
                     schedule.popleft()
-                    if op == EventKind.DROP_TABLE:
-                        yield from ydb_queue.pending_table_drops()
-                    else:
-                        yield getattr(ydb_queue, op)
+                    yield getattr(ydb_queue, op)
 
     def start(self):
-        deadline = time.monotonic() + self.duration
         for operation in self.loop():
-            if self.stop_event.is_set() or time.monotonic() >= deadline:
+            if self.stop_event.is_set():
                 break
             operation()
 

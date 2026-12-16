@@ -18,7 +18,7 @@ class YdbMixedWorkload(WorkloadBase):
         self.store_type = store_type
         self.endpoint = endpoint
         self.database = database
-        self.duration = duration
+        self.duration = str(max(1, duration // 4))
         self.tempdir = None
         self._unpack_resource('ydb_cli')
 
@@ -60,25 +60,25 @@ class YdbMixedWorkload(WorkloadBase):
             '--str-cols', '5',
         ]
 
-    def get_bulk_upsert_cmd(self, seconds):
+    def get_bulk_upsert_cmd(self):
         return self.get_command_prefix(subcmds=['run', 'bulk-upsert'] + self.get_cols_count_command_params()) + [
-            '-s', str(seconds),
+            '-s', self.duration,
             '-t', '40',
             '--rows', '1000',
             '--window', '20',
             '--len', '1000',
         ]
 
-    def get_select_cmd(self, seconds):
+    def get_select_cmd(self):
         return self.get_command_prefix(subcmds=['run', 'select']) + [
-            '-s', str(seconds),
+            '-s', self.duration,
             '-t', '5',
             '--rows', '100',
         ]
 
-    def get_update_cmd(self, seconds):
+    def get_update_cmd(self):
         return self.get_command_prefix(subcmds=['run', 'upsert'] + self.get_cols_count_command_params()) + [
-            '-s', str(seconds),
+            '-s', self.duration,
             '-t', '5',
             '--rows', '100',
             '--len', '1000',
@@ -95,13 +95,13 @@ class YdbMixedWorkload(WorkloadBase):
         self.cmd_run(self.get_command_prefix(subcmds=['clean']))
 
     def __loop(self):
-        bulk = self.get_bulk_upsert_cmd
-        select = self.get_select_cmd
-        phases = ([bulk], [bulk, select], [bulk, select, self.get_update_cmd])
-        seconds = max(1, self.duration // 4)
+        upload_commands = [self.get_bulk_upsert_cmd()]
+        upload_select_commands = [self.get_bulk_upsert_cmd(), self.get_select_cmd()]
+        upload_select_update_commands = [self.get_bulk_upsert_cmd(), self.get_select_cmd(), self.get_update_cmd()]
+
         with ThreadPoolExecutor() as executor:
-            for commands in phases:
-                futures = [executor.submit(self.cmd_run, command(seconds)) for command in commands]
+            for commands in (upload_commands, upload_select_commands, upload_select_update_commands):
+                futures = [executor.submit(self.cmd_run, command) for command in commands]
                 for future in futures:
                     future.result()
 

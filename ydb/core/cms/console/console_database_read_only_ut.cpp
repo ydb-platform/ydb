@@ -775,9 +775,9 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
             "pending-read-write", "next-read-write");
         env.ThawStatus = TStatus::SUCCESS;
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
-        env.AssertAlterStatus(TStatus::SUCCESS);
         CheckCompletedTransitionIdempotency(env, false, readWrite,
             "pending-read-write", "next-read-write", generation);
+        env.AssertAlterStatus(TStatus::SUCCESS);
     }
 
     Y_UNIT_TEST(UidAndExplicitIdempotencyKeysMustAgree) {
@@ -883,11 +883,12 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         TActorId worker;
         ui64 epoch = 0;
         THashSet<TActorId> workerPipes;
-        // Capture the pipe before its connection attempt, including clients
-        // that exhaust retries without ever connecting successfully.
+        // Capture the worker's send to the pipe client before it connects.
+        // On the local client-to-server hop, Recipient holds the original sender.
         auto requests = env.Runtime.AddObserver<IEventHandle>([&](IEventHandle::TPtr& ev) {
             if (ev->Type != NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze::EventType
-                || ev->GetTypeRewrite() != TEvTabletPipe::EvSend)
+                || ev->GetTypeRewrite() != TEvTabletPipe::EvSend
+                || ev->Recipient != ev->GetRecipientRewrite())
             {
                 return;
             }

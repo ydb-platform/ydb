@@ -46,46 +46,11 @@ results = retriever.retrieve("What search modes does YDB support?")
 | `index_config_clusters` | `128` | Number of k-means clusters at the first level and within each parent cluster at deeper levels. |
 | `index_tree_search_top_size` | `None` | Number of nearest clusters to search at each level. With `None`, the server default applies. A higher value can improve recall and increases the amount of data read. |
 
-The first query that needs a vector index creates it if it is missing and waits until it is ready. Index build settings apply to new or rebuilt indexes. Use `store.rebuild_vector_index()` to [rebuild an index](../../dev/vector-indexes.md#rebuild) with new settings.
-
-### Full-text search with BM25 {#fulltext-search}
-
-Set `fulltext_index_enabled=True` in `YDBVectorStore` and use `text_search` mode (also available as `sparse`). The integration uses the query text to find matching terms and ranks fragments by BM25. Set `sparse_top_k` to limit the number of results. Its default is the value of `similarity_top_k`.
-
-```python
-retriever = index.as_retriever(vector_store_query_mode="text_search", similarity_top_k=5)
-results = retriever.retrieve("vector search")
-```
-
-`fulltext_index_enabled` defaults to `False`. Use `fulltext_index_name` to customize the name of the [full-text relevance index](../../dev/fulltext-indexes.md). The default is `llamaindex_fulltext_index`. The first full-text query creates the index on the text column if it is missing and waits until it is ready.
-
-### Hybrid search {#hybrid-search}
-
-Set `index_enabled=True`, `fulltext_index_enabled=True`, and `hybrid_search_enabled=True` in `YDBVectorStore`. The last setting defaults to `False`. Use `hybrid` mode to search by text and embedding in the same query. {{ ydb-short-name }} combines their rankings with [`HybridRank`](../../dev/hybrid-search.md).
-
-```python
-retriever = index.as_retriever(
-    vector_store_query_mode="hybrid",
-    similarity_top_k=20,
-    sparse_top_k=20,
-    hybrid_top_k=5,
-    alpha=0.5,
-)
-results = retriever.retrieve("What search modes does YDB support?")
-```
-
-| Retriever parameter | Description |
-| --- | --- |
-| `similarity_top_k` | Number of candidates from the vector branch. |
-| `sparse_top_k` | Number of candidates from the BM25 branch. Defaults to `similarity_top_k`. |
-| `hybrid_top_k` | Maximum number of results after combining the two rankings. Defaults to `similarity_top_k`. |
-| `alpha` | Weight of the vector ranking, from `0` to `1`. The BM25 weight is `1 - alpha`. The default is `0.5`. |
-
-On the first hybrid query, the integration creates any missing indexes and waits until they are ready. {{ ydb-short-name }} returns fragments in combined rank order. The integration returns no numeric combined score.
+The first query that needs a vector index creates it if it is missing and waits until it is ready. Index build settings apply to new indexes.
 
 ### Metadata filters {#metadata-filters}
 
-Pass LlamaIndex `MetadataFilters` as `filters` to `index.as_retriever()` in any search mode. For example, to search only fragments whose metadata contains `source="guide"`, use an equality filter.
+Pass LlamaIndex `MetadataFilters` as `filters` to `index.as_retriever()` for vector search. For example, to search only fragments whose metadata contains `source="guide"`, use an equality filter.
 
 ```python
 from llama_index.core.vector_stores.types import MetadataFilter, MetadataFilters
@@ -105,13 +70,6 @@ fragment_id = results[0].node.node_id
 retriever = VectorIndexRetriever(index=index, node_ids=[fragment_id], similarity_top_k=5)
 results = retriever.retrieve("vector search")
 ```
-
-| `YDBVectorStore` parameter | Default | Description |
-| --- | --- | --- |
-| `indexed_metadata_keys` | `None` | Pairs of metadata keys and filter value types (`Utf8`, `Int64`, or `Double`), for example `{"source": "Utf8"}`. Use this setting to allow an index to accelerate eligible predicates on these keys. |
-| `metadata_index_name` | `llamaindex_metadata_index` | Name of the shared [JSON index](../../dev/json-indexes.md) on the metadata column. The first filter on a configured key creates or reuses this index. |
-
-Hybrid search applies metadata and ID filters after combining candidates. It may return fewer than `hybrid_top_k` results. For selective filters, increase the two branch candidate counts.
 
 ## Example on local {{ ydb-short-name }} {#usage}
 

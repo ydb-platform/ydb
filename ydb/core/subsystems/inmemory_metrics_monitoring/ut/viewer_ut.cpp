@@ -1,13 +1,16 @@
 #include <ydb/core/subsystems/inmemory_metrics_monitoring/subsystem.h>
 #include <ydb/core/subsystems/inmemory_metrics_monitoring/viewer.h>
+#include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/core/subsystems/inmemory_metrics.h>
 #include <ydb/library/actors/metrics/inmemory_backend.h>
 #include <ydb/library/actors/metrics/lines/group_line_frontend.h>
 #include <ydb/library/actors/metrics/lines/on_change_line_frontend.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <library/cpp/json/json_reader.h>
+#include <library/cpp/monlib/service/mon_service_http_request.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <limits>
+#include <util/stream/str.h>
 
 namespace NKikimr::NInMemoryMetricsMonitoring {
 namespace {
@@ -46,6 +49,52 @@ const NJson::TJsonValue& Line(const NJson::TJsonValue& json, TStringBuf name) {
     UNIT_FAIL("Missing metric line");
     Y_UNREACHABLE();
 }
+
+struct TSnapshotRequest : NMonitoring::TMonService2HttpRequest {
+    TSnapshotRequest()
+        : TMonService2HttpRequest(nullptr, nullptr, nullptr, nullptr, {}, nullptr)
+    {}
+
+    const TCgiParameters& GetParams() const override {
+        return Params;
+    }
+
+    TCgiParameters Params{"format=json"};
+};
+
+struct TViewerRuntime {
+    TSnapshotRequest Request;
+    TActorId Viewer;
+    TActorId Client;
+    TTestActorRuntimeBase Runtime;
+
+    TViewerRuntime() {
+        Runtime.SetupNodeSubSystems = [&](ui32, TActorSystemSetup* setup) {
+            setup->RegisterSubSystem(MakeInMemoryMetricsRegistry({.MemoryBytes = 64 * 1024, .MaxLines = 8}));
+            TConfig config;
+            config.RegisterPage = [&](TActorSystem&, const TActorId& actor) { Viewer = actor; };
+            setup->RegisterSubSystem(MakeInMemoryMetricsMonitoring(std::move(config)));
+        };
+        Runtime.SetScheduledEventFilter([&](auto&, auto& ev, TDuration, TInstant&) {
+            return ev->Recipient != Viewer;
+        });
+        Runtime.Initialize();
+        Client = Runtime.AllocateEdgeActor();
+    }
+
+    void SendRequest(ui64 cookie) {
+        Runtime.SendAsync(new IEventHandle(Viewer, Client, new NMon::TEvHttpInfo(Request), 0, cookie));
+    }
+
+    void CheckReply(ui64 cookie, TStringBuf status) {
+        auto reply = Runtime.GrabEdgeEvent<NMon::IEvHttpInfoRes>(Client, TDuration::Seconds(11));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
+        TStringStream response;
+        reply->Get()->Output(response);
+        UNIT_ASSERT_C(response.Str().StartsWith(status), response.Str());
+    }
+};
 } // namespace
 
 Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
@@ -131,6 +180,42 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
             UNIT_ASSERT(endpoint);
             UNIT_ASSERT(runtime.GetActorSystem(0)->GetSubSystem<TInMemoryMetricsMonitoring>());
         }
+    }
+
+    Y_UNIT_TEST(CompletedSnapshotsDoNotWakeViewerPerRequest) {
+        TViewerRuntime env;
+        ui32 wakeups = 0;
+        auto observer = env.Runtime.AddObserver<TEvents::TEvWakeup>([&](auto& ev) {
+            if (ev->Recipient == env.Viewer) {
+                ++wakeups;
+            }
+        });
+        for (ui64 cookie = 1; cookie <= 16; ++cookie) {
+            env.SendRequest(cookie);
+            env.CheckReply(cookie, "HTTP/1.1 200 OK");
+        }
+        env.Runtime.SimulateSleep(TDuration::Seconds(11));
+        UNIT_ASSERT_C(wakeups <= 1, "Viewer wakeups: " << wakeups);
+    }
+
+    Y_UNIT_TEST(SnapshotTimeoutsKeepIndividualDeadlines) {
+        TViewerRuntime env;
+        env.SendRequest(1);
+        env.CheckReply(1, "HTTP/1.1 200 OK");
+        auto observer = env.Runtime.AddObserver<TEvInMemoryMetricsSnapshot>([&](auto& ev) {
+            if (ev->Recipient == env.Viewer) {
+                ev.Reset();
+            }
+        });
+        env.Runtime.SimulateSleep(TDuration::Seconds(1));
+        const auto first = env.Runtime.GetCurrentTime();
+        env.SendRequest(2);
+        env.Runtime.SimulateSleep(TDuration::Seconds(1));
+        env.SendRequest(3);
+        env.CheckReply(2, "HTTP/1.1 504 Gateway Timeout");
+        UNIT_ASSERT_VALUES_EQUAL(env.Runtime.GetCurrentTime(), first + TDuration::Seconds(10));
+        env.CheckReply(3, "HTTP/1.1 504 Gateway Timeout");
+        UNIT_ASSERT_VALUES_EQUAL(env.Runtime.GetCurrentTime(), first + TDuration::Seconds(11));
     }
 }
 } // namespace NKikimr::NInMemoryMetricsMonitoring

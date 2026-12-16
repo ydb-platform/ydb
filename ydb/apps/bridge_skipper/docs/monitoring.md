@@ -203,6 +203,9 @@ SUSPENDED_PILE_LOST NO_MUTATION_ENDPOINT STATE_WRITE_FAILED
 named `bridge_skipper`. Adapt the job selector and time thresholds to the
 deployed timing configuration and measured workload. The examples use the
 8 s evidence TTL and do not establish production timing qualification.
+`SkipperLoopStalled` fires after its condition persists for 30 s: the last
+controller tick is more than 5 s old, or a successful scrape has no loop-age
+series for that target. The latter covers stalls before the first tick.
 The stale-view rule warns above 4 s before the selected-view series disappears
 at expiry. Use 1 s scrape and rule-evaluation intervals for that short window;
 slower monitoring requires coordinated threshold and TTL adjustments.

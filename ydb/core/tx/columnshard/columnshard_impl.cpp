@@ -1607,6 +1607,24 @@ private:
     THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer> PortionsByPath;
     TInstant StartTime;
 
+    bool Precharge(NIceDb::TNiceDb& db) const {
+        // Request pages for the whole batch before decoding any portion metadata.
+        bool ready = true;
+        for (auto&& i : PortionsByPath) {
+            const auto& granule = Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranuleVerified(i.first);
+            for (auto&& c : i.second.GetConsumers()) {
+                for (auto&& portion : c.second.GetPortions(granule)) {
+                    const ui64 p = portion->GetPortionId();
+                    ready &= db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(i.first.GetRawValue(), p).Precharge();
+                    if (portion->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())->GetIndexesCount()) {
+                        ready &= db.Table<NColumnShard::Schema::IndexIndexes>().Prefix(i.first.GetRawValue(), p).Precharge();
+                    }
+                }
+            }
+        }
+        return ready;
+    }
+
 public:
     TTxAskPortionChunks(TColumnShard* self, const std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback>& fetchCallback,
         THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer>&& portions)
@@ -1620,6 +1638,9 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& /*ctx*/) override {
         TInstant startTransactionTime = TInstant::Now();
         NIceDb::TNiceDb db(txc.DB);
+        if (!Precharge(db)) {
+            return false;
+        }
 
         // Partial metadata must not survive retries: cleanup can remove a portion between attempts.
         std::vector<TPortionConstructorV2> constructors;

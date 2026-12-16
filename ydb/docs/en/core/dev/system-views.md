@@ -321,13 +321,7 @@ The `DurationUs`, `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` 
 
 The `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns are filled from query execution statistics snapshots. Collection of these statistics is controlled by the [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md) flag. If the flag is disabled, these three columns are `NULL` even for a running query. The flag does not affect `DurationUs`.
 
-{% if feature_flags.enable_kqp_runtime_stats == false %}
-{% note warning "Experimental feature" %}
-
-This feature is under development and is disabled by default by the [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters. [Learn more](../reference/configuration/feature_flags.md#experimental).
-
-{% endnote %}
-{% endif %}
+{% include [query-session-runtime-stats-experimental-warning](../_includes/query-session-runtime-stats-experimental-warning.md) %}
 
 The values of these columns come from the latest published statistics snapshot. Until the first snapshot, these columns are `NULL`. Subsequent snapshots are published every 30 seconds, so the values may lag behind the current state of the query.
 

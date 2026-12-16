@@ -307,13 +307,7 @@ LIMIT 100
 
 Колонки `CpuTimeUs`, `ComputeMemoryBytes` и `ReadIngressBytesRate` заполняются из снимков статистики выполнения запроса. Сбор этой статистики управляется флагом [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md). Если флаг выключен, эти три колонки равны `NULL` даже у выполняющегося запроса. На `DurationUs` флаг не влияет.
 
-{% if feature_flags.enable_kqp_runtime_stats == false %}
-{% note warning "Экспериментальная функциональность" %}
-
-Функциональность находится в разработке и по умолчанию выключена флагом [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md). Её поведение может измениться без сохранения обратной совместимости, а сама функциональность может так и не стать общедоступной. Включение флага может привести к ошибкам, нестабильной работе кластера или невозможности сменить версию YDB. Не включайте флаг в production-кластерах. [Подробнее](../reference/configuration/feature_flags.md#experimental).
-
-{% endnote %}
-{% endif %}
+{% include [query-session-runtime-stats-experimental-warning](../_includes/query-session-runtime-stats-experimental-warning.md) %}
 
 Значения этих колонок берутся из последнего опубликованного снимка статистики. До первого снимка колонки равны `NULL`. Последующие снимки публикуются раз в 30 секунд, поэтому значения могут отставать от текущего состояния запроса.
 

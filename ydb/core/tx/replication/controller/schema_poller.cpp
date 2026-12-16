@@ -815,7 +815,18 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             {"path", failed.SrcPath},
             {"error", failed.Error});
         if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-            topic.Issue = TStringBuilder() << "Cannot describe topic: " << failed.Error;
+            // An error has no creation step to tie it to the listed topic: never fail a followed topic on it.
+            if (failed.Backoff.HasMore()) {
+                auto retry = failed;
+                retry.Error.clear();
+                const ui64 id = NextId++;
+                Schedule(retry.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+                Waiting.emplace(id, std::move(retry));
+                return;
+            }
+            // Left out of this round; the round is not a full walk, so the next poll walks again.
+            VanishedObjects.insert(failed.ObjectIdx);
+            SeenObjects.erase(failed.SrcPath);
             return;
         }
         if (KnownKinds.contains(topic.SrcPath)) {

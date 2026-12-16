@@ -2167,23 +2167,41 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").PartitionCount, 1);
     }
 
-    // Listed but not describable: a known topic gets the error, a new one is not replicated; neither forces a walk.
-    Y_UNIT_TEST(InaccessibleTopicIsSurfaced) {
+    // Listed but not describable: a new topic is not replicated and does not force a walk.
+    Y_UNIT_TEST(InaccessibleTopicIsNotReplicated) {
         TFixture f;
         f.State->Paths["/Root"] = EType::Directory;
         f.State->Versions["/Root"] = 42;
-        f.State->Dirs["/Root/app"] = {Entry("known", EType::Topic, 10, 20), Entry("fresh", EType::Topic, 10, 30)};
-        for (const auto* path : {"topic:/Root/app/known", "topic:/Root/app/fresh"}) {
-            f.State->Errors[path] = {NYdb::EStatus::SCHEME_ERROR};
-        }
+        f.State->Dirs["/Root/app"] = {Entry("fresh", EType::Topic, 10, 30)};
+        f.State->Errors["topic:/Root/app/fresh"] = {NYdb::EStatus::SCHEME_ERROR};
+
+        auto request = f.TopicRequest();
+        request.KnownVersion = 41;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/fresh"));
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+    }
+
+    // A serves the listings, B fails the describe: an error has no creation step, so the followed topic is left undecided.
+    Y_UNIT_TEST(ForeignDescribeErrorDoesNotFailKnownTopic) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Paths["/Root/app/known"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("known", EType::Topic, 10, 20)};
+        f.State->Errors["topic:/Root/app/known"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::SCHEME_ERROR);
 
         auto request = f.TopicRequest({{"/Root/app/known", "20", TReplication::ETargetKind::Topic}});
         request.KnownVersion = 41;
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/known").Issue, "Cannot describe topic");
-        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/fresh"));
-        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+        UNIT_ASSERT_C(!AnyOf(result->Objects, [](const auto& o) { return o.Issue; }), "no issue to fail the target with");
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT(!result->Version);
+        UNIT_ASSERT(!IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/known"));
+        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/known").Gone);
+        UNIT_ASSERT(f.Calls("topic:/Root/app/known") > 1);
     }
 
     // Dropped before its describe and replaced before the confirmation: the error is not the followed topic's.

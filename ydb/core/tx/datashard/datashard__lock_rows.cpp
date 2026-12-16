@@ -969,6 +969,12 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
 
         if (runtimeLock.IsValid()) {
             NWilson::TSpan waitSpan;
+            // Cancellation destroys the suspended coroutine before EndOk() can run.
+            Y_DEFER {
+                if (waitSpan && state.Result) {
+                    waitSpan.EndError(NKikimrDataEvents::TEvLockRowsResult::EStatus_Name(state.Result->Record.GetStatus()));
+                }
+            };
             auto onWait = [&] {
                 setWaiting(true);
                 // Keep one span across changes of the runtime lock predecessor.

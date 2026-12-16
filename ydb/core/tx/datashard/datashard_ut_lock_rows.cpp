@@ -6,6 +6,7 @@
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include <ydb/library/actors/wilson/test_util/fake_wilson_uploader.h>
+#include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include "datashard_ut_common_kqp.h"
 
@@ -561,6 +562,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         TPortManager pm;
 
         auto [runtime, server, sender] = TestCreateServer(pm);
+        auto* uploader = new NWilson::TFakeWilsonUploader();
+        runtime.RegisterService(NWilson::MakeWilsonUploaderId(), runtime.Register(uploader, 0), 0);
 
         UNIT_ASSERT_VALUES_EQUAL(
             KqpSchemeExec(runtime, R"(
@@ -590,7 +593,10 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         lockRows.ExpectNoResult();
 
         // Lock keys 3 and 2 by lock 3
-        auto req3 = lockRows.SendRequest(lock3, tableId, TKeysBuilder().Add(3).Add(2).Build());
+        auto trace = NWilson::TTraceId::NewTraceId(TWilsonTablet::TabletBasic, 4095);
+        const TString traceId(static_cast<const char*>(trace.GetTraceIdPtr()), trace.GetTraceIdSize());
+        auto req3 = lockRows.SendRequest(lock3, NKikimrDataEvents::PESSIMISTIC_EXCLUSIVE,
+            tableId, TKeysBuilder().Add(3).Add(2).Build(), {}, std::move(trace));
         lockRows.ExpectNoResult();
 
         UNIT_ASSERT_VALUES_EQUAL(
@@ -621,6 +627,13 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Perhaps unexpectedly the row 3 is still locked until the lock is broken or removed
         lockRows.ExpectNoResult();
+
+        // The earlier wait for the runtime lock succeeded before the persistent lock deadlocked.
+        UNIT_ASSERT(std::ranges::any_of(uploader->Spans, [&](const auto& span) {
+            return span.trace_id() == traceId && span.name() == "Wait for pessimistic lock"
+                && span.status().code() == NWilson::NTraceProto::Status::STATUS_CODE_ERROR
+                && span.status().message() == "STATUS_DEADLOCK";
+        }));
 
         // Reset the third lock (it will notify the long tx service and rollback datashard changes)
         lock3.Reset();

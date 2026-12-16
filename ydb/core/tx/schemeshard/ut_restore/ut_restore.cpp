@@ -4405,7 +4405,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             generated->set_name("generated");
             generated->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
             generated->mutable_generated_from_expression()->set_expression("key + 1ul");
-            generated->mutable_generated_from_expression()->set_mode(Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
         }
         scheme.add_primary_key("key");
         TString text;
@@ -4685,6 +4684,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_C(columns[2].GetDefaultFromLiteral().value().bytes_value() == literal, "Literal default was not preserved");
         const auto& generated = columns[3].GetDefaultFromExpression();
         UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "key + 1ul");
+        UNIT_ASSERT(!generated.GetStored());
+        UNIT_ASSERT(!generated.GetWritable());
         UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "key");
     }

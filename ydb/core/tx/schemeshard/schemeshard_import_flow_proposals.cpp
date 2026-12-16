@@ -448,7 +448,8 @@ static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
     }
 
     for (const auto& column : scheme.columns()) {
-        if (column.generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL) {
+        if (column.has_generated_from_expression()
+            && column.generated_from_expression().mode() != Ydb::Table::GeneratedExpression::MODE_STORED) {
             continue;
         }
         auto it = columnNameToIdx.find(column.name());

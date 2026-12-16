@@ -4,8 +4,6 @@
 #include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 
-#include <limits>
-
 namespace NKikimr::NKqp {
 
 struct TPeepholeCacheEntry {
@@ -26,7 +24,7 @@ class TKqpPeepholeCache final
 
 public:
     TKqpPeepholeCache(size_t maxBytes, const TKqpCounters::TPeepholeCacheCounters& counters)
-        : TBase(maxBytes ? maxBytes : std::numeric_limits<size_t>::max(), TDuration::Zero())
+        : TBase(maxBytes, TDuration::Zero())
         , MaxBytes(maxBytes)
         , Counters(counters)
     {}
@@ -48,7 +46,7 @@ public:
                 continue;
             }
             const size_t bytes = result->ByteSize();
-            if (MaxBytes && bytes > MaxBytes) {
+            if (bytes > MaxBytes) {
                 Counters.RejectedTooLarge->Inc();
                 continue;
             }

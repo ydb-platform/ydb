@@ -868,6 +868,7 @@ private:
         if (PeepholeCache) {
             PeepholeCache->Clear();
         }
+        // TODO(anely-d): Make this node-wide budget configurable through TableServiceConfig.
         constexpr size_t Budget = 64_MB;
         PeepholeCache = enabled ? std::make_shared<TKqpPeepholeCache>(Budget, Counters->PeepholeCache) : nullptr;
     }
@@ -1263,8 +1264,7 @@ private:
                     }
                 }
 
-                if (rule.Write == EWrite::Publish && !isStale
-                    && compileResult->UsedNewRbo && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
+                if (compileResult->AllowCache && !isStale && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
                     PeepholeCache->Publish(std::move(ev->Get()->CacheOutput.NewPeephole));
                 }
 
@@ -1597,14 +1597,13 @@ private:
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
         TOptimizerInput optimizerInput;
-        request.Attempt.EnablePreCboCache = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
+        const bool compilingQuery = request.CompileSettings.Action == ECompileActorAction::COMPILE;
+        request.Attempt.EnablePreCboCache = compilingQuery && QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
             && !request.Query.Settings().IsAnalyze && request.CanShareCompilation()
-            && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry)
-            && request.CompileSettings.Action == ECompileActorAction::COMPILE;
-        if (request.CanShareCompilation() && request.CompileSettings.Action == ECompileActorAction::COMPILE) {
-            request.Attempt.PeepholeLookup = PeepholeCache;
-            optimizerInput.PeepholeLookup = request.Attempt.PeepholeLookup;
-        }
+            && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry);
+        // A session with temporary tables can reuse fragments independent of those tables.
+        request.Attempt.PeepholeLookup = compilingQuery && !request.Attempt.HasExecutionSettingsOverride ? PeepholeCache : nullptr;
+        optimizerInput.PeepholeLookup = request.Attempt.PeepholeLookup;
         optimizerInput.EnablePreCboCache = request.Attempt.EnablePreCboCache;
         if (request.CanUseSourceGraph(ConfigGeneration, *QueryCache)) {
             optimizerInput.PreCboGraph = request.Attempt.SourceEntry->PreCboGraph;

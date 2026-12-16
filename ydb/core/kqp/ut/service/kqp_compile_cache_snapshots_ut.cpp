@@ -25,6 +25,11 @@ namespace {
 
 const TString Query = "SELECT id, name FROM `/Root/foo` WHERE name = '3_name';";
 
+struct TTestPeepholeFragment : TPeepholeResult {
+    // Two fragments exceed the service's 64 MiB budget.
+    ui64 ByteSize() const override { return 40ull << 20; }
+};
+
 TKikimrSettings MakeSettings(bool compileCacheV2, bool readCommitted, ui32 cacheSize,
     std::shared_ptr<IQueryReplayBackendFactory> replayFactory) {
     NKikimrConfig::TAppConfig appConfig;
@@ -62,8 +67,10 @@ struct TPreCboFixture {
         // held response released later would overtake them.
         ServiceActor = Runtime.GetLocalServiceId(MakeKqpCompileServiceID(Runtime.GetNodeId(0)));
         RboHook = [this](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
-            output.PreCboGraph = EchoInput ? input.PreCboGraph : Output;
-            output.ShouldInvalidateInputGraph = RejectInput && bool(input.PreCboGraph);
+            if (input.EnablePreCboCache) {
+                output.PreCboGraph = EchoInput ? input.PreCboGraph : Output;
+                output.ShouldInvalidateInputGraph = RejectInput && bool(input.PreCboGraph);
+            }
         };
         Observer = Runtime.AddObserver<TEvKqp::TEvCompileResponse>([this](TEvKqp::TEvCompileResponse::TPtr& ev) {
             if (ev->Recipient != ServiceActor) {
@@ -215,22 +222,20 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
             appData.UpdateRuntimeFlags(flags);
             f.Runtime.Send(f.ServiceActor, f.Edge, new TEvFeatureFlags::TEvChanged());
         };
-        auto sendOneOff = [&] {
-            f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id > 1;", /*prepare=*/false, /*keepInCache=*/false);
+        auto sendOneOff = [&](TKqpTempTablesState::TConstPtr tempTables = nullptr) {
+            f.Send("root@builtin", std::move(tempTables), "SELECT id FROM `/Root/foo` WHERE id > 1;", /*prepare=*/false, /*keepInCache=*/false);
         };
 
-        // Two fragments exceed the service's 64 MiB budget.
-        struct TFragment : TPeepholeResult {
-            ui64 ByteSize() const override { return 40ull << 20; }
-        };
         TString key = "first";
         TVector<bool> hits;
+        bool hasLookup = false;
         std::weak_ptr<const TPeepholeResult> lastFragment;
         f.RboHook = [&](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
+            hasLookup = bool(input.PeepholeLookup);
             auto fragment = input.PeepholeLookup ? input.PeepholeLookup->Find(key) : nullptr;
             hits.push_back(bool(fragment));
             if (!fragment) {
-                fragment = std::make_shared<TFragment>();
+                fragment = std::make_shared<TTestPeepholeFragment>();
                 output.NewPeephole.emplace(key, fragment);
             }
             lastFragment = fragment;
@@ -250,16 +255,28 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
         UNIT_ASSERT(lastFragment.expired());
         UNIT_ASSERT(!firstFragment.expired());
 
-        // The same SQL now returns a cacheable result, still with KeepInCache=false.
-        sendOneOff();
+        // A session with an unrelated temp table produces a fragment that another query can reuse.
+        sendOneOff(NTest::SomeTempTables());
         const auto producerUid = f.Receive(false)->Uid;
+        UNIT_ASSERT(hasLookup);
         const auto shared = lastFragment;
         UNIT_ASSERT(!shared.expired());
         UNIT_ASSERT(firstFragment.expired());
         f.Send("root@builtin", nullptr, "SELECT name FROM `/Root/foo` WHERE id > 1;");
         UNIT_ASSERT_VALUES_UNEQUAL(f.Receive(false)->Uid, producerUid);
-        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, false, true}));
+        sendOneOff(NTest::SomeTempTables());
+        f.Receive(false);
+        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, false, true, true}));
         UNIT_ASSERT_EQUAL(lastFragment.lock(), shared.lock());
+
+        // An EXECUTE settings override cannot read the shared fragment or replace it with its own.
+        auto guc = std::make_shared<TGUCSettings>();
+        guc->Set("search_path", "custom");
+        f.SendRecompile(firstPlan->Uid, "root@builtin", {}, false, guc);
+        UNIT_ASSERT(f.Receive(false)->Query->DecodeGUCSettings() == *guc);
+        UNIT_ASSERT(!hasLookup);
+        UNIT_ASSERT(lastFragment.expired());
+        UNIT_ASSERT(!shared.expired());
 
         // Hold one response across a flag restart. Other queries can finish while it is held.
         key = "pending";
@@ -527,6 +544,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
     Y_UNIT_TEST_TWIN(FailedSnapshotCompilationEvictsSource, LegacyFallback) {
         auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableFeatureFlags()->SetEnableKqpPeepholeCache(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(LegacyFallback);
         TPreCboFixture f(settings);
         TKqpCounters counters(f.Runtime.GetAppData().Counters);
@@ -547,6 +565,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 0);
         f.RboHook = [](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
             if (input.PreCboGraph) {
+                output.NewPeephole.emplace("failed-rbo", std::make_shared<TTestPeepholeFragment>());
                 output.ShouldInvalidateInputGraph = true;
                 ythrow yexception() << "test compilation failure with a rejected graph";
             }
@@ -554,6 +573,9 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         if (LegacyFallback) {
             f.SendByUid(uid);
             f.Hold();
+            const auto* response = f.Held->Get<TEvKqp::TEvCompileResponse>();
+            UNIT_ASSERT(!response->CompileResult->UsedNewRbo);
+            UNIT_ASSERT(response->CacheOutput.NewPeephole.empty());
             f.ReleaseUncacheable();
             f.Receive(false);
         } else {

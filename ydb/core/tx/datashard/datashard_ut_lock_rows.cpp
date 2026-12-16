@@ -2,6 +2,8 @@
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/tablet_flat/flat_page_iface.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
@@ -327,6 +329,79 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Try waiting for lock 2 result now
         lockRows.ExpectResult(req2);
+    }
+
+    Y_UNIT_TEST_TWIN(PrechargeColdLockKeys, UniqueIndex) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        auto [runtime, server, sender] = TestCreateServer(pm, settings);
+
+        // Put each row on its own page in one part, then discard the warm executor cache.
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        auto opts = TShardedTableOptions()
+            .Columns({{"uniq", "Int32", true, false}, {"pk", "Int32", true, false}})
+            .Policy(policy.Get())
+            .ExecutorCacheSize(1);
+        if (UniqueIndex) {
+            opts.Indexes({{"idx", {"uniq"}, {}, NKikimrSchemeOp::EIndexTypeGlobalUnique}});
+        }
+        CreateShardedTable(server, sender, "/Root", "table", opts);
+        constexpr ui32 rowCount = 128;
+        TStringBuilder query;
+        query << "UPSERT INTO `/Root/table` (uniq, pk) VALUES ";
+        for (ui32 i = 0; i < rowCount; ++i) {
+            query << (i ? ", " : "") << "(" << i << ", 10)";
+        }
+        UNIT_ASSERT_VALUES_EQUAL(KqpSimpleExec(runtime, query), "<empty>");
+        const TString path = UniqueIndex ? "/Root/table/idx/indexImplTable" : "/Root/table";
+        const auto tableId = ResolveTableId(server, sender, path);
+        const auto shard = GetTableShards(server, sender, path).at(0);
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId, false).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK);
+        RebootTablet(runtime, shard, sender);
+
+        TTestPipe pipe(runtime, shard);
+        TLockHandle lock(123, runtime.GetActorSystem(0));
+        TLockRowsHelper lockRows(runtime, pipe);
+        size_t maxDataPages = 0;
+        auto observer = runtime.AddObserver<NSharedCache::TEvRequest>([&](auto& ev) {
+            if (ev->Cookie != static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction)
+                    || ev->Get()->PageCollection->Label().TabletID() != shard) {
+                return;
+            }
+            size_t dataPages = 0;
+            for (const auto& page : ev->Get()->Pages) {
+                dataPages += page.Type == NTable::NPage::EPage::DataPage;
+            }
+            maxDataPages = Max(maxDataPages, dataPages);
+        });
+
+        // Request even keys before odd keys, with one missing key between them.
+        // A different PK suffix still matches a unique prefix.
+        TKeysBuilder keys(2);
+        const i32 suffix = UniqueIndex ? 20 : 10;
+        for (ui32 key = 0; key < rowCount; key += 2) {
+            std::move(keys).Add(key).Add(suffix);
+        }
+        std::move(keys).Add(rowCount).Add(suffix);
+        for (ui32 key = 1; key < rowCount; key += 2) {
+            std::move(keys).Add(key).Add(suffix);
+        }
+        auto request = lockRows.SendRequest(lock, tableId, std::move(keys).Build(), [](auto* req) {
+            req->Record.AddColumnIds(2);
+            req->Record.SetSkipAbsent(true);
+        });
+        auto result = lockRows.ExpectResult(request);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.LockedKeysSize(), rowCount);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.SkippedAbsentKeysSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetSkippedAbsentKeys(0), rowCount / 2);
+        for (ui32 i = 0; i < rowCount; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetLockedKeys(i), i < rowCount / 2 ? i : i + 1);
+        }
+        UNIT_ASSERT_C(maxDataPages > rowCount / 2, "Expected both halves of the batch in one read, got at most " << maxDataPages);
     }
 
     Y_UNIT_TEST(RequestCancelledOnSplit) {

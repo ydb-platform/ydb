@@ -634,6 +634,18 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                         Y_ENSURE(false, "unreachable");
             }
 
+            auto fillTypedKey = [&](TConstArrayRef<TCell> cells) {
+                typedKey.clear();
+                for (size_t i = 0; i < cells.size(); ++i) {
+                    if (cells[i].IsNull()) {
+                        typedKey.emplace_back();
+                    } else {
+                        auto typeId = tableInfo.Columns.at(columnIds[i]).PType.GetTypeId();
+                        typedKey.emplace_back(cells[i].Data(), cells[i].Size(), typeId);
+                    }
+                }
+            };
+
             bool advanced = false;
 
             while (processedKeys < matrix.GetRowCount()) {
@@ -665,6 +677,19 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                         return ETxLockRows::CommitAsync;
                     }
 
+                    // Precharge the remaining keys together before the executor restarts this transaction.
+                    TVector<TRawTypeValue> minKey;
+                    for (size_t i = processedKeys; i < matrix.GetRowCount(); ++i) {
+                        fillTypedKey(GetUniqueIndexKey(matrix.GetRow(i), uniqueColumnCount));
+                        if (typedKey.size() == columnIds.size()) {
+                            txc.DB.Precharge(localTid, typedKey, typedKey, {}, 0, Max<ui64>(), Max<ui64>());
+                        } else {
+                            // A unique prefix covers all PK suffixes, from NULL to +inf.
+                            minKey = typedKey;
+                            minKey.resize(columnIds.size());
+                            txc.DB.Precharge(localTid, minKey, typedKey, {}, 0, Max<ui64>(), Max<ui64>());
+                        }
+                    }
                     return ETxLockRows::Restart;
                 }
 
@@ -674,15 +699,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                 const bool modified = row.RowVersion > snapshot || observer->VolatileVersion > snapshot;
 
                 auto setLockMode = [&](NTable::ELockMode newLockMode, ui64 txId) {
-                    typedKey.clear();
-                    for (size_t i = 0; i < columnIds.size(); ++i) {
-                        if (key[i].IsNull()) {
-                            typedKey.emplace_back();
-                        } else {
-                            auto typeId = tableInfo.Columns.at(columnIds[i]).PType.GetTypeId();
-                            typedKey.emplace_back(key[i].Data(), key[i].Size(), typeId);
-                        }
-                    }
+                    fillTypedKey(key);
                     GetConflictsCache().GetTableCache(localTid).AddUncommittedWrite(key, txId, txc.DB);
                     txc.DB.LockRowTx(localTid, newLockMode, typedKey, txId);
                     SysLocksTable().SetWriteLock(tableId, uniqueKey);

@@ -1772,8 +1772,8 @@ Y_UNIT_TEST_SUITE(KqpRboOlapDistinctPushdownE2E) {
             }),
             10,
             "ORDER BY (full distinct set): row order must match with OLAP distinct pushdown on/off",
-            ECounterOnForce::MustGrow,
-            "DistinctLimit sync point expected with force",
+            ECounterOnForce::MustStay,
+            {},
             /*unordered=*/false);
     }
 

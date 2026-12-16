@@ -1274,6 +1274,7 @@ STFUNC(TBlobStorageController::StateWork) {
         hFunc(TEvTabletPipe::TEvServerConnected, Handle);
         hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
         fFunc(TEvPrivate::EvUpdateSelfHealCounters, EnqueueIncomingEvent);
+        fFunc(TEvPrivate::EvCheckTargetLocations, EnqueueIncomingEvent);
         fFunc(TEvPrivate::EvDropDonor, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerScrubQueryStartQuantum, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerScrubQuantumFinished, EnqueueIncomingEvent);
@@ -1444,6 +1445,7 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
         case TEvBlobStorage::EvRequestControllerInfo:                  return 10;
         case TEvBlobStorage::EvControllerSetBackupCredentials:
         case TEvBlobStorage::EvControllerQueryBridgeStorage:           return 10;
+        case TEvPrivate::EvCheckTargetLocations:
         case TEvPrivate::EvUpdateSelfHealCounters:                     return 10;
 
         case TEvBlobStorage::EvControllerUpdateDiskStatus: {

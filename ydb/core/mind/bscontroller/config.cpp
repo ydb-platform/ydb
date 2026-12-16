@@ -1434,6 +1434,16 @@ namespace NKikimr::NBsController {
             return alternatives;
         }
 
+        TStoragePool::TPDiskFilters TStoragePool::GetTargetLocationFilters() const {
+            const auto additional = GetAdditionalPDiskFilters();
+            for (const auto& list : additional.GetLists()) {
+                if (list.GetPurpose() == NKikimrBlobStorage::TPDiskFilterList::TargetLocations) {
+                    return ParseAlternatives(list);
+                }
+            }
+            return {};
+        }
+
         bool TStoragePool::UpdateAdditionalPDiskFilters(
                 const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilterList>& replacements,
                 const google::protobuf::RepeatedField<int>& resetPurposes) {

@@ -206,6 +206,7 @@ namespace NKikimr {
                 TString WhyUnusable;
                 TBridgePileId BridgePileId;
                 std::optional<TString> DiskScope;
+                bool CountDecommittedDiskInLayout = false;
             };
 
             struct TVSlotState {

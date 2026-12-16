@@ -8,12 +8,16 @@
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/debug_tools/operation_log.h>
 
+#include <functional>
+#include <set>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_SELFHEAL
 
 namespace NKikimr::NBsController {
-    enum class EGroupRepairOperation {
+    enum class EGroupRepairOperation : ui8 {
         SelfHeal = 0,
         GroupLayoutSanitizer,
+        TargetLocationMigration,
     };
 
     enum {
@@ -41,6 +45,7 @@ namespace NKikimr::NBsController {
         TActorId SelfHealId; // filled on bootstrap
         const TGroupId GroupId;
         const TEvControllerUpdateSelfHealInfo::TGroupContent Group;
+        const EGroupRepairOperation Operation;
         const std::optional<TVDiskID> VDiskToReplace;
         std::shared_ptr<TBlobStorageGroupInfo::TTopology> Topology;
         TBlobStorageGroupInfo::TGroupVDisks FailedGroupDisks;
@@ -57,13 +62,15 @@ namespace NKikimr::NBsController {
 
     public:
         TReassignerActor(TActorId controllerId, TGroupId groupId, TEvControllerUpdateSelfHealInfo::TGroupContent group,
-                std::optional<TVDiskID> vdiskToReplace, std::shared_ptr<TBlobStorageGroupInfo::TTopology> topology,
+                EGroupRepairOperation operation, std::optional<TVDiskID> vdiskToReplace,
+                std::shared_ptr<TBlobStorageGroupInfo::TTopology> topology,
                 bool isSelfHealReasonDecommit, bool ignoreDegradedGroupsChecks, bool donorMode, bool preferLessOccupiedRack,
                 bool withAttentionToReplication,
                 bool useSelfHealLocalPolicy, bool tryToRelocateBrokenDisksLocallyFirst)
             : ControllerId(controllerId)
             , GroupId(groupId)
             , Group(std::move(group))
+            , Operation(operation)
             , VDiskToReplace(vdiskToReplace)
             , Topology(std::move(topology))
             , FailedGroupDisks(Topology.get())
@@ -78,14 +85,19 @@ namespace NKikimr::NBsController {
 
         void Bootstrap(const TActorId& parent) {
             SelfHealId = parent;
-            Become(&TThis::StateFunc, TDuration::Seconds(60), new TEvents::TEvWakeup);
+            TDuration timeout = TDuration::Seconds(60);
+            if (Operation == EGroupRepairOperation::TargetLocationMigration) {
+                // Yield the reassigner to repairs before the next migration scan.
+                timeout = TDuration::Seconds(5);
+            }
+            Become(&TThis::StateFunc, timeout, new TEvents::TEvWakeup);
 
             YDB_LOG_DEBUG("Reassigner starting",
                 {"marker", "BSSH01"},
                 {"groupId", GroupId});
 
             for (const auto& [vdiskId, vdisk] : Group.VDisks) {
-                if (VDiskToReplace && vdiskId == *VDiskToReplace) {
+                if (Operation == EGroupRepairOperation::SelfHeal && vdiskId == *VDiskToReplace) {
                     FailedGroupDisks |= {Topology.get(), vdiskId};
                     continue; // skip disk we are going to replcate -- it will be wiped out anyway
                 }
@@ -171,11 +183,11 @@ namespace NKikimr::NBsController {
                 return Finish(false, 0, "Reassigner ProcessResult quorum checker failed"); // this change will render group unusable
             }
 
-            if (!VDiskToReplace && FailedGroupDisks) {
-                YDB_LOG_DEBUG("Cannot sanitize group with non-operational disks",
+            if (Operation != EGroupRepairOperation::SelfHeal && FailedGroupDisks) {
+                YDB_LOG_DEBUG("Cannot reconfigure group with non-operational disks",
                     {"marker", "BSSH10"},
                     {"groupId", GroupId});
-                return Finish(false, 0, "Cannot sanitize group with non-operational disks");
+                return Finish(false, 0, "Cannot reconfigure group with non-operational disks");
             }
 
             if (VDiskToReplace && TGroupID(VDiskToReplace->GroupID).ConfigurationType() == EGroupConfigurationType::Static) {
@@ -208,7 +220,8 @@ namespace NKikimr::NBsController {
             }
             request->SetAllowUnusableDisks(true);
             if (VDiskToReplace) {
-                ev->SelfHeal = true;
+                ev->SelfHeal = Operation == EGroupRepairOperation::SelfHeal;
+                ev->TargetLocationMigration = Operation == EGroupRepairOperation::TargetLocationMigration;
                 auto *cmd = request->AddCommand()->MutableReassignGroupDisk();
                 cmd->SetGroupId(VDiskToReplace->GroupID.GetRawId());
                 cmd->SetGroupGeneration(VDiskToReplace->GroupGeneration);
@@ -238,10 +251,10 @@ namespace NKikimr::NBsController {
             } else {
                 ui64 configTxSeqNo = record.GetResponse().GetConfigTxSeqNo();
                 Y_DEBUG_ABORT_UNLESS(configTxSeqNo != 0);
-                TString items = "none";
+                TStringBuilder items;
                 for (const auto& item : record.GetResponse().GetStatus(0).GetReassignedItem()) {
-                    items = TStringBuilder() << VDiskIDFromVDiskID(item.GetVDiskId()) << ": "
-                        << TVSlotId(item.GetFrom()) << " -> " << TVSlotId(item.GetTo());
+                    items << VDiskIDFromVDiskID(item.GetVDiskId()) << ": "
+                        << TVSlotId(item.GetFrom()) << " -> " << TVSlotId(item.GetTo()) << " ";
                 }
                 YDB_LOG_INFO("Reassigner succeeded",
                     {"marker", "BSSH09"},
@@ -262,8 +275,7 @@ namespace NKikimr::NBsController {
                 {"marker", "BSSH08"},
                 {"groupId", GroupId},
                 {"success", success});
-            auto operation = VDiskToReplace ? EGroupRepairOperation::SelfHeal : EGroupRepairOperation::GroupLayoutSanitizer;
-            Send(SelfHealId, new TEvReassignerDone(GroupId, success, operation, configTxSeqNo, errorReason));
+            Send(SelfHealId, new TEvReassignerDone(GroupId, success, Operation, configTxSeqNo, errorReason));
             PassAway();
         }
 
@@ -497,6 +509,16 @@ namespace NKikimr::NBsController {
                 }
             }
             CheckGroups();
+
+            // Repairs take priority. Discard busy or stale hints instead of building a second queue.
+            if (const std::optional<TVDiskID>& candidate = ev->Get()->TargetLocationCandidate;
+                    candidate && !ActiveReassignerActorId) {
+                const auto it = Groups.find(candidate->GroupID);
+                if (it != Groups.end() && it->second.Content.VDisks.contains(*candidate)
+                        && it->second.UpdateConfigTxSeqNo >= it->second.ResponseConfigTxSeqNo) {
+                    CreateReassignerActor(it->second, EGroupRepairOperation::TargetLocationMigration, candidate, false, false);
+                }
+            }
         }
 
         void CheckGroups() {
@@ -702,7 +724,7 @@ namespace NKikimr::NBsController {
                         ADD_RECORD_WITH_TIMESTAMP_TO_OPERATION_LOG(GroupLayoutSanitizerOperationLog,
                                 "Sanitizing succeeded GroupId# " << group.GroupId);
                     }
-                } else {
+                } else if (ev->Get()->Operation != EGroupRepairOperation::TargetLocationMigration) {
                     group.NextRetryTimestamp = now + group.RetryTimeout;
                     group.RetryTimeout = std::min(MaxRetryTimeout, group.RetryTimeout * 3 / 2);
                     if (ev->Get()->Operation == EGroupRepairOperation::GroupLayoutSanitizer) {
@@ -752,7 +774,7 @@ namespace NKikimr::NBsController {
                 auto it = Groups.find(groupId);
                 if (it != Groups.end()) {
                     TGroupRecord& group = it->second;
-                    CreateReassignerActor(group, std::nullopt, false, false);
+                    CreateReassignerActor(group, EGroupRepairOperation::GroupLayoutSanitizer, std::nullopt, false, false);
                 }
             }
         }
@@ -778,7 +800,8 @@ namespace NKikimr::NBsController {
                 if (auto it = UnreassignableGroups.find(groupId); it != UnreassignableGroups.end()) {
                     UnreassignableGroups.erase(it);
                 }
-                CreateReassignerActor(group, vdiskId, isSelfHealReasonDecommit, ignoreDegradedGroupsChecks);
+                CreateReassignerActor(group, EGroupRepairOperation::SelfHeal, vdiskId, isSelfHealReasonDecommit,
+                    ignoreDegradedGroupsChecks);
                 return true;
             } else {
                 // unable to reassign VDisk
@@ -817,12 +840,12 @@ namespace NKikimr::NBsController {
         }
 
 
-        void CreateReassignerActor(TGroupRecord& group, std::optional<TVDiskID> vdiskId, bool isSelfHealReasonDecommit,
-                bool ignoreDegradedGroupsChecks) {
+        void CreateReassignerActor(TGroupRecord& group, EGroupRepairOperation operation, std::optional<TVDiskID> vdiskId,
+                bool isSelfHealReasonDecommit, bool ignoreDegradedGroupsChecks) {
             group.ReassignStatus = EReassignStatus::Active;
             Y_ABORT_UNLESS(!ActiveReassignerActorId);
             ActiveReassignerActorId = Register(new TReassignerActor(ControllerId, group.GroupId, group.Content,
-                    vdiskId, group.Topology, isSelfHealReasonDecommit, ignoreDegradedGroupsChecks, DonorMode,
+                    operation, vdiskId, group.Topology, isSelfHealReasonDecommit, ignoreDegradedGroupsChecks, DonorMode,
                     SelfHealSettings.PreferLessOccupiedRack, SelfHealSettings.WithAttentionToReplication,
                     UseSelfHealLocalPolicy, TryToRelocateBrokenDisksLocallyFirst));
         }
@@ -1334,6 +1357,104 @@ namespace NKikimr::NBsController {
         }
 
         ScheduleVSlotReadyUpdate();
+    }
+
+    std::vector<const TBlobStorageController::TVSlotInfo*> TBlobStorageController::SelectTargetLocationMoves(
+            const TGroupInfo& group, const TStoragePoolInfo::TPDiskFilters& targets) const {
+        if (targets.empty() || !IsDynamicGroup(group.ID) || group.DDisk || group.Down || !group.IsPhysicalGroup()
+                || group.VDisksInGroup.empty() || group.GetMirror3dcConfiguration() != TMirror3dcGroupConfiguration{}) {
+            return {};
+        }
+
+        // Keep the other mirror-3-dc realms intact until the replacements have replicated.
+        const bool mirror3dc = group.ErasureSpecies == TBlobStorageGroupType::ErasureMirror3dc;
+        std::set<ui32> evacuatingRealms;
+        std::vector<const TVSlotInfo*> moves;
+        for (const TVSlotInfo* slot : group.VDisksInGroup) {
+            const TPDiskInfo& disk = *slot->PDisk;
+            if (mirror3dc && disk.DecommitStatus == NKikimrBlobStorage::DECOMMIT_IMMINENT) {
+                evacuatingRealms.insert(slot->RingIdx);
+            }
+            if (!slot->IsReady || slot->Mood != TMood::Normal || !slot->Donors.empty()
+                    || !disk.Operational || disk.Mood != TPDiskMood::Normal || disk.Status != NKikimrBlobStorage::ACTIVE) {
+                return {};
+            }
+            const TNodeLocation* location = HostRecords->FindLocation(slot->VSlotId.NodeId);
+            if (!location) {
+                return {};
+            }
+            const bool matches = std::ranges::any_of(targets, [&](const TStoragePoolInfo::TPDiskFilter& filter) {
+                return filter.MatchPDisk(disk, *location);
+            });
+            if (!matches) {
+                moves.push_back(slot);
+            }
+        }
+        if (mirror3dc && !moves.empty()) {
+            // Prefer a realm that also needs evacuation. Local self-heal can be blocked
+            // indefinitely in a compliant realm, so it must not veto other moves.
+            ui32 realm = moves.front()->RingIdx;
+            const auto preferred = std::ranges::find_if(moves, [&](const TVSlotInfo* slot) {
+                return evacuatingRealms.contains(slot->RingIdx);
+            });
+            if (preferred != moves.end()) {
+                realm = (*preferred)->RingIdx;
+            }
+            std::erase_if(moves, [realm](const TVSlotInfo* slot) {
+                return slot->RingIdx != realm;
+            });
+        }
+        if (moves.size() > 1) {
+            // The mapper requires DECOMMIT_NONE for an entire evacuation batch.
+            // Leave ordinary moves for DECOMMIT_REJECTED spares on a later scan.
+            // If the realm cannot move in parts, the fitter retries it as a whole.
+            const auto evacuating = [](const TVSlotInfo* slot) {
+                return slot->PDisk->DecommitStatus == NKikimrBlobStorage::DECOMMIT_IMMINENT;
+            };
+            if (std::ranges::any_of(moves, evacuating)) {
+                std::erase_if(moves, std::not_fn(evacuating));
+            }
+            if (!mirror3dc) {
+                moves.resize(1);
+            }
+        }
+        return moves;
+    }
+
+    void TBlobStorageController::CheckTargetLocations() {
+        Schedule(TDuration::Seconds(10), new TEvPrivate::TEvCheckTargetLocations);
+        // Keep only a key across activations. Pool changes can replace the whole index.
+        // Advance before probing so an unplaceable group cannot monopolize retries.
+        constexpr size_t scanLimit = 128;
+        auto it = StoragePoolGroups.begin();
+        if (TargetLocationCursor) {
+            it = StoragePoolGroups.upper_bound(*TargetLocationCursor);
+        }
+        std::optional<TBoxStoragePoolId> currentPool;
+        TStoragePoolInfo::TPDiskFilters targets;
+        for (size_t scanned = 0; scanned < scanLimit && it != StoragePoolGroups.end(); ++scanned) {
+            const auto& [poolId, groupId] = *it++;
+            TargetLocationCursor.emplace(poolId, groupId);
+            if (currentPool != poolId) {
+                currentPool = poolId;
+                targets = StoragePools.at(poolId).GetTargetLocationFilters();
+                // Both an absent policy and an explicitly empty list preclude a move.
+                if (targets.empty()) {
+                    it = StoragePoolGroups.upper_bound({poolId, TGroupId::FromValue(Max<ui32>())});
+                    continue;
+                }
+            }
+            const std::vector<const TVSlotInfo*> moves = SelectTargetLocationMoves(*FindGroup(groupId), targets);
+            if (!moves.empty()) {
+                auto update = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                update->TargetLocationCandidate = moves.front()->GetVDiskId();
+                Send(SelfHealId, update.release());
+                break;
+            }
+        }
+        if (it == StoragePoolGroups.end()) {
+            TargetLocationCursor.reset();
+        }
     }
 
     void TBlobStorageController::UpdateSelfHealCounters() {

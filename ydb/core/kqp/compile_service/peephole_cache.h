@@ -1,9 +1,8 @@
 #pragma once
 
-#include "kqp_cache.h"
-#include "types.h"
-
-#include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <ydb/core/kqp/common/compile_cache/kqp_cache.h>
+#include <ydb/core/kqp/common/compile_cache/types.h>
+#include <ydb/core/kqp/counters/kqp_counters.h>
 
 #include <limits>
 
@@ -26,22 +25,17 @@ class TKqpPeepholeCache final
     friend TBase;
 
 public:
-    TKqpPeepholeCache(size_t maxBytes, const ::NMonitoring::TDynamicCounterPtr& counters)
+    TKqpPeepholeCache(size_t maxBytes, const TKqpCounters::TPeepholeCacheCounters& counters)
         : TBase(maxBytes ? maxBytes : std::numeric_limits<size_t>::max(), TDuration::Zero())
         , MaxBytes(maxBytes)
-        , Hits(counters->GetCounter("Hits", true))
-        , Misses(counters->GetCounter("Misses", true))
-        , Bytes(counters->GetCounter("Bytes"))
-        , Entries(counters->GetCounter("Entries"))
-        , Evictions(counters->GetCounter("Evictions", true))
-        , RejectedTooLarge(counters->GetCounter("RejectedTooLarge", true))
+        , Counters(counters)
     {}
 
     using TBase::Clear;
 
     TPeepholeResultPtr Find(const TPeepholeKey& key) override {
         auto result = TBase::Find(key, true).Result;
-        (result ? Hits : Misses)->Inc();
+        (result ? Counters.Hits : Counters.Misses)->Inc();
         return result;
     }
 
@@ -55,14 +49,16 @@ public:
             }
             const size_t bytes = result->ByteSize();
             if (MaxBytes && bytes > MaxBytes) {
-                RejectedTooLarge->Inc();
+                Counters.RejectedTooLarge->Inc();
                 continue;
             }
-            Evictions->Add(Insert(key, {std::move(result), bytes}));
+            // TODO(anely-d): Measure whether one-off fragments evict frequently reused ones
+            // before introducing a probationary LRU segment.
+            Counters.Evictions->Add(Insert(key, {std::move(result), bytes}));
         }
         // Only the compile service publishes or clears; optimizer lookups only change LRU order.
-        *Bytes = TotalWeight();
-        *Entries = Size();
+        *Counters.Bytes = TotalWeight();
+        *Counters.Entries = Size();
     }
 
 private:
@@ -70,18 +66,12 @@ private:
     static TInstant Now() { return TInstant::Zero(); }
     void OnDropped(const TEvicted&) {}
     void OnCleared() {
-        *Bytes = 0;
-        *Entries = 0;
+        *Counters.Bytes = 0;
+        *Counters.Entries = 0;
     }
 
     const size_t MaxBytes;
-    using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
-    const TCounterPtr Hits;
-    const TCounterPtr Misses;
-    const TCounterPtr Bytes;
-    const TCounterPtr Entries;
-    const TCounterPtr Evictions;
-    const TCounterPtr RejectedTooLarge;
+    const TKqpCounters::TPeepholeCacheCounters Counters;
 };
 
 } // namespace NKikimr::NKqp

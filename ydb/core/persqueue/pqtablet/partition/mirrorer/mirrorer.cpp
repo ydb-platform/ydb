@@ -533,6 +533,9 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
     THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
     request->Record.SetPartitionId(Partition);
     request->Record.SetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    if (const auto& boundary = EndPartitionSessionEvent->GetSplitBoundary()) {
+        request->Record.SetSplitBoundary(TString{*boundary});
+    }
     auto* relation = request->Record.MutableParticipatingPartitions();
     for (const auto& p : EndPartitionSessionEvent->GetChildPartitionIds()) {
         relation->AddChildPartitionIds(p);

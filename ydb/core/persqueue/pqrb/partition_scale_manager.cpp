@@ -334,16 +334,6 @@ TPartitionScaleManager::TBuildSplitScaleRequestResult TPartitionScaleManager::Bu
         }
     }
     if (node->DirectChildren.empty()) {
-        auto from = node->From;
-        auto to = node->To;
-        auto mid = splitParameters.SplitBoundary.GetOrElse(MiddleOf(from, to));
-        if (mid.empty()) {
-            YDB_LOG_ERROR("Wrong partition key range. Can't get mid",
-                {"logPrefix", LogPrefix()},
-                {"partition", partitionId});
-            return {.Split = Nothing(), .Remove = true};
-        }
-
         if (splitParameters.PartitionScaleParticipants.Defined() && splitParameters.PartitionScaleParticipants->AdjacentPartitionIdsSize() != 0) {
             YDB_LOG_ERROR("Split request cannot have adjacent partitions",
                 {"logPrefix", LogPrefix()},
@@ -351,16 +341,9 @@ TPartitionScaleManager::TBuildSplitScaleRequestResult TPartitionScaleManager::Bu
             return {.Split = Nothing(), .Remove = true};
         }
 
-        YDB_LOG_DEBUG("Partition split ranges",
-            {"logPrefix", LogPrefix()},
-            {"fromHex", ToHex(from)},
-            {"toHex", ToHex(to)},
-            {"midHex", ToHex(mid)},
-            {"partition", partitionId});
-
         TPartitionSplit split;
         split.set_partition(partitionId);
-        split.set_splitboundary(mid);
+        size_t existingChildren = 0;
         if (splitParameters.PartitionScaleParticipants.Defined()) {
             for (const auto& childPartitionId : splitParameters.PartitionScaleParticipants->GetChildPartitionIds()) {
                 split.add_childpartitionids(childPartitionId);
@@ -370,9 +353,29 @@ TPartitionScaleManager::TBuildSplitScaleRequestResult TPartitionScaleManager::Bu
                         {"childPartition", childPartitionId},
                         {"partition", partitionId});
                     split.set_createrootlevelsibling(true);
+                    ++existingChildren;
                 }
             }
         }
+
+        // With partial overlap SchemeShard creates a new root, but still validates
+        // the split boundary against the local parent, whose range may differ.
+        const bool createSibling = existingChildren > 0 && existingChildren < split.ChildPartitionIdsSize();
+        const auto mid = splitParameters.SplitBoundary && !createSibling
+            ? *splitParameters.SplitBoundary : MiddleOf(node->From, node->To);
+        if (mid.empty()) {
+            YDB_LOG_ERROR("Wrong partition key range. Can't get mid",
+                {"logPrefix", LogPrefix()},
+                {"partition", partitionId});
+            return {.Split = Nothing(), .Remove = true};
+        }
+        YDB_LOG_DEBUG("Partition split ranges",
+            {"logPrefix", LogPrefix()},
+            {"fromHex", ToHex(node->From)},
+            {"toHex", ToHex(node->To)},
+            {"midHex", ToHex(mid)},
+            {"partition", partitionId});
+        split.set_splitboundary(mid);
         return {.Split = std::move(split), .Remove = false};
     } else {
         if (splitParameters.PartitionScaleParticipants.Defined()) {

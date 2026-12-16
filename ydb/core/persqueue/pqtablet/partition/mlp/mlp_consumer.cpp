@@ -830,6 +830,8 @@ void TConsumerActor::ProcessEventQueue() {
     UpdateExternalLockedMessageGroupsIdRequestsQueue.clear();
 
     Storage->ProccessDeadlines();
+    // remove messages expired by retention so that a FIFO group whose first live message is delayed is not readable
+    Storage->Compact();
     YDB_LOG_TRACE("Dump NPQLOGPREFIX, afterDeadlinesDump",
         {"logPrefix", NPQ_LOG_PREFIX},
         {"afterDeadlinesDump", Storage->DebugString()});
@@ -850,7 +852,7 @@ void TConsumerActor::ProcessEventQueue() {
             skipMessageGroups.insert(static_cast<ui32>(Hash(skipMessageGroup)) & 0x7FFFFFFF);
         }
 
-        auto messages = Storage->Read(
+        auto read = Storage->Read(
             now,
             visibilityDeadline,
             position,
@@ -858,6 +860,11 @@ void TConsumerActor::ProcessEventQueue() {
             ev->Get()->GetMaxNumberOfMessages(),
             ev->Get()->GetReceiveAttemptId()
         );
+        if (read.Rejected) {
+            Send(ev->Sender, new TEvPQ::TEvMLPErrorResponse(PartitionId, Ydb::StatusIds::BAD_REQUEST, "Receive attempt names a message behind the head of its ordered group"), 0, ev->Cookie);
+            continue;
+        }
+        auto messages = std::move(read.Messages);
 
         const TDuration waitDuration = now - request.WaitForMessagesStartedAt;
         if (messages.empty() && ev->Get()->GetWaitDeadline() <= now) {
@@ -887,8 +894,6 @@ void TConsumerActor::ProcessEventQueue() {
 void TConsumerActor::Persist() {
     YDB_LOG_DEBUG("Persist",
         {"logPrefix", NPQ_LOG_PREFIX});
-
-    Storage->Compact();
 
     auto batch = Storage->ExtractBatch();
     if (batch.Empty()) {

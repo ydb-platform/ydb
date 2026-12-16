@@ -44,6 +44,7 @@ namespace NSchemeShardUT_Private {
         OPTION(bool, EnableFulltextIndexRowId, true);
         OPTION(std::optional<bool>, EnableCompactFulltextIndex, std::nullopt);
         OPTION(std::optional<bool>, EnableFulltextIndexTtl, std::nullopt);
+        OPTION(bool, EnableVectorIndexTtl, false);
         OPTION(bool, EnableSuperLemmer, false);
         OPTION(std::optional<bool>, EnablePersistentQueryStats, std::nullopt);
         OPTION(std::optional<bool>, EnablePersistentPartitionStats, std::nullopt);

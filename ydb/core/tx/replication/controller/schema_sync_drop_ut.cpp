@@ -527,11 +527,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         SetObjectColumn(env, "/Root/src/t", "RemovalRetryDelay", TDuration::Minutes(10).MicroSeconds());
         env.RebootController();
         FailDstDrop(env, rid, tid);
+        env.HoldAllocateTxId(false);
         env.Exec(env.Source, CreateT);
 
         env.WaitRound();
         env.WaitRound();
-        // The real drop may have won the race; the target, and so the path, is kept either way.
         UNIT_ASSERT_VALUES_EQUAL(TargetDstState(env, rid, tid), static_cast<ui32>(TReplication::EDstState::Error));
 
         // The backoff over, a round retries the drop.

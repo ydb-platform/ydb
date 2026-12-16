@@ -4,6 +4,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/console_tenants_manager.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -304,6 +305,18 @@ using TOperation = Ydb::Operations::Operation;
 using TOperationParams = Ydb::Operations::OperationParams;
 namespace TEvConsole = NConsole::TEvConsole;
 
+auto StartAlterRpc(TTestActorRuntime& runtime, Ydb::Cms::AlterDatabaseRequest request, const TString& token = {}) {
+    request.set_path(Database);
+    auto promise = NThreading::NewPromise<TAlterRpc::TResponse>();
+    using TCb = NRpcService::TPromiseWrapper<TAlterRpc::TResponse>;
+    // DoLocalRpc forces SYNC; preserve the mode that the client sent.
+    auto* context = new NRpcService::TLocalRpcCtx<TAlterRpc, TCb>(
+        std::move(request), TCb(promise), "", token, Nothing(), false);
+    runtime.GetActorSystem(0)->Register(TAlterRpc::CreateRpcActor(context),
+        TMailboxType::HTSwap, runtime.GetAppData(0).UserPoolId);
+    return promise.GetFuture();
+}
+
 TTenantTestConfig CmsRpcTestConfig() {
     auto config = DefaultTenantTestConfig;
     config.CreateConsole = true;
@@ -314,18 +327,6 @@ TTenantTestConfig CmsRpcTestConfig() {
 // the test at the Console boundary. No database or subordinate tablet is needed.
 struct TCmsRpcEnv {
     TTenantTestRuntime Runtime{CmsRpcTestConfig()};
-
-    auto StartAlter(Ydb::Cms::AlterDatabaseRequest request, const TString& token = {}) {
-        request.set_path(Database);
-        auto promise = NThreading::NewPromise<TAlterRpc::TResponse>();
-        using TCb = NRpcService::TPromiseWrapper<TAlterRpc::TResponse>;
-        // DoLocalRpc forces SYNC; preserve the mode that the client sent.
-        auto* context = new NRpcService::TLocalRpcCtx<TAlterRpc, TCb>(
-            std::move(request), TCb(promise), "", token, Nothing(), false);
-        Runtime.GetActorSystem(0)->Register(TAlterRpc::CreateRpcActor(context),
-            TMailboxType::HTSwap, Runtime.GetAppData(0).UserPoolId);
-        return promise.GetFuture();
-    }
 
     auto StartGet(const TString& id, const TString& token) {
         Ydb::Operations::GetOperationRequest request;
@@ -343,13 +344,14 @@ struct TCmsRpcEnv {
     }
 };
 
-TString MakeCmsOperationId() {
-    NOperationId::TOperationId id;
-    id.SetKind(NOperationId::TOperationId::CMS_REQUEST);
-    id.AddOptionalValue("cmstid", ToString(MakeConsoleID()));
-    id.AddOptionalValue("tenant", Database);
-    id.AddOptionalValue("txid", "1");
-    return id.ToString();
+Ydb::TOperationId MakeCmsOperationId() {
+    Ydb::TOperationId id;
+    id.SetKind(Ydb::TOperationId::CMS_REQUEST);
+    NOperationId::AddOptionalValue(id, "tenant", Database);
+    NOperationId::AddOptionalValue(id, "cmstid", ToString(MakeConsoleID()));
+    NOperationId::AddOptionalValue(id, "txid", "1");
+    NOperationId::AddOptionalValue(id, "action", ToString(ui32(NConsole::TTenantsManager::TTenant::SET_DATA_READ_ONLY)));
+    return id;
 }
 
 } // anonymous namespace
@@ -365,7 +367,7 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
             Ydb::Cms::AlterDatabaseRequest request;
             request.set_data_read_only(readOnly);
             request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
-            auto future = env.StartAlter(std::move(request));
+            auto future = StartAlterRpc(env.Runtime, std::move(request));
             env.Runtime.WaitFor("read-only request to Console", [&] { return !requests.empty(); }, TDuration::Seconds(30));
             const auto& forwarded = requests.front()->Get()->Record.GetRequest();
             UNIT_ASSERT(forwarded.has_data_read_only());
@@ -381,10 +383,10 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
             Ydb::Cms::AlterDatabaseRequest request;
             request.set_data_read_only(false);
             request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
-            auto future = env.StartAlter(std::move(request));
+            auto future = StartAlterRpc(env.Runtime, std::move(request));
             env.Runtime.WaitFor("thaw request to supported Console", [&] { return !requests.empty(); }, TDuration::Seconds(30));
             auto supported = legacy;
-            supported.set_id(MakeCmsOperationId());
+            supported.set_id(NOperationId::ProtoToString(MakeCmsOperationId()));
             env.Reply<TEvConsole::TEvAlterTenantResponse>(requests.front(), supported);
             requests.pop_front();
             const auto result = env.Runtime.WaitFuture(future, TDuration::Seconds(30)).operation();
@@ -396,7 +398,7 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         Ydb::Cms::AlterDatabaseRequest request;
         (*request.mutable_alter_attributes())["legacy"] = "value";
         request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
-        auto future = env.StartAlter(std::move(request));
+        auto future = StartAlterRpc(env.Runtime, std::move(request));
         env.Runtime.WaitFor("ordinary Alter request to Console", [&] { return !requests.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT(!requests.front()->Get()->Record.GetRequest().has_data_read_only());
         env.Reply<TEvConsole::TEvAlterTenantResponse>(requests.front(), legacy);
@@ -410,7 +412,12 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         TCmsRpcEnv env;
         TBlockEvents<TEvConsole::TEvAlterTenantRequest> alterations(env.Runtime);
         TBlockEvents<TEvConsole::TEvGetOperationRequest> polling(env.Runtime);
-        const TString id = MakeCmsOperationId();
+        auto operationId = MakeCmsOperationId();
+        const TString consoleId = NOperationId::ProtoToString(operationId);
+        // Poll the same operation with a different query parameter order.
+        operationId.mutable_data()->SwapElements(0, 1);
+        const TString requestedId = NOperationId::ProtoToString(operationId);
+        UNIT_ASSERT(requestedId != consoleId);
         const TString token = NACLib::TUserToken("read-only-admin", {}).SerializeAsString();
         const TString idempotencyKey = "freeze-request";
         const ui64 generation = 17;
@@ -420,7 +427,7 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         request.set_idempotency_key(idempotencyKey);
         request.set_generation(generation);
         request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
-        auto started = env.StartAlter(std::move(request), token);
+        auto started = StartAlterRpc(env.Runtime, std::move(request), token);
         env.Runtime.WaitFor("async Alter request to Console", [&] { return !alterations.empty(); }, TDuration::Seconds(30));
         const auto& alter = alterations.front()->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL(alter.GetUserToken(), token);
@@ -430,36 +437,36 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         const auto& params = forwardedAlter.operation_params();
         UNIT_ASSERT_C(params.operation_mode() == TOperationParams::ASYNC, params.ShortDebugString());
         TOperation pending;
-        pending.set_id(id);
+        pending.set_id(consoleId);
         pending.set_ready(false);
         env.Reply<TEvConsole::TEvAlterTenantResponse>(alterations.front(), pending);
         const auto first = env.Runtime.WaitFuture(started, TDuration::Seconds(30)).operation();
         UNIT_ASSERT(!first.ready());
-        UNIT_ASSERT_VALUES_EQUAL(first.id(), id);
+        UNIT_ASSERT_VALUES_EQUAL(first.id(), consoleId);
 
         Ydb::Cms::DatabaseReadOnlyMetadata metadata;
         metadata.set_details("DRAIN_CDC: waiting for delivery");
         pending.mutable_metadata()->PackFrom(metadata);
         TOperation completed;
-        completed.set_id(id);
+        completed.set_id(consoleId);
         completed.set_ready(true);
         completed.set_status(Ydb::StatusIds::SUCCESS);
         TOperation denied;
-        denied.set_id(id);
+        denied.set_id(requestedId);
         denied.set_ready(true);
         denied.set_status(Ydb::StatusIds::UNAUTHORIZED);
         const TString userToken = NACLib::TUserToken("read-only-user", {}).SerializeAsString();
         for (const auto* expected : {&pending, &completed, &denied}) {
             const auto& credentials = expected == &denied ? userToken : token;
-            auto future = env.StartGet(id, credentials);
+            auto future = env.StartGet(requestedId, credentials);
             env.Runtime.WaitFor("GetOperation request to Console", [&] { return !polling.empty(); }, TDuration::Seconds(30));
             const auto& forwarded = polling.front()->Get()->Record;
-            UNIT_ASSERT_VALUES_EQUAL(forwarded.GetRequest().id(), id);
+            UNIT_ASSERT_VALUES_EQUAL(forwarded.GetRequest().id(), requestedId);
             UNIT_ASSERT_VALUES_EQUAL(forwarded.GetUserToken(), credentials);
             env.Reply<TEvConsole::TEvGetOperationResponse>(polling.front(), *expected);
             polling.pop_front();
             const auto actual = env.Runtime.WaitFuture(future, TDuration::Seconds(30)).operation();
-            UNIT_ASSERT_VALUES_EQUAL(actual.id(), id);
+            UNIT_ASSERT_VALUES_EQUAL(actual.id(), requestedId);
             UNIT_ASSERT_VALUES_EQUAL(actual.ready(), expected->ready());
             UNIT_ASSERT_VALUES_EQUAL(actual.status(), expected->status());
             UNIT_ASSERT_VALUES_EQUAL(actual.has_metadata(), expected->has_metadata());
@@ -475,13 +482,13 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         TCmsRpcEnv env;
         TBlockEvents<TEvConsole::TEvAlterTenantRequest> alterations(env.Runtime);
         TBlockEvents<TEvConsole::TEvNotifyOperationCompletionRequest> subscriptions(env.Runtime);
-        const TString id = MakeCmsOperationId();
+        const TString id = NOperationId::ProtoToString(MakeCmsOperationId());
         const TString token = NACLib::TUserToken("read-only-admin", {}).SerializeAsString();
         for (const auto status : {Ydb::StatusIds::SUCCESS, Ydb::StatusIds::CANCELLED}) {
             Ydb::Cms::AlterDatabaseRequest request;
             request.set_data_read_only(true);
             request.mutable_operation_params()->set_operation_mode(TOperationParams::SYNC);
-            auto future = env.StartAlter(std::move(request), token);
+            auto future = StartAlterRpc(env.Runtime, std::move(request), token);
             env.Runtime.WaitFor("sync Alter request to Console", [&] { return !alterations.empty(); }, TDuration::Seconds(30));
             TOperation pending;
             pending.set_id(id);
@@ -560,6 +567,64 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         env.ExpectChange(reader, 2, 20);
         env.Kikimr.RunCall([&] { return reader->Close(TDuration::Seconds(5)); });
         UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(ThawCancelsPendingFreezeBeforeRestoringWrites) {
+        TEnv env;
+        env.CreateTable(true);
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
+        env.WriteWithBlockedCdc(delivery, TDuration::Seconds(30));
+
+        const TString freezeKey = "cancelled-freeze";
+        const auto freeze = env.SetDataReadOnly(true, TOperationParams::ASYNC, freezeKey);
+        UNIT_ASSERT(!freeze.id().empty());
+        env.WaitProgress(freeze.id(), "DRAIN_CDC");
+
+        bool freezeSubscribed = false;
+        TString thawId;
+        auto subscriptions = env.Runtime.AddObserver<TEvConsole::TEvNotifyOperationCompletionRequest>([&](auto& ev) {
+            const auto& id = ev->Get()->Record.GetRequest().id();
+            if (id == freeze.id()) {
+                freezeSubscribed = true;
+            } else {
+                thawId = id;
+            }
+        });
+        auto startSync = [&](bool readOnly, const TString& key) {
+            Ydb::Cms::AlterDatabaseRequest request;
+            request.set_data_read_only(readOnly);
+            request.set_idempotency_key(key);
+            request.mutable_operation_params()->set_operation_mode(TOperationParams::SYNC);
+            return StartAlterRpc(env.Runtime, std::move(request));
+        };
+        auto freezeWaiter = startSync(true, freezeKey);
+        env.Runtime.WaitFor("freeze completion subscription", [&] { return freezeSubscribed; }, TDuration::Seconds(30));
+        UNIT_ASSERT(!freezeWaiter.IsReady());
+
+        TBlockEvents<TEvDataShard::TEvDatabaseFreeze> open(env.Runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
+        });
+        auto thawWaiter = startSync(false, "superseding-thaw");
+        env.Runtime.WaitFor("thaw subscribed and waiting for DataShard", [&] {
+            return !thawId.empty() && !open.empty();
+        }, TDuration::Seconds(30));
+        const auto cancelled = env.Runtime.WaitFuture(freezeWaiter, TDuration::Seconds(30)).operation();
+        UNIT_ASSERT(cancelled.ready());
+        UNIT_ASSERT_VALUES_EQUAL(cancelled.id(), freeze.id());
+        UNIT_ASSERT_VALUES_EQUAL_C(cancelled.status(), Ydb::StatusIds::CANCELLED, cancelled.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(!thawWaiter.IsReady());
+        UNIT_ASSERT(!env.Get(thawId).ready());
+
+        open.Stop().Unblock();
+        const auto thawed = env.Runtime.WaitFuture(thawWaiter, TDuration::Seconds(30)).operation();
+        UNIT_ASSERT(thawed.ready());
+        UNIT_ASSERT_VALUES_EQUAL(thawed.id(), thawId);
+        UNIT_ASSERT_VALUES_EQUAL_C(thawed.status(), Ydb::StatusIds::SUCCESS, thawed.DebugString());
+        delivery.Stop().Unblock();
+        const auto write = env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);");
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
     }
 
     Y_UNIT_TEST(SyncTimeoutDoesNotCancelDurableOperation) {

@@ -1600,21 +1600,41 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 1u);
         }
 
-        Y_UNIT_TEST(EmergencyLevel0KeepsLastDoNotKeep) {
-            TLevel0Hull f;
-            TIngress keep, doNotKeep;
-            keep.SetKeep(TIngress::IngressMode(f.GType), CollectModeKeep);
-            doNotKeep.SetKeep(TIngress::IngressMode(f.GType), CollectModeDoNotKeep);
-            doNotKeep.Merge(keep);
-            f.PutLevel(f.Hull.LastLevelIdx(), {{1, 1, 0, false, 0, keep}, {2, 1, 0, false}}, 20);
-            const auto ingress = TBarrierIngress::CreateFromRaw(
-                f.Hull.Ctx.GetHullCtx()->IngressCache->BarrierIngressValueMask);
-            f.Hull.Ds->Barriers->PutToFresh(++f.Lsn, TKeyBarrier(1, 0, 1, 1, false), TMemRecBarrier(1, 1, ingress));
+        // A flag-only GC retry crosses a Fresh flush. Either copy can go while the
+        // other survives, but the last DoNotKeep must mask the external Keep.
+        struct TDuplicateDoNotKeep : TLevel0Hull {
+            TRecord Marker{1, 1, 0, false, 0};
 
-            // A flag-only GC retry crosses a Fresh flush. Each copy can go while the other
-            // survives, but merging both must keep one marker against the external Keep.
-            const auto a = f.PutL0({{1, 1, 0, false, 0, doNotKeep}}, 10);
-            const auto b = f.PutL0({{1, 1, 0, false, 0, doNotKeep}}, 11);
+            TDuplicateDoNotKeep() {
+                TIngress keep;
+                keep.SetKeep(TIngress::IngressMode(GType), CollectModeKeep);
+                Marker.Ingress.SetKeep(TIngress::IngressMode(GType), CollectModeDoNotKeep);
+                Marker.Ingress.Merge(keep);
+                PutLevel(Hull.LastLevelIdx(), {{1, 1, 0, false, 0, keep}, {2, 1, 0, false}}, 20);
+                const auto ingress = TBarrierIngress::CreateFromRaw(
+                    Hull.Ctx.GetHullCtx()->IngressCache->BarrierIngressValueMask);
+                Hull.Ds->Barriers->PutToFresh(++Lsn, TKeyBarrier(1, 0, 1, 1, false), TMemRecBarrier(1, 1, ingress));
+            }
+
+            void CheckNextSelection(const TTask& task, const TLogoBlobsSstPtr& survivor) {
+                UNIT_ASSERT(survivor->StorageRatio.Get()->CanDeleteSst());
+                RunInActorContext([&] {
+                    using TUtil = THullOpUtil<TKeyLogoBlob, TMemRecLogoBlob>;
+                    auto& slice = Hull.Ds->LogoBlobs->CurSlice;
+                    slice = TUtil::BuildSlice(Hull.Ctx.GetVCtx(), TActivationContext::AsActorContext(),
+                        Hull.Ctx.GetLevelIndexSettings(), slice.Get(), task, false).NewSlice;
+                });
+                // Select again before the periodic ratio refresh.
+                TTask next;
+                AssertAction(Select(next, 0, true), NHullComp::ActNothing);
+                UNIT_ASSERT_VALUES_EQUAL(survivor->StorageRatio.Get()->IndexItemsKeep, 1u);
+            }
+        };
+
+        Y_UNIT_TEST(EmergencyLevel0KeepsLastDoNotKeep) {
+            TDuplicateDoNotKeep f;
+            const auto a = f.PutL0({f.Marker}, 10);
+            const auto b = f.PutL0({f.Marker}, 11);
             TTask task;
             AssertAction(f.Select(task, 0, true), NHullComp::ActCompactSsts);
             AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
@@ -1624,17 +1644,38 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
 
-            // Apply the empty rewrite and select again before the periodic ratio refresh.
             task.CompactSsts.CompactionFinished({}, {}, {}, false);
-            RunInActorContext([&] {
-                using TUtil = THullOpUtil<TKeyLogoBlob, TMemRecLogoBlob>;
-                auto& slice = f.Hull.Ds->LogoBlobs->CurSlice;
-                slice = TUtil::BuildSlice(f.Hull.Ctx.GetVCtx(), TActivationContext::AsActorContext(),
-                    f.Hull.Ctx.GetLevelIndexSettings(), slice.Get(), task, false).NewSlice;
-            });
-            AssertAction(f.Select(task, 0, true), NHullComp::ActNothing);
-            const auto& survivor = f.Contains(deleted, 0, a) ? b : a;
-            UNIT_ASSERT_VALUES_EQUAL(survivor->StorageRatio.Get()->IndexItemsKeep, 1u);
+            f.CheckNextSelection(task, f.Contains(deleted, 0, a) ? b : a);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0KeepsLastDoNotKeepAfterSortedSstDeletion) {
+            TDuplicateDoNotKeep f;
+            const auto sorted = f.PutLevel(0, {f.Marker}, 10);
+            const auto survivor = f.PutL0({f.Marker}, 11);
+
+            TTask task;
+            AssertAction(f.Select(task, 0, true), NHullComp::ActDeleteSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::DelSst);
+            UNIT_ASSERT(f.Contains(f.SstsToDelete(task), 1, sorted));
+            f.CheckNextSelection(task, survivor);
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0KeepsLastDoNotKeepAfterSortedSstRewrite) {
+            TDuplicateDoNotKeep f;
+            const TLevel0Hull::TRecord live{3, 1, 0, false}, huge{3, 2, 0, true};
+            const auto sorted = f.PutLevel(0, {f.Marker, live}, 10);
+            f.PutLevel(0, {huge}, 11);
+            const auto survivor = f.PutL0({f.Marker}, 12);
+
+            // Before emergency mode, pack the two sorted SSTs into one, dropping their duplicate marker.
+            TTask task;
+            AssertAction(f.Select(task, 1, false), NHullComp::ActCompactSsts);
+            UNIT_ASSERT(f.Contains(f.SstsToDelete(task), 1, sorted));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            auto output = MakeIntrusive<TTask::TOrderedLevelSegments>(f.MakeSst({live, huge}, 13));
+            task.CompactSsts.CompactionFinished(std::move(output), {}, {}, false);
+            f.CheckNextSelection(task, survivor);
         }
 
         Y_UNIT_TEST(EmergencyLevel0ReclaimsDisjointSstsWithoutSpace) {

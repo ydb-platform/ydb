@@ -113,14 +113,14 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
         res["Limit"] = *limit;
     }
 
-    if (OriginalPredicate && !RangeInfo) {
+    if (OriginalPredicate && !HasRanges()) {
         res["Predicate"] = OriginalPredicate->ToExplainString(registry);
     }
 
     // Build ReadColumns: for range scans, list ranged key columns first, then remaining columns.
     NJson::TJsonValue readColumns(NJson::EJsonValueType::JSON_ARRAY);
     THashSet<TString> addedColumns;
-    if (RangeInfo) {
+    if (HasRanges()) {
         const size_t usedLen = Min(RangeInfo->UsedPrefixLen, RangeInfo->KeyColumns.size());
         TVector<TString> rangedKeys;
         rangedKeys.reserve(usedLen);
@@ -189,7 +189,7 @@ TString TOpRead::ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, 
         }
         res << " OlapFilter: (" << PrintRBOExpression(NOpt::TOlapFilterInspector::RenameColumns(OlapFilterLambda, names, ctx), ctx) << ")";
     }
-    if (RangeInfo) {
+    if (HasRanges()) {
         const auto description = NOpt::DescribeReadRanges(RangeInfo->LiteralRange, RangeInfo->ComputeNode,
                                                           RangeInfo->KeyColumns, RangeInfo->ExpectedMaxRanges, explain);
         if (description.Ranges) {

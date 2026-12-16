@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/timerfd.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 
 #include <cerrno>
@@ -43,6 +44,8 @@ namespace NActors {
         constexpr ui32 RingQueueDepth = 4096;
         constexpr unsigned CqeBatchSize = 64;
         constexpr size_t MaxSpansPerWrite = 64;
+        // SSL_MODE_ENABLE_PARTIAL_WRITE completes after one plaintext record.
+        constexpr size_t MaxTlsPlaintextRecordSize = 16 * 1024;
 
         // Bytes per XDC readv into the already-allocated section destinations.
         constexpr size_t MaxXdcReadBytes = 1 << 20;
@@ -147,6 +150,8 @@ namespace NActors {
             std::atomic_uint32_t OwnerShard;
             const TIntrusivePtr<NInterconnect::TStreamSocket> Socket;
             const TIntrusivePtr<NInterconnect::TStreamSocket> XdcSocket;
+            NInterconnect::TSecureSocket* const SecureSocket;
+            NInterconnect::TSecureSocket* const XdcSecureSocket;
             const TActorId SessionId;
             const std::function<void(TDisconnectReason)> OnDisconnectCallback;
             IUringEngineClient& Client;
@@ -218,6 +223,8 @@ namespace NActors {
                 : OwnerShard(shardIdx)
                 , Socket(std::move(socket))
                 , XdcSocket(std::move(xdcSocket))
+                , SecureSocket(dynamic_cast<NInterconnect::TSecureSocket*>(Socket.Get()))
+                , XdcSecureSocket(dynamic_cast<NInterconnect::TSecureSocket*>(XdcSocket.Get()))
                 , SessionId(sessionId)
                 , OnDisconnectCallback(std::move(onDisconnectCallback))
                 , Client(client)
@@ -424,11 +431,11 @@ namespace NActors {
             }
 
             static bool PrepareIovecFromSpans(const std::vector<TContiguousSpan>& spans, iovec *iov, size_t *iovLen,
-                    size_t *bytesToWrite, size_t maxBytes = Max<size_t>()) {
+                    size_t *bytesToWrite, size_t maxSpans, size_t maxBytes = Max<size_t>()) {
                 *iovLen = 0;
                 *bytesToWrite = 0;
                 for (const TContiguousSpan& span : spans) {
-                    if (*iovLen >= MaxSpansPerWrite || *bytesToWrite >= maxBytes) {
+                    if (*iovLen >= maxSpans || *bytesToWrite >= maxBytes) {
                         break;
                     }
                     const size_t size = Min(span.size(), maxBytes - *bytesToWrite);
@@ -447,7 +454,15 @@ namespace NActors {
 
             bool PrepareIovec() {
                 const auto& spans = Compressor ? Compressor->GetMainWireSpans() : OutgoingSpans;
-                if (!PrepareIovecFromSpans(spans, Iov, &IovLen, &BytesToWriteLastTime)) {
+                size_t maxBytes = Max<size_t>();
+                if (SecureSocket) {
+                    maxBytes = MaxTlsPlaintextRecordSize;
+                    if (const size_t expected = SecureSocket->ExpectedWriteLength()) {
+                        maxBytes = Min(maxBytes, expected);
+                    }
+                }
+                if (!PrepareIovecFromSpans(spans, Iov, &IovLen, &BytesToWriteLastTime,
+                        SecureSocket ? 1 : MaxSpansPerWrite, maxBytes)) {
                     return false;
                 }
                 const ui64 mainEnd = BytesSent + BytesToWriteLastTime;
@@ -462,8 +477,15 @@ namespace NActors {
             bool PrepareXdcIovec() {
                 const auto& spans = Compressor ? Compressor->GetXdcWireSpans() : XdcOutgoingSpans;
                 const ui64 limit = Compressor ? Compressor->GetXdcAllowedToSend() : Serializer.GetXdcAllowedToSend();
+                size_t maxBytes = limit > BytesSentXdc ? limit - BytesSentXdc : 0;
+                if (XdcSecureSocket) {
+                    maxBytes = Min(maxBytes, MaxTlsPlaintextRecordSize);
+                    if (const size_t expected = XdcSecureSocket->ExpectedWriteLength()) {
+                        maxBytes = Min(maxBytes, expected);
+                    }
+                }
                 return PrepareIovecFromSpans(spans, XdcIov, &XdcIovLen, &XdcBytesToWriteLastTime,
-                    limit > BytesSentXdc ? limit - BytesSentXdc : 0);
+                    XdcSecureSocket ? 1 : MaxSpansPerWrite, maxBytes);
             }
 
             static void DropFrontSpans(std::vector<TContiguousSpan>& spans, size_t num) {
@@ -1840,12 +1862,21 @@ namespace NActors {
                 }
 
                 candidate->MigrateTargetShard = bestTarget;
+                LWPROBE(IO, reinterpret_cast<ui64>(candidate), "migrate-start", false,
+                    (candidate->WritePending ? 1 : 0) | (candidate->XdcWritePending ? 2 : 0),
+                    candidate->UnsentBytes + candidate->XdcUnsentBytes);
 
                 if (candidate->ReadPending) {
                     CancelOp(*candidate, kOpRead, candidate->ReadPendingRingIdx);
                 }
                 if (candidate->XdcReadPending) {
                     CancelOp(*candidate, kOpXdcRead, candidate->XdcReadPendingRingIdx);
+                }
+                if (candidate->SecureSocket && candidate->WritePending) {
+                    CancelOp(*candidate, kOpWrite, candidate->PreferredRingIdx);
+                }
+                if (candidate->XdcSecureSocket && candidate->XdcWritePending) {
+                    CancelOp(*candidate, kOpXdcWrite, candidate->PreferredRingIdx);
                 }
 
                 TouchedSessions.PushBack(candidate);
@@ -1877,14 +1908,137 @@ namespace NActors {
                 Y_DEBUG_ABORT_UNLESS(node);
 
                 ++*SessionsMigratedOut;
+                LWPROBE(IO, reinterpret_cast<ui64>(&session), "migrate-complete", false, session.MigrateTargetShard,
+                    session.UnsentBytes + session.XdcUnsentBytes);
                 Engine.Shards[session.MigrateTargetShard]->AcceptMigrated(std::move(node.value()));
 
                 return true;
             }
 
+            static bool& SecurePendingFlag(TSession& session, bool xdc, bool read) {
+                return xdc
+                    ? (read ? session.XdcReadPending : session.XdcWritePending)
+                    : (read ? session.ReadPending : session.WritePending);
+            }
+
+            static EOperationType SecureOperation(bool xdc, bool read) {
+                return xdc
+                    ? (read ? kOpXdcRead : kOpXdcWrite)
+                    : (read ? kOpRead : kOpWrite);
+            }
+
+            io_uring_sqe* GetSecureSQE(TSession& session, bool xdc, bool read) {
+                return GetSQE(&session, SecureOperation(xdc, read), session.PreferredRingIdx);
+            }
+
+            void SubmitSecureRetry(TSession& session, bool xdc, bool read) {
+                io_uring_sqe *sqe = GetSecureSQE(session, xdc, read);
+                Y_ABORT_UNLESS(sqe);
+                io_uring_prep_nop(sqe);
+                SecurePendingFlag(session, xdc, read) = true;
+                LWPROBE(IO, reinterpret_cast<ui64>(&session), read ? "tls-read-retry-submit" : "tls-retry-submit", xdc, 0,
+                    xdc ? session.XdcUnsentBytes : session.UnsentBytes);
+            }
+
+            void SubmitSecurePoll(TSession& session, bool xdc, bool read) {
+                auto *socket = xdc ? session.XdcSecureSocket : session.SecureSocket;
+                Y_ABORT_UNLESS(socket);
+                Y_ABORT_UNLESS(!socket->WantRead() || !socket->WantWrite());
+                const unsigned events = socket->WantRead() ? POLLIN
+                    : socket->WantWrite() ? POLLOUT
+                    : read ? POLLIN : POLLOUT;
+
+                io_uring_sqe *sqe = GetSecureSQE(session, xdc, read);
+                Y_ABORT_UNLESS(sqe);
+                const int fixed = xdc ? session.XdcFixedFileIndex : session.FixedFileIndex;
+                io_uring_prep_poll_add(sqe, fixed >= 0 ? fixed : static_cast<int>(*socket), events);
+                if (fixed >= 0) {
+                    sqe->flags |= IOSQE_FIXED_FILE;
+                }
+                SecurePendingFlag(session, xdc, read) = true;
+                LWPROBE(IO, reinterpret_cast<ui64>(&session), "tls-poll-submit", xdc, events,
+                    xdc ? session.XdcUnsentBytes : session.UnsentBytes);
+            }
+
+            void ApplyMainRead(TSession& session, size_t num, const char *poolData = nullptr) {
+                *BytesReceived += num;
+
+                session.ReceiveCycles = 0;
+                session.EventsReceivedCallback = 0;
+                session.EventsReceivedActorSystem = 0;
+                ACTIVITY(&ApplyBytesReadTotalTime) {
+                    // Remember the last input for dead-peer detection.
+                    session.LastInputActivityTimestamp = LastActivitySwitchTimestamp;
+                    if (poolData) {
+                        session.ApplyBytesReadCopy(poolData, num, MinReadBufferSize, &Codec);
+                        ++*ReadsToPool;
+                    } else {
+                        session.ApplyBytesRead(num, &Codec);
+                        ++*ReadsToBuffer;
+                    }
+
+                    LastActivitySwitchTimestamp += session.ReceiveCycles;
+                    *ReceiveCallbackTotalTime += session.ReceiveCycles * Freq;
+                    if (const ui64 n = session.EventsReceivedCallback) {
+                        *EventsReceivedCallback += n;
+                    }
+                    if (const ui64 n = session.EventsReceivedActorSystem) {
+                        *EventsReceivedActorSystem += n;
+                    }
+                }
+            }
+
+            void MaybeIssueSecureRead(TSession& session) {
+                auto& socket = *session.SecureSocket;
+                TMutableContiguousSpan span = session.GetReadSpan();
+                TString err;
+                ssize_t res;
+                do {
+                    res = socket.Recv(span.data(), span.size(), &err);
+                } while (res == -EINTR);
+
+                if (res > 0) {
+                    ApplyMainRead(session, res);
+                    if (session.Terminated) {
+                        return;
+                    }
+                    if (socket.HasPending()) {
+                        SubmitSecureRetry(session, false, true);
+                    } else {
+                        SubmitSecurePoll(session, false, true);
+                    }
+                } else if (res == -EAGAIN || res == -EWOULDBLOCK) {
+                    SubmitSecurePoll(session, false, true);
+                } else if (res == 0) {
+                    session.Disconnect(TDisconnectReason::EndOfStream());
+                } else {
+                    session.Disconnect(TDisconnectReason::FromErrno(-res));
+                }
+            }
+
+            void DispatchSecureRead(TSession& session, i32 res, bool xdc) {
+                // TLS completions are readiness or immediate-retry notifications; actual decryption happens
+                // when the touched session is processed.
+                if (!session.Terminated && res < 0 && res != -ECANCELED) {
+                    if (res == -EAGAIN) {
+                        ++*ReadUnavail;
+                    } else {
+                        session.Disconnect(TDisconnectReason::FromErrno(-res));
+                    }
+                }
+                LWPROBE(IO, reinterpret_cast<ui64>(&session), "tls-read-complete", xdc, res,
+                    xdc ? session.XdcUnsentBytes : session.UnsentBytes);
+                TouchedSessions.PushBack(&session);
+            }
+
             void DispatchRead(TSession& session, i32 res, ui32 cqeFlags, ui32 ringIdx) {
                 Y_DEBUG_ABORT_UNLESS(session.ReadPending);
                 session.ReadPending = false;
+
+                if (session.SecureSocket) {
+                    return DispatchSecureRead(session, res, false);
+                }
+
                 LWPROBE(IO, reinterpret_cast<ui64>(&session), "read-complete", false, res, session.UnsentBytes);
 
                 TRingSlot& slot = Rings[ringIdx];
@@ -1912,32 +2066,7 @@ namespace NActors {
                 } else if (res == 0) {
                     session.Disconnect(TDisconnectReason::EndOfStream());
                 } else {
-                    *BytesReceived += res;
-
-                    session.ReceiveCycles = 0;
-                    session.EventsReceivedCallback = 0;
-                    session.EventsReceivedActorSystem = 0;
-                    ACTIVITY(&ApplyBytesReadTotalTime) {
-                        // remember the last time when something came -- used for DeadPeer logic
-                        session.LastInputActivityTimestamp = LastActivitySwitchTimestamp;
-
-                        if (poolData) {
-                            session.ApplyBytesReadCopy(poolData, res, MinReadBufferSize, &Codec);
-                            ++*ReadsToPool;
-                        } else {
-                            session.ApplyBytesRead(res, &Codec);
-                            ++*ReadsToBuffer;
-                        }
-
-                        LastActivitySwitchTimestamp += session.ReceiveCycles;
-                        *ReceiveCallbackTotalTime += session.ReceiveCycles * Freq;
-                        if (const ui64 n = session.EventsReceivedCallback) {
-                            *EventsReceivedCallback += n;
-                        }
-                        if (const ui64 n = session.EventsReceivedActorSystem) {
-                            *EventsReceivedActorSystem += n;
-                        }
-                    }
+                    ApplyMainRead(session, res, poolData);
                 }
 
                 if (poolData) { // recycle processed pool entry, if any
@@ -1959,6 +2088,9 @@ namespace NActors {
             void MaybeIssueReadForSession(TSession& session) {
                 if (session.ReadPending || session.Terminated || session.MigrateTargetShard != ShardIdx) {
                     return;
+                }
+                if (session.SecureSocket) {
+                    return MaybeIssueSecureRead(session);
                 }
 
                 auto& slot = Rings[session.PreferredRingIdx];
@@ -1989,8 +2121,21 @@ namespace NActors {
                 LWPROBE(IO, reinterpret_cast<ui64>(&session), "read-submit", false, span.size(), session.UnsentBytes);
             }
 
+            void ApplyWrite(TSession& session, size_t num, bool xdc) {
+                *BytesSent += num;
+                ACTIVITY(&ApplyBytesWrittenTotalTime) {
+                    session.ApplyBytesWritten(num, xdc, &EventToWireTimeVec);
+                    for (const ui64 time : EventToWireTimeVec) {
+                        EventToWireTime->Collect(time * Freq, 1u);
+                    }
+                    EventToWireTimeVec.clear();
+                }
+                *DestroyEventsTotalTime += Engine.Client->GetAndResetDestroyEventsCycles() * Freq;
+            }
+
             void DispatchWrite(TSession& session, i32 res, bool xdc) {
                 bool& pending = xdc ? session.XdcWritePending : session.WritePending;
+                const bool secure = xdc ? session.XdcSecureSocket : session.SecureSocket;
                 Y_ABORT_UNLESS(pending);
                 pending = false;
 
@@ -2002,21 +2147,15 @@ namespace NActors {
                     ++*WriteUnavail;
                 } else if (res < 0) {
                     session.Disconnect(TDisconnectReason::FromErrno(-res));
+                } else if (secure) {
+                    // The TLS operation is retried when the touched session is processed.
                 } else if (res == 0) {
                     session.Disconnect(TDisconnectReason::EndOfStream());
                 } else {
-                    *BytesSent += res;
-                    ACTIVITY(&ApplyBytesWrittenTotalTime) {
-                        session.ApplyBytesWritten(res, xdc, &EventToWireTimeVec);
-                        for (const ui64 time : EventToWireTimeVec) {
-                            EventToWireTime->Collect(time * Freq, 1u);
-                        }
-                        EventToWireTimeVec.clear();
-                    }
-                    *DestroyEventsTotalTime += Engine.Client->GetAndResetDestroyEventsCycles() * Freq;
+                    ApplyWrite(session, res, xdc);
                 }
 
-                LWPROBE(IO, reinterpret_cast<ui64>(&session), "write-complete", xdc, res,
+                LWPROBE(IO, reinterpret_cast<ui64>(&session), secure ? "tls-write-complete" : "write-complete", xdc, res,
                     xdc ? session.XdcUnsentBytes : session.UnsentBytes);
                 TouchedSessions.PushBack(&session);
             }
@@ -2053,6 +2192,30 @@ namespace NActors {
             }
 
             void SubmitWrite(TSession& session, bool xdc) {
+                if (auto *socket = xdc ? session.XdcSecureSocket : session.SecureSocket) {
+                    const iovec& iov = (xdc ? session.XdcIov : session.Iov)[0];
+                    Y_ABORT_UNLESS((xdc ? session.XdcIovLen : session.IovLen) == 1);
+                    TString err;
+                    ssize_t res;
+                    do {
+                        res = socket->Send(iov.iov_base, iov.iov_len, &err);
+                    } while (res == -EINTR);
+
+                    if (res > 0) {
+                        ApplyWrite(session, res, xdc);
+                        SubmitSecureRetry(session, xdc, false);
+                    } else if (res == -EAGAIN || res == -EWOULDBLOCK) {
+                        SubmitSecurePoll(session, xdc, false);
+                    } else if (res == 0) {
+                        session.Disconnect(TDisconnectReason::EndOfStream());
+                    } else {
+                        session.Disconnect(TDisconnectReason::FromErrno(-res));
+                    }
+                    LWPROBE(IO, reinterpret_cast<ui64>(&session), "tls-write", xdc, res,
+                        xdc ? session.XdcUnsentBytes : session.UnsentBytes);
+                    return;
+                }
+
                 io_uring_sqe *sqe = GetSQE(&session, xdc ? kOpXdcWrite : kOpWrite, session.PreferredRingIdx);
                 Y_ABORT_UNLESS(sqe);
                 const int fixed = xdc ? session.XdcFixedFileIndex : session.FixedFileIndex;
@@ -2071,6 +2234,9 @@ namespace NActors {
             void IssueCompressedWrites(TSession& session) {
                 TV2CompressedOutput& compressor = *session.Compressor;
                 SubmitReadyWrites(session);
+                if (session.Terminated) {
+                    return;
+                }
                 if (!session.WritePending && !session.XdcWritePending) {
                     // Bound the work before the first write and leave room for a second batch on either socket.
                     if (session.OutgoingSpans.empty()) {
@@ -2090,7 +2256,8 @@ namespace NActors {
                         SubmitReadyWrites(session);
                     }
                 }
-                if ((session.WritePending || session.XdcWritePending) && !session.IsLinkedForCompression()
+                if (!session.Terminated && (session.WritePending || session.XdcWritePending)
+                        && !session.IsLinkedForCompression()
                         && (!session.OutgoingSpans.empty() || session.CanSerialize())) {
                     CompressionSessions.PushBack(&session);
                 }
@@ -2101,6 +2268,9 @@ namespace NActors {
                 if (!session.WritePending && session.PrepareIovec()) {
                     SubmitWrite(session, false);
                 }
+                if (session.Terminated) {
+                    return;
+                }
                 if (!session.XdcWritePending && session.XdcSocket && session.PrepareXdcIovec()) {
                     SubmitWrite(session, true);
                 }
@@ -2109,6 +2279,11 @@ namespace NActors {
             void DispatchXdcRead(TSession& session, i32 res) {
                 Y_ABORT_UNLESS(session.XdcReadPending);
                 session.XdcReadPending = false;
+
+                if (session.XdcSecureSocket) {
+                    return DispatchSecureRead(session, res, true);
+                }
+
                 LWPROBE(IO, reinterpret_cast<ui64>(&session), "read-complete", true, res, session.XdcUnsentBytes);
 
                 if (session.Terminated) {
@@ -2154,7 +2329,8 @@ namespace NActors {
                 }
 
                 TIoVec tmp[MaxSpansPerWrite];
-                const size_t n = session.Deserializer.PrepareXdcReadv(tmp, MaxSpansPerWrite, MaxXdcReadBytes);
+                const size_t n = session.Deserializer.PrepareXdcReadv(tmp,
+                    session.XdcSecureSocket ? 1 : MaxSpansPerWrite, MaxXdcReadBytes);
                 if (!n) {
                     return;
                 }
@@ -2163,6 +2339,39 @@ namespace NActors {
                         .iov_base = tmp[i].Data,
                         .iov_len = tmp[i].Size,
                     };
+                }
+
+                if (session.XdcSecureSocket) {
+                    auto& socket = *session.XdcSecureSocket;
+                    TString err;
+                    ssize_t res;
+                    do {
+                        res = socket.Recv(session.XdcReadIov[0].iov_base, session.XdcReadIov[0].iov_len, &err);
+                    } while (res == -EINTR);
+
+                    if (res > 0) {
+                        *BytesReceived += res;
+                        session.LastInputActivityTimestamp = LastActivitySwitchTimestamp;
+                        NSan::Unpoison(session.XdcReadIov[0].iov_base, res);
+                        session.TryProtocol([&] {
+                            session.Deserializer.CommitXdcBytes(res, &session, session.SessionId, &Codec);
+                        });
+                        if (session.Terminated || !session.Deserializer.HasXdcReadPending()) {
+                            return;
+                        }
+                        if (socket.HasPending()) {
+                            SubmitSecureRetry(session, true, true);
+                        } else {
+                            SubmitSecurePoll(session, true, true);
+                        }
+                    } else if (res == -EAGAIN || res == -EWOULDBLOCK) {
+                        SubmitSecurePoll(session, true, true);
+                    } else if (res == 0) {
+                        session.Disconnect(TDisconnectReason::EndOfStream());
+                    } else {
+                        session.Disconnect(TDisconnectReason::FromErrno(-res));
+                    }
+                    return;
                 }
 
                 io_uring_sqe *sqe = GetSQE(&session, kOpXdcRead, session.PreferredRingIdx);

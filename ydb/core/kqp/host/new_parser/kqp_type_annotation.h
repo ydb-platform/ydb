@@ -62,6 +62,8 @@ struct TAnnotatedSubquery {
 struct TAnnotatedAst {
     THashMap<const TWriteStatement*, TVector<std::pair<TString, TAnnotatedExpression>>> Writes;
     THashMap<const TWriteStatement*, NYql::TExprNode::TPtr> WriteRows;
+    // Omitted sequence-backed INSERT columns are allocated after the input query.
+    THashMap<const TWriteStatement*, TVector<TString>> WriteSequences;
     // Scalar roots of relational clauses: projections, predicates, sort keys,
     // LIMIT/OFFSET. A star projection has a tuple body in catalog column order.
     THashMap<const TExpression*, TAnnotatedExpression> Expressions;

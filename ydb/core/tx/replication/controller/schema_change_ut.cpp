@@ -8710,7 +8710,9 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
     }
 
-    void CheckRowSyncIndexJoinFromOlderController(bool done) {
+    enum class ELegacyJoinEnd { Recover, Done, DropIndex };
+
+    void CheckRowSyncIndexJoinFromOlderController(ELegacyJoinEnd end) {
         TIndexBuildTestEnv env(MakeIndexReplicationFlags(), false);
         const auto& info = env.Info;
         const auto worker = env.StartIndexBuild();
@@ -8748,7 +8750,25 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         env.AssertIndexWriteOnly();
         UNIT_ASSERT(hasTxId(300) && hasTxId(400));
 
-        if (done) {
+        if (end == ELegacyJoinEnd::DropIndex) {
+            const auto drop = env.Session.ExecuteSchemeQuery("ALTER TABLE `/Root/table1` DROP INDEX by_value;").GetValueSync();
+            UNIT_ASSERT_C(drop.IsSuccess(), drop.GetIssues().ToString());
+            auto schema = MakeSchemaChange(101, 11, 3, false);
+            schema.MutableIndexes();
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+            env.StopWorker(worker);
+            env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+            CompleteSchemaChange(env, info.ControllerId, env.Base, schema);
+            UNIT_ASSERT(WaitFor([&] {
+                return !env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize();
+            }, 600));
+            UNIT_ASSERT(WaitFor([&] { return !hasTxId(300) && !hasTxId(400); }, 600));
+            RestartController(env, info.ControllerId);
+            UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+            return;
+        }
+
+        if (end == ELegacyJoinEnd::Done) {
             env.AlterReplication(MakeDoneRequest(info, 1007));
             UNIT_ASSERT(WaitFor([&] {
                 return ReadIndexBuild(env, info.ControllerId, worker).GetPhase() == NKikimrReplication::TIndexBuildState::CANCELLING;
@@ -8773,11 +8793,15 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     }
 
     Y_UNIT_TEST(RowSyncIndexRecoversJoinFromOlderController) {
-        CheckRowSyncIndexJoinFromOlderController(false);
+        CheckRowSyncIndexJoinFromOlderController(ELegacyJoinEnd::Recover);
     }
 
     Y_UNIT_TEST(RowSyncIndexCancelsJoinFromOlderController) {
-        CheckRowSyncIndexJoinFromOlderController(true);
+        CheckRowSyncIndexJoinFromOlderController(ELegacyJoinEnd::Done);
+    }
+
+    Y_UNIT_TEST(RowSyncIndexDropsJoinFromOlderControllerWithDroppedIndex) {
+        CheckRowSyncIndexJoinFromOlderController(ELegacyJoinEnd::DropIndex);
     }
 
     Y_UNIT_TEST(RowSyncIndexFillSurvivesControllerRestart) {

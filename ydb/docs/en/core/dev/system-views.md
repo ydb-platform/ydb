@@ -323,7 +323,7 @@ The `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns are fi
 
 {% include [query-session-runtime-stats-experimental-warning](../_includes/query-session-runtime-stats-experimental-warning.md) %}
 
-The values of these columns come from the latest published statistics snapshot. Until the first snapshot, these columns are `NULL`. Subsequent snapshots are published every 30 seconds, so the values may lag behind the current state of the query.
+The values of these columns come from the latest published statistics snapshot. The first snapshot is published within about 30 seconds after the query starts executing. If part of the query runs on other cluster nodes, the first snapshot is usually published within a few seconds. Until the first snapshot, these columns are `NULL`. Subsequent snapshots are published every 30 seconds, so the values may lag behind the current state of the query.
 
 In the first snapshot, `ReadIngressBytesRate` is `NULL` because calculating a rate requires two measurements. In later snapshots, the value is also `NULL` if no fresh query execution statistics report has arrived since the previous publication. A value of `0` means that a fresh report was received, but the read bytes counter did not increase.
 

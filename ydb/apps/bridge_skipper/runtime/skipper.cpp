@@ -320,7 +320,7 @@ private:
                 HealthRotation.erase(pile);
                 ConnectivityRotation.erase(pile);
             }
-            HealthState.EndpointModes.erase(uri);
+            HealthState.EndpointSelfChecks.erase(uri);
             WarnedAbsent.erase(uri);
             it = Endpoints.erase(it);
         }
@@ -912,7 +912,7 @@ private:
         // last roles or their reset boundary. Recovery must still detect a BSC
         // move and exclude cached replies sent before an observed role change.
         HealthState.CleanSince.clear();
-        HealthState.EndpointModes.clear();
+        HealthState.EndpointSelfChecks.clear();
         Confirmations = {};
     }
 

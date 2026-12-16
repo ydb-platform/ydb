@@ -328,8 +328,13 @@ THealthEvaluation EvaluatePiles(
         fallbackFrom = std::max(fallbackFrom, *state.RolesChangedAt + params.BscWarmup);
     }
 
-    std::vector<const TSelfCheckReply*> bsc;
-    std::vector<const TSelfCheckReply*> fallback;
+    struct TObservation {
+        const TSelfCheckReply* Reply;
+        bool New;
+    };
+    std::vector<TObservation> bsc;
+    std::vector<TObservation> fallback;
+    bool modeSwitch = false;
     for (const auto& reply : replies.SelfChecks) {
         const auto* endpoint = FindEndpoint(replies, reply.Endpoint);
         // Identity comes from the latest reply's pile (IsEndpointValid). A
@@ -339,20 +344,30 @@ THealthEvaluation EvaluatePiles(
         {
             continue;
         }
-        (reply.Classification.Mode == ESelfCheckMode::Bsc ? bsc : fallback).push_back(&reply);
+        const auto mode = reply.Classification.Mode;
+        const auto previous = state.EndpointSelfChecks.find(reply.Endpoint);
+        const bool first = previous == state.EndpointSelfChecks.end();
+        const bool isNew = first || previous->second.SentAt != reply.SentAt || previous->second.Mode != mode;
+        if (mode == ESelfCheckMode::Bsc) {
+            // The first BSC replies after a restart can be clean by omission (Ov 3.2.5).
+            modeSwitch |= !first && previous->second.Mode == ESelfCheckMode::Fallback;
+            bsc.push_back({&reply, isNew});
+        } else {
+            fallback.push_back({&reply, isNew});
+        }
+        state.EndpointSelfChecks.insert_or_assign(reply.Endpoint, THealthState::TObservedSelfCheck{mode, reply.SentAt});
         evaluation.ValidUntil = std::min(evaluation.ValidUntil, reply.SentAt + params.EvidenceTtl);
     }
     // A fresh fallback reply from the BSC host says BSC is unavailable now.
     const auto& bscHost = promoted ? promoted : primary;
     bool hostFallback = false;
-    for (const auto* reply : fallback) {
-        hostFallback |= FindEndpoint(replies, reply->Endpoint)->Pile == bscHost;
-    }
-    // The first BSC replies after a restart can be clean by omission (Ov 3.2.5).
-    bool modeSwitch = false;
-    for (const auto* reply : bsc) {
-        const auto it = state.EndpointModes.find(reply->Endpoint);
-        modeSwitch |= it != state.EndpointModes.end() && it->second == ESelfCheckMode::Fallback;
+    bool newHostFallback = false;
+    bool newFallback = false;
+    for (const auto& [reply, isNew] : fallback) {
+        const bool fromHost = FindEndpoint(replies, reply->Endpoint)->Pile == bscHost;
+        hostFallback |= fromHost;
+        newHostFallback |= fromHost && isNew;
+        newFallback |= isNew;
     }
     if (modeSwitch) {
         state.CleanSince.clear();
@@ -383,7 +398,8 @@ THealthEvaluation EvaluatePiles(
         }
         // B7: BSC assesses only stage-2 parts, so a part for a NOT_SYNCHRONIZED pile proves stage 2.
         if (pileState == EPileState::NotSynchronized) {
-            for (const auto* reply : bsc) {
+            for (const auto& observation : bsc) {
+                const auto* reply = observation.Reply;
                 if (Part(*reply, pile)) {
                     if (!participation.value_or(false)) {
                         participation = true;
@@ -407,7 +423,8 @@ THealthEvaluation EvaluatePiles(
         bool allFallbackRed = true;
         bool allStorageFailed = true;
         TMonotonic newestFallback;
-        for (const auto* reply : fallback) {
+        for (const auto& observation : fallback) {
+            const auto* reply = observation.Reply;
             const auto& responder = FindEndpoint(replies, reply->Endpoint)->Pile;
             verdict.FallbackRed |= Part(*reply, pile).has_value();
             verdict.OwnFallback |= responder == pile && reply->ResponderPile == pile
@@ -439,24 +456,29 @@ THealthEvaluation EvaluatePiles(
         bool allRedOrReplicating = !bsc.empty();
         bool anyReplicating = false;
         bool clean = !bsc.empty() && !hostFallback && participation.value_or(false);
+        bool newConflict = newHostFallback || (bsc.empty() && newFallback);
         TMonotonic newestBsc;
-        for (const auto* reply : bsc) {
+        for (const auto& [reply, isNew] : bsc) {
             const auto part = Part(*reply, pile);
             allRed &= part == EPart::RedPart;
             allRedOrReplicating &= part == EPart::RedPart || part == EPart::ReplicatingPart;
             anyReplicating |= part == EPart::ReplicatingPart;
-            clean &= !part && !reply->Classification.Truncated;
+            const bool cleanPart = !part && !reply->Classification.Truncated;
+            clean &= cleanPart;
+            newConflict |= isNew && !cleanPart;
             newestBsc = std::max(newestBsc, reply->SentAt);
         }
-        if (!clean && (!bsc.empty() || !fallback.empty())) {
+        const bool hasEvidence = !bsc.empty() || !fallback.empty();
+        // Cached conflicts still veto health, but only a new conflict or the
+        // first interruption of an existing window sets a new boundary.
+        if (newConflict || (!clean && hasEvidence && state.CleanSince.contains(pile))) {
             state.CleanEvidenceFrom[pile] = now;
         }
-        // Cached replies can still establish a negative verdict, but starting
-        // or advancing a clean window needs evidence from after its reset.
         const auto cleanFrom = state.CleanEvidenceFrom.find(pile);
-        clean &= cleanFrom == state.CleanEvidenceFrom.end() || newestBsc >= cleanFrom->second;
-        clean &= !state.RolesChangedAt || newestBsc >= *state.RolesChangedAt;
-        if (clean) {
+        const bool eligibleClean = clean
+            && (cleanFrom == state.CleanEvidenceFrom.end() || newestBsc >= cleanFrom->second)
+            && (!state.RolesChangedAt || newestBsc >= *state.RolesChangedAt);
+        if (eligibleClean) {
             keptPiles.insert(pile);
             const auto [it, inserted] = state.CleanSince.try_emplace(pile);
             auto& window = it->second;
@@ -465,7 +487,9 @@ THealthEvaluation EvaluatePiles(
             } else {
                 window.NewestSentAt = std::max(window.NewestSentAt, newestBsc);
             }
-        } else if (bsc.empty() && fallback.empty() && participation.value_or(false)) {
+        } else if (clean || (!hasEvidence && participation.value_or(false))) {
+            // Older clean replies cannot advance the window. Keep it until
+            // eligible evidence returns and check the gap against the TTL.
             keptPiles.insert(pile);
         } else {
             state.CleanSince.erase(pile);
@@ -498,7 +522,9 @@ THealthEvaluation EvaluatePiles(
             verdict.Verdict = EPileVerdict::Replicating;
             verdict.NewestEvidenceSentAt = newestBsc;
             verdict.Reasons.push_back("BSC-mode group parts are RED or replication-only");
-        } else if (clean && state.CleanSince.at(pile).NewestSentAt - state.CleanSince.at(pile).Since >= params.BscWarmup) {
+        } else if (eligibleClean
+            && state.CleanSince.at(pile).NewestSentAt - state.CleanSince.at(pile).Since >= params.BscWarmup)
+        {
             verdict.Verdict = EPileVerdict::Healthy;
             verdict.NewestEvidenceSentAt = newestBsc;
             verdict.Reasons.push_back("BSC-mode replies are continuously clean after warm-up");
@@ -506,7 +532,7 @@ THealthEvaluation EvaluatePiles(
             verdict.NewestEvidenceSentAt = newestBsc;
             verdict.Reasons.push_back(pileState == EPileState::Suspended
                 ? "Suspended pile has no conclusive Lost evidence"
-                : clean ? "BSC cleanliness warm-up is incomplete" : "No conclusive BSC or connectivity verdict");
+                : eligibleClean ? "BSC cleanliness warm-up is incomplete" : "No conclusive BSC or connectivity verdict");
         }
     }
     std::erase_if(state.CleanEvidenceFrom, [&](const auto& entry) {
@@ -518,12 +544,6 @@ THealthEvaluation EvaluatePiles(
         } else {
             ++it;
         }
-    }
-    for (const auto* reply : bsc) {
-        state.EndpointModes[reply->Endpoint] = ESelfCheckMode::Bsc;
-    }
-    for (const auto* reply : fallback) {
-        state.EndpointModes[reply->Endpoint] = ESelfCheckMode::Fallback;
     }
     return evaluation;
 }

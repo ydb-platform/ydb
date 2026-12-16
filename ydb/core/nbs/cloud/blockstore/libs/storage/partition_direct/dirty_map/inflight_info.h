@@ -191,8 +191,9 @@ public:
     [[nodiscard]] THostMask GetHostsErasedByLsn() const;
     // The other requested hosts: they are left to the restore barrier.
     [[nodiscard]] THostMask GetHostsErasedByBarrier() const;
-    // The record still needs its PBuffer copies.
-    [[nodiscard]] bool NeedsPBufferCopies() const;
+    // The record has data that is not flushed to DDisk yet. A discarded
+    // record has none.
+    [[nodiscard]] bool HasUnflushedData() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
     // Marks the record erased if the persisted restore barrier covers it.
     // Returns whether it did.

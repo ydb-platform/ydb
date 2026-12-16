@@ -445,19 +445,23 @@ void TBlocksDirtyMap::OnBelatedWrite(
     TPBufferKey pBufferKey,
     TWriteHostsState hosts)
 {
-    // A record that left the dirty map is under the persisted restore barrier.
-    if (auto item = Inflight.GetValue(pBufferKey)) {
-        item->Value.OnBelatedWrite(hosts);
-        // An error leaves nothing to erase by lsn. If the persisted restore
-        // barrier already covers the record, it is forgotten.
-        if (item->Value.TryCoverByRestoreBarrier(RestoreBarrier)) {
-            ReadyToErase.erase(pBufferKey);
-            RemovePBuffer(pBufferKey);
-        } else {
-            // No erase completion will advance the barrier over it, so do it
-            // here.
-            MaybeAdvanceRestoreBarrier();
-        }
+    auto item = Inflight.GetValue(pBufferKey);
+    if (!item) {
+        // The record is forgotten. With a write still in flight that happens
+        // only under the persisted restore barrier, so a restart ignores this
+        // copy.
+        return;
+    }
+
+    item->Value.OnBelatedWrite(hosts);
+    // An error leaves nothing to erase by lsn. If the persisted restore
+    // barrier already covers the record, it is forgotten.
+    if (item->Value.TryCoverByRestoreBarrier(RestoreBarrier)) {
+        ReadyToErase.erase(pBufferKey);
+        RemovePBuffer(pBufferKey);
+    } else {
+        // No erase completion will advance the barrier over it, so do it here.
+        MaybeAdvanceRestoreBarrier();
     }
 }
 
@@ -1153,8 +1157,7 @@ bool TBlocksDirtyMap::HasOlderUnflushedOverlap(
         range,
         [&](TInflightMap::TFindItem& overlap)
         {
-            if (overlap.Key < pBufferKey && overlap.Value.NeedsPBufferCopies())
-            {
+            if (overlap.Key < pBufferKey && overlap.Value.HasUnflushedData()) {
                 found = true;
                 return TInflightMap::EEnumerateContinuation::Stop;
             }
@@ -1256,7 +1259,7 @@ void TBlocksDirtyMap::MaybeAdvanceRestoreBarrier()
         [&](TInflightMap::TFindItem& item)
         {
             const auto& inflight = item.Value;
-            if (inflight.NeedsPBufferCopies()) {
+            if (inflight.HasUnflushedData()) {
                 if (!minUnflushed || item.Key < *minUnflushed) {
                     minUnflushed = item.Key;
                 }

@@ -303,7 +303,7 @@ THostMask TInflightInfo::GetHostsErasedByBarrier() const
     return WriteHosts.Requested.Exclude(GetHostsErasedByLsn());
 }
 
-bool TInflightInfo::NeedsPBufferCopies() const
+bool TInflightInfo::HasUnflushedData() const
 {
     switch (State) {
         case EState::PBufferPendingWrite:
@@ -322,7 +322,7 @@ bool TInflightInfo::CanBeCoveredByRestoreBarrier() const
 {
     // The restore barrier ends only flushed and discarded records that no
     // read holds.
-    if (NeedsPBufferCopies() || PBuffersLockCount != 0) {
+    if (HasUnflushedData() || PBuffersLockCount != 0) {
         return false;
     }
     // Every host that has not confirmed the erase is left to the barrier.

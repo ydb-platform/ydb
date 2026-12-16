@@ -106,6 +106,8 @@ SRCS(
     viewer_tabletcounters.h
     viewer_tabletinfo.h
     viewer_tenantinfo.h
+    viewer_tenantinfo_access.cpp
+    viewer_tenantinfo_access.h
     viewer_tenants.h
     viewer_topicinfo.h
     viewer_vdiskinfo.h
@@ -868,6 +870,7 @@ PEERDIR(
     ydb/core/kqp/common/simple
     ydb/core/kqp/script_executions/common
     ydb/core/mon
+    ydb/core/mon/audit
     ydb/core/node_whiteboard
     ydb/core/path_aliasing
     ydb/core/protos
@@ -886,6 +889,7 @@ PEERDIR(
     ydb/library/persqueue/topic_parser
     ydb/library/protobuf_printer
     ydb/library/yaml_config
+    ydb/library/ycloud/api
     ydb/public/api/grpc
     ydb/public/api/protos
     ydb/public/lib/deprecated/kicli

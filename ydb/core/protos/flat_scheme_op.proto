@@ -2089,6 +2089,9 @@ message TReplicationDescription {
     }
 
     optional TAlterTransfer AlterTransfer = 10;
+    // AUTO_IMPORT: set at CREATE, cleared by the controller's own hand-over to STANDBY once the export and import are forgotten.
+    // While set, the storage location of the bootstrap's external data source cannot change.
+    optional bool BootstrapPending = 11;
 }
 
 message TBlobDepotDescription {

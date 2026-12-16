@@ -4,6 +4,7 @@ import uuid
 import allure
 import logging
 import random
+import shlex
 import time as time_module
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -66,6 +67,7 @@ class StressRunExecutor:
 
         Supported variables:
         - {node_host} - node host
+        - {bridge_pile_name} - bridge pile of the target node
         - {slot_kafka_port} - kafka proxy port of a random compute slot on the same host
         - {iteration_num} - iteration number
         - {thread_id} - thread ID (usually node host)
@@ -106,6 +108,11 @@ class StressRunExecutor:
             "{global_run_id}": str(self.run_counter),
             "{test_run_uuid}": self.test_run_uuid or "",
         }
+
+        if "{bridge_pile_name}" in command_args_template:
+            if not target_node.bridge_pile_name:
+                raise ValueError(f"Missing bridge pile for workload host {node_host}")
+            substitutions["{bridge_pile_name}"] = shlex.quote(target_node.bridge_pile_name)
 
         if "{slot_kafka_port}" in command_args_template:
             kafka_ports = [

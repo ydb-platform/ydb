@@ -377,7 +377,7 @@
             "uid": "${ds}"
           },
           "editorMode": "code",
-          "expr": "sum(vdisks_VDiskState_OK) or 0 * sum({__name__=~\"vdisks_VDiskState_.+\"})",
+          "expr": "sum(vdisks_VDiskState_OK) or 0 * sum(vdisks_VDiskState_Initial)",
           "hide": false,
           "instant": false,
           "legendFormat": "VDisks in OK state",

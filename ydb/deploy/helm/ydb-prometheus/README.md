@@ -16,7 +16,18 @@ Select the regular **VDisk job** before choosing a storage pool on the distribut
 storage latency dashboard. Use distinct storage job names for clusters sharing
 a Prometheus data source. The VDisk panels match the selected job and its
 `_async` and `_extended` suffixes. Select the database and **DSProxy pool**
-independently for the proxy panels.
+independently for the proxy panels. Update saved links that used
+`var-storagePool=pool-b` for both sets of panels to include
+`var-storagePool=pool-b&var-proxyPool=pool-b`.
+
+By default, the chart tells Grafana the bundled Prometheus version so it can
+request distinct label values. This requires an image tag like `v2.41.0` and
+the default data source URL. Leave
+`kube-prometheus-stack.grafana.sidecar.datasources.defaultDatasourceEnabled`
+at `null` for this behavior. An explicit `true` uses the stack's original
+provisioning without version metadata. Set it to `false` to disable the source.
+For an external data source, configure `jsonData.prometheusType` and
+`jsonData.prometheusVersion` to match the actual backend.
 
 The default `vdisks` scrape covers foreground latency. On upgraded nodes,
 `vdisks_extended` supplies PutAsyncBlob, GetDiscover and GetAsync latency

@@ -661,7 +661,11 @@ private:
     ui64 ResourceIdResolverRevision = 0;
     TActorId YdbProxy;
     THashSet<TActorId> TargetDescribers;
+<<<<<<< HEAD
     TActorId TenantResolver; // TODO: Remove in next major release
+=======
+    ui64 TargetDescriberCursor = 0;
+>>>>>>> 785c349f59c (fix: bound replication describe --stats fan-out to the source (#63131))
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
@@ -783,6 +787,22 @@ void TReplication::AddTargetDescriber(const TActorId& actorId) {
 
 void TReplication::RemoveTargetDescriber(const TActorId& actorId) {
     Impl->TargetDescribers.erase(actorId);
+}
+
+const THashSet<TActorId>& TReplication::GetTargetDescribers() const {
+    return Impl->TargetDescribers;
+}
+
+ui64 TReplication::GetTargetDescriberCursor() const {
+    return Impl->TargetDescriberCursor;
+}
+
+void TReplication::SetTargetDescriberCursor(ui64 value) {
+    Impl->TargetDescriberCursor = value;
+}
+
+ui64 TReplication::GetCredentialsRevision() const {
+    return Impl->CredentialsRevision;
 }
 
 ui64 TReplication::GetSchemeShardId() const {

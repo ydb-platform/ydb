@@ -602,6 +602,126 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
         env.Runtime->FilterFunction = {};
     }
 
+    void EnterMirror3dcFailure(TTestEnv& env, ui32 leavingRealm) {
+        using TRealm = NKikimrBlobStorage::TDataCenterState;
+        const ui32 groupId = env.GroupInfo->GroupID.GetRawId();
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* group = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+        group->SetGroupId(groupId);
+        group->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE);
+        for (ui32 realm = 0; realm < 3; ++realm) {
+            group->AddFailRealmStates(realm == leavingRealm ? TRealm::LEAVING : TRealm::INCLUDED);
+        }
+        const auto result = env->Invoke(request);
+        UNIT_ASSERT_C(result.GetSuccess(), result.DebugString());
+        env->Sim(TDuration::Seconds(1));
+        env.GroupInfo = env->GetGroupInfo(groupId);
+        UNIT_ASSERT(env.GroupInfo->GetMirror3dcState().State == NKikimrBlobStorage::TGroupState::DC_FAILURE);
+    }
+
+    Y_UNIT_TEST(Mirror3dcKeepsHandoffsWhileRealmIsLeaving) {
+        TTestEnv env(9, TBlobStorageGroupType::ErasureMirror3dc);
+        const TString data(1024, 'x');
+        const auto id = MakeLogoBlobId(1, data.size());
+        const auto disk = [&](ui32 index) { return env.GroupInfo->GetVDiskInSubgroup(index, id.Hash()); };
+        const auto handoff = env.GroupInfo->GetActorId(disk(3));
+        ui32 rounds = 0;
+        ui32 deletions = 0;
+        env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvRunMirror3dcRepair) {
+                return false; // Keep the realm in LEAVING while balancing runs.
+            }
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvStartBalancing && ev->Recipient.NodeId() == handoff.NodeId()) {
+                ++rounds;
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvDelLogoBlobDataSyncLog
+                    && ev->Get<TEvDelLogoBlobDataSyncLog>()->Id == id) {
+                ++deletions;
+            }
+            return true;
+        };
+        EnterMirror3dcFailure(env, disk(2).FailRealm);
+        // The proxy can only write to the two included realms, so each needs two copies.
+        env->PutBlob(env.GroupInfo->GroupID.GetRawId(), id, data);
+        auto checkCopies = [&] {
+            for (ui32 index : {0u, 1u, 3u, 4u}) {
+                const auto vdisk = disk(index);
+                env->CheckBlob(env.GroupInfo->GetActorId(vdisk), vdisk, TLogoBlobID(id, index % 3 + 1), data);
+            }
+        };
+        checkCopies();
+        const auto deadline = env->Now() + TDuration::Minutes(2);
+        env->Runtime->Sim([&] { return env->Now() < deadline && rounds < 6; });
+        UNIT_ASSERT_VALUES_EQUAL(rounds, 6);
+        env->CompactVDisk(handoff);
+        env->CompactVDisk(env.GroupInfo->GetActorId(disk(4)));
+        env->Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(deletions, 0);
+        checkCopies();
+    }
+
+    Y_UNIT_TEST_TWIN(Mirror3dcCancelsInflightHandoffDeletion, holdDeleteRequest) {
+        TTestEnv env(9, TBlobStorageGroupType::ErasureMirror3dc);
+        const TString data(1024, 'x');
+        const auto id = MakeLogoBlobId(1, data.size());
+        const TLogoBlobID part(id, 1);
+        const auto handoff = env.GroupInfo->GetVDiskInSubgroup(3, id.Hash());
+        const auto actorId = env.GroupInfo->GetActorId(handoff);
+        env->PutBlob(env.GroupInfo->GroupID.GetRawId(), id, data);
+        env->PutBlob(handoff, part, data);
+
+        // Pause either the main VDisk's confirmation to the deleter or the subsequent request to the skeleton.
+        std::unique_ptr<IEventHandle> held;
+        bool generationChanged = false;
+        env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Recipient.NodeId() != actorId.NodeId()) {
+                return true;
+            }
+            if (held) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGenerationChange && ev->Recipient == held->Recipient) {
+                    generationChanged = !ev->Get<TEvVGenerationChange>()->NewInfo->IsInNormalState();
+                }
+                return true;
+            }
+            if (holdDeleteRequest) {
+                if (ev->GetTypeRewrite() != TEvBlobStorage::EvDelLogoBlobDataSyncLog
+                        || ev->Get<TEvDelLogoBlobDataSyncLog>()->Id != id) {
+                    return true;
+                }
+            } else {
+                if (ev->GetTypeRewrite() != TEvBlobStorage::EvVGetResult || ev->Sender.NodeId() != actorId.NodeId()) {
+                    return true;
+                }
+                const auto& record = ev->Get<TEvBlobStorage::TEvVGetResult>()->Record;
+                if (record.ResultSize() != 1 || LogoBlobIDFromLogoBlobID(record.GetResult(0).GetBlobID()) != id
+                        || record.GetResult(0).PartsSize() != 1 || record.GetResult(0).GetParts(0) != part.PartId()) {
+                    return true;
+                }
+            }
+            held = std::move(ev);
+            return false;
+        };
+        const auto deadline = env->Now() + TDuration::Minutes(2);
+        env->Runtime->Sim([&] { return env->Now() < deadline && !held; });
+        UNIT_ASSERT(held);
+        EnterMirror3dcFailure(env, env.GroupInfo->GetVDiskInSubgroup(2, id.Hash()).FailRealm);
+        UNIT_ASSERT(generationChanged);
+        const auto deleter = holdDeleteRequest ? held->Sender : held->Recipient;
+        bool completed = false;
+        env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Sender == deleter) {
+                UNIT_ASSERT(holdDeleteRequest || ev->GetTypeRewrite() != TEvBlobStorage::EvDelLogoBlobDataSyncLog);
+                completed |= ev->GetTypeRewrite() == TEvents::TEvCompleted::EventType;
+            }
+            return true;
+        };
+        env->Runtime->Send(held.release(), actorId.NodeId());
+        env->Sim(TDuration::Seconds(1));
+        env->Runtime->FilterFunction = {};
+        UNIT_ASSERT(completed);
+        env->CompactVDisk(actorId);
+        env->CheckBlob(actorId, env.GroupInfo->GetVDiskInSubgroup(3, id.Hash()), part, data);
+    }
+
     Y_UNIT_TEST(WaitsForDurabilityReplication) {
         TEnvironmentSetup env({
             .NodeCount = 9,

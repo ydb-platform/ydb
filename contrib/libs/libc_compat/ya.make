@@ -32,6 +32,9 @@ DEFAULT(PROVIDE_QUEUE "no")
 #
 # NB: nested IF's are needed due to the lack of lazy evaluation of logical statements: DEVTOOLS-7837
 IF (OS_ANDROID)
+    IF (ANDROID_API < 34)
+        ENABLE(PROVIDE_CLOSE_RANGE)
+    ENDIF()
     SRCS(
         strlcat.c
         strlcpy.c
@@ -96,9 +99,16 @@ IF (OS_LINUX)
     SRCS(
         readpassphrase.c
     )
+    IF (MUSL)
+        ENABLE(PROVIDE_CLOSE_RANGE)
+    ENDIF()
 ENDIF()
 
 IF (OS_LINUX AND NOT MUSL)
+    IF (OS_SDK == "ubuntu-12" OR OS_SDK == "ubuntu-14" OR OS_SDK == "ubuntu-16" OR OS_SDK == "ubuntu-18" OR OS_SDK == "ubuntu-20")
+        # close_range was added in glibc=2.34
+        ENABLE(PROVIDE_CLOSE_RANGE)
+    ENDIF()
     IF (OS_SDK == "ubuntu-12")
         ADDINCL(
             # uchar.h was introduced in glibc=2.16
@@ -173,6 +183,15 @@ IF (PROVIDE_MEMFD_CREATE)
     )
     ADDINCL(
         GLOBAL contrib/libs/libc_compat/memfd_create
+    )
+ENDIF()
+
+IF (PROVIDE_CLOSE_RANGE)
+    SRCS(
+        close_range/close_range.c
+    )
+    ADDINCL(
+        GLOBAL contrib/libs/libc_compat/close_range
     )
 ENDIF()
 

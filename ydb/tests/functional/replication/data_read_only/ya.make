@@ -1,0 +1,26 @@
+PY3TEST()
+
+ENV(YDB_USE_IN_MEMORY_PDISKS=true)
+
+TEST_SRCS(
+    test_data_read_only.py
+)
+
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
+
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/tools/s3_recipe/recipe.inc)
+
+PEERDIR(
+    contrib/python/boto3
+    ydb/tests/library
+    ydb/tests/oss/ydb_sdk_import
+)
+
+SIZE(MEDIUM)
+
+REQUIREMENTS(
+    ram:8
+    cpu:1
+)
+
+END()

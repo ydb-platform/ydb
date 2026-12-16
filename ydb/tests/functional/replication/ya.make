@@ -32,6 +32,7 @@ ENDIF()
 END()
 
 RECURSE_FOR_TESTS(
+    data_read_only
     rollback
     topic
     ut_key_range

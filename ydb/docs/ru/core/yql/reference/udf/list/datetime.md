@@ -99,6 +99,8 @@ SELECT
 
 Обновление одной или нескольких компонент во внутреннем представлении. Возвращает либо обновлённую копию, либо NULL, если после обновления получается некорректная дата или возникают другие противоречия.
 
+`Timezone` можно передать только как именованный аргумент.
+
 ### Список функций
 
 ```yql
@@ -277,7 +279,13 @@ SELECT
 
 ### Список функций
 
-* `DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?) -> (Resource<TM>{Flags:AutoMap}) -> String`
+Сигнатура зависит от версии MiniKQL, выбранной при сборке. При `MKQL_RUNTIME_VERSION >= 51` доступен необязательный аргумент `AlwaysWriteFractionalSeconds`:
+
+* `DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?]) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+
+При `MKQL_RUNTIME_VERSION < 51` используется сигнатура без этого аргумента:
+
+* `DateTime::Format(String) -> (Resource<TM>{Flags:AutoMap}) -> String`
 
 Для строки форматирования реализовано множество спецификаторов:
 
@@ -312,6 +320,7 @@ SELECT
 ### Список функций
 
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`
+
 
 Реализованные спецификаторы:
 

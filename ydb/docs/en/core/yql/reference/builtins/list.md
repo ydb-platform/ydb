@@ -384,7 +384,12 @@ Returns `true` for a list of Boolean values, if:
 * `ListAny`: At least one element is `true`.
 * `ListAll`: All elements are `true`.
 
-Otherwise, it returns false.
+Otherwise, it returns `false`.
+
+Results on an empty list:
+
+* `ListAny` returns `false`;
+* `ListAll` returns `true`.
 
 {% if feature_column_container_type %}
 
@@ -476,6 +481,7 @@ SELECT
     ListFold1([], $z, $y) AS fold1_empty;              -- Null
 ```
 
+
 ## ListFoldMap, ListFold1Map {#listfoldmap}
 
 Converts each list item i by calling the handler(i, state).
@@ -504,19 +510,19 @@ SELECT
 
 ## ListFromRange {#listfromrange}
 
-Generate a sequence of numbers with the specified step. It's similar to `xrange` in Python 2, but additionally supports floats.
+Generate a sequence of numbers or dates with the specified step. It's similar to `xrange` in Python 2, but additionally supports floating-point numbers and dates.
 
 Arguments:
 
 1. Start
 2. End
-3. Step (optional, 1 by default)
+3. Step (optional): one day for `Date`, `TzDate`, `Date32`, and `TzDate32`; one second for `Datetime`, `TzDatetime`, `Datetime64`, and `TzDatetime64`; one microsecond for timestamp and interval types; `1` for numeric types.
 
 Specifics:
 
 * The end is not included, i.e. `ListFromRange(1,3) == AsList(1,2)`.
 * The type for the resulting elements is selected as the broadest from the argument types. For example, `ListFromRange(1, 2, 0.5)` results in a `Double` list.
-* If the start and the end is one of the date representing type, the step has to be `Interval`.
+* For temporal bounds, the step must have type `Interval`, or `Interval64` for extended temporal types (`Date32`, `Datetime64`, `Timestamp64`, `Interval64`, and their time-zone variants).
 * The list is "lazy", but if it's used incorrectly, it can still consume a lot of RAM.
 * If the step is positive and the end is less than or equal to the start, the result list is empty.
 * If the step is negative and the end is greater than or equal to the start, the result list is empty.

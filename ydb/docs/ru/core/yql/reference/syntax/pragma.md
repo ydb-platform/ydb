@@ -76,6 +76,8 @@ SELECT * FROM test;
 При указании префикса, он добавляется перед названием всех загруженных модулей, например, CustomPrefixIp::IsIPv4 вместо Ip::IsIPv4.
 Указание префикса позволяет подгрузить одну и ту же UDF разных версий.
 
+{% if feature_bulk_tables and backend_name != "YDB" %}
+
 ### UseTablePrefixForEach {#use-table-prefix-for-each}
 
 | Тип значения | По умолчанию |
@@ -83,6 +85,12 @@ SELECT * FROM test;
 | Флаг | false |
 
 `EACH` использует [TablePathPrefix](#table-path-prefix) для каждого элемента списка.
+
+{% else %}
+
+<a id="use-table-prefix-for-each"></a>
+
+{% endif %}
 
 ### Warning {#warning}
 
@@ -279,6 +287,18 @@ UnicodeLiterals является [scoped](#pragmascope) настройкой.
 
 При включенном режиме для строковых литералов без суффиксов вида "foo"/'bar'/@@multiline@@ будет генерироваться предупреждение. Его можно подавить, если явно выбрать суффикс `s` для типа `String`, либо `u` для типа `Utf8`.
 WarnUntypedStringLiterals является [scoped](#pragmascope) настройкой.
+
+{% if backend_name != "YDB" %}
+
+### RuntimeLogLevel {#runtime-log-level}
+
+| Тип значения | По умолчанию | Статическая /<br/>динамическая |
+| --- | --- | --- |
+| Строка, одно из `Trace`, `Debug`, `Info`, `Notice`, `Warn`, `Error`, `Fatal` | `Info` | Статическая |
+
+Позволяет поменять уровень логирования вычислений (например, для UDF) во время выполнения запроса или на этапе декларации сигнатуры UDF.
+
+{% endif %}
 
 ### AllowDotInAlias
 
@@ -540,5 +560,14 @@ SELECT $foo;
 | Флаг | false |
 
 Получение диагностической информации от YQL в виде дополнительного результата запроса.
+
+{% if backend_name != "YDB" %}
+
+### `DebugPositions`
+
+Отключение дедубликации вычисления выражений, которые могут приводить к ошибкам (`Ensure`/`Unwrap` или вызов UDF).
+Это может привести к замедлению запроса ценой увеличения точности позиции, которая будет привязана к runtime ошибке.
+
+{% endif %}
 
 {% endif %}

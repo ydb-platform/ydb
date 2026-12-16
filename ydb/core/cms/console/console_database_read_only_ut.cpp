@@ -6,7 +6,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
-#include <ydb/core/testlib/tenant_helpers.h>
+#include <ydb/core/testlib/tenant_runtime.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -45,16 +45,10 @@ TTenantTestConfig ReadOnlyTestConfig() {
     return config;
 }
 
-NKikimrConfig::TAppConfig ReadOnlyTestAppConfig() {
-    NKikimrConfig::TAppConfig config;
-    config.MutableFeatureFlags()->SetEnableExternalSubdomains(false);
-    return config;
-}
-
 // Keep tenant creation, navigation and the tablet pipe real. Control only
 // replies to the mode transition so these tests need no tables or CDC streams.
 struct TEnv {
-    TTenantTestRuntime Runtime{ReadOnlyTestConfig(), ReadOnlyTestAppConfig()};
+    TTenantTestRuntime Runtime{ReadOnlyTestConfig()};
     const TActorId Sender = Runtime.Sender;
     std::optional<TStatus::StatusCode> FreezeStatus = TStatus::SUCCESS;
     std::optional<TStatus::StatusCode> ThawStatus = TStatus::SUCCESS;
@@ -99,14 +93,30 @@ struct TEnv {
     }
 
     void CreateDatabase(const TString& path, const TString& storage = "hdd") {
-        CheckCreateTenant(Runtime, TStatus::SUCCESS, TCreateTenantRequest(path).WithPools({{storage, 1}}));
+        auto event = MakeHolder<TEvConsole::TEvCreateTenantRequest>();
+        auto& request = *event->Record.MutableRequest();
+        request.set_path(path);
+        // This fixture has no tenant compute node for coordinators and mediators.
+        request.mutable_options()->set_disable_tx_service(true);
+        auto* pool = request.mutable_resources()->add_storage_units();
+        pool->set_unit_kind(storage);
+        pool->set_count(1);
+        Runtime.SendToConsole(event.Release());
+        auto operation = Receive<TEvConsole::TEvCreateTenantResponse>()->Get()->Record.GetResponse().operation();
+        if (!operation.ready()) {
+            operation = Wait(operation.id());
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), TStatus::SUCCESS, operation.DebugString());
+
+        Ydb::Cms::GetDatabaseStatusResult status;
         for (ui32 attempt = 0; attempt < 300; ++attempt) {
-            if (DatabaseStatus(path).state() == Ydb::Cms::GetDatabaseStatusResult::RUNNING) {
+            status = DatabaseStatus(path);
+            if (status.state() == Ydb::Cms::GetDatabaseStatusResult::RUNNING) {
                 return;
             }
             Runtime.SimulateSleep(TDuration::MilliSeconds(100));
         }
-        UNIT_FAIL("Database did not reach RUNNING: " << path);
+        UNIT_FAIL("Database did not reach RUNNING: " << status.ShortDebugString());
     }
 
     template <class TEv>

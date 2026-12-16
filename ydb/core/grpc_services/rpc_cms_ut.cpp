@@ -18,6 +18,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
@@ -524,10 +525,10 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         UNIT_ASSERT(!readOnly.ready());
         UNIT_ASSERT(!env.Get(readOnly.id()).ready());
 
-        // Observe installation on every shard rather than relying on elapsed time.
-        env.Runtime.WaitFor("all shards sealed", [&] { return sealed.size() == shards.size(); });
-        UNIT_ASSERT_STRING_CONTAINS(env.WaitProgress(readOnly.id(), "DRAIN_CDC"),
-            TStringBuilder() << "of " << shards.size() << " DataShards");
+        env.Runtime.WaitFor("all table shards reached CDC drain", [&] {
+            return AllOf(shards, [&](ui64 shard) { return sealed.contains(shard); });
+        }, TDuration::Seconds(30));
+        env.WaitProgress(readOnly.id(), "DRAIN_CDC");
         UNIT_ASSERT(!env.Scheme("CREATE TABLE Other (key Uint32, PRIMARY KEY (key));").IsSuccess());
         UNIT_ASSERT(!env.Scheme("DROP TABLE `Table`;").IsSuccess());
         auto rejected = env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);");

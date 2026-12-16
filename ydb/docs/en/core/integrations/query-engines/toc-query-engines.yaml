@@ -5,9 +5,13 @@ items:
   items:
   - name: Overview
     href: flink/index.md
-  - name: Quickstart
-    href: flink/quickstart.md
-  - name: Examples
-    href: flink/examples.md
-  - name: Reference
-    href: flink/reference.md
+  - name: "{{ ydb-short-name }} Connector"
+    items:
+    - name: Overview
+      href: flink/connector/index.md
+    - name: Quickstart
+      href: flink/connector/quickstart.md
+    - name: Examples
+      href: flink/connector/examples.md
+    - name: Reference
+      href: flink/connector/reference.md

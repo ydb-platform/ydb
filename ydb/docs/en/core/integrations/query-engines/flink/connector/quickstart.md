@@ -6,12 +6,12 @@ To complete the steps, you need Docker and Java 11 or later. You can check the J
 
 ## 1. Start {{ ydb-short-name }} {#start-ydb}
 
-Start a local {{ ydb-short-name }} database in Docker by following the instructions in [Quickstart](../../../quickstart.md#install), on the Docker tab. After the start:
+Start a local {{ ydb-short-name }} database in Docker by following the instructions in [Quickstart](../../../../quickstart.md#install), on the Docker tab. Once {{ ydb-short-name }} is running:
 
 - the database accepts connections at `localhost:2136`, and the database path is `/local`;
-- [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md) is available at [localhost:8765](http://localhost:8765).
+- [{{ ydb-ui-name }}](../../../../reference/ydb-ui/index.md) is available at [localhost:8765](http://localhost:8765).
 
-If you already have a {{ ydb-short-name }} database, you can skip this step. In this case, in the following steps, specify its [endpoint](../../../concepts/connect.md#endpoint) without the protocol in the `endpoint` option and its [path](../../../concepts/connect.md#database) in the `database` option, and configure [authentication](reference.md#authentication).
+If you already have a {{ ydb-short-name }} database, you can skip this step. In this case, in the following steps, specify its [endpoint](../../../../concepts/connect.md#endpoint) without the protocol in the `endpoint` option and its [path](../../../../concepts/connect.md#database) in the `database` option, and configure [authentication](reference.md#authentication).
 
 ## 2. Create a Topic {#create-topic}
 
@@ -25,7 +25,7 @@ CREATE TOPIC `orders` (
 );
 ```
 
-The `min_active_partitions` parameter sets the number of topic partitions. Other topic and consumer parameters are described in [CREATE TOPIC](../../../yql/reference/syntax/create-topic.md).
+The `min_active_partitions` parameter sets the number of topic partitions. Other topic and consumer parameters are described in [CREATE TOPIC](../../../../yql/reference/syntax/create-topic.md).
 
 ## 3. Install Apache Flink and the Connector {#install-flink}
 
@@ -62,7 +62,7 @@ The `min_active_partitions` parameter sets the number of topic partitions. Other
    SET 'execution.checkpointing.interval' = '10 s';
    ```
 
-   Without checkpoints, the sink does not guarantee delivery, and the source does not commit read positions to the consumer. For more information, see [Read Positions and Recovery](index.md#offsets).
+   Without checkpoints, the sink does not guarantee delivery, and the source does not commit read positions to the consumer. For more information, see [Read Positions and Recovery](reference.md#offsets).
 
 ## 5. Write Orders to the Topic {#write-orders}
 
@@ -138,7 +138,7 @@ The `min_active_partitions` parameter sets the number of topic partitions. Other
 
    The [CASE](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/dev/table/functions/systemfunctions/#conditional-functions) expression turns the status code into the order status: `created`, `paid`, or `cancelled`. The SQL Client submits the job to the cluster and prints its ID. The query runs asynchronously: the job keeps running in the cluster, and the SQL Client is ready to accept the next commands.
 
-   With parallelism 1, all messages go to one partition: the `fixed` partitioner, which is used by default, sends the messages of one subtask to one partition. The [Distribution Across Partitions](examples.md#partitioning) example shows how to distribute messages across partitions.
+   With parallelism 1, all messages go to one partition: the `fixed` strategy, which is used by default, sends the messages of one subtask to one partition. The [Distribution Across Partitions](examples.md#partitioning) example shows how to distribute messages across partitions.
 
 ## 6. Read Messages from the Topic {#read-orders}
 
@@ -179,22 +179,22 @@ The `min_active_partitions` parameter sets the number of topic partitions. Other
    SELECT * FROM orders_read;
    ```
 
-   In the `tableau` mode, the SQL Client prints rows as messages arrive. The `SELECT` query starts a separate job in the cluster, which takes the second TaskManager slot. The `event_time` values are shown in the time zone of the SQL Client session, and the `written_at` values in UTC.
-
-1. To stop reading, press Ctrl+C: the SQL Client stops the reading job and returns to the command prompt. The writing job keeps running.
+   In `tableau` mode, the SQL Client prints rows in the terminal. With the settings in this example, rows become visible after the corresponding checkpoint completes. The `SELECT` query starts a separate job in the cluster, which takes the second TaskManager slot. The `event_time` values are shown in the time zone of the SQL Client session, and the `written_at` values in UTC.
 
 ## 7. Check the Result {#check-results}
 
 While the reading job is running, check the result in the web UIs:
 
 - in the Apache Flink web UI at [localhost:8081](http://localhost:8081), the list of running jobs shows the writing and reading jobs. On the job page, the Checkpoints tab shows the completed checkpoints;
-- in {{ ydb-ui-name }} at [localhost:8765](http://localhost:8765), open the `orders` topic in the `/local` database. On the Partitions tab, select the `flink_quickstart` consumer: for each partition, you can see the end offset (End offset) and the position committed by the consumer (Committed offset). The consumer position grows after each completed checkpoint of the reading job.
+- in {{ ydb-ui-name }} at [localhost:8765](http://localhost:8765), open the `orders` topic in the `/local` database. On the Partitions tab, select the `flink_quickstart` consumer: for each partition, you can see the end offset (End offset) and the position committed by the consumer (Committed offset). The consumer position in the partition the writing job writes to grows after the reading job reads new messages and successfully commits the position after a completed checkpoint.
+
+To stop reading, press Ctrl+C in the SQL Client: the SQL Client stops the reading job and returns to the command prompt. The writing job keeps running.
 
 You have written a stream of orders to a {{ ydb-short-name }} topic and read it with the connector.
 
 ## Stopping the Environment {#stop}
 
-If you plan to go through the [examples](examples.md), do not stop the environment: they use the `orders` topic, the `orders` table, and the writing job from this guide.
+If you plan to go through the [examples](examples.md), do not stop the environment: they use the Apache Flink cluster, the local database, and the `orders` topic from this guide.
 
 To stop the environment:
 
@@ -204,10 +204,10 @@ To stop the environment:
    ./bin/stop-cluster.sh
    ```
 
-1. Stop the {{ ydb-short-name }} container as described in [Stop the cluster](../../../quickstart.md#stop).
+1. Stop the {{ ydb-short-name }} container as described in [Stop the cluster](../../../../quickstart.md#stop).
 
 ## What's Next {#whats-next}
 
-- [Examples](examples.md): stream filtering, message metadata, moving messages to another database, distribution across partitions, and delayed reading;
-- [Reference](reference.md): `ydb-topic` table options, message metadata, the DataStream API, authentication, and metrics;
-- [Overview](index.md): connector capabilities and how it works.
+- [Examples](examples.md): stream filtering, message metadata, copying messages between databases, distribution across partitions, and delayed reprocessing;
+- [Reference](reference.md): `ydb-topic` table options, message metadata, read positions, delivery guarantees, the DataStream API, authentication, and metrics;
+- [Overview](index.md): connector installation, features, and limitations.

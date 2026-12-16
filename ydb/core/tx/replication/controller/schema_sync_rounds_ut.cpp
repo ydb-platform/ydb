@@ -42,7 +42,7 @@ void AlterSourceEndpoint(TSchemaSyncEnv& env) {
 }
 
 // Edits only the controller's copy of the config.
-void SetControllerSchemaSync(TSchemaSyncEnv& env, bool enabled, ui64 rid = 0) {
+void SetControllerSchemaSync(TSchemaSyncEnv& env, bool enabled, ui64 rid = 0, bool followTopics = false) {
     rid = rid ? rid : env.GetReplicationId();
     const auto row = env.LocalQuery(Sprintf(R"((
         (let key '('('Id (Uint64 '%lu))))
@@ -52,6 +52,9 @@ void SetControllerSchemaSync(TSchemaSyncEnv& env, bool enabled, ui64 rid = 0) {
     UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
     UNIT_ASSERT_VALUES_EQUAL(config.GetSchemaSync().GetEnabled(), !enabled);
     config.MutableSchemaSync()->SetEnabled(enabled);
+    if (followTopics) {
+        config.MutableSchemaSync()->SetFollowTopics(true);
+    }
     TStringBuilder escaped;
     for (const unsigned char c : config.SerializeAsString()) {
         escaped << Sprintf("\\x%02x", c);
@@ -72,6 +75,29 @@ TSchemaSyncEnv::TFeatureFlags LegacyFlags() {
     return flags;
 }
 
+TSchemaSyncEnv::TFeatureFlags LegacyTopicFlags() {
+    auto flags = TSchemaSyncEnv::TopicFlags();
+    flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+    flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+    return flags;
+}
+
+const TString SrcTopic = "/Root/src/topic";
+const TString DstTopic = "/Root/dst/topic";
+
+std::optional<ui64> DstEndOffset(TSchemaSyncEnv& env, ui32 partition = 0) {
+    const auto desc = env.DescribeTopic(env.Destination, DstTopic);
+    if (!desc || desc->GetPartitions().size() <= partition || !desc->GetPartitions()[partition].GetPartitionStats()) {
+        return std::nullopt;
+    }
+    return desc->GetPartitions()[partition].GetPartitionStats()->GetEndOffset();
+}
+
+size_t DstPartitions(TSchemaSyncEnv& env) {
+    const auto desc = env.DescribeTopic(env.Destination, DstTopic);
+    return desc ? desc->GetPartitions().size() : 0;
+}
+
 THashSet<ui64> TargetIds(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
     THashSet<ui64> ids;
     for (const auto& target : desc.GetTargets()) {
@@ -88,7 +114,7 @@ bool HasOwnerMark(TSchemaSyncEnv& env, const TString& path) {
     return env.Destination.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().HasOwnerPathId();
 }
 
-// Holds the table navigates with SyncVersion of one path (the poller's destination describe) while closed;
+// Holds the table navigates of one path (the poller's destination describe) while closed;
 // fails the first ones while the fail count lasts.
 class TSchemeCacheGate: public TActor<TSchemeCacheGate> {
 public:
@@ -116,7 +142,7 @@ public:
         if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySet) {
             auto& request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
             const bool matches = AnyOf(request->ResultSet, [&](const auto& entry) {
-                return entry.SyncVersion && entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpTable
+                return entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpTable
                     && CanonizePath(entry.Path) == Path;
             });
             if (matches && FailCount->load() > 0) {
@@ -240,8 +266,8 @@ void UpgradeWhilePaused(TSchemaSyncEnv& env, ui64 tid, TChange&& change, const T
 }
 
 // The upgrade: the catalog starts on the next controller boot.
-void StartCatalog(TSchemaSyncEnv& env) {
-    SetControllerSchemaSync(env, true);
+void StartCatalog(TSchemaSyncEnv& env, bool followTopics = false) {
+    SetControllerSchemaSync(env, true, 0, followTopics);
     env.RebootController();
     env.WaitRound();
     env.WaitRound();
@@ -856,6 +882,25 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         env.WaitFor([&] {
             return env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["b"]];[[3u];["c"]]])";
         }, "the other replication still writes");
+    }
+
+    // The legacy controller does not follow partitions: adoption must not take the source count as applied.
+    Y_UNIT_TEST(LegacyTopicPartitionGrowthFollowedOnAdoption) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(3, 3));
+        UNIT_ASSERT_VALUES_EQUAL(DstPartitions(env), 1);
+
+        StartCatalog(env, true);
+        env.WaitFor([&] { return DstPartitions(env) == 3; }, "destination partitions");
+        env.WriteTopic(env.Source, SrcTopic, {"p2-a"}, 2);
+        env.WaitFor([&] { return DstEndOffset(env, 2) == 1u; }, "new partition mirrored");
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 2), (TVector<TString>{"p2-a"}));
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
     }
 }
 

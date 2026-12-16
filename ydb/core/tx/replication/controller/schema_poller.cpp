@@ -596,7 +596,6 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             entry.Path = SplitPath(path);
             entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath;
             entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
-            entry.SyncVersion = true;
         }
         DescribingDestinations = DestinationsDescribed = true;
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));

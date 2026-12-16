@@ -381,7 +381,9 @@ private:
             AdoptionDeferred.insert(target->GetId());
             return true; // not described: wait for a round that does
         }
-        const bool streamSeen = IsIn(seen.Streams, target->GetStreamName());
+        const bool streamSeen = target->GetKind() == TReplication::ETargetKind::Topic
+            ? IsTopicConsumerListed(seen.Streams, target->GetStreamConsumerName())
+            : IsIn(seen.Streams, target->GetStreamName());
         const bool streamReady = target->GetStreamState() == TReplication::EStreamState::Ready;
         if (streamReady && !streamSeen && !Ev->Get()->LegacyReadyStreams.contains(target->GetId())) {
             AdoptionDeferred.insert(target->GetId());
@@ -396,7 +398,7 @@ private:
         if (!sameSource) {
             Replication->RequestSchemaRound();
         }
-        row.PartitionCount = seen.PartitionCount;
+        row.PartitionCount = 0; // the destination's count is unknown: TryJoin follows the source one
         if (seen.DstIndexes) {
             TVector<TString> skipped;
             for (const auto& index : seen.Indexes) {
@@ -418,6 +420,9 @@ private:
             const TActorContext& ctx)
     {
         if (TryAdopt(row, seen, ctx)) {
+            if (row.TargetId && row.SrcIdentity) {
+                FollowPartitions(db, row, seen, ctx);
+            }
             return;
         }
         if (IsDstPathHeld(row)) {

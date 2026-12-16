@@ -1137,7 +1137,10 @@ public:
             return RuntimeError(message, status, issues, issueCode);
         };
 
-        // Sampling and follower recovery must not turn a failed precondition into a retryable error.
+        // Sampling and follower recovery must not make snapshot loss or a failed precondition retryable.
+        if (record.GetStatus().GetCode() == Ydb::StatusIds::GENERIC_ERROR) {
+            return replyError("Read request failed", NYql::NDqProto::StatusIds::GENERIC_ERROR);
+        }
         if (record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED) {
             const bool readBackup = Settings->GetReadHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY;
             return replyError(readBackup ? "Backup table read failed" : "Read precondition failed",

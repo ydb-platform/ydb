@@ -5014,6 +5014,10 @@ Y_UNIT_TEST(FullTextPreservesPreconditionFailure) {
     CheckFullTextReadResultError(Ydb::StatusIds::PRECONDITION_FAILED, EStatus::PRECONDITION_FAILED);
 }
 
+Y_UNIT_TEST(FullTextSnapshotUnavailable) {
+    CheckFullTextReadResultError(Ydb::StatusIds::GENERIC_ERROR, EStatus::GENERIC_ERROR);
+}
+
 Y_UNIT_TEST_TWIN(FullTextReadResultStatusRetryL2, LimitRowsPerRequest) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);

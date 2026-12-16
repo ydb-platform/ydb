@@ -86,7 +86,7 @@ Y_UNIT_TEST_SUITE(KqpStreamIndexes) {
         }
     }
 
-    Y_UNIT_TEST(BufferLookupPreservesPreconditionFailure) {
+    Y_UNIT_TEST_TWIN(BufferLookupPreservesReadError, LostSnapshot) {
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
         TKikimrRunner kikimr(settings);
@@ -108,10 +108,10 @@ Y_UNIT_TEST_SUITE(KqpStreamIndexes) {
             if (!injected && ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS
                     && runtime.FindActorName(ev->GetRecipientRewrite()) == "KQP_BUFFER_LOOKUP_ACTOR") {
                 auto* status = ev->Get()->Record.MutableStatus();
-                status->SetCode(Ydb::StatusIds::PRECONDITION_FAILED);
+                status->SetCode(LostSnapshot ? Ydb::StatusIds::GENERIC_ERROR : Ydb::StatusIds::PRECONDITION_FAILED);
                 auto* issue = status->AddIssues();
                 issue->set_severity(NYql::TSeverityIds::S_ERROR);
-                issue->set_message("Buffer lookup lost snapshot");
+                issue->set_message("Buffer lookup read failed");
                 injected = true;
             }
         });
@@ -120,8 +120,9 @@ Y_UNIT_TEST_SUITE(KqpStreamIndexes) {
                 TTxControl::BeginTx().CommitTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
         });
         UNIT_ASSERT(injected);
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Buffer lookup lost snapshot");
+        const auto expected = LostSnapshot ? EStatus::GENERIC_ERROR : EStatus::PRECONDITION_FAILED;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Buffer lookup read failed");
     }
 
     Y_UNIT_TEST_TWIN(InsertFull, overlap) {

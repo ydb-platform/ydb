@@ -95,7 +95,7 @@ Y_UNIT_TEST_SUITE(KqpSnapshotRead) {
                     return issue.GetMessage().contains("has no snapshot at");
                 }), result.GetIssues().ToString());
 
-            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::PRECONDITION_FAILED);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::GENERIC_ERROR);
 
             caught = true;
             break;

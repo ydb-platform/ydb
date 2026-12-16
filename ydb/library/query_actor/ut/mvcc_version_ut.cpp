@@ -443,12 +443,12 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
             }
         });
         const auto result = env.Run({ .Sql = sql, .Version = version });
-        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::PRECONDITION_FAILED, result.Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::GENERIC_ERROR, result.Issues.ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "snapshot");
         UNIT_ASSERT(result.ResultSets.empty());
 
         const auto retried = env.RunWithRetry(version, 1, sql);
-        UNIT_ASSERT_VALUES_EQUAL_C(retried.Status, Ydb::StatusIds::PRECONDITION_FAILED, retried.Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(retried.Status, Ydb::StatusIds::GENERIC_ERROR, retried.Issues.ToString());
         UNIT_ASSERT_STRING_CONTAINS(retried.Issues.ToString(), "snapshot");
         UNIT_ASSERT(retried.ResultSets.empty());
         if (StreamLookup) {
@@ -456,25 +456,27 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(ReadPreconditionFailureIsNotRetried, StreamLookup) {
+    Y_UNIT_TEST_QUAD(ReadErrorIsNotRetried, StreamLookup, LostSnapshot) {
         TSnapshotTestEnv env;
+        const auto expected = LostSnapshot ? Ydb::StatusIds::GENERIC_ERROR : Ydb::StatusIds::PRECONDITION_FAILED;
+        const auto message = LostSnapshot ? "Read snapshot lost" : "Resource pool has zero CPU quota";
         const auto reader = StreamLookup ? "KQP_STREAM_LOOKUP_ACTOR" : "KQP_SOURCE_READ_ACTOR";
         bool injected = false;
         auto observer = env.Runtime().AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
             if (!injected && ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS
                     && env.Runtime().FindActorName(ev->GetRecipientRewrite()) == reader) {
                 auto* status = ev->Get()->Record.MutableStatus();
-                status->SetCode(Ydb::StatusIds::PRECONDITION_FAILED);
+                status->SetCode(expected);
                 auto* issue = status->AddIssues();
                 issue->set_severity(NYql::TSeverityIds::S_ERROR);
-                issue->set_message("Table id 1 lost snapshot at 100:1");
+                issue->set_message(message);
                 injected = true;
             }
         });
         const auto result = env.RunWithRetry(Nothing(), 1, StreamLookup ? LookupSql : ReadSql);
         UNIT_ASSERT(injected);
-        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::PRECONDITION_FAILED, result.Issues.ToString());
-        UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "lost snapshot at");
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, expected, result.Issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), message);
         UNIT_ASSERT(result.ResultSets.empty());
     }
 

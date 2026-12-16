@@ -1824,6 +1824,10 @@ std::unique_ptr<TEvDataShard::TEvReadResult> MakeEvReadResult(ui32 nodeId) {
 
 const TDuration MaxTimePerIteration = TDuration::MilliSeconds(10);
 
+// Keep snapshot failures non-retryable. Some INSERT callers interpret
+// PRECONDITION_FAILED as a key conflict and may report success.
+constexpr auto SnapshotUnavailableStatus = Ydb::StatusIds::GENERIC_ERROR;
+
 TString ZeroReadQuotaError(const NKikimrTxDataShard::TEvRead& request) {
     return TStringBuilder() << "Request " << request.GetReadId() << " rejected, resource pool "
         << request.GetPoolId() << " has zero CPU quota";
@@ -2430,7 +2434,7 @@ public:
                     if (!isMvccReadable) {
                         SetStatusError(
                             Result->Record,
-                            Ydb::StatusIds::PRECONDITION_FAILED,
+                            SnapshotUnavailableStatus,
                             TStringBuilder() << "Table id " << tableId << " lost snapshot at "
                                 << state.ReadVersion << " shard " << Self->TabletID()
                                 << " with lowWatermark " << Self->GetSnapshotManager().GetLowWatermark()
@@ -3230,7 +3234,7 @@ private:
                 if (!isMvccReadable) {
                     SetStatusError(
                         Result->Record,
-                        Ydb::StatusIds::PRECONDITION_FAILED,
+                        SnapshotUnavailableStatus,
                         TStringBuilder() << "Table id " << tableId << " lost snapshot at "
                             << state.ReadVersion << " shard " << Self->TabletID()
                             << " with lowWatermark " << Self->GetSnapshotManager().GetLowWatermark()
@@ -3748,7 +3752,7 @@ public:
 
                         if (snapshotUnavailable) {
                             ReplyError(
-                                Ydb::StatusIds::PRECONDITION_FAILED,
+                                SnapshotUnavailableStatus,
                                 TStringBuilder() << "Table id " << tableId << " has no snapshot at "
                                     << state.ReadVersion << " shard " << Self->TabletID()
                                     << " with lowWatermark " << Self->GetSnapshotManager().GetLowWatermark()
@@ -4082,7 +4086,7 @@ public:
                 if (!isMvccReadable) {
                     SetStatusError(
                         Result->Record,
-                        Ydb::StatusIds::PRECONDITION_FAILED,
+                        SnapshotUnavailableStatus,
                         TStringBuilder() << "Table id " << tableId << " lost snapshot at "
                             << state.ReadVersion << " shard " << Self->TabletID()
                             << " with lowWatermark " << Self->GetSnapshotManager().GetLowWatermark()

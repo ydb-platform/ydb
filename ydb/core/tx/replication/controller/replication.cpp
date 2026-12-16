@@ -651,6 +651,7 @@ private:
     TActorId YdbProxy;
     THashSet<TActorId> TargetDescribers;
     TActorId TenantResolver; // TODO: Remove in next major release
+    ui64 TargetDescriberCursor = 0;
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
@@ -772,6 +773,22 @@ void TReplication::AddTargetDescriber(const TActorId& actorId) {
 
 void TReplication::RemoveTargetDescriber(const TActorId& actorId) {
     Impl->TargetDescribers.erase(actorId);
+}
+
+const THashSet<TActorId>& TReplication::GetTargetDescribers() const {
+    return Impl->TargetDescribers;
+}
+
+ui64 TReplication::GetTargetDescriberCursor() const {
+    return Impl->TargetDescriberCursor;
+}
+
+void TReplication::SetTargetDescriberCursor(ui64 value) {
+    Impl->TargetDescriberCursor = value;
+}
+
+ui64 TReplication::GetCredentialsRevision() const {
+    return Impl->CredentialsRevision;
 }
 
 ui64 TReplication::GetSchemeShardId() const {

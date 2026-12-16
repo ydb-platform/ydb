@@ -228,6 +228,7 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
     std::vector<TSliceToMerge> slicesToMerge;
     slicesToMerge.resize(splitPositions.GetPointsCount() + 1, TSliceToMerge(PathId, ModificationType));
     std::vector<NColumnShard::TWriteResult> writeResults;
+    TString cancelWritingReason;
     for (auto&& unit : WriteUnits) {
         const auto& originalBatch = unit.GetBatch();
         if (originalBatch->num_rows() == 0) {
@@ -241,8 +242,12 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
         std::shared_ptr<arrow::RecordBatch> pkBatch =
             NArrow::TColumnOperator().Extract(originalBatch.GetContainer(), Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->fields());
         writeResults.emplace_back(unit.GetData()->GetWriteMetaPtr(), unit.GetData()->GetSize(), pkBatch, false, originalBatch->num_rows());
+        if (batches.IsFail()) {
+            cancelWritingReason = batches.GetErrorMessage();
+            continue;
+        }
         ui32 idx = 0;
-        for (auto&& batch : batches) {
+        for (auto&& batch : *batches) {
             if (!!batch) {
                 slicesToMerge[idx].Add(originalBatch.BuildWithAnotherContainer(batch), unit.GetData());
             }
@@ -250,12 +255,11 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
         }
     }
     std::vector<TPortionWriteController::TInsertPortion> portionsToWrite;
-    TString cancelWritingReason;
     if (!Context.IsActive()) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
             {"event", "abort_execution"});
         cancelWritingReason = "execution aborted";
-    } else {
+    } else if (!cancelWritingReason) {
         for (auto&& i : slicesToMerge) {
             auto conclusion = i.Finalize(Context, portionsToWrite);
             if (conclusion.IsFail()) {

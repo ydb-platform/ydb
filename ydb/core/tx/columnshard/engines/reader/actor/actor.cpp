@@ -305,6 +305,28 @@ void TColumnShardScan::HandleScan(TEvents::TEvWakeup::TPtr& /*ev*/) {
 }
 
 bool TColumnShardScan::ProduceResults() noexcept {
+    try {
+        return ProduceResultsImpl();
+    } catch (...) {
+        OnUnexpectedException(CurrentExceptionMessage());
+        return false;
+    }
+}
+
+void TColumnShardScan::OnUnexpectedException(const TString& message) {
+    YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
+        {"event", "exception_on_scan"},
+        {"message", message},
+        {"finished", Finished});
+    if (Finished) {
+        return;
+    }
+    Finished = true;
+    SendScanError("exception on scan: " + message);
+    Finish(NColumnShard::TScanCounters::EStatusFinish::IteratorInternalErrorResult);
+}
+
+bool TColumnShardScan::ProduceResultsImpl() {
     auto g = Stats->MakeGuard("ProduceResults", IS_INFO_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN));
     //    TLogContextGuard gLogging(NActors::TLogContextBuilder::Build()("method", "produce result"));
 

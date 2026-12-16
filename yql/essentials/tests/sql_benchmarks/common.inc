@@ -1,3 +1,13 @@
+YQL_CURRENT_ABI_VERSION()
+
+SRCS(
+    benchmark.cpp
+)
+
+PEERDIR(
+    yql/essentials/tools/purebench/gbenchmark
+)
+
 IF (SANITIZER_TYPE)
     SIZE(LARGE)
     TIMEOUT(3000)

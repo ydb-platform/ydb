@@ -1,1 +1,5 @@
-SELECT decimal_value / integral_value AS quotient FROM Input;
+SELECT
+    left_value / right_value AS result
+FROM
+    Input
+;

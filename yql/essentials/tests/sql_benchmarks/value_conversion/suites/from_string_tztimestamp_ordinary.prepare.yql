@@ -1,0 +1,5 @@
+SELECT
+    '2000-03-15T12:34:56.123456,Europe/Moscow' AS operand
+FROM
+    Input
+;

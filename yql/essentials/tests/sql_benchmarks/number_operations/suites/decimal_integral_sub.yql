@@ -1,2 +1,5 @@
-SELECT decimal_value - integral_value AS minus
-FROM Input;
+SELECT
+    decimal_value - integral_value AS result
+FROM
+    Input
+;

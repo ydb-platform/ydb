@@ -1,0 +1,5 @@
+SELECT
+    EvaluateExpr(Unwrap(ListConcat(ListReplicate('я'u, 64u)))) AS value
+FROM
+    Input
+;

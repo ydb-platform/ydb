@@ -1,2 +1,5 @@
-SELECT scaled_left / scaled_right AS scaled
-FROM Input;
+SELECT
+    left_value / right_value AS result
+FROM
+    Input
+;

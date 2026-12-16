@@ -6,6 +6,7 @@ ydb/core/blobstorage/nodewarden/ut TBlobStorageWardenTest.DiskBallotPreservesVot
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.PartialDiskScopeMarkdown
 ydb/core/blobstorage/ut_blobstorage SpaceCheckForDiskReassign.Basic
 ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.BlobDeletedAfterMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.BlobDeletedBeforeMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CheckIntegrityAfterMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CopyNodataAfterDelete
@@ -35,6 +36,7 @@ ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VC
 ydb/core/client/ut TObjectStorageListingTest.TestSkipShards
 ydb/core/external_sources/hive_metastore/ut unittest.sole chunk
 ydb/core/external_sources/s3/ut unittest.sole chunk
+ydb/core/grpc_services/ut_cms CmsDatabaseReadOnly.OperationWaitsForTopicAckAndDisablingReadOnlyRestoresWrites
 ydb/core/http_proxy/ut/inside_ydb_ut TestYmqHttpProxy.TestDeferredTopicCreation_MessagingWhileTopicPending
 ydb/core/kqp/executer_actor/ut KqpExecuter.ResultChannelFlowControlPauseResume+ClientStats
 ydb/core/kqp/executer_actor/ut KqpExecuter.ResultChannelFlowControlPauseResume-ClientStats
@@ -66,6 +68,7 @@ ydb/core/mind/hive/ut THiveTestWithTenants.TestDrainViaMaintenanceApi
 ydb/core/mind/hive/ut THiveTestWithTenants.TestSetDown
 ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct_tablet/partition_ut TPartitionDirectTest.ShouldReplayAddHostAfterCompaction
 ydb/core/persqueue/pqtablet/partition/mlp/ut TMLPConsumerTests.FetchThrottledAtMinMessages
+ydb/core/persqueue/public/schema/ut DlqAcl.CreateTopicWithMlpConsumerSucceedsWithOnlyAlterSchemaOnDlqTopic
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.PQv0WriteOverrideOnDisabledCluster+removeOverride
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.PQv1WriteOverrideOnDisabledCluster+removeOverride
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.TopicWriteOverrideOnDisabledCluster+removeOverride
@@ -82,6 +85,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.RemovalErasesBa
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageFromNonZeroOffsetReportsDataLoss
 ydb/core/tx/schemeshard/ut_subdomain TSchemeShardSubDomainTest.Redefine
 ydb/library/actors/http/ut Http2Integration.Http2UpgradeFrom101
+ydb/library/actors/interconnect/ut InterconnectSessionV2Compression.TlsSessionWithBlockedWriteMigratesAndTimesOut
 ydb/library/query_actor/ut QueryActorTest.StreamQuery
 ydb/library/query_actor/ut unittest.sole chunk
 ydb/library/yql/providers/common/http_gateway/ut_large unittest.sole chunk
@@ -99,7 +103,6 @@ ydb/services/persqueue_v1/ut/direct_read_restore_ut TDirectReadRestoreRaceTest.S
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootBalancerOnlyCombinedStress
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootTabletOnlyCombinedStress
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_prestable-27-1-1_to_stable-26-4-1-COLUMN]
-ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-3-1_to_stable-26-4-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_prestable-27-1-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_stable-26-3-1-COLUMN]
 ydb/tests/compatibility/common test_followers.py.TestFollowersCompatibility.test_followers_compatability[mixed_prestable-27-1-1_and_stable-26-4-1]
@@ -143,7 +146,6 @@ ydb/tests/fq/streaming test_rescaling.py.TestRescaling.test_pq_source_rescaling_
 ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_projection_column_order[True]
 ydb/tests/fq/yds test_recovery.py.TestRecovery.test_recovery[ydb_cluster0]
 ydb/tests/fq/yds test_recovery_mz.py.TestRecovery.test_recovery[ydb_cluster0]
-ydb/tests/fq/yds test_select_timings.py.TestSelectTimings.test_select_timings[with_restart-aborted]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
 ydb/tests/functional/hive py3test.[*/*] chunk

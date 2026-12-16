@@ -248,18 +248,21 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
         TExprNode::TPtr stage;
         if ((graphStage->StorageType() == NYql::EStorageType::RowStorage)) {
             auto source = StageSources[rootIdx].at(id);
-            // Computed ranges are materialized in a separate transaction. A literal range is taken by the source as is.
             auto rowSettingsPtr = FindNode(source, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpReadRangesSourceSettings>(node); });
             if (rowSettingsPtr) {
                 auto rowSettings = TExprBase(rowSettingsPtr).Cast<TKqpReadRangesSourceSettings>();
+                auto ranges = rowSettings.RangesExpr().Ptr();
                 if (!rowSettings.RangesExpr().Maybe<TCoVoid>() && !rowSettings.RangesExpr().Maybe<TKqlKeyRange>()) {
-                    const auto materializeResult = BuildMaterialize(rootIdx, rowSettings.RangesExpr().Ptr());
-                    // clang-fomrat off
+                    ranges = BuildMaterialize(rootIdx, std::move(ranges));
+                }
+                auto settings = MaterializeReadLimit(rootIdx, rowSettings.Settings());
+                if (ranges != rowSettings.RangesExpr().Ptr() || settings != rowSettings.Settings().Ptr()) {
+                    // clang-format off
                     const auto newRowSettings = Build<TKqpReadRangesSourceSettings>(ctx, rowSettingsPtr->Pos())
                         .Table(rowSettings.Table())
                         .Columns(rowSettings.Columns())
-                        .Settings(rowSettings.Settings())
-                        .RangesExpr(materializeResult)
+                        .Settings(settings)
+                        .RangesExpr(ranges)
                         .ExplainPrompt(rowSettings.ExplainPrompt())
                     .Done().Ptr();
                     // clang-format on
@@ -294,31 +297,18 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
             auto readPtr = FindNode(stage, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpBlockReadOlapTableRanges>(node); });
             if (readPtr) {
                 auto read = TExprBase(readPtr).Cast<TKqpBlockReadOlapTableRanges>();
-                auto settings = TKqpReadTableSettings::Parse(read.Settings());
-                // Column shards take the limit as a literal or as a parameter, so compute any other limit.
-                const bool computeLimit = settings.ItemsLimit && !TCoUint64::Match(settings.ItemsLimit.Get())
-                    && !TCoParameter::Match(settings.ItemsLimit.Get());
-                if (!read.Ranges().Maybe<TCoVoid>() || computeLimit) {
-                    auto ranges = read.Ranges().Ptr();
-                    if (!read.Ranges().Maybe<TCoVoid>()) {
-                        ranges = BuildMaterialize(rootIdx, std::move(ranges));
-                    }
-                    if (computeLimit) {
-                        TypeAnnotate(settings.ItemsLimit);
-                        settings.SetItemsLimit(BuildMaterialize(rootIdx, settings.ItemsLimit, /*asTuple=*/false));
-                    }
-                    auto newSettings = settings.BuildNode(ctx, readPtr->Pos()).Ptr();
-                    // TKqpReadTableSettings does not keep the compute sharding keys, so carry them over.
-                    const auto& oldSettings = read.Settings().Ref();
-                    if (const auto groupBy = NYql::GetSetting(oldSettings, TKqpReadTableSettings::GroupByFieldNames)) {
-                        newSettings = NYql::AddSetting(*newSettings, groupBy, ctx);
-                    }
+                auto ranges = read.Ranges().Ptr();
+                if (!read.Ranges().Maybe<TCoVoid>()) {
+                    ranges = BuildMaterialize(rootIdx, std::move(ranges));
+                }
+                auto settings = MaterializeReadLimit(rootIdx, read.Settings());
+                if (ranges != read.Ranges().Ptr() || settings != read.Settings().Ptr()) {
                     // clang-format off
                     const auto newRead = Build<TKqpBlockReadOlapTableRanges>(ctx, readPtr->Pos())
                         .Table(read.Table())
                         .Ranges(ranges)
                         .Columns(read.Columns())
-                        .Settings(newSettings)
+                        .Settings(settings)
                         .ExplainPrompt(read.ExplainPrompt())
                         .Process(read.Process())
                     .Done().Ptr();
@@ -378,6 +368,19 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
         TopologicalSort(TDqPhyStage(finalResultStage), phyStages);
     }
     return phyStages;
+}
+
+// Row and column sources accept a literal or a parameter. Compute other counts alongside any computed ranges.
+TExprNode::TPtr TPhysicalQueryBuilder::MaterializeReadLimit(int rootIdx, const TCoNameValueTupleList& settings) {
+    const auto limit = NYql::GetSetting(settings.Ref(), TKqpReadTableSettings::ItemsLimitSettingName);
+    if (!limit || TCoUint64::Match(&limit->Tail()) || TCoParameter::Match(&limit->Tail())) {
+        return settings.Ptr();
+    }
+
+    auto count = limit->TailPtr();
+    TypeAnnotate(count);
+    auto param = BuildMaterialize(rootIdx, std::move(count), /*asTuple=*/false);
+    return RBOCtx.ExprCtx.ReplaceNode(settings.Ptr(), limit->Tail(), std::move(param));
 }
 
 TExprNode::TPtr TPhysicalQueryBuilder::BuildMaterialize(int rootIdx, TExprNode::TPtr node, bool asTuple) {

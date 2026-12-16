@@ -490,7 +490,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 a Uint64,
                 b String,
                 PRIMARY KEY (a)
-            );
+            ) WITH (PARTITION_AT_KEYS = (2, 4));
         )").GetValueSync();
         UNIT_ASSERT_C(schemeRes.IsSuccess(), schemeRes.GetIssues().ToString());
 
@@ -531,6 +531,37 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 "Expected a read in the reverse key order, AST: " << ast);
             UNIT_ASSERT_C(!ast.Contains("WideTopSort"), "The reverse row read needs no sort, AST: " << ast);
             UNIT_ASSERT_C(ast.Contains("DqCnMerge"), "Expected a merge connection out of the read stage, AST: " << ast);
+        }
+
+        // The last shard has one row. OFFSET can skip it and continue on the previous shard.
+        {
+            const TString query = R"(
+                DECLARE $n AS Uint64;
+                DECLARE $skip AS Uint64;
+                SELECT a FROM `/Root/t1` ORDER BY a DESC LIMIT $n OFFSET $skip;
+            )";
+            const auto ast = explainAst(query);
+            UNIT_ASSERT_C(ast.Contains("'\"Reverse\"") && ast.Contains("'\"ItemsLimit\""), ast);
+            auto check = [&](ui64 n, ui64 skip, const TString& expected, ui64 reads) {
+                auto params = db.GetParamsBuilder()
+                    .AddParam("$n").Uint64(n).Build()
+                    .AddParam("$skip").Uint64(skip).Build()
+                    .Build();
+                auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                    TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+                AssertTableReads(result, "/Root/t1", reads);
+            };
+            check(2, 1, "[[[3u]];[[2u]]]", 3);
+            check(1, 0, "[[[4u]]]", 1);
+            check(Max<ui64>(), 2, "[[[2u]];[[1u]];[[0u]]]", 5);
+        }
+
+        // A residual predicate can reject the first rows, so it must run before the limit.
+        {
+            auto ast = explainAst("DECLARE $n AS Uint64; SELECT a FROM `/Root/t1` WHERE b != 'v0' ORDER BY a LIMIT $n;");
+            UNIT_ASSERT_C(ast.Contains("'\"Sorted\"") && !ast.Contains("'\"ItemsLimit\""), ast);
         }
 
         // Negative control: ORDER BY b (non-PK) LIMIT 3 -> no pushdown, WideTopSort stays,

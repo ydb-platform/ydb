@@ -274,7 +274,9 @@ void TController::StopIndexedTableWorkers(const std::pair<ui64, ui64>& key) {
         return;
     }
 
-    if (!TargetsWithStoppedIndexedTable.insert(key).second) {
+    if (replication->GetState() == TReplication::EState::Error
+        && !TargetsWithStoppedIndexedTable.insert(key).second)
+    {
         return;
     }
 

@@ -15,6 +15,8 @@
 
 #include <util/generic/algorithm.h>
 
+#include <atomic>
+
 namespace NKikimr::NReplication::NController {
 
 namespace {
@@ -485,14 +487,20 @@ void AssertReplicaKept(TSchemaSyncEnv& env, const TString& ids, TStringBuf issue
     UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
 }
 
-// Serves navigates of one path with a later creation step: DescribeTopic disagrees with the listing, as another database would.
+enum class EGate {
+    LaterStep, // DescribeTopic disagrees with the listing, as another database would
+    LaterStepOrDenied, // every other DescribeTopic fails with SCHEME_ERROR: each round's last retry is an error
+    Denied, // every DescribeTopic fails with SCHEME_ERROR
+};
+
+// Serves navigates of one path as the shared mode says.
 class TCreationStepGate: public TActor<TCreationStepGate> {
 public:
-    TCreationStepGate(const TActorId& schemeCache, const TString& path, bool denyEveryOther = false)
+    TCreationStepGate(const TActorId& schemeCache, const TString& path, std::shared_ptr<std::atomic<EGate>> mode)
         : TActor(&TThis::StateWork)
         , SchemeCache(schemeCache)
         , Path(path)
-        , DenyEveryOther(denyEveryOther)
+        , Mode(std::move(mode))
     {
     }
 
@@ -523,9 +531,10 @@ private:
         const auto [sender, cookie] = it->second;
         Requesters.erase(it);
         auto result = ev->Release();
+        const auto mode = Mode->load();
         for (auto& entry : result->Request->ResultSet) {
-            // Every other DescribeTopic fails with SCHEME_ERROR: each round's last retry is an error.
-            if (DenyEveryOther && entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpList && ++Described % 2 == 0) {
+            const bool describe = entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpList;
+            if (describe && (mode == EGate::Denied || (mode == EGate::LaterStepOrDenied && ++Described % 2 == 0))) {
                 entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied;
             } else if (entry.Self) {
                 auto self = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo>(*entry.Self);
@@ -538,7 +547,7 @@ private:
 
     const TActorId SchemeCache;
     const TString Path;
-    const bool DenyEveryOther;
+    const std::shared_ptr<std::atomic<EGate>> Mode;
     ui64 Described = 0;
     ui64 LastId = 0;
     THashMap<ui64, std::pair<TActorId, ui64>> Requesters;
@@ -987,7 +996,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
     }
 
     // TxIds repeat across clusters: a followed topic whose creation step is disputed proves no source.
-    void CheckDisputedTopicCreation(bool denyEveryOther) {
+    void CheckDisputedTopicCreation(EGate gate, bool thenDenied = false) {
         const TString topic = "/Root/src/topic";
         TSchemaSyncEnv env(true, TSchemaSyncEnv::TopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
         env.WaitFor([&] {
@@ -1007,7 +1016,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
         auto& runtime = env.Source.GetRuntime();
         const auto schemeCache = runtime.GetLocalServiceId(MakeSchemeCacheID());
-        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TCreationStepGate(schemeCache, topic, denyEveryOther)));
+        auto mode = std::make_shared<std::atomic<EGate>>(gate);
+        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TCreationStepGate(schemeCache, topic, mode)));
         NKikimrSchemeOp::TReplicationDescription resume;
         resume.MutableState()->MutableStandBy();
         UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
@@ -1024,6 +1034,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
         }
 
+        if (thenDenied) {
+            // A later poll starts without the dispute: errors alone still tie nothing to the listing.
+            mode->store(EGate::Denied);
+            const TString undescribed = "Source identity not adopted: " + topic + " could not be described";
+            env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(undescribed); }, undescribed);
+            for (int i = 0; i < 5; ++i) {
+                Sleep(TDuration::Seconds(1));
+                const auto desc = env.Describe();
+                UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), undescribed, desc.ShortDebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+                UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+                UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+            }
+        }
+
         // Once listing and describe agree, the source is adopted and the target stays.
         runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
         env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
@@ -1031,12 +1057,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
     }
 
     Y_UNIT_TEST(UpgradedCatalogWaitsOutDisputedTopicCreation) {
-        CheckDisputedTopicCreation(false);
+        CheckDisputedTopicCreation(EGate::LaterStep);
     }
 
     // A describe error on a later retry does not hide the dispute an earlier describe found.
     Y_UNIT_TEST(UpgradedCatalogWaitsOutDisputeFollowedByDescribeErrors) {
-        CheckDisputedTopicCreation(true);
+        CheckDisputedTopicCreation(EGate::LaterStepOrDenied);
+    }
+
+    // A dispute in one poll and only describe errors in the next: the upgraded catalog still adopts nothing.
+    Y_UNIT_TEST(UpgradedCatalogWaitsOutDescribeErrorsAfterDispute) {
+        CheckDisputedTopicCreation(EGate::LaterStep, true);
     }
 
     // A paused catalog without identities has nothing to verify: the waiting create needs a walk that checks the source.

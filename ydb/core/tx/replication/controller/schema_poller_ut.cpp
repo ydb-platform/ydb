@@ -1934,6 +1934,34 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
     }
 
+    // A dispute in one round, only describe errors in the next: no round ties the followed topic to its listing.
+    Y_UNIT_TEST(DescribeErrorsAfterDisputeLeaveTopicUndescribed) {
+        TFixture f;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 99);
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/topic");
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/topic");
+
+        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(40, NYdb::EStatus::SCHEME_ERROR);
+        result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        UNIT_ASSERT_C(!result->Objects[0].Issue && result->Objects[0].Targets.empty(), "the topic is not decided on this round");
+        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/topic");
+
+        f.State->Errors.erase("topic:/Root/app/topic");
+        f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 10);
+        result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
+    }
+
     Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {
         TFixture f;
         f.Runtime.GetAppData().FeatureFlags.SetEnableTopicSchemaReplication(true);
@@ -1995,6 +2023,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             UNIT_ASSERT(!result->Version);
             UNIT_ASSERT(!IsIn(result->NotReplicated, "/Root/app/known"));
             UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/known"; }));
+            UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/known");
             UNIT_ASSERT(f.Calls("topic:/Root/app/known") > describes + 1);
         }
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/known"), 0);

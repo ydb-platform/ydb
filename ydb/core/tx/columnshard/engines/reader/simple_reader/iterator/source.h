@@ -173,6 +173,10 @@ public:
     }
 
     virtual void ClearResult() {
+        // The last page has no continuation to finish the wait in Execute().
+        if (ScriptCursor) {
+            ScriptCursor->FinishStepWait(GetContext()->GetCommonContext()->GetCounters());
+        }
         ClearStageData();
         MutableExecutionContext().Stop();
         StageResult.reset();

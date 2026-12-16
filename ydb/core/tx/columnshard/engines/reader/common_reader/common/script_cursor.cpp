@@ -10,13 +10,7 @@
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
-TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source) {
-    YDB_LOG_CREATE_CONTEXT(
-        {"sourceIdx", source.GetSourceIdx()},
-        {"tabletId", source.GetContext()->GetCommonContext()->GetReadMetadata()->GetTabletId()});
-    NMiniKQL::TThrowingBindTerminator bind;
-    const auto& context = *source.GetContext();
-    const auto& counters = context.GetCommonContext()->GetCounters();
+void TFetchingScriptCursor::FinishStepWait(const NColumnShard::TConcreteScanCounters& counters) {
     if (PendingStepWait) {
         const auto waitDuration = TMonotonic::Now() - PendingStepWait->StartedAt;
         const auto& pendingStep = Script->GetStep(PendingStepWait->StepIndex);
@@ -26,6 +20,16 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             counters.AddStepWait(pendingStep->GetMetastepKind(), pendingStep->GetName(), waitDuration);
         }
     }
+}
+
+TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source) {
+    YDB_LOG_CREATE_CONTEXT(
+        {"sourceIdx", source.GetSourceIdx()},
+        {"tabletId", source.GetContext()->GetCommonContext()->GetReadMetadata()->GetTabletId()});
+    NMiniKQL::TThrowingBindTerminator bind;
+    const auto& context = *source.GetContext();
+    const auto& counters = context.GetCommonContext()->GetCounters();
+    FinishStepWait(counters);
     if (StepStartInstant == TMonotonic::Zero()) {
         StepStartInstant = TMonotonic::Now();
     }

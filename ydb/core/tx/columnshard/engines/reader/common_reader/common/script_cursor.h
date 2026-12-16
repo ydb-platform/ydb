@@ -53,6 +53,8 @@ public:
         PendingStepWait = TPendingStepWait{ TMonotonic::Now(), CurrentStepIdx };
     }
 
+    void FinishStepWait(const NColumnShard::TConcreteScanCounters& counters);
+
     TString DebugString() const {
         return Script->GetStep(CurrentStepIdx)->DebugString();
     }

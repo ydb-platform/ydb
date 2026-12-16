@@ -1929,7 +1929,8 @@ TYtPath CopyOrTrivialMap(TPositionHandle pos, TExprBase world, TYtDSink dataSink
         for (auto item: outTable.RowSpec->GetType()->GetItems()) {
             columns.insert(item->GetName());
         }
-        for (auto item: outTable.RowSpec->GetAuxColumns()) {
+        const auto auxColumns = outTable.RowSpec->GetAuxColumns();
+        for (const auto& item : auxColumns) {
             columns.insert(item.first);
         }
 

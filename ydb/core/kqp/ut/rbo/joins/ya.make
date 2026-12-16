@@ -8,6 +8,7 @@ REQUIREMENTS(cpu:2)
 
 SRCS(
     kqp_rbo_lookup_join_ut.cpp
+    kqp_rbo_semi_join_isolation_ut.cpp
     kqp_rbo_yql_joins_ut.cpp
 )
 

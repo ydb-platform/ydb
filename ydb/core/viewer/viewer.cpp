@@ -6,6 +6,7 @@
 #include "json_handlers.h"
 #include "log.h"
 #include "viewer_request.h"
+#include "viewer_tenantinfo_access.h"
 #include <library/cpp/mime/types/mime.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/protobuf/json/proto2json.h>
@@ -163,7 +164,6 @@ public:
         NActors::TMon* mon = AppData(ctx)->Mon;
         if (mon) {
             TVector<TString> databaseAllowedSIDs;
-            TVector<TString> viewerAllowedSIDs;
             TVector<TString> monitoringAllowedSIDs;
             TVector<TString> administrationAllowedSIDs;
             {
@@ -176,14 +176,14 @@ public:
                 const auto& protoAllowedSIDs = KikimrRunConfig.AppConfig.GetDomainsConfig().GetSecurityConfig().GetViewerAllowedSIDs();
                 for (const auto& sid : protoAllowedSIDs) {
                     databaseAllowedSIDs.emplace_back(sid);
-                    viewerAllowedSIDs.emplace_back(sid);
+                    ViewerAllowedSIDs.emplace_back(sid);
                 }
             }
             {
                 const auto& protoAllowedSIDs = KikimrRunConfig.AppConfig.GetDomainsConfig().GetSecurityConfig().GetMonitoringAllowedSIDs();
                 for (const auto& sid : protoAllowedSIDs) {
                     databaseAllowedSIDs.emplace_back(sid);
-                    viewerAllowedSIDs.emplace_back(sid);
+                    ViewerAllowedSIDs.emplace_back(sid);
                     monitoringAllowedSIDs.emplace_back(sid);
                 }
             }
@@ -191,7 +191,7 @@ public:
                 const auto& protoAllowedSIDs = KikimrRunConfig.AppConfig.GetDomainsConfig().GetSecurityConfig().GetAdministrationAllowedSIDs();
                 for (const auto& sid : protoAllowedSIDs) {
                     databaseAllowedSIDs.emplace_back(sid);
-                    viewerAllowedSIDs.emplace_back(sid);
+                    ViewerAllowedSIDs.emplace_back(sid);
                     monitoringAllowedSIDs.emplace_back(sid);
                     administrationAllowedSIDs.emplace_back(sid);
                 }
@@ -222,7 +222,7 @@ public:
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
                 .AuthMode = requireCountersAuth ? TMon::EAuthMode::Enforce : TMon::EAuthMode::Disabled,
-                .AllowedSIDs = requireCountersAuth ? viewerAllowedSIDs : TVector<TString>(),
+                .AllowedSIDs = requireCountersAuth ? ViewerAllowedSIDs : TVector<TString>(),
             });
             // Healthcheck: extract user token for handler-side checks.
             // Do not enforce monitoring AllowedSIDs here.
@@ -237,14 +237,14 @@ public:
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
                 .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = viewerAllowedSIDs,
+                .AllowedSIDs = ViewerAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "pdisk",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
                 .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = viewerAllowedSIDs,
+                .AllowedSIDs = ViewerAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "operation",
@@ -441,7 +441,7 @@ public:
                     case EViewerEndpointAccessType::Monitoring:
                         return {TMon::EAuthMode::Enforce, monitoringAllowedSIDs};
                     case EViewerEndpointAccessType::Viewer:
-                        return {TMon::EAuthMode::Enforce, viewerAllowedSIDs};
+                        return {TMon::EAuthMode::Enforce, ViewerAllowedSIDs};
                     case EViewerEndpointAccessType::Database:
                         return {TMon::EAuthMode::Enforce, databaseAllowedSIDs};
                     case EViewerEndpointAccessType::Any: {
@@ -697,6 +697,7 @@ private:
     std::mutex JsonHandlersMutex;
     std::unordered_map<TString, TString> Redirect307;
     THashMap<TString, TEndpointAccessSettings> EndpointAccess;
+    TVector<TString> ViewerAllowedSIDs;
     const TKikimrRunConfig KikimrRunConfig;
     std::unordered_multimap<NKikimrViewer::EObjectType, TVirtualHandler> VirtualHandlersByParentType;
     std::unordered_map<NKikimrViewer::EObjectType, TContentHandler> ContentHandlers;
@@ -975,6 +976,9 @@ private:
             info["description"] = "YDB API for external introspection";
         }
         yaml["paths"] = GetSwaggerPathsYaml();
+        auto bearer = yaml["components"]["securitySchemes"]["bearerAuth"];
+        bearer["type"] = "http";
+        bearer["scheme"] = "bearer";
 
         return yaml;
     }
@@ -1215,6 +1219,12 @@ private:
         const TCgiParameters proxyParams(ev->Get()->Request->URL.After('?'));
         auto handler = JsonHandlers.FindHandler(path);
         if (handler) {
+            // POST checks a batch across databases. Enforce viewer access before
+            // the database-scoped GET checks, including on the legacy JSON alias.
+            if (ev->Get()->Request->Method == "POST" && handler == JsonHandlers.FindHandler("/viewer/tenantinfo")) {
+                Register(CreateTenantInfoAccessActor(ev, ViewerAllowedSIDs));
+                return;
+            }
             TString scopeError;
             switch (ValidateDatabaseScopedRequest(
                 path,

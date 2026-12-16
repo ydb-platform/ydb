@@ -40,9 +40,13 @@ struct TSchemaObject {
     TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
     TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
     ui32 PartitionCount = 0; // topics: the last source partition count acted on
-    // Not persisted: a blocked join is retried with a growing delay.
+    // A blocked join is retried with a growing delay.
     TInstant RetryAfter;
     TDuration RetryDelay;
+    // A failed removal of its targets is retried by rounds with a growing delay.
+    TInstant RemovalRetryAfter;
+    TDuration RemovalRetryDelay;
+    bool RemovalAttemptDelayed = false; // a failure of the current attempt has advanced the delay
 };
 
 struct TSchemaSyncState {
@@ -60,6 +64,17 @@ struct TSchemaSyncState {
     TSchemaObject* FindByTargetId(ui64 targetId);
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
+
+// Wall-clock checks that a backward clock step cannot stall: a deadline beyond its interval is due.
+bool IsIntervalDue(TInstant last, TInstant now, TDuration interval);
+bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now);
+bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now);
+// Failures of sibling targets within one attempt (until failed targets are retried) advance the delay once.
+void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now);
+// failedRemovalTables: TReplication::CollectFailedRemovalTables.
+bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashSet<ui64>& failedRemovalTables);
+// A failed drop of our destination or of the source stream, with no stream work left.
+bool IsFailedTargetRemoval(const TReplication::ITarget& target);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

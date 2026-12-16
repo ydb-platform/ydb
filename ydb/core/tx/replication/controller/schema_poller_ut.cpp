@@ -430,6 +430,36 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
     }
 
+    Y_UNIT_TEST(ThrottledVersionChangeSkipsTheWalk) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 43;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        request.VersionWalkAllowed = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!result->Walked);
+        // The new version is not reported, so the next allowed round still walks.
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+    }
+
+    Y_UNIT_TEST(ThrottleDoesNotDelayDueWalk) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 43;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = true;
+        request.VersionWalkAllowed = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 43);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
+    }
+
     Y_UNIT_TEST(DueWalkIgnoresVersion) {
         TFixture f;
         f.State->Paths["/Root"] = EType::Directory;

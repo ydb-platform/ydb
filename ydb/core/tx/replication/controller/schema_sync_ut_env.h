@@ -153,7 +153,7 @@ public:
     explicit TSchemaSyncEnv(bool schemaSync = true, const TFeatureFlags& flags = DefaultFlags(),
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
             const TString& endpointOverride = {}, const TString& sourceHost = {},
-            const TString& sourceToken = "root@builtin")
+            const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0)
         : Source(flags)
         , Destination(flags)
     {
@@ -165,6 +165,7 @@ public:
         }
         auto& runtime = Destination.GetRuntime();
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncMinVersionWalkIntervalSeconds(minVersionWalkIntervalSeconds);
         const auto service = runtime.Register(CreateReplicationService());
         ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld, SchemaChangeResultHeld, StoppedWorkers));
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), ServiceGate);

@@ -179,22 +179,73 @@ class TReplication::TImpl: public TLagProvider {
         return TDuration::Seconds(Max<ui32>(1, AppData()->ReplicationConfig.GetSchemaSyncPollIntervalSeconds()));
     }
 
+    const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const {
+        if (indexTarget.GetKind() != ETargetKind::IndexTable) {
+            return nullptr;
+        }
+
+        const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
+        for (const auto& [_, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
+                return target.Ptr.Get();
+            }
+        }
+
+        return nullptr;
+    }
+
+    THashSet<ui64> CollectFailedRemovalTables() const {
+        THashSet<ui64> tables;
+        TVector<const ITarget*> failedIndexes;
+        for (const auto& [id, target] : Targets) {
+            if (!IsFailedTargetRemoval(*target.Ptr)) {
+                continue;
+            }
+            if (target->GetKind() != ETargetKind::IndexTable) {
+                tables.insert(id);
+            } else {
+                failedIndexes.push_back(target.Ptr.Get());
+            }
+        }
+        if (failedIndexes.empty()) {
+            return tables;
+        }
+        THashMap<TString, ui64> tableByPath;
+        for (const auto& [id, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Table) {
+                tableByPath.emplace(CanonizePath(target->GetSrcPath()), id);
+            }
+        }
+        for (const auto* index : failedIndexes) {
+            if (const auto* id = tableByPath.FindPtr(CanonizePath(TString(ExtractParent(index->GetSrcIndexPath()))))) {
+                tables.insert(*id);
+            }
+        }
+        return tables;
+    }
+
     // The version alone may skip the walk only when nothing waits for a round's decision.
     bool IsWalkDue(TInstant now) const {
         if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
-            || VersionCoversScope != true)
+            || VersionCoversScope != true || SchemaWalkAgain)
         {
             return true;
         }
         const auto walkInterval = TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncWalkIntervalSeconds());
-        if (SchemaSync.LastWalkTime > now || now >= SchemaSync.LastWalkTime + walkInterval) {
+        if (IsIntervalDue(SchemaSync.LastWalkTime, now, walkInterval)) {
             return true;
         }
+        const auto failedRemovals = CollectFailedRemovalTables();
         for (const auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Blocked && !object.TargetId && !object.MissingCount
-                && now < object.RetryAfter)
+                && !IsBlockedRetryDue(object, now))
             {
                 continue; // a blocked join waits out its backoff; its cleanup is done
+            }
+            if ((object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked)
+                && IsRemovalBackingOff(object, now, failedRemovals))
+            {
+                continue; // a failed removal waits out its backoff
             }
             if (object.State != ESchemaObjectState::Active || object.MissingCount) {
                 return true;
@@ -211,14 +262,16 @@ class TReplication::TImpl: public TLagProvider {
             return;
         }
 
-        const auto now = ctx.Now();
-        if (!SchemaRoundRequested && now < NextSchemaRound) {
+        const auto monotonic = ctx.Monotonic();
+        if (!SchemaRoundRequested && monotonic < NextSchemaRound) {
             if (!SchemaRoundScheduled) {
                 SchemaRoundScheduled = true;
-                ctx.Schedule(NextSchemaRound - now, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
+                ctx.Schedule(NextSchemaRound - monotonic, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
             }
             return;
         }
+
+        const auto now = ctx.Now();
 
         TSchemaRoundRequest request;
         for (const auto& target : Config.GetSpecific().GetTargets()) {
@@ -232,6 +285,8 @@ class TReplication::TImpl: public TLagProvider {
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
+        request.VersionWalkAllowed = IsIntervalDue(SchemaSync.LastWalkTime, now,
+            TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncMinVersionWalkIntervalSeconds()));
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
@@ -590,6 +645,7 @@ private:
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
     std::optional<bool> VersionCoversScope; // known after a walk
+    bool SchemaWalkAgain = false;
 
     struct THold {
         TString Error;
@@ -613,7 +669,7 @@ private:
     TActorId SchemaPoller;
     ui64 SchemaPollerRevision = 0;
     ui64 SchemaRoundId = 0;
-    TInstant NextSchemaRound;
+    TMonotonic NextSchemaRound;
     bool SchemaRoundScheduled = false;
     bool SchemaRoundRequested = false;
     TActorId SchemaSyncReporter;
@@ -663,18 +719,7 @@ void TReplication::RemoveTarget(ui64 id) {
 }
 
 const TReplication::ITarget* TReplication::FindBaseTableTarget(const ITarget& indexTarget) const {
-    if (indexTarget.GetKind() != TReplication::ETargetKind::IndexTable) {
-        return nullptr;
-    }
-
-    const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
-    for (const auto* target : GetTargets()) {
-        if (target->GetKind() == TReplication::ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
-            return target;
-        }
-    }
-
-    return nullptr;
+    return Impl->FindBaseTableTarget(indexTarget);
 }
 
 TVector<TReplication::ITarget*> TReplication::GetTargets() const {
@@ -919,7 +964,7 @@ bool TReplication::DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId) 
     return true;
 }
 
-void TReplication::FinishSchemaRound(TInstant now, bool success) {
+void TReplication::FinishSchemaRound(TMonotonic now, bool success) {
     Impl->SchemaPoller = {};
     const auto interval = Impl->SchemaPollInterval();
     Impl->NextSchemaRound = now + (success ? interval : Min(interval, TDuration::Seconds(10)));
@@ -935,6 +980,14 @@ void TReplication::OnSchemaRoundTimer() {
 
 void TReplication::SetVersionCoversScope(bool value) {
     Impl->VersionCoversScope = value;
+}
+
+void TReplication::SetSchemaWalkAgain(bool value) {
+    Impl->SchemaWalkAgain = value;
+}
+
+THashSet<ui64> TReplication::CollectFailedRemovalTables() const {
+    return Impl->CollectFailedRemovalTables();
 }
 
 void TReplication::MarkLateTarget(ui64 id) {

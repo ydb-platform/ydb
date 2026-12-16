@@ -228,7 +228,7 @@ public:
 
     // Schema sync rounds: one poller at a time, started by Progress when due.
     bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
-    void FinishSchemaRound(TInstant now, bool success);
+    void FinishSchemaRound(TMonotonic now, bool success);
     // A deferred alter can bump the revision without ResetCredentials: forget its poller and rerun the round.
     bool DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId);
     void RequestSchemaRound();
@@ -239,6 +239,10 @@ public:
     // A target that joined late stays out of the replication's lag until it reports one.
     void MarkLateTarget(ui64 id);
     void SetVersionCoversScope(bool value);
+    // A walk left work for the next one (a partition increase waits for its destination): walk on the next poll.
+    void SetSchemaWalkAgain(bool value);
+    // Table targets whose own removal or an index's removal failed.
+    THashSet<ui64> CollectFailedRemovalTables() const;
     // A catalog target whose worker failed waits, workers stopped, for a round to decide.
     void HoldTarget(ui64 id, const TString& error);
     bool IsTargetHeld(ui64 id) const;

@@ -51,7 +51,14 @@ message TReplicationDefaults {
     // Schema sync: how often the source scope is polled, and how often it is walked regardless of its version.
     optional uint32 SchemaSyncPollIntervalSeconds = 11 [default = 60];
     optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
+<<<<<<< HEAD
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+    // Completed checksum comparisons retained per target. Zero disables pruning.
+    optional uint32 ChecksumHistoryLimit = 13 [default = 10];
+    // Schema sync: a source version change starts a walk at most this often; other triggers are not limited.
+    optional uint32 SchemaSyncMinVersionWalkIntervalSeconds = 14 [default = 60];
+>>>>>>> 213fefb3031 (fix: schema sync rounds survive clock steps and restarts (#63133))
 }
 
 message TStaticCredentials {

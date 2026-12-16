@@ -106,7 +106,7 @@ void TInflightInfo::OnWritten(TWriteHostsState hosts)
 void TInflightInfo::OnBelatedWrite(TWriteHostsState hosts)
 {
     Y_ABORT_UNLESS(hosts.Requested.Exclude(WriteHosts.Requested).Empty());
-    // A host answers fully only once.
+    // The last write response of a host comes only once.
     Y_ABORT_UNLESS(hosts.GetFullyAnswered()
                        .LogicalAnd(WriteHosts.GetFullyAnswered())
                        .Empty());
@@ -277,9 +277,14 @@ THostMask TInflightInfo::GetEraseNeeded() const
         .Exclude(EraseConfirmed);
 }
 
-THostMask TInflightInfo::GetHostsErasedByAddress() const
+THostMask TInflightInfo::GetHostsErasedByLsn() const
 {
-    return WriteHosts.WithCopy.Exclude(WriteHosts.Uncertain);
+    return WriteHosts.WithCopy.Exclude(WriteHosts.Uncertain).Exclude(Disabled);
+}
+
+THostMask TInflightInfo::GetHostsErasedByBarrier() const
+{
+    return WriteHosts.Requested.Exclude(GetHostsErasedByLsn());
 }
 
 bool TInflightInfo::IsDataOnlyInPBuffers() const
@@ -302,12 +307,10 @@ bool TInflightInfo::CanBeCoveredByRestoreBarrier() const
     if (IsDataOnlyInPBuffers() || PBuffersLockCount != 0) {
         return false;
     }
-    // Every host that has not confirmed the erase is disabled or is not
-    // erased by address.
+    // Every host that has not confirmed the erase is left to the barrier.
     const THostMask unerased = WriteHosts.Requested.Exclude(EraseConfirmed);
-    return !unerased.Empty() && unerased.Exclude(Disabled)
-                                    .LogicalAnd(GetHostsErasedByAddress())
-                                    .Empty();
+    return !unerased.Empty() &&
+           unerased.Exclude(GetHostsErasedByBarrier()).Empty();
 }
 
 void TInflightInfo::MarkCoveredByRestoreBarrier()
@@ -563,8 +566,7 @@ void TInflightInfo::CheckInvariants() const
 
     if (State == EState::PBufferErased) {
         Y_ABORT_UNLESS(
-            EraseConfirmed.Exclude(Disabled) ==
-            GetHostsErasedByAddress().Exclude(Disabled));
+            EraseConfirmed.Exclude(Disabled) == GetHostsErasedByLsn());
         Y_ABORT_UNLESS(PBuffersLockCount == 0);
     }
 }
@@ -585,7 +587,7 @@ void TInflightInfo::MaybeAdvanceToErased()
 {
     Y_ABORT_UNLESS(IsErasePhase());
 
-    if (AllPBuffersErased()) {
+    if (AllPBuffersErasedByLsn()) {
         SetState(EState::PBufferErased);
     }
 }
@@ -610,7 +612,7 @@ bool TInflightInfo::IsErasePhase() const
     return State == EState::PBufferFlushed;
 }
 
-bool TInflightInfo::AllPBuffersErased() const
+bool TInflightInfo::AllPBuffersErasedByLsn() const
 {
     return WriteHosts.Requested.Exclude(EraseConfirmed).Empty();
 }

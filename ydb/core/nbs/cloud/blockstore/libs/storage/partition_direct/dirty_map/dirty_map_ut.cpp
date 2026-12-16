@@ -163,7 +163,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
     }
 
     // A late error does not prove that the copy is absent, so that host is
-    // left to the restore barrier instead of an address erase.
+    // left to the restore barrier instead of an erase by lsn.
     Y_UNIT_TEST(ShouldCoverHostWithLateWriteErrorByRestoreBarrier)
     {
         auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
@@ -226,7 +226,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
     }
 
     // H0 has a copy, and its other write fails after the reply. No erase
-    // follows, so the belated answer itself has to move the restore barrier.
+    // follows, so the belated response itself has to move the restore
+    // barrier.
     Y_UNIT_TEST(ShouldAdvanceRestoreBarrierOnBelatedWriteError)
     {
         auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
@@ -307,7 +308,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         const auto range = TBlockRange16::WithLength(10, 10);
 
-        // The quorum is reached without H3, which has not answered yet.
+        // The quorum is reached without H3, which has not responded yet.
         dirtyMap->RegisterInflightWrite(MakeKey(5), range);
         dirtyMap->WriteFinished(
             MakeKey(5),
@@ -326,7 +327,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         EraseAll(eraseHints, *dirtyMap);
 
-        // H3 has not answered the write, so it is not erased. The record
+        // H3 has not responded to the write, so it is not erased. The record
         // stays until the restore barrier is persisted.
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
@@ -351,7 +352,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const auto range = TBlockRange16::WithLength(10, 10);
         const auto pending = THostMask::MakeOne(THostIndex{3});
 
-        // The quorum is reached without H3, which has not answered yet.
+        // The quorum is reached without H3, which has not responded yet.
         dirtyMap->RegisterInflightWrite(key, range);
         dirtyMap->WriteFinished(
             key,
@@ -369,7 +370,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
 
-        // The write to H3 succeeds after that: its copy is erased by address.
+        // The write to H3 succeeds after that: its copy is erased by lsn.
         dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, pending));
         UNIT_ASSERT_VALUES_EQUAL(
             "H3:1:5;",

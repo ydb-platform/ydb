@@ -1154,7 +1154,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
         // Host 2 is enabled again before the restore barrier is persisted: its
-        // copy is erased by address after all.
+        // copy is erased by lsn after all.
         inflightInfo.UpdateHosts(
             THostMask::MakeEmpty(),
             THostMask::MakeEmpty(),

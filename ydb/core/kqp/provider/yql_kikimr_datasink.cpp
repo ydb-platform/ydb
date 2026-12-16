@@ -82,6 +82,8 @@ private:
     }
 
     TStatus HandleCreateTable(TKiCreateTable node, TExprContext& ctx) override {
+        Y_UNUSED(ctx);
+
         auto cluster = node.DataSink().Cluster();
         auto table = node.Table();
 
@@ -90,6 +92,8 @@ private:
     }
 
     TStatus HandleAlterTable(TKiAlterTable node, TExprContext& ctx) override {
+        Y_UNUSED(ctx);
+
         auto cluster = node.DataSink().Cluster();
         auto table = node.Table();
 
@@ -98,6 +102,8 @@ private:
     }
 
     TStatus HandleDropTable(TKiDropTable node, TExprContext& ctx) override {
+        Y_UNUSED(ctx);
+
         auto cluster = node.DataSink().Cluster();
         auto table = node.Table();
 

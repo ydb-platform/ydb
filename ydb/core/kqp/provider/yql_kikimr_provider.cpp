@@ -1,9 +1,6 @@
 #include "yql_kikimr_provider_impl.h"
 
-#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
-
-#include <util/generic/algorithm.h>
 
 #include <array>
 #include <ydb/core/base/path.h>

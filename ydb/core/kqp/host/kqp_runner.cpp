@@ -27,7 +27,6 @@
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
-#include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_gc_transformer.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_opt_proposed_by_data.h>
@@ -386,6 +385,8 @@ private:
         // optimization and conversion phases follow each other, so a restart ends the conversion in progress.
         static const char oldRboPhases = 0;
 
+        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
+
         auto preparedExplainTransformer = traced(CreateKqpExplainPreparedTransformer(
             Gateway, Cluster, TransformCtx, &funcRegistry, *typesCtx, OptimizeCtx), "Build explain plan");
 
@@ -401,26 +402,23 @@ private:
             .AddCommonOptimization()
             .Add(CreateKqpConstantFoldingTransformer(OptimizeCtx, *typesCtx, Config), "ConstantFolding")
             .Add(CreateKqpColumnStatisticsRequester(Config, *typesCtx, SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, getTrace), "ColumnStatisticsRequester")
-            .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics");
-        auto addOptimizationStages = [&](TTransformationPipeline& pipeline) {
-            pipeline.Add(CreateKqpLogOptTransformer(OptimizeCtx, *typesCtx, Config), "LogicalOptimize")
-                .Add(CreateLogicalDataProposalsInspector(*typesCtx), "ProvidersLogicalOptimize")
-                .Add(CreateKqpPhyOptTransformer(OptimizeCtx, *typesCtx), "KqpPhysicalOptimize");
+            .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
+            .Add(CreateKqpLogOptTransformer(OptimizeCtx, *typesCtx, Config), "LogicalOptimize")
+            .Add(CreateLogicalDataProposalsInspector(*typesCtx), "ProvidersLogicalOptimize")
+            .Add(CreateKqpPhyOptTransformer(OptimizeCtx, *typesCtx), "KqpPhysicalOptimize");
 
-            if (sessionCtx->Config().UseBlockReader.Get().GetOrElse(false)) {
-                pipeline.Add(NDqs::CreateDqsRewritePhyBlockReadOnDqIntegrationTransformer(*typesCtx), "ReplaceWideReadsWithBlock");
-            }
+        if (sessionCtx->Config().UseBlockReader.Get().GetOrElse(false)) {
+            physicalOptimizePipeline.Add(NDqs::CreateDqsRewritePhyBlockReadOnDqIntegrationTransformer(*typesCtx), "ReplaceWideReadsWithBlock");
+        }
 
-            pipeline
-                .Add(CreatePhysicalDataProposalsInspector(*typesCtx), "ProvidersPhysicalOptimize")
-                .Add(CreateKqpFinalizingOptTransformer(OptimizeCtx), "FinalizingOptimize")
-                .Add(CreateKqpQueryPhasesTransformer(), "QueryPhases")
-                .Add(CreateKqpQueryEffectsTransformer(OptimizeCtx), "QueryEffects")
-                .Add(CreateKqpSinkPrecomputeTransformer(OptimizeCtx), "KqpSinkPrecompute")
-                .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery");
-        };
-        addOptimizationStages(physicalOptimizePipeline);
-        auto physicalOptimizeTransformer = CreateKqpQueryBlocksTransformer(physicalOptimizePipeline.Build(false));
+        auto physicalOptimizeTransformer = CreateKqpQueryBlocksTransformer(physicalOptimizePipeline
+            .Add(CreatePhysicalDataProposalsInspector(*typesCtx), "ProvidersPhysicalOptimize")
+            .Add(CreateKqpFinalizingOptTransformer(OptimizeCtx), "FinalizingOptimize")
+            .Add(CreateKqpQueryPhasesTransformer(), "QueryPhases")
+            .Add(CreateKqpQueryEffectsTransformer(OptimizeCtx), "QueryEffects")
+            .Add(CreateKqpSinkPrecomputeTransformer(OptimizeCtx), "KqpSinkPrecompute")
+            .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery")
+            .Build(false));
 
         auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
@@ -474,7 +472,7 @@ private:
             }
             return CreateCompositeGraphTransformer({
                 TTransformStage{prepare, "PreparePhysicalQuery", TIssuesIds::DEFAULT_ERROR},
-                TTransformStage{explain, "ExplainQuery", TIssuesIds::DEFAULT_ERROR}
+                TTransformStage{explain, "ExplainQuery", TIssuesIds::DEFAULT_ERROR} // TODO(sk): only on stats mode or if explain-only
             }, false);
         };
         Transformer = finish(CreateCompositeGraphTransformer(

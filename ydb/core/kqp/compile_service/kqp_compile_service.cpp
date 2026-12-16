@@ -1211,6 +1211,7 @@ TVector<TKqpQueryCacheSnapshot::TEntry> TKqpQueryCacheSnapshot::GetSnapshot() co
 
 bool TKqpQueryCache::Insert(const TKqpCompileResult::TConstPtr& compileResult) {
     TGuard<TAdaptiveLock> guard(Lock);
+
     auto ts = TInstant::Now();
     InsertQuery(compileResult);
 

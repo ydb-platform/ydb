@@ -640,7 +640,7 @@ TPreparedQueryHolder::TConstPtr CompilePreparedQuery(TKikimrRunner& kikimr, cons
     return response->Get()->CompileResult->PreparedQuery;
 }
 
-std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<TString>& tables, const TString& query, bool blockChannelsAuto = false) {
+TKikimrSettings MakeHashCompatibilitySettings(const TVector<TString>& tables, bool blockChannelsAuto = false) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
@@ -658,7 +658,11 @@ std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<T
 
     auto settings = NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false);
     settings.SetKqpSettings({MakeHashCompatibilityStatsSetting(tables)});
-    TKikimrRunner kikimr(settings);
+    return settings;
+}
+
+std::pair<TString, TString> ExplainHashCompatibilityQueryWithAst(const TVector<TString>& tables, const TString& query, bool blockChannelsAuto = false) {
+    TKikimrRunner kikimr(MakeHashCompatibilitySettings(tables, blockChannelsAuto));
 
     auto tableClient = kikimr.GetTableClient();
     auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
@@ -2641,6 +2645,80 @@ PRAGMA ydb.OptimizerHints = '
             TString("ColumnShardHashV1"),
             TStringBuilder() << "The remaining shuffle must match the preserved source hash: "
                              << JoinSeq(", ", hashFuncs) << "\n" << plan);
+    }
+
+    Y_UNIT_TEST_TWIN(ShuffleEliminationThroughLookupJoin, BlockHash) {
+        const TVector<TString> tables = {"a", "b", "l", "m"};
+        auto settings = MakeHashCompatibilitySettings(tables);
+        settings.FeatureFlags.SetEnableSeparationComputeActorsFromRead(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetTableClient();
+        auto tableSession = client.CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, {"a", "b"});
+        const auto ddl = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (id Int32 NOT NULL, k Int32, payload Int32, PRIMARY KEY (id));
+            CREATE TABLE `/Root/m` (id Int32 NOT NULL, k Int32, payload Int32, PRIMARY KEY (id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+
+        for (const auto& table : tables) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i32 id = 1; id <= 256; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int32(id)
+                    .AddMember("k").OptionalInt32(id)
+                    .AddMember("payload").OptionalInt32(id)
+                    .EndStruct();
+            }
+            const auto inserted = client.BulkUpsert("/Root/" + table, rows.EndList().Build()).GetValueSync();
+            UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+        }
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto check = [&](bool eliminate, ui32 cutoff, TStringBuf sql) {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.UseBlockHashJoin = '" << (BlockHash ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.OptShuffleElimination = '" << (eliminate ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.ShuffleEliminationJoinNumCutoff = '" << cutoff << "';\n"
+                << sql;
+            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+
+            const auto plan = TString{*result.GetStats()->GetPlan()};
+            const auto simplified = GetSimplifiedPlan(plan);
+            UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", "Lookup"), plan);
+            UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", BlockHash ? "BlockHash" : "Grace"), plan);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSet(0).RowsCount(), 256u, plan);
+            // The lookup preserves a.id's source partitioning. Only b.k needs to match it.
+            const auto expected = eliminate
+                ? TVector<TString>{"ColumnShardHashV1(b.k)"}
+                : TVector<TString>{"HashV2(a.id)", "HashV2(b.k)"};
+            UNIT_ASSERT_C(CollectHashShuffleDescriptions(plan) == expected, plan);
+        };
+
+        constexpr TStringBuf query = R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l b Shuffle) JoinOrder((a l) b)';
+            SELECT a.id, l.id, b.k
+            FROM `/Root/a` AS a
+            JOIN `/Root/l` AS l ON a.id = l.id
+            JOIN `/Root/b` AS b ON a.id = b.k
+        )";
+        check(false, 3, query);
+        // Eliminate shuffles during enumeration and after it.
+        check(true, 3, query);
+        check(true, 0, query);
+
+        // A downstream Map must preserve the scan layout through both lookups.
+        check(true, 4, R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l m Lookup) JoinType(a l m b Shuffle) JoinOrder(((a l) m) b)';
+            SELECT a.id, l.id, m.id, b.k
+            FROM `/Root/a` AS a
+            JOIN `/Root/l` AS l ON a.id = l.id
+            JOIN `/Root/m` AS m ON a.id = m.id
+            JOIN `/Root/b` AS b ON a.id = b.k
+        )");
     }
 
     Y_UNIT_TEST_TWIN(DistinctShuffleEliminationTPCHQ4, CompositePartitionKey) {

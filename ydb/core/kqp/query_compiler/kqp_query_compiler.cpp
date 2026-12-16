@@ -38,6 +38,7 @@
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/structured_token/yql_token_builder.h>
 
+#include <util/generic/adaptor.h>
 #include <util/generic/bitmap.h>
 
 namespace NKikimr::NKqp {
@@ -1034,8 +1035,7 @@ private:
         TExprContext& ctx,
         const TMap<ui64, ui32>& stagesMap,
         TRequestPredictor& rPredictor,
-        THashMap<TString, THashSet<TString>>& tablesMap,
-        THashMap<ui64, NKqpProto::TKqpPhyStage*>& physicalStageByID
+        THashMap<TString, THashSet<TString>>& tablesMap
     ) {
         TStagePredictor& stagePredictor = rPredictor.BuildForStage(stage, ctx);
         stagePredictor.Scan(stage.Program().Ptr());
@@ -1055,7 +1055,7 @@ private:
                 auto connection = input.Cast<TDqConnection>();
 
                 auto& protoInput = *stageProto.AddInputs();
-                FillConnection(connection, stagesMap, protoInput, ctx, tablesMap, physicalStageByID, &stage, inputIndex);
+                FillConnection(connection, stagesMap, protoInput, ctx, tablesMap, &stage, inputIndex);
                 protoInput.SetInputIndex(inputIndex);
             }
         }
@@ -1260,16 +1260,14 @@ private:
         bool hasPqSources = false;
 
         TMap<ui64, ui32> stagesMap;
-        THashMap<ui64, NKqpProto::TKqpPhyStage*> physicalStageByID;
         THashMap<TString, THashSet<TString>> tablesMap;
 
         TRequestPredictor rPredictor;
         for (const auto& stage : tx.Stages()) {
-            physicalStageByID[stage.Ref().UniqueId()] = txProto.AddStages();
-            CompileStage(stage, *physicalStageByID[stage.Ref().UniqueId()], ctx, stagesMap, rPredictor, tablesMap, physicalStageByID);
-            hasEffectStage |= physicalStageByID[stage.Ref().UniqueId()]->GetIsEffectsStage();
+            auto* compiledStage = txProto.AddStages();
+            CompileStage(stage, *compiledStage, ctx, stagesMap, rPredictor, tablesMap);
+            hasEffectStage |= compiledStage->GetIsEffectsStage();
             stagesMap[stage.Ref().UniqueId()] = txProto.StagesSize() - 1;
-            const auto* compiledStage = physicalStageByID[stage.Ref().UniqueId()];
             for (const auto& src : compiledStage->GetSources()) {
                 if (src.HasExternalSource() && src.GetExternalSource().GetType() == "PqSource") {
                     hasPqSources = true;
@@ -1281,7 +1279,16 @@ private:
             i.MutableProgram()->MutableSettings()->SetLevelDataPrediction(rPredictor.GetLevelDataVolume(i.GetProgram().GetSettings().GetStageLevel()));
         }
 
-        // Map connections produced by either optimization need partition-preserving task layout.
+        // A map needs its producer's partitioning. Walk backwards through any stream
+        // lookups so the original scan saves its shard-to-task mapping.
+        for (const auto& stage : Reversed(txProto.GetStages())) {
+            for (const auto& input : stage.GetInputs()) {
+                if (input.HasMap() || (stage.GetIsShuffleEliminated() && input.HasStreamLookup())) {
+                    txProto.MutableStages(input.GetStageIndex())->SetIsShuffleEliminated(true);
+                }
+            }
+        }
+
         const bool enableShuffleElimination = Config->OptShuffleElimination.Get().GetOrElse(Config->GetDefaultEnableShuffleElimination());
         txProto.SetEnableShuffleElimination(enableShuffleElimination);
         txProto.SetHasEffects(hasEffectStage);
@@ -1321,7 +1328,7 @@ private:
 
             auto& resultProto = *txProto.AddResults();
             auto& connectionProto = *resultProto.MutableConnection();
-            FillConnection(connection, stagesMap, connectionProto, ctx, tablesMap, physicalStageByID, nullptr, 0);
+            FillConnection(connection, stagesMap, connectionProto, ctx, tablesMap, nullptr, 0);
 
             const TTypeAnnotationNode* itemType = nullptr;
             switch (connectionProto.GetTypeCase()) {
@@ -2802,7 +2809,6 @@ private:
         NKqpProto::TKqpPhyConnection& connectionProto,
         TExprContext& ctx,
         THashMap<TString, THashSet<TString>>& tablesMap,
-        THashMap<ui64, NKqpProto::TKqpPhyStage*>& physicalStageByID,
         const TDqPhyStage* stage,
         ui32 inputIndex
     ) {
@@ -2895,10 +2901,6 @@ private:
         }
 
         if (connection.Maybe<TDqCnMap>()) {
-            auto stageID = connection.Output().Stage().Ref().UniqueId();
-            auto physicalStage = physicalStageByID[stageID];
-            Y_ENSURE(physicalStage != nullptr, TStringBuf{} << "stage#" << stageID);
-            physicalStage->SetIsShuffleEliminated(true);
             connectionProto.MutableMap();
             return;
         }

@@ -2,6 +2,8 @@
 
 #include <ydb/public/api/grpc/ydb_export_v1.grpc.pb.h>
 
+#include <ydb/library/testlib/helpers.h>
+
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/regex/pcre/regexp.h>
 
@@ -809,6 +811,45 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 "--exclude", "skip",
             }
         );
+    }
+
+    Y_UNIT_TEST_QUAD_F(ApplyAnchoredExcludePathsDuringClientExpansion, IsNfs, UseDbPath, TExportFixture) {
+        const TString root = UseDbPath ? GetDatabase() : GetDatabase() + "/export-root";
+        const TString nested = root + "/nested";
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root)
+            .ExpectChild(root, "table", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(root, "nested", Ydb::Scheme::Entry::DIRECTORY)
+            .ExpectListDirectory(nested)
+            .ExpectChild(nested, "table", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(nested, "omit", Ydb::Scheme::Entry::TABLE);
+
+        auto& exportService = Service<TExportImpl>();
+        if constexpr (!IsNfs) {
+            exportService.ExpectBucket(TEST_BUCKET)
+                .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key")
+                .ExpectS3SecretKey("test-access-key");
+        }
+        exportService.ExpectCommonSourcePrefix(UseDbPath ? TString{} : root)
+            .ExpectCommonDstPrefix(IsNfs ? "/dst" : "dst")
+            .ExpectItem(nested + "/table", IsNfs ? "" : "dst/nested/table");
+
+        TList<TString> options = {"--exclude", "^table$", "--exclude", "^/.*/omit$"};
+        if constexpr (!UseDbPath) {
+            options.insert(options.end(), {"--root-path", root});
+        }
+        RunCli(ExportArgs(options, /* database */ "", IsNfs));
+    }
+
+    Y_UNIT_TEST_F(ExcludeTableAtExportRootWithEmptyRelativePath, TExportFixture) {
+        const TString root = GetDatabase() + "/table";
+        Service<TSchemeImpl>().ExpectListDirectory(root, Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        TString error;
+        RunCli(ExportArgs({"--root-path", root, "--exclude", "^$"}), {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "No items to export after applying exclude filters");
     }
 
     Y_UNIT_TEST_F(SkipNotExportableItems, TExportFixture) {

@@ -114,7 +114,8 @@ namespace {
         NTable::TTableClient tableClient,
         TSettings& settings,
         const TVector<TRegExMatch>& exclusionPatterns,
-        const TFilterOp& filter = FilterTables)
+        const TFilterOp& filter,
+        TStringBuf relativeRoot)
     {
         auto items(std::move(settings.Item_));
         for (const auto& item : items) {
@@ -123,7 +124,7 @@ namespace {
             }
         }
 
-        ExcludeItems(settings, exclusionPatterns);
+        ExcludeItems(settings, exclusionPatterns, relativeRoot);
     }
 
 } // anonymous namespace
@@ -248,7 +249,7 @@ int TCommandExportToYt::Run(TConfig& config) {
 
     TSchemeClient schemeClient(driver);
     TTableClient tableClient(driver);
-    ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns);
+    ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns, FilterTables, /* relativeRoot */ "");
 
     TExportClient client(driver);
     TExportToYtResponse response = client.ExportToYt(std::move(settings)).GetValueSync();
@@ -470,7 +471,13 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TTableClient tableClient(driver);
 
     if (expandItems) {
-        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, FilterAllSupportedSchemeObjects);
+        TString relativeRoot;
+        if (!relativeDatabase) {
+            relativeRoot = CommonSourcePath ? CommonSourcePath : config.Database;
+            NConsoleClient::AdjustPath(relativeRoot, config);
+        }
+        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns,
+            FilterAllSupportedSchemeObjects, relativeRoot);
         if (relativeDatabase) {
             TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
             while (sourceRoot.ChopSuffix("/")) {

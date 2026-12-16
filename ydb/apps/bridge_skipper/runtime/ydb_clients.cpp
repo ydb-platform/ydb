@@ -403,13 +403,15 @@ void TTokenSource::Reload() {
     if (!File) {
         return;
     }
-    TMaybe<TString> token;
-    try {
-        token = Loader(File);
-    } catch (const yexception&) {
-        return;
-    }
     {
+        // Keep each read and publication together without blocking credential readers on I/O.
+        std::lock_guard reloadLock(ReloadMutex);
+        TMaybe<TString> token;
+        try {
+            token = Loader(File);
+        } catch (const yexception&) {
+            return;
+        }
         std::lock_guard lock(Mutex);
         if (Current->Value == *token) {
             return;

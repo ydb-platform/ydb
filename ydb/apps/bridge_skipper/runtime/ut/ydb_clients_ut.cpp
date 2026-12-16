@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -1164,6 +1165,32 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         request.reset();
         // No completed-request token history is retained by the shared logger.
         UNIT_ASSERT_VALUES_EQUAL(logging.Redact(text), "credential-A credential-A-longer-B [REDACTED]");
+    }
+
+    Y_UNIT_TEST(ConcurrentReloadsKeepTheNewToken) {
+        std::atomic<unsigned> reads = 0;
+        std::promise<void> firstReadStarted;
+        auto firstRead = firstReadStarted.get_future();
+        std::promise<void> secondReloadFinished;
+        auto secondReload = secondReloadFinished.get_future();
+        TTokenSource source(TString("unused"), TString("initial"), [&](const auto&) -> TMaybe<TString> {
+            if (reads.fetch_add(1) == 0) {
+                firstReadStarted.set_value();
+                // With serialized reloads the second read waits for this read to finish.
+                secondReload.wait_for(std::chrono::seconds(1));
+                return TString("before-rotation");
+            }
+            return TString("after-rotation");
+        });
+        std::thread first([&] { source.Reload(); });
+        firstRead.wait();
+        std::thread second([&] {
+            source.Reload();
+            secondReloadFinished.set_value();
+        });
+        first.join();
+        second.join();
+        UNIT_ASSERT_VALUES_EQUAL(source.GetAuthInfo(), "after-rotation");
     }
 
     Y_UNIT_TEST(TokenFileIsReReadBeforeUpdateAndAfterUnauthorized) {

@@ -128,6 +128,7 @@ private:
     std::shared_ptr<TTokenVersion> Capture() const;
     std::vector<TString> RedactionTokens(const std::shared_ptr<TTokenVersion>& first) const;
     TMaybe<TString> File;
+    std::mutex ReloadMutex;
     mutable std::mutex Mutex;
     std::shared_ptr<TTokenVersion> Current;
     mutable std::map<const TTokenVersion*, std::weak_ptr<TTokenVersion>> Active;

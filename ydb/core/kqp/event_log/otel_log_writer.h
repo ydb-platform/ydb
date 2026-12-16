@@ -20,6 +20,7 @@ public:
     TBaseOtelLogWriter(TArg&& arg)
         : TBase(std::forward<TArg>(arg))
         , Filter(TLogClass::CreateFilter())
+        , MessageTextWriter(TLogClass::CreateMessageTextWriter())
         , RequiredKeys(MakeRequiredKeys())
     {
     }
@@ -27,6 +28,7 @@ public:
     TBaseOtelLogWriter(NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings, TString logType)
         : TBase(std::move(settings), std::move(logType))
         , Filter(TLogClass::CreateFilter())
+        , MessageTextWriter(TLogClass::CreateMessageTextWriter())
         , RequiredKeys(MakeRequiredKeys())
     {
     }
@@ -38,6 +40,9 @@ public:
         NActors::NStructuredLog::TLogMessage filteredMessage = message;
         filteredMessage.StructuredMessage =
             message.StructuredMessage.SelectAttachedValues(RequiredKeys);
+        if (MessageTextWriter) {
+            filteredMessage.TextMessage = MessageTextWriter(message);
+        }
         TBase::Write(filteredMessage);
     }
 
@@ -53,6 +58,7 @@ private:
     }
 
     const TBaseEventLogWriter::TFilterFunction Filter;
+    const TBaseEventLogWriter::TMessageTextFunction MessageTextWriter;
     const std::set<std::vector<NActors::NStructuredLog::TKeyName>> RequiredKeys;
 };
 

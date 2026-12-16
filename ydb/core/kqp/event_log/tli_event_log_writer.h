@@ -23,10 +23,9 @@ public:
             return false;
         }
 
-        TStringValueExtractor extractor;
-        const auto extractedComponentName = extractor.ExtractValue(
+        const auto extractedComponentName = Extractor->ExtractValue(
             message.StructuredMessage, std::vector<TKeyName>{"component"});
-        const auto messageText = extractor.ExtractValue(
+        const auto messageText = Extractor->ExtractValue(
             message.StructuredMessage, std::vector<TKeyName>{"message"});
         if (!messageText.has_value()) {
             return false;
@@ -40,6 +39,22 @@ private:
     const int Component;
     const TString ComponentName;
     const std::set<std::string> Messages;
+    std::shared_ptr<TStringValueExtractor> Extractor = std::make_shared<TStringValueExtractor>();
+};
+
+class TTliEventLogMessageTextRewriter {
+public:
+    TString operator()(const NActors::NStructuredLog::TLogMessage& message) const {
+        const auto messageText = Extractor->ExtractValue(
+            message.StructuredMessage, std::vector<TKeyName>{"message"});
+        if (messageText.has_value()) {
+            return messageText.value();
+        }
+        return message.TextMessage;
+    }
+
+private:
+    std::shared_ptr<TStringValueExtractor> Extractor = std::make_shared<TStringValueExtractor>();
 };
 
 class TTliEventLogCommon {
@@ -60,7 +75,6 @@ public:
         return "tli-datashard";
     }
 
-
     static TVector<std::shared_ptr<TEventLogColumn>> GetColumns() {
         auto notNull = TEventLogColumn::TDatabaseSettings::NotNull();
         auto notNullDict = TEventLogColumn::TDatabaseSettings::NotNull().SetDictionary(true);
@@ -78,6 +92,10 @@ public:
 
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TTliEventLogFilter(NKikimrServices::TLI, "DataShard", GetMessages());
+    }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return TTliEventLogMessageTextRewriter{};
     }
 
     static std::set<std::string> GetMessages() {
@@ -117,6 +135,10 @@ public:
 
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TTliEventLogFilter(NKikimrServices::TLI, "SessionActor", GetMessages());
+    }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return TTliEventLogMessageTextRewriter{};
     }
 
     static std::set<std::string> GetMessages() {

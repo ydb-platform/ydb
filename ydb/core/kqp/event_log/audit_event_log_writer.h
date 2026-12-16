@@ -26,14 +26,14 @@ public:
             return true;
         }
 
-        TStringValueExtractor extractor;
-        const auto& component = extractor.ExtractValue(
+        const auto& component = Extractor->ExtractValue(
             message.StructuredMessage, std::vector<TKeyName>{"component"});
         return component.has_value() && component.value() == ComponentName;
     }
 
 private:
     TString ComponentName;
+    std::shared_ptr<TStringValueExtractor> Extractor = std::make_shared<TStringValueExtractor>();
 };
 
 class TAuditEventLogCommon {
@@ -109,6 +109,11 @@ public:
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("schemeshard");
     }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
+    }
+
 };
 
 class TGrpcProxyEventLog {
@@ -145,6 +150,10 @@ public:
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("grpc-proxy");
     }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
+    }
 };
 
 class TGrpcConnEventLog {
@@ -160,6 +169,10 @@ public:
 
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("grpc-conn");
+    }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
     }
 };
 
@@ -182,6 +195,10 @@ public:
 
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("grpc-login");
+    }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
     }
 };
 
@@ -208,6 +225,11 @@ public:
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("monitoring");
     }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
+    }
+
 };
 
 class TAuditServiceEventLog {
@@ -224,6 +246,11 @@ public:
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("audit-service");
     }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
+    }
+
 };
 
 class TBscEventLog {
@@ -246,6 +273,11 @@ public:
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("bsc");
     }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
+    }
+
 };
 
 class TDistconfEventLog {
@@ -268,6 +300,11 @@ public:
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("distconf");
     }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
+    }
+
 };
 
 class TWebLoginEventLog {
@@ -284,6 +321,11 @@ public:
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("web-login");
     }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
+    }
+
 };
 
 class TConsoleEventLog {
@@ -305,6 +347,10 @@ public:
 
     static TBaseEventLogWriter::TFilterFunction CreateFilter() {
         return TAuditEventLogFilter("console");
+    }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
     }
 };
 

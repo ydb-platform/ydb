@@ -59,6 +59,10 @@ public:
                 message.TextMessage == GetMessageText();
         };
     }
+
+    static TBaseEventLogWriter::TMessageTextFunction CreateMessageTextWriter() {
+        return {};
+    }
 };
 
 } // namespace NKikimr::NKqp::NEventLog

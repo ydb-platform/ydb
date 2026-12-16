@@ -40,7 +40,8 @@ public:
     TBaseColumnShardLogWriter(
         TDatabaseSettings settings,
         TVector<std::shared_ptr<TEventLogColumn>>&& columns,
-        TFilterFunction filter);
+        TFilterFunction filter,
+        TMessageTextFunction messageTextWriter = {});
 
     const TDatabaseSettings& GetDatabaseSettings() const {
         return Settings;
@@ -82,6 +83,7 @@ private:
         TDatabaseSettings settings,
         TVector<std::shared_ptr<TEventLogColumn>>&& columns,
         TFilterFunction filter,
+        TMessageTextFunction messageTextWriter,
         TValidatedSettingsTag);
 };
 
@@ -89,7 +91,11 @@ template <typename TLogClass>
 class TColumnShardLogWriter : public TBaseColumnShardLogWriter {
 public:
     TColumnShardLogWriter(TDatabaseSettings settings) :
-        TBaseColumnShardLogWriter(settings, std::move(TLogClass::GetColumns()), std::move(TLogClass::CreateFilter()))
+        TBaseColumnShardLogWriter(
+            settings,
+            std::move(TLogClass::GetColumns()),
+            std::move(TLogClass::CreateFilter()),
+            std::move(TLogClass::CreateMessageTextWriter()))
     {}
 
     static TStringBuf GetSinkSourceName() {

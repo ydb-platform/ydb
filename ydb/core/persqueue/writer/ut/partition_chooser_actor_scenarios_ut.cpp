@@ -256,6 +256,7 @@ private:
     }
 
     void Handle(NKqp::TEvKqp::TEvQueryRequest::TPtr& ev, const TActorContext& ctx) {
+        UNIT_ASSERT(ev->Get()->IsInternalCall());
         const bool isUpdate = ev->Get()->Record.GetRequest().GetTxControl().commit_tx();
         auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
 

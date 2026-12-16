@@ -1539,6 +1539,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                                                                                  Settings.Decompress_,
                                                                                  serverBytesSize,
                                                                                  committedOffset);
+        if (ReaderMetrics) {
+            decompressionInfo->ReceivedAt = receivedAt;
+        }
         // TODO (ildar-khisam@): share serverBytesSize between partitions data according to their actual sizes;
         //                       for now whole serverBytesSize goes with first (and only) partition data.
         serverBytesSize = 0;
@@ -3717,6 +3720,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
     i64 maxOffset = 0;
     i64 dataProcessed = 0;
     size_t messagesProcessed = 0;
+    std::optional<TReaderDecompressionMetrics::TTask> timings;
     for (const TMessageRange& messages : Messages) {
         auto& batch = *parent->ServerMessage.mutable_batches(messages.Batch);
         for (size_t i = messages.MessageRange.first; i < messages.MessageRange.second; ++i) {
@@ -3747,7 +3751,9 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                         if (batchCodec != Ydb::Topic::CODEC_RAW
                             && batchCodec != Ydb::Topic::CODEC_UNSPECIFIED
                         ) {
+                            TReaderDecompressionMetrics::TTask::Start(timings, PartitionStream->GetMetricsTopic(), parent->ReceivedAt);
                             const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(batch.codec()));
+                            auto timer = TReaderDecompressionMetrics::TTask::TimeCodec(timings, batch.codec());
                             codecResult = codecImpl->DecompressData(data.data());
                         } else {
                             codecResult.Messages.push_back(TDecompressedMessage{
@@ -3780,6 +3786,11 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
             auto decompressedData = parent->BuildDecompressedData(PartitionStream, messages.Batch, i, codecResult);
             DecompressedSize += decompressedData.DataSize;
             messagesProcessed += decompressedData.MessagesTaken;
+            if constexpr (!UseMigrationProtocol) {
+                if (timings) {
+                    timings->Prepared(batch.codec(), decompressedData.Messages.size());
+                }
+            }
             parent->PutDecompressedData(messages.Batch, i, std::move(decompressedData));
         }
     }
@@ -3805,6 +3816,9 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
     parent->SourceDataNotProcessed -= dataProcessed;
     auto expected = EDecompressionTaskState::InProcess;
     if (Ready->State.compare_exchange_strong(expected, EDecompressionTaskState::Ready)) {
+        if (timings) {
+            timings->Ready();
+        }
         if (auto session = parent->CbContext->LockShared()) {
             session->GetEventsQueue()->SignalReadyEvents(PartitionStream);
         }

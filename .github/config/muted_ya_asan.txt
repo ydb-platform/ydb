@@ -9,6 +9,7 @@ ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSerializableRW
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSnapshotRO
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationStaleRO
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationStrictSerializableRW
+ydb/library/actors/interconnect/ut InterconnectSessionV2Compression.TlsSessionWithBlockedWriteMigratesAndTimesOut
 ydb/tests/compatibility/federated_queries test_external_data_source.py.TestExternalDataTableMixedCluster.test_external_data_source[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/federated_queries test_external_data_source_secret.py.TestExternalDataSourceSecretCompatibilityMixedCluster.test_external_data_source_secret_object_schema_compatibility[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_exact_feature_config[rolling_stable-26-4-1_to_prestable-27-1-1]
@@ -46,6 +47,7 @@ ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedClust
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_from_mid_blob_offset[mixed_stable-26-4-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_from_mid_blob_offset[mixed_stable-26-4-1_and_stable-26-3-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_mid_blob_survives_tablet_move[mixed_prestable-27-1-1_and_stable-26-4-1]
+ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_mid_blob_survives_tablet_move[mixed_stable-26-4-1_and_stable-26-3-1]
 ydb/tests/compatibility/udf test_datetime2.py.TestDatetime2.test_all[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/workloads test_simple_reader.py.TestSimpleReaderRestartToAnotherVersion.test_simple_reader_version_upgrade[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_simple_reader.py.TestSimpleReaderRestartToAnotherVersion.test_simple_reader_version_upgrade[restart_stable-26-4-1_to_prestable-27-1-1]
@@ -58,9 +60,7 @@ ydb/tests/functional/nbs test_nbs_load_actor.py.TestNbsLoadActor.test_nbs_load_a
 ydb/tests/functional/nbs test_nbs_load_actor.py.TestNbsLoadActor.test_nbs_load_actor_write
 ydb/tests/functional/tpc/large py3test.[test_tpcds.py */*] chunk
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1.test_tpcds[14]
-ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1.test_tpcds[64]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1DecimalNative.test_tpcds[14]
-ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1DecimalNative.test_tpcds[64]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS1.test_tpcds[10]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS1.test_tpcds[11]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS1.test_tpcds[12]
@@ -314,9 +314,28 @@ ydb/tests/functional/tpc/medium test_clickbench.py.TestClickbenchPg.test_clickbe
 ydb/tests/functional/tpc/medium test_clickbench.py.TestClickbenchPg.test_clickbench[Query42]
 ydb/tests/functional/tpc/medium test_clickbench_wm.py.TestClickbenchWM.test
 ydb/tests/functional/tpc/medium test_clickbench_wm.py.TestClickbenchWMComputeSchedulerP1T1.test
-ydb/tests/stress/compare_index_performance/tests test_compare.py.TestCompareIndexPerformance.test_vector
-ydb/tests/stress/oltp_workload/tests py3test.sole chunk
-ydb/tests/stress/oltp_workload/tests test_workload.py.TestYdbWorkload.test
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[10]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[11]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[12]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[13]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[14]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[15]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[16]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[17]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[18]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[19]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[1]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[20]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[21]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[22]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[2]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[3]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[4]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[5]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[6]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[7]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[8]
+ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[9]
 ydb/tests/stress/oltp_workload/tests/soak py3test.sole chunk
 ydb/tests/stress/oltp_workload/tests/soak test_feature_index_soak.py.TestFeatureIndexSoak.test_feature_index_soak
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_board_workload.py] chunk
@@ -334,5 +353,3 @@ ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPa
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_read[old_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_read[scale_aware_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingWorkload.test
-ydb/tests/stress/vector_workload/tests py3test.sole chunk
-ydb/tests/stress/vector_workload/tests test_workload.py.TestYdbVectorWorkload.test

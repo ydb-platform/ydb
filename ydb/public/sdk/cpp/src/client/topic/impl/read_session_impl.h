@@ -28,6 +28,7 @@
 #include <util/digest/numeric.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -254,6 +255,9 @@ public:
     using TPtr = std::shared_ptr<TDataDecompressionInfo<UseMigrationProtocol>>;
     using TMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TMessage;
     using TCompressedMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage;
+
+    // Set before tasks are planned; zero without metrics.
+    std::chrono::steady_clock::time_point ReceivedAt;
 
     struct TDecompressedData {
         std::vector<TMessage> Messages;

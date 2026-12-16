@@ -143,6 +143,9 @@ inline constexpr std::string_view kTopicReaderLocalBufferMessages = "ydb.topic.r
 inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax = "ydb.topic.reader.local_buffer.message_age.max";
 inline constexpr std::string_view kTopicReaderCreditBalanceBytes = "ydb.topic.reader.credit_balance_bytes";
 
+inline constexpr std::string_view kTopicReaderCompressionDuration = "ydb.topic.reader.compression.duration";
+inline constexpr std::string_view kTopicReaderMessageProcessingDuration = "ydb.topic.reader.message.processing.duration";
+
 inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
 inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
 
@@ -172,6 +175,11 @@ inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax =
     "Current age in seconds of the oldest logical message across all topics owned by the Reader and not yet delivered to the application.";
 inline constexpr std::string_view kTopicReaderCreditBalanceBytes =
     "Reader-wide signed sum of requested bytes minus received bytes for active Topic read streams.";
+
+inline constexpr std::string_view kTopicReaderCompressionDuration =
+    "Elapsed seconds inside one Topic codec decompression call, excluding SDK queue wait and all work before and after the codec call.";
+inline constexpr std::string_view kTopicReaderMessageProcessingDuration =
+    "Seconds from SDK receipt to readiness for each prepared Topic message that required decompression.";
 
 inline constexpr std::string_view kTopicReaderReceivedBytes =
     "The number of bytes reported by received Topic read responses.";
@@ -216,6 +224,10 @@ inline constexpr std::string_view kDatabase   = "database";
 inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
+
+inline constexpr std::string_view kCodec = "codec";
+inline constexpr std::string_view kOutcome = "outcome";
+using SpanAttr::kErrorType;
 
 inline constexpr std::string_view kRetryDecision = "retry_decision";
 inline constexpr std::string_view kStatusCode = "status_code";

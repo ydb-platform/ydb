@@ -150,6 +150,8 @@ message TEvRegisterAgentResult {
     repeated TEvPushNotify.TInvalidatedStep InvalidatedSteps = 8;
     optional uint64 HotWriteCreditEpoch = 9;
     optional uint32 BridgeGroupGeneration = 11;
+    // The tablet recalls unused grants on demand, so the agent can keep them between writes.
+    optional bool SupportsHotWriteCreditRefill = 12;
 }
 
 message TEvAllocateIds {
@@ -258,6 +260,8 @@ message TEvCommitBlobSeq {
 
     repeated TItem Items = 1;
     optional uint32 BridgeGroupGeneration = 2;
+    // Opt in to receiving credit for the next PUT in the commit reply.
+    optional bool RefillHotWriteCredit = 3;
 }
 
 message TEvCommitBlobSeqResult {
@@ -268,6 +272,7 @@ message TEvCommitBlobSeqResult {
     }
 
     repeated TItem Items = 1;
+    optional uint64 GrantedHotWriteBytes = 3;
 }
 
 message TEvDiscardSpoiledBlobSeq {

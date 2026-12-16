@@ -588,6 +588,86 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, txId);
         UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
     }
+    Y_UNIT_TEST_TWIN(GeneratedIgnoresLateAlterReply, ProposalReply) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto schemeShard = ResolveTablet(runtime, TTestTxConfig::SchemeShard);
+        const auto buildId = ++txId;
+        auto* coordinator = dynamic_cast<TSchemeShard*>(runtime.FindActor(schemeShard));
+        UNIT_ASSERT(coordinator);
+        const auto state = [&] {
+            return coordinator->IndexBuilds.at(TIndexBuildId(buildId))->State;
+        };
+
+        ui64 alterId = 0;
+        auto observeAlter = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (event->GetRecipientRewrite() == schemeShard && record.TransactionSize() == 1
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable)
+            {
+                alterId = record.GetTxId();
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> alterAccepted(runtime, [&](const auto& event) {
+            return ProposalReply && alterId && event->Get()->Record.GetTxId() == alterId
+                && event->GetRecipientRewrite() == schemeShard;
+        });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> alterCompleted(runtime, [&](const auto& event) {
+            return !ProposalReply && alterId && event->Get()->Record.GetTxId() == alterId
+                && event->GetRecipientRewrite() == schemeShard;
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> initiate(runtime, [&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            return event->GetRecipientRewrite() == schemeShard && record.TransactionSize() == 1
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateColumnBuild;
+        });
+
+        SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("first ALTER reply", [&] { return ProposalReply ? !alterAccepted.empty() : !alterCompleted.empty(); },
+            TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(state(), TIndexBuildInfo::EState::AlterMainTable);
+        if (ProposalReply) {
+            UNIT_ASSERT_VALUES_EQUAL(alterAccepted.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        }
+        TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        if (!ProposalReply) {
+            runtime.WaitFor("second real completion of the same ALTER", [&] { return alterCompleted.size() >= 2; },
+                TDuration::Seconds(30));
+            alterCompleted.Unblock(1);
+        }
+        runtime.WaitFor("build advanced to Initiating", [&] { return !initiate.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(state(), TIndexBuildInfo::EState::Initiating);
+        observeAlter.Remove();
+        bool lateReplyDelivered = false;
+        auto observeAccepted = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& event) {
+            if (ProposalReply && event->GetRecipientRewrite() == schemeShard && event->Get()->Record.GetTxId() == alterId) {
+                lateReplyDelivered = state() == TIndexBuildInfo::EState::Initiating;
+            }
+        });
+        auto observeCompleted = runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletionResult>([&](const auto& event) {
+            if (!ProposalReply && event->GetRecipientRewrite() == schemeShard && event->Get()->Record.GetTxId() == alterId) {
+                lateReplyDelivered = state() == TIndexBuildInfo::EState::Initiating;
+            }
+        });
+        alterAccepted.Stop().Unblock();
+        alterCompleted.Stop().Unblock();
+        runtime.WaitFor("late ALTER reply delivered in Initiating", [&] { return lateReplyDelivered; }, TDuration::Seconds(30));
+        initiate.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED);
+        UNIT_ASSERT_C(build.GetIndexBuild().GetIssues().empty(), build.DebugString());
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
+    }
+
     Y_UNIT_TEST(GeneratedAlterDoesNotAdoptConflictingColumn) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));

@@ -44,6 +44,37 @@ static bool IsTransientGeneratedCleanupStatus(NKikimrScheme::EStatus status) {
         status == NKikimrScheme::StatusResourceExhausted;
 }
 
+static bool IsGeneratedBuildReplyOutOfPhase(const TIndexBuildInfo& buildInfo, TTxId txId) {
+    if (!buildInfo.IsBuildGeneratedColumn()) {
+        return false;
+    }
+
+    using EState = TIndexBuildInfo::EState;
+    switch (buildInfo.State) {
+        case EState::Locking:
+            return txId != buildInfo.LockTxId;
+        case EState::CreateBuildSequence:
+            return txId != buildInfo.CreateBuildSequenceTxId;
+        case EState::AlterMainTable:
+            return txId != buildInfo.AlterMainTableTxId;
+        case EState::Initiating:
+            return txId != buildInfo.InitiateTxId;
+        case EState::Applying:
+        case EState::Cancellation_Applying:
+        case EState::Rejection_Applying:
+            return txId != buildInfo.ApplyTxId;
+        case EState::Cancellation_DroppingColumns:
+        case EState::Rejection_DroppingColumns:
+            return txId != buildInfo.DropColumnsTxId;
+        case EState::Unlocking:
+        case EState::Cancellation_Unlocking:
+        case EState::Rejection_Unlocking:
+            return txId != buildInfo.UnlockTxId;
+        default:
+            return true;
+    }
+}
+
 ui64 gVectorIndexSeed = 0;
 static constexpr ui64 MaxKMeansBatchBytes = 2_MB;
 
@@ -5481,19 +5512,8 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
 
-        if (buildInfo.IsBuildGeneratedColumn()) {
-            const auto phase = buildInfo.State;
-            if (phase == TIndexBuildInfo::EState::Done || phase == TIndexBuildInfo::EState::Cancelled ||
-                phase == TIndexBuildInfo::EState::Rejected ||
-                ((phase == TIndexBuildInfo::EState::Cancellation_DroppingColumns ||
-                  phase == TIndexBuildInfo::EState::Rejection_DroppingColumns) && txId != buildInfo.DropColumnsTxId) ||
-                ((phase == TIndexBuildInfo::EState::Cancellation_Applying ||
-                  phase == TIndexBuildInfo::EState::Rejection_Applying) && txId != buildInfo.ApplyTxId) ||
-                ((phase == TIndexBuildInfo::EState::Unlocking || phase == TIndexBuildInfo::EState::Cancellation_Unlocking ||
-                  phase == TIndexBuildInfo::EState::Rejection_Unlocking) && txId != buildInfo.UnlockTxId))
-            {
-                return true;
-            }
+        if (IsGeneratedBuildReplyOutOfPhase(buildInfo, txId)) {
+            return true;
         }
 
         buildInfo.CleanupAllocationPending = false;
@@ -5650,19 +5670,8 @@ public:
             {"status", NKikimrScheme::EStatus_Name(record.GetStatus())},
         );
 
-        if (buildInfo.IsBuildGeneratedColumn()) {
-            const auto phase = buildInfo.State;
-            if (phase == TIndexBuildInfo::EState::Done || phase == TIndexBuildInfo::EState::Cancelled ||
-                phase == TIndexBuildInfo::EState::Rejected ||
-                ((phase == TIndexBuildInfo::EState::Cancellation_DroppingColumns ||
-                  phase == TIndexBuildInfo::EState::Rejection_DroppingColumns) && txId != buildInfo.DropColumnsTxId) ||
-                ((phase == TIndexBuildInfo::EState::Cancellation_Applying ||
-                  phase == TIndexBuildInfo::EState::Rejection_Applying) && txId != buildInfo.ApplyTxId) ||
-                ((phase == TIndexBuildInfo::EState::Unlocking || phase == TIndexBuildInfo::EState::Cancellation_Unlocking ||
-                  phase == TIndexBuildInfo::EState::Rejection_Unlocking) && txId != buildInfo.UnlockTxId))
-            {
-                return true;
-            }
+        if (IsGeneratedBuildReplyOutOfPhase(buildInfo, txId)) {
+            return true;
         }
 
         buildInfo.CleanupAllocationPending = false;

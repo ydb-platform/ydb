@@ -51,10 +51,25 @@ Additional pages are presented below the table:
 * **Nodes**: A list of nodes.
 * **Storage**: A list of storage group pools.
 * **Groups**: A list of storage groups for each tablet.
+* [**Shrink Pool**](#shrink-pool) shows the progress of storage group removal.
 * [**Settings**](#settings): The Hive configuration page.
 * **Reassign Groups**: The page for reassigning storage groups across tablets.
 
 You can also view what tablets use a particular group and, vice versa, what groups are used on a particular tablet.
+
+## Shrink Pool {#shrink-pool}
+
+On the Hive home page, click **Shrink Pool**.
+
+Under **Storage pools being shrunk**, find the pool by name. Its summary shows the inactive groups, how many tablets still reference them, and how many channel history entries remain. The table lists each tablet by ID and type, with the channel and starting generation for each remaining entry.
+
+{% note info %}
+
+If the root Hive shows `yes` for **waiting for tenant**, it is waiting for the database's Hive to report back. On the root Hive home page, click **Tenants**. Find the database path in the **Name** column and click the tablet ID in the **Hive** column of that row. On the tenant Hive home page, click **Shrink Pool** and find the same storage pool to see which tablets still reference the groups being removed.
+
+{% endnote %}
+
+Under **MoveData in flight**, you can see which data transfers are running and when they started.
 
 ## Settings {#settings}
 

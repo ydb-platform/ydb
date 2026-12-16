@@ -11,6 +11,8 @@ namespace NKikimr::NReplication::NController {
 namespace {
 
 const TString CreateT = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));";
+const TString CreateIndexedT = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), "
+    "INDEX by_value GLOBAL SYNC ON (value));";
 const TString CreateLate = "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));";
 
 void SetState(TSchemaSyncEnv& env, const TString& state) {
@@ -113,6 +115,23 @@ ui64 TargetId(TSchemaSyncEnv& env, const TString& srcPath) {
     }
     UNIT_FAIL("no target for " << srcPath << ": " << desc.ShortDebugString());
     return 0;
+}
+
+TWorkerId WaitReplicatingIndexWorker(TSchemaSyncEnv& env) {
+    env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+    env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+    env.WaitFor([&] {
+        const auto rows = env.Read(env.Destination, "/Root/dst/t/by_value/indexImplTable");
+        return rows == R"([[["a"];[1u]]])" || rows == R"([[[1u];["a"]]])";
+    }, "index replicated");
+    const auto desc = env.Describe();
+    for (const auto& target : desc.GetTargets()) {
+        if (target.GetDstPath() == "/Root/dst/t/by_value/indexImplTable") {
+            return TWorkerId(env.GetReplicationId(), target.GetId(), 0);
+        }
+    }
+    UNIT_FAIL("no index table target: " << desc.ShortDebugString());
+    return TWorkerId(0, 0, 0);
 }
 
 }
@@ -280,6 +299,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         WaitTargetError(env);
         env.RebootController();
         WaitTargetError(env);
+    }
+
+    Y_UNIT_TEST(ShouldStopIndexWorkerWhenRoundConfirmsHeldTableError) {
+        // given
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateIndexedT});
+        const auto index = WaitReplicatingIndexWorker(env);
+        const auto table = env.Source.GetDescription("/Root/src/t").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+
+        // when
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t` DROP CHANGEFEED `"
+            << table.GetCdcStreams(0).GetName() << "`;");
+
+        // then
+        env.WaitFor([&] { return env.WasWorkerStopped(index); }, "index worker stopped");
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetState().GetError().ShortDebugString(), "Error in target");
     }
 
     // A hold survives a restart that comes before DONE; PAUSE keeps rounds from deciding it meanwhile.

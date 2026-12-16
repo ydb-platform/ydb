@@ -268,7 +268,9 @@ void TController::RunTxWorkerError(const TWorkerId& id, const TString& error, co
 void TController::StopIndexedTableWorkers(const std::pair<ui64, ui64>& key) {
     const auto replication = Find(key.first);
     const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
-    if (!target || replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+    if (!target || !replication->HasIndexTableTargets()
+        || replication->GetConfig().GetConsistencySettings().HasGlobal())
+    {
         return;
     }
 

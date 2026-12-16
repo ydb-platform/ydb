@@ -30,6 +30,16 @@ class TRpcTableSchemeRequestActor : public TRpcSchemeRequestActor<TDerived, TReq
 protected:
     using TBase::TBase;
 
+    void Bootstrap(const TActorContext& ctx) {
+        TBase::Bootstrap(ctx);
+        if (const auto deadline = this->Request_->GetDeadline()) {
+            ValidationDeadline = deadline;
+        }
+        if (const auto timeout = this->GetOperationTimeout()) {
+            ValidationDeadline = Min(ValidationDeadline, ctx.Now() + timeout);
+        }
+    }
+
     void ProposeTableTransaction(std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
         const TActorContext& ctx, TString tablePath = {})
     {
@@ -38,12 +48,9 @@ protected:
             return;
         }
 
-        auto deadline = ctx.Now() + TDuration::Minutes(1);
-        if (auto rpcDeadline = this->Request_->GetDeadline(); rpcDeadline && rpcDeadline < deadline) {
-            deadline = rpcDeadline;
-        }
+        ValidationDeadline = Min(ValidationDeadline, ctx.Now() + TDuration::Minutes(1));
         Preparation = ctx.Register(CreateTableExpressionPreparation(this->SelfId(), std::move(proposal),
-            std::move(tablePath), this->Request_->GetInternalToken(), deadline));
+            std::move(tablePath), this->Request_->GetInternalToken(), ValidationDeadline));
     }
 
     void StateWork(TAutoPtr<IEventHandle>& ev) {
@@ -60,6 +67,10 @@ protected:
         if (result.Status != Ydb::StatusIds::SUCCESS) {
             return this->Reply(result.Status, result.Issues, ctx);
         }
+        if (ctx.Now() >= ValidationDeadline) {
+            return this->Reply(Ydb::StatusIds::TIMEOUT, "Column expression validation timed out",
+                NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
+        }
         ctx.Send(MakeTxProxyID(), result.Proposal.release());
     }
 
@@ -72,6 +83,7 @@ protected:
 
 private:
     TActorId Preparation;
+    TInstant ValidationDeadline = TInstant::Max();
 };
 
 } // namespace NKikimr::NGRpcService

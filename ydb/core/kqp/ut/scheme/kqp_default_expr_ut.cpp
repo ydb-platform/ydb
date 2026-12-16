@@ -5968,6 +5968,66 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
     }
 
+    Y_UNIT_TEST(TableRpcValidationUsesOperationTimeout) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        TBlockEvents<TValidationRequest> requests(runtime);
+        Y_DEFER { requests.Stop().Unblock(); };
+
+        auto request = MakeRpcCreateTable("RpcOperationTimeout");
+        SetRpcUint64Column(*request.add_columns(), "v");
+        request.mutable_columns(1)->mutable_default_from_expression()->set_expression(DefaultExpr);
+        constexpr auto timeout = TDuration::Seconds(10);
+        request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(timeout.Seconds());
+        const auto started = runtime.GetCurrentTime();
+        auto future = StartTableRpc<TCreateTableRpc>(runtime, std::move(request));
+        runtime.WaitFor("validation request with operation timeout", [&] { return !requests.empty() || future.HasValue(); }, TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
+        UNIT_ASSERT(!future.HasValue());
+        const auto deadline = TInstant::MicroSeconds(requests.front()->Get()->Record.GetDeadlineMicros());
+        UNIT_ASSERT_GE(deadline, started + timeout);
+        UNIT_ASSERT_LE(deadline, runtime.GetCurrentTime() + timeout);
+
+        requests.Stop().Unblock();
+        const auto response = runtime.WaitFuture(future, TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+    }
+
+    Y_UNIT_TEST(TableRpcDiscardsLateExpressionPreparation) {
+        TTestFixture fixture(ColumnExpressionRpcSettings());
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        const TString name = "RpcLatePreparation";
+        TVector<NKikimrSchemeOp::TModifyScheme> proposals;
+        auto observer = ObserveTableProposals(runtime, name, proposals);
+        TBlockEvents<TValidationRequest> requests(runtime);
+        Y_DEFER { requests.Stop().Unblock(); };
+
+        auto request = MakeRpcCreateTable(name);
+        SetRpcUint64Column(*request.add_columns(), "v");
+        request.mutable_columns(1)->mutable_default_from_expression()->set_expression(DefaultExpr);
+        auto future = StartTableRpc<TCreateTableRpc>(runtime, std::move(request));
+        runtime.WaitFor("validation request", [&] { return !requests.empty() || future.HasValue(); }, TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
+        const auto preparation = requests.front()->Sender;
+        TBlockEvents<NGRpcService::TEvTableExpressionsPrepared> prepared(runtime, [preparation](const auto& ev) {
+            return ev->Sender == preparation;
+        });
+        Y_DEFER { prepared.Stop().Unblock(); };
+        requests.Stop().Unblock();
+        runtime.WaitFor("successful expression preparation", [&] { return !prepared.empty() || future.HasValue(); }, TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.front()->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(!future.HasValue());
+        UNIT_ASSERT(proposals.empty());
+
+        runtime.AdvanceCurrentTime(TDuration::Minutes(1));
+        prepared.Stop().Unblock();
+        const auto response = runtime.WaitFuture(future, TableRpcWait);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::TIMEOUT, response.DebugString());
+        UNIT_ASSERT(proposals.empty());
+        DescribeThroughTableRpc(runtime, name, Ydb::StatusIds::SCHEME_ERROR);
+    }
+
     Y_UNIT_TEST(DropNotNullWithAddVirtualRpc) {
         TTestFixture fixture(ColumnExpressionRpcSettings());
         auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();

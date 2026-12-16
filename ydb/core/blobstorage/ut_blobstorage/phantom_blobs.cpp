@@ -1,6 +1,8 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_pdisk_error.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_private_events.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/fresh/fresh_segment.h>
 #include <ydb/core/blobstorage/vdisk/skeleton/blobstorage_syncfull.h>
@@ -2373,6 +2375,136 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
     Y_UNIT_TEST(TestBlobSizeLimitBelowLimit) {
         TestBlobSizeLimit(TBlobStorageGroupType::ErasureMirror3dc, 200, false);
+    }
+
+    void TestPhantomFlagExtractionReadFailure(bool gap) {
+        using namespace NSyncLog;
+        const TBlobStorageGroupType erasure = TBlobStorageGroupType::Erasure4Plus2Block;
+        TTestCtx t({
+            .NodeCount = 8,
+            .Erasure = erasure,
+            .ControllerNodeId = 2,
+            .PDiskChunkSize = 32_MB,
+            .EnablePhantomFlagStorage = true,
+            .TinySyncLog = true,
+            .EnablePersistentPhantomFlagStorage = true,
+        }, 256, 1000, GetStatesOneDeadAllRestart(erasure, 10_MB), false);
+        t.Initialize();
+        const auto blobs = t.WriteInitialData();
+        t.CollectBlobs(new TVector<TLogoBlobID>(blobs.begin(), blobs.end()), nullptr);
+        t.WaitForSync();
+        t.ToggleNodes(true, false, false);
+
+        // Build thresholds before writing DoNotKeep so only the extractor sees these flags.
+        t.WriteUnsyncedBlobs();
+        t.BaldSyncLog();
+        t.WaitForSync();
+        t.CollectBlobs(nullptr, new TVector<TLogoBlobID>(blobs.begin(), blobs.end()));
+        t.WriteUnsyncedBlobs();
+        t.WaitForSync();
+
+        constexpr ui32 nodeId = 3;
+        auto& env = *t.Env;
+        std::unique_ptr<IEventHandle> read;
+        TActorId pendingKeeper;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (node != nodeId) {
+                return true;
+            }
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvSyncLogCommitDone) {
+                pendingKeeper = ev->GetRecipientRewrite();
+            } else if (ev->GetTypeRewrite() == NPDisk::TEvChunkReadResult::EventType) {
+                const auto* actor = env.Runtime->GetActor(ev->GetRecipientRewrite());
+                if (actor && actor->GetActivityType() == NKikimrServices::TActivity::BS_PHANTOM_FLAG_CHUNK_EXTRACTOR) {
+                    UNIT_ASSERT(!read);
+                    read = std::move(ev);
+                    return false;
+                }
+            }
+            return true;
+        };
+        t.BaldSyncLog();
+        // Let the keeper commit the pending chunk before delivering the failed read.
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(read);
+        UNIT_ASSERT(pendingKeeper);
+        const TActorId extractor = read->GetRecipientRewrite();
+        auto* msg = read->Get<NPDisk::TEvChunkReadResult>();
+        const ui32 chunkIdx = msg->ChunkIdx;
+        const auto owned = env.SyncQuery<TEvListChunksResult, TEvListChunks>(pendingKeeper, THashSet<TChunkIdx>{chunkIdx});
+        UNIT_ASSERT_VALUES_EQUAL(msg->Status, NKikimrProto::OK);
+        UNIT_ASSERT(msg->Data.IsReadable());
+        if (gap) {
+            // Lose the second page while leaving flags on the first page readable.
+            const auto snap = env.SyncQuery<TEvSyncLogSnapshotResult, TEvSyncLogSnapshot>(pendingKeeper);
+            const ui32 pageSize = snap->SnapshotPtr->AppendBlockSize;
+            UNIT_ASSERT(msg->Data.Size() > 2 * pageSize);
+            msg->Data.AddGap(pageSize, 2 * pageSize);
+        } else {
+            msg->Status = NKikimrProto::CORRUPTED;
+            msg->Data.Clear();
+        }
+
+        std::vector<TLogoBlobID> extracted;
+        TActorId keeper;
+        bool reported = false;
+        bool forgotten = false;
+        env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (node != nodeId) {
+                return true;
+            }
+            if (ev->GetTypeRewrite() == TEvPDiskErrorStateChange::EventType && ev->Sender == extractor) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvPDiskErrorStateChange>()->Status, NKikimrProto::CORRUPTED);
+                reported = true;
+            } else if (ev->GetTypeRewrite() == TEvPhantomFlagExtractedFromChunk::EventType) {
+                const auto* batch = ev->Get<TEvPhantomFlagExtractedFromChunk>();
+                if (batch->ChunkIdx == chunkIdx) {
+                    UNIT_ASSERT_UNEQUAL(ev->Sender, extractor);
+                    for (const auto& flag : batch->Flags) {
+                        extracted.push_back(flag.LogoBlobID());
+                    }
+                }
+            } else if (ev->GetTypeRewrite() == TEvPhantomFlagStorageCommitData::EventType) {
+                if (IsIn(ev->Get<TEvPhantomFlagStorageCommitData>()->RetiredChunks, chunkIdx)) {
+                    UNIT_ASSERT(!keeper);
+                    keeper = ev->GetRecipientRewrite();
+                }
+            } else if (ev->GetTypeRewrite() == NPDisk::TEvChunkForget::EventType &&
+                    IsIn(ev->Get<NPDisk::TEvChunkForget>()->ForgetChunks, chunkIdx)) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Sender, keeper);
+                forgotten = true;
+            }
+            return true;
+        };
+        env.Runtime->Send(std::move(read), nodeId);
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(reported);
+        UNIT_ASSERT(!keeper);
+        UNIT_ASSERT(!env.Runtime->GetActor(extractor));
+
+        env.StopNode(nodeId);
+        env.StartNode(nodeId);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(keeper);
+        Sort(extracted);
+        UNIT_ASSERT_VALUES_EQUAL(extracted, blobs);
+        // A new log record drives the commit of the recovered flags and source chunk deletion.
+        ++t.Generation;
+        t.CollectBlobs(nullptr, nullptr);
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(forgotten);
+        UNIT_ASSERT(owned->ChunksSyncLog.contains(chunkIdx));
+        const auto snap = env.SyncQuery<TEvSyncLogSnapshotResult, TEvSyncLogSnapshot>(keeper);
+        UNIT_ASSERT(!snap->SnapshotPtr->ChunksToExtract.contains(chunkIdx));
+    }
+
+    Y_UNIT_TEST(PhantomFlagExtractionReadError) {
+        TestPhantomFlagExtractionReadFailure(false);
+    }
+
+    Y_UNIT_TEST(PhantomFlagExtractionReadGap) {
+        TestPhantomFlagExtractionReadFailure(true);
     }
 
     class TRandomizedPersistentTest : public TTestCtxBase {

@@ -18,6 +18,7 @@ def _init_stress_utils():
     if _all_stress_utils is not None:
         return
 
+    is_bridge = yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None))
     _all_stress_utils = {
         'Cdc': {
             'pre_nemesis_args': [
@@ -39,8 +40,7 @@ def _init_stress_utils():
         },
         'Ctas': {
             'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--path", "workload_ctas_{node_host}_iter_{iteration_num}_{uuid}",
-                     "--max-table-rows", "65536"],
+                     "--path", "workload_ctas_{node_host}_iter_{iteration_num}_{uuid}"],
             'local_path': 'ydb/tests/stress/ctas/ctas'
         },
         'Kafka': {
@@ -64,8 +64,10 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/olap_workload/olap_workload'
         },
         'Oltp': {
-            'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--path", "oltp_workload_{node_host}_iter_{iteration_num}_{uuid}"],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--path", "oltp_workload_{node_host}_iter_{iteration_num}_{uuid}",
+            ] + (['--optional-tli-span'] if is_bridge else []),
             'local_path': 'ydb/tests/stress/oltp_workload/oltp_workload'
         },
         # TODO does not support custom cluster configs
@@ -137,7 +139,7 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "{node_host}:2135",
                 "--partitions-count", "10",
-                "--prefix", "streaming_stress/run_{test_run_uuid}_{iteration_num}_{uuid}"
+                "--prefix", "streaming_stress/run_{global_run_id}"
             ],
             'local_path': 'ydb/tests/stress/streaming/streaming'
         },
@@ -275,11 +277,6 @@ def _init_stress_utils():
             'args': ["--endpoint", "grpc://{node_host}:2135", '--in-flight', '3', '--version', 'v1', '--config-name', config_preset],
             'local_path': 'ydb/tests/stress/kv_volume/workload_keyvalue_volume'
         }
-
-    if yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None)):
-        _all_stress_utils['NodeBroker']['args'].extend(('--bridge-pile-name', '{bridge_pile_name}'))
-        _all_stress_utils['Streaming']['args'].append('--row-only-joins')
-        _all_stress_utils['Oltp']['args'].append('--optional-tli-span')
 
     filtered_stress_utils_arg: str = yatest.common.get_param('stress-utils-to-run', None)
 

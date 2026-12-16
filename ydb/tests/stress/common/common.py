@@ -3,8 +3,6 @@ import ydb
 import os
 import threading
 import multiprocessing
-import queue
-import time
 import logging
 from typing import Optional
 
@@ -91,7 +89,6 @@ class WorkloadBase:
         self.name = workload_name
         self.stop = stop
         self.workload_entities = []
-        self._thread_errors = None
         self.use_multiprocessing = False
 
     def name(self):
@@ -103,8 +100,7 @@ class WorkloadBase:
     def is_stop_requested(self):
         return self.stop.is_set()
 
-    def start(self, use_multiprocessing: bool = False, *, thread_errors=None):
-        self._thread_errors = thread_errors
+    def start(self, use_multiprocessing: bool = False):
         self.use_multiprocessing = use_multiprocessing
 
         if hasattr(self, '_pre_start'):
@@ -121,15 +117,13 @@ class WorkloadBase:
 
         return True
 
-    def run_with_fatal_handler(self, f):
+    @staticmethod
+    def run_with_fatal_handler(f):
         try:
             f()
         except Exception as e:
             logger.exception(f"FATAL: {e}")
-            if self._thread_errors is None:
-                os._exit(1)
-            self._thread_errors.put(e)
-            self.stop.set()
+            os._exit(1)
 
     def join(self, timeout: Optional[float] = None):
         for t in self.workload_entities:
@@ -150,26 +144,3 @@ class WorkloadBase:
             for p in self.workload_entities:
                 if p.is_alive():
                     p.terminate()
-
-
-def run_thread_workloads(workloads, stop, duration):
-    """Stop peers on the first worker error and let the owner clean its schema after they exit."""
-    errors = queue.SimpleQueue()
-    try:
-        for workload in workloads:
-            if stop.is_set():
-                break
-            workload.start(thread_errors=errors)
-        started = time.monotonic()
-        deadline = started + duration
-        while not stop.is_set() and (remaining := deadline - time.monotonic()) > 0:
-            print(f"Elapsed {int(time.monotonic() - started)} seconds, stat:")
-            for workload in workloads:
-                print(f"\t{workload.name}: {workload.get_stat()}")
-            stop.wait(min(remaining, 10))
-    finally:
-        stop.set()
-        for workload in workloads:
-            workload.join()
-    if not errors.empty():
-        raise errors.get()

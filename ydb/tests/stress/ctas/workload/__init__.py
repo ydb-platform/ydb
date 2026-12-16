@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 import ydb
+import time
 import threading
 
-from ydb.tests.stress.common.common import WorkloadBase, run_thread_workloads
+from ydb.tests.stress.common.common import WorkloadBase
 
 
 class WorkloadCtas(WorkloadBase):
-    def __init__(self, client, prefix, stop, is_olap, max_table_rows=None):
+    def __init__(self, client, prefix, stop, is_olap):
         super().__init__(client, prefix, "ctas", stop)
         self.tables_count = 0
         self.total_rows = 0
@@ -14,7 +15,6 @@ class WorkloadCtas(WorkloadBase):
         self.table_name = "table_olap" if is_olap else "table_oltp"
         self.lock = threading.Lock()
 
-        self.max_table_rows = max_table_rows
         self.value_bytes = 1024
         self.prev_rows = (1, 0)
 
@@ -86,13 +86,6 @@ class WorkloadCtas(WorkloadBase):
         self.prepare()
 
         while not self.is_stop_requested():
-            if self.max_table_rows is not None and sum(self.prev_rows) > self.max_table_rows:
-                for index in (self.tables_count - 2, self.tables_count - 1):
-                    self.client.drop_table(self.get_table_path(self.table_name + str(index)))
-                self.tables_count = 0
-                self.prev_rows = (1, 0)
-                self.prepare()
-                continue
             ctas_query = self.get_ctas_query()
             self.client.query(
                 ctas_query,
@@ -110,8 +103,6 @@ class WorkloadCtas(WorkloadBase):
             if actual != expected:
                 raise Exception(f"Incorrect result: expected:{expected}, actual:{actual}")
 
-            if self.max_table_rows is not None:
-                self.client.drop_table(self.get_table_path(self.table_name + str(self.tables_count - 2)))
             self.prev_rows = (actual, self.prev_rows[0])
             self.total_rows += actual
             self.tables_count += 1
@@ -121,12 +112,11 @@ class WorkloadCtas(WorkloadBase):
 
 
 class WorkloadRunner:
-    def __init__(self, client, path, duration, max_table_rows=None):
+    def __init__(self, client, path, duration):
         self.client = client
         self.name = path
         self.tables_prefix = "/".join([self.client.database, self.name])
         self.duration = duration
-        self.max_table_rows = max_table_rows
         ydb.interceptor.monkey_patch_event_handler()
 
     def __enter__(self):
@@ -144,7 +134,19 @@ class WorkloadRunner:
     def run(self):
         stop = threading.Event()
         workloads = [
-            WorkloadCtas(self.client, self.name, stop, True, self.max_table_rows),
-            WorkloadCtas(self.client, self.name, stop, False, self.max_table_rows),
+            WorkloadCtas(self.client, self.name, stop, True),
+            WorkloadCtas(self.client, self.name, stop, False),
         ]
-        run_thread_workloads(workloads, stop, self.duration)
+        for w in workloads:
+            w.start()
+        started_at = started_at = time.time()
+        while time.time() - started_at < self.duration:
+            print(f"Elapsed {(int)(time.time() - started_at)} seconds, stat:")
+            for w in workloads:
+                print(f"\t{w.name}: {w.get_stat()}")
+            time.sleep(10)
+        stop.set()
+        print("Waiting for stop...")
+        for w in workloads:
+            w.join()
+        print("Waiting for stop... stopped")

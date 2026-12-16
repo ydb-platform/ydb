@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from functools import partial
 import copy
 import os
 import random
@@ -247,7 +246,6 @@ class YdbQueue(object):
         self.copies_dir = os.path.join(self.working_dir, 'copies')
         self.table_name = table_name if table_name is not None else self.table_name_with_timestamp()
         self.queries = {}
-        self.write_scheme_error = False
         self.pool = pool
         self.driver = driver
         self.stats = stats
@@ -268,10 +266,11 @@ class YdbQueue(object):
         # a set with keys that are ready to be removed
         self.outdated_keys = collections.deque()
         self.outdated_keys_max_size = 50
-        # Per table, track successfully added columns and whether they accept NULL.
-        self.column_nullable = {}
-        # The writer omits dynamic columns, so only nullable columns may lose their default.
-        self.nullable_columns_with_default = {}
+        # a dict with table_name -> set of column ids
+        self.alter_column_ids = dict()
+        # a dict with table_name -> set of column ids that currently have a DEFAULT expression
+        self.columns_with_default = dict()
+        # guards concurrent reads/writes of alter_column_ids and columns_with_default
         self._lock = threading.Lock()
 
     def _make_directory(self, path):
@@ -282,7 +281,7 @@ class YdbQueue(object):
         deadline = time.time() + 60
         while True:
             try:
-                self.driver.scheme_client.make_directory(path, settings=self.ops)
+                self.driver.scheme_client.make_directory(path)
                 return
             except ydb.issues.Overloaded:
                 if time.time() > deadline:
@@ -311,9 +310,8 @@ class YdbQueue(object):
             self.update_stats(event_kind)
             return result_list
         except ydb.Error as e:
+            # print(f'{event_kind}: produced an error {e}')
             self.stats.save_event(event_kind, e.status)
-            if event_kind == EventKind.WRITE and isinstance(e, ydb.SchemeError):
-                self.write_scheme_error = True
             return None
         except Exception as e:
             # print(f'{event_kind}: produced an unxpected error {e}')
@@ -339,23 +337,23 @@ class YdbQueue(object):
         self.drop_queue.extend(candidates)
 
     def list_copies_dir(self):
-        response = self.driver.scheme_client.list_directory(self.copies_dir, settings=self.ops)
+        response = self.driver.scheme_client.list_directory(self.copies_dir)
         self.process_dir_content(
             self.copies_dir, response, switch=False
         )
 
     def list_working_dir(self):
-        response = self.driver.scheme_client.list_directory(self.working_dir, settings=self.ops)
+        response = self.driver.scheme_client.list_directory(self.working_dir)
         self.process_dir_content(
             self.working_dir, response, switch=True,
         )
-        self.write_scheme_error = False
 
     def generate_alter_column_id(self):
         val = random.randint(1, 100000)
         with self._lock:
-            while val in self.column_nullable.get(self.table_name, {}):
+            while val in self.alter_column_ids.get(self.table_name, set()):
                 val = random.randint(1, 100000)
+            self.alter_column_ids.setdefault(self.table_name, set()).add(val)
         return val
 
     def read_table(self):
@@ -421,28 +419,29 @@ class YdbQueue(object):
 
         self.send_query(query=query, event_kind=EventKind.WRITE, parameters=parameters)
 
-    def _add_column(self, *, nullable, with_default):
-        col_id = self.generate_alter_column_id()
-        definition = "Utf8" if nullable else "Utf8 NOT NULL"
-        if with_default:
-            definition += f" DEFAULT '{random_string(10)}'"
-        query = f"ALTER TABLE `{self.table_name}` ADD COLUMN column_{col_id} {definition}"
-        event = EventKind.ADD_COLUMN_DEFAULT if with_default else EventKind.ADD_COLUMN
-        if self.send_query(query, parameters=None, event_kind=event) is not None:
-            with self._lock:
-                self.column_nullable.setdefault(self.table_name, {})[col_id] = nullable
-                if nullable and with_default:
-                    self.nullable_columns_with_default.setdefault(self.table_name, set()).add(col_id)
-
     def add_column(self):
-        self._add_column(nullable=True, with_default=False)
+        val = self.generate_alter_column_id()
+        query = "ALTER TABLE `{table_name}` ADD COLUMN column_{val} Utf8".format(
+            table_name=self.table_name,
+            val=val,
+        )
+        self.send_query(query, parameters=None, event_kind=EventKind.ADD_COLUMN)
 
     def add_column_default(self):
-        self._add_column(nullable=random.choice((True, False)), with_default=True)
+        col_id = self.generate_alter_column_id()
+        query = "ALTER TABLE `{table_name}` ADD COLUMN column_{val} Utf8 NOT NULL DEFAULT '{default_value}'".format(
+            table_name=self.table_name,
+            val=col_id,
+            default_value=random_string(10),
+        )
+        result = self.send_query(query, parameters=None, event_kind=EventKind.ADD_COLUMN_DEFAULT)
+        if result is not None:
+            with self._lock:
+                self.columns_with_default.setdefault(self.table_name, set()).add(col_id)
 
     def drop_column(self):
         with self._lock:
-            candidates = list(self.column_nullable.get(self.table_name, {}))
+            candidates = list(self.alter_column_ids.get(self.table_name, set()))
         if not candidates:
             return
 
@@ -454,12 +453,12 @@ class YdbQueue(object):
         result = self.send_query(query, parameters=None, event_kind=EventKind.DROP_COLUMN)
         if result is not None:
             with self._lock:
-                self.column_nullable.get(self.table_name, {}).pop(val, None)
-                self.nullable_columns_with_default.get(self.table_name, set()).discard(val)
+                self.alter_column_ids.get(self.table_name, set()).discard(val)
+                self.columns_with_default.get(self.table_name, set()).discard(val)
 
     def set_default(self):
         with self._lock:
-            candidates = list(self.column_nullable.get(self.table_name, {}))
+            candidates = list(self.alter_column_ids.get(self.table_name, set()))
         if not candidates:
             return
 
@@ -472,12 +471,11 @@ class YdbQueue(object):
         result = self.send_query(query, parameters=None, event_kind=EventKind.SET_DEFAULT)
         if result is not None:
             with self._lock:
-                if self.column_nullable.get(self.table_name, {}).get(val):
-                    self.nullable_columns_with_default.setdefault(self.table_name, set()).add(val)
+                self.columns_with_default.setdefault(self.table_name, set()).add(val)
 
     def drop_default(self):
         with self._lock:
-            candidates = list(self.nullable_columns_with_default.get(self.table_name, set()))
+            candidates = list(self.columns_with_default.get(self.table_name, set()))
         if not candidates:
             return
 
@@ -489,13 +487,13 @@ class YdbQueue(object):
         result = self.send_query(query, parameters=None, event_kind=EventKind.DROP_DEFAULT)
         if result is not None:
             with self._lock:
-                self.nullable_columns_with_default.get(self.table_name, set()).discard(val)
+                self.columns_with_default.get(self.table_name, set()).discard(val)
 
     def compact_table(self):
         query = "ALTER TABLE `{}` COMPACT WITH (CASCADE = true)".format(self.table_name)
         self.send_query(query, parameters=None, event_kind=EventKind.COMPACT)
 
-    def pending_table_drops(self):
+    def drop_table(self):
         duplicates = set()
         while len(self.drop_queue) > 0:
             candidate = self.drop_queue.popleft()
@@ -503,7 +501,7 @@ class YdbQueue(object):
                 continue
 
             duplicates.add(candidate)
-            yield partial(self.send_query, "DROP TABLE `{}`".format(candidate), None, EventKind.DROP_TABLE)
+            self.send_query("DROP TABLE `{}`".format(candidate), None, EventKind.DROP_TABLE)
 
     def batch_update(self):
         blob = next(self.blobs_iter)
@@ -540,10 +538,11 @@ class WorkloadWorker:
         return set([random.randint(0, self.round_size) for _ in range(size)])
 
     def loop(self):
+        started_at = time.time()
         round_id_it = itertools.count(start=1)
         queue_it = itertools.cycle(self.ydb_queues)
 
-        while True:
+        while not self.stop_event.is_set() and time.time() - started_at < self.duration:
 
             for ydb_queue in self.ydb_queues:
                 yield ydb_queue.list_working_dir
@@ -573,15 +572,15 @@ class WorkloadWorker:
             print("Round schedule %s" % schedule)
             for step_id in range(self.round_size):
 
+                if self.stop_event.is_set() or time.time() - started_at > self.duration:
+                    break
+
                 ydb_queue = next(queue_it)
 
                 if step_id % 100 == 0:
                     print("step_id %d" % step_id)
 
                 yield ydb_queue.write
-                if ydb_queue.write_scheme_error:
-                    # Another worker may have dropped the table. Start a new round to rescan the queues.
-                    break
                 yield ydb_queue.find_outdated
                 yield ydb_queue.remove_outdated
 
@@ -591,15 +590,11 @@ class WorkloadWorker:
                         break
 
                     schedule.popleft()
-                    if op == EventKind.DROP_TABLE:
-                        yield from ydb_queue.pending_table_drops()
-                    else:
-                        yield getattr(ydb_queue, op)
+                    yield getattr(ydb_queue, op)
 
     def start(self):
-        deadline = time.monotonic() + self.duration
         for operation in self.loop():
-            if self.stop_event.is_set() or time.monotonic() >= deadline:
+            if self.stop_event.is_set():
                 break
             operation()
 

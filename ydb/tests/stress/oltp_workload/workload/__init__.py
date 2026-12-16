@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 import ydb
+import time
 import threading
-
-from ydb.tests.stress.common.common import run_thread_workloads
 
 from ydb.tests.stress.oltp_workload.workload.type.fulltext_index import WorkloadFulltextIndex
 from ydb.tests.stress.oltp_workload.workload.type.vector_index import WorkloadVectorIndex
@@ -64,4 +63,16 @@ class WorkloadRunner:
             f"names={[w.name for w in workloads]}"
         )
 
-        run_thread_workloads(workloads, stop, self.duration)
+        for w in workloads:
+            w.start()
+        started_at = time.time()
+        while time.time() - started_at < self.duration:
+            print(f"Elapsed {(int)(time.time() - started_at)} seconds, stat:")
+            for w in workloads:
+                print(f"\t{w.name}: {w.get_stat()}")
+            time.sleep(10)
+        stop.set()
+        print("Waiting for stop...")
+        for w in workloads:
+            w.join()
+        print("Stopped")

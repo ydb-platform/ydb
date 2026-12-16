@@ -212,11 +212,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 gone = true;
             } else if (MaybeRetry(*req, result)) {
                 return;
-            } else if (FailsReplicationOnObjectError()) {
-                return Fail(TStringBuilder() << "Cannot check " << req->SrcPath << ": " << StatusString(result));
-            } else {
+            } else if (!FailsReplicationOnObjectError()) {
                 return Unchecked(*req, result);
             }
+            // Strict keeps the old handling: not known to be gone, the round goes on.
         } else if (!IsKind(result.GetEntry().Type, req->ObjectKind)) {
             // Another kind of object took the path: the known one is gone.
             gone = true;

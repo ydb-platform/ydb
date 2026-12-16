@@ -6173,6 +6173,20 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_join-yql-6297_/sql.yql"
         }
     ],
+    "test_sql2yql.test[join-yqlselect_using_fallback]": [
+        {
+            "checksum": "ef0c4dc7f8512fd85ca83e1a91aedd33",
+            "size": 9495,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_join-yqlselect_using_fallback_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[join-yqlselect_using_ordered]": [
+        {
+            "checksum": "559bad229138d4df2a27293411586a8b",
+            "size": 8075,
+            "uri": "https://{canondata_backend}/1942173/057f539bc42354ede74b5861c6da4b55e482b680/resource.tar.gz#test_sql2yql.test_join-yqlselect_using_ordered_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[json-combination/nested]": [
         {
             "checksum": "f8fd8544e5ffeafff89911ea2a0bfe80",
@@ -11057,6 +11071,111 @@
             "checksum": "0b6521242bbadf85e2588c704a74b5b0",
             "size": 1319,
             "uri": "https://{canondata_backend}/1597364/1b74bb05fc5b59f34584c9d093d475bc1362f956/resource.tar.gz#test_sql2yql.test_select_yql-join_right_outer_on_2_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_ambiguous_value]": [
+        {
+            "checksum": "b04e2991dc3584d9aed67de41dbc87a1",
+            "size": 1065,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_ambiguous_value_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_case_mismatch]": [
+        {
+            "checksum": "0a54cf2d13ecdec4656d12ea50aaab9c",
+            "size": 984,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_case_mismatch_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_case_sensitive]": [
+        {
+            "checksum": "612fdebcc38f20f30a0ce6b952071c4a",
+            "size": 3438,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_case_sensitive_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_empty]": [
+        {
+            "checksum": "8b669546ec3cfcd45d1da0da963e1563",
+            "size": 4338,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_empty_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_hidden_key]": [
+        {
+            "checksum": "b9beddc33602d825fed069a29801264c",
+            "size": 1016,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_hidden_key_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_keys]": [
+        {
+            "checksum": "7e07219cca3c1ce1eae0a4b6dae09f9e",
+            "size": 3923,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_keys_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_kinds]": [
+        {
+            "checksum": "3e62d0a75c1dd2c58a0818ecc8b72271",
+            "size": 5600,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_kinds_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_merged_key]": [
+        {
+            "checksum": "91a1fc233f3dc6886871cca3b473df4a",
+            "size": 2820,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_merged_key_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_missing_left]": [
+        {
+            "checksum": "248ed908af0d4f0bd4679d4dc89e9e85",
+            "size": 986,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_missing_left_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_missing_right]": [
+        {
+            "checksum": "9758ce6e9cce0e39bfb97f820bc73ada",
+            "size": 986,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_missing_right_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_name_collision]": [
+        {
+            "checksum": "1b802f4e5355926fa8ef76f0e3ad9587",
+            "size": 2077,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_name_collision_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_order_by_ambiguous]": [
+        {
+            "checksum": "9457c7f294dad66469a60c818a551e8e",
+            "size": 1025,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_order_by_ambiguous_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_subquery]": [
+        {
+            "checksum": "5c9deb9a9f6605c44c33aee73bdec2a3",
+            "size": 2294,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_subquery_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_types]": [
+        {
+            "checksum": "5051bc209fdc532a3c677fd84111edb4",
+            "size": 18121,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_types_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-join_using_unused_keys]": [
+        {
+            "checksum": "c94d96ade45abfc79331f2db0d6b0b75",
+            "size": 5256,
+            "uri": "https://{canondata_backend}/1031349/de61f73b1ab9424e20c5413728c19f55aec62ac7/resource.tar.gz#test_sql2yql.test_select_yql-join_using_unused_keys_/sql.yql"
         }
     ],
     "test_sql2yql.test[select_yql-join_v1_compat]": [
@@ -18605,6 +18724,16 @@
             "uri": "file://test_sql_format.test_join-yql-6297_/formatted.sql"
         }
     ],
+    "test_sql_format.test[join-yqlselect_using_fallback]": [
+        {
+            "uri": "file://test_sql_format.test_join-yqlselect_using_fallback_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[join-yqlselect_using_ordered]": [
+        {
+            "uri": "file://test_sql_format.test_join-yqlselect_using_ordered_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[json-combination/nested]": [
         {
             "uri": "file://test_sql_format.test_json-combination_nested_/formatted.sql"
@@ -20573,6 +20702,81 @@
     "test_sql_format.test[select_yql-join_right_outer_on_2]": [
         {
             "uri": "file://test_sql_format.test_select_yql-join_right_outer_on_2_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_ambiguous_value]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_ambiguous_value_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_case_mismatch]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_case_mismatch_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_case_sensitive]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_case_sensitive_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_empty]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_empty_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_hidden_key]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_hidden_key_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_keys]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_keys_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_kinds]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_kinds_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_merged_key]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_merged_key_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_missing_left]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_missing_left_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_missing_right]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_missing_right_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_name_collision]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_name_collision_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_order_by_ambiguous]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_order_by_ambiguous_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_subquery]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_subquery_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_types]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_types_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_using_unused_keys]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_using_unused_keys_/formatted.sql"
         }
     ],
     "test_sql_format.test[select_yql-join_v1_compat]": [

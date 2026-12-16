@@ -1305,7 +1305,8 @@ void GatherUsedWindows(const TExprNode::TPtr& window, const TExprNode::TPtr& pro
 
 TUsedColumns GatherUsedColumns(const TExprNode::TPtr& result, const TExprNode::TPtr& joinOps,
     const TExprNode::TPtr& filter, const TExprNode::TPtr& groupExprs, const TExprNode::TPtr& having, const TExprNode::TPtr& extraSortColumns,
-    const TExprNode::TPtr& window, const TWindowsCtx& winCtx, TVector<std::pair<TString, TString>>& joinUsingColumns) {
+    const TExprNode::TPtr& window, const TWindowsCtx& winCtx, TVector<std::pair<TString, TString>>& joinUsingColumns,
+    bool explicitYqlUsing) {
     TUsedColumns usedColumns;
     for (const auto& x : result->Tail().Children()) {
         AddColumnsFromType(x->Child(1)->GetTypeAnn(), usedColumns);
@@ -1340,7 +1341,10 @@ TUsedColumns GatherUsedColumns(const TExprNode::TPtr& result, const TExprNode::T
                     const auto outputName = join->ChildrenSize() > 4
                         ? join->Child(4)->Child(col)->Content()
                         : join->Child(2)->Child(col)->Content();
-                    usedColumns.erase(TString(outputName));
+                    // Retain native merged-key usage until columns from every clause have been collected.
+                    if (!explicitYqlUsing) {
+                        usedColumns.erase(TString(outputName));
+                    }
                     if (lr->Child(0)->IsAtom()) {
                         usedColumns.insert(std::make_pair(TString(lr->Child(0)->Content()), std::make_pair(Max<ui32>(), TString())));
                     }
@@ -1985,7 +1989,8 @@ TExprNode::TPtr BuildUsingCoalesceLambda(
     size_t size,
     std::invocable<size_t> auto usingEntry,
     TExprContext& ctx,
-    TStringBuf joinType)
+    TStringBuf joinType,
+    const THashSet<TString>* requiredColumns = nullptr)
 {
     // clang-format off
     return ctx.Builder(pos)
@@ -1993,10 +1998,16 @@ TExprNode::TPtr BuildUsingCoalesceLambda(
             .Param("row")
             .Callable("AsStruct")
                 .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
+                    size_t columnIndex = 0;
                     for (size_t i = 0; i < size; ++i) {
                         auto [name, lhs, rhs] = usingEntry(i);
+                        // Join keys need not be coalescible when their merged value is unused.
+                        if (requiredColumns && !requiredColumns->contains(name)) {
+                            continue;
+                        }
+                        const auto outputIndex = columnIndex++;
                         if (joinType != "full") {
-                            parent.List(i)
+                            parent.List(outputIndex)
                                 .Atom(0, name)
                                 .Callable(1, "Member")
                                     .Arg(0, "row")
@@ -2005,7 +2016,7 @@ TExprNode::TPtr BuildUsingCoalesceLambda(
                             .Seal();
                             continue;
                         }
-                        parent.List(i)
+                        parent.List(outputIndex)
                             .Atom(0, name)
                             .Callable(1, "Coalesce")
                                 .Callable(0, "Member")
@@ -2073,6 +2084,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
     const TExprNode::TListType& cleanedInputs,
     const TExprNode::TPtr& joinOps,
     THashMap<TString, ui32> memberToInput,
+    const THashSet<TString>& usedUsingColumns,
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     bool isYql,
@@ -2204,12 +2216,13 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
 
                 current = BuildEquiJoin(pos, joinType, left, right, leftColumns, rightColumns, ctx);
 
+                const bool hasPhysicalUsingNames = join->ChildrenSize() > 4;
                 auto secondStruct = BuildUsingCoalesceLambda(pos, leftColumns.size(), [&](size_t i) {
                     return std::make_tuple(
-                        ansiJoins ? join->Child(4)->Child(i)->Content() : join->Child(2)->Child(i)->Content(),
+                        hasPhysicalUsingNames ? join->Child(4)->Child(i)->Content() : join->Child(2)->Child(i)->Content(),
                         leftColumns[i],
                         rightColumns[i]);
-                }, ctx, ansiJoins ? joinType : "full");
+                }, ctx, ansiJoins ? joinType : "full", isYql && !ansiJoins ? &usedUsingColumns : nullptr);
 
                 current = BuildUsingMap(
                     pos,
@@ -2218,7 +2231,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                     std::move(toRemove),
                     ctx);
 
-                if (ansiJoins) {
+                if (hasPhysicalUsingNames) {
                     for (const auto& column : join->Child(4)->Children()) {
                         memberToInput[TString(column->Content())] = *leftIdxs.begin();
                     }
@@ -4897,11 +4910,20 @@ TExprNode::TPtr ExpandSqlSelectImpl(
             } else {
                 // extract all used columns
                 TVector<std::pair<TString, TString>> joinUsingColumns;
-                auto usedColumns = GatherUsedColumns(result, joinOps, filter, groupExprs, having, extraSortColumns, window, winCtx, joinUsingColumns);
                 const bool ansiJoins = isYql && HasSetting(setItem->Tail(), "ansi_joins");
-                if (ansiJoins) {
-                    for (const auto& [group, column] : joinUsingColumns) {
-                        usedColumns.erase(column);
+                const bool explicitYqlUsing = isYql && !ansiJoins;
+                auto usedColumns = GatherUsedColumns(result, joinOps, filter, groupExprs, having, extraSortColumns, window, winCtx,
+                    joinUsingColumns, explicitYqlUsing);
+                THashSet<TString> usedUsingColumns;
+                for (const auto& [group, column] : joinUsingColumns) {
+                    const auto* operations = joinOps->Tail().Child(FromString<ui32>(group));
+                    if (ansiJoins || AnyOf(operations->Children(), [](const auto& join) {
+                            return join->ChildrenSize() > 1 && join->Child(1)->IsAtom("using");
+                        })) {
+                        // Explicit USING keys are computed by the join, rather than read from a source.
+                        if (usedColumns.erase(column) && explicitYqlUsing) {
+                            usedUsingColumns.insert(column);
+                        }
                     }
                 }
 
@@ -4915,7 +4937,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
                 } else {
                     TVector<ui32> groupForIndex;
                     TExprNode::TListType joinGroups;
-                    std::tie(groupForIndex, joinGroups) = BuildJoinGroups(node->Pos(), cleanedInputs, joinOps, memberToInput, ctx, optCtx, /*isYql=*/isYql,
+                    std::tie(groupForIndex, joinGroups) = BuildJoinGroups(node->Pos(), cleanedInputs, joinOps, memberToInput, usedUsingColumns, ctx, optCtx, /*isYql=*/isYql,
                         ansiJoins);
                     if (joinGroups.size() == 1) {
                         list = joinGroups.front();

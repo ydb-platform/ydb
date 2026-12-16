@@ -699,6 +699,10 @@ private:
             return std::unexpected(result.error());
         }
 
+        if (auto status = ValidateUsingProjection(setItem); !status) {
+            return std::unexpected(status.error());
+        }
+
         for (const auto& [name, w] : windows) {
             auto window = Build(*w);
             if (!window) {
@@ -717,6 +721,29 @@ private:
         }
 
         return TNonNull(node);
+    }
+
+    TSQLStatus ValidateUsingProjection(const TYqlSetItemArgs& setItem) {
+        if (!setItem.Source) {
+            return std::monostate();
+        }
+
+        if (!AnyOf(setItem.Source->Constraints, [](const auto& constraint) {
+                return std::holds_alternative<TYqlJoinConstraint::TUsingColumns>(constraint.Condition);
+            }))
+        {
+            return std::monostate();
+        }
+
+        if (setItem.Without) {
+            return Unsupported("JOIN USING with WITHOUT");
+        }
+
+        if (AnyOf(setItem.Projection, [](const auto& term) { return term->IsAsterisk(); })) {
+            return Unsupported("JOIN USING with star projections");
+        }
+
+        return std::monostate();
     }
 
     TSQLResult<TYqlWithout> Build(const TRule_select_core::TBlock8& block) {
@@ -919,12 +946,14 @@ private:
                     YQL_ENSURE(kind == EYqlJoinKind::Cross);
                     return TYqlJoinConstraint{
                         .Kind = EYqlJoinKind::Cross,
-                        .Condition = TNodePtr(),
+                        .Condition = std::monostate{},
                     };
                 }
 
-                const auto& join_constraint = block.GetBlock4().GetRule_join_constraint1();
-                return Build(join_constraint, *kind);
+                const auto& joinConstraint = block.GetBlock4().GetRule_join_constraint1();
+                const bool hasJoinHints = HasJoinHints(block.GetRule_join_op1());
+                return Build(joinConstraint, *kind, join.Sources.back(), *source,
+                             rule.GetBlock3().size() > 1, hasJoinHints);
             }();
 
             if (!constraint) {
@@ -936,6 +965,19 @@ private:
         }
 
         return join;
+    }
+
+    bool HasJoinHints(const TRule_join_op& rule) {
+        switch (rule.GetAltCase()) {
+            case TRule_join_op::kAltJoinOp1:
+                return false;
+            case TRule_join_op::kAltJoinOp2: {
+                const auto position = Ctx_.TokenPosition(rule.GetAlt_join_op2().GetToken3());
+                return Ctx_.IsAnyUnusedHintForToken(position);
+            }
+            case TRule_join_op::ALT_NOT_SET:
+                YQL_ENSURE(false, "Unreachable");
+        }
     }
 
     TSQLResult<EYqlJoinKind> Build(const TRule_join_op& rule) {
@@ -1025,15 +1067,80 @@ private:
         }
     }
 
-    TSQLResult<TYqlJoinConstraint> Build(const TRule_join_constraint& rule, EYqlJoinKind kind) {
+    TSQLResult<TYqlJoinConstraint> Build(
+        const TRule_join_constraint& rule,
+        EYqlJoinKind kind,
+        const TYqlSource& lhs,
+        const TYqlSource& rhs,
+        bool isMultiway,
+        bool hasJoinHints)
+    {
         switch (rule.GetAltCase()) {
             case TRule_join_constraint::kAltJoinConstraint1:
                 return Build(rule.GetAlt_join_constraint1(), kind);
-            case TRule_join_constraint::kAltJoinConstraint2:
-                return Unsupported("USING pure_column_or_named_list");
+            case TRule_join_constraint::kAltJoinConstraint2: {
+                if (hasJoinHints) {
+                    return Unsupported("JOIN USING with join hints");
+                }
+
+                const auto& alt = rule.GetAlt_join_constraint2();
+                Token(alt.GetToken1());
+                if (isMultiway) {
+                    Ctx_.Error(Ctx_.TokenPosition(alt.GetToken1()))
+                        << "Multi-way JOINs should be connected with ON clause instead of USING clause";
+                    return std::unexpected(ESQLError::Basic);
+                }
+
+                return BuildUsing(alt, kind, lhs, rhs);
+            }
             case TRule_join_constraint::ALT_NOT_SET:
                 YQL_ENSURE(false, "Unreachable");
         }
+    }
+
+    TSQLStatus ValidateUsingSource(const TYqlSource& source) {
+        if (!source.Alias || source.Alias->Name.empty()) {
+            Ctx_.Error(source.Node->GetPos()) << "JOIN: missing correlation name for source";
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        if (source.Alias->Name.Contains('.')) {
+            Ctx_.Error(source.Alias->Position) << "Invalid label: " << source.Alias->Name
+                                               << ", unable to use name with dot symbol, you should use AS <simple alias name>";
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        return std::monostate();
+    }
+
+    TSQLResult<TYqlJoinConstraint> BuildUsing(
+        const TRule_join_constraint::TAlt2& alt, EYqlJoinKind kind,
+        const TYqlSource& lhs, const TYqlSource& rhs)
+    {
+        if (!lhs.Alias && !rhs.Alias) {
+            Ctx_.Error(Ctx_.TokenPosition(alt.GetToken1())) << "At least one correlation name is required in join";
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        if (auto status = ValidateUsingSource(lhs); !status) {
+            return std::unexpected(status.error());
+        }
+
+        if (auto status = ValidateUsingSource(rhs); !status) {
+            return std::unexpected(status.error());
+        }
+
+        if (lhs.Alias->Name == rhs.Alias->Name) {
+            Ctx_.Error(rhs.Alias->Position) << "Self joins are not supporting ON syntax";
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        TVector<TDeferredAtom> columns;
+        if (!PureColumnOrNamedListStr(alt.GetRule_pure_column_or_named_list2(), *this, columns)) {
+            return std::unexpected(ESQLError::Basic);
+        }
+
+        return TYqlJoinConstraint{.Kind = kind, .Condition = std::move(columns)};
     }
 
     TSQLResult<TYqlJoinConstraint> Build(const TRule_join_constraint::TAlt1& alt, EYqlJoinKind kind) {
@@ -1151,6 +1258,7 @@ private:
 
             if (auto name = TableAlias(block.GetBlock1())) {
                 source->Alias->Name = std::move(*name);
+                source->Alias->Position = Ctx_.Pos();
             } else {
                 return std::unexpected(ESQLError::Basic);
             }
@@ -1262,9 +1370,12 @@ private:
             node = cte->Node;
         }
 
+        auto alias = cte->Alias;
+        alias.Position = Ctx_.Pos();
+
         return TYqlSource{
             .Node = std::move(node),
-            .Alias = cte->Alias,
+            .Alias = std::move(alias),
         };
     }
 

@@ -541,7 +541,13 @@ private:
         }
 
         for (const auto& constraint : Source->Constraints) {
-            if (constraint.Condition && !constraint.Condition->Init(ctx, src)) {
+            if (!std::visit(TOverloaded{
+                                [](std::monostate) { return true; },
+                                [&](const TNonNull<TNodePtr>& condition) { return condition->Init(ctx, src); },
+                                [&](const TYqlJoinConstraint::TUsingColumns& columns) {
+                                    return NSQLTranslationV1::Init(ctx, src, columns, &TDeferredAtom::Build);
+                                },
+                            }, constraint.Condition)) {
                 return false;
             }
         }
@@ -746,7 +752,19 @@ private:
         return build(source.Node, source.Alias->Name, /*columns=*/{});
     }
 
+    TNodePtr BuildJoinConstraint(const TYqlJoinConstraint::TUsingColumns& constraint) const {
+        auto columns = Y();
+        for (const auto& column : constraint) {
+            columns->Add(column.GetLiteral() ? column.Build() : Y("EvaluateAtom", column.Build()));
+        }
+        return Q(std::move(columns));
+    }
+
     TNodePtr BuildJoinConstraint(const TYqlJoinConstraint& constraint) const {
+        if (const auto* usingColumns = std::get_if<TYqlJoinConstraint::TUsingColumns>(&constraint.Condition)) {
+            return Q(Y(Q(ToString(constraint.Kind)), Q("using"), BuildJoinConstraint(*usingColumns)));
+        }
+
         // YQL has no IMPLICIT CROSS JOIN (COMMA) over JOIN precedence.
         // Consider the following query:
         // FROM       (VALUES (01)      ) AS a(a)
@@ -758,9 +776,12 @@ private:
             kind = EYqlJoinKind::Inner;
         }
 
-        TNodePtr condition = constraint.Condition;
+        TNodePtr condition;
         if (constraint.Kind == EYqlJoinKind::Cross) {
+            YQL_ENSURE(std::holds_alternative<std::monostate>(constraint.Condition));
             condition = Y("Bool", Q("true"));
+        } else {
+            condition = std::get<TNonNull<TNodePtr>>(constraint.Condition);
         }
 
         return Q(Y(

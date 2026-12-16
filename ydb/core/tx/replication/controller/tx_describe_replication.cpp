@@ -63,8 +63,18 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
                 break;
             }
         }
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, cursor, std::move(Result)));
+        if (!Snapshot) {
+            Snapshot = std::make_shared<const TDescribeResult::TResult>(std::move(Result));
+        }
+        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, cursor, std::move(Snapshot)));
         PassAway();
+    }
+
+    std::shared_ptr<const TDescribeResult::TResult> GetSnapshot() {
+        if (!Snapshot) {
+            Snapshot = std::make_shared<const TDescribeResult::TResult>(Result);
+        }
+        return Snapshot;
     }
 
     void Handle(TEvPrivate::TEvJoinTargetDescriber::TPtr& ev) {
@@ -80,9 +90,8 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
             return Reply();
         }
         // A waiter out of time gets the stats collected so far.
-        auto result = Result;
         Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Waiters.at(tag - 1), ReplicationId, Revision, std::nullopt,
-            std::move(result), true));
+            GetSnapshot(), true));
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
@@ -112,6 +121,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
                 {"id", id},
                 {"path", path});
             Result.emplace(id, std::move(result));
+            Snapshot.reset();
         } else {
             YDB_LOG_ERROR("Describe failed",
                 {"id", id},
@@ -119,6 +129,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
                 {"status", result.GetStatus()},
                 {"issues", result.GetIssues().ToOneLineString()});
             Result.emplace(id, TDescribeResult::TTableResult{});
+            Snapshot.reset();
         }
 
         OnResult();
@@ -146,6 +157,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         }
 
         Result.emplace(id, lagMs);
+        Snapshot.reset();
         OnResult();
     }
 
@@ -246,6 +258,8 @@ private:
     ui32 Inflight = 0;
     ui32 Sent = 0;
     TEvPrivate::TEvDescribeTargetsResult::TResult Result;
+    // Rebuilt from Result only after it changes.
+    std::shared_ptr<const TEvPrivate::TEvDescribeTargetsResult::TResult> Snapshot;
     TVector<TActorId> Waiters;
 
 }; // TTargetDescriber
@@ -420,7 +434,7 @@ public:
     }
 
     bool DescribeReplication(TReplication::TPtr replication, bool includeDetailedStats, bool includeScanProgress) {
-        Result = BuildResult(replication, includeDetailedStats, includeScanProgress, PrivEv ? &PrivEv->Get()->Result : nullptr);
+        Result = BuildResult(replication, includeDetailedStats, includeScanProgress, PrivEv ? PrivEv->Get()->Result.get() : nullptr);
         return true;
     }
 
@@ -609,8 +623,9 @@ public:
     }
 
     // Answers with the round's fresh stats; the caller's own earlier stats fill the targets without them.
-    void Answer(const TActorId& to, const TDescribeStatsCarry& carry, const TActorContext& ctx) {
-        const auto& fresh = PrivEv->Get()->Result;
+    // The last recipient takes the built response instead of a copy.
+    void Answer(const TActorId& to, const TDescribeStatsCarry& carry, bool last, const TActorContext& ctx) {
+        const auto& fresh = *PrivEv->Get()->Result;
         std::optional<TDescribeResult::TResult> merged;
         if (Replication && carry.Revision == PrivEv->Get()->Revision) {
             for (const auto& stats : carry.Stats) {
@@ -627,6 +642,8 @@ public:
         }
         if (merged) {
             ctx.Send(to, BuildResult(Replication, false, true, &*merged).Release());
+        } else if (last) {
+            ctx.Send(to, Result.Release());
         } else {
             auto result = MakeHolder<TEvController::TEvDescribeReplicationResult>();
             result->Record.CopyFrom(Result->Record);
@@ -646,13 +663,13 @@ public:
                 {
                     const auto carry = std::move(it->second);
                     info->Waiters.erase(it);
-                    Answer(Sender, carry, ctx);
+                    Answer(Sender, carry, true, ctx);
                 } else if (auto it = FindIf(info->Queued, [this](const auto& x) { return x.first->Sender == Sender; });
                     it != info->Queued.end())
                 {
                     const auto carry = std::move(it->second);
                     info->Queued.erase(it);
-                    Answer(Sender, carry, ctx);
+                    Answer(Sender, carry, true, ctx);
                 }
             }
         } else if (Result && PrivEv) {
@@ -666,27 +683,24 @@ public:
                 Self->TargetDescriberInfos.erase(it);
             }
             for (const auto& [waiter, carry] : waiters) {
-                Answer(waiter, carry, ctx);
+                Answer(waiter, carry, false, ctx);
             }
             const auto revision = PrivEv->Get()->Revision;
-            std::shared_ptr<const TDescribeResult::TResult> stats;
+            const auto& stats = PrivEv->Get()->Result;
             for (auto& [ev, carry] : queued) {
                 if (carry.Deadline <= ctx.Now()) {
                     // Out of time: answer with this round's stats instead of starting another round.
-                    Answer(ev->Sender, carry, ctx);
+                    Answer(ev->Sender, carry, false, ctx);
                     continue;
                 }
                 // Keep this round's stats for the replay: active scan progress is not cached.
-                if (!stats) {
-                    stats = std::make_shared<const TDescribeResult::TResult>(PrivEv->Get()->Result);
-                }
                 if (carry.Revision != revision) {
                     carry = TDescribeStatsCarry{.Deadline = carry.Deadline, .Revision = revision};
                 }
                 carry.Stats.insert(carry.Stats.begin(), stats);
                 Self->RunTxDescribeReplication(ev, ctx, std::move(carry));
             }
-            Answer(Sender, own, ctx);
+            Answer(Sender, own, true, ctx);
         } else if (Result) {
             ctx.Send(Sender, Result.Release());
         } else if (TargetsToDescribe) {

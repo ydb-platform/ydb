@@ -332,12 +332,13 @@ struct TEvPrivate {
         const ui64 Revision;
         // Target the next round starts from, if it should move.
         const std::optional<ui64> Cursor;
-        TResult Result;
+        // Shared: expiring waiters of one describer reuse a snapshot until new stats arrive.
+        const std::shared_ptr<const TResult> Result;
         // Stats collected so far for a waiter out of time; the describer keeps running.
         const bool Partial;
 
         explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
-            std::optional<ui64> cursor, TResult&& result, bool partial = false);
+            std::optional<ui64> cursor, std::shared_ptr<const TResult> result, bool partial = false);
         TString ToString() const override;
     };
 

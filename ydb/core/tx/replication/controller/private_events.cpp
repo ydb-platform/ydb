@@ -239,7 +239,7 @@ TString TEvPrivate::TEvRemoveWorker::ToString() const {
 }
 
 TEvPrivate::TEvDescribeTargetsResult::TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
-        std::optional<ui64> cursor, TResult&& result, bool partial)
+        std::optional<ui64> cursor, std::shared_ptr<const TResult> result, bool partial)
     : Sender(sender)
     , ReplicationId(rid)
     , Revision(revision)

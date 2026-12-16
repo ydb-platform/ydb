@@ -80,7 +80,13 @@ class WorkloadAlterTable(WorkloadBase):
 
     def _alter_table_loop(self):
         while not self.is_stop_requested():
-            self._alter_table(self.state)
+            try:
+                self._alter_table(self.state)
+            except (ydb.SchemeError, ydb.GenericError) as error:
+                adding = self.state == self.State.ADD_COLUMN
+                expected_issue = 'Column: "extra" already exists' if adding else 'Column "extra" does not exist'
+                if expected_issue not in str(error).replace(r'\"', '"'):
+                    raise
             with self.lock:
                 self.state = self.State.next(self.state)
                 self.altered += 1

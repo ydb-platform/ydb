@@ -1825,6 +1825,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         static constexpr ui64 Held = 43;
         static constexpr ui64 Release = 44;
         static constexpr ui64 Proxy = 45;
+        // Hold the next describer result too, until ReleaseResult.
+        static constexpr ui64 HoldResult = 46;
+        static constexpr ui64 ReleaseResult = 47;
+        static constexpr ui64 Executor = 48;
 
         TQueuedStatsGate(THolder<IActor> actor, TActorId notify, TPathId pathId)
             : TDecorator(std::move(actor))
@@ -1834,9 +1838,16 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
 
         bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
             const auto type = ev->GetTypeRewrite();
-            if (!Used && type == TEvPrivate::TEvDescribeTargetsResult::EventType) {
+            // The released first result passes the gate again.
+            if (type == TEvPrivate::TEvDescribeTargetsResult::EventType
+                && (!Used || (HoldingResult && ev->Sender != FirstDescriber)))
+            {
+                if (!Used) {
+                    FirstDescriber = ev->Sender;
+                }
+                (Used ? Later : Pending) = std::move(ev);
+                HoldingResult = !Used && HoldingResult;
                 Used = true;
-                Pending = std::move(ev);
                 ctx.Send(Notify, new TEvents::TEvWakeup(Blocked));
                 return false;
             }
@@ -1870,6 +1881,16 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                 ctx.Send(new IEventHandle(Notify, replication->GetYdbProxy(), new TEvents::TEvWakeup(Proxy)));
                 return false;
             }
+            case HoldResult:
+                HoldingResult = true;
+                return false;
+            case ReleaseResult:
+                ctx.Send(Later.Release());
+                return false;
+            case Executor:
+                ctx.Send(new IEventHandle(Notify, dynamic_cast<TController&>(*Actor).ExecutorID(),
+                    new TEvents::TEvWakeup(Executor)));
+                return false;
             default:
                 return true;
             }
@@ -1880,7 +1901,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const TPathId PathId;
         bool Used = false;
         bool Holding = false;
+        bool HoldingResult = false;
+        TActorId FirstDescriber;
         TAutoPtr<IEventHandle> Pending;
+        TAutoPtr<IEventHandle> Later;
         TAutoPtr<IEventHandle> Heartbeat;
         TAutoPtr<IEventHandle> Fresh;
     };
@@ -1893,6 +1917,8 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         // The source never answers.
         static constexpr ui64 Mute = 53;
         static constexpr ui64 Done = 54;
+        // The source answers with an error.
+        static constexpr ui64 Fail = 55;
 
         TSourceProxyGate(THolder<IActor> actor, TActorId notify, TString stream)
             : TDecorator(std::move(actor))
@@ -1903,7 +1929,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
             if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
                 const auto tag = ev->Get<TEvents::TEvWakeup>()->Tag;
-                if (!EqualToOneOf(tag, Partial, Pass, Mute)) {
+                if (!EqualToOneOf(tag, Partial, Pass, Mute, Fail)) {
                     return true;
                 }
                 Mode = tag;
@@ -1927,6 +1953,13 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                         std::move(table),
                         NYdb::NTable::TDescribeTableSettings()),
                     0, ev->Cookie));
+            } else if (Mode == Fail) {
+                ctx.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                    new TEvYdbProxy::TEvDescribeTableResponse(
+                        NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {}),
+                        Ydb::Table::DescribeTableResult(),
+                        NYdb::NTable::TDescribeTableSettings()),
+                    0, ev->Cookie));
             }
             return false;
         }
@@ -1935,6 +1968,65 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const TActorId Notify;
         const TString Stream;
         ui64 Mode = Pass;
+    };
+
+    // Holds the tablet's commit results: read-only transactions complete after the commits before them.
+    class TCommitGate: public TDecorator {
+    public:
+        static constexpr ui64 Hold = 61;
+        static constexpr ui64 Held = 62;
+        static constexpr ui64 ReleaseFirst = 63;
+        static constexpr ui64 ReleaseAll = 64;
+
+        TCommitGate(THolder<IActor> actor, TActorId notify)
+            : TDecorator(std::move(actor))
+            , Notify(notify)
+        {}
+
+        // The executor keeps its identity; registering it again would reset its state.
+        void Registered(TActorSystem*, const TActorId&) override {
+        }
+
+        bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+            if (Holding && ev->GetTypeRewrite() == TEvTablet::TEvCommitResult::EventType) {
+                // A released commit result passes the gate again.
+                if (Passing) {
+                    --Passing;
+                    return true;
+                }
+                Pending.push_back(std::move(ev));
+                ctx.Send(Notify, new TEvents::TEvWakeup(Held));
+                return false;
+            }
+            if (ev->GetTypeRewrite() != TEvents::TEvWakeup::EventType) {
+                return true;
+            }
+            switch (ev->Get<TEvents::TEvWakeup>()->Tag) {
+            case Hold:
+                Holding = true;
+                return false;
+            case ReleaseFirst:
+                ++Passing;
+                ctx.Send(Pending.front().Release());
+                Pending.erase(Pending.begin());
+                return false;
+            case ReleaseAll:
+                Holding = false;
+                for (auto& held : Pending) {
+                    ctx.Send(held.Release());
+                }
+                Pending.clear();
+                return false;
+            default:
+                return true;
+            }
+        }
+
+    private:
+        const TActorId Notify;
+        bool Holding = false;
+        ui32 Passing = 0;
+        TVector<TAutoPtr<IEventHandle>> Pending;
     };
 
     // A queued caller keeps its deadline and the stats of its first round, also when its replay joins a round
@@ -1976,6 +2068,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
 
         // The running round does not cover the index target: this caller is queued.
         const auto queued = runtime.AllocateEdgeActor();
+        const auto fresh = runtime.AllocateEdgeActor();
         const auto start = TInstant::Now();
         runtime.Send(new IEventHandle(controller, queued, MakeStatsRequest(env.Info).Release()));
         Sleep(TDuration::MilliSeconds(2500));
@@ -1986,7 +2079,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             env.Base.Serialize(*heartbeat->Record.MutableWorker());
             TRowVersion(1, 0).ToProto(heartbeat->Record.MutableVersion());
             env.SendAsync(controller, heartbeat.Release());
-            runtime.Send(new IEventHandle(controller, runtime.AllocateEdgeActor(), MakeStatsRequest(env.Info).Release()));
+            runtime.Send(new IEventHandle(controller, fresh, MakeStatsRequest(env.Info).Release()));
             expect(TQueuedStatsGate::Held);
         }
         env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Release));
@@ -1994,6 +2087,102 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(queued);
         const auto elapsed = TInstant::Now() - start;
         UNIT_ASSERT_C(elapsed < TDuration::MilliSeconds(6500), "queued caller waited " << elapsed);
+        const auto& record = result->Get()->Record;
+        UNIT_ASSERT(record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(record.TargetsSize(), 2);
+        for (const auto& target : record.GetTargets()) {
+            UNIT_ASSERT_VALUES_EQUAL(target.HasInitialScanProgress(), target.GetId() == table);
+            if (target.GetId() == table) {
+                UNIT_ASSERT_VALUES_EQUAL(target.GetInitialScanProgress(), 25);
+            }
+        }
+
+        if (FreshCallerFirst) {
+            // The fresh caller's round got no reply: the queued caller's earlier stats are not its own.
+            const auto freshResult = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(fresh);
+            const auto& record = freshResult->Get()->Record;
+            UNIT_ASSERT(record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(record.TargetsSize(), 2);
+            for (const auto& target : record.GetTargets()) {
+                UNIT_ASSERT_C(!target.HasInitialScanProgress(), "target " << target.GetId());
+            }
+        }
+    }
+
+    // A replay joins a round whose describer has exited, before the controller processes its result:
+    // the replayed caller still gets its earlier stats.
+    Y_UNIT_TEST(ReplayJoinsExitedDescriber) {
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto description = DescribeReplication(env, env.Info);
+        UNIT_ASSERT_VALUES_EQUAL(description->Get()->Record.TargetsSize(), 1);
+        const ui64 table = description->Get()->Record.GetTargets(0).GetId();
+        const TString stream = description->Get()->Record.GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+        auto expect = [&](ui64 tag) {
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag, tag);
+        };
+
+        const auto controller = InstallControllerGate(env, env.Info.ControllerId,
+            [pathId = env.Info.PathId](THolder<IActor> actor, TActorId notify) {
+                return new TQueuedStatsGate(std::move(actor), notify, pathId);
+            });
+        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Proxy));
+        const auto found = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(found->Get()->Tag, TQueuedStatsGate::Proxy);
+        const auto proxy = InstallActorGate(env, found->Sender, [stream](THolder<IActor> actor, TActorId notify) {
+            return new TSourceProxyGate(std::move(actor), notify, stream);
+        });
+        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Executor));
+        const auto executorFound = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(executorFound->Get()->Tag, TQueuedStatsGate::Executor);
+        const auto executor = InstallActorGate(env, executorFound->Sender, [](THolder<IActor> actor, TActorId notify) {
+            return new TCommitGate(std::move(actor), notify);
+        });
+        auto setSource = [&](ui64 mode) {
+            env.SendAsync(proxy, new TEvents::TEvWakeup(mode));
+            expect(TSourceProxyGate::Done);
+        };
+        auto heartbeat = [&](ui64 step) {
+            auto ev = MakeHolder<TEvService::TEvHeartbeat>();
+            env.Base.Serialize(*ev->Record.MutableWorker());
+            TRowVersion(step, 0).ToProto(ev->Record.MutableVersion());
+            env.SendAsync(controller, ev.Release());
+        };
+
+        // The first round sees the table's scan at 25%; its result is held.
+        setSource(TSourceProxyGate::Partial);
+        env.SendAsync(controller, MakeStatsRequest(env.Info));
+        expect(TQueuedStatsGate::Blocked);
+        setSource(TSourceProxyGate::Pass);
+        env.StartIndexBuild();
+        setSource(TSourceProxyGate::Fail);
+
+        // Queued behind the first round, which does not cover the index target.
+        const auto queued = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(controller, queued, MakeStatsRequest(env.Info).Release()));
+        // A fresh caller completes with the first round's result and starts the next round first.
+        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Hold));
+        heartbeat(1);
+        const auto fresh = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(controller, fresh, MakeStatsRequest(env.Info).Release()));
+        expect(TQueuedStatsGate::Held);
+        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::HoldResult));
+        env.SendAsync(executor, new TEvents::TEvWakeup(TCommitGate::Hold));
+        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::Release));
+        expect(TCommitGate::Held);
+        // The replay completes after the next commit, which is held until the next round's describer exits.
+        heartbeat(2);
+        env.SendAsync(executor, new TEvents::TEvWakeup(TCommitGate::ReleaseFirst));
+        for (bool blocked = false; !blocked;) {
+            const auto tag = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag;
+            UNIT_ASSERT_C(EqualToOneOf(tag, TCommitGate::Held, TQueuedStatsGate::Blocked), tag);
+            blocked = tag == TQueuedStatsGate::Blocked;
+        }
+        env.SendAsync(executor, new TEvents::TEvWakeup(TCommitGate::ReleaseAll));
+        env.SendAsync(controller, new TEvents::TEvWakeup(TQueuedStatsGate::ReleaseResult));
+
+        const auto result = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(queued);
         const auto& record = result->Get()->Record;
         UNIT_ASSERT(record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(record.TargetsSize(), 2);

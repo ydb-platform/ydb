@@ -317,9 +317,9 @@ private:
     void RunTxDropReplication(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
     struct TDescribeStatsCarry {
         TInstant Deadline;
-        // Stats from the caller's earlier round, valid for that source revision only.
+        // The caller's own stats from earlier rounds of this source revision, newest first.
         ui64 Revision = 0;
-        std::shared_ptr<const TEvPrivate::TEvDescribeTargetsResult::TResult> Stats;
+        TVector<std::shared_ptr<const TEvPrivate::TEvDescribeTargetsResult::TResult>> Stats;
     };
     void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx,
         std::optional<TDescribeStatsCarry> carry = std::nullopt);
@@ -430,8 +430,10 @@ private:
     struct TTargetDescriberInfo {
         ui64 Revision = 0;
         THashSet<ui64> Targets;
-        // Stats requesters attached to the describer, besides its own sender.
-        TVector<TActorId> Waiters;
+        // The describer's own sender's earlier stats.
+        TDescribeStatsCarry Carry;
+        // Stats requesters attached to the describer, besides its own sender, with their earlier stats.
+        TVector<std::pair<TActorId, TDescribeStatsCarry>> Waiters;
         // Stats requests replayed when the describer finishes, with their callers' deadlines.
         TVector<std::pair<TEvController::TEvDescribeReplication::TPtr, TDescribeStatsCarry>> Queued;
     };

@@ -344,10 +344,8 @@ struct TEvPrivate {
     struct TEvJoinTargetDescriber: public TEventLocal<TEvJoinTargetDescriber, EvJoinTargetDescriber> {
         const TActorId Waiter;
         const TInstant Deadline;
-        // The waiter's stats from an earlier round of the describer's source revision.
-        TEvDescribeTargetsResult::TResult Stats;
 
-        explicit TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline, TEvDescribeTargetsResult::TResult&& stats);
+        explicit TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline);
     };
 
     struct TEvRequestCreateStream: public TEventLocal<TEvRequestCreateStream, EvRequestCreateStream> {

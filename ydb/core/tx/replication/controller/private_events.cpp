@@ -256,11 +256,9 @@ TString TEvPrivate::TEvDescribeTargetsResult::ToString() const {
     << " }";
 }
 
-TEvPrivate::TEvJoinTargetDescriber::TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline,
-        TEvDescribeTargetsResult::TResult&& stats)
+TEvPrivate::TEvJoinTargetDescriber::TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline)
     : Waiter(waiter)
     , Deadline(deadline)
-    , Stats(std::move(stats))
 {
 }
 

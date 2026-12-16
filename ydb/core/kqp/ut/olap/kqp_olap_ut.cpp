@@ -2634,6 +2634,11 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             )"
         };
 
+        // The nested CASE is `If(Or($str_param = "One", $str_param = "Two"), ...)`: `Or` over the parameter-only
+        // comparisons is a short-circuit processor on the column shard which materializes a single-row result and breaks
+        // the row space of the filter program (see KqpOlapFilter::ConstantPredicateInIfCondition). It is computed by YQL.
+        const std::vector<bool> expectPushdown = { true, false, false };
+        UNIT_ASSERT_VALUES_EQUAL(expectPushdown.size(), queries.size());
         for (ui32 i = 0; i < queries.size(); ++i) {
             const auto query = queries[i];
             auto result =
@@ -2642,7 +2647,8 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                     .ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
             auto ast = *result.GetStats()->GetAst();
-            UNIT_ASSERT_C(ast.find("KqpOlapFilter") != std::string::npos, TStringBuilder() << "Olap filter not pushed down. Query: " << query);
+            UNIT_ASSERT_C((ast.find("KqpOlapFilter") != std::string::npos) == expectPushdown[i],
+                TStringBuilder() << "Olap filter pushdown expected: " << expectPushdown[i] << ". Query: " << query << " AST: " << ast);
         }
     }
 

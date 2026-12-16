@@ -16,6 +16,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CurrentKeyOv
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.GetWithStaleLocatorDuringMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.KeepDoesNotTouchMovingRecord
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.KeepFlagsDoNotNeedAnotherPass
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.ManyBlobs
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataBeforeIndexAndTrashLoaded
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataCanceledByYellowStop
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataGroupIdMismatch
@@ -52,6 +53,7 @@ ydb/core/kqp/ut/new_parser/fallback KqpNewYqlOptimizerPragma.InvalidCostBasedOpt
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParameterTable.SdkSchemaSelect+Native
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.SharedVolatileBindingsUseExplicitFrontendFallback+CompilerOptimizations
+ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.BigSerialValuesAndReturning-Indexed
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.NamedScalarSubqueryCoalescesEmptyResults
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.QueryPragmasAndScalarExpressions
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.StoredRandomGeneratedSchemaUsesFallback
@@ -86,6 +88,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.RemovalErasesBa
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageFromNonZeroOffsetReportsDataLoss
 ydb/core/tx/schemeshard/ut_subdomain TSchemeShardSubDomainTest.Redefine
 ydb/library/actors/http/ut Http2Integration.Http2UpgradeFrom101
+ydb/library/actors/interconnect/ut DynamicProxy.RaceCheck10
 ydb/library/actors/interconnect/ut InterconnectSessionV2Compression.TlsSessionWithBlockedWriteMigratesAndTimesOut
 ydb/library/query_actor/ut QueryActorTest.StreamQuery
 ydb/library/query_actor/ut unittest.sole chunk

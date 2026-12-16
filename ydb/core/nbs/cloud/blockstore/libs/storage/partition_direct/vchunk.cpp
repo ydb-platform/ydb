@@ -870,7 +870,7 @@ void TVChunk::DoFlush(bool force)
             {
                 // Executor thread
                 if (auto self = weakSelf.lock()) {
-                    self->OnFlushResponse(f.GetValue());
+                    self->OnFlushTransportCompleted(f.GetValue());
                 }
             });
 
@@ -901,14 +901,15 @@ void TVChunk::OnFlushReply(const TFlushRequestExecutor::TResponse& response)
     ScheduleCleaningUp();
 }
 
-void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
+void TVChunk::OnFlushTransportCompleted(
+    const TFlushRequestExecutor::TResponse& response)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     LOG_DEBUG(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s OnFlushResponse",
+        "%s OnFlushTransportCompleted",
         LogTitle.GetWithTime().c_str());
 
     BlocksDirtyMap->FlushFinished(

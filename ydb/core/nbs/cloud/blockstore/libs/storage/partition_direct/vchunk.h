@@ -174,11 +174,14 @@ private:
 
     void DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle);
     void DoFlush(bool force);
-    // Accounts the reply of a flush request, which may come on its timeout.
+    // Handles TFlushRequestExecutor::GetFuture(). Accounts the reply of a
+    // flush request, which may come on its timeout. It must not change the
+    // dirty map: the DDisk may still apply the Sync.
     void OnFlushReply(const TFlushRequestExecutor::TResponse& response);
-    // Applies the result of a retired flush transport request to the dirty
-    // map.
-    void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
+    // Handles TFlushRequestExecutor::GetTransportFuture(). Applies the result
+    // of a completed flush transport request to the dirty map.
+    void OnFlushTransportCompleted(
+        const TFlushRequestExecutor::TResponse& response);
 
     void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);
     void OnEraseResponse(const TEraseRequestExecutor::TResponse& response);

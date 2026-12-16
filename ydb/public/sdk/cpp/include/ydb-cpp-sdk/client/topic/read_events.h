@@ -8,6 +8,7 @@
 
 #include <optional>
 #include <span>
+#include <string>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -354,6 +355,8 @@ struct TReadSessionEvent {
     //! This is a hint that all messages from the partition have been read and will no longer appear, and that the client must commit offsets.
     struct TEndPartitionSessionEvent: public TPartitionSessionAccessor, public TPrintable<TEndPartitionSessionEvent> {
         TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<uint32_t>&& adjacentPartitionIds, std::vector<uint32_t>&& childPartitionIds);
+        TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<uint32_t>&& adjacentPartitionIds,
+                                  std::vector<uint32_t>&& childPartitionIds, std::optional<std::string> splitBoundary);
 
         //! A list of the partition IDs that also participated in the partition's merge.
         const std::vector<uint32_t>& GetAdjacentPartitionIds() const {
@@ -365,6 +368,12 @@ struct TReadSessionEvent {
             return ChildPartitionIds;
         }
 
+        //! Exclusive upper bound of the first child and inclusive lower bound of the second.
+        //! Absent for merges and when the server does not report a split boundary.
+        const std::optional<std::string>& GetSplitBoundary() const {
+            return SplitBoundary;
+        }
+
         //! Confirm partition session destruction.
         //! Confirm has no effect if TPartitionSessionClosedEvent for same partition session with is received.
         void Confirm();
@@ -372,6 +381,7 @@ struct TReadSessionEvent {
     private:
         std::vector<uint32_t> AdjacentPartitionIds;
         std::vector<uint32_t> ChildPartitionIds;
+        std::optional<std::string> SplitBoundary;
     };
 
     //! Status for partition session requested via TPartitionSession::RequestStatus()

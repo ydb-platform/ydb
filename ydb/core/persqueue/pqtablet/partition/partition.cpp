@@ -1478,6 +1478,8 @@ void TPartition::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const T
             ScaleStatus = record.GetScaleStatus();
             PartitionScaleParticipants.ConstructInPlace();
             PartitionScaleParticipants->CopyFrom(record.GetParticipatingPartitions());
+            // Periodic status reports must carry the same boundary as the initial notification.
+            SplitBoundary = record.HasSplitBoundary() ? MakeMaybe(record.GetSplitBoundary()) : Nothing();
             ctx.Send(TabletActorId, ev->Release());
         } else {
             LOG_W(

@@ -1690,8 +1690,8 @@ private:
         snapshot->PendingFirstSendUtc = PendingFirstSendUtc;
         snapshot->PendingLastSendUtc = PendingLastSendUtc;
         if (Desired.Mode == EMode::Auto && Desired.PendingMutation && LastOutcome == EMutationOutcome::Ambiguous && LastSendAt) {
-            const ui64 factor = ui64{1} << std::min<ui64>(AmbiguousResends, 20);
-            snapshot->RetryAt = *LastSendAt + std::min(Options.Config.Timing.MutationClientTimeout * factor, TDuration::Minutes(5));
+            snapshot->RetryAt = *LastSendAt + AmbiguousRetryDelay(
+                Options.Config.Timing.MutationClientTimeout, AmbiguousResends);
         }
         snapshot->RejectedGeneration = RejectedGeneration;
         snapshot->LifecycleRejectedGeneration = LifecycleRejectedGeneration;

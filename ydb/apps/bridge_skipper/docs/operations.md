@@ -377,7 +377,7 @@ All updates remain guarded at their decision generation.
 | `ABORTED` / `GENERATION_MOVED` | Raise high-water to at least G+1 and clear pending. Views still at G are stale. distconf also answers ABORTED from a root that lags behind G; the controller then reports `STALE_HISTORY` at G until a fresh view at G+1 or above arrives, which is fail-safe. |
 | Server `UNAVAILABLE` or `PRECONDITION_FAILED` / `NOT_APPLIED_HERE` | Keep pending. Auto may resend the identical failover update at once to another eligible endpoint; Manual needs a new review after local settlement and never resends automatically. Every endpoint that answered this way stays excluded (exclusions accumulate) until the next state poll that follows an evaluation with no selectable endpoint (`NO_MUTATION_ENDPOINT`); then all are eligible again, so Auto resends are bounded to about one per endpoint per state poll. Earlier invocations may remain in flight. |
 | `BAD_REQUEST` or `UNAUTHORIZED` / `REJECTED` | Keep pending: only this invocation was refused before distconf; earlier ambiguous or superseded attempts may still commit. Rejected failover latches all sends at G; rejected lifecycle latches lifecycle sends only, and the retained lifecycle record blocks incompatible failover work. The latch is process-local and resolves at a fresh coherent newer generation. |
-| `INTERNAL_ERROR`, timeout, transport/client errors or other status / `AMBIGUOUS` | Keep pending. Auto may resend an identical failover no earlier than the mutation client deadline (`mutation_operation_timeout_seconds` + 2 s) after the last send, doubling after each ambiguous outcome up to 5 minutes; `last_mutation.ambiguous_resends` counts them. Manual never retries automatically or applies this backoff; another handoff needs local settlement and a new review. |
+| `INTERNAL_ERROR`, timeout, transport/client errors or other status / `AMBIGUOUS` | Keep pending. Auto may resend an identical failover no earlier than the mutation client deadline (`mutation_operation_timeout_seconds` + 2 s) after the last send, doubling after each ambiguous outcome up to 5 minutes or the mutation client deadline, whichever is longer; `last_mutation.ambiguous_resends` counts them. Manual never retries automatically or applies this backoff; another handoff needs local settlement and a new review. |
 
 After Execute, the operation status, history and Logs show the SDK error for a failed RPC. A quorum issue returned with `INTERNAL_ERROR` still has outcome `AMBIGUOUS`. Check the observed generation and pile roles before reviewing another attempt.
 
@@ -414,13 +414,37 @@ Do not edit generations or delete state to clear an ordinary blocker.
 
 ## Backup and restore
 
-Stop Skipper, prevent restart and preserve the state directory,
-config and exact build IDs together. Keep credentials under their own secret
-policy. This is controller state backup, not YDB data backup. A stale backup
-forgets later high-water advancement and pending mutations; reconcile all
-activity since it was taken before dispatch. Never run original and restored
-copies concurrently. Keep restored operation manual until history and exclusive
-control have been established.
+For a planned backup, switch Skipper to Observe. In a fresh `GET /api/state`
+response from that controller, require both `"mode": "observe"` and
+`"state_write_error": null`. In the UI, wait for Observe with the save warning
+cleared. A failed directory sync can leave both the UI and `state.json`
+showing Observe before the save is durable. Once the save is confirmed, stop
+Skipper, prevent restart and preserve the state directory, config and exact
+build IDs together. Keep credentials under their own secret policy. This is a
+controller state backup, not a YDB data backup.
+
+Before starting the restored controller, verify that the actual `--state-dir`
+contains the backup's `state.json` and that its `generation_high_water` and
+`pending_mutation` match the backup. If the file is missing or does not match,
+stop the restore and recover the correct file. Starting without it creates
+fresh Observe state with a zero generation floor and no pending mutation.
+
+A restored `state.json` supplies the startup mode. Restored Auto can dispatch a
+failover as soon as its plan is Ready, before an operator can change the mode.
+If the saved mode is Auto, Manual or unknown, start the restored controller
+only while it is isolated from YDB and switch it to Observe there. Before
+connecting to YDB, confirm Observe with no save error using the same check as
+for a planned backup. If isolation is required and cannot be verified, or if
+the save cannot be confirmed, keep the restored controller stopped. Never run
+the original and restored controllers concurrently.
+
+Before giving the restored controller access to YDB, verify exclusive control
+and reconcile cluster history with independently trusted observations. A stale
+backup can be missing later high-water advances and pending mutations. Account
+for all activity since the backup, including earlier requests that can still
+commit after shutdown. Preserve the backup and its pending record and high-water
+mark. Restore in Observe, verify fresh coherent state, then enable Manual or
+Auto only after completing these checks.
 
 ## Database availability during pile operations
 

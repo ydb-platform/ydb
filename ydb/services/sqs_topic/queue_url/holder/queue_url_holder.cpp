@@ -2,11 +2,18 @@
 #include <ydb/core/base/path.h>
 
 namespace NKikimr::NSqsTopic {
+    TString MakeFullTopicPath(const TRichQueueUrl& queueUrl) {
+        if (queueUrl.TopicPath.StartsWith(CanonizePath(queueUrl.Database) + "/")) {
+            return CanonizePath(queueUrl.TopicPath);
+        }
+        return CanonizePath(NKikimr::JoinPath({queueUrl.Database, queueUrl.TopicPath}));
+    }
+
     TQueueUrlHolder::TQueueUrlHolder(std::expected<TRichQueueUrl, TString> queueUrl)
         : QueueUrl_(std::move(queueUrl))
     {
         if (FormalValidQueueUrl()) {
-            FullTopicPath_ = CanonizePath(NKikimr::JoinPath({QueueUrl_->Database, QueueUrl_->TopicPath}));
+            FullTopicPath_ = MakeFullTopicPath(*QueueUrl_);
         }
     }
 

@@ -4,10 +4,119 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
+#include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/library/actors/core/executor_pool_base.h>
+
+#include <util/system/mutex.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NReplication::NController {
+
+// Holds stream create requests at the controller until released; logs create and drop results.
+struct TStreamLimiterLog {
+    TMutex Lock;
+    TVector<std::pair<ui64, NYdb::EStatus>> Creates;
+    THashMap<ui64, ui32> Drops;
+    std::atomic<ui32> HeldCreates = 0;
+
+    TVector<std::pair<ui64, NYdb::EStatus>> GetCreates() {
+        with_lock (Lock) {
+            return Creates;
+        }
+    }
+
+    ui32 GetDrops(ui64 targetId) {
+        with_lock (Lock) {
+            return Drops.Value(targetId, 0);
+        }
+    }
+};
+
+class TStreamLimiterGate: public TDecorator {
+public:
+    static constexpr ui64 ReleaseTag = 0x1539;
+
+    TStreamLimiterGate(THolder<IActor> actor, std::shared_ptr<TStreamLimiterLog> log)
+        : TDecorator(std::move(actor))
+        , Log(std::move(log))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        switch (ev->GetTypeRewrite()) {
+        case TEvPrivate::TEvRequestCreateStream::EventType:
+            if (Holding) {
+                Pending.push_back(std::move(ev));
+                ++Log->HeldCreates;
+                return false;
+            }
+            break;
+        case TEvPrivate::TEvCreateStreamResult::EventType:
+            with_lock (Log->Lock) {
+                const auto* result = ev->Get<TEvPrivate::TEvCreateStreamResult>();
+                Log->Creates.emplace_back(result->TargetId, result->Status.GetStatus());
+            }
+            break;
+        case TEvPrivate::TEvDropStreamResult::EventType:
+            with_lock (Log->Lock) {
+                ++Log->Drops[ev->Get<TEvPrivate::TEvDropStreamResult>()->TargetId];
+            }
+            break;
+        case TEvents::TEvWakeup::EventType:
+            if (ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+                // Back to the controller's mailbox in arrival order, ahead of any later grant.
+                Holding = false;
+                for (auto& pending : Pending) {
+                    ctx.Send(pending.Release());
+                }
+                Pending.clear();
+                return false;
+            }
+            break;
+        }
+        return true;
+    }
+
+private:
+    std::shared_ptr<TStreamLimiterLog> Log;
+    bool Holding = true;
+    TVector<TAutoPtr<IEventHandle>> Pending;
+};
+
+class TRegisterGateInstaller: public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
+public:
+    explicit TRegisterGateInstaller(THolder<IActor> installer)
+        : Installer(std::move(installer))
+    {}
+
+    void DoRun(IActor* controller) noexcept {
+        const std::unique_ptr<TRegisterGateInstaller> self(this);
+        if (controller) {
+            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
+        }
+    }
+
+private:
+    THolder<IActor> Installer;
+};
+
+// Wraps the controller actor on its own mailbox; real threads leave runtime observers blind to it.
+TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+    auto& runtime = env.Destination.GetRuntime();
+    const TActorId controller = ResolveTablet(runtime, env.ControllerId);
+    const TActorId installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([controller, log] {
+        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> gate(new TStreamLimiterGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId())), log));
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
+        mailbox.AttachActor(controller.LocalId(), gate.Release());
+    }, installed));
+    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TRegisterGateInstaller(std::move(installer));
+    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
+    return controller;
+}
 
 Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
     Y_UNIT_TEST(LateTableJoinsWithRowsAndLaterWrites) {
@@ -738,6 +847,191 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
         UNIT_ASSERT_C(!TString(desc.ShortDebugString()).Contains("cannot be followed"), desc.ShortDebugString());
         join.Release();
+    }
+
+    enum class EForbiddenOrder {
+        SameBatchForbiddenFirst,
+        SameBatchForbiddenLast,
+        SameRoundForbiddenAndNeighbour,
+        NeighbourAfterBlock,
+        ForbiddenAfterNeighbour,
+    };
+
+    // YDBBUGS-1539: the replication account may only describe t3; t4 in the same directory must still flow.
+    void ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder order) {
+        const TString user = "replicator@builtin";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key));",
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/t1` TO `" << user << "`;",
+        }, "/Root/src", {}, {}, user);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "t1 replicated");
+        // A single create slot: a queued create waits for the one before it.
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetRuntime().GetAppData().ReplicationConfig
+            .GetSchemeOperationLimits().GetInflightCreateStreamLimit(), 1);
+
+        const auto object = [&](const TString& path) {
+            std::optional<NKikimrReplication::TSchemaSyncState::TObject> result;
+            const auto desc = env.Describe();
+            for (const auto& item : desc.GetSchemaSync().GetObjects()) {
+                if (item.GetSrcPath() == path) {
+                    result = item;
+                }
+            }
+            return result;
+        };
+        const auto targetId = [&](const TString& path) {
+            const auto desc = env.Describe();
+            for (const auto& target : desc.GetTargets()) {
+                if (target.GetSrcPath() == path) {
+                    return target.GetId();
+                }
+            }
+            return ui64(0);
+        };
+        const auto createT3 = [&] {
+            env.Exec(env.Source, "CREATE TABLE `/Root/src/t3` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        };
+        // The grant on t4 lands before its changefeed create, which the gate holds.
+        const auto createT4 = [&] {
+            env.Exec(env.Source, "CREATE TABLE `/Root/src/t4` (key Uint32, value Utf8, PRIMARY KEY (key));");
+            env.Exec(env.Source, TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/t4` TO `" << user << "`;");
+            env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (1u, "a"u);)");
+        };
+        const auto t3Blocked = [&] {
+            const auto t3 = object("/Root/src/t3");
+            return t3 && t3->GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED;
+        };
+        const auto log = std::make_shared<TStreamLimiterLog>();
+        TActorId controller;
+        const auto release = [&] {
+            env.Destination.GetRuntime().Send(new IEventHandle(controller, env.Destination.GetSender(),
+                new TEvents::TEvWakeup(TStreamLimiterGate::ReleaseTag)));
+        };
+        // Both creates reach the limiter in this order, back to back; the first takes the only slot.
+        const auto sameBatch = [&](auto first, auto second) {
+            first();
+            env.WaitFor([&] { return log->HeldCreates.load() == 1; }, "first create held");
+            second();
+            env.WaitFor([&] { return log->HeldCreates.load() == 2; }, "second create held");
+            release();
+        };
+
+        // Bounded: a few poll intervals plus the initial scan, far below the 30 s backoff of t3.
+        const auto bound = TDuration::Seconds(20);
+        TInstant deadline;
+        const auto left = [&] { return deadline - Min(deadline, TInstant::Now()); };
+        switch (order) {
+        case EForbiddenOrder::SameBatchForbiddenFirst:
+            controller = InstallStreamLimiterGate(env, log);
+            deadline = TInstant::Now() + bound;
+            sameBatch(createT3, createT4);
+            break;
+        case EForbiddenOrder::SameBatchForbiddenLast:
+            controller = InstallStreamLimiterGate(env, log);
+            deadline = TInstant::Now() + bound;
+            sameBatch(createT4, createT3);
+            break;
+        case EForbiddenOrder::SameRoundForbiddenAndNeighbour: {
+            controller = InstallStreamLimiterGate(env, log);
+            // No round starts while paused; let one in flight finish, then create both before the resume.
+            NKikimrSchemeOp::TReplicationDescription pause;
+            pause.MutableState()->MutablePaused();
+            UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+            env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+            Sleep(TDuration::Seconds(3));
+            const auto lastRound = env.Describe().GetSchemaSync().GetLastRoundTime().ShortDebugString();
+            createT3();
+            createT4();
+            UNIT_ASSERT_VALUES_EQUAL(env.Describe().GetSchemaSync().GetLastRoundTime().ShortDebugString(), lastRound);
+            NKikimrSchemeOp::TReplicationDescription resume;
+            resume.MutableState()->MutableStandBy();
+            deadline = TInstant::Now() + bound;
+            UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+            // Both targets are registered by the first round after the resume: both creates reach the limiter.
+            env.WaitFor([&] { return log->HeldCreates.load() == 2; }, "both creates held", left());
+            release();
+            break;
+        }
+        case EForbiddenOrder::NeighbourAfterBlock:
+            createT3();
+            env.WaitFor(t3Blocked, "t3 blocked");
+            controller = InstallStreamLimiterGate(env, log);
+            deadline = TInstant::Now() + bound;
+            createT4();
+            release();
+            break;
+        case EForbiddenOrder::ForbiddenAfterNeighbour:
+            controller = InstallStreamLimiterGate(env, log);
+            createT4();
+            release();
+            env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]]])"; }, "t4 replicated");
+            deadline = TInstant::Now() + bound;
+            createT3();
+            break;
+        }
+
+        // One deadline from the creation through registration, the create results and the first rows.
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]]])"; }, "t4 initial rows", left());
+        env.WaitFor(t3Blocked, "t3 blocked", left());
+        const ui64 t3 = targetId("/Root/src/t3");
+        const ui64 t4 = targetId("/Root/src/t4");
+        UNIT_ASSERT(t3 && t4);
+        const std::pair<ui64, NYdb::EStatus> t3Failed{t3, NYdb::EStatus::UNAUTHORIZED};
+        const std::pair<ui64, NYdb::EStatus> t4Created{t4, NYdb::EStatus::SUCCESS};
+        const auto creates = log->GetCreates();
+        if (order == EForbiddenOrder::SameBatchForbiddenFirst) {
+            UNIT_ASSERT_C(creates.size() == 2 && creates[0] == t3Failed && creates[1] == t4Created, "t4 not queued behind t3");
+        } else if (order == EForbiddenOrder::SameBatchForbiddenLast) {
+            UNIT_ASSERT_C(creates.size() == 2 && creates[0] == t4Created && creates[1] == t3Failed, "t3 not queued behind t4");
+        }
+
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (2u, "b"u);)");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "t4 control rows", bound);
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "t1 control rows", bound);
+
+        // While the failed changefeed drop of t3 is retried.
+        const ui32 drops = log->GetDrops(t3);
+        env.WaitFor([&] { return log->GetDrops(t3) >= drops + 2; }, "t3 drop retried", bound);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (3u, "c"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]];[[2u];["b"]];[[3u];["c"]]])";
+        }, "t4 later rows", bound);
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        const auto t3Object = object("/Root/src/t3");
+        UNIT_ASSERT_C(t3Object && t3Object->GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED, desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(t3Object->GetIssue(), "UNAUTHORIZED");
+        const auto t4Object = object("/Root/src/t4");
+        UNIT_ASSERT_C(!t4Object || t4Object->GetState() != NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED, desc.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameBatchForbiddenFirst) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameBatchForbiddenFirst);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameBatchForbiddenLast) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameBatchForbiddenLast);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameRound) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameRoundForbiddenAndNeighbour);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourJoiningAfterBlock) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::NeighbourAfterBlock);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockReplicatedNeighbour) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::ForbiddenAfterNeighbour);
     }
 }
 

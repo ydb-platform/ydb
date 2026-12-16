@@ -152,12 +152,14 @@ public:
         const NWilson::TTraceId& traceId,
         TStringBuf name) = 0;
 
-    // Starts the DBG and returns a future that resolves when the locked-session
-    // quorum is reached for the first time. Intended only to gate the
-    // synchronous start.
+    // Startup requires quorums of both locked DDisk sessions and connected
+    // PBuffers. Stopping earlier fails the future with an exception.
     virtual NThreading::TFuture<void> Run(
         ITraceService* traceService,
         IPartitionDirectService* service) = 0;
+
+    // Cancels startup recovery and detaches the group from the service.
+    virtual NThreading::TFuture<void> Stop() = 0;
 
     virtual NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromDDisk(
         ui32 vChunkIndex,

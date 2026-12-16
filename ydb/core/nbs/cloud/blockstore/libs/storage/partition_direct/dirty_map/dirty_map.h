@@ -97,7 +97,6 @@ public:
     TSyncHint BeginRangeSync(THostIndex host, TBlockRange16 range);
     // Should be called when the range synchronization is complete or failed.
     void EndRangeSync(ui64 syncId, bool success);
-    void ClearRangeSyncs(THostIndex host);
 
     [[nodiscard]] size_t GetHostCount() const;
     // Returns the number of in-flight write requests.

@@ -95,7 +95,7 @@ public:
     [[nodiscard]] THostMask GetHealthyDDisks() const;
     [[nodiscard]] TExecutorPtr GetExecutor() const;
     [[nodiscard]] TCountAndSize GetPBuffersUsage(THostIndex hostIndex) const;
-    // This vchunk's contribution to the tablet-wide cleanup watermark: the
+    // This vchunk's contribution to the DBG cleanup watermark: the
     // smallest record id still held in PBuffers, or nullopt when nothing is
     // inflight. Until the dirty map is restored it returns the zero record id
     // (the blocking bound), so the cleanup cannot erase records that are not
@@ -154,6 +154,13 @@ private:
         TString Message;
     };
 
+    // Tracks one batch across changes to the destination DDisk.
+    struct TInflightFlush
+    {
+        std::shared_ptr<TFlushRequestExecutor> Request;
+        bool Obsolete = false;
+    };
+
     void UpdateDirtyMap(const TDBGRestoreResponse& response);
 
     void DoStart();
@@ -170,6 +177,7 @@ private:
 
     void DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle);
     void DoFlush(bool force);
+    void CancelFlushCooldowns();
     void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
 
     void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);
@@ -179,6 +187,12 @@ private:
 
     void MaybeStartPersist();
     void DoPersistDirtyMap();
+    // Both config and dirty-map commits publish the same persisted state.
+    // Return false if shutdown has made the completion obsolete.
+    [[nodiscard]] bool TryFinishPersist(
+        ui32 stateGeneration,
+        THostMask freshDDisks,
+        TPBufferKey restoreBarrier);
     void OnDirtyMapPersisted(
         ui32 stateGeneration,
         THostMask freshDDisks,
@@ -205,14 +219,12 @@ private:
         THostMask freshDDisks,
         TPBufferKey restoreBarrier);
     void ApplyConfig(const TVChunkConfig& newConfig, const TString& message);
+    void UpdateCopier(THostIndex hostIndex);
 
     TVChunkConfig PrepareNewConfig(
         THostIndex hostIndex,
         EHostState state) const;
 
-    void OnCopierStopped(
-        THostIndex hostIndex,
-        TDDiskDataCopier::EResult result);
     void OnCopyComplete(THostIndex hostIndex, TDDiskDataCopier::EResult result);
     void DemoteIfNeeded();
     void DemoteUnavailableHostsIfNeeded();
@@ -246,12 +258,12 @@ private:
     THostMask PersistedFreshDDisks;
     // One-shot signal of the INITIAL DirtyMap assembly at tablet start.
     NThreading::TPromise<void> DirtyMapReady = NThreading::NewPromise();
-    // Wakes IO waiting for DirtyMapReady without marking the dirty map ready.
+    // Wakes IO waiting for the dirty map or a restored record's quorum.
     NThreading::TPromise<void> StopRequested = NThreading::NewPromise();
     TMap<THostIndex, TDDiskDataCopierPtr> Copiers;
 
     size_t InflightWritesCount = 0;
-    size_t InflightFlushesCount = 0;
+    TList<TInflightFlush> InflightFlushes;
     bool CleaningUpScheduled = false;
     bool Stopped = false;
     bool Persisting = false;

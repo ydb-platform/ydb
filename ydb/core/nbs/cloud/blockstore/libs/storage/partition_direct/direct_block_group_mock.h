@@ -212,6 +212,8 @@ public:
         ITraceService* traceService,
         IPartitionDirectService* service) override;
 
+    NThreading::TFuture<void> Stop() override;
+
     NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromDDisk(
         ui32 vChunkIndex,
         THostIndex hostIndex,

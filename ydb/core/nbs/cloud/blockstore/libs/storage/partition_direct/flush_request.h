@@ -40,6 +40,12 @@ public:
     void Run() override;
     TString Print() override;
 
+    // Fails a flush still waiting for its cooldown on stop or host loss.
+    void CancelCooldown();
+
+    // Identifies the DDisk whose availability controls this flush.
+    [[nodiscard]] THostIndex GetDestination() const;
+
     NThreading::TFuture<TResponse> GetFuture() const;
 
 private:
@@ -58,7 +64,7 @@ private:
     const NWilson::TSpan Span;
     const THostRoute Route;
     const TFlushHint Hint;
-    const TDuration Cooldown;
+    TDuration Cooldown;
     const TDuration RequestTimeout;
 
     NThreading::TPromise<TResponse> Promise =

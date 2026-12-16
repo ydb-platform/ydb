@@ -37,8 +37,7 @@ private:
     const NActors::TActorId PartitionActorId;
     const TStorageConfigPtr StorageConfig;
     const TDiskDescription DiskDescription;
-    const ISchedulerPtr Scheduler;
-    const ITimerPtr Timer;
+    const IDelayedSchedulerPtr DelayedScheduler;
     const TVector<IDirectBlockGroupPtr> DirectBlockGroups;
     const IArenaAllocatorPtr ArenaAllocator;
     // Chaos controllers are indexed by DirectBlockGroup index.
@@ -58,6 +57,7 @@ private:
 
     // Accessed only from the partition actor thread.
     TChaosConfig ChaosConfig;
+    NThreading::TFuture<void> StopFuture;
 
     TAdaptiveLock DumpLock;
     size_t DumpCount = 0;
@@ -85,9 +85,12 @@ public:
 
     ~TFastPathService() override;
 
-    // Starts all DBGs and regions; returns a future that becomes ready the
-    // first time the Locked-session quorum is reached in every DBG.
+    // Starts all DBGs and regions. Each DBG must reach both the locked DDisk
+    // session quorum and the PBuffer connection quorum. The future fails with
+    // an exception if a DBG stops before reaching both.
     NThreading::TFuture<void> Run();
+
+    // Keeps the service alive until all regions and DBGs have stopped.
     NThreading::TFuture<void> Stop();
 
     [[nodiscard]] IDirectBlockGroupPtr GetDirectBlockGroup(ui32 dbgIndex) const;
@@ -113,10 +116,7 @@ public:
     // IPartitionDirectService implementation
     TVolumeConfigPtr GetVolumeConfig() const override;
 
-    void ScheduleAfterDelay(
-        NYdb::NBS::TExecutorPtr executor,
-        TDuration delay,
-        NYdb::NBS::TCallback callback) override;
+    IDelayedSchedulerPtr GetDelayedScheduler() const override;
 
     TPersistResultFuture UpdateVChunkState(
         const TVChunkConfig& cfg,
@@ -139,7 +139,7 @@ public:
 
     ui64 OnWriteStarted() override;
 
-    void OnWriteFinished() override;
+    void OnWritesFinished(size_t count) override;
 
     // IDiskStateProvider implementation
     size_t GetInflightWriteCount() const override;
@@ -191,7 +191,7 @@ public:
 
 private:
     void OnRegionStopped(size_t regionIndex);
-    void OnAllRegionsStopped();
+    void OnStopped();
 
     void ScheduleDirtyMapDebugPrint();
     void QueryDirtyMapDebugDump();

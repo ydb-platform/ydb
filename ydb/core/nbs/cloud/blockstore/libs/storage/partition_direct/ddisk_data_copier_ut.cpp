@@ -257,6 +257,83 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
             CopyProgressNotifications.front());
     }
 
+    Y_UNIT_TEST_F(ShouldStopWhileWaitingForRecoveredPBufferQuorum, TFixture)
+    {
+        Init();
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+        const auto key = MakeKey(42);
+        const auto range = TBlockRange16::WithLength(0, 1);
+        DirtyMap->RestorePBuffer(key, range, 0);
+
+        auto run = Copier->Start();
+        UNIT_ASSERT(!run.IsReady());
+        UNIT_ASSERT(ReadPromises.empty());
+        auto stopped = Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
+        UNIT_ASSERT(stopped.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            run.GetValue());
+
+        DirtyMap->RestorePBuffer(key, range, 1);
+        DirtyMap->RestorePBuffer(key, range, 2);
+        UNIT_ASSERT(ReadPromises.empty());
+        UNIT_ASSERT(DirtyMap->DebugPrintInflightSync().empty());
+    }
+
+    Y_UNIT_TEST_F(ShouldIgnoreOldBudgetTimerAfterRestart, TFixture)
+    {
+        Init();
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+        DirectBlockGroup->TakeCopyRangeBudgetHandler = [](ui64)
+        {
+            return TDuration::Minutes(1);
+        };
+        auto first = Copier->Start();
+        UNIT_ASSERT_VALUES_EQUAL(1u, ScheduledTasks.size());
+        UNIT_ASSERT(!DirtyMap->DebugPrintInflightSync().empty());
+        auto stopped = Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
+        UNIT_ASSERT(stopped.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            first.GetValue());
+        UNIT_ASSERT(DirtyMap->DebugPrintInflightSync().empty());
+
+        auto restarted = Copier->Start();
+        UNIT_ASSERT_VALUES_EQUAL(2u, ScheduledTasks.size());
+        ScheduledTasks.front().Callback();
+        UNIT_ASSERT(ReadPromises.empty());
+        UNIT_ASSERT(!restarted.IsReady());
+        UNIT_ASSERT(
+            Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange).HasValue());
+        UNIT_ASSERT(DirtyMap->DebugPrintInflightSync().empty());
+    }
+
+    Y_UNIT_TEST_F(ShouldStopDuringCopyRetryBackoff, TFixture)
+    {
+        Init();
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+        size_t reads = 0;
+        DirectBlockGroup->ReadBlocksFromDDiskHandler = [&reads](const auto&...)
+        {
+            ++reads;
+            return MakeFuture<TDBGReadBlocksResponse>(
+                {.Error = MakeError(E_IO)});
+        };
+        auto run = Copier->Start();
+        const auto readsBeforeStop = reads;
+        UNIT_ASSERT(readsBeforeStop > 0);
+        UNIT_ASSERT_VALUES_EQUAL(1u, ScheduledTasks.size());
+        UNIT_ASSERT(!run.IsReady());
+
+        UNIT_ASSERT(
+            Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange).HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            run.GetValue());
+        ScheduledTasks.front().Callback();
+        UNIT_ASSERT_VALUES_EQUAL(readsBeforeStop, reads);
+    }
+
     Y_UNIT_TEST_F(ShouldRetryOnReadError, TFixture)
     {
         Init();
@@ -404,7 +481,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         // The copier is not running anymore, so Stop() must complete
         // immediately instead of waiting for an operation that never comes.
-        auto stopped = Copier->Stop();
+        auto stopped = Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
         UNIT_ASSERT_VALUES_EQUAL(true, stopped.IsReady());
         UNIT_ASSERT_VALUES_EQUAL(
             TDDiskDataCopier::EResult::Ok,
@@ -417,7 +494,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         UNIT_ASSERT_VALUES_EQUAL(false, complete.IsReady());
 
         // The new run must be a working one: it can be stopped normally.
-        stopped = Copier->Stop();
+        stopped = Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
         UNIT_ASSERT_VALUES_EQUAL(false, stopped.IsReady());
 
         // Read and write range #0 - OK.
@@ -474,7 +551,8 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         complete.Subscribe(
             [&](const TFuture<TDDiskDataCopier::EResult>&)
             {
-                stoppedInCallback = Copier->Stop();
+                stoppedInCallback =
+                    Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
                 restartedInCallback = Copier->Start();
             });
 
@@ -711,7 +789,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         ExpectedRange = TBlockRange16::WithLength(BlocksPerCopy, BlocksPerCopy);
 
         // Stop the copier so it finishes after the current range's write.
-        Copier->Stop();
+        Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
 
         // Write range #0 - OK. EndRangeSync(syncId, true) must remove the
         // completed entry from the in-flight sync map and advance the fresh
@@ -832,7 +910,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         SetReadResult({.Error = MakeError(S_OK)}, false);
 
         // Stop data copy
-        auto stopped = Copier->Stop();
+        auto stopped = Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
         UNIT_ASSERT_VALUES_EQUAL(false, stopped.IsReady());
 
         // Write range #0 - OK.
@@ -867,7 +945,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         SetReadResult({.Error = MakeError(S_OK)}, false);
 
         // Stop data copy
-        stopped = Copier->Stop();
+        stopped = Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
         UNIT_ASSERT_VALUES_EQUAL(false, stopped.IsReady());
 
         // Write range #1 - OK.
@@ -909,7 +987,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         SetReadResult({.Error = MakeError(S_OK)}, false);
 
         // Stop after one range
-        Copier->Stop();
+        Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
 
         SetWriteResult(
             TDBGWriteBlocksResponse{.Error = MakeError(S_OK)},
@@ -1058,7 +1136,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         SetReadResult({.Error = MakeError(S_OK)}, false);
 
         // Will stop after writing range #2.
-        Copier->Stop();
+        Copier->Stop(TDDiskDataCopier::EStopMode::FinishRange);
         SetWriteResult(
             TDBGWriteBlocksResponse{.Error = MakeError(S_OK)},
             false);

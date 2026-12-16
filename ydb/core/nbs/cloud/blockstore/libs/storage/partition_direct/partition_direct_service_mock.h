@@ -15,6 +15,38 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 struct TPartitionDirectServiceMock: public IPartitionDirectService
 {
+private:
+    // Execute delayed work immediately unless the fixture suppresses it.
+    class TScheduler final: public IDelayedScheduler
+    {
+    public:
+        explicit TScheduler(bool dropCallbacks)
+            : DropCallbacks(dropCallbacks)
+        {}
+
+        void Schedule(
+            TExecutorPtr executor,
+            TDuration delay,
+            TCallback callback) override
+        {
+            Y_UNUSED(delay);
+            if (DropCallbacks) {
+                return;
+            }
+            if (executor) {
+                executor->ExecuteSimple(std::move(callback));
+            } else {
+                callback();
+            }
+        }
+
+    private:
+        const bool DropCallbacks;
+    };
+
+    const IDelayedSchedulerPtr DelayedScheduler;
+
+public:
     struct TAddHostRequest
     {
         size_t DirectBlockGroupId = 0;
@@ -51,11 +83,10 @@ struct TPartitionDirectServiceMock: public IPartitionDirectService
     };
 
     explicit TPartitionDirectServiceMock(bool dropScheduledCallbacks = false)
-        : DropScheduledCallbacks(dropScheduledCallbacks)
+        : DelayedScheduler(std::make_shared<TScheduler>(dropScheduledCallbacks))
     {}
 
     TVolumeConfigPtr VolumeConfig;
-    bool DropScheduledCallbacks = false;
     TVector<TAddHostRequest> AddHostRequests;
     TVector<TRemoveHostRequest> RemoveHostRequests;
     ui64 LsnGenerator = 0;
@@ -75,16 +106,9 @@ struct TPartitionDirectServiceMock: public IPartitionDirectService
         return VolumeConfig;
     }
 
-    void ScheduleAfterDelay(
-        TExecutorPtr executor,
-        TDuration delay,
-        TCallback callback) override
+    IDelayedSchedulerPtr GetDelayedScheduler() const override
     {
-        Y_UNUSED(delay);
-        if (DropScheduledCallbacks) {
-            return;
-        }
-        executor->ExecuteSimple(std::move(callback));
+        return DelayedScheduler;
     }
 
     TPersistResultFuture UpdateVChunkState(
@@ -143,10 +167,10 @@ struct TPartitionDirectServiceMock: public IPartitionDirectService
         return ++LsnGenerator;
     }
 
-    void OnWriteFinished() override
+    void OnWritesFinished(size_t count) override
     {
-        Y_ABORT_UNLESS(InflightWriteCount > 0);
-        --InflightWriteCount;
+        Y_ABORT_UNLESS(InflightWriteCount >= count);
+        InflightWriteCount -= count;
     }
 
     [[nodiscard]] size_t GetInflightWriteCount() const override

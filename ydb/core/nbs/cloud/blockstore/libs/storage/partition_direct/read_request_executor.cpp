@@ -17,7 +17,8 @@ IReadRequestExecutorPtr CreateReadRequestExecutor(
     TReadHint readHint,
     TCallContextPtr callContext,
     std::shared_ptr<TReadBlocksLocalRequest> request,
-    NWilson::TTraceId traceId)
+    NWilson::TTraceId traceId,
+    EReadCompletion completion)
 {
     if (readHint.RangeHints.size() == 1) {
         return std::make_shared<TReadSingleLocationRequestExecutor>(
@@ -39,7 +40,8 @@ IReadRequestExecutorPtr CreateReadRequestExecutor(
         std::move(readHint),
         std::move(callContext),
         std::move(request),
-        std::move(traceId));
+        std::move(traceId),
+        completion);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -6,6 +6,8 @@
 #include "vchunk.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/service/request.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport_mock.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/testlib/ic_storage_transport_test_adapter.h>
 
@@ -58,6 +60,18 @@ template <typename T>
 T GetResponse(const TFuture<TFuture<T>>& outer, TDuration timeout = WaitTimeout)
 {
     return outer.GetValue(timeout).GetValue(timeout);
+}
+
+// Defer all DDisk sessions and return the promises in host order.
+TVector<TStorageTransportMock::TConnectPromise> DeferDDiskConnects(
+    TStorageTransportMock& transport)
+{
+    TVector<TStorageTransportMock::TConnectPromise> connects;
+    for (const auto& disk: transport.GetDDiskIds()) {
+        connects.push_back(
+            transport.SetPendingConnect(EConnectionType::DDisk, disk));
+    }
+    return connects;
 }
 
 // Resolves pending connect promises in the half-open range [from, to)
@@ -194,6 +208,96 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
             .GetValue(WaitTimeout);
 
         vchunk->Stop().GetValue(WaitTimeout);
+    }
+
+    Y_UNIT_TEST_F(ShouldCancelPersistentBufferRecoveryOnStop, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TPendingRecoveryTransport>();
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        RunAndGetInitialReady(dbg, true /* dropScheduledCallbacks */);
+        transport->GetListsStarted().GetValue(WaitTimeout);
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        UNIT_ASSERT(!restored.IsReady());
+        AssertInitialPBufferListings(executor, transport);
+
+        dbg->Stop().GetValue(WaitTimeout);
+        dbg->Stop().GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            restored.GetValue(WaitTimeout).Error.GetCode());
+
+        std::weak_ptr<TDirectBlockGroup> weakDbg = dbg;
+        dbg.reset();
+        DrainExecutor(executor);
+        UNIT_ASSERT(weakDbg.expired());
+
+        transport->CompleteRecovery();
+        DrainExecutor(executor);
+        AssertInitialPBufferListings(executor, transport);
+    }
+
+    Y_UNIT_TEST_F(ShouldRejectLocalIoWhenGroupStopsDuringRestore, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto listing = NewPromise<TListPersistentBufferResult>();
+        const auto firstBuffer = transport->GetPBufferIds().front();
+        transport->ListResponsesByPBufferId[firstBuffer] = listing.GetFuture();
+
+        auto group = MakeDirectBlockGroup(executor, transport);
+        RunAndGetInitialReady(group).GetValue(WaitTimeout);
+        auto vchunk = StartVChunk(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            DiskDescription,
+            group,
+            *Service,
+            0);
+
+        TString readBuffer(DefaultBlockSize, 'r');
+        TString writeBuffer(DefaultBlockSize, 'w');
+        const auto range = TBlockRange64::WithLength(0, 1);
+        auto readRequest =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = VolumeConfig,
+                .RequestId = 1,
+                .Range = range});
+        auto writeRequest =
+            std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = VolumeConfig,
+                .RequestId = 2,
+                .Range = range});
+        readRequest->Sglist = MakeSgList(readBuffer);
+        writeRequest->Sglist = MakeSgList(writeBuffer);
+        auto read = vchunk->ReadBlocksLocal(
+            MakeIntrusive<TCallContext>(),
+            std::move(readRequest),
+            CreateTraceId());
+        auto write = vchunk->WriteBlocksLocal(
+            MakeIntrusive<TCallContext>(),
+            std::move(writeRequest),
+            CreateTraceId());
+        DrainExecutor(executor);
+        UNIT_ASSERT(!read.IsReady());
+        UNIT_ASSERT(!write.IsReady());
+
+        group->Stop().GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            read.GetValue(WaitTimeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            write.GetValue(WaitTimeout).Error.GetCode());
+        UNIT_ASSERT(!TBaseFixture::IsDirtyMapReady(*vchunk));
+        vchunk->Stop().GetValue(WaitTimeout);
+
+        listing.SetValue(TStorageTransportMock::MakeListing({}));
+        DrainExecutor(executor);
     }
 
     Y_UNIT_TEST_F(ShouldListFailedHostAgainOnStartup, TDBGFixture)
@@ -907,15 +1011,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        const auto& ddisks = transport->GetDDiskIds();
-
-        // All DDisk connects are deferred -> the sessions stay NotLocked until
-        // the test resolves them.
-        TVector<TStorageTransportMock::TConnectPromise> connectDDiskPromises;
-        for (const auto& ddiskId: ddisks) {
-            connectDDiskPromises.push_back(
-                transport->SetPendingConnect(EConnectionType::DDisk, ddiskId));
-        }
+        auto connectDDiskPromises = DeferDDiskConnects(*transport);
 
         const auto& pbuffers = transport->GetPBufferIds();
         TVector<TStorageTransportMock::TConnectPromise> connectPBufferPromises;
@@ -942,6 +1038,24 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         ResolveConnects(connectPBufferPromises, 0, 1);
         DrainExecutor(executor);
         UNIT_ASSERT(initialReady.HasValue());
+    }
+
+    Y_UNIT_TEST_F(ShouldFailInitialReadyWhenStoppedBeforeQuorum, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto connects = DeferDDiskConnects(*transport);
+
+        auto group = MakeDirectBlockGroup(executor, transport);
+        auto ready = RunAndGetInitialReady(group);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!ready.IsReady());
+
+        group->Stop().GetValue(WaitTimeout);
+        UNIT_ASSERT(ready.HasException());
+        ResolveConnects(connects, 0, connects.size());
+        DrainExecutor(executor);
+        UNIT_ASSERT(ready.HasException());
     }
 
     Y_UNIT_TEST_F(ShouldReadWriteOnQuorum, TDBGFixture)
@@ -1066,12 +1180,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto transportB =
             std::make_shared<TStorageTransportMock>(baseNodeId + 100);
 
-        const auto& ddisksB = transportB->GetDDiskIds();
-        TVector<TStorageTransportMock::TConnectPromise> connectPromisesB;
-        for (const auto& ddiskId: ddisksB) {
-            connectPromisesB.push_back(
-                transportB->SetPendingConnect(EConnectionType::DDisk, ddiskId));
-        }
+        auto connectPromisesB = DeferDDiskConnects(*transportB);
         auto dbgB = MakeDirectBlockGroup(executorB, std::move(transportB));
 
         // Mirror fast_path_service.cpp: WaitAll over per-DBG initial-ready
@@ -1255,6 +1364,74 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         for (const auto& [node, lsn]: transport1->BarrierErases) {
             UNIT_ASSERT_VALUES_EQUAL_C(inflightLsn - 1, lsn, "node " << node);
         }
+    }
+
+    Y_UNIT_TEST_F(ShouldHoldPBufferBarrierAfterRegionRelease, TDBGFixture)
+    {
+        StorageServiceConfig.SetPBufferCleanupLsnStep(2);
+        const auto regionBlocks =
+            GetRegionBlockCount(DefaultBlockSize, DefaultVChunkSize);
+        VolumeConfig = std::make_shared<TVolumeConfig>(
+            DiskDescription.DiskId,
+            DefaultBlockSize,
+            2 * regionBlocks,
+            VolumeConfig->BlocksPerStripe,
+            DefaultVChunkSize);
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+        Service->LsnGenerator = 100;
+
+        auto start = [&](ui32 index)
+        {
+            auto vchunk = StartVChunk(
+                Runtime->GetActorSystem(0),
+                TraceService.get(),
+                DiskDescription,
+                dbg,
+                *Service,
+                index);
+            WaitDirtyMapReady(executor, vchunk);
+            return vchunk;
+        };
+        auto first = start(0);
+        auto second = start(VChunkPerRegionCount);
+        WriteBlock(executor, first, 0);
+        WriteBlock(executor, second, regionBlocks);
+        WaitBarrierErases(executor, transport, DirectBlockGroupHostCount);
+        for (const auto& [node, lsn]: transport->BarrierErases) {
+            UNIT_ASSERT_VALUES_EQUAL_C(100u, lsn, "node " << node);
+        }
+
+        // Region 0 releases its last reference before the group stops.
+        std::weak_ptr<TVChunk> released = first;
+        WaitReady(executor, first->Stop());
+        first.reset();
+        DrainExecutor(executor);
+        UNIT_ASSERT(released.expired());
+
+        // Replay the handoff send for LSN 102. It must not erase LSN 101,
+        // which still only exists in the first region's PBuffers.
+        TString buffer(DefaultBlockSize, 'w');
+        auto handoff = RunOnExecutor(
+            executor,
+            [&]
+            {
+                const auto& config = second->GetConfig();
+                return dbg->WriteBlocksToPBuffer(
+                    config.GetVChunkIndex(),
+                    *config.GetSecondaryPBuffers().First(),
+                    TPBufferKey{.Generation = 1, .Lsn = 102},
+                    TBlockRange16::WithLength(0, 1),
+                    MakeSgList(buffer),
+                    TBlockChecksums(),
+                    CreateTraceId());
+            });
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, GetResponse(handoff).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            DirectBlockGroupHostCount,
+            transport->BarrierErases.size());
     }
 
     Y_UNIT_TEST_F(ShouldNotResendNonAdvancingPBufferBarrier, TDBGFixture)
@@ -2200,14 +2377,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto* transportPtr = transport.get();
 
         const auto& ddisks = transportPtr->GetDDiskIds();
-        // Defer every DDisk connect so we control when the quorum is reached.
-        // PBuffers connect immediately -> PBuffer quorum is satisfied.
-        TVector<TStorageTransportMock::TConnectPromise> firstConnects;
-        for (const auto& ddiskId: ddisks) {
-            firstConnects.push_back(transportPtr->SetPendingConnect(
-                EConnectionType::DDisk,
-                ddiskId));
-        }
+        auto firstConnects = DeferDDiskConnects(*transportPtr);
 
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
         auto initialReady = RunAndGetInitialReady(dbg, false);
@@ -2584,14 +2754,7 @@ Y_UNIT_TEST_SUITE(TDDiskSessionSeqNoTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        const auto& ddisks = transport->GetDDiskIds();
-
-        // Defer every DDisk connect so no session gets confirmed.
-        TVector<TStorageTransportMock::TConnectPromise> connectPromises;
-        for (const auto& ddiskId: ddisks) {
-            connectPromises.push_back(
-                transport->SetPendingConnect(EConnectionType::DDisk, ddiskId));
-        }
+        DeferDDiskConnects(*transport);
 
         auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
         auto initialReady = RunAndGetInitialReady(dbg);

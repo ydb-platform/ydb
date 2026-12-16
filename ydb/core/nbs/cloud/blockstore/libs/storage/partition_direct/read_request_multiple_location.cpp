@@ -20,7 +20,8 @@ TReadMultipleLocationRequestExecutor::TReadMultipleLocationRequestExecutor(
     TReadHint readHint,
     TCallContextPtr callContext,
     std::shared_ptr<TReadBlocksLocalRequest> request,
-    NWilson::TTraceId traceId)
+    NWilson::TTraceId traceId,
+    EReadCompletion completion)
     : ActorSystem(actorSystem)
     , LogTitle(logTitle.GetChildWithTags(
           GetCycleCount(),
@@ -30,6 +31,7 @@ TReadMultipleLocationRequestExecutor::TReadMultipleLocationRequestExecutor(
     , CallContext(std::move(callContext))
     , Request(std::move(request))
     , TraceId(std::move(traceId))
+    , Completion(completion)
     , SgList(Request->Sglist.CreateDepender())
 {
     Y_ASSERT(Request->Headers.VolumeConfig);
@@ -119,16 +121,23 @@ void TReadMultipleLocationRequestExecutor::OnSubRequestComplete(
     const TResponse& response,
     size_t index)
 {
-    ++CompletedCount;
-
-    if (HasError(response.Error)) {
-        // Complete full request with an error in case of subrequest's error
-        Reply(response.Error, index);
+    const bool allDone = ++CompletedCount == SubRequestExecutors.size();
+    if (RangeLocksReleased.Initialized()) {
+        if (allDone) {
+            RangeLocksReleased.SetValue();
+        }
         return;
     }
 
-    if (CompletedCount == SubRequestExecutors.size()) {
-        Reply(MakeError(S_OK), index);
+    if (HasError(response.Error) && !HasError(FirstError)) {
+        FirstError = response.Error;
+        FirstFailedIndex = index;
+    }
+
+    if (allDone ||
+        (Completion == EReadCompletion::FailFast && HasError(FirstError)))
+    {
+        Reply(std::move(FirstError), FirstFailedIndex);
     }
 }
 
@@ -136,10 +145,6 @@ void TReadMultipleLocationRequestExecutor::Reply(
     NProto::TError error,
     size_t index)
 {
-    if (Promise.IsReady()) {
-        return;
-    }
-
     if (HasError(error)) {
         LOG_ERROR(
             *ActorSystem,
@@ -158,7 +163,12 @@ void TReadMultipleLocationRequestExecutor::Reply(
 
     SgList.Close();
 
-    Promise.TrySetValue(TResponse{.Error = std::move(error)});
+    TResponse response{.Error = std::move(error)};
+    if (CompletedCount < SubRequestExecutors.size()) {
+        RangeLocksReleased = NThreading::NewPromise();
+        response.RangeLocksReleased = RangeLocksReleased.GetFuture();
+    }
+    Promise.SetValue(std::move(response));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

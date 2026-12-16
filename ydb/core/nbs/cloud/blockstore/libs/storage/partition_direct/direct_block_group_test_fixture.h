@@ -20,6 +20,29 @@ struct TBlockedDetectedState
     bool BlockedGenerationDetected = false;
 };
 
+// Holds the first PBuffer listing and the last connection until shutdown.
+class TPendingRecoveryTransport final: public NTransport::TStorageTransportMock
+{
+public:
+    TPendingRecoveryTransport();
+
+    // Signals when every connected PBuffer has received its list request.
+    NThreading::TFuture<void> GetListsStarted() const;
+
+    // Delivers both delayed replies after the service or group has stopped.
+    void CompleteRecovery();
+
+    // Records each list request before returning its configured response.
+    NThreading::TFuture<TEvListPersistentBufferResult> ListPBufferEntries(
+        const NTransport::THostConnection& connection) override;
+
+private:
+    NThreading::TPromise<void> ListsStarted = NThreading::NewPromise();
+    NThreading::TPromise<TEvListPersistentBufferResult> PendingList =
+        NThreading::NewPromise<TEvListPersistentBufferResult>();
+    TConnectPromise PendingConnect;
+};
+
 struct TDBGFixture: public NTransport::NTestLib::TStorageTransportTestFixture
 {
     NProto::TStorageServiceConfig StorageServiceConfig;
@@ -114,6 +137,11 @@ struct TDBGFixture: public NTransport::NTestLib::TStorageTransportTestFixture
     static void HandleBlockedGeneration(
         const std::shared_ptr<TDirectBlockGroup>& dbg,
         THostIndex hostIndex);
+
+    // Checks that only the initially connected PBuffers were listed, once each.
+    void AssertInitialPBufferListings(
+        const TExecutorPtr& executor,
+        const std::shared_ptr<TPendingRecoveryTransport>& transport);
 
     // Waits until the vchunk has restored its dirty map.
     void WaitDirtyMapReady(

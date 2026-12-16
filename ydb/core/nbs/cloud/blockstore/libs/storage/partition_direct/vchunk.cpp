@@ -391,8 +391,8 @@ std::optional<TPBufferKey> TVChunk::GetSafeBarrierForErase() const
     if (!DirtyMapReady.HasValue()) {
         // Not restored yet: this vchunk's records may still exist only in the
         // PBuffers and are not inflight, so an empty dirty map does not mean
-        // "no constraint". Report the blocking bound so the tablet-wide
-        // cleanup skips its tick until every vchunk finishes restoring.
+        // "no constraint". Block cleanup in this DBG until all of its
+        // vchunks finish restoring.
         return TPBufferKey{};
     }
 
@@ -407,7 +407,8 @@ TString TVChunk::DebugPrintDirtyMap()
     sb << "\nVChunk" << VChunkConfig.DebugPrint() << "\n";
     sb << "DDiskStates: " << BlocksDirtyMap->DebugPrintDDiskState() << "\n";
     sb << "PBuffers:\n" << BlocksDirtyMap->DebugPrintPBuffers();
-    sb << "Inflight(" << Inflight.size() << "):\n" << PrintInflight();
+    sb << "Inflight(" << Inflight.size() + InflightFlushes.size() << "):\n"
+       << PrintInflight();
     sb << "PBuffersUsage:\n" << BlocksDirtyMap->DebugPrintPBuffersUsage();
     sb << "DDiskLocks: " << BlocksDirtyMap->DebugPrintLockedDDiskRanges()
        << "\n";
@@ -463,8 +464,10 @@ void TVChunk::OnWriteBlocksResponse(
         bundle->GetVChunkRange().Print().c_str(),
         FormatError(response.Error).Quote().c_str());
 
-    --InflightWritesCount;
-    PartitionDirectService->OnWriteFinished();
+    if (!Stopped) {
+        --InflightWritesCount;
+        PartitionDirectService->OnWritesFinished(1);
+    }
 
     {
         auto dirtyMapSpan = bundle->GetSpan().CreateChild(
@@ -483,6 +486,9 @@ void TVChunk::OnWriteBlocksResponse(
 
     bundle->SendFinalReply(TWriteBlocksLocalResponse{.Error = response.Error});
 
+    if (Stopped) {
+        return;
+    }
     UpdatePendingCounters();
     DoFlush(false);
     ScheduleCleaningUp();
@@ -500,6 +506,10 @@ void TVChunk::OnBelatedWriteBlocksResponse(
         "%s OnWriteBlocksNotify. Range %s",
         LogTitle.GetWithTime().c_str(),
         bundle->GetVChunkRange().Print().c_str());
+
+    if (Stopped) {
+        return;
+    }
 
     BlocksDirtyMap->OnBelatedWrite(bundle->GetPBufferKey(), hosts);
 
@@ -544,6 +554,11 @@ void TVChunk::EndRangeSync(ui64 syncId, bool success)
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     BlocksDirtyMap->EndRangeSync(syncId, success);
+    // A cleanup tick may have skipped writes overlapping this range while
+    // the copier was waiting for I/O, even if the copy was later cancelled.
+    if (BlocksDirtyMap->NeedFlush()) {
+        ScheduleCleaningUp();
+    }
 }
 
 void TVChunk::OnCopyProgress(ui64 totalBytes)
@@ -565,6 +580,20 @@ void TVChunk::OnCopyProgress(ui64 totalBytes)
 void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
+    if (HasError(response.Error)) {
+        LOG_ERROR(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s PBuffer restore failed: %s",
+            LogTitle.GetWithTime().c_str(),
+            FormatError(response.Error).Quote().c_str());
+        // Wake pending I/O without publishing an incomplete dirty map.
+        DoStop();
+        return;
+    }
 
     for (const auto& meta: response.Meta) {
         BlocksDirtyMap->RestorePBuffer(
@@ -614,9 +643,26 @@ void TVChunk::DoStop()
     }
 
     Stopped = true;
+    // A transport reply can outlive the service that owns the write counter.
+    if (InflightWritesCount) {
+        PartitionDirectService->OnWritesFinished(
+            std::exchange(InflightWritesCount, 0));
+    }
     StopRequested.SetValue();
 
-    if (Copiers.empty()) {
+    auto stoppingCopiers = std::exchange(Copiers, {});
+    TVector<TFuture<TDDiskDataCopier::EResult>> copierStops;
+    copierStops.reserve(stoppingCopiers.size());
+    for (const auto& [_, copier]: stoppingCopiers) {
+        copierStops.push_back(
+            copier->Stop(TDDiskDataCopier::EStopMode::FinishRange));
+    }
+
+    // Release range waiters without waiting for cooldown timers. Flushes
+    // already sent to the transport still report their actual result.
+    CancelFlushCooldowns();
+
+    if (copierStops.empty()) {
         OnStopped();
         return;
     }
@@ -626,22 +672,17 @@ void TVChunk::DoStop()
         NKikimrServices::NBS_PARTITION,
         "%s DoStop copiers: %zu",
         LogTitle.GetWithTime().c_str(),
-        Copiers.size());
+        stoppingCopiers.size());
 
-    TVector<TFuture<TDDiskDataCopier::EResult>> copierStops;
-    for (const auto& [_, copier]: Copiers) {
-        copierStops.push_back(copier->Stop());
-    }
-    Copiers.clear();
-
-    auto a = WaitAll(copierStops);
-    a.Subscribe(
-        [self = shared_from_this()]   //
-        (const auto& f)
-        {
-            Y_UNUSED(f);
-            self->OnStopped();   //
-        });
+    // In-flight copy callbacks hold weak references to their copiers.
+    WaitAll(copierStops)
+        .Subscribe(
+            [self = shared_from_this(),
+             copiers = std::move(stoppingCopiers)](const auto&)
+            {
+                Y_UNUSED(copiers);
+                self->OnStopped();
+            });
 }
 
 void TVChunk::OnStopped()
@@ -694,14 +735,15 @@ void TVChunk::DoReadBlocksLocal(
         Executor->ExecuteSimple(
             [weakSelf = weak_from_this(),
              executor = Executor,
-             waitReady = readHint.WaitReady,
+             readyOrStopped =
+                 WaitAny(readHint.WaitReady, StopRequested.GetFuture()),
              promise = std::move(promise),
              vchunkRange,
              callContext = std::move(callContext),
              request = std::move(request),
              span = std::move(span)]() mutable
             {
-                executor->WaitFor(waitReady);
+                executor->WaitFor(readyOrStopped);
                 if (auto self = weakSelf.lock()) {
                     span->Event("DataReady");
 
@@ -732,7 +774,8 @@ void TVChunk::DoReadBlocksLocal(
         std::move(readHint),
         std::move(callContext),
         std::move(request),
-        span->GetTraceId());
+        span->GetTraceId(),
+        EReadCompletion::FailFast);
     Inflight.push_back(requestExecutor);
 
     auto future = requestExecutor->GetFuture();
@@ -762,6 +805,18 @@ void TVChunk::OnReadBlocksResponse(
     bool ok = !HasError(response.Error);
     Stats.RequestFinished(EVChunkOperation::Read, ok);
     ScheduleCleaningUp();
+
+    // A fail-fast reply can precede the last unlock by several cleanup ticks.
+    if (response.RangeLocksReleased.Initialized()) {
+        response.RangeLocksReleased.Subscribe(
+            [weakSelf = weak_from_this()](const TFuture<void>& released)
+            {
+                Y_UNUSED(released);
+                if (auto self = weakSelf.lock()) {
+                    self->ScheduleCleaningUp();
+                }
+            });
+    }
 }
 
 void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
@@ -843,21 +898,48 @@ void TVChunk::DoFlush(bool force)
             route,
             std::move(hint),
             TraceService->CreateRootSpan("Flush"));
-        Inflight.push_back(flushExecutor);
+        const auto it = InflightFlushes.insert(
+            InflightFlushes.end(),
+            TInflightFlush{.Request = flushExecutor});
 
         auto future = flushExecutor->GetFuture();
         future.Subscribe(
-            [weakSelf = weak_from_this()]   //
+            [weakSelf = weak_from_this(), it]   //
             (const TFuture<TFlushRequestExecutor::TResponse>& f) mutable
             {
                 // Executor thread
                 if (auto self = weakSelf.lock()) {
+                    const bool obsolete = it->Obsolete;
+                    self->InflightFlushes.erase(it);
+                    if (obsolete) {
+                        self->ScheduleCleaningUp();
+                        return;
+                    }
                     self->OnFlushResponse(f.GetValue());
                 }
             });
 
-        ++InflightFlushesCount;
         flushExecutor->Run();
+    }
+}
+
+void TVChunk::CancelFlushCooldowns()
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    const auto enabled = VChunkConfig.GetEnabledDDisks();
+    for (auto it = InflightFlushes.begin(); it != InflightFlushes.end();) {
+        auto& flush = *it++;
+        if (!enabled.Get(flush.Request->GetDestination())) {
+            // UpdateHosts dropped this attempt. Its reply must stay obsolete
+            // even if the destination returns before the transport replies.
+            flush.Obsolete = true;
+        }
+        if (Stopped || flush.Obsolete) {
+            // CancelCooldown may complete inline and erase this entry.
+            auto request = flush.Request;
+            request->CancelCooldown();
+        }
     }
 }
 
@@ -871,12 +953,13 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
         "%s OnFlushResponse",
         LogTitle.GetWithTime().c_str());
 
-    --InflightFlushesCount;
-
     BlocksDirtyMap->FlushFinished(
         response.Route,
         response.FlushOk,
         response.FlushFailed);
+    if (Stopped) {
+        return;
+    }
 
     for (size_t i = 0; i < response.FlushOk.size(); ++i) {
         Stats.RequestFinished(EVChunkOperation::Flush, true);
@@ -962,6 +1045,10 @@ void TVChunk::OnEraseResponse(const TEraseRequestExecutor::TResponse& response)
         "%s OnEraseResponse",
         LogTitle.GetWithTime().c_str());
 
+    if (Stopped) {
+        return;
+    }
+
     BlocksDirtyMap->EraseFinished(
         response.Host,
         response.EraseOk,
@@ -1003,7 +1090,7 @@ void TVChunk::MaybeStartPersist()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (Persisting) {
+    if (Stopped || Persisting) {
         return;
     }
 
@@ -1066,6 +1153,22 @@ void TVChunk::DoPersistDirtyMap()
         });
 }
 
+bool TVChunk::TryFinishPersist(
+    ui32 stateGeneration,
+    THostMask freshDDisks,
+    TPBufferKey restoreBarrier)
+{
+    Y_ABORT_UNLESS(Persisting);
+    Persisting = false;
+    if (Stopped) {
+        return false;
+    }
+
+    BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
+    PersistedFreshDDisks = freshDDisks;
+    return true;
+}
+
 void TVChunk::OnDirtyMapPersisted(
     ui32 stateGeneration,
     THostMask freshDDisks,
@@ -1080,10 +1183,10 @@ void TVChunk::OnDirtyMapPersisted(
         LogTitle.GetWithTime().c_str(),
         stateGeneration);
 
-    Y_ABORT_UNLESS(Persisting);
-    Persisting = false;
-    BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
-    PersistedFreshDDisks = freshDDisks;
+    if (!TryFinishPersist(stateGeneration, freshDDisks, restoreBarrier)) {
+        return;
+    }
+
     // Covered records left the map and no longer block newer overlapping ones.
     DoErase(
         false,   // force
@@ -1149,7 +1252,7 @@ void TVChunk::ScheduleCleaningUp()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (CleaningUpScheduled) {
+    if (Stopped || CleaningUpScheduled) {
         return;
     }
 
@@ -1185,7 +1288,7 @@ void TVChunk::CleaningUp()
             [](const IRequestExecutorWeakPtr& p) { return p.expired(); }),
         Inflight.end());
 
-    if (InflightFlushesCount || InflightWritesCount) {
+    if (Stopped || !InflightFlushes.empty() || InflightWritesCount) {
         return;
     }
 
@@ -1226,6 +1329,10 @@ void TVChunk::UpdatePendingCounters()
 void TVChunk::UpdateConfig(TPrepareConfigFunc prepareConfig, TString message)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (Stopped) {
+        return;
+    }
 
     PendingVChunkConfigs.push_back(TPendingVChunkConfig{
         .PrepareConfig = std::move(prepareConfig),
@@ -1316,12 +1423,10 @@ void TVChunk::OnConfigPersisted(
     TPBufferKey restoreBarrier)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
-    Y_ABORT_UNLESS(Persisting);
+    if (!TryFinishPersist(stateGeneration, freshDDisks, restoreBarrier)) {
+        return;
+    }
 
-    Persisting = false;
-
-    BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
-    PersistedFreshDDisks = freshDDisks;
     ApplyConfig(config, message);
     DirectBlockGroup->CommitDDiskPromotion(config);
     DoErase(
@@ -1346,6 +1451,7 @@ void TVChunk::ApplyConfig(
         VChunkConfig.DebugPrint().c_str(),
         newConfig.DebugPrint().c_str());
 
+    const auto previouslyEnabled = VChunkConfig.GetEnabledDDisks();
     VChunkConfig = newConfig;
     if (BalanceSourceHost != InvalidHostIndex &&
         !VChunkConfig.GetDDisks().Get(BalanceSourceHost))
@@ -1353,69 +1459,61 @@ void TVChunk::ApplyConfig(
         BalanceSourceHost = InvalidHostIndex;
     }
     BlocksDirtyMap->UpdateConfig(VChunkConfig, IsTouched());
+    if (previouslyEnabled != VChunkConfig.GetEnabledDDisks()) {
+        CancelFlushCooldowns();
+        if (BlocksDirtyMap->NeedFlush()) {
+            ScheduleCleaningUp();
+        }
+    }
 
     for (THostIndex hostIndex = 0; hostIndex < VChunkConfig.GetHostCount();
          ++hostIndex)
     {
-        const bool needCopier =
-            BlocksDirtyMap->GetFreshRange(hostIndex) != std::nullopt &&
-            VChunkConfig.GetDisabledHosts().Get(hostIndex) == false;
-        const auto* copier = Copiers.FindPtr(hostIndex);
-
-        if (needCopier && !copier) {
-            // Add new copier
-
-            LOG_INFO(
-                *ActorSystem,
-                NKikimrServices::NBS_PARTITION,
-                "%s Copier %s started",
-                LogTitle.GetWithTime().c_str(),
-                PrintHostAndNode(hostIndex).c_str());
-
-            auto newCopier = Copiers[hostIndex] =
-                std::make_shared<TDDiskDataCopier>(
-                    ActorSystem,
-                    TraceService,
-                    PartitionDirectService,
-                    DiskDescription,
-                    VChunkConfig,
-                    DirectBlockGroup,
-                    this,
-                    hostIndex);
-
-            newCopier->Start().Subscribe(
-                [weakSelf = weak_from_this(), hostIndex]   //
-                (const TFuture<TDDiskDataCopier::EResult>& f)
-                {
-                    if (auto self = weakSelf.lock()) {
-                        self->OnCopyComplete(hostIndex, f.GetValue());
-                    }
-                });
-        }
-        if (!needCopier && copier) {
-            // Remove unnecessary copier
-
-            LOG_INFO(
-                *ActorSystem,
-                NKikimrServices::NBS_PARTITION,
-                "%s Copier %s stopping",
-                LogTitle.GetWithTime().c_str(),
-                PrintHostAndNode(hostIndex).c_str());
-
-            (*copier)->Stop().Subscribe(
-                [weakSelf = weak_from_this(), hostIndex]   //
-                (const TFuture<TDDiskDataCopier::EResult>& f)
-                {
-                    if (auto self = weakSelf.lock()) {
-                        self->OnCopierStopped(hostIndex, f.GetValue());
-                    }
-                });
-            Copiers.erase(hostIndex);
-
-            // Just in case, clear the locks of the deleted copier.
-            BlocksDirtyMap->ClearRangeSyncs(hostIndex);
-        }
+        UpdateCopier(hostIndex);
     }
+}
+
+void TVChunk::UpdateCopier(THostIndex hostIndex)
+{
+    const bool needCopier =
+        !VChunkConfig.GetDisabledHosts().Get(hostIndex) &&
+        BlocksDirtyMap->GetFreshRange(hostIndex).has_value();
+    if (const auto* existing = Copiers.FindPtr(hostIndex)) {
+        if (!needCopier) {
+            // Keep the copier registered until the transport replies. Stop()
+            // may also complete inline and erase it from Copiers.
+            auto copier = *existing;
+            copier->Stop(TDDiskDataCopier::EStopMode::DiscardRange);
+        }
+        return;
+    }
+    if (!needCopier) {
+        return;
+    }
+
+    LOG_INFO(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s Copier %s started",
+        LogTitle.GetWithTime().c_str(),
+        PrintHostAndNode(hostIndex).c_str());
+
+    auto copier = Copiers[hostIndex] = std::make_shared<TDDiskDataCopier>(
+        ActorSystem,
+        TraceService,
+        PartitionDirectService,
+        DiskDescription,
+        VChunkConfig,
+        DirectBlockGroup,
+        this,
+        hostIndex);
+    copier->Start().Subscribe(
+        [weakSelf = weak_from_this(), hostIndex](const auto& future)
+        {
+            if (auto self = weakSelf.lock()) {
+                self->OnCopyComplete(hostIndex, future.GetValue());
+            }
+        });
 }
 
 TVChunkConfig TVChunk::PrepareNewConfig(
@@ -1460,21 +1558,6 @@ TVChunkConfig TVChunk::PrepareNewConfig(
     return newConfig;
 }
 
-void TVChunk::OnCopierStopped(
-    THostIndex hostIndex,
-    TDDiskDataCopier::EResult result)
-{
-    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
-
-    LOG_INFO(
-        *ActorSystem,
-        NKikimrServices::NBS_PARTITION,
-        "%s Copier %s stopped %s",
-        LogTitle.GetWithTime().c_str(),
-        PrintHostAndNode(hostIndex).c_str(),
-        ToString(result).c_str());
-}
-
 void TVChunk::OnCopyComplete(
     THostIndex hostIndex,
     TDDiskDataCopier::EResult result)
@@ -1491,14 +1574,13 @@ void TVChunk::OnCopyComplete(
         PrintHostAndNode(hostIndex).c_str(),
         ToString(result).c_str());
 
-    if (result != TDDiskDataCopier::EResult::Ok) {
-        // TODO (drbasic). Decide what to do in case of a copying error.
-        Copiers.erase(hostIndex);
-        return;
-    }
-
     Copiers.erase(hostIndex);
-    MaybeStartPersist();
+    if (result == TDDiskDataCopier::EResult::Ok) {
+        MaybeStartPersist();
+    } else if (!Stopped && result == TDDiskDataCopier::EResult::Interrupted) {
+        // The host may have been enabled again while the old I/O was draining.
+        UpdateCopier(hostIndex);
+    }
 }
 
 void TVChunk::DemoteIfNeeded()
@@ -1606,6 +1688,9 @@ TString TVChunk::PrintHostAndNode(THostIndex host) const
 TString TVChunk::PrintInflight() const
 {
     TStringBuilder result;
+    for (const auto& flush: InflightFlushes) {
+        result << "  " << flush.Request->Print() << "\n";
+    }
     for (const auto& weakExecutor: Inflight) {
         if (auto executor = weakExecutor.lock()) {
             result << "  " << executor->Print() << "\n";

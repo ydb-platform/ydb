@@ -39,6 +39,9 @@ struct IRequestExecutor;
 using IRequestExecutorPtr = std::shared_ptr<IRequestExecutor>;
 using IRequestExecutorWeakPtr = std::weak_ptr<IRequestExecutor>;
 
+struct IDelayedScheduler;
+using IDelayedSchedulerPtr = std::shared_ptr<IDelayedScheduler>;
+
 struct IPartitionDirectService;
 using IPartitionDirectServicePtr = std::shared_ptr<IPartitionDirectService>;
 

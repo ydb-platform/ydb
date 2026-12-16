@@ -6,6 +6,8 @@
 #include "ydb/core/base/appdata_fwd.h"
 #include "ydb/core/base/feature_flags.h"
 
+#include <typeinfo>
+
 namespace NKikimr {
 namespace NTable {
 
@@ -592,36 +594,48 @@ TLoader::TFetch TLoader::TLoaderEnv::ShareMetadata(
     if (!ShareMetadataEnabled) {
         return {};
     }
-    Y_ENSURE(!MetadataRequest);
+    Y_ENSURE(MetadataLookups.empty());
+    TFetch fetch;
     while (MetadataSlot < components.size()) {
-        if (MetadataSlot < GetCollectionCount() && HasCollection(MetadataSlot)) {
-            ++MetadataSlot;
+        const auto slot = MetadataSlot++;
+        if (slot < GetCollectionCount() && HasCollection(slot)) {
             continue;
         }
-        const bool outer = hasOuter && MetadataSlot + 1 == components.size();
-        MetadataRequest = components[MetadataSlot].MakePageCollection(outer);
-        return { .PageCollection = MetadataRequest, .MetaOnly = true };
+        const bool outer = hasOuter && slot + 1 == components.size();
+        auto candidate = components[slot].MakePageCollection(outer);
+        MetadataLookups.push_back({ slot, candidate });
+        fetch.MetadataCollections.push_back(std::move(candidate));
     }
-    return {};
+    return fetch;
 }
 
 bool TLoader::TLoaderEnv::SaveSharedMetadata(
     TArrayRef<TPageCollectionComponents> components, NActors::IEventBase& event)
 {
-    if (!MetadataRequest) {
+    if (MetadataLookups.empty()) {
         return false;
     }
     auto& result = *CheckedCast<NSharedCache::TEvResult*>(&event);
-    auto& component = components[MetadataSlot];
     Y_ENSURE(
-        result.PageCollection == MetadataRequest
+        result.PageCollection == MetadataLookups.front().Candidate
         && result.Pages.empty()
-        && result.SharedCollection);
-    Y_ENSURE(result.SharedCollection->Label() == component.Id.Label());
-    component.SharedCollection = std::move(result.SharedCollection);
-    component.RawMeta = {};
-    MetadataRequest.Reset();
-    ++MetadataSlot;
+        && result.SharedCollections.size() == MetadataLookups.size());
+    for (size_t index = 0; index < MetadataLookups.size(); ++index) {
+        const auto& [slot, candidate] = MetadataLookups[index];
+        const auto& expected = *candidate;
+        const auto* descriptor = dynamic_cast<const NPageCollection::TPageCollection*>(
+            result.SharedCollections[index].Get());
+        Y_ENSURE(
+            descriptor
+            && descriptor->GetId() == components[slot].Id
+            && typeid(*descriptor) == typeid(expected));
+    }
+    for (size_t index = 0; index < MetadataLookups.size(); ++index) {
+        auto& component = components[MetadataLookups[index].Slot];
+        component.SharedCollection = std::move(result.SharedCollections[index]);
+        component.RawMeta = {};
+    }
+    MetadataLookups.clear();
     return true;
 }
 
@@ -718,7 +732,7 @@ TIntrusiveConstPtr<NPage::TExtBlobs> TLoader::TLoaderEnv::TryGetBlobs(
 TLoader::TFetch TLoader::TLoaderEnv::GetFetch()
 {
     if (BlobsRequest) {
-        return { .PageCollection = BlobsRequest, .MetaOnly = true };
+        return { .MetadataCollections = { BlobsRequest } };
     }
     return TPartLoaderPages::GetFetch();
 }
@@ -738,9 +752,12 @@ void TLoader::TLoaderEnv::Save(NActors::IEventBase& event)
 {
     auto& result = *CheckedCast<NSharedCache::TEvResult*>(&event);
     if (BlobsRequest) {
-        Y_ENSURE(result.PageCollection == BlobsRequest && result.Pages.empty());
+        Y_ENSURE(
+            result.PageCollection == BlobsRequest
+            && result.Pages.empty()
+            && result.SharedCollections.size() == 1);
         const auto* canonical =
-            dynamic_cast<const NPage::TExtBlobs*>(result.SharedCollection.Get());
+            dynamic_cast<const NPage::TExtBlobs*>(result.SharedCollections.front().Get());
         Y_ENSURE(canonical && canonical->Label() == BlobsRequest->Label());
         Blobs.Reset(const_cast<NPage::TExtBlobs*>(canonical));
         BlobsRequest.Reset();

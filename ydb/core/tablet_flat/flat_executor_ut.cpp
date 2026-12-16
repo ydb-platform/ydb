@@ -4418,7 +4418,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         });
         TBlockEvents<NSharedCache::TEvResult> blockedFollowerReplies(env.Env, [](const auto& ev) {
             return ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::BootLogic)
-                && bool(ev->Get()->SharedCollection);
+                && !ev->Get()->SharedCollections.empty();
         });
         env.FireFollower(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
             return new TTestFlatTablet(env.Edge, tablet, info);
@@ -4465,7 +4465,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         TWaitForFirstEvent<NSharedCache::TEvResult> staleReply(*env, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == followerExecutor
                 && ev->Get()->Cookie == abandonedAttempt
-                && bool(ev->Get()->SharedCollection);
+                && !ev->Get()->SharedCollections.empty();
         });
         blockedFollowerReplies.Stop().Unblock();
         staleReply.Wait(TDuration::Seconds(5));
@@ -4852,8 +4852,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
             THashSet<TActorId> unregistered;
             TActorId driver;
             auto observeMetadata = env->AddObserver<NSharedCache::TEvRequest>([&](const auto& event) {
-                if (event->Get()->MetaOnly) {
-                    const auto& id = event->Get()->PageCollection->Label();
+                for (const auto& collection : event->Get()->MetadataCollections) {
+                    const auto& id = collection->Label();
                     if (event->Sender == driver) {
                         ownershipRequests.insert(id);
                     } else {
@@ -4878,7 +4878,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
                        event->GetTypeRewrite() < EventSpaceEnd(TKikimrEvents::ES_PRIVATE);
             });
             TBlockEvents<NSharedCache::TEvResult> metadataReplies(*env, [&](const auto& event) {
-                return event->Get()->SharedCollection
+                return !event->Get()->SharedCollections.empty()
                     && metadataRequests.contains(event->GetRecipientRewrite());
             });
             const auto sendCacheUpdate = [&](const TActorId& loader) {

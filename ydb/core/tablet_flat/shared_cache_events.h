@@ -102,22 +102,34 @@ namespace NKikimr::NSharedCache {
 
     struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
         TEvRequest(EPriority priority, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
-            TVector<TPageLocation> pages, ui64 cookie = 0, bool metaOnly = false)
+            TVector<TPageLocation> pages, ui64 cookie = 0)
             : Priority(priority)
             , PageCollection(std::move(pageCollection))
             , Pages(std::move(pages))
             , Cookie(cookie)
-            , MetaOnly(metaOnly)
         { }
 
+        TEvRequest(
+            EPriority priority,
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> metadataCollections,
+            ui64 cookie = 0)
+            : Priority(priority)
+            , PageCollection(metadataCollections.empty() ? nullptr : metadataCollections.front())
+            , Cookie(cookie)
+            , MetadataCollections(std::move(metadataCollections))
+        {
+            Y_ENSURE(!MetadataCollections.empty());
+        }
+
         const EPriority Priority;
+        // Metadata requests expose the first candidate here for observers
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TPageLocation> Pages;
         TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
         NWilson::TTraceId TraceId;
         const ui64 Cookie;
         // Find or register matching metadata and retain it until the sender detaches or unregisters
-        const bool MetaOnly;
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> MetadataCollections;
     };
 
     struct TEvResult : public TEventLocal<TEvResult, EvResult> {
@@ -133,6 +145,18 @@ namespace NKikimr::NSharedCache {
             , WaitPad(std::move(waitPad))
             , Cookie(cookie)
         { }
+
+        TEvResult(
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> sharedCollections,
+            ui64 cookie)
+            : Status(NKikimrProto::OK)
+            , PageCollection(std::move(pageCollection))
+            , SharedCollections(std::move(sharedCollections))
+            , Cookie(cookie)
+        {
+            Y_ENSURE(!SharedCollections.empty());
+        }
 
         void Describe(IOutputStream &out) const
         {
@@ -166,8 +190,8 @@ namespace NKikimr::NSharedCache {
         const EStatus Status;
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TLoaded> Pages;
-        // Metadata-only replies still echo the request's PageCollection for correlation.
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> SharedCollection;
+        // Metadata results in request order. PageCollection echoes the first candidate
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> SharedCollections;
         TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
         const ui64 Cookie;
     };

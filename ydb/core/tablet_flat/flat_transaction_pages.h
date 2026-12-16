@@ -197,8 +197,11 @@ public:
     virtual THolder<NActors::IEventBase> MakeCollectionUpdate(
         TIntrusiveConstPtr<NPageCollection::IPageCollection> collection, NTable::NPage::ECacheMode mode,
         TVector<NPageCollection::TBtreeSeed> btreeSeeds = {}) const = 0;
-    virtual THolder<NActors::IEventBase> MakeSharedMetadataRequest(NBlockIO::EPriority,
-        TIntrusiveConstPtr<NPageCollection::IPageCollection>, ui64 = 0) const {
+    virtual THolder<NActors::IEventBase> MakeSharedMetadataRequest(
+        NBlockIO::EPriority,
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>>,
+        ui64 = 0) const
+    {
         return {};
     }
     virtual THolder<NActors::IEventBase> MakeUnregisterRequest() const = 0;

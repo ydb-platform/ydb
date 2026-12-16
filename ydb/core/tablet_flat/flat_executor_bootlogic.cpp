@@ -250,10 +250,13 @@ NBoot::TSpawned TExecutorBootLogic::LoadPages(
     const ui64 cookie = ++LastPartLoadCookie;
     Y_ENSURE(Loads.emplace(cookie, step).second);
 
-    SeenBlob(fetch.PageCollection->Label());
-
-    if (fetch.MetaOnly) {
-        PageCache.TrackPendingMetadata(fetch.PageCollection->Label());
+    if (fetch.MetadataCollections.empty()) {
+        SeenBlob(fetch.PageCollection->Label());
+    } else {
+        for (const auto& collection : fetch.MetadataCollections) {
+            SeenBlob(collection->Label());
+            PageCache.TrackPendingMetadata(collection->Label());
+        }
     }
     Ops->Send(
         NSharedCache::MakeSharedPageCacheId(),

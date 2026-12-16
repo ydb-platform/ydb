@@ -15,8 +15,10 @@ namespace NTabletFlatExecutor {
         public:
             EPageCacheEvent EventKind(ui32 eventType) const noexcept override;
             TPageCacheResult ReadResult(NActors::IEventBase& event) const override;
-            THolder<NActors::IEventBase> MakeSharedMetadataRequest(NBlockIO::EPriority priority,
-                TIntrusiveConstPtr<NPageCollection::IPageCollection> collection, ui64 cookie) const override;
+            THolder<NActors::IEventBase> MakeSharedMetadataRequest(
+                NBlockIO::EPriority priority,
+                TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> collections,
+                ui64 cookie) const override;
             THolder<NActors::IEventBase> MakePageRequest(NBlockIO::EPriority priority,
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> collection,
                 TVector<NTable::NPage::TPageLocation> locations, ui64 cookie) const override;
@@ -279,15 +281,17 @@ namespace NTabletFlatExecutor {
             .WaitPad = result.WaitPad,
             .Cookie = result.Cookie,
             .PageCount = result.Pages.size(),
-            .Kind = result.SharedCollection ? EPageCacheResultKind::SharedMetadata
-                                            : EPageCacheResultKind::Pages,
+            .Kind = result.SharedCollections.empty() ? EPageCacheResultKind::Pages
+                                                     : EPageCacheResultKind::SharedMetadata,
         };
     }
 
-    THolder<NActors::IEventBase> TPrivatePageCacheProtocol::MakeSharedMetadataRequest(NBlockIO::EPriority priority,
-        TIntrusiveConstPtr<NPageCollection::IPageCollection> collection, ui64 cookie) const {
-        return MakeHolder<NSharedCache::TEvRequest>(priority, std::move(collection),
-            TVector<NTable::NPage::TPageLocation>{}, cookie, true);
+    THolder<NActors::IEventBase> TPrivatePageCacheProtocol::MakeSharedMetadataRequest(
+        NBlockIO::EPriority priority,
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> collections,
+        ui64 cookie) const
+    {
+        return MakeHolder<NSharedCache::TEvRequest>(priority, std::move(collections), cookie);
     }
 
     THolder<NActors::IEventBase> TPrivatePageCacheProtocol::MakePageRequest(NBlockIO::EPriority priority,

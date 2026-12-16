@@ -1648,8 +1648,8 @@ bool TExecutor::PrepareExternalPart(TPendingPartSwitch &partSwitch, TPendingPart
         if (auto fetch = stage->Loader.Run({.PreloadIndex = true, .PreloadData = PreloadTablesData.contains(partSwitch.TableId)})) {
             stage->FetchCookie = ++LastPartLoadCookie;
 
-            if (fetch.MetaOnly) {
-                PageCache.TrackPendingMetadata(fetch.PageCollection->Label());
+            for (const auto& collection : fetch.MetadataCollections) {
+                PageCache.TrackPendingMetadata(collection->Label());
             }
             Send(
                 MakeSharedPageCacheId(),

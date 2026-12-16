@@ -496,12 +496,12 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         auto duplicate = TSharedData::Copy(raw.data(), raw.size());
         TIntrusiveConstPtr<NPageCollection::TPageCollection> candidate =
             new NPageCollection::TPageCollection(id, duplicate);
-        sharedCache.Send(reader, new TEvRequest(EPriority::Fast, candidate, {}, 77, true), 99);
+        sharedCache.Send(reader, new TEvRequest(EPriority::Fast, { candidate }, 77), 99);
         auto response = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 99);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Cookie, 77);
         UNIT_ASSERT(response->Get()->PageCollection.Get() == candidate.Get());
-        UNIT_ASSERT(response->Get()->SharedCollection.Get() == registered.Get());
+        UNIT_ASSERT(response->Get()->SharedCollections.at(0).Get() == registered.Get());
         UNIT_ASSERT(response->Get()->Pages.empty());
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
@@ -513,7 +513,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         sharedCache.Unregister(reader);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 0);
-        UNIT_ASSERT(response->Get()->SharedCollection->GetMetadataBuffer().data() == raw.data());
+        UNIT_ASSERT(
+            response->Get()->SharedCollections.at(0)->GetMetadataBuffer().data() == raw.data());
     }
 
     Y_UNIT_TEST(MetaLookupMissRegistersUntilUnregister) {
@@ -523,10 +524,10 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         const TLargeGlobId id(0, TLogoBlobID(1, 1, 10, 1, raw.size(), 0), raw.size());
         TIntrusiveConstPtr<NPageCollection::TPageCollection> candidate = new NPageCollection::TPageCollection(id, raw);
         const auto reader = sharedCache.Runtime.AllocateEdgeActor();
-        sharedCache.Send(reader, new TEvRequest(EPriority::Fast, candidate, {}, 0, true));
+        sharedCache.Send(reader, new TEvRequest(EPriority::Fast, { candidate }, 0));
         auto response = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
         UNIT_ASSERT(response->Get()->PageCollection.Get() == candidate.Get());
-        UNIT_ASSERT(response->Get()->SharedCollection.Get() == candidate.Get());
+        UNIT_ASSERT(response->Get()->SharedCollections.at(0).Get() == candidate.Get());
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
@@ -535,7 +536,7 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         sharedCache.Unregister(reader);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 0);
-        UNIT_ASSERT(response->Get()->SharedCollection.Get() == candidate.Get());
+        UNIT_ASSERT(response->Get()->SharedCollections.at(0).Get() == candidate.Get());
     }
 
     Y_UNIT_TEST(MetaLookupConcurrentMissesShareTheFirstRegisteredCollection) {
@@ -550,8 +551,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         const auto secondReader = sharedCache.Runtime.AllocateEdgeActor();
 
         // Both lookups precede any ordinary page request or attachment
-        sharedCache.Send(firstReader, new TEvRequest(EPriority::Fast, first, {}, 77, true), 99);
-        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, second, {}, 78, true), 100);
+        sharedCache.Send(firstReader, new TEvRequest(EPriority::Fast, { first }, 77), 99);
+        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, { second }, 78), 100);
         auto firstReply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(firstReader);
         auto secondReply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(secondReader);
         UNIT_ASSERT_VALUES_EQUAL(firstReply->Cookie, 99);
@@ -560,8 +561,8 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         UNIT_ASSERT_VALUES_EQUAL(secondReply->Get()->Cookie, 78);
         UNIT_ASSERT(firstReply->Get()->PageCollection.Get() == first.Get());
         UNIT_ASSERT(secondReply->Get()->PageCollection.Get() == second.Get());
-        UNIT_ASSERT(firstReply->Get()->SharedCollection.Get() == first.Get());
-        UNIT_ASSERT(secondReply->Get()->SharedCollection.Get() == first.Get());
+        UNIT_ASSERT(firstReply->Get()->SharedCollections.at(0).Get() == first.Get());
+        UNIT_ASSERT(secondReply->Get()->SharedCollections.at(0).Get() == first.Get());
         UNIT_ASSERT(firstReply->Get()->Pages.empty());
         UNIT_ASSERT(secondReply->Get()->Pages.empty());
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
@@ -570,9 +571,9 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
             sharedCache.Counters->MetadataBytes->Val(), first->GetMetadataMemoryUsage());
 
         sharedCache.Unregister(firstReader);
-        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, second, {}, 79, true));
+        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, { second }, 79));
         auto repeated = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(secondReader);
-        UNIT_ASSERT(repeated->Get()->SharedCollection.Get() == first.Get());
+        UNIT_ASSERT(repeated->Get()->SharedCollections.at(0).Get() == first.Get());
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
         sharedCache.Unregister(secondReader);
@@ -580,9 +581,9 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 0);
 
         // Once the registry entry expires a later load can register a new descriptor
-        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, second, {}, 80, true));
+        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, { second }, 80));
         auto fresh = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(secondReader);
-        UNIT_ASSERT(fresh->Get()->SharedCollection.Get() == second.Get());
+        UNIT_ASSERT(fresh->Get()->SharedCollections.at(0).Get() == second.Get());
         sharedCache.Unregister(secondReader);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 0);
     }
@@ -597,14 +598,14 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         const auto firstReader = sharedCache.Runtime.AllocateEdgeActor();
         const auto secondReader = sharedCache.Runtime.AllocateEdgeActor();
 
-        sharedCache.Send(firstReader, new TEvRequest(EPriority::Fast, first, {}, 1, true));
+        sharedCache.Send(firstReader, new TEvRequest(EPriority::Fast, { first }, 1));
         auto firstReply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(firstReader);
-        UNIT_ASSERT(firstReply->Get()->SharedCollection.Get() == first.Get());
+        UNIT_ASSERT(firstReply->Get()->SharedCollections.at(0).Get() == first.Get());
 
-        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, second, {}, 2, true));
+        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, { second }, 2));
         auto secondReply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(secondReader);
         UNIT_ASSERT(secondReply->Get()->PageCollection.Get() == second.Get());
-        UNIT_ASSERT(secondReply->Get()->SharedCollection.Get() == first.Get());
+        UNIT_ASSERT(secondReply->Get()->SharedCollections.at(0).Get() == first.Get());
         UNIT_ASSERT_VALUES_EQUAL(
             sharedCache.Counters->MetadataBytes->Val(), first->GetMetadataMemoryUsage());
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
@@ -652,10 +653,10 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         UNIT_ASSERT_VALUES_EQUAL(
             sharedCache.Counters->MetadataBytes->Val(), first->GetMetadataMemoryUsage());
 
-        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, second, {}, 0, true));
+        sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, { second }, 0));
         auto response = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(secondReader);
         UNIT_ASSERT(response->Get()->PageCollection.Get() == second.Get());
-        UNIT_ASSERT(response->Get()->SharedCollection.Get() == first.Get());
+        UNIT_ASSERT(response->Get()->SharedCollections.at(0).Get() == first.Get());
 
         sharedCache.Send(secondReader, new TEvRequest(EPriority::Fast, second, { location }));
         auto hit = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(secondReader);
@@ -690,17 +691,17 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
             }
             auto candidate = MakeIntrusiveConst<NPageCollection::TPageCollection>(
                 candidateId, TSharedData::Copy(raw.data(), raw.size()));
-            sharedCache.Send(reader, new TEvRequest(EPriority::Fast, candidate, {}, 0, true));
+            sharedCache.Send(reader, new TEvRequest(EPriority::Fast, { candidate }, 0));
             auto response = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
-            UNIT_ASSERT(response->Get()->SharedCollection.Get() == candidate.Get());
+            UNIT_ASSERT(response->Get()->SharedCollections.at(0).Get() == candidate.Get());
             UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
             UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), registeredBytes);
 
             // The scan's ownership handoff must preserve the same collision fallback
             const auto parent = sharedCache.Runtime.AllocateEdgeActor();
-            sharedCache.Send(parent, new TEvRequest(EPriority::Fast, candidate, {}, 0, true));
+            sharedCache.Send(parent, new TEvRequest(EPriority::Fast, { candidate }, 0));
             auto handoff = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(parent);
-            UNIT_ASSERT(handoff->Get()->SharedCollection.Get() == candidate.Get());
+            UNIT_ASSERT(handoff->Get()->SharedCollections.at(0).Get() == candidate.Get());
             UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 1);
             UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), registeredBytes);
             sharedCache.Unregister(parent);
@@ -712,13 +713,57 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 1);
 
         auto matching = MakeIntrusiveConst<NPageCollection::TPageCollection>(id, raw);
-        sharedCache.Send(reader, new TEvRequest(EPriority::Fast, matching, {}, 0, true));
+        sharedCache.Send(reader, new TEvRequest(EPriority::Fast, { matching }, 0));
         auto original = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
-        UNIT_ASSERT(original->Get()->SharedCollection.Get() == registered.Get());
+        UNIT_ASSERT(original->Get()->SharedCollections.at(0).Get() == registered.Get());
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
         sharedCache.Unregister(reader);
         sharedCache.Unregister(owner);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 0);
+    }
+
+    Y_UNIT_TEST(MetaLookupBatchPreservesOrderAndOwnership) {
+        TSharedPageCacheMock sharedCache;
+        TRecord record(0);
+        const auto raw = record.Finish();
+        const auto descriptor = [&](ui32 step, ui32 dataGroup) {
+            const TPageCollectionId id{
+                { 0, TLogoBlobID(1, 1, step, 1, raw.size(), 0), raw.size() },
+                dataGroup,
+            };
+            return MakeIntrusiveConst<NPageCollection::TPageCollection>(id, raw);
+        };
+        const auto registered = descriptor(10, 0);
+        const auto registeredOtherGroup = descriptor(11, 0);
+        const auto owner = sharedCache.Runtime.AllocateEdgeActor();
+        const auto reader = sharedCache.Runtime.AllocateEdgeActor();
+        sharedCache.Send(
+            owner, new TEvRequest(EPriority::Fast, { registered, registeredOtherGroup }));
+        sharedCache.Runtime.GrabEdgeEvent<TEvResult>(owner);
+
+        const auto matching = descriptor(10, 0);
+        const auto newCollection = descriptor(12, 0);
+        const auto mismatching = descriptor(11, 1);
+        sharedCache.Send(
+            reader, new TEvRequest(EPriority::Fast, { matching, newCollection, mismatching }, 42),
+            89);
+        const auto reply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 89);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Cookie, 42);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT(reply->Get()->Pages.empty());
+        UNIT_ASSERT(reply->Get()->PageCollection.Get() == matching.Get());
+        const auto& collections = reply->Get()->SharedCollections;
+        UNIT_ASSERT_VALUES_EQUAL(collections.size(), 3);
+        UNIT_ASSERT(collections[0].Get() == registered.Get());
+        UNIT_ASSERT(collections[1].Get() == newCollection.Get());
+        UNIT_ASSERT(collections[2].Get() == mismatching.Get());
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 4);
+        sharedCache.Unregister(reader);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 2);
+        sharedCache.CheckFetches({});
     }
 
     Y_UNIT_TEST(RequestOutlivesCollectionTeardown) {
@@ -1678,19 +1723,18 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         const auto attachMetadata = [&](TSharedData body, bool retainsPage) {
             auto descriptor = MakeIntrusiveConst<TExtBlobs>(
                 std::move(body), pseudoLabel, TExtBlobs::TOrigin{ source->Label(), location });
-            sharedCache.Send(
-                metadataOwner, new TEvRequest(EPriority::Fast, descriptor, {}, 0, true));
+            sharedCache.Send(metadataOwner, new TEvRequest(EPriority::Fast, { descriptor }, 0));
             auto reply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(metadataOwner);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
-            UNIT_ASSERT(reply->Get()->SharedCollection);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->SharedCollections.size(), 1);
             UNIT_ASSERT(
-                reply->Get()->SharedCollection->GetMetadataBuffer().data() == bufferAddress);
+                reply->Get()->SharedCollections.at(0)->GetMetadataBuffer().data() == bufferAddress);
             UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), retainsPage ? 1 : 0);
             UNIT_ASSERT_VALUES_EQUAL(counters.ActiveBytes->Val(), retainsPage ? sizeof(TPage) : 0);
             UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 0);
             UNIT_ASSERT_VALUES_EQUAL(
                 counters.MetadataBytes->Val(),
-                sourceBytes + reply->Get()->SharedCollection->GetMetadataMemoryUsage());
+                sourceBytes + reply->Get()->SharedCollections.at(0)->GetMetadataMemoryUsage());
             UNIT_ASSERT_VALUES_EQUAL(
                 counters.UsedBytes->Val(),
                 counters.MetadataBytes->Val()
@@ -1837,10 +1881,10 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         auto descriptor = MakeIntrusiveConst<TExtBlobs>(
             std::move(raw), TExtBlobs::CollectionLabel(source->Label()),
             TExtBlobs::TOrigin{ source->Label(), globsLocation });
-        sharedCache.Send(metadataOwner, new TEvRequest(EPriority::Fast, descriptor, {}, 0, true));
+        sharedCache.Send(metadataOwner, new TEvRequest(EPriority::Fast, { descriptor }, 0));
         auto promoted = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(metadataOwner);
         UNIT_ASSERT_VALUES_EQUAL(promoted->Get()->Status, NKikimrProto::OK);
-        UNIT_ASSERT(promoted->Get()->SharedCollection.Get() == descriptor.Get());
+        UNIT_ASSERT(promoted->Get()->SharedCollections.at(0).Get() == descriptor.Get());
         const auto& counters = *sharedCache.Counters;
         UNIT_ASSERT_VALUES_EQUAL(counters.PendingRequests->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyPages->Val(), 2);

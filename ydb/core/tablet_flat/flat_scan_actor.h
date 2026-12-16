@@ -676,7 +676,7 @@ namespace NOps {
 
             const auto retainMetadata = [&](const auto& collection) {
                 if (auto request =
-                        Cache->Protocol().MakeSharedMetadataRequest(Args.ReadPrio, collection)) {
+                        Cache->Protocol().MakeSharedMetadataRequest(Args.ReadPrio, { collection })) {
                     Send(MakeSharedPageCacheId(), std::move(request));
                 }
             };

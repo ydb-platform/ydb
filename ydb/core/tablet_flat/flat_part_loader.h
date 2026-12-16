@@ -88,10 +88,10 @@ namespace NTable {
     struct TLoaderFetch : TMoveOnly {
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TPageLocation> Pages;
-        bool MetaOnly = false;
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> MetadataCollections;
 
         explicit operator bool() const {
-            return MetaOnly || bool(Pages);
+            return !MetadataCollections.empty() || !Pages.empty();
         }
     };
 
@@ -263,8 +263,9 @@ namespace NTable {
 
             THolder<NActors::IEventBase> MakeRequest(
                 NTabletFlatExecutor::NBlockIO::EPriority priority, TFetch fetch, ui64 cookie) const override {
-                if (fetch.MetaOnly) {
-                    return Protocol().MakeSharedMetadataRequest(priority, std::move(fetch.PageCollection), cookie);
+                if (!fetch.MetadataCollections.empty()) {
+                    return Protocol().MakeSharedMetadataRequest(
+                        priority, std::move(fetch.MetadataCollections), cookie);
                 }
                 return Protocol().MakePageRequest(
                     priority, std::move(fetch.PageCollection), std::move(fetch.Pages), cookie);
@@ -406,7 +407,13 @@ namespace NTable {
             TVector<NSharedCache::TSharedPageRef> SavedPagesRefs;
             const bool ShareMetadataEnabled = false;
             size_t MetadataSlot = 0;
-            TIntrusiveConstPtr<NPageCollection::IPageCollection> MetadataRequest;
+
+            struct TMetadataLookup {
+                size_t Slot;
+                TIntrusiveConstPtr<NPageCollection::IPageCollection> Candidate;
+            };
+
+            TVector<TMetadataLookup> MetadataLookups;
             TIntrusiveConstPtr<NPage::TExtBlobs> Blobs;
             TIntrusiveConstPtr<NPage::TExtBlobs> BlobsRequest;
             NSharedCache::TSharedPageRef GlobsPageRef;

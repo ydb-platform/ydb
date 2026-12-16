@@ -981,7 +981,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
     Y_UNIT_TEST(LookupUsesTheOuterDescriptorAfterReadingTheRoot) {
         const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2, std::nullopt);
         const auto& written = bundlePart.Result.PageCollections;
-        UNIT_ASSERT(written.size() > 1);
+        UNIT_ASSERT_GT(written.size(), 3u);
         TPartComponents components{ .Epoch = TEpoch::Max() };
         THashMap<TLogoBlobID, THashMap<NPage::TPageOffset, TSharedData>> pages;
         for (const auto& entry : written) {
@@ -998,54 +998,80 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
             }
         }
 
-        auto environment = MakeHolder<NTable::TLoader::TLoaderEnv>(
-            TVector<TIntrusivePtr<NTable::TLoader::TPageCollection>>{}, true);
+        const size_t prebuiltSlot = 2;
+        TVector<TIntrusivePtr<NTable::TLoader::TPageCollection>> collections(written.size());
+        collections[prebuiltSlot] =
+            MakeIntrusive<NTable::TLoader::TPageCollection>(written[prebuiltSlot].PageCollection);
+        auto environment = MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(collections), true);
         const auto* loaderEnv = environment.Get();
         NTable::TLoader loader(std::move(environment), std::move(components));
-        for (ui32 slot : xrange(written.size())) {
-            const auto fetch = loader.Run({});
-            UNIT_ASSERT(fetch.MetaOnly);
-            UNIT_ASSERT(fetch.PageCollection->Label() == written[slot].PageCollection->Label());
-            const bool outer = dynamic_cast<const NPageCollection::TOuterPageCollection*>(
-                fetch.PageCollection.Get());
+        const auto checkDescriptor = [&](const NPageCollection::IPageCollection& descriptor,
+                                         size_t slot)
+        {
+            UNIT_ASSERT(descriptor.Label() == written[slot].PageCollection->Label());
+            const bool outer =
+                dynamic_cast<const NPageCollection::TOuterPageCollection*>(&descriptor);
             UNIT_ASSERT_VALUES_EQUAL(outer, slot + 1 == written.size());
-            NSharedCache::TEvResult reply(fetch.PageCollection, NKikimrProto::OK, 0);
-            reply.SharedCollection = written[slot].PageCollection;
+        };
+        {
+            const auto root = loader.Run({});
+            UNIT_ASSERT_VALUES_EQUAL(root.MetadataCollections.size(), 1);
+            checkDescriptor(*root.MetadataCollections.front(), 0);
+            NSharedCache::TEvResult reply(
+                root.MetadataCollections.front(), { written.front().PageCollection }, 0);
+            loader.Save(reply);
+        }
+        {
+            auto fetch = loader.Run({});
+            UNIT_ASSERT_VALUES_EQUAL(fetch.MetadataCollections.size(), written.size() - 2);
+            auto request = loader.MakeRequest(
+                NTabletFlatExecutor::NBlockIO::EPriority::Fast, std::move(fetch));
+            const auto& batch = *CheckedCast<const NSharedCache::TEvRequest*>(request.Get());
+            UNIT_ASSERT_VALUES_EQUAL(batch.MetadataCollections.size(), written.size() - 2);
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> shared;
+            for (size_t slot = 1; slot < written.size(); ++slot) {
+                if (slot != prebuiltSlot) {
+                    checkDescriptor(*batch.MetadataCollections[shared.size()], slot);
+                    shared.push_back(written[slot].PageCollection);
+                }
+            }
+            NSharedCache::TEvResult reply(batch.PageCollection, std::move(shared), 0);
             loader.Save(reply);
         }
         TIntrusiveConstPtr<NPage::TExtBlobs> canonicalBlobs;
         TIntrusivePtr<NSharedCache::TSharedPageHandle> globsHandle;
         while (auto fetch = loader.Run({})) {
-            NSharedCache::TEvResult reply(fetch.PageCollection, NKikimrProto::OK, 0);
-            if (fetch.MetaOnly) {
+            if (!fetch.MetadataCollections.empty()) {
                 UNIT_ASSERT(!canonicalBlobs);
+                UNIT_ASSERT_VALUES_EQUAL(fetch.MetadataCollections.size(), 1);
                 UNIT_ASSERT(globsHandle);
                 UNIT_ASSERT_VALUES_EQUAL(globsHandle->UseCount(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(globsHandle->PinCount(), 0);
                 const auto* candidate =
-                    dynamic_cast<const NPage::TExtBlobs*>(fetch.PageCollection.Get());
+                    dynamic_cast<const NPage::TExtBlobs*>(fetch.MetadataCollections.front().Get());
                 UNIT_ASSERT(candidate);
                 canonicalBlobs =
                     MakeIntrusiveConst<NPage::TExtBlobs>(candidate->Raw, candidate->Label());
-                reply.SharedCollection = canonicalBlobs;
-            } else {
-                const auto& bodies = pages.at(fetch.PageCollection->Label());
-                for (const auto& location : fetch.Pages) {
-                    const auto& body = bodies.at(location.Offset);
-                    auto page = NSharedCache::TSharedPageRef::MakePrivate(body);
-                    if (location.Type == NPage::EPage::Globs) {
-                        UNIT_ASSERT(!globsHandle);
-                        globsHandle = page.GetHandle();
-                        // Drop the wrapper's initial use to isolate reply and loader ownership
-                        globsHandle->UnUse();
-                    }
-                    reply.Pages.emplace_back(location.Offset, location.Size, std::move(page));
+                NSharedCache::TEvResult reply(
+                    fetch.MetadataCollections.front(), { canonicalBlobs }, 0);
+                loader.Save(reply);
+                UNIT_ASSERT_VALUES_EQUAL(globsHandle->UseCount(), 0);
+                continue;
+            }
+            NSharedCache::TEvResult reply(fetch.PageCollection, NKikimrProto::OK, 0);
+            const auto& bodies = pages.at(fetch.PageCollection->Label());
+            for (const auto& location : fetch.Pages) {
+                const auto& body = bodies.at(location.Offset);
+                auto page = NSharedCache::TSharedPageRef::MakePrivate(body);
+                if (location.Type == NPage::EPage::Globs) {
+                    UNIT_ASSERT(!globsHandle);
+                    globsHandle = page.GetHandle();
+                    // Drop the wrapper's initial use to isolate reply and loader ownership
+                    globsHandle->UnUse();
                 }
+                reply.Pages.emplace_back(location.Offset, location.Size, std::move(page));
             }
             loader.Save(reply);
-            if (fetch.MetaOnly) {
-                UNIT_ASSERT_VALUES_EQUAL(globsHandle->UseCount(), 0);
-            }
         }
         for (ui32 slot : xrange(written.size())) {
             UNIT_ASSERT(loaderEnv->GetCollection(slot) == written[slot].PageCollection);

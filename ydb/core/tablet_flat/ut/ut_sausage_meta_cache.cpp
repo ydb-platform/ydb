@@ -68,16 +68,16 @@ Y_UNIT_TEST_SUITE(TSharedPageCollectionMetadata) {
         NTable::TLoader loader(std::move(environment), std::move(parts));
         auto fetch = loader.Run({});
         UNIT_ASSERT(fetch);
-        UNIT_ASSERT(fetch.MetaOnly);
+        UNIT_ASSERT_VALUES_EQUAL(fetch.MetadataCollections.size(), 1);
         UNIT_ASSERT(fetch.Pages.empty());
-        const auto* packet = CheckedCast<const TPageCollection*>(fetch.PageCollection.Get());
+        const auto* packet =
+            CheckedCast<const TPageCollection*>(fetch.MetadataCollections.front().Get());
         UNIT_ASSERT(packet != canonical.Get());
         {
-            NSharedCache::TEvResult reply(fetch.PageCollection, NKikimrProto::OK, 0);
-            reply.SharedCollection = canonical;
+            NSharedCache::TEvResult reply(fetch.MetadataCollections.front(), { canonical }, 0);
             loader.Save(reply);
         }
-        fetch.PageCollection.Reset();
+        fetch.MetadataCollections.clear();
         UNIT_ASSERT(duplicate.IsPrivate());
     }
 

@@ -760,31 +760,36 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         }
     }
 
-    void HandleMetadataRequest(NSharedCache::TEvRequest::TPtr& ev) {
-        auto* msg = ev->Get();
-        const auto& pageCollection = *msg->PageCollection;
-        const TLogoBlobID pageCollectionId = pageCollection.Label();
-        Y_ENSURE(msg->Pages.empty());
-        Y_ENSURE(HasKnownDescriptor(pageCollection));
+    TIntrusiveConstPtr<NPageCollection::IPageCollection> LookupSharedMetadata(
+        const TIntrusiveConstPtr<NPageCollection::IPageCollection>& candidate,
+        const TActorId& owner)
+    {
+        Y_ENSURE(candidate && HasKnownDescriptor(*candidate));
+        const TLogoBlobID pageCollectionId = candidate->Label();
         const auto* entry = Collections.FindPtr(pageCollectionId);
         const auto* registered = entry ? entry->PageCollection.Get() : nullptr;
-        const bool sameDescriptor = registered && CanReuseDescriptor(*registered, pageCollection);
-        auto sharedCollection = msg->PageCollection;
-        if (sameDescriptor || !registered) {
-            // Publish the first candidate before replying, and retain it through the sender's ownership
-            const auto& collection =
-                AttachCollection(pageCollectionId, msg->PageCollection, ev->Sender);
-            sharedCollection = collection.PageCollection;
+        if (registered && !CanReuseDescriptor(*registered, *candidate)) {
+            return candidate;
         }
-        auto result =
-            MakeHolder<TEvResult>(std::move(msg->PageCollection), NKikimrProto::OK, msg->Cookie);
-        result->SharedCollection = std::move(sharedCollection);
+        return AttachCollection(pageCollectionId, candidate, owner).PageCollection;
+    }
+
+    void HandleMetadataRequest(NSharedCache::TEvRequest::TPtr& ev) {
+        auto* msg = ev->Get();
+        Y_ENSURE(msg->Pages.empty());
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> sharedCollections;
+        sharedCollections.reserve(msg->MetadataCollections.size());
+        for (const auto& candidate : msg->MetadataCollections) {
+            sharedCollections.push_back(LookupSharedMetadata(candidate, ev->Sender));
+        }
+        auto result = MakeHolder<TEvResult>(
+            std::move(msg->PageCollection), std::move(sharedCollections), msg->Cookie);
         Send(ev->Sender, result.Release(), 0, ev->Cookie);
     }
 
     void Handle(NSharedCache::TEvRequest::TPtr &ev, const TActorContext& ctx) {
         NSharedCache::TEvRequest *msg = ev->Get();
-        if (msg->MetaOnly) {
+        if (!msg->MetadataCollections.empty()) {
             HandleMetadataRequest(ev);
             return;
         }

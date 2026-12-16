@@ -842,6 +842,23 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         RunCli(ExportArgs(options, /* database */ "", IsNfs));
     }
 
+    Y_UNIT_TEST_TWIN_F(ApplyAnchoredExcludeWithRelativeRootPath, HasTrailingSlash, TExportFixture) {
+        Service<TSchemeImpl>()
+            .ExpectListDirectory("backup")
+            .ExpectChild("backup", "table", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild("backup", "nested", Ydb::Scheme::Entry::DIRECTORY)
+            .ExpectListDirectory("backup/nested")
+            .ExpectChild("backup/nested", "table", Ydb::Scheme::Entry::TABLE);
+
+        const TString root = HasTrailingSlash ? "backup/" : "backup";
+        Service<TExportImpl>()
+            .ExpectCommonSourcePrefix(root)
+            .ExpectCommonDstPrefix("/dst")
+            .ExpectItem("backup/nested/table", /* dstPrefix */ "");
+
+        RunCli(ExportArgs({"--root-path", root, "--exclude", "^table$"}, /* database */ "", /* nfs */ true));
+    }
+
     Y_UNIT_TEST_F(ExcludeTableAtExportRootWithEmptyRelativePath, TExportFixture) {
         const TString root = GetDatabase() + "/table";
         Service<TSchemeImpl>().ExpectListDirectory(root, Ydb::Scheme::Entry::TABLE);

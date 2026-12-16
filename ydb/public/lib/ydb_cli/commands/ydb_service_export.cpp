@@ -454,7 +454,8 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     // So if we use it, then we can suppose that YDB already supports expanding of items.
     const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
-    if (expandItems && settings.Item_.empty()) {
+    const bool useDefaultSource = expandItems && settings.Item_.empty();
+    if (useDefaultSource) {
         constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
         const TString rootPath = relativeDatabase ? TString(".") : config.Database;
         settings.AppendItem(typename TSettings::TItem{.Src = CommonSourcePath ? CommonSourcePath : rootPath, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
@@ -474,7 +475,14 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
         TString relativeRoot;
         if (!relativeDatabase) {
             relativeRoot = CommonSourcePath ? CommonSourcePath : config.Database;
-            NConsoleClient::AdjustPath(relativeRoot, config);
+            if (useDefaultSource && !relativeRoot.StartsWith('/')) {
+                // Expansion keeps the implicit source relative and strips its trailing slash.
+                if (relativeRoot.EndsWith('/')) {
+                    relativeRoot.pop_back();
+                }
+            } else {
+                NConsoleClient::AdjustPath(relativeRoot, config);
+            }
         }
         ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns,
             FilterAllSupportedSchemeObjects, relativeRoot);

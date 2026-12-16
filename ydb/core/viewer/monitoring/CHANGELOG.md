@@ -1,5 +1,12 @@
 # Changelog
 
+## [22.3.0-hotfix.2](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.3.0-hotfix.1...v22.3.0-hotfix.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **bridge:** restore pile healthcheck for viewer-only users ([#4747](https://github.com/ydb-platform/ydb-embedded-ui/issues/4747)) ([f067bfc](https://github.com/ydb-platform/ydb-embedded-ui/commit/f067bfc0fe767b8cec03d034e7371263c4daae6b))
+
 ## [22.3.0-hotfix.1](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.3.0...v22.3.0-hotfix.1) (2026-12-16)
 
 

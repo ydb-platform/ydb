@@ -487,7 +487,7 @@ IF (NOT EXPORT_CMAKE)
         monitoring/static/js/async/59703.73354731.js monitoring/static/js/async/59703.73354731.js
         monitoring/static/js/async/59752.e2b32059.js monitoring/static/js/async/59752.e2b32059.js
         monitoring/static/js/async/5989.b322ecd3.js monitoring/static/js/async/5989.b322ecd3.js
-        monitoring/static/js/async/59912.23391a80.js monitoring/static/js/async/59912.23391a80.js
+        monitoring/static/js/async/59912.5f45a2b0.js monitoring/static/js/async/59912.5f45a2b0.js
         monitoring/static/js/async/60103.fc41375a.js monitoring/static/js/async/60103.fc41375a.js
         monitoring/static/js/async/60362.8462872f.js monitoring/static/js/async/60362.8462872f.js
         monitoring/static/js/async/60448.c6666ead.js monitoring/static/js/async/60448.c6666ead.js
@@ -781,7 +781,7 @@ IF (NOT EXPORT_CMAKE)
         monitoring/static/js/async/99036.a9dffe91.js monitoring/static/js/async/99036.a9dffe91.js
         monitoring/static/js/async/99204.9f838adb.js monitoring/static/js/async/99204.9f838adb.js
         monitoring/static/js/async/99584.30e1ba68.js monitoring/static/js/async/99584.30e1ba68.js
-        monitoring/static/js/index.2a34d8b4.js monitoring/static/js/index.2a34d8b4.js
+        monitoring/static/js/index.c6fc76fb.js monitoring/static/js/index.c6fc76fb.js
         monitoring/static/js/lib-axios.9ac32478.js monitoring/static/js/lib-axios.9ac32478.js
         monitoring/static/js/lib-react.4a71e642.js monitoring/static/js/lib-react.4a71e642.js
         monitoring/static/js/lib-react.4a71e642.js.LICENSE.txt monitoring/static/js/lib-react.4a71e642.js.LICENSE.txt

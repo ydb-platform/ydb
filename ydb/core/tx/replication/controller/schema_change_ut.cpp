@@ -897,12 +897,11 @@ struct TIndexBuildTestEnv: public TTestEnv {
     }
 };
 
-TWorkerId RegisterSecondWorkerAndCompleteSet(TTestEnv& env, ui64 controllerId, const TWorkerId& first) {
+TWorkerId RegisterSecondWorker(TTestEnv& env, ui64 controllerId, const TWorkerId& first) {
     const TWorkerId second(first.ReplicationId(), first.TargetId(), first.WorkerId() + 1);
     auto run = MakeHolder<TEvService::TEvRunWorker>();
     second.Serialize(*run->Record.MutableWorker());
     env.SendAsync(controllerId, run.Release());
-    env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
     AttachWorkers(env, controllerId, {first, second});
     return second;
 }
@@ -1061,7 +1060,6 @@ std::pair<TWorkerId, TWorkerId> AttachWorkersOfTwoTargets(TTestEnv& env, const T
     UNIT_ASSERT_VALUES_UNEQUAL(first.TargetId(), second.TargetId());
 
     AttachWorkers(env, info.ControllerId, {first, second});
-    env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
     DescribeReplication(env, info);
     return {first, second};
 }
@@ -3654,6 +3652,31 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         return column.HasOptional() && column.GetOptional().GetBool();
     }
 
+    class TCompleteWorkerSetHold {
+    public:
+        explicit TCompleteWorkerSetHold(TTestActorRuntime& runtime)
+            : Runtime(runtime)
+            , Observer(runtime.AddObserver([this](IEventHandle::TPtr& ev) {
+                if (Blocking && ev->GetTypeRewrite() == TEvPrivate::TEvCompleteWorkerSet::EventType) {
+                    Blocking = false;
+                    Pending = std::move(ev);
+                }
+            }))
+        {
+        }
+
+        void Release() {
+            UNIT_ASSERT(Pending);
+            Runtime.Send(Pending.Release());
+        }
+
+    private:
+        TTestActorRuntime& Runtime;
+        bool Blocking = true;
+        TAutoPtr<IEventHandle> Pending;
+        TTestActorRuntime::TEventObserverHolder Observer;
+    };
+
     TWorkerId RejectWorkerRunDuringPause(TTestEnv& env, const TReplicationTestInfo& info) {
         auto& runtime = env.GetRuntime();
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
@@ -3676,12 +3699,13 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
     Y_UNIT_TEST(ShouldNotCompleteWorkerSetWhenRunWorkerIsRejected) {
         // given
         TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        TCompleteWorkerSetHold completion(env.GetRuntime());
         const auto info = StartReplication(env, 1, "root@builtin", true);
         const auto worker = RejectWorkerRunDuringPause(env, info);
         UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker));
 
         // when
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+        completion.Release();
 
         // then
         DescribeReplication(env, info);
@@ -3693,9 +3717,10 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         // given
         TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
+        TCompleteWorkerSetHold completion(runtime);
         const auto info = StartReplication(env, 1, "root@builtin", true);
         const auto worker = RejectWorkerRunDuringPause(env, info);
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+        completion.Release();
         DescribeReplication(env, info);
         UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker));
 
@@ -3709,6 +3734,49 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         UNIT_ASSERT_C(WaitFor([&] {
             return ReadPersistedWorkerSetComplete(env, info.ControllerId, worker);
         }), "Worker set was not completed after the worker was registered again");
+    }
+
+    Y_UNIT_TEST(ShouldNotCompleteWorkerSetWhenReplacedRegistarCompletes) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TCompleteWorkerSetHold oldCompletion(runtime);
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto worker = RejectWorkerRunDuringPause(env, info);
+        bool holdDescribe = true;
+        TAutoPtr<IEventHandle> replacementDescribe;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (!holdDescribe || ev->GetTypeRewrite() != TEvYdbProxy::EvDescribeTopicResponse) {
+                return;
+            }
+            auto* recipient = runtime.FindActor(ev->GetRecipientRewrite());
+            if (recipient && recipient->GetActivityType()
+                == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TABLE_WORKER_REGISTAR)
+            {
+                holdDescribe = false;
+                replacementDescribe = std::move(ev);
+            }
+        });
+        RequestStandBy(env, info, 705);
+        runtime.WaitFor("replacement registrar topic description",
+            [&] { return bool(replacementDescribe); }, TDuration::Seconds(30));
+
+        // when
+        oldCompletion.Release();
+
+        // then
+        DescribeReplication(env, info);
+        UNIT_ASSERT_C(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker),
+            "A completion from the replaced registrar marked the worker set complete");
+        UNIT_ASSERT(!ReadWorkerHeartbeatStep(env, info.ControllerId, worker).has_value());
+        runtime.Send(replacementDescribe.Release());
+        const auto registered = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(registered);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(registered->Get()->Record.GetWorker()), worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, worker);
+        }), "The replacement registrar did not complete the worker set");
+        UNIT_ASSERT(ReadWorkerHeartbeatStep(env, info.ControllerId, worker).has_value());
     }
 
     Y_UNIT_TEST(ShouldCompleteWorkerSetWhenDeferredPauseRecoversReplicationAfterRejectedCompletion) {
@@ -4307,7 +4375,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto first = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, controllerId, first);
+        const auto second = RegisterSecondWorker(env, controllerId, first);
 
         env.SendAsync(controllerId, MakeSchemaChangeReport(first, MakeSchemaChange()));
         env.SendAsync(controllerId, new TEvService::TEvWorkerStatus(second,
@@ -4335,7 +4403,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto first = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, controllerId, first);
+        const auto second = RegisterSecondWorker(env, controllerId, first);
 
         const auto schema = MakeSchemaChange();
 
@@ -4408,8 +4476,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto failedWorker = TWorkerId::Parse(secondRun->Get()->Record.GetWorker());
         UNIT_ASSERT_VALUES_UNEQUAL(barrierWorker.TargetId(), failedWorker.TargetId());
 
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         AttachWorkers(env, controllerId, {barrierWorker, failedWorker});
 
         const auto schema = MakeSchemaChange();
@@ -4482,8 +4548,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto failedWorker = TWorkerId::Parse(secondRun->Get()->Record.GetWorker());
         UNIT_ASSERT_VALUES_UNEQUAL(barrierWorker.TargetId(), failedWorker.TargetId());
 
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         AttachWorkers(env, controllerId, {barrierWorker, failedWorker});
 
         const auto schema = MakeSchemaChange();
@@ -5110,7 +5174,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(base.ReplicationId(), base.TargetId()));
         DescribeReplication(env, info);
 
         const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
@@ -5175,7 +5238,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        const auto other = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        const auto other = RegisterSecondWorker(env, info.ControllerId, base);
         auto schema = MakeSchemaChange(100, 10, 2, !emptyIndexes);
         schema.MutableIndexes();
         if (!emptyIndexes) {
@@ -5249,7 +5312,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(base.ReplicationId(), base.TargetId()));
         DescribeReplication(env, info);
 
         const auto pipeService = MakePipePerNodeCacheID(false);
@@ -5303,7 +5365,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
 
         AttachWorkers(env, info.ControllerId, {worker});
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
         DescribeReplication(env, info);
 
         const auto pipeService = MakePipePerNodeCacheID(false);
@@ -5354,8 +5415,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
 
             AttachWorkers(env, info.ControllerId, {worker});
-            env.SendAsync(info.ControllerId,
-                new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
             DescribeReplication(env, info);
 
             auto schema = MakeSchemaChange();
@@ -5421,7 +5480,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", false, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        const auto other = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        const auto other = RegisterSecondWorker(env, info.ControllerId, base);
 
         auto schema = MakeSchemaChange();
         schema.MutableIndexes();
@@ -5479,7 +5538,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        const auto other = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        const auto other = RegisterSecondWorker(env, info.ControllerId, base);
         auto schema = MakeSchemaChange(100, 10, 2, false);
         schema.MutableIndexes();
 
@@ -5585,9 +5644,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             .GetCommand().GetLocalTableWriter().GetPathId()) == replica;
         const auto worker = firstWritesReplica ? first : second;
         AttachWorkers(env, controllerId, {first, second});
-        for (const auto& target : {first, second}) {
-            env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(target.ReplicationId(), target.TargetId()));
-        }
         DescribeReplication(env, info);
 
         const auto assigned = env.Send<TEvService::TEvTxIdResult>(controllerId,
@@ -5649,7 +5705,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, controllerId, {worker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
         DescribeReplication(env, info);
 
         const auto earlier = env.Send<TEvService::TEvTxIdResult>(controllerId,
@@ -5712,8 +5767,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto siblingWorker = firstWritesReplica1 ? second : first;
 
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
 
         // Allocate the later source interval first, making its write ID
@@ -5845,7 +5898,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, controllerId, {parent});
-        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+        const auto sibling = RegisterSecondWorker(env, controllerId, parent);
         const auto children = MakeChildren(parent);
         InstallRunWorkerBlocker(env, controllerId, {children[0], children[1]});
         SendDataEnd(env, controllerId, parent, children);
@@ -5926,7 +5979,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, controllerId, {parent});
-        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+        const auto sibling = RegisterSecondWorker(env, controllerId, parent);
         env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, MakeSchemaChange()));
         DescribeReplication(env, info);
 
@@ -5950,7 +6003,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, controllerId, {parent});
-        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+        const auto sibling = RegisterSecondWorker(env, controllerId, parent);
         const auto schema = MakeSchemaChange();
         env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, schema));
         DescribeReplication(env, info);
@@ -5998,7 +6051,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto controllerId = info.ControllerId;
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+        const auto sibling = RegisterSecondWorker(env, controllerId, parent);
         const auto schema = MakeSchemaChange();
         env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, schema));
         UNIT_ASSERT(HasSchemaBarrierWorker(env, controllerId, parent));
@@ -6128,8 +6181,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_UNEQUAL(barrierWorker.TargetId(), siblingWorker.TargetId());
 
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
 
         const auto schema = MakeSchemaChange();
@@ -6233,7 +6284,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             ->Get()->Record.GetWorker());
         UNIT_ASSERT_VALUES_UNEQUAL(first.TargetId(), other.TargetId());
 
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, controllerId, first);
+        const auto second = RegisterSecondWorker(env, controllerId, first);
 
         AttachWorkers(env, controllerId, {first, second, other});
         DescribeReplication(env, info);
@@ -6320,8 +6371,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             ->Get()->Record.GetWorker());
 
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
 
         const auto assigned = env.Send<TEvService::TEvTxIdResult>(controllerId,
@@ -6403,8 +6452,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_UNEQUAL(barrierWorker.TargetId(), siblingWorker.TargetId());
 
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
 
         const auto assigned = env.Send<TEvService::TEvTxIdResult>(controllerId,
@@ -6522,7 +6569,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto first = TWorkerId::Parse(firstRun->Get()->Record.GetWorker());
         // Register a second root partition through the controller's normal
         // durable worker-registration transaction before either report.
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, controllerId, first);
+        const auto second = RegisterSecondWorker(env, controllerId, first);
 
         const auto schema = MakeSchemaChange();
 

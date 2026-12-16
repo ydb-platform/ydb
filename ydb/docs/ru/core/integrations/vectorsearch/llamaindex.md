@@ -46,46 +46,11 @@ results = retriever.retrieve("What search modes does YDB support?")
 | `index_config_clusters` | `128` | Число кластеров k-means на первом уровне и внутри каждого родительского кластера на следующих уровнях. |
 | `index_tree_search_top_size` | `None` | Число ближайших кластеров, просматриваемых на каждом уровне. При `None` действует значение по умолчанию на сервере. Увеличение значения может повысить полноту поиска и увеличивает объём читаемых данных. |
 
-Первый запрос, которому нужен векторный индекс, создаёт его при отсутствии и ждёт готовности. Параметры построения применяются к новым или перестраиваемым индексам. Чтобы [перестроить индекс](../../dev/vector-indexes.md#rebuild) с новыми настройками, вызовите `store.rebuild_vector_index()`.
-
-### Полнотекстовый поиск BM25 {#fulltext-search}
-
-Установите `fulltext_index_enabled=True` в `YDBVectorStore` и выберите режим `text_search` (также доступен как `sparse`). Интеграция ищет термины из текста запроса и ранжирует фрагменты по BM25. Число результатов ограничивает параметр `sparse_top_k`. По умолчанию он равен `similarity_top_k`.
-
-```python
-retriever = index.as_retriever(vector_store_query_mode="text_search", similarity_top_k=5)
-results = retriever.retrieve("vector search")
-```
-
-По умолчанию `fulltext_index_enabled` равен `False`. Имя [полнотекстового индекса с ранжированием](../../dev/fulltext-indexes.md) задаёт параметр `fulltext_index_name`. Его значение по умолчанию `llamaindex_fulltext_index`. При первом полнотекстовом запросе интеграция создаёт индекс на текстовой колонке, если его ещё нет, и ждёт готовности.
-
-### Гибридный поиск {#hybrid-search}
-
-Установите `index_enabled=True`, `fulltext_index_enabled=True` и `hybrid_search_enabled=True` в `YDBVectorStore`. По умолчанию последний параметр равен `False`. В режиме `hybrid` поиск по тексту и эмбеддингам выполняется в одном запросе. {{ ydb-short-name }} объединяет ранжирование с помощью [`HybridRank`](../../dev/hybrid-search.md).
-
-```python
-retriever = index.as_retriever(
-    vector_store_query_mode="hybrid",
-    similarity_top_k=20,
-    sparse_top_k=20,
-    hybrid_top_k=5,
-    alpha=0.5,
-)
-results = retriever.retrieve("What search modes does YDB support?")
-```
-
-| Параметр поиска | Описание |
-| --- | --- |
-| `similarity_top_k` | Число кандидатов из векторного поиска. |
-| `sparse_top_k` | Число кандидатов из полнотекстового поиска. По умолчанию равен `similarity_top_k`. |
-| `hybrid_top_k` | Максимальное число результатов после объединения. По умолчанию равен `similarity_top_k`. |
-| `alpha` | Вес векторного ранжирования от `0` до `1`. Вес полнотекстового ранжирования равен `1 - alpha`. Значение по умолчанию `0.5`. |
-
-При первом гибридном запросе интеграция создаёт недостающие индексы и ждёт готовности. {{ ydb-short-name }} возвращает фрагменты в порядке объединённого ранжирования. Числовая оценка для объединённого результата не возвращается.
+Первый запрос, которому нужен векторный индекс, создаёт его при отсутствии и ждёт готовности. Параметры построения применяются к новым индексам.
 
 ### Фильтры по метаданным {#metadata-filters}
 
-Передайте объект LlamaIndex `MetadataFilters` параметром `filters` метода `index.as_retriever()`. Фильтры доступны во всех режимах поиска. Например, чтобы искать только среди фрагментов с `source="guide"` в метаданных, используйте фильтр на равенство.
+Передайте объект LlamaIndex `MetadataFilters` параметром `filters` метода `index.as_retriever()`. Фильтры доступны для векторного поиска. Например, чтобы искать только среди фрагментов с `source="guide"` в метаданных, используйте фильтр на равенство.
 
 ```python
 from llama_index.core.vector_stores.types import MetadataFilter, MetadataFilters
@@ -105,13 +70,6 @@ fragment_id = results[0].node.node_id
 retriever = VectorIndexRetriever(index=index, node_ids=[fragment_id], similarity_top_k=5)
 results = retriever.retrieve("vector search")
 ```
-
-| Параметр `YDBVectorStore` | По умолчанию | Описание |
-| --- | --- | --- |
-| `indexed_metadata_keys` | `None` | Пары ключей метаданных и типов значений фильтра (`Utf8`, `Int64` или `Double`), например `{"source": "Utf8"}`. Позволяет использовать индекс для подходящих условий по этим ключам. |
-| `metadata_index_name` | `llamaindex_metadata_index` | Имя общего [JSON-индекса](../../dev/json-indexes.md) на колонке метаданных. Первый фильтр по настроенному ключу создаёт или использует этот индекс. |
-
-Гибридный поиск применяет фильтры по метаданным и идентификаторам после объединения кандидатов. Поэтому результатов может быть меньше, чем `hybrid_top_k`. Для избирательных фильтров увеличьте число кандидатов из обоих видов поиска.
 
 ## Пример на локальной {{ ydb-short-name }} {#usage}
 

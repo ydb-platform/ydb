@@ -537,6 +537,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT(scheme.columns(1).has_default_from_expression());
         UNIT_ASSERT(scheme.columns(2).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED);
         UNIT_ASSERT(scheme.columns(3).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+        scheme.mutable_columns(3)->mutable_generated_from_expression()->clear_mode();
+        constexpr auto invalidMode = static_cast<Ydb::Table::GeneratedExpression::Mode>(-1);
 
         NKikimrSchemeOp::TTableDescription table;
         auto status = Ydb::StatusIds::SUCCESS;
@@ -599,7 +601,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             }
 
             auto invalid = scheme;
-            invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(Ydb::Table::GeneratedExpression::MODE_UNSPECIFIED);
+            invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(invalidMode);
             UNIT_ASSERT(!FillTableDescription(create, invalid, TTableProfiles{}, status, error, false, &expressions));
             UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
             UNIT_ASSERT_STRING_CONTAINS(error, "Invalid generated column mode for column: s");
@@ -607,7 +609,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
 
         actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
         auto invalid = scheme;
-        invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(Ydb::Table::GeneratedExpression::MODE_UNSPECIFIED);
+        invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(invalidMode);
         rejected.Clear();
         UNIT_ASSERT(!FillColumnsForExpressionValidation(rejected, invalid.columns(), status, error));
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);

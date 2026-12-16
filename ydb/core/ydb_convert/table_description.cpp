@@ -713,7 +713,8 @@ static bool FillColumnDefault(const Ydb::Table::ColumnMeta& column, NKikimrSchem
         case Ydb::Table::ColumnMeta::kGeneratedFromExpression: {
             const auto& generated = column.generated_from_expression();
             using TGenerated = Ydb::Table::GeneratedExpression;
-            if (generated.mode() != TGenerated::MODE_STORED && generated.mode() != TGenerated::MODE_VIRTUAL) {
+            const auto mode = generated.mode();
+            if (mode != TGenerated::MODE_UNSPECIFIED && mode != TGenerated::MODE_STORED && mode != TGenerated::MODE_VIRTUAL) {
                 status = Ydb::StatusIds::BAD_REQUEST;
                 error = "Invalid generated column mode for column: " + column.name();
                 return false;
@@ -721,7 +722,7 @@ static bool FillColumnDefault(const Ydb::Table::ColumnMeta& column, NKikimrSchem
             auto& expression = *out.MutableDefaultFromExpression();
             expression.SetExprText(generated.expression());
             expression.SetWritable(false);
-            expression.SetStored(generated.mode() == TGenerated::MODE_STORED);
+            expression.SetStored(mode == TGenerated::MODE_STORED);
             break;
         }
         default:

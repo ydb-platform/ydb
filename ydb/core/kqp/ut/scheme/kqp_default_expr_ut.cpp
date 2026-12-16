@@ -5483,12 +5483,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto observer = ObserveTableProposals(runtime, "RpcVirtual", proposals);
 
         auto add = MakeRpcAlterTable("RpcVirtual");
-        SetRpcGenerated(*add.add_add_columns(), "g", "v + 1ul");
+        auto& generated = *add.add_add_columns();
+        SetRpcUint64Column(generated, "g");
+        generated.mutable_generated_from_expression()->set_expression("v + 1ul");
         const auto rpc = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(add), proposals);
         UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::SUCCESS, rpc.Operation.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ArbitraryDefaultsSize(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GeneratedSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(rpc.Input.GetGenerated(0).GetName(), "g");
+        UNIT_ASSERT(!rpc.Input.GetGenerated(0).GetDefaultFromExpression().GetStored());
         UNIT_ASSERT_VALUES_EQUAL(rpc.Input.ContextColumnsSize(), 2u);
         UNIT_ASSERT(FindSchemeColumn(rpc.Input.GetContextColumns(), "k").GetNotNull());
         UNIT_ASSERT(!FindSchemeColumn(rpc.Input.GetContextColumns(), "v").GetNotNull());
@@ -5663,7 +5666,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         SetRpcUint64Column(*create.add_columns(), "v");
         create.mutable_columns(1)->mutable_default_from_expression()->set_expression(DefaultExpr);
         SetRpcGenerated(*create.add_columns(), "s", "v + 1ul", Ydb::Table::GeneratedExpression::MODE_STORED);
-        SetRpcGenerated(*create.add_columns(), "g", "v + 2ul");
+        auto& generated = *create.add_columns();
+        SetRpcUint64Column(generated, "g");
+        generated.mutable_generated_from_expression()->set_expression("v + 2ul");
         const auto rpc = RunTableRpcWithValidation<TCreateTableRpc>(runtime, std::move(create), proposals);
         UNIT_ASSERT_VALUES_EQUAL_C(rpc.Operation.status(), Ydb::StatusIds::SUCCESS, rpc.Operation.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);

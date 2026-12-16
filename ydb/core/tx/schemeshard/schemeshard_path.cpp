@@ -1,5 +1,6 @@
 #include "schemeshard_path.h"
 
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_system_names.h"
 #include "schemeshard_impl.h"
 
@@ -9,6 +10,7 @@
 
 #include <ydb/library/actors/core/log.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -457,13 +459,13 @@ const TPath::TChecker& TPath::TChecker::CanCreateCdcStream(const TCdcStreamAcces
     }
 
     using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
-    const bool importing = config.GetImportState() == TConfig::WAITING_IMPORT || config.GetImportState() == TConfig::IMPORTING;
+    const bool importing = EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING);
     if (config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY || importing) {
         return Fail(EStatus::StatusPreconditionFailed, "Changefeed requires a read-only replica outside import");
     }
 
     const auto level = config.GetConsistencyLevel();
-    if (level != TConfig::CONSISTENCY_LEVEL_ROW && level != TConfig::CONSISTENCY_LEVEL_GLOBAL) {
+    if (!EqualToOneOf(level, TConfig::CONSISTENCY_LEVEL_ROW, TConfig::CONSISTENCY_LEVEL_GLOBAL)) {
         return Fail(EStatus::StatusPreconditionFailed, "Unknown replica consistency level");
     }
 

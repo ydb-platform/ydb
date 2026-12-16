@@ -8,8 +8,6 @@
 
 #include <util/generic/maybe.h>
 
-#include <optional>
-
 namespace NACLib {
 
 class TUserToken;
@@ -19,12 +17,7 @@ class TUserToken;
 namespace NKikimr::NSchemeShard {
 
 class TSchemeShard;
-
-struct TCdcStreamAccess {
-    bool Internal = false;
-    bool Disabled = false;
-    std::optional<TPathId> ExpectedOwner;
-};
+struct TCdcStreamAccess;
 
 class TPath {
     TSchemeShard* SS;

@@ -1167,30 +1167,34 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT_VALUES_EQUAL(logging.Redact(text), "credential-A credential-A-longer-B [REDACTED]");
     }
 
-    Y_UNIT_TEST(ConcurrentReloadsKeepTheNewToken) {
+    Y_UNIT_TEST(ConcurrentReloadPassesStalledReadAndKeepsTheNewToken) {
         std::atomic<unsigned> reads = 0;
         std::promise<void> firstReadStarted;
         auto firstRead = firstReadStarted.get_future();
-        std::promise<void> secondReloadFinished;
-        auto secondReload = secondReloadFinished.get_future();
+        std::promise<void> releaseFirstRead;
+        auto release = releaseFirstRead.get_future();
         TTokenSource source(TString("unused"), TString("initial"), [&](const auto&) -> TMaybe<TString> {
             if (reads.fetch_add(1) == 0) {
                 firstReadStarted.set_value();
-                // With serialized reloads the second read waits for this read to finish.
-                secondReload.wait_for(std::chrono::seconds(1));
+                release.wait();
                 return TString("before-rotation");
             }
             return TString("after-rotation");
         });
+
         std::thread first([&] { source.Reload(); });
         firstRead.wait();
-        std::thread second([&] {
-            source.Reload();
-            secondReloadFinished.set_value();
-        });
+        auto second = std::async(std::launch::async, [&] { source.Reload(); });
+        const bool completedWhileFirstWasHeld =
+            second.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        const auto tokenBeforeRelease = source.Token();
+        releaseFirstRead.set_value();
         first.join();
-        second.join();
-        UNIT_ASSERT_VALUES_EQUAL(source.GetAuthInfo(), "after-rotation");
+        second.get();
+
+        UNIT_ASSERT(completedWhileFirstWasHeld);
+        UNIT_ASSERT_VALUES_EQUAL(tokenBeforeRelease, "after-rotation");
+        UNIT_ASSERT_VALUES_EQUAL(source.Token(), "after-rotation");
     }
 
     Y_UNIT_TEST(TokenFileIsReReadBeforeUpdateAndAfterUnauthorized) {

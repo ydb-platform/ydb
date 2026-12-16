@@ -352,7 +352,7 @@ TFuture<void> TWritingValueConsumer::Flush()
         BIND([writer = Writer_, rowBuffer = RowBuffer_, rows = std::move(Rows_)] {
             while (true) {
                 auto readyEvent = writer->GetReadyEvent();
-                if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+                if (readyEvent.IsSetOK()) {
                     break;
                 }
                 WaitFor(readyEvent)
@@ -385,7 +385,7 @@ void TWritingValueConsumer::Write(IUnversionedColumnarRowBatchPtr batch)
 
     while (true) {
         auto readyEvent = Writer_->GetReadyEvent();
-        if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+        if (readyEvent.IsSetOK()) {
             break;
         }
         WaitFor(readyEvent)

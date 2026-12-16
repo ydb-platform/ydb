@@ -483,5 +483,5 @@ message TFeatureFlags {
     // When disabled, a missing root is created.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
     // Follow the User executor's CPU capacity. A pool CPU guarantee disables this until the flag is toggled.
-    optional bool EnableComputeSchedulerCpuAutoscaling = 26401 [default = false];
+    optional bool EnableComputeSchedulerCpuAutoscaling = 430 [default = false];
 }

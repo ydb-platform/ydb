@@ -386,6 +386,10 @@ private:
             return TStringBuilder() << "Source identity not adopted: listing and describe disagree on the creation of "
                 << result.DisputedCreation;
         }
+        if (result.UndescribedFollowed) {
+            // Without a describe matching the listed creation step, the TxId match is cluster-local too.
+            return TStringBuilder() << "Source identity not adopted: " << result.UndescribedFollowed << " could not be described";
+        }
         THashMap<TString, const TSeenObject*> seenByPath;
         for (const auto& seen : result.Objects) {
             seenByPath[seen.SrcPath] = &seen;

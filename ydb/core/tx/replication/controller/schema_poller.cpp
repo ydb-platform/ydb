@@ -381,6 +381,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     SendRequest(TRequest{.Kind = EKind::DescribeTopic, .SrcPath = src, .DstPath = dst,
                         .ObjectIdx = Result->Objects.size() - 1, .ObjectKind = TReplication::ETargetKind::Topic,
                         .ListedStep = child.CreatedAt.PlanStep});
+                } else if (Known.contains(std::make_pair(src, topic.Identity)) && !Result->UndescribedFollowed) {
+                    Result->UndescribedFollowed = src;
                 }
                 break;
             }
@@ -847,6 +849,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         Partial = true;
         if (req.Disputed && !Result->DisputedCreation) {
             Result->DisputedCreation = req.SrcPath;
+        }
+        if (!Result->UndescribedFollowed) {
+            Result->UndescribedFollowed = req.SrcPath;
         }
     }
 

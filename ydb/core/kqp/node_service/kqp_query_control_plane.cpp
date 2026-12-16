@@ -313,7 +313,9 @@ public:
         ExternalMemory.fetch_add(externalMemory);
         ElasticMemory.fetch_add(elasticMemory);
         Allocated(externalMemory);
-        IncreaseDemand(externalMemory + elasticMemory);
+        if (Memory) {
+            Memory->IncreaseDemand(externalMemory + elasticMemory);
+        }
         Tx->Counters->RmExternalMemory->Add(externalMemory);
         return result;
     }
@@ -331,22 +333,12 @@ public:
             Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal, elasticMemory, prevElastic);
 
         DecreaseUsage(externalMemory);
-        DecreaseDemand(externalMemory + elasticMemory);
+        if (Memory) {
+            Memory->DecreaseDemand(externalMemory + elasticMemory);
+        }
         Tx->Counters->RmExternalMemory->Sub(externalMemory);
         if (executionUnits) {
             Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
-        }
-    }
-
-    void IncreaseDemand(ui64 bytes) override {
-        if (Memory) {
-            Memory->IncreaseDemand(bytes);
-        }
-    }
-
-    void DecreaseDemand(ui64 bytes) override {
-        if (Memory) {
-            Memory->DecreaseDemand(bytes);
         }
     }
 
@@ -656,7 +648,6 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         Accounting->FreeChannelMemory(limit);
         if (const ui64 memory = limit - DataMemoryLimit) {
             Query->FreeQuota(memory);
-            Query->DecreaseDemand(memory);
         }
     }
 
@@ -670,7 +661,6 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 
             // the resource manager refuses an optional request at the spilling threshold
             if (Query->AllocateQuota(memoryRequired, isOptional)) {
-                Query->IncreaseDemand(memoryRequired);
                 Accounting->AddChannelMemory(memoryRequired);
                 AvailableQuota.fetch_add(memoryRequired);
             } else {
@@ -702,7 +692,6 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         while (available > threshold) {
             if (AvailableQuota.compare_exchange_weak(available, available - static_cast<i64>(AllocationStep))) {
                 if (Accounting->TryFreeChannelMemory(AllocationStep, DataMemoryLimit)) {
-                    Query->DecreaseDemand(AllocationStep);
                     Query->FreeQuota(AllocationStep);
                     available -= static_cast<i64>(AllocationStep);
                 } else {

@@ -326,6 +326,21 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             && barrier.AreAllWorkersCompleted();
     }
 
+    bool HasCancellingIndexBuild(const std::pair<ui64, ui64>& key) const {
+        const auto replication = Self->Find(key.first);
+        const auto* table = replication ? replication->FindTarget(key.second) : nullptr;
+        for (const auto& [buildKey, build] : Self->IndexBuilds) {
+            const auto* index = table && buildKey.first == key.first ? replication->FindTarget(buildKey.second) : nullptr;
+            if (index && build.GetPhase() == NKikimrReplication::TIndexBuildState::CANCELLING
+                && replication->FindBaseTableTarget(*index) == table)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     static bool HasExpectedOffset(const TSchemaBarrier& barrier, const TWorkerId& id, ui64 offset) {
         const auto it = barrier.WorkerOffsets.find(id);
         return it != barrier.WorkerOffsets.end() && it->second == offset;
@@ -350,11 +365,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return nullptr;
         }
         auto it = Self->SchemaBarriers.find(key);
+        const bool hasCancellingIndexBuild = HasCancellingIndexBuild(key);
 
         // Keep the last completed data-plane barrier for idempotent retries;
         // replace it only when every worker has finished and a newer schema
         // record is reported.
-        if (it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema)) {
+        if (it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema) && !hasCancellingIndexBuild) {
             for (const auto& workerId : it->second.ExpectedWorkers) {
                 db.Table<Schema::SchemaBarrierWorkers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
@@ -369,6 +385,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
 
         if (it == Self->SchemaBarriers.end()) {
+            if (hasCancellingIndexBuild) {
+                YDB_LOG_NOTICE_CTX(ctx, "Defer schema report until index build cancellation completes",
+                    {"worker", id});
+                return nullptr;
+            }
+
             if (!Self->IsReadingWorker(id)) {
                 YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
                     {"worker", id});

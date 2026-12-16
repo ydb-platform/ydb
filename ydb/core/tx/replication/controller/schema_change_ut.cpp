@@ -250,7 +250,7 @@ private:
                 return tx.HasDropIndex() || tx.HasCancelIndexBuild();
             });
             if (removesIndex) {
-                Send(Notify, new TEvents::TEvWakeup(record.GetTxId()));
+                Send(new IEventHandle(Notify, ev->Sender, new TEvents::TEvWakeup(record.GetTxId())));
                 Pending.emplace(record.GetTxId(), std::move(ev));
                 return;
             }
@@ -452,6 +452,37 @@ public:
 
 private:
     const TActorId Notify;
+    bool Blocking = true;
+    TVector<TAutoPtr<IEventHandle>> Pending;
+};
+
+class TDeferredAlterResumeGate: public TDecorator {
+public:
+    static constexpr ui64 Release = 35;
+
+    explicit TDeferredAlterResumeGate(THolder<IActor> actor)
+        : TDecorator(std::move(actor))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        if (Blocking && ev->GetTypeRewrite() == TEvPrivate::TEvResumeDeferredAlter::EventType) {
+            Pending.push_back(std::move(ev));
+            return false;
+        }
+
+        if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Release) {
+            Blocking = false;
+            for (auto& pending : Pending) {
+                ctx.Send(pending.Release());
+            }
+            Pending.clear();
+            return false;
+        }
+
+        return true;
+    }
+
+private:
     bool Blocking = true;
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
@@ -7010,45 +7041,84 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_C(!state.HasError(), state.DebugString());
     }
 
-    Y_UNIT_TEST(ShouldFinishDoneWhenCancellationRemovesIndexBeforeDropIndex) {
+    NKikimrReplication::TSchemaChange MakeDropIndexSchemaChange() {
+        auto schema = MakeSchemaChange(400, 20, 3, false);
+        schema.MutableIndexes();
+        return schema;
+    }
+
+    struct TIndexCancellationInFlightEnv: public TIndexBuildTestEnv {
+        const TWorkerId Worker;
+        const TActorId Gate;
+        TEvents::TEvWakeup::TPtr Cancel;
+
+        TIndexCancellationInFlightEnv()
+            : Worker(StartIndexBuild())
+            , Gate(GetRuntime().Register(new TIndexRemovalGate(
+                GetRuntime().GetLocalServiceId(MakePipePerNodeCacheID(false)), GetSender())))
+        {
+            auto& runtime = GetRuntime();
+            runtime.RegisterService(MakePipePerNodeCacheID(false), Gate);
+            AlterReplication(MakeDoneRequest(Info, 1107));
+            StopWorker(Worker);
+            Cancel = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT_C(Cancel, "DONE did not propose the index build cancellation");
+        }
+
+        void ReportDropIndex() {
+            SendAsync(Info.ControllerId, MakeSchemaChangeReport(Base, MakeDropIndexSchemaChange()));
+        }
+
+        void WaitForDeferredDropIndex() {
+            UNIT_ASSERT_C(WaitFor([&] {
+                return ReadWorkerHeartbeatStep(*this, Info.ControllerId, Base) == 400u;
+            }), "Base table barrier did not defer the DROP INDEX report");
+        }
+    };
+
+    Y_UNIT_TEST(ShouldDeferDropIndexWhenIndexBuildIsCancelling) {
         // given
-        TIndexBuildTestEnv env;
-        auto& runtime = env.GetRuntime();
-        const auto worker = env.StartIndexBuild();
-        const auto pipeService = MakePipePerNodeCacheID(false);
-        const auto pipeCache = runtime.GetLocalServiceId(pipeService);
-        const auto gate = runtime.Register(new TIndexRemovalGate(pipeCache, env.GetSender()));
-        runtime.RegisterService(pipeService, gate);
-        env.AlterReplication(MakeDoneRequest(env.Info, 1107));
-        env.StopWorker(worker);
-        const auto cancel = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
-        UNIT_ASSERT_C(cancel, "DONE did not propose the index build cancellation");
-
+        TIndexCancellationInFlightEnv env;
         CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
-        auto dropIndex = MakeSchemaChange(400, 20, 3, false);
-        dropIndex.MutableIndexes();
-        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, dropIndex));
-        const auto drop = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
-        UNIT_ASSERT_C(drop, "Deferred DROP INDEX was not proposed");
-
-        runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(cancel->Get()->Tag));
-        UNIT_ASSERT_C(WaitFor([&] {
-            return env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize() == 0;
-        }, 150), "Cancellation did not remove the replica index");
-        env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(env.GetSchemeshardId("/Root/replica1"),
-            new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(cancel->Get()->Tag));
 
         // when
-        env.SendAsync(gate, new TEvents::TEvWakeup(drop->Get()->Tag));
+        env.ReportDropIndex();
+
+        // then
+        env.WaitForDeferredDropIndex();
+        UNIT_ASSERT_C(!env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(3)),
+            "DROP INDEX was proposed before the cancellation result");
+        env.AssertBuildPhase(env.Worker, NKikimrReplication::TIndexBuildState::CANCELLING);
+    }
+
+    Y_UNIT_TEST(ShouldFinishDoneWhenCancellationRemovesIndexBeforeDropIndex) {
+        // given
+        TIndexCancellationInFlightEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto controller = InstallControllerGate(env, env.Info.ControllerId, [](THolder<IActor> actor, TActorId) {
+            return new TDeferredAlterResumeGate(std::move(actor));
+        });
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        env.ReportDropIndex();
+        env.WaitForDeferredDropIndex();
+        env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, env.Worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
+
+        // when
+        env.ReportDropIndex();
 
         // then
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT_C(release, "DROP INDEX barrier did not release the worker: "
             << DescribeReplication(env, env.Info)->Get()->Record.GetState().DebugString());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), env.Base);
-        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, dropIndex);
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeDropIndexSchemaChange());
         SendHeartbeat(env, env.Info.ControllerId, env.Base, TRowVersion(500, 0));
+        env.SendAsync(controller, new TEvents::TEvWakeup(TDeferredAlterResumeGate::Release));
         env.StopWorker(env.Base);
         AssertEventuallyDone(env, env.Info);
     }

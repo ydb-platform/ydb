@@ -206,18 +206,27 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         storage->Owners["/Root/shared"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
         snapshot.Databases.Storage = storage;
         TDatabaseCatalog catalog;
-        catalog["/Root/tenant"] = {TString("/Root/shared"), now, now + TDuration::Minutes(1)};
+        const auto ownerTtl = TDuration::Seconds(2);
+        catalog["/Root/tenant"] = {TString("/Root/shared"), now, now + ownerTtl};
         snapshot.Databases.Catalog = std::make_shared<TDatabaseDirectory>(catalog);
         snapshot.Databases.CatalogSentAt = now;
         const auto state = Json(RenderStateJson(snapshot, now, TInstant::Now()));
         const auto& status = state["database_status"];
         const auto revision = state["database_revision"].GetString();
-        UNIT_ASSERT_VALUES_EQUAL(state["database_expires_in_ms"].GetUInteger(), snapshot.EvidenceTtl.MilliSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(state["database_expires_in_ms"].GetUInteger(), ownerTtl.MilliSeconds());
         const auto unchanged = Json(RouteHttpRequest("GET", "/api/state", snapshot, now + TDuration::Seconds(1),
             TInstant::Now(), revision).Body);
         UNIT_ASSERT(!unchanged.Has("database_status"));
         UNIT_ASSERT_VALUES_EQUAL(unchanged["database_expires_in_ms"].GetUInteger(),
-            (snapshot.EvidenceTtl - TDuration::Seconds(1)).MilliSeconds());
+            (ownerTtl - TDuration::Seconds(1)).MilliSeconds());
+        const auto ownerExpired = Json(RenderStateJson(snapshot, now + ownerTtl, TInstant::Now(), revision));
+        const auto& expiredOwnerStatus = ownerExpired["database_status"];
+        UNIT_ASSERT_VALUES_EQUAL(expiredOwnerStatus["without_full_bridge_protection"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(expiredOwnerStatus["unknown_bridge_protection"].GetUInteger(), 1);
+        UNIT_ASSERT(expiredOwnerStatus["coverage_issue"].GetString().empty());
+        UNIT_ASSERT(expiredOwnerStatus["databases"].GetArray().back()["incomplete"].GetBoolean());
+        UNIT_ASSERT_STRING_CONTAINS(RenderPage(snapshot, now + ownerTtl, TInstant::Now()),
+            "2 databases · 1 without full bridge protection · 1 with unknown bridge protection");
         const auto expired = Json(RenderStateJson(snapshot, now + snapshot.EvidenceTtl, TInstant::Now(), revision));
         UNIT_ASSERT(expired.Has("database_status"));
         const auto allExpired = Json(RenderStateJson(snapshot, now + TDuration::Minutes(1), TInstant::Now()));
@@ -232,6 +241,7 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         UNIT_ASSERT_STRING_CONTAINS(page, "<span id=\"database-summary\">2 databases · 2 without full bridge protection");
         UNIT_ASSERT_STRING_CONTAINS(page, "<span id=\"database-observed\"> · Observed <time datetime=\"" + storage->ObservedAt.ToString() + "\">");
         UNIT_ASSERT_VALUES_EQUAL(status["without_full_bridge_protection"].GetUInteger(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(status["unknown_bridge_protection"].GetUInteger(), 0);
         const auto& tenant = status["databases"].GetArray().back();
         UNIT_ASSERT_VALUES_EQUAL(tenant["path"].GetString(), "/Root/tenant");
         UNIT_ASSERT_VALUES_EQUAL(tenant["copies"][0]["mode"].GetString(), "ORDINARY");

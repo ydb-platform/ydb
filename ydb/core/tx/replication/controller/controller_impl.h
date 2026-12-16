@@ -284,9 +284,11 @@ private:
     static bool HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table);
     static bool IsParkedTable(const TReplication::ITarget& target);
     static void EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication);
-    void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
+    void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, bool retryFailed = true);
     void BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, const TString& issue, TInstant now);
-    void ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target);
+    // With now, a failed removal waits out the object's backoff; DONE and DROP retry it at once.
+    void ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target,
+        std::optional<TInstant> now);
 
     // local transactions
     class TTxInitSchema;

@@ -106,6 +106,8 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             }
 
             YDB_LOG_ERROR("Error",
+                {"srcPath", SrcPath},
+                {"stream", StreamName},
                 {"status", result.GetStatus()},
                 {"issues", result.GetIssues().ToOneLineString()});
 

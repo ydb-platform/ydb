@@ -414,13 +414,28 @@ Do not edit generations or delete state to clear an ordinary blocker.
 
 ## Backup and restore
 
-Stop Skipper, prevent restart and preserve the state directory,
-config and exact build IDs together. Keep credentials under their own secret
-policy. This is controller state backup, not YDB data backup. A stale backup
-forgets later high-water advancement and pending mutations; reconcile all
-activity since it was taken before dispatch. Never run original and restored
-copies concurrently. Keep restored operation manual until history and exclusive
-control have been established.
+For a planned backup, switch Skipper to Observe and confirm that the mode
+change succeeded and was durably saved. Observe displayed after a state-write
+failure can be in memory only. Then stop Skipper, prevent restart and preserve
+the state directory, config and exact build IDs together. Keep credentials
+under their own secret policy. This is a controller state backup, not a YDB data
+backup.
+
+A restored `state.json` supplies the startup mode. Restored Auto can dispatch a
+failover as soon as its plan is Ready, before an operator can change the mode.
+If the backup was saved in Auto or its mode is unknown, keep the restored
+process disconnected from YDB while switching it to Observe and confirming
+that the change was durably saved. If isolation or the save cannot be
+confirmed, keep the restored controller stopped. Never run the original and
+restored controllers concurrently.
+
+Before giving the restored controller access to YDB, verify exclusive control
+and reconcile cluster history with independently trusted observations. A stale
+backup can be missing later high-water advances and pending mutations. Account
+for all activity since the backup, including earlier requests that can still
+commit after shutdown. Preserve the backup and its pending record and high-water
+mark. Restore in Observe, verify fresh coherent state, then enable Manual or
+Auto only after completing these checks.
 
 ## Database availability during pile operations
 

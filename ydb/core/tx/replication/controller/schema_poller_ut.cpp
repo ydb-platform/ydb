@@ -639,6 +639,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
             UNIT_ASSERT_C(result->Success, result->Error);
             UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot check /Root/app/old");
+            UNIT_ASSERT(!result->VersionCoversScope);
         }
         {
             TFixture f;
@@ -647,6 +649,39 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
             UNIT_ASSERT_C(result->Success, result->Error);
             UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot check /Root/app/old");
+            UNIT_ASSERT(!result->VersionCoversScope);
+        }
+    }
+
+    // The SDK's own deadline on the last check attempt is handled like the local timer.
+    Y_UNIT_TEST(CheckKnownDeadlineKeepsTheRoundPartial) {
+        for (const bool strict : {false, true}) {
+            TFixture f;
+            if (strict) {
+                f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                    NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+            }
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            f.State->Paths["/Root/app/old"] = EType::Table;
+            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+            f.State->Tables["/Root/app/t"] = TableProto(false);
+            f.State->Errors["path:/Root/app/old"] = TDeque<NYdb::EStatus>(6, NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED);
+
+            auto result = f.Run(f.Request({{"/Root/app/old", "4"}}));
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/old"), 6);
+            if (strict) {
+                UNIT_ASSERT(!result->Success);
+                UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot check /Root/app/old");
+                continue;
+            }
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot check /Root/app/old");
+            UNIT_ASSERT(!FindAbsent(*result, "/Root/app/old").Gone);
+            UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Targets.size(), 1);
+            UNIT_ASSERT(!result->Version);
+            UNIT_ASSERT(!result->VersionCoversScope);
         }
     }
 

@@ -212,6 +212,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 gone = true;
             } else if (MaybeRetry(*req, result)) {
                 return;
+            } else if (FailsReplicationOnObjectError()) {
+                return Fail(TStringBuilder() << "Cannot check " << req->SrcPath << ": " << StatusString(result));
+            } else {
+                return Unchecked(*req, result);
             }
         } else if (!IsKind(result.GetEntry().Type, req->ObjectKind)) {
             // Another kind of object took the path: the known one is gone.
@@ -559,6 +563,19 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         MaybeDone();
     }
 
+    // Not known to be gone: the known object stays, the round is not a full walk and the next walk decides.
+    void Unchecked(const TRequest& req, const NYdb::TStatus& status) {
+        YDB_LOG_WARN("Known object not checked this round",
+            {"path", req.SrcPath},
+            {"status", StatusString(status)});
+        Partial = true;
+        if (!Result->Error) {
+            Result->Error = TStringBuilder() << "Cannot check " << req.SrcPath << ": " << StatusString(status);
+        }
+        Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = req.SrcPath, .Gone = false});
+        MaybeDone();
+    }
+
     static bool IsKind(NYdb::NScheme::ESchemeEntryType type, TReplication::ETargetKind kind) {
         switch (kind) {
         case TReplication::ETargetKind::Topic:
@@ -617,13 +634,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
             if (req->Kind == EKind::CheckKnown) {
-                // Not known to be gone: the known object stays and the next walk decides.
-                Partial = true;
-                if (!Result->Error) {
-                    Result->Error = TStringBuilder() << "Cannot check " << req->SrcPath << ": " << StatusString(status);
-                }
-                Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = req->SrcPath, .Gone = false});
-                return MaybeDone();
+                return Unchecked(*req, status);
             }
             return Undescribed(*req, status);
         }

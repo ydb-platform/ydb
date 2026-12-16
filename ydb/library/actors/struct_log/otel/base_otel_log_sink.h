@@ -167,7 +167,7 @@ private:
     std::vector<TLogMessage> Messages;
     TAdaptiveLock MessagesLock;
 
-    void Flush();
+    void Flush(bool acquireStopLock);
 
     void SendLogRequest(TRequestSPtr request);
     void ScheduleRetryRequest(TRequestSPtr request, std::optional<TDuration> retryBackoffOverride = std::nullopt);
@@ -175,7 +175,7 @@ private:
     void RetryRequest(TRequestSPtr request, bool alarmExpired);
     void RemoveActiveRequest(ui64 requestId);
     bool CheckRetryCount(TRequestSPtr request);
-    void ScheduleFlush(bool immediate = false);
+    void ScheduleFlush(bool immediate, bool acquireStopLock);
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 
     TLockedSharedPtr<grpc::Channel> Channel;

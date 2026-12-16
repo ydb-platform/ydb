@@ -211,7 +211,7 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, std::optional<
     }
 }
 
-void TBaseOtelLogSink::ScheduleFlush(bool immediate) {
+void TBaseOtelLogSink::ScheduleFlush(bool immediate, bool acquireStopLock) {
     if (!immediate && !Settings.AutoFlushInterval.has_value()) {
         return;
     }
@@ -224,29 +224,37 @@ void TBaseOtelLogSink::ScheduleFlush(bool immediate) {
         return;
     }
 
-    // Create alarm
-    std::shared_lock lock(self->StopLock);
-    if (!IsAlive()) {
-        return ;
-    }
-    auto flushAlarm = std::make_shared<grpc::Alarm>();
-    FlushAlarm.SetAtomic(flushAlarm);
-    const auto t = std::chrono::system_clock::now() +
-        (immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds()));
-    flushAlarm->Set(t, [self](bool expired) {
-        std::shared_lock lock(self->StopLock);
-        const TInCallbackGuard inCallback(*self);
-        if (!expired || !self->IsAlive()) {
+    const auto createFlushAlarm = [&]() {
+        if (!IsAlive()) {
+            FlushScheduled.store(false);
             return;
         }
-        self->FlushAlarm.ResetAtomic();
-        self->FlushScheduled.store(false);
+        auto flushAlarm = std::make_shared<grpc::Alarm>();
+        FlushAlarm.SetAtomic(flushAlarm);
+        const auto t = std::chrono::system_clock::now() +
+            (immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds()));
+        flushAlarm->Set(t, [self](bool expired) {
+            std::shared_lock lock(self->StopLock);
+            const TInCallbackGuard inCallback(*self);
+            if (!expired || !self->IsAlive()) {
+                return;
+            }
+            self->FlushAlarm.ResetAtomic();
+            self->FlushScheduled.store(false);
 
-        if (!expired) {
-            return;
-        }
-        self->Flush();
-    });
+            if (!expired) {
+                return;
+            }
+            self->Flush(false);
+        });
+    };
+
+    if (acquireStopLock) {
+        std::shared_lock lock(self->StopLock);
+        createFlushAlarm();
+    } else {
+        createFlushAlarm();
+    }
 }
 
 void TBaseOtelLogSink::DumpStatistics() {
@@ -267,7 +275,7 @@ void TBaseOtelLogSink::RemoveActiveRequest(ui64 requestId) {
     }
 
     if (shouldAutoFlush) {
-        Flush();
+        Flush(false);
     }
 }
 
@@ -342,9 +350,9 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
     }
 
     if (shouldFlush) {
-        ScheduleFlush(true);
+        ScheduleFlush(true, true);
     } else if (Settings.AutoFlushInterval.has_value()) {
-        ScheduleFlush(false);
+        ScheduleFlush(false, true);
     }
 
     bool dumpScheduled = false;
@@ -354,7 +362,7 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
     }
 }
 
-void TBaseOtelLogSink::Flush() {
+void TBaseOtelLogSink::Flush(bool acquireStopLock) {
     {
         std::lock_guard lock(ActiveRequestsMutex);
         if (ActiveRequests.size() >= Settings.MaxActiveRequests) {
@@ -411,7 +419,7 @@ void TBaseOtelLogSink::Flush() {
     }
 
     if (Settings.AutoFlushInterval.has_value()) {
-        ScheduleFlush();
+        ScheduleFlush(false, acquireStopLock);
     }
 }
 

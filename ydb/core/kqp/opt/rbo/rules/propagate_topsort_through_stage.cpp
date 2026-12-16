@@ -388,13 +388,17 @@ TIntrusivePtr<IOperator> TPropagateTopSortThroughStageRule::SimpleMatchAndApply(
         if (!sortedRead->Filtered && sort->LimitCond && IsValidLimit(*sort->LimitCond)) {
             limit = sort->LimitCond->Node->ChildPtr(1);
         }
-        auto sortedReadOp = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable, read->OlapFilterLambda,
-                                                   limit, read->RangeInfo, read->OriginalPredicate, sortedRead->SortDir, read->Props, read->Pos);
-        if (sortedRead->ReadConsumer == sort.Get()) {
-            return sortedReadOp;
+        TIntrusivePtr<IOperator> result = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable,
+            read->OlapFilterLambda, limit, read->RangeInfo, read->OriginalPredicate, sortedRead->SortDir, read->Props, read->Pos);
+        if (sortedRead->ReadConsumer != sort.Get()) {
+            sortedRead->ReadConsumer->SetChild(0, std::move(result));
+            result = sortInput;
         }
-        sortedRead->ReadConsumer->SetChild(0, std::move(sortedReadOp));
-        return sortInput;
+        // When the source cannot take the limit, stop each task after enough rows pass its filters.
+        if (sort->LimitCond && !limit) {
+            return MakeIntrusive<TOpLimit>(result, sort->Pos, sort->Props, *sort->LimitCond, EOpPhase::Intermediate);
+        }
+        return result;
     } else if (CanPropagateSortOverMap(sort, sortInput)) {
         const auto map = CastOperator<TOpMap>(sortInput);
         auto sortElements = sort->GetSortElements();

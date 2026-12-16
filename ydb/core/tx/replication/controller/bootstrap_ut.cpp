@@ -1,3 +1,4 @@
+#include "private_events.h"
 #include "public_events.h"
 #include "replication.h"
 
@@ -5,6 +6,7 @@
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/library/testlib/helpers.h>
@@ -411,6 +413,65 @@ Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
             return NYdb::FormatResultSetYson(execute(
                 "SELECT * FROM `/Root/healthy_replica` ORDER BY key;").GetResultSet(0)) == expected;
         }, "healthy replication after legacy DROP");
+    }
+}
+
+Y_UNIT_TEST_SUITE(StreamNameAssignment) {
+    using namespace NTestHelpers;
+
+    Y_UNIT_TEST(CreatorWaitsForAssignedName) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        CreateSourceTable(env, "bootstrap");
+
+        TAutoPtr<IEventHandle> assign;
+        bool hold = true;
+        TVector<TString> failures;
+        bool created = false;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            // TEvPrivate ids are shared with other components: match by type.
+            if (!ev->HasEvent()) {
+                return;
+            }
+            if (hold && dynamic_cast<TEvPrivate::TEvAssignStreamName*>(ev->GetBase())) {
+                UNIT_ASSERT(!assign);
+                assign = std::move(ev);
+            } else {
+                const auto* result = dynamic_cast<TEvPrivate::TEvCreateStreamResult*>(ev->GetBase());
+                if (result && !result->IsSuccess()) {
+                    failures.push_back(result->ToString());
+                } else if (result) {
+                    created = true;
+                }
+            }
+        });
+
+        const auto info = StartReplication(env);
+        runtime.WaitFor("held stream name assignment", [&] { return bool(assign); });
+
+        // The alter completes with a Progress while the name is still unassigned.
+        auto alter = MakeHolder<TEvController::TEvAlterReplication>();
+        info.PathId.ToProto(alter->Record.MutablePathId());
+        alter->Record.MutableConfig()->CopyFrom(info.Config);
+        alter->Record.MutableConfig()->MutableSrcConnectionParams()->MutableOAuthToken()->SetToken("root@builtin");
+        alter->Record.MutableConfig()->MutableMetricsConfig()->SetLevel(
+            NKikimrProto::NMetricsConfig::TMetricsConfig::LEVEL_DETAILED);
+        alter->Record.MutableOperationId()->SetTxId(161);
+        const auto altered = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(alter));
+        UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        hold = false;
+        runtime.Send(assign.Release());
+        runtime.WaitFor("source stream result", [&] { return !failures.empty() || created; });
+        UNIT_ASSERT_C(failures.empty(), failures[0]);
+
+        const auto description = DescribeReplication(env, info);
+        UNIT_ASSERT(!description->Get()->Record.GetState().HasError());
+        const TString stream = description->Get()->Record.GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+        const auto table = env.GetDescription("/Root/table1").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetCdcStreams(0).GetName(), stream);
     }
 }
 

@@ -10,6 +10,36 @@ This chart installs following resources:
 * Prometheus service-monitor object for internal cluster
 * Configmaps with Grafana dashboards
 
+## VDisk background latency during upgrades
+
+Select the regular **VDisk job** before choosing a storage pool on the distributed
+storage latency dashboard. Use distinct storage job names for clusters sharing
+a Prometheus data source. The VDisk panels match the selected job and its
+`_async` and `_extended` suffixes. The proxy panels use the database selector.
+
+The default `vdisks` scrape covers foreground latency. On upgraded nodes,
+`vdisks_extended` supplies PutAsyncBlob, GetDiscover and GetAsync latency
+regardless of `ExtendedVDiskCounters`. Detailed counters such as
+`LatencyCompletedCount` require that flag. It defaults to true and changing it
+requires a storage node restart.
+
+During a rolling upgrade, each node serves only one background endpoint.
+The other returns HTTP 204, which Prometheus 2.41 reports as `up=0`.
+
+1. Before enabling both jobs, set two time-limited Alertmanager silences to
+   suppress `TargetDown` notifications during the rollout. Match
+   `alertname="TargetDown"` and one exact job per silence. For example, for
+   `ydb/prod/store/counter/vdisks`, use `job="ydb/prod/store/counter/vdisks_async"`
+   and `job="ydb/prod/store/counter/vdisks_extended"` in separate silences.
+2. Enable both optional entries in `ydb.counters` and deploy the updated chart
+   before upgrading storage nodes. Keep the rest of the list because Helm
+   replaces lists on override.
+3. Keep the regular job monitored. Alerts can still fire, and the silences also
+   suppress notifications for real failures. Check that each storage node has
+   one successful background scrape throughout the rollout.
+4. After the last upgrade, remove `vdisks_async` and expire both silences.
+   The dashboard still reads retained samples from both jobs.
+
 ## Monitoring External YDB Cluster (bare metal or virtual machines)
 
 1. Set following in values.yaml:

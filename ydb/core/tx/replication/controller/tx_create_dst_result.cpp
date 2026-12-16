@@ -66,11 +66,14 @@ public:
         if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
-            if (auto* object = target->GetKind() == TReplication::ETargetKind::Table ? Self->FindSchemaObject(*Replication, *target) : nullptr;
-                object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
-            {
+            if (target->GetKind() == TReplication::ETargetKind::Table) {
                 NIceDb::TNiceDb db(txc.DB);
-                PersistSchemaObject(db, rid, *object);
+                if (auto* object = Self->FindSchemaObject(*Replication, *target);
+                    object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
+                {
+                    PersistSchemaObject(db, rid, *object);
+                }
+                Self->SaveNotReplicatedIndexes(db, rid, *target, Ev->Get()->NotReplicatedIndexes, ctx);
             }
             if (target->GetKind() == TReplication::ETargetKind::Topic) {
                 // Topics always go through ALTER after creation.

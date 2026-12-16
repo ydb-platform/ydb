@@ -48,7 +48,7 @@ public:
         const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
         const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
-            ? ToString(TopicId)
+            ? TopicName + "+" + ToString(TopicId)
             : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
         // The fallback to the legacy name-based key is required only when the Id was
@@ -211,6 +211,7 @@ public:
     THolder<NKqp::TEvKqp::TEvQueryRequest> MakeUpdateQueryRequest(ui32 partitionId, std::optional<ui64> seqNo, const NActors::TActorContext& ctx) {
         auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
 
+        ev->Record.MutableRequest()->SetIsInternalCall(true);
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         ev->Record.MutableRequest()->SetQuery(TxId ? UpdateQuery : UpdateAccessTimeQuery);
@@ -270,6 +271,7 @@ private:
                                                                       const NActors::TActorContext& ctx) {
         auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
 
+        ev->Record.MutableRequest()->SetIsInternalCall(true);
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         ev->Record.MutableRequest()->SetQuery(SelectQuery);
@@ -319,7 +321,7 @@ private:
     const ui64 IdTxStep;
     const ui64 OwnerId;
 
-    // The key the mapping rows are written with: TopicId when set, TopicName otherwise.
+    // The key the mapping rows are written with: the composite topic ID or the legacy topic name.
     TString TopicKey;
     bool LegacyKeySelectEnabled = false;
     ESelectPhase SelectPhase = ESelectPhase::Primary;

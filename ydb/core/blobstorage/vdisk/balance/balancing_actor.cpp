@@ -143,6 +143,8 @@ namespace NBalancing {
                 return;
             }
 
+            // Restricted mirror-3-dc layouts can require a second copy in the same realm as the main replica.
+            const bool enableDelete = Ctx->Cfg.EnableDelete && GInfo->IsInNormalState();
             const auto& top = GInfo->GetTopology();
             TPartsCollectorMerger merger(top.GType);
             THPTimer timer;
@@ -186,9 +188,8 @@ namespace NBalancing {
                     }
                 }
 
-                // TODO(kruall): Preserve canonical copies required by mirror-3-dc realm states when balancing.
                 // collect parts to delete
-                if (Ctx->Cfg.EnableDelete && TryDeleteParts.Size() < Ctx->Cfg.MaxToDeletePerEpoch) {
+                if (enableDelete && TryDeleteParts.Size() < Ctx->Cfg.MaxToDeletePerEpoch) {
                     if (auto partsToDelete = merger.Ingress.LocalParts(top.GType) & delMask; !partsToDelete.Empty()) {
                         for (ui8 partIdx = partsToDelete.FirstPosition(); partIdx < partsToDelete.GetSize(); partIdx = partsToDelete.NextPosition(partIdx)) {
                             TryDeleteParts.Data.emplace_back(TLogoBlobID(key, partIdx + 1));
@@ -366,6 +367,7 @@ namespace NBalancing {
                 Send(kv.second, msg->Clone());
             }
             GInfo = msg->NewInfo;
+            Ctx->GInfo = GInfo; // Batches started after this event take their group info from the context.
 
             Send(BatchManager.SenderId, msg->Clone());
             Send(BatchManager.DeleterId, msg->Clone());

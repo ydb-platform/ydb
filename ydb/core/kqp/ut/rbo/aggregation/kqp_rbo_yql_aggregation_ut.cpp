@@ -491,11 +491,6 @@ void TestAggregation(bool columnStore) {
             SELECT DISTINCT * WITHOUT a, b, c, d FROM `/Root/t1` AS t WHERE t.a < 0
             GROUP BY t.a, t.b, t.c, t.d;
         )",
-        R"(
-            SELECT COUNT(*) FROM (
-                SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b
-            ) AS q;
-        )",
     };
 
     std::vector<std::string> results = {
@@ -570,8 +565,7 @@ void TestAggregation(bool columnStore) {
                                         R"([[8]])",
                                         R"([[3;[1];[2];[0]];[2;[2];[2];[2]]])",
                                         R"([[]])",
-                                        R"([])",
-                                        R"([[2u]])"
+                                        R"([])"
                                     };
 
     for (ui32 i = 0; i < queries.size(); ++i) {
@@ -581,6 +575,19 @@ void TestAggregation(bool columnStore) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         //Cout << FormatResultSetYson(result.GetResultSet(0)) << Endl;
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), results[i]);
+    }
+
+    for (const auto* query : {
+             "SELECT DISTINCT t.b AS z, t.b AS a FROM `/Root/t1` AS t ORDER BY z;",
+             "SELECT DISTINCT t.b AS z, t.b AS a FROM `/Root/t1` AS t GROUP BY t.b ORDER BY z;",
+         }) {
+        auto result = session2.ExecuteDataQuery(TString("PRAGMA YqlSelect = 'force';\n") + query,
+            TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+        const auto& rows = result.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(rows), "[[[1];[1]];[[2];[2]]]");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().at(0).Name, "z");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().at(1).Name, "a");
     }
 
     auto assertExplainFails = [&](const char* query, const char* expectedIssue) {
@@ -610,6 +617,9 @@ void TestAggregation(bool columnStore) {
         "SELECT DISTINCT l.* FROM (SELECT c AS z, b AS x FROM `/Root/t1` WHERE a = 1) AS l "
         "GROUP BY l.z, l.x ORDER BY l.x",
         "New RBO supports only direct input columns in qualified star projections");
+    assertExplainFails(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b) AS q",
+        "New RBO cannot hash all projected columns for grouped SELECT DISTINCT");
 
     NYdb::TValueBuilder rowsTableT1More;
     rowsTableT1More.BeginList();

@@ -21,6 +21,7 @@
 
 #include <util/stream/zlib.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -1013,6 +1014,7 @@ namespace NYdb::inline Dev::NTopic::NTests {
 
 const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
 const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
+const std::string ProcessingDurationMetric = "ydb.topic.reader.message.processing.duration";
 const NMetrics::TLabels MockedTopicLabels{{"topic", "TestTopic"}};
 
 // A Topic read session on a mocked stream, connected and initialized on the test's thread. It sets by
@@ -1196,10 +1198,10 @@ class TDirectReadSessionImplTestSetup {
             response.set_partition_session_id(1);
             response.mutable_partition_data()->set_partition_session_id(1);
             response.set_direct_read_id(1);
-            Responses->Enqueue(response);
+            Responses->Enqueue(TDirectReadResponse{response, {}});
             Callbacks->OnDirectReadDone(Responses);
             response.set_direct_read_id(2);
-            Responses->Enqueue(std::move(response));
+            Responses->Enqueue(TDirectReadResponse{std::move(response), {}});
         }
 
         // The reader is closed with `status`, and direct read 2 is not delivered.
@@ -1217,8 +1219,8 @@ class TDirectReadSessionImplTestSetup {
         TDirectReadSessionManager& Manager;
         const std::shared_ptr<TDirectReadSessionControlCallbacks> Callbacks;
         const TIntrusivePtr<TPartitionStreamImpl<false>> Stream;
-        const std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> Responses =
-            std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>();
+        const std::shared_ptr<TLockFreeQueue<TDirectReadResponse>> Responses =
+            std::make_shared<TLockFreeQueue<TDirectReadResponse>>();
     };
 
 public:
@@ -1376,6 +1378,25 @@ public:
             ErrorLabels("stop", "UNAVAILABLE", "ydb_error"));
         UNIT_ASSERT_VALUES_EQUAL(stop ? stop->Get() : 0, cancelled ? 0 : 1);
     }
+
+    // What a subsession enqueues for the control session when it receives one response.
+    static TDirectReadResponse ReceiveResponse(std::shared_ptr<TReaderMetrics> metrics) {
+        TDirectReadSession session(0, "", TReadSessionSettings(), std::make_shared<IDirectReadSessionControlCallbacks>(),
+            nullptr, nullptr, TLog{}, std::move(metrics));
+        session.PartitionSessions.emplace(1, TDirectReadPartitionSession{
+            .PartitionSessionId = 1, .PartitionId = 0, .Location = {0, 1}});
+        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+        response.set_partition_session_id(1);
+        response.mutable_partition_data()->set_partition_session_id(1);
+        response.set_direct_read_id(1);
+        TDeferredActions<false> deferred;
+        with_lock (session.Lock) {
+            session.OnReadDoneImpl(std::move(response), deferred);
+        }
+        TDirectReadResponse item;
+        UNIT_ASSERT(session.IncomingMessagesForControlSession->Dequeue(&item));
+        return item;
+    }
 };
 } // namespace NYdb::NTopic::NTests
 
@@ -1452,6 +1473,68 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         for (auto failure : {TSetup::EFailure::Connect, TSetup::EFailure::Read, TSetup::EFailure::Start, TSetup::EFailure::Reconnect}) {
             TSetup::CheckTerminalCallback(failure);
         }
+    }
+
+    Y_UNIT_TEST(SubsessionStampsOnlyWithMetrics) {
+        using TSetup = NTopic::NTests::TDirectReadSessionImplTestSetup;
+        auto exporter = std::make_shared<NObservability::TMetricExporter>();
+        exporter->Start();
+        const auto before = std::chrono::steady_clock::now();
+        const auto stamped = TSetup::ReceiveResponse(
+            NTopic::TReaderMetrics::Create(exporter, std::make_shared<NYdb::NTests::TFakeMetricRegistry>(), {}));
+        const auto unstamped = TSetup::ReceiveResponse(nullptr);
+        exporter->Stop();
+
+        UNIT_ASSERT(stamped.ReceivedAt >= before);
+        UNIT_ASSERT(unstamped.ReceivedAt == std::chrono::steady_clock::time_point{});
+    }
+
+    Y_UNIT_TEST(DirectReadReceiptTimeIsTheEnqueueTime) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+        response.set_partition_session_id(1);
+        response.set_direct_read_id(1);
+        auto* data = response.mutable_partition_data();
+        data->set_partition_session_id(1);
+        auto* batch = data->add_batches();
+        batch->set_codec(Ydb::Topic::CODEC_GZIP);
+        batch->add_message_data()->set_data(Compress("message"));
+        auto responses = std::make_shared<TLockFreeQueue<NTopic::TDirectReadResponse>>();
+        responses->Enqueue(NTopic::TDirectReadResponse{std::move(response), std::chrono::steady_clock::now() - std::chrono::hours(1)});
+        NTopic::TDirectReadSessionControlCallbacks(reader.Context).OnDirectReadDone(responses);
+        reader.StopExport();
+
+        auto labels = MockedTopicLabels;
+        labels.insert({{"codec", "gzip"}, {"outcome", "ok"}});
+        const auto processing = reader.Registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(processing);
+        const auto values = processing->GetValues();
+        UNIT_ASSERT_VALUES_EQUAL(values.size(), 1u);
+        UNIT_ASSERT(values.front() >= 3600);
+        const auto& requests = reader.Processor->Requests;
+        UNIT_ASSERT_VALUES_EQUAL(std::count_if(requests.begin(), requests.end(), [](const auto& request) {
+            return request.has_direct_read_ack();
+        }), 1);
+    }
+
+    Y_UNIT_TEST(CodecLookupErrorIsCounted) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        auto response = TMockedTopicReader::MakeReadResponse({1, 1});
+        // No codec is registered for CODEC_CUSTOM, so its lookup fails before any codec call.
+        response.mutable_read_response()->mutable_partition_data(0)->mutable_batches(1)->set_codec(Ydb::Topic::CODEC_CUSTOM);
+        reader.Respond(std::move(response));
+        reader.StopExport();
+
+        auto labels = MockedTopicLabels;
+        labels.insert({{"codec", "custom"}, {"outcome", "error"}, {"error.type", "codec_lookup_error"}});
+        const auto processing = reader.Registry->GetHistogram(ProcessingDurationMetric, labels);
+        UNIT_ASSERT(processing);
+        UNIT_ASSERT_VALUES_EQUAL(processing->Count(), 1u);
+        UNIT_ASSERT(!reader.Registry->GetHistogram("ydb.topic.reader.compression.duration", labels));
     }
 
     Y_UNIT_TEST(DirectTerminalCallbacksCountSessionErrors) {

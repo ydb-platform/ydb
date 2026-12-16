@@ -8,6 +8,7 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>

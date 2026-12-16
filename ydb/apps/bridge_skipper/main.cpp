@@ -83,6 +83,7 @@ int Run(
     seed->BootUtc = TInstant::Now();
     seed->PersistentState = stateFile->GetState();
     seed->GenerationHighWater = seed->PersistentState.GenerationHighWater;
+    seed->MayApplyElsewhere = seed->PersistentState.PendingMutation.has_value();
     seed->Selection.Blocker = EBlockerReason::NoView;
     seed->Decision.Kind = EDecisionKind::Blocked;
     seed->Decision.Blocker = EBlockerReason::NoView;

@@ -110,10 +110,10 @@ public:
         return BytesTotal_;
     }
 
-    bool HasRejectedEntry() const { return HasRejectedEntry_.load(); }
+    bool HasPut() const { return HasPut_.load(); }
 
-    void ResetHasRejectedEntry() {
-        HasRejectedEntry_.store(false);
+    void ResetHasPut() {
+        HasPut_.store(false);
     }
 
     // Counters argument: a parent group under which the cache exposes its
@@ -122,6 +122,7 @@ public:
     // maxCacheBytes caps total cached bytes (rows + metadata)
     explicit TVectorIndexLevelsCache(::NMonitoring::TDynamicCounterPtr counters = nullptr)
         : MaxCacheBytes_(0)
+        , HasPut_(false)
         , Cache_(MaxCacheEntries_)
     {
         auto group = counters
@@ -150,7 +151,7 @@ private:
     }
 
     std::atomic<ui64> MaxCacheBytes_;
-    std::atomic<bool> HasRejectedEntry_;
+    std::atomic<bool> HasPut_;
     size_t BytesTotal_ = 0;
 
     mutable TRWMutex Lock_;

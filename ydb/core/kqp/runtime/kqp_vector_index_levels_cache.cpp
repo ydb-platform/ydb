@@ -104,23 +104,21 @@ public:
 
     void UpdateCacheSize() {
         i64 maxCurrentSizeBytes = Cache_->MaxBytes();
-        i64 leftBytes = static_cast<i64>(maxCurrentSizeBytes) - static_cast<i64>(Cache_->Bytes());
+        ui64 maxAllowedSizeBytes = RmConfig.GetKqpLevelCacheMaxSizeBytes();
         ui64 increaseBatchSize = RmConfig.GetKqpLevelCacheIncreaseBatchSizeBytes();
 
-        ui64 maxAllowedSizeBytes = RmConfig.GetKqpLevelCacheMaxSizeBytes();
-
-        if ((leftBytes < static_cast<i64>(increaseBatchSize) || Cache_->HasRejectedEntry())
-            && static_cast<ui64>(maxCurrentSizeBytes) + increaseBatchSize <= maxAllowedSizeBytes) {
-
-            auto res = ResourceManager->AllocateResources(*Tx, 1, NRm::TKqpResourcesRequest{.Memory=increaseBatchSize});
+        if ((maxCurrentSizeBytes == 0 || Cache_->HasPut()) &&
+            static_cast<ui64>(maxCurrentSizeBytes) < maxAllowedSizeBytes) {
+            ui64 maxIncrease = maxAllowedSizeBytes - static_cast<ui64>(maxCurrentSizeBytes);
+            increaseBatchSize = increaseBatchSize < maxIncrease ? increaseBatchSize : maxIncrease;
+            auto res = ResourceManager->AllocateResources(*Tx, 1, NRm::TKqpResourcesRequest{.Memory = increaseBatchSize});
             if (res) {
                 Cache_->SetMaxBytes(maxCurrentSizeBytes + increaseBatchSize);
-                Cache_->ResetHasRejectedEntry();
+                Cache_->ResetHasPut();
                 YDB_LOG_NOTICE("Vector index levels cache max size increased",
                     {"newMaxSize", HumanReadableSize(maxCurrentSizeBytes + increaseBatchSize, ESizeFormat::SF_BYTES)},
                     {"previousMaxSize", HumanReadableSize(maxCurrentSizeBytes, ESizeFormat::SF_BYTES)});
             }
-
         } else if (maxAllowedSizeBytes < static_cast<ui64>(maxCurrentSizeBytes)) {
             ui64 deficit = static_cast<ui64>(maxCurrentSizeBytes) - maxAllowedSizeBytes;
             ui64 change = std::min(increaseBatchSize, deficit);
@@ -191,8 +189,8 @@ void TVectorIndexLevelsCache::Put(const TPathId& tableId, const TString& seriali
     }
 
     const size_t bytes = EstimateCachedDataBytes(*data);
+    HasPut_.store(true);
     if (bytes > MaxCacheBytes_.load()) {
-        HasRejectedEntry_.store(true);
         return;
     }
     Evict(bytes);

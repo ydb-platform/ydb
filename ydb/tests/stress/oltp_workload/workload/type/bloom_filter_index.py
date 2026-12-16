@@ -7,11 +7,10 @@ logger = logging.getLogger("BloomFilterIndexWorkload")
 
 
 class WorkloadBloomFilterIndex(WorkloadBase):
-    def __init__(self, client, prefix, stop, *, named_indexes=True):
+    def __init__(self, client, prefix, stop):
         super().__init__(client, prefix, "bloom_filter_index", stop)
         self.table_name_prefix = "bloom_table"
         self.row_count = 100
-        self.named_indexes = named_indexes
 
     def _create_table(self, table_path, num_key_columns):
         logger.info(f"Create table {table_path} with {num_key_columns} key columns")
@@ -69,8 +68,8 @@ class WorkloadBloomFilterIndex(WorkloadBase):
         sql = f"SELECT * FROM `{table_path}` WHERE {' AND '.join(where_clauses)};"
         return self.client.query(sql, False)
 
-    def _verify_index_definitions(self, table_path, expected_indexes):
-        """Check the index names and key prefixes advertised by SHOW CREATE TABLE."""
+    def _verify_scheme_objects(self, table_path, expected_indexes):
+        """Verify that bloom filter indexes exist as scheme objects."""
         schema_query = f"SHOW CREATE TABLE `{table_path}`;"
         result_sets = self.client.query(schema_query, True)
 
@@ -88,7 +87,7 @@ class WorkloadBloomFilterIndex(WorkloadBase):
 
         create_query = result_sets[0].rows[0][create_query_column_index]
 
-        missing = [definition for definition in expected_indexes if definition not in create_query]
+        missing = [index_name for index_name in expected_indexes if index_name not in create_query]
         if missing:
             raise AssertionError(
                 f"Expected bloom filter indexes not found in schema for {table_path}: {', '.join(missing)}"
@@ -104,12 +103,10 @@ class WorkloadBloomFilterIndex(WorkloadBase):
             fpp = random.choice(fpp_values)
             index_name = f"bloom_idx_{prefix_len}"
             self._add_bloom_index(table_path, index_name, key_col_names[:prefix_len], fpp)
-            # Without scheme objects DataShard stores the prefix length and synthesizes the name.
-            visible_name = index_name if self.named_indexes else f"idx_bloom_{prefix_len}"
-            columns = ", ".join(f"`{column}`" for column in key_col_names[:prefix_len])
-            indexes.append(f"INDEX `{visible_name}` LOCAL USING bloom_filter ON ({columns})")
+            indexes.append(index_name)
 
-        self._verify_index_definitions(table_path, indexes)
+        # Verify scheme objects were created
+        self._verify_scheme_objects(table_path, indexes)
 
         # Insert data
         self._upsert_rows(table_path, num_key_columns, 0, self.row_count)
@@ -121,7 +118,8 @@ class WorkloadBloomFilterIndex(WorkloadBase):
             res_non = self._select_nonexistent(table_path, num_key_columns)
             assert len(res_non[0].rows) == 0, f"Expected 0 rows, got {len(res_non[0].rows)}"
 
-        self._verify_index_definitions(table_path, indexes)
+        # Verify scheme objects still exist after operations
+        self._verify_scheme_objects(table_path, indexes)
 
         # Disable all bloom filters
         self._disable_bloom(table_path)

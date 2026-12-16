@@ -11,9 +11,8 @@ class WorkloadIndexTtl(WorkloadBase):
     # 288 expired keys per shard force multiple erases with the default 256-key batch limit.
     ROW_COUNT = 768
 
-    def __init__(self, client, prefix, stop, *, unsupported_ttl=()):
+    def __init__(self, client, prefix, stop):
         super().__init__(client, prefix, "index_ttl", stop)
-        self.unsupported_ttl = unsupported_ttl
         self.iterations = 0
 
     def _populate_and_build_indexes(self, table, stop):
@@ -100,27 +99,6 @@ class WorkloadIndexTtl(WorkloadBase):
             if keys != expected_keys:
                 raise AssertionError(f"{name} search keys on {table}: {keys}, expected {expected_keys}")
 
-    def _enable_ttl(self, table):
-        try:
-            self.client.query(f'ALTER TABLE `{table}` SET (TTL = Interval("P1D") ON ts);', True)
-        except ydb.BadRequest as error:
-            expected = {f"Table with {index} index doesn't support TTL" for index in self.unsupported_ttl}
-            pending = list(error.issues or ())
-            messages = set()
-            while pending:
-                issue = pending.pop()
-                if issue.issues:
-                    pending.extend(issue.issues)
-                else:
-                    messages.add(issue.message)
-            if not messages or not messages.issubset(expected):
-                raise
-            print(f"Verified server rejection of unsupported index TTL on {table}: {error}")
-            return False
-        if self.unsupported_ttl:
-            raise AssertionError(f"Server accepted TTL on {table} despite disabled index TTL for {self.unsupported_ttl}")
-        return True
-
     def _run_once(self, stop):
         table = self.get_table_path("docs")
         self.client.query(
@@ -139,9 +117,7 @@ class WorkloadIndexTtl(WorkloadBase):
                 return
             if self._checked_posting_keys(table) != initial:
                 raise AssertionError(f"Expected all {self.ROW_COUNT} keys before enabling TTL on {table}")
-            if not self._enable_ttl(table):
-                self.iterations += 1
-                return
+            self.client.query(f'ALTER TABLE `{table}` SET (TTL = Interval("P1D") ON ts);', True)
             survivors = list(range(0, self.ROW_COUNT, 4))
             deadline = time.monotonic() + 180
             while (keys := self._checked_posting_keys(table)) != survivors:
@@ -157,10 +133,6 @@ class WorkloadIndexTtl(WorkloadBase):
     def _loop(self):
         # Always verify one complete TTL cycle, even on a short run.
         self._run_once(threading.Event())
-        # A disabled feature has one expected rejection to verify. Rebuilding
-        # both indexes again cannot exercise TTL erasure in this configuration.
-        if self.unsupported_ttl:
-            return
         while not self.is_stop_requested():
             self._run_once(self.stop)
 

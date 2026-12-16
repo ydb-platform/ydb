@@ -39,7 +39,7 @@ class WorkloadRunner:
         deleted = self.client.remove_recursively(self.tables_prefix)
         print(f"Cleaning up {self.tables_prefix}... done, {deleted} tables deleted")
 
-    def run(self, enabled_workloads=None, disabled_workloads=None, *, require_tli_span=True, unsupported_ttl=(), named_bloom_indexes=True):
+    def run(self, enabled_workloads=None, disabled_workloads=None, *, require_tli_span=True):
         stop = threading.Event()
         workloads = [
             WorkloadInsertDeleteAllTypes(self.client, self.name, stop),
@@ -48,10 +48,10 @@ class WorkloadRunner:
             WorkloadJsonIndex(self.client, self.name, stop, seed=self.seed),
             WorkloadSelectPartition(self.client, self.name, stop),
             WorkloadSecondaryIndex(self.client, self.name, stop),
-            WorkloadBloomFilterIndex(self.client, self.name, stop, named_indexes=named_bloom_indexes),
+            WorkloadBloomFilterIndex(self.client, self.name, stop),
             WorkloadTli(self.client, self.name, stop, require_span=require_tli_span),
             WorkloadCombinedIndexes(self.client, self.name, stop, seed=self.seed),
-            WorkloadIndexTtl(self.client, self.name, stop, unsupported_ttl=unsupported_ttl),
+            WorkloadIndexTtl(self.client, self.name, stop),
         ]
 
         if enabled_workloads is not None:

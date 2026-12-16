@@ -1025,7 +1025,6 @@ struct TBaseSchemeReq: public TActorBootstrapped<TDerived> {
         case NKikimrSchemeOp::ESchemeOpCreateKesus:
         case NKikimrSchemeOp::ESchemeOpCreateSolomonVolume:
         case NKikimrSchemeOp::ESchemeOpCreateSequence:
-        case NKikimrSchemeOp::ESchemeOpCreateReplication:
         case NKikimrSchemeOp::ESchemeOpCreateBlobDepot:
         case NKikimrSchemeOp::ESchemeOpCreateExternalTable:
         case NKikimrSchemeOp::ESchemeOpCreateExternalDataSource:
@@ -1040,6 +1039,24 @@ struct TBaseSchemeReq: public TActorBootstrapped<TDerived> {
             toResolve.RequireAccess = NACLib::EAccessRights::CreateTable | accessToUserAttrs;
             ResolveForACL.push_back(toResolve);
             AddResolveForCreateOrReplace(pbModifyScheme, workingDir);
+            break;
+        }
+        case NKikimrSchemeOp::ESchemeOpCreateReplication:
+        {
+            auto toResolve = TPathToResolve(pbModifyScheme);
+            toResolve.Path = workingDir;
+            toResolve.RequireAccess = NACLib::EAccessRights::CreateTable | accessToUserAttrs;
+            ResolveForACL.push_back(toResolve);
+            AddResolveForCreateOrReplace(pbModifyScheme, workingDir);
+
+            // The controller reads the storage as the system (secrets as the owner), so check the caller here.
+            const auto& storage = pbModifyScheme.GetReplication().GetConfig().GetBootstrapStorage();
+            if (storage.GetExternalDataSource().GetPath()) {
+                auto toUseStorage = TPathToResolve(pbModifyScheme);
+                toUseStorage.Path = SplitPath(storage.GetExternalDataSource().GetPath());
+                toUseStorage.RequireAccess = NACLib::EAccessRights::DescribeSchema;
+                ResolveForACL.push_back(toUseStorage);
+            }
             break;
         }
         case NKikimrSchemeOp::ESchemeOpCreateTransfer:

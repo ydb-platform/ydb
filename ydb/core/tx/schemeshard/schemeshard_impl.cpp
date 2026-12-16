@@ -4009,6 +4009,43 @@ void TSchemeShard::PersistRemoveExternalDataSourceReference(NIceDb::TNiceDb& db,
             NIceDb::TUpdate<Schema::ExternalDataSource::ExternalTableReferences>{ ExternalDataSources.at(pathId)->ExternalTableReferences.SerializeAsString() });
 }
 
+void TSchemeShard::PersistReplicationStorageReference(NIceDb::TNiceDb& db, TPathId storagePathId, const TPath& replication) {
+    AddExternalDataSourceReference(storagePathId, replication);
+    const auto info = ExternalDataSources.at(storagePathId);
+    ++info->AlterVersion;
+    PersistExternalDataSource(db, storagePathId, info);
+    ClearDescribePathCaches(PathsById.at(storagePathId));
+}
+
+TPathId TSchemeShard::PersistRemoveReplicationStorageReference(NIceDb::TNiceDb& db, TPathId replicationPathId) {
+    const auto replication = Replications.Value(replicationPathId, nullptr);
+    if (!replication) {
+        return {};
+    }
+    const auto pinOf = [](const NKikimrReplication::TReplicationConfig& config) {
+        return config.GetBootstrapStorage().GetExternalDataSource();
+    };
+    // A create interrupted by a forced drop has its pin only in the pending description.
+    auto pin = pinOf(replication->Description.GetConfig());
+    if (!pin.HasPathId() && replication->AlterData) {
+        pin = pinOf(replication->AlterData->Description.GetConfig());
+    }
+    if (!pin.HasPathId()) {
+        return {};
+    }
+    const auto storagePathId = TPathId::FromProto(pin.GetPathId());
+    const auto info = ExternalDataSources.Value(storagePathId, nullptr);
+    const auto* storagePath = PathsById.FindPtr(storagePathId);
+    if (!info || !storagePath || (*storagePath)->Dropped()) {
+        return {};
+    }
+    RemoveExternalDataSourceReference(storagePathId, replicationPathId);
+    ++info->AlterVersion;
+    PersistExternalDataSource(db, storagePathId, info);
+    ClearDescribePathCaches(*storagePath);
+    return storagePathId;
+}
+
 void TSchemeShard::PersistView(NIceDb::TNiceDb &db, TPathId pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
 
@@ -6907,10 +6944,19 @@ void TSchemeShard::DropNode(TPathElement::TPtr node, TStepId step, TTxId txId, N
     PersistUserAttributes(db, node->PathId, node->UserAttrs, nullptr);
 }
 
-void TSchemeShard::DropPaths(const THashSet<TPathId> &paths, TStepId step, TTxId txId, NIceDb::TNiceDb &db, const TActorContext &ctx) {
+THashSet<TPathId> TSchemeShard::DropPaths(const THashSet<TPathId> &paths, TStepId step, TTxId txId, NIceDb::TNiceDb &db, const TActorContext &ctx) {
+    THashSet<TPathId> changedOutside;
     for (auto id: paths) {
-        DropNode(PathsById.at(id), step, txId, db, ctx);
+        auto node = PathsById.at(id);
+        // The replication drop handler is bypassed here, so its storage reference is released here.
+        if (node->IsReplication()) {
+            if (const auto storage = PersistRemoveReplicationStorageReference(db, id); storage && !paths.contains(storage)) {
+                changedOutside.insert(storage);
+            }
+        }
+        DropNode(node, step, txId, db, ctx);
     }
+    return changedOutside;
 }
 
 TString TSchemeShard::FillBackupTxBody(TPathId pathId, const NKikimrSchemeOp::TBackupTask& task, ui32 shardNum, TMessageSeqNo seqNo) const

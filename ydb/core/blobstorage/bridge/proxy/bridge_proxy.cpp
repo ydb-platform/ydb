@@ -1,5 +1,6 @@
 #include "bridge_proxy.h"
 
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/dsproxy/dsproxy.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/util/stlog.h>
@@ -177,9 +178,12 @@ namespace NKikimr {
             return result;
         }
 
+        enum class ELeaseQuery : ui8 { None, Tablet, GroupFence };
+
         struct TRequestPayload {
             size_t Index;
             bool IsGetFallback;
+            ELeaseQuery LeaseQuery;
         };
 
         struct TRequest
@@ -872,7 +876,17 @@ namespace NKikimr {
             }
 
             std::unique_ptr<IEventBase> ProcessResponse(TThis& self, std::unique_ptr<TEvBlobStorage::TEvGetBlockResult> ev,
-                    const TBridgeInfo::TPile& /*pile*/, TRequestPayload& /*payload*/) {
+                    const TBridgeInfo::TPile& /*pile*/, TRequestPayload& payload) {
+                if (payload.LeaseQuery != ELeaseQuery::None) {
+                    const bool fence = payload.LeaseQuery == ELeaseQuery::GroupFence;
+                    if (ev->Status != NKikimrProto::OK || (fence && Info->GroupGeneration <= ev->BlockedGeneration)) {
+                        RestartNeeded = true;
+                        return nullptr;
+                    }
+                    if (fence) {
+                        return ResponsesPending ? nullptr : std::move(CombinedResponse);
+                    }
+                }
                 return ProcessFullQuorumResponse(self, std::move(ev));
             }
 
@@ -1416,6 +1430,22 @@ namespace NKikimr {
                 std::move(ev.TraceId));
         }
 
+        // the lease of the tablet leader is confirmed within the local pile when its node holds the lease of the pile and
+        // its part of the group gets every block
+        bool CanConfirmLeaseLocally(const TEvBlobStorage::TEvGetBlock& msg, const NKikimrBridge::TGroupState& state,
+                TBridgePileId authorityPileId) const {
+            const auto *pile = BridgeInfo->SelfNodePile;
+            if (!msg.LeaderLeaseDuration || NBridge::MaxLocalLease < msg.LeaderLeaseDuration || authorityPileId ||
+                    !pile || !BridgeInfo->PileLease || Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::NONE) {
+                return false;
+            }
+            const auto *grant = NBridge::GetLocalLeaseGrant(*StorageConfig, pile->BridgePileId);
+            return grant && BridgeInfo->PileLease->Holds(grant->GetEpoch(), TActivationContext::Monotonic()) &&
+                PartHoldsEverything(state, *pile, authorityPileId) &&
+                // an older group state may still trust a part that missed blocks before BSC reset it
+                (!IsDynamicGroup(GroupId) || state.GetClusterStateGeneration() >= grant->GetMinGroupClusterStateGeneration());
+        }
+
         template<typename TEvent>
         void HandleProxyRequest(TAutoPtr<TEventHandle<TEvent>>& ev, std::optional<TDuration> routingBudget = {}) {
             if (Passthrough) {
@@ -1469,8 +1499,30 @@ namespace NKikimr {
                 return;
             }
 
+            auto makeRequest = [&] {
+                auto request = std::make_shared<TRequest>(ev->Sender, ev->Cookie, std::unique_ptr<TEvent>(ev->Release().Release()),
+                    Info, *this, ev->GetTypeRewrite(), std::move(ev->TraceId));
+                request->BridgeInfo = BridgeInfo;
+                request->RoutingBudget = routingBudget;
+                return request;
+            };
+
             // decide which piles get the request with the group state and the cluster state we have now
             const TBridgePileId authorityPileId = NBridge::GetAuthorityPileId(state);
+            if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGetBlock>) {
+                auto& msg = *ev->Get();
+                if (CanConfirmLeaseLocally(msg, state, authorityPileId)) {
+                    msg.LeaderLeaseDuration = {}; // any retry must use the ordinary route
+                    auto request = makeRequest();
+                    auto query = [&](ELeaseQuery kind, ui64 tabletId) {
+                        auto block = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, msg.Deadline);
+                        SendQuery(request, BridgeInfo->SelfNodePile->BridgePileId, std::move(block), {.LeaseQuery = kind});
+                    };
+                    query(ELeaseQuery::Tablet, msg.TabletId);
+                    query(ELeaseQuery::GroupFence, BridgeGroupFenceTabletId);
+                    return;
+                }
+            }
             std::vector<std::tuple<TBridgePileId, std::unique_ptr<IEventBase>>> subrequests;
             std::vector<TBridgePileId> deferredGetPiles;
             bool hasTrustedPile = false;
@@ -1538,12 +1590,8 @@ namespace NKikimr {
                 return;
             }
 
-            std::unique_ptr<TEvent> evPtr(ev->Release().Release());
-            const TEvent& originalRequest = *evPtr;
-            auto request = std::make_shared<TRequest>(ev->Sender, ev->Cookie, std::move(evPtr), Info, *this,
-                    ev->GetTypeRewrite(), std::move(ev->TraceId));
-            request->BridgeInfo = BridgeInfo;
-            request->RoutingBudget = routingBudget;
+            const TEvent& originalRequest = *ev->Get();
+            auto request = makeRequest();
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGet>) {
                 std::get<TRequest::TGetState>(request->State).DeferredPiles = std::move(deferredGetPiles);
             }
@@ -1706,7 +1754,7 @@ namespace NKikimr {
                     }
                 }
 
-                if (msg->Status == NKikimrProto::RACE) {
+                if (msg->Status == NKikimrProto::RACE && item.Payload.LeaseQuery == ELeaseQuery::None) {
                     // route repeated request through node warden to ensure group info propagation before request gets restarted
                     auto [handle, common] = MakeRestartHandle(*request);
 
@@ -1787,6 +1835,11 @@ namespace NKikimr {
                         Y_ABORT_UNLESS(originalCommon);
                         SetExecutionRelay(*response, std::exchange(originalCommon->ExecutionRelay, {}));
                         Send(request->Sender, response.release(), 0, request->Cookie);
+                        request->Finished = true;
+                    } else if (request->RestartNeeded && item.Payload.LeaseQuery != ELeaseQuery::None) {
+                        // Falling back from a local confirmation doesn't spend a routing restart.
+                        redispatch = std::make_unique<IEventHandle>(SelfId(), request->Sender,
+                            request->OriginalRequest.release(), 0, request->Cookie);
                         request->Finished = true;
                     } else if (request->RestartNeeded) {
                         STLOG(PRI_INFO, BS_PROXY_BRIDGE, BPB13, "request restarted as its restoration source is out of"

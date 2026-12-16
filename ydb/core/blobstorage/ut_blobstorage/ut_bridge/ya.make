@@ -21,6 +21,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
         bridge_get.cpp
         bridge_group_deletion.cpp
         bridge_keep_flags.cpp
+        bridge_local_leases.cpp
         bridge_mixed_storage.cpp
         bridge_piles.cpp
         bridge_pile_connectivity.cpp
@@ -38,6 +39,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
     PEERDIR(
         ydb/core/blobstorage/bridge/syncer
         ydb/core/blobstorage/ut_blobstorage/lib
+        ydb/core/tablet_flat/test/libs/exec
     )
 
 END()

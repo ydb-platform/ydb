@@ -371,6 +371,9 @@ namespace NKikimr::NBsController {
         const TActorId ControllerId;
         const TGroupId GroupId;
         const std::optional<TBlobDepotDeleteQueueInfo> DeleteInfo;
+        std::optional<ui32> LocalLeasesFenced; // generation of the decommitted group fenced (see NBridge::MaxLocalLease)
+        ui32 PendingFences = 0;
+        bool FenceFailed = false;
 
     private:
         class TTxUpdateGroup : public TTransactionBase<TBlobStorageController> {
@@ -524,6 +527,9 @@ namespace NKikimr::NBsController {
 
             switch (*group->VirtualGroupState) {
                 case NKikimrBlobStorage::EVirtualGroupState::NEW:
+                    if (NeedsLocalLeaseFence(*group)) {
+                        return FenceLocalLeases(*group);
+                    }
                     HiveCreate(group);
                     break;
 
@@ -543,6 +549,39 @@ namespace NKikimr::NBsController {
 
                 default:
                     Y_ABORT();
+            }
+        }
+
+        // parts of the decommitted bridged group stop getting tablet blocks, so local lease confirmations by them are
+        // retired first, while the group still takes writes
+        bool NeedsLocalLeaseFence(const TGroupInfo& group) const {
+            return group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING && group.BridgeGroupInfo &&
+                Self->StorageConfig && Self->StorageConfig->GetClusterStateDetails().HasLocalGetBlock() &&
+                LocalLeasesFenced != group.Generation;
+        }
+
+        void FenceLocalLeases(const TGroupInfo& group) {
+            if (PendingFences) {
+                return;
+            }
+            FenceFailed = false;
+            PendingFences = Self->SendLocalLeaseFence(SelfId(), group, group.Generation);
+            if (!PendingFences) {
+                LocalLeasesFenced = group.Generation;
+                Bootstrap();
+            }
+        }
+
+        void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
+            Y_ABORT_UNLESS(PendingFences);
+            FenceFailed |= ev->Get()->Status != NKikimrProto::OK;
+            if (--PendingFences) {
+                return;
+            } else if (FenceFailed) {
+                Schedule(TDuration::Seconds(1), new TEvents::TEvBootstrap);
+            } else {
+                LocalLeasesFenced = static_cast<ui32>(ev->Cookie);
+                Bootstrap();
             }
         }
 
@@ -1011,6 +1050,7 @@ namespace NKikimr::NBsController {
                 hFunc(TEvHive::TEvReassignOnDecommitGroupReply, Handle);
                 hFunc(TEvHive::TEvDeleteTabletReply, Handle);
                 hFunc(TEvBlobDepot::TEvApplyConfigResult, Handle);
+                hFunc(TEvBlobStorage::TEvBlockResult, Handle);
 
                 default:
                     Y_DEBUG_ABORT("unexpected event Type# %08" PRIx32, type);

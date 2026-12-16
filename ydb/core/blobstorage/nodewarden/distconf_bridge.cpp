@@ -52,6 +52,18 @@ namespace NKikimr::NStorage {
             }
         }
 
+        // persist the bridge config setting of local lease confirmation; the grants are issued before commit
+        void ApplyLocalLeaseConfirmation(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+                NKikimrBridge::TClusterStateDetails *details, NKikimrBridge::TPileRegistry *registry) {
+            if (!bridgeConfig.GetEnableLocalLeaseConfirmation()) {
+                details->ClearLocalGetBlock();
+                return;
+            }
+            details->MutableLocalGetBlock();
+            // nodes not keeping pile leases must not be the ones to change their states, even after this is disabled
+            registry->SetRequiredFeatureLevel(Max<ui32>(registry->GetRequiredFeatureLevel(), BridgeFeatureLevelLocalLeases));
+        }
+
     } // anonymous
 
     bool TDistributedConfigKeeper::UpdateBridgeConfig(NKikimrBlobStorage::TStorageConfig *config) {
@@ -193,6 +205,7 @@ namespace NKikimr::NStorage {
         if (config->GetBlobStorageConfig().StoragePoolPileOverridesSize()) {
             next.SetRequiredFeatureLevel(Max<ui32>(next.GetRequiredFeatureLevel(), BridgeFeatureLevelPileOverrides));
         }
+        ApplyLocalLeaseConfirmation(bridgeConfig, details, &next);
         config->MutableClusterStateDetails()->MutablePileRegistry()->Swap(&next);
         return std::nullopt;
     }
@@ -210,12 +223,13 @@ namespace NKikimr::NStorage {
         if (config->GetBlobStorageConfig().StoragePoolPileOverridesSize()) {
             config->MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevelPileOverrides);
         }
+        auto *details = config->MutableClusterStateDetails();
         if (cfg.BridgeConfig->GetEnableNonUniformStorage()) {
-            auto *details = config->MutableClusterStateDetails();
             details->SetNonUniformStorageEnabled(true);
             details->MutablePileRegistry()->SetRequiredFeatureLevel(Max<ui32>(
                 details->GetPileRegistry().GetRequiredFeatureLevel(), BridgeFeatureLevelNonUniformStorage));
         }
+        ApplyLocalLeaseConfirmation(*cfg.BridgeConfig, details, details->MutablePileRegistry());
     }
 
     std::optional<TString> TDistributedConfigKeeper::TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config) {
@@ -229,6 +243,14 @@ namespace NKikimr::NStorage {
             return error;
         } else if (auto error = ExtractStateStorageConfig(config)) { // extract final state storage config
             return error;
+        }
+        if (config->GetClusterStateDetails().HasLocalGetBlock()) { // needs final cluster state and static groups
+            const auto grants = NBridge::MakeLocalLeaseGrants(config->GetPrevConfig(), *config);
+            auto *piles = config->MutableClusterStateDetails()->MutableLocalGetBlock()->MutablePiles();
+            piles->Clear();
+            for (const auto& grant : grants) {
+                piles->Add()->CopyFrom(grant);
+            }
         }
         return std::nullopt;
     }
@@ -272,13 +294,16 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::UpdateClusterStateGeneration(NKikimrBlobStorage::TStorageConfig *config) {
-        if (config->HasClusterState() && (!config->GetPrevConfig().GetGeneration() ||
-                !config->GetPrevConfig().HasClusterState() || // conversion from non-bridged cluster
-                !NBridge::IsSameClusterState(config->GetClusterState(), config->GetPrevConfig().GetClusterState()))) {
+        const auto& prev = config->GetPrevConfig();
+        // enabling local lease confirmation starts a new cluster state too: its grants trust only the group states made for
+        // it, and BSC making them knows the grants and fences the parts that stop getting blocks
+        const bool localLeasesEnabled = config->GetClusterStateDetails().HasLocalGetBlock() &&
+            !prev.GetClusterStateDetails().HasLocalGetBlock();
+        if (config->HasClusterState() && (!prev.GetGeneration() || !prev.HasClusterState() || localLeasesEnabled ||
+                !NBridge::IsSameClusterState(config->GetClusterState(), prev.GetClusterState()))) {
             // update cluster state generation if something has changed
             // the cluster bridged again goes on with the generations of the one rolled back, so that they don't repeat
             // (requests expecting the generation, nodes of piles removed then knowing newer ones)
-            const auto& prev = config->GetPrevConfig();
             ui64 prevGeneration = 0;
             if (prev.HasClusterState()) {
                 prevGeneration = prev.GetClusterState().GetGeneration();
@@ -467,7 +492,8 @@ namespace NKikimr::NStorage {
         *details->MutablePileRegistry() = NBridge::MakeImpliedPileRegistry(bridgeConfig);
         // nodes of older versions don't handle inline piles (their VDisks abort, their bridge proxies loop), so they
         // must neither get the converted config nor connect to the ones having it
-        details->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevel);
+        details->MutablePileRegistry()->SetRequiredFeatureLevel(GetConversionBridgeFeatureLevel(bridgeConfig));
+        ApplyLocalLeaseConfirmation(bridgeConfig, details, details->MutablePileRegistry());
         if (config->HasBridgeRollback()) {
             // the cluster has been bridged and rolled back before; static group ids are never reused
             details->SetNextStaticGroupId(config->GetBridgeRollback().GetNextStaticGroupId());

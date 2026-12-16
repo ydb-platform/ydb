@@ -445,13 +445,7 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
                         == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
                     && GetIndexType(indexDescription) != NKikimrSchemeOp::EIndexTypeGlobalAsync)
             {
-                auto& replicationConfig = *implTableDesc.MutableReplicationConfig();
-                replicationConfig.CopyFrom(baseTableDescription.GetReplicationConfig());
-                if (tx.GetInternal() && indexedTable.GetPrepareCdc()
-                    && replicationConfig.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTING)
-                {
-                    replicationConfig.ClearImportState();
-                }
+                implTableDesc.MutableReplicationConfig()->CopyFrom(baseTableDescription.GetReplicationConfig());
             }
 
             auto scheme = TransactionTemplate(

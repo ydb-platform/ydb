@@ -991,23 +991,29 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             auto& replica = *create->Record.MutableTransaction(0)->MutableCreateTable()->MutableReplicationConfig();
             replica.SetMode(TConfig::REPLICATION_MODE_READ_ONLY);
             replica.SetConsistencyLevel(TConfig::CONSISTENCY_LEVEL_ROW);
-            replica.SetImportState(TConfig::IMPORTING);
             Owner.ToProto(replica.MutableOwnerPathId());
             AsyncSend(Runtime, SchemeShard, create);
             TestModificationResult(Runtime, TxId);
             Env.TestWaitNotification(Runtime, TxId);
 
-            AsyncSend(Runtime, SchemeShard, InternalTransaction(CreateCdcStreamRequest(++TxId, "/MyRoot", Sprintf(R"(
+            CreateFeed("Feed", Owner, NKikimrScheme::StatusAccepted, streamSettings);
+            Env.TestWaitNotification(Runtime, TxId);
+            Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl", true).GetPathDescription();
+        }
+
+        void CreateFeed(const char* name, const NKikimr::TPathId& owner, NKikimrScheme::EStatus expected,
+                const char* streamSettings = "")
+        {
+            auto* request = InternalTransaction(CreateCdcStreamRequest(++TxId, "/MyRoot", Sprintf(R"(
                 TableName: "Table"
                 StreamDescription {
-                    Name: "Feed" Mode: ECdcStreamModeKeysOnly Format: ECdcStreamFormatJson State: ECdcStreamStateDisabled
+                    Name: "%s" Mode: ECdcStreamModeKeysOnly Format: ECdcStreamFormatJson State: ECdcStreamStateDisabled
                     %s
                 }
-            )", streamSettings))));
-            TestModificationResult(Runtime, TxId);
-            Env.TestWaitNotification(Runtime, TxId);
-
-            Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl", true).GetPathDescription();
+            )", name, streamSettings)));
+            owner.ToProto(request->Record.MutableTransaction(0)->MutableExpectedReplicationOwnerPathId());
+            AsyncSend(Runtime, SchemeShard, request);
+            TestModificationResult(Runtime, TxId, expected);
         }
 
         void AlterTopic(const auto& edit, const NKikimr::TPathId* owner, NKikimrScheme::EStatus expected) {
@@ -1050,14 +1056,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
         void PrepareHandoff() {
             Attach(NKikimrScheme::StatusAccepted);
-            Env.TestWaitNotification(Runtime, TxId);
-
-            auto* request = InternalTransaction(AlterTableRequest(++TxId, "/MyRoot", R"(Name: "Table")"));
-            auto& replica = *request->Record.MutableTransaction(0)->MutableAlterTable()->MutableReplicationConfig();
-            replica = DescribePath(Runtime, "/MyRoot/Table").GetPathDescription().GetTable().GetReplicationConfig();
-            replica.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
-            AsyncSend(Runtime, SchemeShard, request);
-            TestModificationResult(Runtime, TxId);
             Env.TestWaitNotification(Runtime, TxId);
         }
 
@@ -1115,6 +1113,12 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         }
 
     };
+
+    Y_UNIT_TEST(CdcCreationRejectsForeignReplication) {
+        TCdcAttachmentFixture test;
+        const NKikimr::TPathId other(test.SchemeShard, test.Owner.LocalPathId + 1);
+        test.CreateFeed("Other", other, NKikimrScheme::StatusPreconditionFailed);
+    }
 
     Y_UNIT_TEST(CdcHandoffRequiresExplicitStreamCommand) {
         using TConfig = NKikimrSchemeOp::TTableReplicationConfig;

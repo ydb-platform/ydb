@@ -423,6 +423,37 @@ const TPath::TChecker& TPath::TChecker::NotReadOnlyColumnTable(EStatus status) c
         << " (" << BasicPathInfo(Path.Base()) << ")");
 }
 
+const TPath::TChecker& TPath::TChecker::CanCreateCdcStream(const NKikimrSchemeOp::TModifyScheme& tx) const {
+    if (Failed) {
+        return *this;
+    }
+    if (!tx.HasExpectedReplicationOwnerPathId()) {
+        if (tx.GetInternal() && Path.IsImportingReplica()) {
+            return *this;
+        }
+        return NotAsyncReplicaTable();
+    }
+
+    const auto& stream = tx.GetCreateCdcStream().GetStreamDescription();
+    if (!tx.GetInternal() || stream.GetState() != NKikimrSchemeOp::ECdcStreamStateDisabled) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replication requires an internal disabled changefeed");
+    }
+
+    const auto expected = TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
+    const auto& config = Path.SS->Tables.at(Path.Base()->PathId)->ReplicationConfig();
+    const bool owned = config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == expected;
+    if (!expected.OwnerId || !expected.LocalPathId || !owned) {
+        return Fail(EStatus::StatusPreconditionFailed, "Changefeed replication owner mismatch");
+    }
+
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    const bool importing = config.GetImportState() == TConfig::WAITING_IMPORT || config.GetImportState() == TConfig::IMPORTING;
+    if (config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY || importing) {
+        return Fail(EStatus::StatusPreconditionFailed, "Changefeed requires a read-only replica outside import");
+    }
+    return *this;
+}
+
 const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTable(EStatus status) const {
     if (Failed) {
         return *this;

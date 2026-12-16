@@ -47,6 +47,6 @@ void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
     const TPath& path,
     TTxId op = InvalidTxId,
-    bool internal = false);
+    const NKikimrSchemeOp::TModifyScheme& tx = {});
 
 } // namespace NKikimr::NSchemeShard::NCdcStreamAtTable

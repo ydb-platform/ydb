@@ -23,7 +23,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal = false,
+    const TTxTransaction& tx = {},
     bool isAsyncReplication = false);
 
 void DoCreateStreamImpl(
@@ -33,7 +33,7 @@ void DoCreateStreamImpl(
     const TPath& tablePath,
     const bool acceptExisted,
     const bool initialScan,
-    const bool internal = false);
+    const TTxTransaction& tx = {});
 
 void DoCreateStream(
     TVector<ISubOperation::TPtr>& result,
@@ -43,7 +43,7 @@ void DoCreateStream(
     const TPath& tablePath,
     const bool acceptExisted,
     const bool initialScan,
-    const bool internal = false);
+    const TTxTransaction& tx = {});
 
 std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,

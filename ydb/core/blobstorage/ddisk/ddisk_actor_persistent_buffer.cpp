@@ -1036,6 +1036,13 @@ namespace NKikimr::NDDisk {
                     Schedule(delay, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
                 } else {
                     if (removal.Request) {
+                        if (success) {
+                            // the registration is retired, and so is the tablet's connection to it, unless a newer one;
+                            // CheckQuery resolved the request's credentials to the tablet's when it was accepted
+                            const TQueryCredentials creds(removal.Request->Get<TEvUnregisterPersistentBuffer>()->Record.GetCredentials());
+                            DropTabletConnections(key.TabletId, creds.Generation,
+                                EConnectionTokenInvalidationReason::PersistentBufferUnregistered, key.DirectBlockGroupIndex);
+                        }
                         SendReply(*removal.Request, std::make_unique<TEvUnregisterPersistentBufferResult>(inflight.Status, inflight.ErrorMessage));
                     }
                     PersistentBufferRemovals.erase(key);
@@ -2021,6 +2028,9 @@ namespace NKikimr::NDDisk {
             return;
         }
         if (!PersistentBufferBarriersManager.HasBarrier(key.TabletId, key.DirectBlockGroupIndex)) {
+            // nothing to retire, yet the tablet's connection to it is released all the same, unless a newer one
+            DropTabletConnections(key.TabletId, creds.Generation,
+                EConnectionTokenInvalidationReason::PersistentBufferUnregistered, key.DirectBlockGroupIndex);
             SendReply(*ev, std::make_unique<TEvUnregisterPersistentBufferResult>(TStatus::INCORRECT_REQUEST, "registration is not found"));
             return;
         }

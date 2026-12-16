@@ -454,6 +454,26 @@ public:
             params.MutableStaticCredentials()->ClearPassword();
         }
         reply->Record.MutableConsistencySettings()->CopyFrom(replication->GetConfig().GetConsistencySettings());
+        if (const auto& bootstrap = replication->GetBootstrap();
+            bootstrap.Phase != TReplication::EBootstrapPhase::None)
+        {
+            using TProto = NKikimrReplication::TBootstrapState;
+            auto& out = *reply->Record.MutableBootstrapState();
+            static_assert(static_cast<int>(TReplication::EBootstrapPhase::Completed) == TProto::COMPLETED);
+            out.SetPhase(static_cast<TProto::EPhase>(bootstrap.Phase));
+            out.SetBootstrapId(bootstrap.Id);
+            out.SetAttempt(bootstrap.Attempt);
+            if (bootstrap.Prefix) {
+                out.SetPrefix(bootstrap.Prefix);
+            }
+            if (bootstrap.ExportId) {
+                out.SetExportId(bootstrap.ExportId);
+            }
+            if (bootstrap.ImportId) {
+                out.SetImportId(bootstrap.ImportId);
+            }
+        }
+
         if (replication->GetConfig().HasAvailabilityPeriod()) {
             reply->Record.MutableAvailabilityPeriod()->CopyFrom(replication->GetConfig().GetAvailabilityPeriod());
         } else if (!replication->GetConfig().HasTransferSpecific()) {

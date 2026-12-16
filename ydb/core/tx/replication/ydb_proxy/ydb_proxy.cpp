@@ -578,6 +578,13 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
         Call<TEvYdbProxy::TEvForgetOperationResponse>(ev, &TOperationClient::Forget);
     }
 
+    void Handle(TEvYdbProxy::TEvListExportToS3OperationsRequest::TPtr& ev) {
+        using TList = NThreading::TFuture<NYdb::NOperation::TOperationsList<TExportToS3Response>> (TOperationClient::*)(
+            std::uint64_t, const std::string&);
+        Call<TEvYdbProxy::TEvListExportToS3OperationsResponse>(ev,
+            static_cast<TList>(&TOperationClient::List<TExportToS3Response>));
+    }
+
     static TCommonClientSettings BaseSettings(const TString& endpoint, const TString& database, bool ssl, const TString& caCert) {
         return TCommonClientSettings()
             .DiscoveryEndpoint(endpoint)
@@ -652,6 +659,7 @@ public:
             hFunc(TEvYdbProxy::TEvGetExportToS3OperationRequest, Handle);
             hFunc(TEvYdbProxy::TEvCancelOperationRequest, Handle);
             hFunc(TEvYdbProxy::TEvForgetOperationRequest, Handle);
+            hFunc(TEvYdbProxy::TEvListExportToS3OperationsRequest, Handle);
 
         default:
             return StateBase(ev);

@@ -794,6 +794,13 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.GetStatus(), NYdb::EStatus::NOT_FOUND,
                 ev->Get()->Result.GetIssues().ToOneLineString());
         }
+        {
+            auto ev = env.Send<TEvYdbProxy::TEvListExportToS3OperationsResponse>(
+                new TEvYdbProxy::TEvListExportToS3OperationsRequest(10, ""));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_C(ev->Get()->Result.IsSuccess(), ev->Get()->Result.GetIssues().ToOneLineString());
+            UNIT_ASSERT(ev->Get()->Result.GetList().empty());
+        }
     }
 
     template <typename Env>

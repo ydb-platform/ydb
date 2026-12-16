@@ -5,6 +5,9 @@
 #include <library/cpp/http/server/http.h>
 #include <library/cpp/cgiparam/cgiparam.h>
 
+#include <util/system/guard.h>
+#include <util/system/mutex.h>
+
 #include <atomic>
 #include <functional>
 
@@ -25,6 +28,8 @@ public:
         TString PartialReadPath;
         ui32 PartialReadFailures;
         std::function<TString(TStringBuf method, TStringBuf path)> ErrorResponse;
+        // As ErrorResponse, with the request headers (for example, to tell credentials apart).
+        std::function<TString(TStringBuf method, TStringBuf path, const THttpHeaders& headers)> ErrorResponseWithHeaders;
 
         TSettings();
         explicit TSettings(ui16 port);
@@ -89,6 +94,7 @@ private:
     bool ShouldFailPartialRead(TStringBuf path);
 
     const TSettings Settings;
+    TMutex Lock;
     THashMap<TString, TString> Data;
 
     std::atomic<ui32> PartialReadFailuresLeft;

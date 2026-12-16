@@ -12,6 +12,9 @@
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/event_log/audit_event_log_writer.h>
+#include <ydb/core/kqp/event_log/kqp_event_log_writer.h>
+#include <ydb/core/kqp/event_log/tli_event_log_writer.h>
 #include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
@@ -1970,8 +1973,6 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
         LogSettings->SetUseLocalTimestamps(logConfig.GetUseLocalTimestamps());
     }
 
-    NConsole::ApplyLogSinkSettings(logConfig, *LogSettings);
-
     // Configure short host name in all log formats
     TString fullHostName = HostName();
     size_t firstDot = fullHostName.find_first_of('.');
@@ -1999,6 +2000,25 @@ GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
     return settings;
 }
 
+NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings
+GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+
+    NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings settings;
+
+    settings.DatabasePath = effective.GetDatabasePath();
+    settings.TableName = effective.GetTableName();
+    settings.MaxBatchSize = effective.GetMaxBatchSize();
+    settings.FlushBatchSize = effective.GetFlushBatchSize();
+
+    settings.FlushTimeout = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
+
+    settings.TableShardsCount = effective.GetTableShardsCount();
+    settings.MaxWriteAttempts = effective.GetMaxWriteAttempts();
+    settings.MaxActiveWrites = effective.GetMaxActiveWrites();
+    settings.TryCreateTimeout = TDuration::MilliSeconds(effective.GetTryCreateTimeout());
+    return settings;
+}
+
 std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
 
     auto eventSource = sink.GetSource();
@@ -2009,10 +2029,38 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrCo
         return std::make_shared<Class>(GetSettings(sink));                                     \
     }
 
+// Create event sinks
+#define TRY_CREATE_EVENT_SINK(TemplateClass, LogClass, GetSettings) \
+    TRY_CREATE_SINK(TemplateClass <LogClass>, GetSettings);
+
+#define TRY_CREATE_EVENT_SINKS(TemplateClass, GetSettings)                                                \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TKqpEventLog, GetSettings);                     \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TDataShardTliEventLog, GetSettings);            \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TSessionTliEventLog, GetSettings);              \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TSchemeShardEventLog, GetSettings);     \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcProxyEventLog, GetSettings);       \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcConnEventLog, GetSettings);        \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcLoginEventLog, GetSettings);       \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TMonitoringEventLog, GetSettings);      \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TAuditServiceEventLog, GetSettings);    \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TBscEventLog, GetSettings);             \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TDistconfEventLog, GetSettings);        \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TWebLoginEventLog, GetSettings);        \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TConsoleEventLog, GetSettings);
+
     // Common logs to otel
     TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
 
+    // Write event logs to otel (full form)
+    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TFullOtelLogWriter, GetBaseOtelSettings);
+
+    // Write event logs to columnshard
+    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TColumnShardLogWriter, GetColumnShardDatabaseSettings);
+
 #undef TRY_CREATE_SINK
+#undef TRY_CREATE_EVENT_SINK
+#undef TRY_CREATE_EVENT_SINKS
+
     return nullptr;
 }
 

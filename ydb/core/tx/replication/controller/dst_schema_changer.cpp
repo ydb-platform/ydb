@@ -369,6 +369,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
         TString dropped;
         for (const auto& index : current.GetTableIndexes()) {
+            // The CDC reader skips legacy Bloom objects, so their absence is not a DROP INDEX.
+            if (index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter
+                && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
+                continue;
+            }
             const auto it = desired.find(index.GetName());
             if (it == desired.end()) {
                 if (dropped) {

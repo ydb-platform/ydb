@@ -1,5 +1,6 @@
 #include "json_change_record.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
 #include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/protos/base.pb.h>
@@ -680,6 +681,12 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
         Sort(names);
         for (const auto& name : names) {
             const auto& definition = table["indexes"][name];
+            // Legacy Bloom objects can differ by shard and reference dropped columns.
+            // Keep the index snapshot present even if all its entries are skipped.
+            if (definition["type"].GetString() == "LocalBloomFilter" && HasAppData()
+                && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
+                continue;
+            }
             auto* index = indexes->AddItems();
             index->SetName(name);
             index->SetType(definition["type"].GetString());

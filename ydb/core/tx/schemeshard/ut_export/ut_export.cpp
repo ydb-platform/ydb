@@ -25,6 +25,7 @@
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
+#include <ydb/core/tx/schemeshard/schemeshard_export_flow_proposals.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -2280,7 +2281,7 @@ namespace {
             const auto& sharding = describe.GetPathDescription().GetColumnTableDescription().GetSharding();
             ui64 rows = 0;
             for (const ui64 shardId : sharding.GetColumnShards()) {
-                NTxUT::TShardReader reader(Runtime(), shardId, pathId, NOlap::TSnapshot(0, 0));
+                NTxUT::TShardReader reader(Runtime(), shardId, pathId, NKikimr::NOlap::TSnapshot(0, 0));
                 reader.SetReplyColumnIds({1});
                 const auto batch = reader.ReadAll();
                 UNIT_ASSERT(reader.IsCorrectlyFinished());
@@ -7225,7 +7226,8 @@ state: STATE_ENABLED
         )");
     }
 
-    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port, bool encrypted, bool syncIndex) {
+    ui64 AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port,
+            bool encrypted, bool syncIndex, bool legacyBloom = false) {
         ui64 txId = 100;
         runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
         const TString syncIndexDesc = syncIndex ? R"(
@@ -7235,7 +7237,16 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobal
             }
         )" : "";
-        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        const TString legacyBloomDesc = legacyBloom ? R"(
+            IndexDescription {
+              Name: "idx_bloom_1"
+              KeyColumnNames: ["key"]
+              Type: EIndexTypeLocalBloomFilter
+              State: EIndexStateReady
+              BloomFilterDescription { FalsePositiveProbability: 0.05 }
+            }
+        )" : "";
+        const auto schema = Sprintf(R"(
             TableDescription {
               Name: "Table"
               Columns { Name: "key" Type: "Uint64" }
@@ -7248,7 +7259,15 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobalAsync
             }
             %s
-        )", syncIndexDesc.c_str()));
+            %s
+        )", legacyBloomDesc.c_str(), syncIndexDesc.c_str());
+        if (legacyBloom) {
+            runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(CreateIndexedTableRequest(++txId, "/MyRoot", schema)));
+            TestModificationResult(runtime, txId);
+        } else {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", schema);
+        }
         env.TestWaitNotification(runtime, txId);
 
         const TString encryptionSettings = encrypted ? R"(
@@ -7257,7 +7276,8 @@ state: STATE_ENABLED
               symmetric_key { key: "0123456789012345" }
             }
         )" : "";
-        TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        const ui64 exportId = ++txId;
+        TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
@@ -7271,8 +7291,8 @@ state: STATE_ENABLED
               %s
             }
         )", port, encryptionSettings.c_str()));
-        env.TestWaitNotification(runtime, txId);
-        TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        env.TestWaitNotification(runtime, exportId);
+        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
 
         const auto readFile = [&](const TString& name) {
             const auto& content = s3Mock.GetData().at("/Backup/Table/" + name + (encrypted ? ".enc" : ""));
@@ -7326,6 +7346,7 @@ state: STATE_ENABLED
                 NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady),
             });
         }
+        return exportId;
     }
 
     Y_UNIT_TEST(IndexMaterializationMixed) {
@@ -7336,6 +7357,27 @@ state: STATE_ENABLED
     Y_UNIT_TEST(IndexMaterializationAsyncEncrypted) {
         EnvOptions().EnableIndexMaterialization(true);
         AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, false);
+    }
+
+    Y_UNIT_TEST(IndexMaterializationWithLegacyBloom) {
+        EnvOptions().EnableIndexMaterialization(true);
+        const auto exportId = AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(),
+            false /* encrypted */, true /* syncIndex */, true /* legacyBloom */);
+
+        // Check encrypted numbering on the same items. A full encrypted export still lacks IVs for impl tables.
+        auto* ss = dynamic_cast<TSchemeShard*>(Runtime().FindActor(ResolveTablet(Runtime(), TTestTxConfig::SchemeShard)));
+        UNIT_ASSERT(ss);
+        Runtime().RunCall([&] {
+            auto info = *ss->Exports.at(exportId);
+            UNIT_ASSERT_VALUES_EQUAL(info.Items.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(info.Items[1].SourcePathName, "z_sync/indexImplTable");
+            Ydb::Export::ExportToS3Settings settings;
+            UNIT_ASSERT(settings.ParseFromString(info.Settings));
+            settings.mutable_encryption_settings()->set_encryption_algorithm("AES-128-GCM");
+            UNIT_ASSERT(settings.SerializeToString(&info.Settings));
+            UNIT_ASSERT_VALUES_EQUAL(ExportItemDestinationPrefix(ss, info, 1), "Backup/Table/001");
+            return true;
+        });
     }
 
     Y_UNIT_TEST(IndexMaterializationGlobalVectorKmeansTree) {

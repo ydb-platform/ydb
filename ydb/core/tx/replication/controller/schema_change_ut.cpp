@@ -838,6 +838,7 @@ struct TSchemaAltererTestEnv {
     TActorId Alterer;
     TPathId DstPathId = TPathId(1, 1);
     NKikimrReplication::TSchemaChange Schema;
+    bool WithLegacyBloomIndex = false;
 
     TSchemaAltererTestEnv(const NKikimrReplication::TSchemaChange& schema, ui64 dstAlterTxId,
             bool stopBeforeTableChange = false, bool globalConsistency = false)
@@ -901,6 +902,15 @@ struct TSchemaAltererTestEnv {
             index->SetType(NKikimrSchemeOp::EIndexTypeGlobal);
             index->SetState(NKikimrSchemeOp::EIndexStateReady);
             index->AddKeyColumnNames("value");
+        }
+
+        if (WithLegacyBloomIndex) {
+            auto* index = table->AddTableIndexes();
+            index->SetName("by_key");
+            index->SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+            index->SetState(NKikimrSchemeOp::EIndexStateReady);
+            index->AddKeyColumnNames("key");
+            index->MutableBloomFilterDescription()->SetFalsePositiveProbability(0.05);
         }
 
         Runtime.Send(Alterer, PipeCache, description.Release());
@@ -3709,6 +3719,27 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT(result->Get()->StoppedBeforeTableChange);
+        env.ExpectUnlink();
+    }
+
+    Y_UNIT_TEST(AddColumnIgnoresLegacyBloomIndex) {
+        auto schema = MakeSchemaChange();
+        schema.MutableIndexes();
+        TSchemaAltererTestEnv env(schema, 100);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        env.WithLegacyBloomIndex = true;
+
+        env.ReplyMatchingDescription(false, false, true /* withoutExtraColumn */);
+        const auto tx = env.GrabAlter();
+        UNIT_ASSERT(tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable);
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetAlterTable().ColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetAlterTable().GetColumns(0).GetName(), "extra");
+
+        env.CompleteAlter(100);
+        env.ReplyMatchingDescription();
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT(result->Get()->NotReplicatedIndexes.empty());
         env.ExpectUnlink();
     }
 

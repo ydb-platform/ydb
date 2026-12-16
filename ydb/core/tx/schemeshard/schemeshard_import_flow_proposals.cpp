@@ -257,9 +257,14 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
 
+        const bool physicalBloomOnly = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
         if (!NeedToBuildIndexes(importInfo, itemIdx) && !FillIndexDescription(indexedTable, *item.Table,
-                ss->EnableCompactFulltextIndex, status, error)) {
+                ss->EnableCompactFulltextIndex, status, error, physicalBloomOnly)) {
             return nullptr;
+        }
+
+        if (physicalBloomOnly) {
+            RestoreRowTableBloomFilterSettings(tableDesc, *item.Table);
         }
 
         // Indexes whose materialized data in the backup does not fit the layout created in this
@@ -378,17 +383,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     }
 
     return propose;
-}
-
-THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
-    TSchemeShard* ss,
-    TTxId txId,
-    const TImportInfo& importInfo,
-    ui32 itemIdx
-) {
-    TString unused;
-    TVector<TString> unusedIndexesToBuild;
-    return CreateTablePropose(ss, txId, importInfo, itemIdx, unused, unusedIndexesToBuild);
 }
 
 template <typename TPath>

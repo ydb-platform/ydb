@@ -1,5 +1,6 @@
 #include "json_change_record.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/protos/change_exchange.pb.h>
@@ -8,6 +9,7 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
+#include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/core/tx/datashard/change_record.h>
 #include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 #include <ydb/library/aclib/user_context.h>
@@ -871,6 +873,46 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(first.SerializeAsString(), second.SerializeAsString());
         UNIT_ASSERT_VALUES_EQUAL(first.GetIndexes().GetItems(0).GetName(), "a");
         UNIT_ASSERT_VALUES_EQUAL(first.GetIndexes().GetItems(1).GetType(), "GlobalSync");
+    }
+
+    Y_UNIT_TEST(SchemaChangeWithLegacyBloomColumns) {
+        TActorSystemStub actorSystem;
+        actorSystem.AppData.FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        auto record = MakeIndexSchemaChangeRecord(
+            R"({"old":{"type":"LocalBloomFilter","indexColumns":["missing"],"dataColumns":["key"]}})");
+        NKikimrReplication::TSchemaChange schema;
+        TString error;
+        UNIT_ASSERT(!record->TryGetSchemaChange(schema, error));
+        schema.Clear();
+        actorSystem.AppData.FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
+        UNIT_ASSERT(schema.HasIndexes());
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes().ItemsSize(), 0);
+
+        auto global = MakeIndexSchemaChangeRecord(
+            R"({"idx_bloom_1":{"type":"GlobalSync","indexColumns":["missing"],"dataColumns":[]}})");
+        schema.Clear();
+        UNIT_ASSERT(!global->TryGetSchemaChange(schema, error));
+    }
+
+    Y_UNIT_TEST_TWIN(SchemaChangeWithBloomAndGlobalIndex, SchemeObjects) {
+        TActorSystemStub actorSystem;
+        actorSystem.AppData.FeatureFlags.SetEnableLocalIndexAsSchemeObject(SchemeObjects);
+        auto record = MakeIndexSchemaChangeRecord(R"json({
+            "by_key": {"type":"LocalBloomFilter","indexColumns":["key"],"dataColumns":[]},
+            "idx_bloom_1": {"type":"GlobalSync","indexColumns":["value"],"dataColumns":[]}
+        })json");
+        NKikimrReplication::TSchemaChange schema;
+        TString error;
+        UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes().ItemsSize(), SchemeObjects ? 2 : 1);
+        if (SchemeObjects) {
+            UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes().GetItems(0).GetType(), "LocalBloomFilter");
+        }
+        const auto& global = schema.GetIndexes().GetItems(SchemeObjects ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(global.GetName(), "idx_bloom_1");
+        UNIT_ASSERT_VALUES_EQUAL(global.GetType(), "GlobalSync");
+        UNIT_ASSERT_VALUES_EQUAL(global.GetIndexColumns(0), "value");
     }
 
     Y_UNIT_TEST(SchemaChangeRejectsInvalidIndexes) {

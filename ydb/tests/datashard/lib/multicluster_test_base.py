@@ -27,8 +27,9 @@ class MulticlusterTestBase():
         cls.clusters = [cls.build_cluster(), cls.build_cluster()]
 
     @classmethod
-    def build_cluster(cls):
+    def build_cluster(cls, **config_options):
         cluster = KiKiMR(KikimrConfigGenerator(erasure=cls.get_cluster_configuration(),
+                                               **config_options,
                                                extra_feature_flags=cls.get_extra_feature_flags(),
                                                disabled_feature_flags=cls.get_disabled_feature_flags(),
                                                extra_grpc_services=cls.get_extra_grpc_services(),

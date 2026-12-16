@@ -1820,12 +1820,12 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
     if (rec.GetCommitId()) {
         const auto tabletId = Self->TabletID();
         const auto& locks = rec.GetLocks();
-        if (!writeOp->HasVolatilePrepareFlag() || rec.OperationsSize() || rec.GetLockTxId()
-            || locks.GetOp() != NKikimrDataEvents::TKqpLocks::Commit || !locks.LocksSize()
-            || !IsIn(locks.GetSendingShards(), tabletId) || !IsIn(locks.GetReceivingShards(), tabletId))
-        {
+        const bool rollback = writeOp->IsImmediate() && locks.GetOp() == NKikimrDataEvents::TKqpLocks::Rollback;
+        const bool prepare = writeOp->HasVolatilePrepareFlag() && locks.GetOp() == NKikimrDataEvents::TKqpLocks::Commit
+            && locks.LocksSize() && IsIn(locks.GetSendingShards(), tabletId) && IsIn(locks.GetReceivingShards(), tabletId);
+        if (rec.OperationsSize() || rec.GetLockTxId() || (!rollback && !prepare)) {
             badRequest(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
-                "CommitId requires a volatile commit of existing locks with the shard participating in both directions");
+                "CommitId requires an immediate rollback or a volatile commit of existing locks with the shard participating in both directions");
             return writeOp;
         }
     }
@@ -1917,8 +1917,8 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
         writeOp->SetGlobalWriterFlag();
     }
 
-    // Make config checks for immediate op.
-    if (writeOp->IsImmediate()) {
+    // Rollback(CommitId) is local cleanup. KQP never schedules a plan step for it.
+    if (writeOp->IsImmediate() && !rec.GetCommitId()) {
         if (Config.NoImmediate() || (Config.ForceOnlineRW())) {
             YDB_LOG_INFO_CTX(TActivationContext::AsActorContext(), "Force immediate writeOp to online according to config",
                 {"txId", writeOp->GetTxId()},

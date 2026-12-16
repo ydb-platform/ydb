@@ -2584,6 +2584,10 @@ public:
     void PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ownerNodeId,
         const NKikimrDataEvents::TEvWriteResult& result);
     void PersistCommitLock(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested = false);
+    // Call after the last possible restart because sending a subscription cannot be rolled back.
+    void TrackCommitOwner(ui64 commitId, ui32 ownerNodeId);
+    bool HasCommitState(ui64 commitId) const { return CommitOwners.contains(commitId); }
+    bool CleanupCommit(ui64 commitId, TTransactionContext& txc);
 
     TConflictsCache& GetConflictsCache() { return ConflictsCache; }
 
@@ -3488,6 +3492,15 @@ private:
     TSnapshotManager SnapshotManager;
     TSchemaSnapshotManager SchemaSnapshotManager;
     TVolatileTxManager VolatileTxManager;
+    struct TCommitOwner {
+        ui32 NodeId;
+        bool CleanupRequested = false;
+    };
+    THashMap<ui64, TCommitOwner> CommitOwners;
+    void RestoreCommitOwner(ui64 commitId, ui32 ownerNodeId, bool cleanupRequested = false);
+    bool LoadCommitOwners(NIceDb::TNiceDb& db);
+    void StartCommitSubscriptions();
+    void ResumeCommitCleanup(ui64 commitId);
     TConflictsCache ConflictsCache;
     TCdcStreamScanManager CdcStreamScanManager;
     TCdcStreamHeartbeatManager CdcStreamHeartbeatManager;

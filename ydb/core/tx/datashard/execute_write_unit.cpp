@@ -675,8 +675,19 @@ public:
             return EExecutionStatus::Executed;
         }
 
-        NMiniKQL::TEngineHostCounters engineHostCounters;
         const ui64 txId = op->GetTxId();
+        const ui64 requestedCommitId = writeOp->GetCommitId();
+        // A rollback may precede the first local vote. Without saved state the
+        // regular rollback path below still releases locks supplied by KQP.
+        if (op->IsImmediate() && requestedCommitId && DataShard.HasCommitState(requestedCommitId)) {
+            if (!DataShard.CleanupCommit(requestedCommitId, txc)) {
+                return EExecutionStatus::Restart;
+            }
+            writeOp->SetWriteResult(NEvents::TDataEvents::TEvWriteResult::BuildCompleted(tabletId, txId));
+            return EExecutionStatus::ExecutedNoMoreRestarts;
+        }
+
+        NMiniKQL::TEngineHostCounters engineHostCounters;
         const auto mvccVersion = DataShard.GetMvccVersion(writeOp);
 
         TDataShardUserDb userDb(DataShard, txc.DB, op->GetGlobalTxId(), mvccVersion, engineHostCounters, TAppData::TimeProvider->Now());
@@ -699,12 +710,13 @@ public:
         bool keepOutReadSets = writeOp->IsOutRSStored();
 
         const auto* kqpLocks = writeTx->GetKqpLocks() ? &writeTx->GetKqpLocks().value() : nullptr;
-        const ui64 commitId = writeOp->GetCommitId();
+        const ui64 commitId = op->HasVolatilePrepareFlag() ? requestedCommitId : 0;
         const ui32 ownerNodeId = writeOp->GetTarget().NodeId();
         NIceDb::TNiceDb db(txc.DB);
 
         auto persistCommitResult = [&] {
             DataShard.PersistCommitResult(db, commitId, ownerNodeId, writeOp->GetWriteResult()->Record);
+            DataShard.TrackCommitOwner(commitId, ownerNodeId);
         };
 
         auto persistExistingCommitLocks = [&](bool eraseLocks) {
@@ -856,6 +868,9 @@ public:
                 writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL,
                     "Distributed commit attempt aborted by a readset");
                 persistExistingCommitLocks(/* eraseLocks */ false);
+                // This path saves no commit result, so register the owner here.
+                DataShard.TrackCommitOwner(commitId, ownerNodeId);
+
                 // Neither remaining unit (CompleteWrite or CompletedOperations) can restart the LocalDB transaction.
                 // CompleteWrite sends the reply after commit even without WaitCompletion.
                 return ensureAbortOutReadSets(NKikimrTx::TEvReadSet::FLAG_NOT_FATAL).value_or(EExecutionStatus::Executed);

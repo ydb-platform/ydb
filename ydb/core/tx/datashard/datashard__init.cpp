@@ -728,6 +728,9 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     if (Self->State != TShardState::Offline) {
+        if (!Self->LoadCommitOwners(db)) {
+            return false;
+        }
         if (!Self->VolatileTxManager.Load(db)) {
             return false;
         }

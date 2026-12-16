@@ -851,7 +851,11 @@ namespace NKikimr::NDataShard {
         Self->IncCounter(COUNTER_VOLATILE_TX_TOTAL_LATENCY_MS, info->LatencyTimer.Passed() * 1000);
 
         UpdateCountersRemove(info);
+        const ui64 commitId = info->CommitId;
         VolatileTxs.erase(txId);
+        if (commitId) {
+            Self->ResumeCommitCleanup(commitId);
+        }
 
         if (prevUncertain < GetMinUncertainVersion()) {
             Self->PromoteFollowerReadEdge();

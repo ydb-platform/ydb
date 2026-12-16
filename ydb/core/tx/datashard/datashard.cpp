@@ -481,6 +481,10 @@ void TDataShard::SwitchToWork(const TActorContext &ctx) {
     if (State != TShardState::Offline) {
         VolatileTxManager.Start(ctx);
         MultiTxIdManager.Start();
+        // A split destination must finish borrowing data from every source before GC.
+        if (State != TShardState::SplitDstReceivingSnapshot) {
+            StartCommitSubscriptions();
+        }
     }
 
     SignalTabletActive(ctx);

@@ -158,7 +158,6 @@ class StressRunExecutor:
             for reason in preparation_failures.values():
                 execution_result.add_error(reason)
 
-
             execution_result.start_time = time_module.time()
             if not deployed_nodes:
                 logging.error("No deployed nodes available for execution")

@@ -8,6 +8,7 @@ import sys
 import uuid
 from ydb.tests.stress.topic.workload import YdbTopicWorkload
 
+
 def run_attempt(workload):
     # A scenario can exit the worker immediately on failure. Keep the owner of
     # the attempt directory outside its process group so it can still clean up.

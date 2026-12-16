@@ -11,7 +11,9 @@ logger = logging.getLogger(__name__)
 
 
 class Workload:
-    def __init__(self, endpoint: str, database: str, duration: int, partitions_count: int, prefix: str, *, row_only_joins=False):
+    def __init__(
+        self, endpoint: str, database: str, duration: int, partitions_count: int, prefix: str, *, row_only_joins=False
+    ):
         self.cleanup = ExitStack()
         self.database = database
         self.endpoint = endpoint
@@ -104,7 +106,9 @@ class Workload:
                     );
                 """)
 
-            self.cleanup.callback(self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.prefix}/output_table_{suffix}`;")
+            self.cleanup.callback(
+                self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.prefix}/output_table_{suffix}`;"
+            )
 
     def create_streaming_query(self, external):
         logger.info("Workload::create_streaming_query")
@@ -152,7 +156,9 @@ class Workload:
             """)
 
         suffix = 'ext' if external else 'loc'
-        self.cleanup.callback(self.pool.execute_with_retries, f"DROP STREAMING QUERY IF EXISTS `{self.prefix}/query_name_{suffix}`;")
+        self.cleanup.callback(
+            self.pool.execute_with_retries, f"DROP STREAMING QUERY IF EXISTS `{self.prefix}/query_name_{suffix}`;"
+        )
 
     def check_status(self):
         result_sets = self.pool.execute_with_retries(

@@ -11,6 +11,7 @@ from ydb.tests.stress.oltp_workload.workload import WorkloadRunner
 
 logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'))
 
+
 def read_index_features(endpoint, database):
     features = ("EnableFulltextIndexTtl", "EnableVectorIndexTtl", "EnableLocalIndexAsSchemeObject")
     query = urlencode({"database": database, "features": ",".join(features)})

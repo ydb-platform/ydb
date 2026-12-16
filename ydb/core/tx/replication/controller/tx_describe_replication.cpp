@@ -1,7 +1,6 @@
 #include "controller_impl.h"
 #include "logging.h"
 #include "private_events.h"
-#include "schema_sync.h"
 #include "target_base.h"
 #include "util.h"
 
@@ -334,11 +333,7 @@ public:
             auto& schemaSync = *Result->Record.MutableSchemaSync();
             schemaSync.SetEnabled(true);
             replication->GetSchemaSync().Serialize(schemaSync);
-            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
-                if (object.Kind == TReplication::ETargetKind::Topic && object.State == ESchemaObjectState::Active && object.Issue) {
-                    topicIssues.emplace(object.TargetId, object.Issue);
-                }
-            }
+            topicIssues = replication->GetSchemaSync().CollectTopicIssues();
         }
 
         using TInitialScanProgress = NYdb::NTable::TChangefeedDescription::TInitialScanProgress;

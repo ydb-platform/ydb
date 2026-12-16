@@ -55,6 +55,16 @@ TSchemaObject* TSchemaSyncState::FindByTargetId(ui64 targetId) {
     return FindObject(Objects, [&](const TSchemaObject& o) { return o.TargetId == targetId; });
 }
 
+THashMap<ui64, TString> TSchemaSyncState::CollectTopicIssues() const {
+    THashMap<ui64, TString> issues;
+    for (const auto& [_, object] : Objects) {
+        if (object.Kind == TReplication::ETargetKind::Topic && object.State == ESchemaObjectState::Active && object.Issue) {
+            issues.emplace(object.TargetId, object.Issue);
+        }
+    }
+    return issues;
+}
+
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;

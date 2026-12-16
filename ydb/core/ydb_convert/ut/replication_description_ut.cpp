@@ -93,7 +93,6 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         unknown.SetSrcPath("/src/d");
         unknown.SetState(NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING);
         unknown.SetKind(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_UNSPECIFIED);
-        state.AddNotReplicated("/src/a/by_vector");
         auto& details = *state.AddNotReplicatedDetails();
         details.SetPath("/src/a/by_vector");
         details.SetReason("unsupported");
@@ -120,8 +119,6 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT_EQUAL(sync.objects(2).state(), TObject::STATE_PENDING);
         UNIT_ASSERT_EQUAL(sync.objects(2).kind(), TObject::KIND_TABLE); // no kind: an older controller, tables only
         UNIT_ASSERT_EQUAL(sync.objects(3).kind(), TObject::KIND_UNSPECIFIED);
-        UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated_size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated(0), "/src/a/by_vector");
         UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated_details_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated_details(0).path(), "/src/a/by_vector");
         UNIT_ASSERT_VALUES_EQUAL(sync.not_replicated_details(0).reason(), "unsupported");

@@ -182,7 +182,6 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
         }
     }
     auto add = [&](const TString& path, const TString& reason) {
-        out.AddNotReplicated(path);
         auto& details = *out.AddNotReplicatedDetails();
         details.SetPath(path);
         details.SetReason(reason);

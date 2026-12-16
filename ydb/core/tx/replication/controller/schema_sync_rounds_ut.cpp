@@ -416,8 +416,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto desc = env.WaitRound();
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 1);
         bool topicReported = false;
-        for (const auto& path : desc.GetSchemaSync().GetNotReplicated()) {
-            topicReported |= path.EndsWith("/topic");
+        for (const auto& entry : desc.GetSchemaSync().GetNotReplicatedDetails()) {
+            topicReported |= entry.GetPath().EndsWith("/topic");
         }
         UNIT_ASSERT_C(topicReported, desc.ShortDebugString());
     }

@@ -404,9 +404,9 @@ message TSchemaSyncState {
     optional uint32 ObjectCount = 7;
     // Objects (catalog rows) that are not active, and active ones kept at DONE, with their issues.
     repeated TObject Objects = 8;
-    // Source paths in scope that are not replicated: other kinds, nested databases, indexes of kinds not followed.
-    repeated string NotReplicated = 9;
-    // The same paths with their reasons.
+    reserved 9;
+    reserved "NotReplicated";
+    // Source paths in scope that are not replicated, with reasons: other kinds, nested databases, indexes of kinds not followed.
     repeated TNotReplicatedPath NotReplicatedDetails = 10;
 }
 

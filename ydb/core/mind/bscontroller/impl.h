@@ -2203,7 +2203,7 @@ private:
     void RenderFooter(IOutputStream& out);
     void RenderMonPage(IOutputStream& out);
     void RenderBridge(IOutputStream& out);
-    void RenderInternalTables(IOutputStream& out, const TString& table);
+    void RenderInternalTables(IOutputStream& out, const TCgiParameters& cgi);
     void RenderVirtualGroups(IOutputStream& out);
     void RenderGroupDetail(IOutputStream &out, TGroupId groupId);
     void RenderGroupsInStoragePool(IOutputStream &out, const TBoxStoragePoolId& id);

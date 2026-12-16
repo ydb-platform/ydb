@@ -928,12 +928,14 @@ public:
         , LogPrefix("TJsonParser: ")
         , ColumnIndexMemory(config.MemoryQuotaManager, "ColumnIndexMemory", counters.ReadGroupSubgroup)
         , SimdJsonMemory(config.MemoryQuotaManager, "SimdJsonMemory", counters.ReadGroupSubgroup)
+        , ReplayParserMemory(config.MemoryQuotaManager, "JsonReplayParserMemory", counters.ReadGroupSubgroup)
         , Buffer(Alloc)
         , Counters(counters.CountersSubgroup)
         , PartitionParsingErrors(Counters->GetCounter("ParsingErrors", true))
         , ReadGroupParsingErrors(counters.ReadGroupSubgroup->GetCounter("JsonParsingErrors", true))
     {
         Parser.threaded = false;
+        ReplayParser.threaded = false;
     }
 
     TStatus Init() {
@@ -956,6 +958,8 @@ public:
     ~TJsonParser() override {
         with_lock(Alloc) {
             // Release capacities here: member destructors run after this guard.
+            ColumnsIndex.clear();
+            decltype(ReplayBuffer)().swap(ReplayBuffer);
             decltype(Columns)().swap(Columns);
             decltype(ParsedValues)().swap(ParsedValues);
             decltype(ParsedValuesBuffer)().swap(ParsedValuesBuffer);
@@ -1238,15 +1242,58 @@ private:
                     if (it == ColumnsIndex.end()) {
                         continue;
                     }
-                    const size_t columnId = it->second;
-                    auto& column = Columns[columnId];
-                    auto& value = ParsedValues[columnId][rowId];
-                    const bool valueWasSet = bool(value);
-                    const bool success = column.ParseJsonValue(offset, rowId, item.value(), value);
-                    if (!column.GetIsOptional() && !valueWasSet) {
-                        ++parsedNonOptional;
+                    const auto& columnIds = it->second;
+                    auto parseColumn = [&](size_t columnId, simdjson::ondemand::value jsonValue) {
+                        auto& column = Columns[columnId];
+                        auto& value = ParsedValues[columnId][rowId];
+                        const bool valueWasSet = bool(value);
+                        const bool success = column.ParseJsonValue(offset, rowId, jsonValue, value);
+                        if (!column.GetIsOptional() && !valueWasSet) {
+                            ++parsedNonOptional;
+                        }
+                        skipRow |= Config.SkipErrors && !success;
+                        return success;
+                    };
+                    bool success = true;
+                    if (Y_LIKELY(columnIds.size() == 1)) {
+                        success = parseColumn(columnIds.front(), item.value());
+                    } else {
+                        // Consume the source value once. Each typed projection gets a fresh
+                        // iterator from a separate parser, so a failed projection cannot
+                        // abandon the outer document or prevent the other types from parsing.
+                        auto replayError = [&](simdjson::error_code error) {
+                            ClearRowBuffer(rowId);
+                            stopMessage = true;
+                            return handleError(parsingError(simdjson::error_message(error)));
+                        };
+                        std::string_view rawJson;
+                        if (const auto error = item.value().raw_json().get(rawJson); error) {
+                            return replayError(error);
+                        }
+                        const size_t replaySize = rawJson.size() + 2;
+                        ReplayParserMemory.Reserve(12 * std::max(replaySize, simdjson::ondemand::MINIMAL_BATCH_SIZE) + 64_KB);
+                        ReplayBuffer.resize(replaySize + simdjson::SIMDJSON_PADDING);
+                        ReplayBuffer[0] = '[';
+                        std::copy(rawJson.begin(), rawJson.end(), ReplayBuffer.begin() + 1);
+                        ReplayBuffer[replaySize - 1] = ']';
+                        for (const size_t columnId : columnIds) {
+                            simdjson::ondemand::document replayDocument;
+                            if (const auto error =
+                                    ReplayParser.iterate(ReplayBuffer.data(), replaySize, ReplayBuffer.size()).get(replayDocument);
+                                error) {
+                                return replayError(error);
+                            }
+                            simdjson::ondemand::array replayArray;
+                            if (const auto error = replayDocument.get_array().get(replayArray); error) {
+                                return replayError(error);
+                            }
+                            auto replayValue = *replayArray.begin();
+                            if (const auto error = replayValue.error(); error) {
+                                return replayError(error);
+                            }
+                            success &= parseColumn(columnId, replayValue.value_unsafe());
+                        }
                     }
-                    skipRow |= Config.SkipErrors && !success;
                     simdjson::ondemand::document& parsedDocument = document.value_unsafe();
                     if (!success && !parsedDocument.is_alive()) {
                         // Preserve the column diagnostic, but never continue an
@@ -1356,7 +1403,7 @@ private:
         ColumnsIndex.clear();
         ColumnsIndex.reserve(consumerColumns.size());
         for (ui64 i = 0; i < consumerColumns.size(); ++i) {
-            ColumnsIndex.emplace(std::string_view(consumerColumns[i].Name), i);
+            ColumnsIndex[std::string_view(consumerColumns[i].Name)].push_back(i);
         }
 
         const auto columns = consumerColumns.size();
@@ -1388,13 +1435,16 @@ private:
 
     TMemoryQuota ColumnIndexMemory;
     TMemoryQuota SimdJsonMemory;
+    TMemoryQuota ReplayParserMemory;
     TParserVector<ui64> OutputOffsets = {};
     TParserVector<TColumnParser> Columns;
     TParserVector<size_t> ParsedRowsIdxBuffer;
-    absl::flat_hash_map<std::string_view, size_t> ColumnsIndex;
+    absl::flat_hash_map<std::string_view, TParserVector<size_t>> ColumnsIndex;
 
     TJsonParserBuffer Buffer;
     simdjson::ondemand::parser Parser;
+    simdjson::ondemand::parser ReplayParser;
+    TParserString ReplayBuffer;
     TParserVector<NYql::NUdf::TUnboxedValue> ParsedValuesBuffer;
     TParserVector<std::span<NYql::NUdf::TUnboxedValue>> ParsedValues;
     NMonitoring::TDynamicCounterPtr Counters;

@@ -347,6 +347,70 @@ protected:
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TestJsonParser) {
+    Y_UNIT_TEST_F(AlternativeValuesReplay, TJsonParserFixture) {
+        const TString tupleType = "[OptionalType; [TupleType; [[DataType; String]; [OptionalType; [DataType; Int32]]]]]";
+        CheckSuccess(MakeParser({ { "val", tupleType }, { "val", "[OptionalType; [DataType; Json]]" }, { "tail", "[DataType; Int64]" } },
+            [&](ui64 numberRows, auto result) {
+                UNIT_ASSERT_VALUES_EQUAL(numberRows, 3);
+                const auto tuple = result[0][0];
+                UNIT_ASSERT(tuple);
+                const auto text = tuple.GetElement(0);
+                UNIT_ASSERT_VALUES_EQUAL(TString(text.AsStringRef()), "long escaped \"string\" that survives replay");
+                UNIT_ASSERT_VALUES_EQUAL(tuple.GetElement(1).template Get<i32>(), 7);
+                UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), R"(["long escaped \"string\" that survives replay",7])");
+                UNIT_ASSERT(!result[0][1]);
+                UNIT_ASSERT_VALUES_EQUAL(TString(result[1][1].AsStringRef()), "null");
+                UNIT_ASSERT(!result[0][2]);
+                UNIT_ASSERT(!result[1][2]);
+                for (size_t i = 0; i < numberRows; ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL(result[2][i].template Get<i64>(), 9 + i);
+                    UNIT_ASSERT_VALUES_EQUAL(Parser->GetOffsets()[i], FIRST_OFFSET + i);
+                }
+            }));
+        ExpectedBatches = 1;
+        Parser->ParseRecords({
+            GetRecord(FIRST_OFFSET, R"({"v\u0061l":["long escaped \"string\" that survives replay",7],"val":["ignored",8],"tail":9})"),
+            GetRecord(FIRST_OFFSET + 1, R"({"val":null,"tail":10})"), GetRecord(FIRST_OFFSET + 2, R"({"tail":11})"),
+        });
+    }
+
+    Y_UNIT_TEST_F(AlternativeScalarValuesReplay, TJsonParserFixture) {
+        CheckSuccess(MakeParser({ { "n", "[DataType; Int32]" }, { "n", "[DataType; Int64]" }, { "n", "[DataType; Json]" },
+                                    { "b", "[DataType; Bool]" }, { "b", "[DataType; Json]" }, { "s", "[DataType; String]" },
+                                    { "s", "[DataType; Json]" }, { "tail", "[DataType; Int64]" } }, [](ui64 numberRows, auto result) {
+            UNIT_ASSERT_VALUES_EQUAL(numberRows, 1);
+            UNIT_ASSERT_VALUES_EQUAL(result[0][0].template Get<i32>(), 123);
+            UNIT_ASSERT_VALUES_EQUAL(result[1][0].template Get<i64>(), 123);
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[2][0].AsStringRef()), "123");
+            UNIT_ASSERT(result[3][0].template Get<bool>());
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[4][0].AsStringRef()), "true");
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[5][0].AsStringRef()), "long escaped \"string\" that survives replay");
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[6][0].AsStringRef()), R"("long escaped \"string\" that survives replay")");
+            UNIT_ASSERT_VALUES_EQUAL(result[7][0].template Get<i64>(), 99);
+        }));
+        PushToParser(FIRST_OFFSET, R"({"n":123,"b":true,"s":"long escaped \"string\" that survives replay","tail":99})");
+    }
+
+    Y_UNIT_TEST_F(AlternativeValuesReplayMemory, TJsonParserFixture) {
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(8_MB, 8_MB);
+        Config.MemoryQuotaManager = manager;
+        const TString value(32_KB, 'x');
+        CheckSuccess(MakeParser({ { "a", "[DataType; String]" }, { "a", "[DataType; Json]" } }, [&](ui64 numberRows, auto result) {
+            UNIT_ASSERT_VALUES_EQUAL(numberRows, 1);
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[0][0].AsStringRef()), value);
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), TStringBuilder() << '\"' << value << '\"');
+        }));
+        const auto initialQuota = manager->GetCurrentQuota();
+        const TString input = TStringBuilder() << R"({"a":")" << value << R"("})";
+        PushToParser(FIRST_OFFSET, input);
+        const auto replayQuota = manager->GetCurrentQuota();
+        UNIT_ASSERT_GT(replayQuota, initialQuota);
+        PushToParser(FIRST_OFFSET + 1, input);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), replayQuota);
+        Parser.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+    }
+
     Y_UNIT_TEST_F(MemoryQuotaForBuffers, TJsonParserFixture) {
         auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(8_MB, 8_MB);
         Config.MemoryQuotaManager = manager;

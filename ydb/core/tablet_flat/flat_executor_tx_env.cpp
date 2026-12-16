@@ -130,12 +130,12 @@ namespace NTabletFlatExecutor {
     }
 
     THolder<NTable::IPartLoaderEnv> TPrivatePageCacheBackend::MakeLoaderEnvironment(
-        TConstArrayRef<NPageCollection::TLargeGlobId> collections, const IPageCacheRestartState* restartState) const {
+        TConstArrayRef<NPageCollection::TPageCollectionId> collections, const IPageCacheRestartState* restartState) const {
         TVector<TIntrusivePtr<TPrivatePageCache::TPageCollection>> prebuilt(collections.size());
         if (restartState) {
             const auto& saved = CheckedCast<const TPrivatePageCacheRestartState*>(restartState)->PageCollections;
             for (size_t slot : xrange(collections.size())) {
-                if (const auto* collection = saved.FindPtr(collections[slot].Lead)) {
+                if (const auto* collection = saved.FindPtr(collections[slot].Label())) {
                     prebuilt[slot] = *collection;
                 }
             }
@@ -310,11 +310,11 @@ namespace NTabletFlatExecutor {
     }
 
     bool TPrivatePageCacheBackend::AdoptLoadedPages(TSeat& seat, NActors::IEventBase* event) {
-        auto& pinned = CheckedCast<TPrivateSeat*>(&seat)->Pinned;
+        auto& privateSeat = *CheckedCast<TPrivateSeat*>(&seat);
         if (event) {
             auto& result = *CheckedCast<NSharedCache::TEvResult*>(event);
             if (auto* collection = Cache_->FindPageCollection(result.PageCollection->Label())) {
-                auto& pinnedCollection = pinned[collection->Id];
+                auto& pinnedCollection = privateSeat.GetPinnedCollection(collection->Id);
                 for (auto& loaded : result.Pages) {
                     auto inserted = pinnedCollection.insert(
                         std::make_pair(loaded.Offset, TPrivatePageCache::TPinnedPage(std::move(loaded.Page))));
@@ -325,7 +325,7 @@ namespace NTabletFlatExecutor {
                 }
             }
         }
-        for (const auto& [id, pages] : pinned) {
+        for (const auto& [id, pages] : privateSeat.GetPinnedPages()) {
             if (!pages.empty()) {
                 return true;
             }
@@ -334,7 +334,7 @@ namespace NTabletFlatExecutor {
     }
 
     void TPrivatePageCacheBackend::ReleasePins(TSeat& seat) {
-        CheckedCast<TPrivateSeat*>(&seat)->Pinned.clear();
+        CheckedCast<TPrivateSeat*>(&seat)->ClearPins();
     }
 
     bool TPrivatePageCacheBackend::ReadStats(TPageCacheStats& stats) const noexcept {

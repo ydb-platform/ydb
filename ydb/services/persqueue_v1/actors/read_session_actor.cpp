@@ -1147,6 +1147,11 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, 
             }
         }
         for (const auto& [name, t] : ev->Get()->TopicAndTablets) { // TODO: return something from Init and Auth Actor (Full Path - ?)
+            if (const auto error = NPQ::GetWriteModeError(t.WriteMode)) {
+                CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
+                return;
+            }
+
             auto internalName = t.TopicNameConverter->GetInternalName();
             if constexpr (Protocol != EProtocol::PQv1) {
                 auto it = AliasedTopicPaths.find(name);

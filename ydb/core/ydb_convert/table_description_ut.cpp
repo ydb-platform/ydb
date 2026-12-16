@@ -501,6 +501,54 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(PublicColumnExpressionsRejected, Generated) {
+        TActorSystemStub actorSystem;
+        Ydb::Table::CreateTableRequest create;
+        auto& column = *create.add_columns();
+        column.set_name("value");
+        column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::INT32);
+        if constexpr (Generated) {
+            auto& generated = *column.mutable_generated_from_expression();
+            generated.set_expression("1");
+            generated.set_mode(Ydb::Table::GeneratedExpression::MODE_STORED);
+        } else {
+            column.mutable_default_from_expression()->set_expression("1");
+        }
+
+        const auto checkCreateOrAdd = [&](auto& result) {
+            auto status = Ydb::StatusIds::SUCCESS;
+            TString error;
+            UNIT_ASSERT(!FillColumnDescription(result, create.columns(), status, error));
+            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+            UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported");
+        };
+        NKikimrSchemeOp::TTableDescription rowTable;
+        checkCreateOrAdd(rowTable);
+        NKikimrSchemeOp::TColumnTableDescription columnTable;
+        checkCreateOrAdd(columnTable);
+        NKikimrSchemeOp::TAlterColumnTable addColumn;
+        checkCreateOrAdd(addColumn);
+
+        Ydb::Table::AlterTableRequest alter;
+        alter.set_path("/Root/Table");
+        *alter.add_alter_columns() = column;
+        alter.mutable_alter_columns(0)->clear_type();
+
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!BuildAlterTableModifyScheme(&alter, &result, TTableProfiles{}, TPathId{}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported");
+
+        result.Clear();
+        status = Ydb::StatusIds::SUCCESS;
+        error.clear();
+        UNIT_ASSERT(!BuildAlterColumnTableModifyScheme(&alter, &result, {}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported");
+    }
+
     Y_UNIT_TEST(PublicNonNullLiteralDefaultsPreserved) {
         TActorSystemStub actorSystem;
         google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta> columns;

@@ -1,4 +1,5 @@
 #include "phantom_flag_storage_builder.h"
+#include "phantom_flag_read.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
@@ -61,33 +62,26 @@ private:
     }
 
     void Handle(const NPDisk::TEvChunkReadResult::TPtr& ev) {
-        if (ev->Get()->Status == NKikimrProto::OK) {
-            auto [chunkIdx, idxRec] = DiskIt.Get();
-            const NPDisk::TEvChunkReadResult* msg = ev->Get();
-            const TBufferWithGaps& readData = ev->Get()->Data;
+        const auto* msg = ev->Get();
+        if (!CheckPhantomFlagRead(SlCtx->VCtx, *msg)) {
+            return PassAway();
+        }
+        auto [chunkIdx, idxRec] = DiskIt.Get();
+        const TBufferWithGaps& readData = msg->Data;
+        const ui32 len = SyncLogSnapshot->AppendBlockSize;
 
-            Y_VERIFY_S(chunkIdx == msg->ChunkIdx &&
-                    idxRec->OffsetInPages * SyncLogSnapshot->AppendBlockSize == msg->Offset &&
-                    idxRec->PagesNum * SyncLogSnapshot->AppendBlockSize == readData.Size(),
-                SlCtx->VCtx->VDiskLogPrefix
-                << "Phantom Flag Storage Builder failed to read synclog: chunkIdx# " << chunkIdx
-                << " msgChunkIdx# " << msg->ChunkIdx << " OffsetInPages# " << idxRec->OffsetInPages
-                << " appendBlockSize# " << SyncLogSnapshot->AppendBlockSize << " msgOffset# " << msg->Offset
-                << " PagesNum# " << idxRec->PagesNum << " readDataSize# " << ui32(readData.Size()));
+        Y_VERIFY_S(chunkIdx == msg->ChunkIdx &&
+                idxRec->OffsetInPages * len == msg->Offset && idxRec->PagesNum * len == readData.Size(),
+            SlCtx->VCtx->VDiskLogPrefix
+            << "Phantom Flag Storage Builder failed to read synclog: chunkIdx# " << chunkIdx
+            << " msgChunkIdx# " << msg->ChunkIdx << " OffsetInPages# " << idxRec->OffsetInPages
+            << " appendBlockSize# " << len << " msgOffset# " << msg->Offset
+            << " PagesNum# " << idxRec->PagesNum << " readDataSize# " << ui32(readData.Size()));
 
-            // process all pages
-            for (ui32 pageIdx = 0; pageIdx < idxRec->PagesNum; pageIdx++) {
-                ui32 offset = pageIdx * SyncLogSnapshot->AppendBlockSize;
-                ui32 len = SyncLogSnapshot->AppendBlockSize;
-                if (readData.IsReadable(offset, len)) {
-                    const TSyncLogPage *page = readData.DataPtr<const TSyncLogPage>(offset, len);
-
-                    // process one page
-                    TSyncLogPageROIterator it(page);
-                    for (it.SeekToFirst(); it.Valid(); it.Next()) {
-                        ProcessRecord(it.Get());
-                    }
-                }
+        for (ui32 pageIdx = 0; pageIdx < idxRec->PagesNum; pageIdx++) {
+            TSyncLogPageROIterator it(readData.DataPtr<const TSyncLogPage>(pageIdx * len, len));
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                ProcessRecord(it.Get());
             }
         }
 

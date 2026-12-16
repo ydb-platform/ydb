@@ -24,11 +24,13 @@ namespace NKikimr {
         const TVDiskEternalGuid Guid;
         // Our confidence about given Guid
         const ESyncState State;
+        const TVector<ui64> FinalGuids;
 
-        TEvVDiskGuidObtained(const TVDiskID &vdisk, TVDiskEternalGuid guid, ESyncState state)
+        TEvVDiskGuidObtained(const TVDiskID &vdisk, TVDiskEternalGuid guid, ESyncState state, TVector<ui64> finalGuids)
             : VDiskId(vdisk)
             , Guid(guid)
             , State(state)
+            , FinalGuids(std::move(finalGuids))
         {
             Y_ABORT_UNLESS(!(State == TSyncVal::Final && Guid == TVDiskEternalGuid()));
         }

@@ -8,6 +8,7 @@ SRCS(
     index_metadata.cpp
     metadata.cpp
     omit_backup.cpp
+    secrets.cpp
 )
 
 PEERDIR(

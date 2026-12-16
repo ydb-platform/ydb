@@ -171,6 +171,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(rid).Delete();
+        EraseSchemaSync(db, rid, Replication->GetSchemaSync());
 
         if (const auto& op = Replication->GetDropOp()) {
             auto ev = MakeHolder<TEvController::TEvDropReplicationResult>();

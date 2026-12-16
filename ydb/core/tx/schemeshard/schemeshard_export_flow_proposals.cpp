@@ -205,6 +205,115 @@ TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExport
     return ComputeIndexItemPath(ss, exportInfo.Items.at(itemIdx), itemIdx, exportInfo, settings);
 }
 
+TTableInfo* FindExportBackupPublication(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx)
+{
+    if (!exportInfo.ShouldComputeTableChecksum(itemIdx)
+        || exportInfo.Items.at(itemIdx).WaitTxId == InvalidTxId)
+    {
+        return nullptr;
+    }
+    const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+    if (!path.IsResolved()) {
+        return nullptr;
+    }
+    return ss->Tables.Value(path.Base()->PathId, nullptr).Get();
+}
+
+NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& exportIV, ui32 itemIdx) {
+    // Index impl-table items are appended after the user items, so their item
+    // numbers continue the numbering of SchemaMapping items
+    return NBackup::TEncryptionIV::Combine(exportIV, NBackup::EBackupFileType::Metadata, itemIdx + 1, 0);
+}
+
+static TString GetExportItemIV(const TExportInfo& exportInfo, ui32 itemIdx) {
+    const auto& item = exportInfo.Items.at(itemIdx);
+    const ui32 mappingIdx = item.ParentIdx == Max<ui32>() ? itemIdx : item.ParentIdx;
+    if (mappingIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
+        return {};
+    }
+    const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(mappingIdx);
+    if (item.ParentIdx == Max<ui32>()) {
+        return mapping.GetIV();
+    }
+
+    // Index impl tables have no separate SchemaMapping entry. Their IVs are
+    // stored on the parent table, both for the initial proposal and on restart.
+    const auto& indexIVs = mapping.GetIndexIVs().GetIVs();
+    if (const auto it = indexIVs.find(item.SourcePathName); it != indexIVs.end()) {
+        return it->second;
+    }
+
+    // Exports created by older versions have no index IVs in the metadata.
+    // Reconstruct the same IV on every retry, including after an upgrade.
+    if (exportInfo.ExportMetadata.GetIV().size() != NBackup::TEncryptionIV::SIZE) {
+        return {};
+    }
+    return MakeExportIndexItemIV(
+        NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetIV()), itemIdx).GetBinaryString();
+}
+
+template <typename TSettings>
+TString FillEncryptionSettings(
+    NKikimrSchemeOp::TBackupTask& task,
+    const TSettings& settings,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx)
+{
+    if (!settings.has_encryption_settings()) {
+        return {};
+    }
+    if (!settings.encryption_settings().has_symmetric_key()) {
+        return "missing symmetric encryption key in saved export settings";
+    }
+    const auto iv = GetExportItemIV(exportInfo, itemIdx);
+    if (iv.empty()) {
+        return "missing per-item encryption mapping in saved export metadata";
+    }
+    auto& encryption = *task.MutableEncryptionSettings();
+    encryption.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
+    encryption.SetIV(iv);
+    *encryption.MutableSymmetricKey() = settings.encryption_settings().symmetric_key();
+
+    if (exportInfo.Items.at(itemIdx).ParentIdx == Max<ui32>()) {
+        const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(itemIdx);
+        if (mapping.HasIndexExportPrefixes()) {
+            *task.MutableIndexExportPrefixes() = mapping.GetIndexExportPrefixes();
+        }
+    }
+    return {};
+}
+
+template <typename TSettings>
+TString RestoreExportBackupEncoding(
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    NKikimrSchemeOp::TBackupTask& task)
+{
+    TSettings settings;
+    if (!settings.ParseFromString(exportInfo.Settings)) {
+        return "malformed saved export settings";
+    }
+    if (const auto& compression = settings.compression();
+        compression && !FillCompression(*task.MutableCompression(), compression))
+    {
+        return "unsupported compression in saved export settings";
+    }
+    return FillEncryptionSettings(task, settings, exportInfo, itemIdx);
+}
+
+TString RestoreExportBackupEncoding(
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    NKikimrSchemeOp::TBackupTask& task)
+{
+    return task.HasS3Settings()
+        ? RestoreExportBackupEncoding<Ydb::Export::ExportToS3Settings>(exportInfo, itemIdx, task)
+        : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
+}
+
 void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& description,
         const TPathId& exportItemPathId) {
     NKikimrSchemeOp::TDescribeOptions opts;
@@ -229,7 +338,11 @@ void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription
     }
 }
 
-void FillPartitioning(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& desc, const TPathId& exportItemPathId) {
+void FillPartitioning(
+    TSchemeShard* ss,
+    NKikimrSchemeOp::TTableDescription& desc,
+    const TPathId& exportItemPathId)
+{
     auto copiedPath = GetDescription(ss, exportItemPathId);
     const auto& copiedTable = copiedPath.GetTable();
 
@@ -237,7 +350,12 @@ void FillPartitioning(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& desc
     *desc.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
 }
 
-void FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, const TPath& sourcePath, const TPath& exportItemPath) {
+void FillTableDescription(
+    TSchemeShard* ss,
+    NKikimrSchemeOp::TBackupTask& task,
+    const TPath& sourcePath,
+    const TPath& exportItemPath)
+{
     if (!sourcePath.IsResolved() || (!sourcePath->IsColumnTable() && !exportItemPath.IsResolved())) {
         return;
     }
@@ -259,59 +377,6 @@ void FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, 
     }
 
     task.MutableTable()->CopyFrom(sourceDescription);
-}
-
-TString GetExportItemIV(const TExportInfo& exportInfo, ui32 itemIdx) {
-    const auto& item = exportInfo.Items.at(itemIdx);
-    if (item.ParentIdx == Max<ui32>()) {
-        Y_ABORT_UNLESS(itemIdx < exportInfo.ExportMetadata.SchemaMappingSize());
-        return exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV();
-    }
-
-    // Index impl tables are not independent objects in SchemaMapping: their IVs
-    // are stored in the parent's mapping item by FillExportMetadata. Use exactly
-    // the uploaded IV so that the data can always be decrypted on import.
-    Y_ABORT_UNLESS(item.ParentIdx < exportInfo.ExportMetadata.SchemaMappingSize());
-    const auto& indexIVs = exportInfo.ExportMetadata.GetSchemaMapping(item.ParentIdx).GetIndexIVs().GetIVs();
-    if (const auto it = indexIVs.find(item.SourcePathName); it != indexIVs.end()) {
-        return it->second;
-    }
-
-    // Exports created by older versions have no index IVs in the metadata
-    // (such versions crash on encrypted index items). Let them finish after
-    // upgrade instead of crashing again: the IV is still unique, but import
-    // of this index data will be rejected because the schema mapping lacks it.
-    return MakeExportIndexItemIV(
-        NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetIV()), itemIdx).GetBinaryString();
-}
-
-NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& exportIV, ui32 itemIdx) {
-    // Index impl-table items are appended after the user items, so their item
-    // numbers continue the numbering of SchemaMapping items
-    return NBackup::TEncryptionIV::Combine(exportIV, NBackup::EBackupFileType::Metadata, itemIdx + 1, 0);
-}
-
-template <typename TSettings>
-void FillEncryptionSettings(
-    NKikimrSchemeOp::TBackupTask& task,
-    const TSettings& exportSettings,
-    const TExportInfo& exportInfo,
-    ui32 itemIdx)
-{
-    if (exportSettings.has_encryption_settings()) {
-        auto& encryptionSettings = *task.MutableEncryptionSettings();
-        encryptionSettings.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
-        encryptionSettings.SetIV(GetExportItemIV(exportInfo, itemIdx));
-        *encryptionSettings.MutableSymmetricKey() = exportSettings.encryption_settings().symmetric_key();
-
-        const bool isTableItem = exportInfo.Items.at(itemIdx).ParentIdx == Max<ui32>();
-        if (isTableItem && itemIdx < exportInfo.ExportMetadata.SchemaMappingSize()) {
-            const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(itemIdx);
-            if (mapping.HasIndexExportPrefixes()) {
-                *task.MutableIndexExportPrefixes() = mapping.GetIndexExportPrefixes();
-            }
-        }
-    }
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
@@ -338,7 +403,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
         modifyScheme.SetWorkingDir(exportPath.PathString());
         task.SetTableName(ToString(itemIdx));
 
-        FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)));
+        FillTableDescription(
+            ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)));
     } else {
         auto parentPath = exportPath.Child(ToString(item.ParentIdx));
 
@@ -367,6 +433,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     task.SetNeedToBill(!exportInfo.UserSID || !ss->SystemBackupSIDs.contains(*exportInfo.UserSID));
     task.SetSnapshotStep(exportInfo.SnapshotStep);
     task.SetSnapshotTxId(exportInfo.SnapshotTxId);
+    if (exportInfo.ShouldComputeTableChecksum(itemIdx)) {
+        task.SetComputeTableChecksum(true);
+    }
 
     switch (exportInfo.Kind) {
     case TExportInfo::EKind::YT:
@@ -445,7 +514,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetEnableChecksums(exportInfo.EnableChecksums);
             task.SetEnablePermissions(exportInfo.EnablePermissions);
 
-            FillEncryptionSettings(task, exportSettings, exportInfo, itemIdx);
+            if (error = FillEncryptionSettings(task, exportSettings, exportInfo, itemIdx); error) {
+                return nullptr;
+            }
         }
         break;
     case TExportInfo::EKind::FS:
@@ -472,7 +543,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetEnableChecksums(exportInfo.EnableChecksums);
             task.SetEnablePermissions(exportInfo.EnablePermissions);
 
-            FillEncryptionSettings(task, exportSettings, exportInfo, itemIdx);
+            if (error = FillEncryptionSettings(task, exportSettings, exportInfo, itemIdx); error) {
+                return nullptr;
+            }
         }
         break;
     }

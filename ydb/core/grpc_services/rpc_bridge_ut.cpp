@@ -725,7 +725,8 @@ struct TStorageSetup : TSetup {
 
     TStorageSetup() {
         Runtime.SetObserverFunc([this](TAutoPtr<IEventHandle>& event) {
-            if (event->Type == TEvBlobStorage::TEvControllerQueryBridgeStorage::EventType &&
+            if ((event->Type == TEvBlobStorage::TEvControllerQueryBridgeStorage::EventType ||
+                    event->Type == TEvBlobStorage::TEvControllerSetBackupCredentials::EventType) &&
                     event->GetRecipientRewrite() != Bsc) {
                 // Count the logical request before redirection, not its subsequent edge-mailbox observation.
                 ++BscRequests;
@@ -739,13 +740,14 @@ struct TStorageSetup : TSetup {
     }
 
     template<class TRequest, class TResponse>
-    auto StartRpc(TRequest request, void (*handler)(std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&)) {
+    auto StartRpc(TRequest request, void (*handler)(std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&),
+            const TMaybe<TString>& token = Nothing()) {
         using TCall = TGrpcRequestOperationCall<TRequest, TResponse>;
         NRpcService::SetRequestSyncOperationMode(request);
         auto promise = NThreading::NewPromise<typename TCall::TResponse>();
         using TCb = NRpcService::TPromiseWrapper<typename TCall::TResponse>;
         auto ctx = std::make_unique<NRpcService::TLocalRpcCtx<TCall, TCb>>(
-            std::move(request), TCb(promise), "/Root", Nothing(), Nothing(), false);
+            std::move(request), TCb(promise), "/Root", token, Nothing(), false);
         Runtime.Register(new TStartRequest(std::move(ctx), handler));
         return promise.GetFuture();
     }
@@ -883,6 +885,46 @@ Ydb::Bridge::ListDatabaseSynchronizationResult GetStorageResult(const Ydb::Bridg
 }
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(BridgeBackupCredentials) {
+    Y_UNIT_TEST(OnlyAnAdministratorCanSubmitThePairAndTheReplyIsWriteOnly) {
+        TStorageSetup setup;
+        setup.Runtime.GetAppData().AdministrationAllowedSIDs = {"admins"};
+        using TRequest = Ydb::Bridge::SetBackupCredentialsRequest;
+        using TResponse = Ydb::Bridge::SetBackupCredentialsResponse;
+        TRequest request;
+        request.set_pile_name("archive");
+        request.set_access_key("test-backup-access");
+        request.set_secret_key("test-backup-secret");
+        const TString token = NACLib::TUserToken("alice", {"admins"}).SerializeAsString();
+        auto denied = setup.StartRpc<TRequest, TResponse>(request, DoSetBackupCredentials);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Runtime.WaitFuture(denied).operation().status(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(setup.BscRequests, 0);
+
+        auto incomplete = request;
+        incomplete.clear_secret_key();
+        auto bad = setup.StartRpc<TRequest, TResponse>(incomplete, DoSetBackupCredentials, token);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Runtime.WaitFuture(bad).operation().status(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(setup.BscRequests, 0);
+
+        auto future = setup.StartRpc<TRequest, TResponse>(request, DoSetBackupCredentials, token);
+        const auto submission = setup.Runtime.GrabEdgeEvent<TEvBlobStorage::TEvControllerSetBackupCredentials>(setup.Bsc);
+        UNIT_ASSERT(submission);
+        const auto& body = submission->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(body.GetPileName(), "archive");
+        UNIT_ASSERT(body.GetAccessKey() == request.access_key() && body.GetSecretKey() == request.secret_key());
+        UNIT_ASSERT(!submission->Get()->ToString().Contains(request.secret_key()));
+        UNIT_ASSERT_VALUES_EQUAL(NACLib::TUserToken(body.GetUserToken()).GetUserSID(), "alice");
+        auto result = std::make_unique<TEvBlobStorage::TEvControllerSetBackupCredentialsResult>();
+        result->Record.SetStatus(Ydb::StatusIds::SUCCESS);
+        setup.Runtime.Send(new IEventHandle(submission->Sender, setup.Bsc, result.release()), 0, true);
+        const auto response = setup.Runtime.WaitFuture(future);
+        const auto applied = OperationResult<Ydb::Bridge::SetBackupCredentialsResult>(response);
+        UNIT_ASSERT(applied.SerializeAsString().empty());
+        UNIT_ASSERT(!response.SerializeAsString().Contains(request.access_key()));
+        UNIT_ASSERT(!response.SerializeAsString().Contains(request.secret_key()));
+    }
+}
 
 Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
     Y_UNIT_TEST(SelectedExternalDatabaseUsesActiveTenantRoot) {

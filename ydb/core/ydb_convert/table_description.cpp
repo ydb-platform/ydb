@@ -1,4 +1,5 @@
 #include "column_families.h"
+#include "tiers.h"
 #include "table_description.h"
 #include "table_settings.h"
 #include "ydb_convert.h"
@@ -81,7 +82,8 @@ static THashSet<EAlterOperationKind> GetAlterOperationKindsImpl(const TRequest* 
         req->ttl_action_case() !=
             TRequest::TTL_ACTION_NOT_SET ||
         req->has_alter_storage_settings() || req->add_column_families_size() ||
-        req->alter_column_families_size() || req->set_compaction_policy() ||
+        req->alter_column_families_size() || req->add_tiers_size() || req->alter_tiers_size() ||
+        req->set_compaction_policy() ||
         req->has_alter_partitioning_settings() ||
         req->set_key_bloom_filter() != Ydb::FeatureFlag::STATUS_UNSPECIFIED ||
         req->has_set_read_replicas_settings() ||
@@ -688,10 +690,24 @@ static void FillColumnDefaultLiteral(const Ydb::TypedValue& literal,
     }
 }
 
+static bool CheckColumnExpressionSupport(const Ydb::Table::ColumnMeta& column,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    if (column.has_default_from_expression() || column.has_generated_from_expression()) {
+        status = Ydb::StatusIds::UNSUPPORTED;
+        error = "Column expressions are not supported for column: " + column.name();
+        return false;
+    }
+    return true;
+}
+
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
+    if (!CheckColumnExpressionSupport(alter, code, error)) {
+        return false;
+    }
     column->SetName(alter.name());
 
     if (alter.Hasnot_null()) {
@@ -932,6 +948,7 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
 
         bool hadPartitionConfig = desc->HasPartitionConfig();
         TColumnFamilyManager families(desc->MutablePartitionConfig());
+        TTierManager tiers(desc->MutablePartitionConfig());
 
         // Apply storage settings to the default column family
         if (req->has_alter_storage_settings()) {
@@ -953,8 +970,23 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
             }
         }
 
+        for (const auto& tierSettings : req->add_tiers()) {
+            if (!tiers.ApplyTierSettings(tierSettings, &code, &error)) {
+                return false;
+            }
+        }
+
+        for (const auto& tierSettings : req->alter_tiers()) {
+            if (!tiers.ApplyTierSettings(tierSettings, &code, &error)) {
+                return false;
+            }
+        }
+        if (!tiers.FinalizeCompressionLevels(&code, &error)) {
+            return false;
+        }
+
         // Avoid altering partition config unless we changed something
-        if (!families.Modified && !hadPartitionConfig) {
+        if (!families.Modified && !tiers.Modified && !hadPartitionConfig) {
             desc->ClearPartitionConfig();
         }
 
@@ -1591,6 +1623,9 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error) {
 
     for (const auto& column : in) {
+        if (!CheckColumnExpressionSupport(column, status, error)) {
+            return false;
+        }
         NKikimrSchemeOp::TColumnDescription* cd = out.AddColumns();
         cd->SetName(column.name());
         bool notOptional = !column.type().has_optional_type();
@@ -1739,6 +1774,9 @@ template <typename TColumnTable>
 bool FillColumnDescriptionImpl(TColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error) {
     for (const auto& column : in) {
+        if (!CheckColumnExpressionSupport(column, status, error)) {
+            return false;
+        }
         if (column.type().has_pg_type()) {
             status = Ydb::StatusIds::BAD_REQUEST;
             error = "Unsupported column type for column: " + column.name();
@@ -1891,6 +1929,9 @@ template <typename TColumnDesc>
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     TColumnDesc* alterColumn, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (!CheckColumnExpressionSupport(alter, status, error)) {
+        return false;
+    }
     if (alter.default_value_case() != Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET) {
         status = Ydb::StatusIds::BAD_REQUEST;
         error = "Default values are not supported in column tables";
@@ -2072,6 +2113,12 @@ template <typename TRequest>
 static bool BuildAlterColumnTableModifySchemeImpl(const TString& path, const TRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const NYql::TKikimrTableMetadataPtr& alteredTable, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (req->add_tiers_size() || req->alter_tiers_size()) {
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "TIER is not supported for column tables";
+        return false;
+    }
+
     if (req->metrics_settings_action_case() != TRequest::METRICS_SETTINGS_ACTION_NOT_SET) {
         status = Ydb::StatusIds::BAD_REQUEST;
         error = "Metrics settings are not supported for column tables";
@@ -3634,6 +3681,10 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         return false;
     }
 
+    if (!ApplyCreateTableTierSettings(in, tableDesc->MutablePartitionConfig(), &status, &error)) {
+        return false;
+    }
+
     TColumnFamilyManager families(tableDesc->MutablePartitionConfig());
     if (in.has_storage_settings() && !families.ApplyStorageSettings(in.storage_settings(), &status, &error)) {
         return false;
@@ -3666,6 +3717,12 @@ bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
         const TString& sourceDatabase, const TString& targetDatabase)
 {
+    if (in.tiers_size()) {
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "TIER is not supported for column tables";
+        return false;
+    }
+
     NKikimrSchemeOp::TColumnTableDescription& tableDesc = *out.MutableCreateColumnTable();
 
     if (!FillColumnDescription(tableDesc, in.columns(), status, error)) {

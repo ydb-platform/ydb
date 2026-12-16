@@ -1,0 +1,103 @@
+# File format ($ symbol means the beginning of a line):
+#
+# $ # this message
+# $ # =======================
+# $     # comments (all commentaries should starts with some number of spaces and # symbol)
+# $ IGNORE_FILES {file1.ext1} {file2.ext2} - (optional) ignore listed files when generating license macro and credits
+# $ RENAME {original license id} TO {new license id} # user comments - (optional) use {new license id} instead {original license id} in ya.make files
+# $ # user comments
+# $
+# ${action} {license id} {license text hash}
+# $BELONGS ./ya/make/file/relative/path/1/ya.make ./ya/make/2/ya.make
+# ${all_file_action} filename
+# $ # user commentaries (many lines)
+# $ generated description - files with this license, license text... (some number of lines that starts with some number of spaces, do not modify)
+# ${action} {license spdx} {license text hash}
+# $BELONGS ./ya/make/file/relative/path/3/ya.make
+# ${all_file_action} filename
+# $    #    user commentaries
+# $ generated description
+# $ ...
+#
+# You can modify action, all_file_action and add commentaries
+# Available actions:
+# keep - keep license in contrib and use in credits
+# skip - skip license
+# remove - remove all files with this license
+# rename - save license text/links into licenses texts file, but not store SPDX into LINCENSE macro. You should store correct license id into devtools.license.spdx.txt file
+#
+# {all file action} records will be generated when license text contains filename that exists on filesystem (in contrib directory)
+# We suppose that that files can contain some license info
+# Available all file actions:
+# FILE_IGNORE - ignore file (do nothing)
+# FILE_INCLUDE - include all file data into licenses text file
+# =======================
+RENAME Python-2.0 TO PSF-2.0 # The shipped LICENSE contains only the PSF License Version 2, not the historical Python license bundle.
+
+SKIP     Python-2.0           20c04ce8b1626eafc84f2c5d29e065f6
+BELONGS ya.make
+# A contributor agreement with the PSF is not a separate license for recipients.
+    License text:
+        \#  Licensed to PSF under a Contributor Agreement.
+    Python-2.0 will be renamed to PSF-2.0 (see RENAME section)
+    Scancode info:
+        Original SPDX id: Python-2.0
+        Score           : 99.00
+        Match type      : NOTICE
+        Links           : http://docs.python.org/license.html, http://spdx.org/licenses/Python-2.0, https://spdx.org/licenses/Python-2.0
+    Files with this license:
+        ipaddress.py [2:2]
+
+SKIP     Python-2.0           42c3570054d7d96b937f339c4a397592
+BELONGS ya.make
+# The generic metadata adds no license to the explicit text in LICENSE.
+    License text:
+        License: Python Software Foundation License
+    Python-2.0 will be renamed to PSF-2.0 (see RENAME section)
+    Scancode info:
+        Original SPDX id: Python-2.0
+        Score           : 100.00
+        Match type      : TAG
+        Links           : http://docs.python.org/license.html, http://spdx.org/licenses/Python-2.0, https://spdx.org/licenses/Python-2.0
+    Files with this license:
+        .dist-info/METADATA [8:8]
+
+SKIP     Python-2.0           9489023bccae17675636931eb1adcb44
+BELONGS ya.make
+# The generic classifier adds no license to the explicit text in LICENSE.
+    License text:
+        Classifier: License :: OSI Approved :: Python Software Foundation License
+    Python-2.0 will be renamed to PSF-2.0 (see RENAME section)
+    Scancode info:
+        Original SPDX id: Python-2.0
+        Score           : 99.00
+        Match type      : TAG
+        Links           : http://docs.python.org/license.html, http://spdx.org/licenses/Python-2.0, https://spdx.org/licenses/Python-2.0
+    Files with this license:
+        .dist-info/METADATA [13:13]
+
+KEEP     Python-2.0           cd61daa2bc0ce17bb9472ba3c388baba
+BELONGS ya.make
+    License text:
+        It is therefore distributed under the PSF license, as follows: 
+    Python-2.0 will be renamed to PSF-2.0 (see RENAME section)
+    Scancode info:
+        Original SPDX id: Python-2.0
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://docs.python.org/license.html, http://spdx.org/licenses/Python-2.0, https://spdx.org/licenses/Python-2.0
+    Files with this license:
+        LICENSE [2:2]
+
+KEEP     Python-2.0           d0f66ded2294a0dfc15b2e1814d261e6
+BELONGS ya.make
+FILE_INCLUDE LICENSE found in files: LICENSE at line 4, LICENSE at line 7
+    Note: matched license text is too long. Read it in the source files.
+    Python-2.0 will be renamed to PSF-2.0 (see RENAME section)
+    Scancode info:
+        Original SPDX id: Python-2.0
+        Score           : 98.12
+        Match type      : TEXT
+        Links           : http://docs.python.org/license.html, http://spdx.org/licenses/Python-2.0, https://spdx.org/licenses/Python-2.0
+    Files with this license:
+        LICENSE [2:50]

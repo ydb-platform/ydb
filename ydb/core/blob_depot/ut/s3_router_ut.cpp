@@ -9,6 +9,7 @@
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/wrappers/abstract.h>
@@ -110,8 +111,8 @@ public:
     }
 };
 
-void SetStallingEndpoint(NKikimrSchemeOp::TS3Settings& settings, ui16 port) {
-    settings.SetEndpoint(TStringBuilder() << "127.0.0.1:" << port);
+void SetStallingEndpoint(NKikimrSchemeOp::TS3Settings& settings, const TString& endpoint) {
+    settings.SetEndpoint(endpoint);
     settings.SetScheme(NKikimrSchemeOp::TS3Settings::HTTP);
     settings.SetBucket("test-bucket");
     settings.SetAccessKey("access-key");
@@ -125,7 +126,7 @@ void SetStallingEndpoint(NKikimrSchemeOp::TS3Settings& settings, ui16 port) {
 class TStallingS3Server {
     TInetStreamSocket Listener;
     ui16 Port = 0;
-    const TString Body;
+    const TString Response;
     const TDuration HoldDuration;
     std::atomic<size_t> RequestsReceived{0};
     std::atomic<bool> Stopped{false};
@@ -136,7 +137,18 @@ class TStallingS3Server {
 
 public:
     TStallingS3Server(size_t bodySize, TDuration holdDuration)
-        : Body(bodySize, 'x')
+        : TStallingS3Server(TStringBuilder()
+            << "HTTP/1.1 206 Partial Content\r\n"
+            << "Content-Type: application/octet-stream\r\n"
+            << "Content-Range: bytes 0-" << bodySize - 1 << '/' << bodySize << "\r\n"
+            << "Content-Length: " << bodySize << "\r\n"
+            << "Connection: close\r\n"
+            << "\r\n"
+            << TString(bodySize, 'x'), holdDuration)
+    {}
+
+    TStallingS3Server(TString response, TDuration holdDuration)
+        : Response(std::move(response))
         , HoldDuration(holdDuration)
     {
         SetSockOpt(Listener, SOL_SOCKET, SO_REUSEADDR, 1);
@@ -221,15 +233,7 @@ private:
             Sleep(TDuration::MilliSeconds(50));
         }
 
-        TString response = TStringBuilder()
-            << "HTTP/1.1 206 Partial Content\r\n"
-            << "Content-Type: application/octet-stream\r\n"
-            << "Content-Range: bytes 0-" << Body.size() - 1 << '/' << Body.size() << "\r\n"
-            << "Content-Length: " << Body.size() << "\r\n"
-            << "Connection: close\r\n"
-            << "\r\n"
-            << Body;
-        TStringBuf data = response;
+        TStringBuf data = Response;
         while (!data.empty()) {
             const ssize_t sent = socket.Send(data.data(), data.size());
             if (sent <= 0) {
@@ -293,6 +297,7 @@ struct TGetResult : TThrRefBase {
     std::atomic<bool> Ok{false};
     TMutex Mutex;
     TString Error;
+    int ResponseCode = 0;
 };
 
 class TGetCollector : public TActor<TGetCollector> {
@@ -315,6 +320,7 @@ public:
         if (!ev->Get()->IsSuccess()) {
             TGuard<TMutex> g(Result->Mutex);
             Result->Error = ev->Get()->GetError().GetMessage().c_str();
+            Result->ResponseCode = static_cast<int>(ev->Get()->GetError().GetResponseCode());
         }
         Result->Done.store(true);
     }
@@ -334,18 +340,20 @@ void WaitReal(TTestActorRuntime& runtime, TCondition condition, TDuration timeou
 TActorId MakeStallingRouter(TTestActorRuntime& runtime, TStallingS3Server& server, ui16 balancerPort = 0) {
     NKikimrBlobDepot::TS3BackendSettings settings;
     auto* s3 = settings.MutableSettings();
-    SetStallingEndpoint(*s3, server.GetPort());
     s3->SetExecutorThreadsCount(1);
     if (balancerPort) {
-        s3->SetEndpoint("s3.example.com");
+        SetStallingEndpoint(*s3, "s3.example.com");
         settings.SetBalancerHost(TStringBuilder() << "127.0.0.1:" << balancerPort << '/');
+    } else {
+        SetStallingEndpoint(*s3, TStringBuilder() << "127.0.0.1:" << server.GetPort());
     }
     settings.MutableAsyncMode()->SetUploadPutsInFlight(1);
     return runtime.Register(CreateBlobDepotS3Router(std::move(settings), 12345));
 }
 
-void SendRouterGet(TTestActorRuntime& runtime, TActorId router, TActorId sender, TString key, TDuration timeout) {
-    auto context = std::make_shared<TS3GetContext>(runtime.GetCurrentMonotonicTime() + timeout);
+void SendRouterGet(TTestActorRuntime& runtime, TActorId router, TActorId sender, TString key, TDuration timeout,
+        TS3GetContext::ESource source = TS3GetContext::ESource::Agent) {
+    auto context = std::make_shared<TS3GetContext>(runtime.GetCurrentMonotonicTime() + timeout, source);
     auto request = Aws::S3::Model::GetObjectRequest().WithBucket("test-bucket").WithKey(std::move(key)).WithRange("bytes=0-3");
     runtime.Send(new IEventHandle(router, sender,
         new NWrappers::NExternalStorage::TEvGetObjectRequest(request, std::move(context))), 0, true);
@@ -485,32 +493,45 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
     }
 
     Y_UNIT_TEST(FiveXxTriggersRefresh) {
+        // Use a non-retryable 5xx so the SDK returns the error to the router's reply adapter.
+        TStallingS3Server failing("HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            TDuration::Zero());
+        TStallingS3Server healthy(4, TDuration::Zero());
         TTestActorRuntime runtime;
         runtime.SetUseRealInterconnect();
         runtime.Initialize(TAppPrepare().Unwrap());
 
         const ui16 balancerPort = PickFreePort();
-
-        RegisterBalancer(runtime, balancerPort, new TFakeBalancer({}, "endpoint-A.example.com"));
+        auto* balancer = new TFakeBalancer({}, TStringBuilder() << "127.0.0.1:" << failing.GetPort());
+        RegisterBalancer(runtime, balancerPort, balancer);
 
         NKikimrBlobDepot::TS3BackendSettings settings;
-        settings.MutableSettings()->SetEndpoint("initial-endpoint.example.com");
-        settings.MutableSettings()->SetBucket("test-bucket");
+        SetStallingEndpoint(*settings.MutableSettings(), "s3.example.com");
         settings.SetBalancerHost(TStringBuilder() << "127.0.0.1:" << balancerPort << '/');
         settings.SetBalancerRefreshSecMin(60);
         settings.SetBalancerRefreshSecMax(60);
 
-        TActorId routerId = runtime.Register(CreateBlobDepotS3Router(std::move(settings), 12345));
+        const auto endpoint = std::make_shared<TS3BalancerEndpoint>();
+        const auto started = runtime.GetCurrentMonotonicTime();
+        const auto router = runtime.Register(CreateBlobDepotS3Router(std::move(settings), 12345, endpoint));
+        WaitReal(runtime, [&] { return endpoint->Get().second == failing.GetPort(); });
+        balancer->SetHostname(TStringBuilder() << "127.0.0.1:" << healthy.GetPort());
 
-        // Simulate a 5xx hint that an external code path would normally raise from
-        // the IReplyAdapter when an S3 response carries HTTP 500-599. We use the
-        // same private event type the adapter sends. Since the enum value is
-        // private to the router, we just exercise the public Send-to-self mechanism
-        // by pinging the router with Poison after a short pause; the goal here is
-        // to make sure the router does not crash on out-of-band events.
-        runtime.SimulateSleep(TDuration::Seconds(2));
-        runtime.Send(new IEventHandle(routerId, runtime.AllocateEdgeActor(),
-            new TEvents::TEvPoison()), 0, true);
+        const auto get = [&] {
+            auto result = MakeIntrusive<TGetResult>();
+            const auto collector = runtime.Register(new TGetCollector(result));
+            SendRouterGet(runtime, router, collector, "value", TDuration::Seconds(10));
+            WaitReal(runtime, [&] { return result->Done.load(); });
+            return result;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(get()->ResponseCode, 501);
+        WaitReal(runtime, [&] { return endpoint->Get().second == healthy.GetPort(); });
+        UNIT_ASSERT(runtime.GetCurrentMonotonicTime() - started < TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL(balancer->GetReplies(), 2);
+
+        const auto retry = get();
+        UNIT_ASSERT_C(retry->Ok.load(), retry->Error);
+        UNIT_ASSERT_VALUES_EQUAL(healthy.GetRequestsReceived(), 1);
     }
 
     Y_UNIT_TEST(RejectedRequestGetsErrorResponse) {
@@ -694,6 +715,43 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         storage.Stop();
         WaitReal(runtime, [&] { return live->Done.load(); });
         UNIT_ASSERT_C(live->Ok.load(), live->Error);
+    }
+
+    Y_UNIT_TEST(CoolingGetSlotsSurviveRouterReplacementAndLeaveAgentSlotsFree) {
+        using namespace NWrappers::NExternalStorage;
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.GetAppData(0).Icb->CreateConfigControls(true);
+        TControlBoard::SetValue(1, runtime.GetAppData(0).Icb->BlobDepotControls.S3MaxGetsInFlight);
+        NKikimrBlobDepot::TS3BackendSettings settings;
+        settings.MutableSettings()->SetEndpoint("fake.fake");
+        settings.MutableSettings()->SetBucket("test-bucket");
+        settings.MutableAsyncMode()->SetUploadPutsInFlight(1);
+        const auto router = runtime.Register(CreateBlobDepotS3Router(settings, 12345));
+        const auto replacement = runtime.Register(CreateBlobDepotS3Router(settings, 12345));
+        const auto edge = runtime.AllocateEdgeActor();
+
+        // Hold the forwarded requests with their SDK callbacks and physical slots.
+        TBlockEvents<TEvGetObjectRequest> held(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() != router && ev->GetRecipientRewrite() != replacement;
+        });
+        const auto timeout = TDuration::Minutes(1);
+        const auto wait = TDuration::Seconds(1);
+        for (size_t i = 0; i < MaxCoolingReadsPerUploader; ++i) {
+            SendRouterGet(runtime, router, edge, "held", timeout, TS3GetContext::ESource::Cooling);
+        }
+        runtime.WaitFor("cooling reads forwarded", [&] { return held.size() == MaxCoolingReadsPerUploader; }, wait);
+        SendRouterGet(runtime, replacement, edge, "excess", timeout, TS3GetContext::ESource::Cooling);
+        const auto rejected = runtime.GrabEdgeEvent<TEvGetObjectResponse>(edge, wait);
+        UNIT_ASSERT(rejected && !rejected->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->GetError().GetMessage().c_str(), "too many outstanding S3 cooling reads");
+
+        SendRouterGet(runtime, replacement, edge, "agent", timeout);
+        runtime.WaitFor("agent read forwarded", [&] { return held.size() == MaxCoolingReadsPerUploader + 1; }, wait);
+        held.Unblock(1);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvGetObjectResponse>(edge, wait));
+        SendRouterGet(runtime, replacement, edge, "retry", timeout, TS3GetContext::ESource::Cooling);
+        runtime.WaitFor("cooling slot reused", [&] { return held.size() == MaxCoolingReadsPerUploader + 1; }, wait);
     }
 
     Y_UNIT_TEST(IdleCoolingPutReleasesPhysicalSlotWithZeroSdkTimeouts) {

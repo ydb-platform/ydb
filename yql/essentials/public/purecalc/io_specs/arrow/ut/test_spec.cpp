@@ -2,8 +2,8 @@
 
 #include <yql/essentials/public/purecalc/interface/interface.h>
 #include <yql/essentials/public/purecalc/io_specs/arrow/spec.h>
+#include <yql/essentials/public/purecalc/abi/serialization/arrow.h>
 #include <yql/essentials/public/purecalc/ut/lib/helpers.h>
-#include <yql/essentials/core/yql_type_annotation.h>
 
 #include <yql/essentials/public/udf/arrow/udf_arrow_helpers.h>
 #include <arrow/array/builder_primitive.h>
@@ -12,12 +12,16 @@
 
 namespace {
 
+enum class ETestBlockMode { Disable,
+                            Auto,
+                            Force };
+
 #define Y_UNIT_TEST_ADD_BLOCK_TEST(N, MODE)             \
     TCurrentTest::AddTest(#N ":BlockEngineMode=" #MODE, \
-                          static_cast<void (*)(NUnitTest::TTestContext&)>(&N<NYql::EBlockEngineMode::MODE>), false);
+                          static_cast<void (*)(NUnitTest::TTestContext&)>(&N<ETestBlockMode::MODE>), false);
 
 #define Y_UNIT_TEST_BLOCKS(N)                                                                  \
-    template <NYql::EBlockEngineMode BlockEngineMode>                                          \
+    template <ETestBlockMode BlockEngineMode>                                                  \
     void N(NUnitTest::TTestContext&);                                                          \
     struct TTestRegistration##N {                                                              \
         TTestRegistration##N() {                                                               \
@@ -27,14 +31,14 @@ namespace {
         }                                                                                      \
     };                                                                                         \
     static TTestRegistration##N testRegistration##N; /* NOLINT(misc-use-anonymous-namespace)*/ \
-    template <NYql::EBlockEngineMode BlockEngineMode>                                          \
+    template <ETestBlockMode BlockEngineMode>                                                  \
     void N(NUnitTest::TTestContext&)
 
-NYql::NPureCalc::TProgramFactoryOptions TestOptions(NYql::EBlockEngineMode mode) {
-    static const TMap<NYql::EBlockEngineMode, const TString> Mode2settings = {
-        {NYql::EBlockEngineMode::Disable, "disable"},
-        {NYql::EBlockEngineMode::Auto, "auto"},
-        {NYql::EBlockEngineMode::Force, "force"},
+NYql::NPureCalc::TProgramFactoryOptions TestOptions(ETestBlockMode mode) {
+    static const TMap<ETestBlockMode, const TString> Mode2settings = {
+        {ETestBlockMode::Disable, "disable"},
+        {ETestBlockMode::Auto, "auto"},
+        {ETestBlockMode::Force, "force"},
     };
     auto options = NYql::NPureCalc::TProgramFactoryOptions();
     options.SetBlockEngineSettings(Mode2settings.at(mode));
@@ -161,7 +165,7 @@ public:
 };
 
 template <bool PullList>
-auto MakeChainedProgram(NYql::EBlockEngineMode mode) {
+auto MakeChainedProgram(ETestBlockMode mode) {
     using namespace NYql::NPureCalc;
     auto columns = NYT::TNode::CreateList();
     for (const auto& [name, type] : {std::pair{"uint64", "Uint64"}, std::pair{"int64", "Int64"}}) {
@@ -192,7 +196,7 @@ TVector<arrow::compute::ExecBatch> RetainBatches(
 }
 
 template <bool PullList>
-void CheckChainedLifetime(NYql::EBlockEngineMode mode) {
+void CheckChainedLifetime(ETestBlockMode mode) {
     auto first = MakeChainedProgram<PullList>(mode);
     auto second = MakeChainedProgram<PullList>(mode);
     for (const ui64 size : {0, 1, 9}) {
@@ -218,6 +222,21 @@ void CheckChainedLifetime(NYql::EBlockEngineMode mode) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TestSimplePullListArrowIO) {
+
+Y_UNIT_TEST(ChunkedDatumAbiRoundTrip) {
+    for (const size_t count : {0, 1, 16}) {
+        std::vector<std::shared_ptr<arrow::Array>> chunks;
+        chunks.reserve(count);
+        for (size_t index = 0; index < count; ++index) {
+            chunks.push_back(MakeArrayDatumFromVector<arrow::Int64Builder>({static_cast<i64>(index)}, {true}).make_array());
+        }
+        const auto original = ARROW_RESULT(arrow::ChunkedArray::Make(chunks, arrow::int64()));
+        NYql::NPureCalc::NAbi::TArrowDatum exported{arrow::Datum(original)};
+        UNIT_ASSERT_VALUES_EQUAL(exported.Get()->ChunkCount, count);
+        const auto imported = NYql::NPureCalc::NAbi::ImportArrowDatum(*exported.Get());
+        UNIT_ASSERT(imported.chunked_array()->Equals(*original));
+    }
+}
 Y_UNIT_TEST_BLOCKS(TestSingleInput) {
     using namespace NYql::NPureCalc;
 

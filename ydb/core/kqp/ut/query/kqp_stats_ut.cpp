@@ -102,8 +102,9 @@ Y_UNIT_TEST_SUITE(KqpStats) {
 
 // A miss is reported once per query lookup, before the request is queued.
 // Recompile and SPLIT requests are not lookups.
-Y_UNIT_TEST(CompilationCacheHitMissCounters) {
+Y_UNIT_TEST_TWIN(CompilationCacheHitMissCounters, CompileCacheV2) {
     auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false).SetDisablePgCompatibility(true);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
     auto* config = settings.AppConfig.MutableTableServiceConfig();
     config->SetEnableCreateTableAs(true);
     config->SetEnableDataShardCreateTableAs(true);
@@ -254,9 +255,10 @@ Y_UNIT_TEST(CompilationCacheHitMissCounters) {
 namespace {
 
 class TPreparedCompileCacheTest {
-    static TKikimrSettings MakeSettings(ui32 cacheSize) {
+    static TKikimrSettings MakeSettings(ui32 cacheSize, bool compileCacheV2) {
         TKikimrSettings settings;
         settings.SetUseRealThreads(false).SetWithSampleTables(false).SetDisablePgCompatibility(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(compileCacheV2);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetCompileQueryCacheSize(cacheSize);
         config->SetCompileMaxActiveRequests(2);
@@ -266,8 +268,8 @@ class TPreparedCompileCacheTest {
     TKikimrRunner Kikimr;
 
 public:
-    explicit TPreparedCompileCacheTest(ui32 cacheSize)
-        : Kikimr(MakeSettings(cacheSize))
+    TPreparedCompileCacheTest(ui32 cacheSize, bool compileCacheV2)
+        : Kikimr(MakeSettings(cacheSize, compileCacheV2))
         , Runtime(*Kikimr.GetTestServer().GetRuntime())
         , Service(MakeKqpCompileServiceID(Runtime.GetNodeId()))
         , Edge(Runtime.AllocateEdgeActor())
@@ -300,7 +302,7 @@ public:
     }
 
     void Invalidate(const TKqpCompileResult::TConstPtr& plan) {
-        Send(Edge, new TEvKqp::TEvCompileInvalidateRequest(plan, nullptr));
+        Send(Edge, new TEvKqp::TEvCompileInvalidateRequest(plan->Uid, plan, nullptr));
     }
 
     TEvKqp::TEvCompileResponse::TPtr Receive(const TActorId& recipient, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {
@@ -327,8 +329,8 @@ private:
 
 } // anonymous namespace
 
-Y_UNIT_TEST(QueuedPrepareAfterRevalidationTargetEvicted) {
-    TPreparedCompileCacheTest cache(1);
+Y_UNIT_TEST_TWIN(QueuedPrepareAfterRevalidationTargetEvicted, CompileCacheV2) {
+    TPreparedCompileCacheTest cache(1, CompileCacheV2);
     const TString text = "SELECT 42 AS prepared_cache;";
     cache.Prepare(cache.Edge, text);
     const TString oldUid = cache.Receive(cache.Edge)->Get()->CompileResult->Uid;
@@ -356,8 +358,8 @@ Y_UNIT_TEST(QueuedPrepareAfterRevalidationTargetEvicted) {
     UNIT_ASSERT(cache.Receive(cache.Edge)->Get()->Stats.FromCache);
 }
 
-Y_UNIT_TEST(ConcurrentRecompilesPreservePreparedUids) {
-    TPreparedCompileCacheTest cache(4);
+Y_UNIT_TEST_TWIN(ConcurrentRecompilesPreservePreparedUids, CompileCacheV2) {
+    TPreparedCompileCacheTest cache(4, CompileCacheV2);
     const TString text = "SELECT 42 AS prepared_cache;";
     cache.Prepare(cache.Edge, text);
     const TString firstUid = cache.Receive(cache.Edge)->Get()->CompileResult->Uid;
@@ -397,8 +399,8 @@ Y_UNIT_TEST(ConcurrentRecompilesPreservePreparedUids) {
     }
 }
 
-Y_UNIT_TEST(LateInvalidationPreservesReplacementPreparedPlan) {
-    TPreparedCompileCacheTest cache(1);
+Y_UNIT_TEST_TWIN(LateInvalidationPreservesReplacementPreparedPlan, CompileCacheV2) {
+    TPreparedCompileCacheTest cache(1, CompileCacheV2);
     cache.Prepare(cache.Edge, "SELECT 42 AS prepared_cache;");
     const auto oldPlan = cache.Receive(cache.Edge)->Get()->CompileResult;
 
@@ -419,8 +421,9 @@ Y_UNIT_TEST(LateInvalidationPreservesReplacementPreparedPlan) {
     cache.Receive(cache.Edge, Ydb::StatusIds::NOT_FOUND);
 }
 
-Y_UNIT_TEST(PathAliasesInvalidateCompilationCache) {
+Y_UNIT_TEST_TWIN(PathAliasesInvalidateCompilationCache, CompileCacheV2) {
     auto settings = TKikimrSettings().SetUseRealThreads(false);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
     auto* config = settings.AppConfig.MutableTableServiceConfig();
     auto* rule = settings.AppConfig.MutableResourcePathPrefixMapping()->AddRules();
     rule->SetSrc("/Alias");
@@ -477,8 +480,9 @@ Y_UNIT_TEST(PathAliasesInvalidateCompilationCache) {
 
 // A compilation that was in flight during a cache-invalidating config change
 // must not land in the cleared cache: its result is compiled with the old config.
-Y_UNIT_TEST(InFlightCompileResultDroppedFromCacheOnConfigChange) {
+Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCacheV2) {
     auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
     TKikimrRunner kikimr(settings);
     UNIT_ASSERT(kikimr.RunCall([&] { return kikimr.GetQueryClient().GetSession().GetValueSync().IsSuccess(); }));
     auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -494,10 +498,10 @@ Y_UNIT_TEST(InFlightCompileResultDroppedFromCacheOnConfigChange) {
         return TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             text, TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *gucSettings);
     };
-    auto send = [&](const TString& text) {
+    auto send = [&](const TString& text, bool prepare = false, TInstant deadline = TInstant::Max()) {
         TMaybe<TKqpQueryId> query = makeQuery(text);
         runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
-            token, "", Nothing(), std::move(query), true, false, TInstant::Max(), nullptr, gucSettings,
+            token, "", Nothing(), std::move(query), true, prepare, deadline, nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
     auto recompile = [&](const TString& uid) {
@@ -585,6 +589,38 @@ Y_UNIT_TEST(InFlightCompileResultDroppedFromCacheOnConfigChange) {
     receive(false);
     send(q3);
     receive(true);
+
+    // The active cold PREPARE crosses a generation change before its UID is published.
+    send("SELECT 44 AS stale_prepare;", true);
+    holdCompile();
+    invalidateCache();
+    runtime.Send(blockedCompile.Release());
+    const TString preparedUid = receive(false)->Get()->CompileResult->Uid;
+    runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+        token, "", preparedUid, Nothing(), true, false, TInstant::Max(), nullptr, gucSettings,
+        Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
+    auto execute = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+    UNIT_ASSERT(execute && execute->Get()->CompileResult);
+    UNIT_ASSERT_VALUES_EQUAL(execute->Get()->CompileResult->Status, CompileCacheV2 ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::NOT_FOUND);
+
+    if (CompileCacheV2) {
+        const auto deadline = runtime.GetCurrentTime() + TDuration::Minutes(5);
+        send("SELECT 45 AS expired_prepare;", true, deadline);
+        holdCompile();
+        invalidateCache();
+        runtime.UpdateCurrentTime(deadline + TDuration::MicroSeconds(1));
+
+        const auto counters = runtime.GetAppData().Counters->FindSubgroup("counters", "ydb");
+        UNIT_ASSERT(counters);
+        const auto started = counters->FindNamedCounter("name", "table.query.compilation.count");
+        UNIT_ASSERT(started);
+        const auto beforeRetry = started->Val();
+        runtime.Send(blockedCompile.Release());
+        auto expired = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(expired && expired->Get()->CompileResult);
+        UNIT_ASSERT_VALUES_EQUAL(expired->Get()->CompileResult->Status, Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeRetry);
+    }
 }
 
 auto GetYqlStreamIterator(

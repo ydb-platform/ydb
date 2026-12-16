@@ -645,21 +645,53 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
     def test_replace_config_unknown_fields(self, location):
         check_replace_config_unknown_fields(self.cluster, self.cluster.config_client, location)
 
-    def test_replace_toggles_commit_barrier(self):
+    def test_voting_replace_with_half_the_hosts_offline(self):
+        client = self.cluster.config_client
+        current = yaml.safe_load(fetch_config(client))
+        config = current["config"]
+
+        def replace():
+            bump_config_version(current)
+            operation = client.replace_config(yaml.dump(current)).operation
+            assert operation.status == StatusIds.SUCCESS, operation
+            assert yaml.safe_load(fetch_config(client)) == current
+
+        config["self_management_config"]["enable_distconf_commit_barrier"] = True
+        replace()
+
+        for node_id, host in enumerate(list(config["hosts"]), start=max(self.cluster.nodes) + 1):
+            port = self.configurator.port_allocator.get_node_port_allocator(node_id).ic_port
+            config["hosts"].append({"host": "localhost", "port": port, "host_config_id": host["host_config_id"]})
+        replace()
+        config["self_management_config"]["automatic_state_storage_management"] = False
+        replace()
+
+    def test_replace_enables_voting_and_rejects_disabling_it(self):
         client = self.cluster.config_client
         current = yaml.safe_load(fetch_config(client))
         barrier = 'enable_distconf_commit_barrier'
         policy = current['config']['self_management_config']
         assert not policy.get(barrier, False)
 
-        for field, value in ((barrier, True), (barrier, False), ('automatic_state_storage_management', False)):
+        for field, value in ((barrier, True), ('automatic_state_storage_management', False)):
             policy[field] = value
             bump_config_version(current)
             operation = client.replace_config(yaml.dump(current)).operation
             assert operation.status == StatusIds.SUCCESS, operation
             assert yaml.safe_load(fetch_config(client)) == current
 
-    def test_dry_run_valid_config_not_applied(self):
+        operation = client.replace_config(yaml.dump(current)).operation
+        assert operation.status == StatusIds.SUCCESS, operation
+        published = yaml.safe_load(fetch_config(client))
+        assert published == current
+        policy[barrier] = False
+        bump_config_version(current)
+        operation = client.replace_config(yaml.dump(current)).operation
+        assert operation.status != StatusIds.SUCCESS, operation
+        assert any("Disabling configuration voting" in issue.message for issue in operation.issues), operation
+        assert yaml.safe_load(fetch_config(client)) == published
+
+    def test_dry_run_valid_config_not_applied(self, tmp_path):
         fetched_config = fetch_config(self.cluster.config_client)
         dumped_config = yaml.safe_load(fetched_config)
         original_version = dumped_config['metadata']['version']
@@ -671,10 +703,15 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
                     if 'expected_slot_count' in drive:
                         drive['expected_slot_count'] = drive['expected_slot_count'] + 1
 
-        replace_config_response = self.cluster.config_client.replace_config(
-            yaml.dump(dumped_config), dry_run=True)
-        logger.debug(f"dry_run replace_config_response: {replace_config_response}")
-        assert_that(replace_config_response.operation.status == StatusIds.SUCCESS)
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump(dumped_config))
+        node = self.cluster.nodes[1]
+        command = [self.configurator.get_ydb_cli_path(), '--endpoint', f'grpc://{node.host}:{node.grpc_port}',
+                   'admin', 'cluster', 'config', 'replace', '-f', str(config_path)]
+        with open(os.devnull, 'rb') as stdin:
+            yatest.common.execute(command + ['--dry-run'], stdin=stdin, timeout=30)
+            declined = yatest.common.execute(command, stdin=stdin, check_exit_code=False, timeout=30)
+        assert declined.exit_code == 1, declined.std_err
 
         fetched_after_dry_run = fetch_config(self.cluster.config_client)
         fetched_after_dry_run_parsed = yaml.safe_load(fetched_after_dry_run)

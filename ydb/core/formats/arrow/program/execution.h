@@ -135,42 +135,6 @@ public:
         }
     };
 
-    class TFetchHeaderContext {
-    private:
-        YDB_READONLY(ui32, ColumnId, 0);
-        YDB_READONLY_DEF(THashSet<NAccessor::NSubColumns::TCanonicalSubColumnName>, SubColumnNames);
-
-    public:
-        NJson::TJsonValue DebugJson() const {
-            NJson::TJsonValue result = NJson::JSON_MAP;
-            result.InsertValue("cid", ColumnId);
-            if (SubColumnNames.size()) {
-                result.InsertValue("sc", JoinSeq(",", SubColumnNames | std::views::transform([](const auto& name) -> const TString& {
-                    return name.GetValue();
-                })));
-            }
-            return result;
-        }
-
-        ui64 GetWeight() const {
-            return 1;
-        }
-
-        TFetchHeaderContext(const ui32 columnId, const THashSet<NAccessor::NSubColumns::TCanonicalSubColumnName>& subColumnNames)
-            : ColumnId(columnId)
-            , SubColumnNames(subColumnNames) {
-        }
-
-        void AddSubColumn(const NAccessor::NSubColumns::TCanonicalSubColumnName& subColumnName) {
-            YDB_LOG_VERIFY(SubColumnNames.emplace(subColumnName).second);
-        }
-
-        void MergeFrom(const TFetchHeaderContext& ctx) {
-            YDB_LOG_VERIFY(ColumnId == ctx.GetColumnId());
-            SubColumnNames.insert(ctx.SubColumnNames.begin(), ctx.SubColumnNames.end());
-        }
-    };
-
     class TFetchIndexContext {
     public:
         using TOperation = TIndexCheckOperation;
@@ -281,18 +245,6 @@ public:
         }
     };
 
-    class TCheckHeaderContext {
-    private:
-        YDB_READONLY(ui32, ColumnId, 0);
-        YDB_READONLY_DEF(NAccessor::NSubColumns::TCanonicalSubColumnName, SubColumnName);
-
-    public:
-        TCheckHeaderContext(const ui32 columnId, const NAccessor::NSubColumns::TCanonicalSubColumnName& subColumnName)
-            : ColumnId(columnId)
-            , SubColumnName(subColumnName) {
-        }
-    };
-
 private:
     virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchData(
         const TProcessorContext& context, const TDataAddress& addr) = 0;
@@ -302,10 +254,6 @@ private:
         const TProcessorContext& context, const TFetchIndexContext& fetchContext) = 0;
     virtual TConclusion<NArrow::TColumnFilter> DoCheckIndex(
         const TProcessorContext& context, const TCheckIndexContext& fetchContext, const std::shared_ptr<arrow::Scalar>& value) = 0;
-
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const TProcessorContext& context, const TFetchHeaderContext& fetchContext) = 0;
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(const TProcessorContext& context, const TCheckHeaderContext& fetchContext) = 0;
 
     virtual TConclusion<TExecutionResult> DoStartFetch(
         const NArrow::NSSA::TProcessorContext& context, const std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>& fetchers) = 0;
@@ -322,7 +270,6 @@ private:
 
     virtual TConclusion<TExecutionResult> DoStartReserveMemory(const NArrow::NSSA::TProcessorContext& /*context*/,
         const THashMap<ui32, IDataSource::TDataAddress>& /*columns*/, const THashMap<ui32, IDataSource::TFetchIndexContext>& /*indexes*/,
-        const THashMap<ui32, IDataSource::TFetchHeaderContext>& /*headers*/,
         const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& /*policy*/) {
         return TExecutionResult::Done();
     }
@@ -336,21 +283,14 @@ public:
 
     TConclusion<TExecutionResult> StartReserveMemory(const NArrow::NSSA::TProcessorContext& context,
         const THashMap<ui32, IDataSource::TDataAddress>& columns, const THashMap<ui32, IDataSource::TFetchIndexContext>& indexes,
-        const THashMap<ui32, IDataSource::TFetchHeaderContext>& headers, const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
+        const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
         YDB_LOG_VERIFY(policy);
-        return DoStartReserveMemory(context, columns, indexes, headers, policy);
+        return DoStartReserveMemory(context, columns, indexes, policy);
     }
 
     TConclusion<TExecutionResult> StartFetch(
         const NArrow::NSSA::TProcessorContext& context, const std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>& fetchers) {
         return DoStartFetch(context, fetchers);
-    }
-
-    [[nodiscard]] TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> StartFetchHeader(
-        const TProcessorContext& context, const TFetchHeaderContext& fetchContext);
-
-    TConclusion<NArrow::TColumnFilter> CheckHeader(const TProcessorContext& context, const TCheckHeaderContext& fetchContext) {
-        return DoCheckHeader(context, fetchContext);
     }
 
     [[nodiscard]] TConclusion<std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>> StartFetchIndex(
@@ -433,16 +373,6 @@ private:
         YDB_LOG_VERIFY(false);
         return TExecutionResult::Done();
     }
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const TProcessorContext& /*context*/, const TFetchHeaderContext& /*fetchContext*/) override {
-        YDB_LOG_VERIFY(false);
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const TProcessorContext& /*context*/, const TCheckHeaderContext& /*fetchContext*/) override {
-        YDB_LOG_VERIFY(false);
-        return TColumnFilter::BuildAllowFilter();
-    }
     virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchData(
         const TProcessorContext& /*context*/, const TDataAddress& /*addr*/) override {
         YDB_LOG_VERIFY(false);
@@ -470,14 +400,6 @@ private:
     virtual TConclusion<TExecutionResult> DoStartFetch(const NArrow::NSSA::TProcessorContext& /*context*/,
         const std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>& /*fetchers*/) override {
         return TExecutionResult::Done();
-    }
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const TProcessorContext& /*context*/, const TFetchHeaderContext& /*fetchContext*/) override {
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const TProcessorContext& /*context*/, const TCheckHeaderContext& /*fetchContext*/) override {
-        return TColumnFilter::BuildAllowFilter();
     }
     virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchData(
         const TProcessorContext& /*context*/, const TDataAddress& /*addr*/) override {
@@ -535,16 +457,6 @@ private:
     }
     virtual TConclusionStatus DoAssembleAccessor(const TProcessorContext& context, const ui32 columnId, const TString& subColumnName) override;
 
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const TProcessorContext& /*context*/, const TFetchHeaderContext& /*fetchContext*/) override {
-        YDB_LOG_VERIFY(false);
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const TProcessorContext& /*context*/, const TCheckHeaderContext& /*fetchContext*/) override {
-        YDB_LOG_VERIFY(false);
-        return TColumnFilter::BuildAllowFilter();
-    }
     virtual TConclusion<std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>> DoStartFetchIndex(
         const TProcessorContext& /*context*/, const TFetchIndexContext& /*fetchContext*/) override {
         YDB_LOG_VERIFY(false);

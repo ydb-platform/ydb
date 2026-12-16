@@ -763,7 +763,7 @@ protected:
     TMaybeNode<TExprBase> PushLMapToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        TExprBase output = DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        TExprBase output = DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypesCtx.FixedPartitionsByKeysAndLMapBehavior);
         DumpAppliedRule("PushLMapToStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
@@ -772,7 +772,7 @@ protected:
     TMaybeNode<TExprBase> PushOrderedLMapToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        TExprBase output = DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        TExprBase output = DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypesCtx.FixedPartitionsByKeysAndLMapBehavior);
         DumpAppliedRule("PushOrderedLMapToStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }

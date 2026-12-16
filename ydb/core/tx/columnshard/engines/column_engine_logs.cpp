@@ -734,7 +734,9 @@ std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::Star
     }
 
     if (ActualizationStarted) {
-        NActors::TLogContextGuard logGuard = TLogContextBuilder::Build()("queue", "ttl")("external_count", pathEviction.size());
+        YDB_LOG_CREATE_CONTEXT(
+            {"queue", "ttl"},
+            {"externalCount", pathEviction.size()});
         for (auto&& i : GranulesStorage->GetTables()) {
             if (pathEviction.contains(i.first)) {
                 continue;
@@ -902,24 +904,6 @@ void TColumnEngineForLogs::DoRegisterTable(const TInternalPathId pathId, TLoaded
         g->StartActualizationIndex();
         g->RefreshScheme();
     }
-}
-
-bool TColumnEngineForLogs::TestingLoad(IDbWrapper& db) {
-    {
-        TMemoryProfileGuard g("TTxInit/LoadShardingInfo");
-        if (!MutableVersionedIndex().LoadShardingInfo(db)) {
-            return false;
-        }
-    }
-
-    if (!LoadCounters(db)) {
-        return false;
-    }
-    for (auto&& [_, i] : GranulesStorage->GetTables()) {
-        i->TestingLoad(db, *this);
-    }
-    FinishLoading();
-    return true;
 }
 
 bool TColumnEngineForLogs::LoadCounters(IDbWrapper& db) {

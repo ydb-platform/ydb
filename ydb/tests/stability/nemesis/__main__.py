@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import sys
 import warnings
 
@@ -80,6 +81,7 @@ def parse_args():
 
     # ---- Cluster configuration ----
     cfg = parser.add_argument_group("cluster configuration")
+    cfg.add_argument("--cluster-endpoint", help="Bootstrap viewer URL; discover and refresh cluster topology")
     cfg.add_argument(
         '--yaml-config-location',
         metavar='PATH',
@@ -253,15 +255,19 @@ def run_liveness_checks(settings: Settings):
 
 def main():
     args = parse_args()
-
     # Build kwargs from argv (only include non-None values)
     argv_kwargs = {}
+    if args.cluster_endpoint:
+        os.environ["CLUSTER_ENDPOINT"] = args.cluster_endpoint
     if args.nemesis_type is not None:
         argv_kwargs['nemesis_type'] = args.nemesis_type
     if args.app_host is not None:
         argv_kwargs['app_host'] = args.app_host
     if args.app_port is not None:
         argv_kwargs['app_port'] = args.app_port
+        if args.command == "run":
+            # The agent runners and orchestrator router also read Settings directly.
+            os.environ["APP_PORT"] = str(args.app_port)
     if args.yaml_config_location is not None:
         argv_kwargs['yaml_config_location'] = args.yaml_config_location
     if args.database_config_location is not None:
@@ -274,6 +280,9 @@ def main():
         argv_kwargs['kikimr_logs_directory'] = args.kikimr_logs_directory
 
     settings = get_orchestrator_settings(**argv_kwargs)
+
+    if (args.command == "run" and settings.cluster_endpoint and args.app_host is None and not os.getenv("APP_HOST")):
+        settings.app_host = "127.0.0.1"
 
     # Check for command-line arguments
     if args.command == "install":
@@ -315,15 +324,15 @@ def main():
         # Second Flask app + thread: no conflict as long as nemesis_mon_port != app_port.
         monitor.setup_page(settings.app_host, settings.nemesis_mon_port)
         # threaded=True is important for concurrent request handling
-        from ydb.tests.stability.nemesis.app import app, require_failure_model_or_die
+        from ydb.tests.stability.nemesis.app import app, require_failure_model_or_die, initialize_app, cleanup_app
+        from ydb.tests.stability.nemesis.internal.shutdown import serve_until_stopped
         # No usable cluster.yaml → no failure model → no chaos: exit instead of serving unguarded.
         require_failure_model_or_die(app)
-        app.run(
-            host=settings.app_host,
-            port=settings.app_port,
-            threaded=True,
-            debug=False
-        )
+        with app.app_context():
+            initialize_app()
+        raise SystemExit(serve_until_stopped(
+            app, cleanup_app, host=settings.app_host, port=settings.app_port,
+        ))
     else:
         raise ValueError(f"Unknown command: {args.command}")
 

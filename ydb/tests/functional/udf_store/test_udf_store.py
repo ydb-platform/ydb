@@ -80,22 +80,6 @@ def _kv_volume_tool():
     return yatest.common.binary_path(os.environ["YDB_KV_VOLUME_TOOL_PATH"])
 
 
-def _run_kv_tool(endpoint, database, path, command, *extra_args):
-    """Run kv_volume_tool with the given command; raise RuntimeError on failure."""
-    cmd = [_kv_volume_tool(), command, "-e", endpoint, "-d", database, "-p", path, "-v", *extra_args]
-    logger.info("Running kv_volume_tool: %s", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    logger.info("kv_volume_tool stdout: %s", result.stdout)
-    if result.stderr:
-        logger.info("kv_volume_tool stderr: %s", result.stderr)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"kv_volume_tool {command} failed (rc={result.returncode}): "
-            f"stdout={result.stdout}, stderr={result.stderr}"
-        )
-    return result
-
-
 def _table_exists(config, database, table_path=UDF_TABLE_MODULES_PATH):
     """Return True if the UDF metadata table can be queried."""
     try:
@@ -109,27 +93,38 @@ def _table_exists(config, database, table_path=UDF_TABLE_MODULES_PATH):
         return False
 
 
-def _kv_volume_exists(endpoint, database, path=UDF_KV_BINARIES_PATH):
-    """Return True if the KV volume responds to 'describe'."""
-    try:
-        _run_kv_tool(endpoint, database, path, "describe")
-        return True
-    except RuntimeError as e:
-        logger.debug("KV volume not ready yet: %s", e)
+def _kv_volume_exists(endpoint, database):
+    """Only PATH_NOT_EXIST means the volume is absent. ListDirectory omits KV volumes."""
+    import grpc
+    from ydb.library.ydb_issue.proto.issue_id_pb2 import TIssuesIds
+    from ydb.public.api.grpc.ydb_keyvalue_v1_pb2_grpc import KeyValueServiceStub
+    from ydb.public.api.protos.ydb_keyvalue_pb2 import DescribeVolumeRequest
+    from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
+
+    with grpc.insecure_channel(endpoint.removeprefix("grpc://")) as channel:
+        response = KeyValueServiceStub(channel).DescribeVolume(
+            DescribeVolumeRequest(path=f"{database}/{UDF_KV_BINARIES_PATH}"),
+            metadata=(("x-ydb-database", database),),
+            timeout=10,
+        )
+    operation = response.operation
+    if operation.status == StatusIds.SCHEME_ERROR and any(
+        issue.issue_code == TIssuesIds.PATH_NOT_EXIST for issue in operation.issues
+    ):
         return False
+    assert operation.status == StatusIds.SUCCESS, operation
+    return True
 
 
 @pytest.mark.parametrize("enable_udf_store", [True, False], ids=["flag_on", "flag_off"])
 def test_udf_store_feature_flag(enable_udf_store):
-    """
-    When udf_store_config.enabled=true  → both the UDF metadata table and the KV volume must be created.
-    When udf_store_config is absent or disabled → neither must appear.
-    """
+    """Enabling the store alone creates the metadata tables without a native KV volume."""
     database = "/Root/test"
-    cluster = _make_cluster(enable_udf_store=enable_udf_store)
+    # A usable pool would let an unintended KV volume creation succeed.
+    cluster = _make_cluster(enable_udf_store=enable_udf_store, kv_storage_media="hdd")
     db_nodes = _create_database(cluster, database)
     try:
-        node = cluster.nodes[1]
+        node = db_nodes[0]
         driver_config = ydb.DriverConfig(
             endpoint="%s:%s" % (node.host, node.port),
             database=database,
@@ -142,30 +137,12 @@ def test_udf_store_feature_flag(enable_udf_store):
             timeout_seconds=timeout,
             description="UDF metadata table (enable_udf_store=%s)" % enable_udf_store,
         )
-        kv_appeared = _wait_for_condition(
+        assert table_appeared == enable_udf_store
+        assert not _wait_for_condition(
             lambda: _kv_volume_exists(grpc_endpoint, database),
-            timeout_seconds=timeout,
-            description="KV volume (enable_udf_store=%s)" % enable_udf_store,
-        )
-
-        if enable_udf_store:
-            assert (
-                table_appeared
-            ), "UDF metadata table `%s` was NOT created within %ds when udf_store_config.enabled=true" % (
-                UDF_TABLE_MODULES_PATH,
-                _SETTLE_TIMEOUT,
-            )
-            assert kv_appeared, "KV volume `%s` was NOT created within %ds when udf_store_config.enabled=true" % (
-                UDF_KV_BINARIES_PATH,
-                _SETTLE_TIMEOUT,
-            )
-        else:
-            assert not table_appeared, (
-                "UDF metadata table `%s` appeared even though udf_store_config is disabled" % UDF_TABLE_MODULES_PATH
-            )
-            assert not kv_appeared, (
-                "KV volume `%s` appeared even though udf_store_config is disabled" % UDF_KV_BINARIES_PATH
-            )
+            timeout_seconds=_ABSENT_TIMEOUT,
+            description="unexpected native KV volume",
+        ), f"KV volume {UDF_KV_BINARIES_PATH} appeared with native UDFs disabled"
     finally:
         cluster.remove_database(database)
         cluster.unregister_and_stop_slots(db_nodes)
@@ -298,10 +275,12 @@ def test_using_native_unsafe_udf():
     """
     udf_output_dir = UDF_OUTPUT_DIR
     database = "/Root/test"
-    cluster = _make_cluster(enable_udf_store=True, enable_native_udf=True, native_udf_dir=udf_output_dir)
+    cluster = _make_cluster(
+        enable_udf_store=True, enable_native_udf=True, native_udf_dir=udf_output_dir, kv_storage_media="hdd"
+    )
     db_nodes = _create_database(cluster, database)
     try:
-        node = cluster.nodes[1]
+        node = db_nodes[0]
         driver_config = ydb.DriverConfig(
             endpoint="%s:%s" % (node.host, node.port),
             database=database,
@@ -1157,6 +1136,7 @@ def test_ydb_udf_administrator_access(database_admin):
         endpoint = "%s:%s" % (node.host, node.port)
         config = ydb.DriverConfig(endpoint, database, credentials=ydb.AuthTokenCredentials("root@builtin"))
         assert _wait_for_condition(lambda: _table_exists(config, database))
+        assert _wait_for_condition(lambda: _table_exists(config, database, UDF_TABLE_MODULE_CHUNKS_PATH))
         with ydb.Driver(config) as driver:
             driver.wait(timeout=30)
             with ydb.SessionPool(driver) as pool:
@@ -1359,21 +1339,15 @@ def test_using_wasm_udf(source_size):
         endpoint = "grpc://%s:%s" % (node.host, node.port)
 
         assert _wait_for_condition(
-            lambda: _table_exists(driver_config, database),
+            lambda: _table_exists(driver_config, database, UDF_TABLE_MODULE_CHUNKS_PATH),
             timeout_seconds=60,
-            description="UDF metadata table creation at startup",
+            description="UDF module chunks table creation at startup",
         )
 
         wasm_file_path = yatest.common.source_path("ydb/tests/functional/udf_store/data/wasm/local_udf.wat")
         manifest_path = yatest.common.source_path("ydb/tests/functional/udf_store/data/wasm/local_udf_manifest.json")
         if source_size:
             wasm_file_path = _pad_wat(wasm_file_path, source_size)
-
-        assert _wait_for_condition(
-            lambda: _kv_volume_exists(endpoint, database),
-            timeout_seconds=60,
-            description="KV volume creation at startup",
-        )
 
         udf_name = _run_upload_udf(endpoint, database, wasm_file_path, udf_type="WASM", manifest_path=manifest_path)
 
@@ -1407,6 +1381,8 @@ def test_using_wasm_udf(source_size):
         assert len(rows) == 1
         result_value = list(rows[0].values())[0]
         assert result_value == 3, "Expected LocalUdf::udf_add(1, 2) == 3, got %r" % result_value
+
+        assert not _kv_volume_exists(endpoint, database), "Wasm-only UDF store created a native KV volume"
 
         # After marshalling, module static data at a low address must still be intact.
         cookie_result = _run_query(driver_config, "SELECT LocalUdf::udf_rodata_cookie();")
@@ -1517,14 +1493,9 @@ def test_using_wasm_bridge_dict():
         endpoint = "grpc://%s:%s" % (node.host, node.port)
 
         assert _wait_for_condition(
-            lambda: _table_exists(driver_config, database),
+            lambda: _table_exists(driver_config, database, UDF_TABLE_MODULE_CHUNKS_PATH),
             timeout_seconds=60,
-            description="UDF metadata table creation at startup",
-        )
-        assert _wait_for_condition(
-            lambda: _kv_volume_exists(endpoint, database),
-            timeout_seconds=60,
-            description="KV volume creation at startup",
+            description="UDF module chunks table creation at startup",
         )
 
         data_dir = "ydb/tests/functional/udf_store/data/wasm"
@@ -1603,14 +1574,9 @@ def test_using_wasm_udf_with_sdk_and_library(large_library):
         endpoint = "grpc://%s:%s" % (node.host, node.port)
 
         assert _wait_for_condition(
-            lambda: _table_exists(driver_config, database),
+            lambda: _table_exists(driver_config, database, UDF_TABLE_MODULE_CHUNKS_PATH),
             timeout_seconds=60,
-            description="UDF metadata table creation at startup",
-        )
-        assert _wait_for_condition(
-            lambda: _kv_volume_exists(endpoint, database),
-            timeout_seconds=60,
-            description="KV volume creation at startup",
+            description="UDF module chunks table creation at startup",
         )
 
         data_dir = "ydb/tests/functional/udf_store/data/wasm"
@@ -1699,14 +1665,9 @@ def test_delete_wasm_udf_and_library():
         endpoint = "grpc://%s:%s" % (node.host, node.port)
 
         assert _wait_for_condition(
-            lambda: _table_exists(driver_config, database),
+            lambda: _table_exists(driver_config, database, UDF_TABLE_MODULE_CHUNKS_PATH),
             timeout_seconds=60,
-            description="UDF metadata table creation at startup",
-        )
-        assert _wait_for_condition(
-            lambda: _kv_volume_exists(endpoint, database),
-            timeout_seconds=60,
-            description="KV volume creation at startup",
+            description="UDF module chunks table creation at startup",
         )
 
         data_dir = "ydb/tests/functional/udf_store/data/wasm"
@@ -1843,6 +1804,7 @@ def _make_cluster(
     native_udf_dir: str = "",
     enable_wasm_udf: bool = False,
     database_admin=None,
+    kv_storage_media=None,
 ):
     # Dynamic-node bootstrap uses unauthenticated infrastructure RPCs. Keep
     # token enforcement at its default; the explicit administrator SID list
@@ -1869,7 +1831,9 @@ def _make_cluster(
         )
         configurator.yaml_config.setdefault("auth_config", {})["node_registration_token"] = "root@builtin"
     if enable_udf_store:
-        udf_store_config = {"enabled": True, "kv_storage_media": "hdd"}
+        udf_store_config = {"enabled": True}
+        if kv_storage_media is not None:
+            udf_store_config["kv_storage_media"] = kv_storage_media
         if enable_native_udf:
             udf_store_config["enable_unsafe_native_udf"] = True
             udf_store_config["unsafe_native_udf_dir"] = native_udf_dir

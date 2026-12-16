@@ -88,4 +88,6 @@ message TBlobDepotConfig {
     // Present on a managed bridge child. Every logical operation is fenced by this generation.
     optional uint32 BridgeGroupGeneration = 13;
     optional uint64 BackupConfigRevision = 14;
+    // BSC retains the destination and route without credentials until the detached tablet confirms it is empty.
+    optional TS3BackendSettings DetachedS3Route = 17;
 }

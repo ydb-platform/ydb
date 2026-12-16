@@ -14,6 +14,8 @@
 #include <set>
 #include <utility>
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP {
 namespace {
 
@@ -167,7 +169,8 @@ bool ResolveFixedTokenValue(const TOauthCredentials& creds, TString& token, TStr
     if (!creds.GetToken().empty()) {
         token = creds.GetToken();
         if (!creds.GetTokenFile().empty()) {
-            LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Both token and token_file are set, token will be used");
+            YDB_LOG_DEBUG("Both token and token_file are set, token will be used",
+                {"logPrefix", GetLogPrefix()});
         }
         return true;
     }
@@ -254,7 +257,9 @@ bool TryBuildOAuth2ExchangeData(const NMvp::TOAuth2Exchange* tokenExchangeInfo,
     if (!tokenExchangeInfo->GetAud().empty()) {
         prepared.Audience = tokenExchangeInfo->GetAud(0);
         if (tokenExchangeInfo->AudSize() > 1) {
-            LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Only first aud value is used for token " << tokenExchangeInfo->GetName());
+            YDB_LOG_DEBUG("Only first aud value is used for token",
+                {"logPrefix", GetLogPrefix()},
+                {"tokenExchangeInfoName", tokenExchangeInfo->GetName()});
         }
     }
     for (const auto& scope : tokenExchangeInfo->GetScope()) {

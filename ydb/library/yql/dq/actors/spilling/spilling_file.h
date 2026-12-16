@@ -26,6 +26,7 @@ struct TFileSpillingServiceConfig {
     ui32 IoThreadPoolWorkersCount = 2;
     ui32 IoThreadPoolQueueSize = 1000;
     bool CleanupOnShutdown = false;
+    bool RequireExistingRoot = false;
 };
 
 inline NActors::TActorId MakeDqLocalFileSpillingServiceID(ui32 nodeId) {

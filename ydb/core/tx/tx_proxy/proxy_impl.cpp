@@ -271,6 +271,11 @@ class TTxProxy : public TActorBootstrapped<TTxProxy> {
             return;
         }
 
+        if (tx.HasPublishChecksumResult()) {
+            ctx.Register(CreatePublishChecksumResultReq(Services, std::move(ev)));
+            return;
+        }
+
         if (ev->Get()->HasSnapshotProposal()) {
             auto cookie = ev->Cookie;
             auto userReqId = tx.GetUserRequestId();

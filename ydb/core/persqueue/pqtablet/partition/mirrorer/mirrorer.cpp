@@ -828,6 +828,18 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
                 }
                 if (replicationData.HasConfig()) {
                     NewTabletConfig = std::move(*replicationData.MutableConfig());
+
+                    // A later config change replays cached offsets. Do not replay a dropped
+                    // consumer's progress if the source reuses its name.
+                    y_absl::flat_hash_set<TStringBuf> consumers;
+                    for (const auto& consumer : NewTabletConfig->GetConsumers()) {
+                        consumers.insert(consumer.GetName());
+                    }
+                    const auto dropped = [&](const auto& entry) {
+                        return !consumers.contains(entry.first);
+                    };
+                    y_absl::erase_if(OffsetsByConsumers, dropped);
+                    y_absl::erase_if(ReplicatedOffsetsByConsumers, dropped);
                 }
             } else {
                 LOG_E("Failed to parse replication service message", {"payloadSize", msg.GetData().size()});

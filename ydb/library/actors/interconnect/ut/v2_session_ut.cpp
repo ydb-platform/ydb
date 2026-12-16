@@ -177,6 +177,18 @@ namespace {
         std::atomic<size_t> Count = 0;
     };
 
+    class TLifetimeReceiveCallback final : public IReceiveCallback {
+    public:
+        explicit TLifetimeReceiveCallback(std::shared_ptr<int> token)
+            : Token(std::move(token))
+        {}
+
+        void Receive(TAutoPtr<IEventHandle>) override {}
+
+    private:
+        std::shared_ptr<int> Token;
+    };
+
     // Deterministic payload content derived from the sequence number so the receiver can validate
     // that the bytes survived the v2 wire format intact (unlike a fill of '*', which hides corruption
     // that preserves size).
@@ -384,7 +396,7 @@ namespace {
 
     std::unique_ptr<TTestICCluster> MakeV2Cluster(ui32 tcpSocketBufferSize = 0,
             TTestICCluster::TTrafficInterrupterSettings *tiSettings = nullptr,
-            TDuration deadPeerTimeout = TDuration::Seconds(2)) {
+            TDuration deadPeerTimeout = TDuration::Seconds(2), bool useTls = false) {
         auto customizer = [tcpSocketBufferSize](ui32, TInterconnectSettings& settings) {
             settings.V2.Enable = true;
             settings.V2.Threads = 4; // non-zero Threads is what starts the v2 engine
@@ -393,9 +405,12 @@ namespace {
                 settings.TCPSocketBufferSize = tcpSocketBufferSize;
             }
         };
+        const auto flags = useTls
+            ? TTestICCluster::Flags(TTestICCluster::USE_TLS | TTestICCluster::DISABLE_RDMA)
+            : TTestICCluster::EMPTY;
         return std::make_unique<TTestICCluster>(
             /*numNodes=*/2, TChannelsConfig(), tiSettings, /*loggerSettings=*/nullptr,
-            TTestICCluster::EMPTY, /*checkerFactory=*/TTestICCluster::TCheckerFactory{},
+            flags, /*checkerFactory=*/TTestICCluster::TCheckerFactory{},
             deadPeerTimeout, /*inflight=*/TNode::DefaultInflight(), customizer);
     }
 
@@ -432,6 +447,110 @@ namespace {
             }
             return httpResp.GetValueSync().Contains("Session (v2)");
         }, "v2 session is in use");
+    }
+
+    ui64 SessionHtmlCounter(TTestICCluster& cluster, ui32 me, ui32 peer, TStringBuf name) {
+        const TString start = TStringBuilder() << "<tr><td>" << name << "</td><td>";
+        return FromString<ui64>(ExtractPattern(cluster, me, peer, TString(start), "<"));
+    }
+
+    void RunActorSystemRoundTrip(bool useTls, const TString& name) {
+        TLoadTrace trace;
+        auto cluster = MakeV2Cluster(0, nullptr, TDuration::Seconds(2), useTls);
+        TTraceOnFailure traceOnFailure(&trace, name);
+        const TActorId echoId = cluster->RegisterActor(new TEchoActor, 2);
+        auto* collector = new TResponseCollectorActor;
+        const TActorId collectorId = cluster->RegisterActor(collector, 1);
+
+        constexpr ui64 N = 32;
+        for (ui64 i = 0; i < N; ++i) {
+            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+                echoId, collectorId, new TEvTest(i), IEventHandle::FlagTrackDelivery, i));
+        }
+
+        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= N; },
+            TStringBuilder() << "actor-system replies received for " << name);
+        auto received = collector->GetReceived();
+        Sort(received);
+        UNIT_ASSERT_VALUES_EQUAL(received.size(), N);
+        for (ui64 i = 0; i < N; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(received[i], i);
+        }
+        AssertV2InUse(*cluster, 1, 2);
+        AssertV2InUse(*cluster, 2, 1);
+
+        if (useTls) {
+            UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.Encryption"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 2, 1, "Params.Encryption"), 1);
+
+            auto* payloadCollector = new TPayloadCollectorActor;
+            const TActorId payloadCollectorId = cluster->RegisterActor(payloadCollector, 2);
+            const TString payload = MakeLoadPayload(1, 200000);
+            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+                payloadCollectorId, collectorId, new TEvTest(1, payload)));
+            WaitFor(TDuration::Seconds(20), [&] { return payloadCollector->GetCount() == 1; },
+                "large inline payload received over encrypted v2");
+            UNIT_ASSERT_VALUES_EQUAL(payloadCollector->GetLastPayload(), payload);
+        }
+    }
+
+    void RunBackpressureRoundTrip(bool useTls, ui32 total, const TString& name) {
+        // One connection per node does not need extra SQPOLL threads competing for the test CPUs.
+        NTesting::TScopedEnvironment shards("YDB_IC_V2_SHARDS", "1");
+        TLoadTrace trace;
+        auto cluster = MakeV2Cluster(/*tcpSocketBufferSize=*/8192, nullptr,
+            useTls ? TDuration::Seconds(10) : TDuration::Seconds(2), useTls);
+        TTraceOnFailure traceOnFailure(&trace, name);
+        const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
+
+        auto promise = NThreading::NewPromise<ui32>();
+        auto future = promise.GetFuture();
+        cluster->RegisterActor(new TLoadDriverActor(responder, total, /*inFlyMax=*/16, /*payloadSize=*/16384,
+            /*channel=*/1, promise), 1);
+
+        UNIT_ASSERT_C(future.Wait(TDuration::Seconds(60)), TStringBuilder() << name << " stalled under backpressure");
+        UNIT_ASSERT_VALUES_EQUAL(future.GetValueSync(), total);
+        if (useTls) {
+            AssertV2InUse(*cluster, 1, 2);
+        }
+    }
+
+    void RunXdcPayloadRoundTrip(bool useTls, const TString& name) {
+        TLoadTrace trace;
+        auto cluster = MakeV2Cluster(0, nullptr, TDuration::Seconds(2), useTls);
+        TTraceOnFailure traceOnFailure(&trace, name);
+        // Establish the session before sending untracked payload events.
+        UNIT_ASSERT(GrabDirectSession(*cluster, 1, 2));
+        auto* collector = new TPayloadCollectorActor;
+        const TActorId collectorId = cluster->RegisterActor(collector, 2);
+
+        constexpr ui64 total = 16;
+        const TActorId sender(1, 0, 0xBEEF, 0);
+        for (ui64 seq = 1; seq <= total; ++seq) {
+            const TString payload = MakeLoadPayload(seq, 200000);
+            auto ev = MakeHolder<TEvTest>(seq, payload);
+            ev->AddPayload(TRope(payload));
+            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, ev.Release()));
+
+            WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= seq; },
+                TStringBuilder() << "main/XDC payload event " << seq << " received for " << name);
+            UNIT_ASSERT_VALUES_EQUAL(collector->GetLastPayload(), payload);
+            UNIT_ASSERT_VALUES_EQUAL(collector->GetLastRopePayload(), payload);
+        }
+        WaitFor(TDuration::Seconds(10), [&] {
+            try {
+                return SessionHtmlCounter(*cluster, 1, 2, "BytesSentXdc") > 0
+                    && SessionHtmlCounter(*cluster, 2, 1, "BytesReceivedXdc") > 0;
+            } catch (const TPatternNotFound&) {
+                return false;
+            }
+        }, "XDC bytes observed on both sides");
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.UseExternalDataChannel"), 1);
+        // Sustained traffic must not make ordinary TLS record completion look like a short socket write.
+        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSizeMain"), 20 * 1024);
+        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSizeXdc"), 20 * 1024);
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.Encryption"), ui64(useTls));
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 2, 1, "Params.Encryption"), ui64(useTls));
     }
 
 } // namespace
@@ -550,32 +669,15 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
-        TLoadTrace trace;
-        auto cluster = MakeV2Cluster();
-        TTraceOnFailure traceOnFailure(&trace, "ActorSystemRoundTrip");
-        const TActorId echoId = cluster->RegisterActor(new TEchoActor, 2);
+        RunActorSystemRoundTrip(false, "ActorSystemRoundTrip");
+    }
 
-        auto* collector = new TResponseCollectorActor;
-        const TActorId collectorId = cluster->RegisterActor(collector, 1);
-
-        constexpr ui64 N = 32;
-        for (ui64 i = 0; i < N; ++i) {
-            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
-                echoId, collectorId, new TEvTest(i), IEventHandle::FlagTrackDelivery, i));
+    Y_UNIT_TEST(TlsActorSystemRoundTrip) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
         }
-
-        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= N; },
-            "all actor-system replies received over v2");
-
-        auto received = collector->GetReceived();
-        Sort(received);
-        UNIT_ASSERT_VALUES_EQUAL(received.size(), N);
-        for (ui64 i = 0; i < N; ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(received[i], i);
-        }
-
-        AssertV2InUse(*cluster, 1, 2);
-        AssertV2InUse(*cluster, 2, 1);
+        RunActorSystemRoundTrip(true, "TlsActorSystemRoundTrip");
     }
 
     // IDirectSession Send + registered receive callback must round-trip over a v2 session.
@@ -609,6 +711,30 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         for (ui64 i = 0; i < N; ++i) {
             UNIT_ASSERT_VALUES_EQUAL(received[i], i);
         }
+    }
+
+    Y_UNIT_TEST(TlsClusterShutdownReleasesReceiveCallbacks) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        std::weak_ptr<int> token;
+        {
+            auto cluster = MakeV2Cluster(0, nullptr, TDuration::Seconds(2), true);
+            auto directSession = GrabDirectSession(*cluster, 1, 2);
+            auto strongToken = std::make_shared<int>();
+            token = strongToken;
+            auto callback = MakeIntrusive<TLifetimeReceiveCallback>(strongToken);
+            const TActorId localId(1, 0, 0xD1EC7A, 0);
+            directSession->RegisterReceiveCallback(localId, callback);
+            WaitFor(TDuration::Seconds(10), [&] {
+                return SessionHtmlCounter(*cluster, 1, 2, "ReceiveCallbacks size") == 1;
+            }, "direct receive callback registered");
+            callback.Reset();
+            strongToken.reset();
+            directSession.reset();
+        }
+        UNIT_ASSERT(token.expired());
     }
 
     // A large payload must survive chunk splitting/reassembly across the v2 wire format.
@@ -857,22 +983,15 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
-        // This test has one connection per node. Extra SQPOLL threads compete for the
-        // test's four CPUs and can exhaust its deadline without stopping traffic.
-        NTesting::TScopedEnvironment shards("YDB_IC_V2_SHARDS", "1");
-        TLoadTrace trace;
-        auto cluster = MakeV2Cluster(/*tcpSocketBufferSize=*/8192);
-        TTraceOnFailure traceOnFailure(&trace, "LoadLikeRoundTripWithBackpressure");
-        const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
+        RunBackpressureRoundTrip(false, 20000, "LoadLikeRoundTripWithBackpressure");
+    }
 
-        auto promise = NThreading::NewPromise<ui32>();
-        auto future = promise.GetFuture();
-        constexpr ui32 kTotal = 20000;
-        cluster->RegisterActor(new TLoadDriverActor(responder, kTotal, /*inFlyMax=*/16, /*payloadSize=*/16384,
-            /*channel=*/1, promise), 1);
-
-        UNIT_ASSERT_C(future.Wait(TDuration::Seconds(60)), "load-like round trip stalled under backpressure");
-        UNIT_ASSERT_VALUES_EQUAL(future.GetValueSync(), kTotal);
+    Y_UNIT_TEST(TlsBackpressure) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        RunBackpressureRoundTrip(true, 2000, "TlsBackpressure");
     }
 
     // Force the ordinary-buffer fallback (kernels without the provided-buffer-ring API) and make sure
@@ -1189,11 +1308,6 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         AssertV2InUse(*cluster, 1, 2);
     }
 
-    ui64 SessionHtmlCounter(TTestICCluster& cluster, ui32 me, ui32 peer, TStringBuf name) {
-        const TString start = TStringBuilder() << "<tr><td>" << name << "</td><td>";
-        return FromString<ui64>(ExtractPattern(cluster, me, peer, TString(start), "<"));
-    }
-
     Y_UNIT_TEST(ReadBufferShrinksAfterBulkTraffic) {
         if (!TUringContext::IsAvailable()) {
             Cerr << "io_uring not available; skipping" << Endl;
@@ -1240,38 +1354,15 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
-        TLoadTrace trace;
-        auto cluster = MakeV2Cluster();
-        TTraceOnFailure traceOnFailure(&trace, "XdcPayloadRoundTrip");
-        // Establish the session before sending an untracked, single-shot payload.
-        UNIT_ASSERT(GrabDirectSession(*cluster, 1, 2));
-        auto* collector = new TPayloadCollectorActor;
-        const TActorId collectorId = cluster->RegisterActor(collector, 2);
+        RunXdcPayloadRoundTrip(false, "XdcPayloadRoundTrip");
+    }
 
-        TString payload = MakeLoadPayload(1, 200000);
-        auto ev = MakeHolder<TEvTest>(1);
-        ev->AddPayload(TRope(payload));
-        const TActorId sender(1, 0, 0xBEEF, 0);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, ev.Release()));
-
-        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
-            "XDC payload event received over v2");
-
-        UNIT_ASSERT_VALUES_EQUAL(collector->GetLastRopePayload(), payload);
-
-        WaitFor(TDuration::Seconds(10), [&] {
-            try {
-                return SessionHtmlCounter(*cluster, 1, 2, "BytesSentXdc") > 0
-                    && SessionHtmlCounter(*cluster, 2, 1, "BytesReceivedXdc") > 0;
-            } catch (const TPatternNotFound&) {
-                return false;
-            }
-        }, "XDC bytes observed on both sides");
-        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.UseExternalDataChannel"), 1);
-        // Per-socket caps start at the configured max (sndbuf-bounded). A large XDC payload must
-        // not collapse the session window back to 4 KiB.
-        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSize"), 8192);
-        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSizeXdc"), 8192);
+    Y_UNIT_TEST(TlsXdcPayloadRoundTrip) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        RunXdcPayloadRoundTrip(true, "TlsXdcPayloadRoundTrip");
     }
 
     Y_UNIT_TEST(XdcDisabledStaysOnMain) {
@@ -1316,6 +1407,32 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.UseExternalDataChannel"), 0);
         UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "BytesSentXdc"), 0);
         UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 2, 1, "BytesReceivedXdc"), 0);
+    }
+
+    Y_UNIT_TEST(TlsAuthOnlyUsesV1) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        auto customizer = [](ui32, TInterconnectSettings& settings) {
+            settings.V2.Enable = true;
+            settings.V2.Threads = 4;
+            settings.TlsAuthOnly = true;
+        };
+        TLoadTrace trace;
+        TTestICCluster cluster(2, TChannelsConfig(), nullptr, nullptr,
+            TTestICCluster::Flags(TTestICCluster::USE_TLS | TTestICCluster::DISABLE_RDMA), {},
+            TDuration::Seconds(2), TNode::DefaultInflight(), customizer);
+        TTraceOnFailure traceOnFailure(&trace, "TlsAuthOnlyUsesV1");
+        const TActorId echoId = cluster.RegisterActor(new TEchoActor, 2);
+        auto* collector = new TResponseCollectorActor;
+        const TActorId collectorId = cluster.RegisterActor(collector, 1);
+        cluster.GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+            echoId, collectorId, new TEvTest(1), IEventHandle::FlagTrackDelivery, 1));
+        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
+            "auth-only echo received over v1");
+        AssertSessionVersion(cluster, 1, 2, /*expectV2=*/false);
+        AssertSessionVersion(cluster, 2, 1, /*expectV2=*/false);
     }
 
     // Settings.V2.Enable is the one v2 setting applied online: a cluster config update flips it on the

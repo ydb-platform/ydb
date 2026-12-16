@@ -1,0 +1,726 @@
+#include "logging.h"
+#include "private_events.h"
+#include "schema_poller.h"
+#include "target_discoverer.h"
+#include "target_topic.h"
+#include "util.h"
+
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
+#include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/core/util/backoff.h>
+#include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/naming_conventions/scheme_object_names.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/deque.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
+#include <util/string/cast.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
+
+namespace NKikimr::NReplication::NController {
+
+class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
+    using TResult = TEvPrivate::TEvSchemaRoundResult;
+
+    enum class EKind {
+        DescribeDatabase,
+        DescribeRoot,
+        List,
+        DescribeTable,
+        DescribeTopic,
+        CheckKnown,
+        ConfirmListed, // lists a directory again for the topics whose describe failed with SCHEME_ERROR
+    };
+
+    struct TRequest {
+        EKind Kind;
+        TString SrcPath;
+        TString DstPath;
+        size_t ObjectIdx = 0;
+        TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
+        TBackoff Backoff = TBackoff(5);
+        TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
+    };
+
+    static TString ChildOf(const TString& parent, const std::string& name) {
+        return CanonizePath(TStringBuilder() << parent << '/' << name);
+    }
+
+    static TString StatusString(const NYdb::TStatus& status) {
+        return TStringBuilder() << status.GetStatus() << ": " << status.GetIssues().ToOneLineString();
+    }
+
+    void SendRequest(TRequest&& req) {
+        if (Inflight.size() >= Max<ui32>(Request.MaxInflight, 1)) {
+            Pending.push_back(std::move(req));
+            return;
+        }
+        const ui64 id = NextId++;
+        switch (req.Kind) {
+        case EKind::DescribeDatabase:
+        case EKind::DescribeRoot:
+        case EKind::CheckKnown:
+            Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(req.SrcPath,
+                NYdb::NScheme::TDescribePathSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
+            break;
+        case EKind::ConfirmListed:
+            Send(YdbProxy, new TEvYdbProxy::TEvListDirectoryRequest(req.SrcPath,
+                NYdb::NScheme::TListDirectorySettings().ClientTimeout(Request.RequestTimeout)), 0, id);
+            break;
+        case EKind::List:
+            Send(YdbProxy, new TEvYdbProxy::TEvListDirectoryRequest(req.SrcPath,
+                NYdb::NScheme::TListDirectorySettings().ClientTimeout(Request.RequestTimeout)), 0, id);
+            break;
+        case EKind::DescribeTable:
+            Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath,
+                NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
+            break;
+        case EKind::DescribeTopic:
+            Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(req.SrcPath,
+                NYdb::NTopic::TDescribeTopicSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
+            break;
+        }
+        // The SDK call ends with the same timeout, so a retry never overlaps requests of an earlier one.
+        Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(id << 1));
+        Inflight.emplace(id, std::move(req));
+    }
+
+    std::optional<TRequest> TakeRequest(ui64 cookie) {
+        auto it = Inflight.find(cookie);
+        if (it == Inflight.end()) {
+            YDB_LOG_WARN("Unknown response",
+                {"cookie", cookie});
+            return std::nullopt;
+        }
+        if (FailedError) {
+            Inflight.erase(it);
+            MaybeReportFailure();
+            return std::nullopt;
+        }
+        auto req = std::move(it->second);
+        Inflight.erase(it);
+        while (!Pending.empty() && Inflight.size() < Max<ui32>(Request.MaxInflight, 1)) {
+            auto next = std::move(Pending.front());
+            Pending.pop_front();
+            SendRequest(std::move(next));
+        }
+        return req;
+    }
+
+    bool MaybeRetry(TRequest& req, const NYdb::TStatus& status) {
+        if (!IsRetryableError(status) || !req.Backoff.HasMore()) {
+            return false;
+        }
+        const ui64 id = NextId++;
+        Schedule(req.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+        Waiting.emplace(id, std::move(req));
+        return true;
+    }
+
+    // Longest matching root wins, so overlapping roots map a path deterministically.
+    std::optional<TString> MapToDst(const TString& path) const {
+        const std::pair<TString, TString>* best = nullptr;
+        for (const auto& root : Roots) {
+            const auto& src = root.first;
+            if (path.StartsWith(src) && (path.size() == src.size() || path[src.size()] == '/' || src == "/")
+                && (!best || src.size() > best->first.size())) {
+                best = &root;
+            }
+        }
+        if (!best) {
+            return std::nullopt;
+        }
+        return CanonizePath(TStringBuilder() << best->second << '/' << path.substr(best->first.size()));
+    }
+
+    void ListDirectory(const TString& src) {
+        if (!QueuedDirs.insert(src).second) {
+            return;
+        }
+        SendRequest(TRequest{.Kind = EKind::List, .SrcPath = src, .DstPath = *MapToDst(src)});
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        auto req = TakeRequest(ev->Cookie);
+        if (!req) {
+            return;
+        }
+
+        const auto& result = ev->Get()->Result;
+        if (req->Kind == EKind::DescribeDatabase) {
+            if (!result.IsSuccess() && MaybeRetry(*req, result)) {
+                return;
+            }
+            if (result.IsSuccess() && result.GetEntry().Version) {
+                Result->Version = *result.GetEntry().Version;
+            } else {
+                YDB_LOG_INFO("Source database version unavailable, walking",
+                    {"database", req->SrcPath},
+                    {"status", StatusString(result)});
+            }
+            if (!Request.WalkDue && Result->Version && Result->Version == Request.KnownVersion) {
+                // Nothing visible changed in the source database since the last walk.
+                Result->Walked = false;
+                YDB_LOG_DEBUG("Schema round skipped the walk",
+                    {"roundId", RoundId},
+                    {"version", *Result->Version});
+                Send(Parent, Result.Release());
+                return PassAway();
+            }
+            return StartWalk();
+        }
+        if (req->Kind == EKind::DescribeRoot) {
+            if (!result.IsSuccess()) {
+                if (MaybeRetry(*req, result)) {
+                    return;
+                }
+                return Fail(TStringBuilder() << "Cannot describe root " << req->SrcPath << ": " << StatusString(result));
+            }
+            switch (result.GetEntry().Type) {
+            case NYdb::NScheme::ESchemeEntryType::SubDomain:
+                if (req->SrcPath != CanonizePath(Request.SourceDatabase)) {
+                    // Another database has a counter of its own.
+                    Result->VersionCoversScope = false;
+                }
+                [[fallthrough]];
+            case NYdb::NScheme::ESchemeEntryType::Directory:
+                ListDirectory(req->SrcPath);
+                return MaybeDone();
+            default:
+                RootNotDirectory = true;
+                return Fail(TStringBuilder() << "Root " << req->SrcPath << " is not a directory");
+            }
+        }
+
+        Y_ABORT_UNLESS(req->Kind == EKind::CheckKnown);
+        bool gone = false;
+        if (!result.IsSuccess()) {
+            if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+                gone = true;
+            } else if (MaybeRetry(*req, result)) {
+                return;
+            }
+        } else if (!IsKind(result.GetEntry().Type, req->ObjectKind)) {
+            // Another kind of object took the path: the known one is gone.
+            gone = true;
+        }
+        YDB_LOG_DEBUG("Known object checked",
+            {"path", req->SrcPath},
+            {"kind", req->ObjectKind},
+            {"status", result.GetStatus()},
+            {"gone", gone});
+        Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = req->SrcPath, .Gone = gone});
+        MaybeDone();
+    }
+
+    void Handle(TEvYdbProxy::TEvListDirectoryResponse::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        auto req = TakeRequest(ev->Cookie);
+        if (!req) {
+            return;
+        }
+
+        const auto& result = ev->Get()->Result;
+        if (req->Kind == EKind::ConfirmListed) {
+            return ConfirmListed(*req, result);
+        }
+        if (!result.IsSuccess()) {
+            if (MaybeRetry(*req, result)) {
+                return;
+            }
+            return Fail(TStringBuilder() << "Cannot list " << req->SrcPath << ": " << StatusString(result));
+        }
+
+        for (const auto& child : result.GetChildren()) {
+            if (NNaming::IsInternalName(child.Name)) {
+                continue;
+            }
+            const auto src = ChildOf(req->SrcPath, child.Name);
+            const auto dst = *MapToDst(src);
+            switch (child.Type) {
+            case NYdb::NScheme::ESchemeEntryType::Directory:
+                ListDirectory(src);
+                break;
+            case NYdb::NScheme::ESchemeEntryType::Table: {
+                if (!SeenObjects.insert(src).second) {
+                    break;
+                }
+                const auto& table = AddSeen(TReplication::ETargetKind::Table, src, dst, child);
+                if (table.Finished && !Known.contains(std::make_pair(table.SrcPath, table.Identity))) {
+                    SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
+                        .ObjectIdx = Result->Objects.size() - 1});
+                }
+                break;
+            }
+            case NYdb::NScheme::ESchemeEntryType::Topic:
+            case NYdb::NScheme::ESchemeEntryType::PqGroup: {
+                if (!Request.FollowTopics) {
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
+                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))) {
+                    if (KnownKinds.contains(src)) {
+                        // The listing shows a new creation at a followed path: retire the old target, join nothing.
+                        ReplacedPaths.insert(src);
+                    }
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
+                if (MirrorError) {
+                    YDB_LOG_INFO("Topic not replicated",
+                        {"path", src},
+                        {"reason", MirrorError});
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
+                if (!SeenObjects.insert(src).second) {
+                    break;
+                }
+                const auto& topic = AddSeen(TReplication::ETargetKind::Topic, src, dst, child);
+                if (topic.Finished) {
+                    SendRequest(TRequest{.Kind = EKind::DescribeTopic, .SrcPath = src, .DstPath = dst,
+                        .ObjectIdx = Result->Objects.size() - 1, .ObjectKind = TReplication::ETargetKind::Topic});
+                }
+                break;
+            }
+            default:
+                // A nested database (SubDomain) is not entered.
+                Result->NotReplicated.push_back(src);
+                break;
+            }
+        }
+
+        Result->ListedDirs.insert(req->SrcPath);
+        MaybeDone();
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        auto req = TakeRequest(ev->Cookie);
+        if (!req) {
+            return;
+        }
+
+        const auto& result = ev->Get()->Result;
+        Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
+        if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+            return Vanished(*req);
+        }
+        if (!result.IsSuccess()) {
+            if (MaybeRetry(*req, result)) {
+                return;
+            }
+            return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
+        }
+
+        const auto& description = result.GetTableDescription();
+        if (const auto index = FindBuildingIndex(description)) {
+            // Joined now, the destination index would be ready before its data: the join waits for a later round.
+            YDB_LOG_INFO("Table join deferred, source index is building",
+                {"path", req->SrcPath},
+                {"index", index});
+            Result->Objects[req->ObjectIdx].Issue = TStringBuilder() << "Waiting for source index build: " << index;
+            return MaybeDone();
+        }
+        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
+        MaybeDone();
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        auto req = TakeRequest(ev->Cookie);
+        if (!req) {
+            return;
+        }
+
+        const auto& result = ev->Get()->Result;
+        Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
+        if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+            // Gone, or not describable by this account: one fresh listing per directory tells the two apart.
+            req->Error = StatusString(result);
+            const TString parent(ExtractParent(req->SrcPath));
+            ConfirmQueue[parent].push_back(std::move(*req));
+            return MaybeDone();
+        }
+        if (!result.IsSuccess()) {
+            if (MaybeRetry(*req, result)) {
+                return;
+            }
+            return Fail(TStringBuilder() << "Cannot describe topic " << req->SrcPath << ": " << StatusString(result));
+        }
+
+        const auto& description = result.GetTopicDescription();
+        // The listing and the describe disagree on which topic is at the path: either may be the stale one.
+        if (const auto& created = description.GetCreationTimestamp();
+            created.TxId && ToString(created.TxId) != Result->Objects[req->ObjectIdx].Identity)
+        {
+            YDB_LOG_INFO("Topic identity differs between listing and describe",
+                {"path", req->SrcPath},
+                {"listed", Result->Objects[req->ObjectIdx].Identity},
+                {"described", created.TxId});
+            if (req->Backoff.HasMore()) {
+                const ui64 id = NextId++;
+                Schedule(req->Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+                Waiting.emplace(id, std::move(*req));
+                return;
+            }
+            // Left out of this round; the round is not a full walk, so the next poll walks again.
+            return Vanished(*req);
+        }
+        if (auto error = CheckTopic(Request.RowConsistency, description)) {
+            YDB_LOG_INFO("Topic not replicated",
+                {"path", req->SrcPath},
+                {"reason", error});
+            auto& topic = Result->Objects[req->ObjectIdx];
+            if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+                // PQ carries splits and partition changes of a followed topic itself, when it can replay them.
+                const auto& flags = AppData()->FeatureFlags;
+                const bool merged = AnyOf(description.GetPartitions(), [](const auto& partition) {
+                    return partition.GetParentPartitionIds().size() > 1;
+                });
+                if (merged) {
+                    // PQ replays splits only: a merged partition is never created at the destination.
+                    topic.Issue = "Topic replication does not follow partition merges";
+                } else if (!flags.GetEnableTopicSchemaReplication() || !flags.GetEnableMirroredTopicSplitMerge()) {
+                    topic.Issue = error;
+                }
+                return MaybeDone();
+            }
+            if (KnownKinds.contains(topic.SrcPath)) {
+                // A replacement of a known object: the known one is gone, whatever now stands at its path.
+                ReplacedPaths.insert(topic.SrcPath);
+            }
+            // A known path is still checked: a topic where a table was is the table gone.
+            Ineligible.insert(req->ObjectIdx);
+            SeenObjects.erase(req->SrcPath);
+            Result->NotReplicated.push_back(req->SrcPath);
+            return MaybeDone();
+        }
+
+        auto& topic = Result->Objects[req->ObjectIdx];
+        topic.PartitionCount = description.GetPartitions().size();
+        topic.Targets.clear();
+        topic.Targets.emplace_back(TReplication::ETargetKind::Topic,
+            std::make_shared<TTargetTopic::TTopicConfig>(req->SrcPath, req->DstPath));
+        MaybeDone();
+    }
+
+    const TResult::TSeenObject& AddSeen(TReplication::ETargetKind kind, const TString& src, const TString& dst,
+            const NYdb::NScheme::TSchemeEntry& entry)
+    {
+        auto& seen = Result->Objects.emplace_back();
+        seen.Kind = kind;
+        seen.SrcPath = src;
+        seen.DstPath = dst;
+        seen.Identity = ToString(entry.CreatedAt.TxId);
+        seen.Finished = entry.CreatedAt.PlanStep != 0;
+        return seen;
+    }
+
+    void StartConfirmations() {
+        for (auto& [parent, batch] : ConfirmQueue) {
+            ConfirmBatches[parent] = std::move(batch);
+            SendRequest(TRequest{.Kind = EKind::ConfirmListed, .SrcPath = parent});
+        }
+        ConfirmQueue.clear();
+    }
+
+    void ConfirmListed(TRequest& req, const NYdb::NScheme::TListDirectoryResult& result) {
+        if (!result.IsSuccess()) {
+            if (MaybeRetry(req, result)) {
+                return;
+            }
+            return Fail(TStringBuilder() << "Cannot list " << req.SrcPath << ": " << StatusString(result));
+        }
+        THashMap<TString, const NYdb::NScheme::TSchemeEntry*> entries;
+        for (const auto& child : result.GetChildren()) {
+            entries.emplace(ChildOf(req.SrcPath, child.Name), &child);
+        }
+        for (const auto& failed : ConfirmBatches[req.SrcPath]) {
+            ConfirmOne(failed, entries.Value(failed.SrcPath, nullptr));
+        }
+        ConfirmBatches.erase(req.SrcPath);
+        MaybeDone();
+    }
+
+    // The fresh listing decides whether the topic the walk listed is still the one at its path.
+    void ConfirmOne(const TRequest& failed, const NYdb::NScheme::TSchemeEntry* entry) {
+        auto& topic = Result->Objects[failed.ObjectIdx];
+        const bool same = entry && IsKind(entry->Type, TReplication::ETargetKind::Topic)
+            && ToString(entry->CreatedAt.TxId) == topic.Identity;
+        if (!same) {
+            YDB_LOG_DEBUG("Topic vanished before describe",
+                {"path", failed.SrcPath});
+            if (entry && Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+                // The followed topic is gone and something else stands at its path.
+                ReplacedPaths.insert(topic.SrcPath);
+            }
+            VanishedObjects.insert(failed.ObjectIdx);
+            SeenObjects.erase(failed.SrcPath);
+            return;
+        }
+        // Still listed as the same topic: this account cannot describe it.
+        YDB_LOG_WARN("Topic cannot be described",
+            {"path", failed.SrcPath},
+            {"error", failed.Error});
+        if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+            topic.Issue = TStringBuilder() << "Cannot describe topic: " << failed.Error;
+            return;
+        }
+        if (KnownKinds.contains(topic.SrcPath)) {
+            // Both listings agree on a replacement of a known object: the known one is gone.
+            ReplacedPaths.insert(topic.SrcPath);
+        }
+        Ineligible.insert(failed.ObjectIdx);
+        SeenObjects.erase(failed.SrcPath);
+        Result->NotReplicated.push_back(failed.SrcPath);
+    }
+
+    void Vanished(const TRequest& req) {
+        // Dropped after the listing: as if listed a moment later.
+        YDB_LOG_DEBUG("Object vanished before describe",
+            {"path", req.SrcPath});
+        VanishedObjects.insert(req.ObjectIdx);
+        SeenObjects.erase(req.SrcPath);
+        MaybeDone();
+    }
+
+    static bool IsKind(NYdb::NScheme::ESchemeEntryType type, TReplication::ETargetKind kind) {
+        switch (kind) {
+        case TReplication::ETargetKind::Topic:
+            return type == NYdb::NScheme::ESchemeEntryType::Topic || type == NYdb::NScheme::ESchemeEntryType::PqGroup;
+        default:
+            return type == NYdb::NScheme::ESchemeEntryType::Table;
+        }
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        const ui64 tag = ev->Get()->Tag;
+        const ui64 id = tag >> 1;
+        if (tag & 1) {
+            auto it = Waiting.find(id);
+            if (it == Waiting.end()) {
+                return;
+            }
+            auto req = std::move(it->second);
+            Waiting.erase(it);
+            return SendRequest(std::move(req));
+        }
+
+        auto it = Inflight.find(id);
+        if (it == Inflight.end()) {
+            return;
+        }
+        if (FailedError) {
+            // Its SDK call ends with the same timeout.
+            Inflight.erase(it);
+            return MaybeReportFailure();
+        }
+        if (it->second.Kind == EKind::DescribeDatabase) {
+            // The version is an optimisation: a source that does not answer it is walked.
+            YDB_LOG_INFO("Source database version timed out, walking",
+                {"database", it->second.SrcPath});
+            Inflight.erase(it);
+            return StartWalk();
+        }
+        const TString path = it->second.SrcPath;
+        Inflight.erase(it); // its timer fired and its SDK call ends with it: nothing to wait for
+        Fail(TStringBuilder() << "Request timeout: " << path);
+    }
+
+    void StartKnownChecks() {
+        Checking = true;
+        THashSet<TString> checked;
+        for (const auto& [path, kind] : KnownKinds) {
+            if (SeenObjects.contains(path) || !MapToDst(path) || !checked.insert(path).second) {
+                continue;
+            }
+            if (ReplacedPaths.contains(path)) {
+                Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = path, .Gone = true});
+                continue;
+            }
+            SendRequest(TRequest{.Kind = EKind::CheckKnown, .SrcPath = path, .ObjectKind = kind});
+        }
+    }
+
+    void MaybeDone() {
+        if (Inflight || Waiting || Pending) {
+            return;
+        }
+        if (ConfirmQueue) {
+            StartConfirmations();
+            if (Inflight) {
+                return;
+            }
+        }
+        if (!Checking) {
+            StartKnownChecks();
+            if (Inflight) {
+                return;
+            }
+        }
+        if (VanishedObjects) {
+            // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
+            Result->Version.reset();
+            Result->VersionCoversScope = false;
+        }
+        if (VanishedObjects || Ineligible) {
+            TVector<TResult::TSeenObject> objects;
+            for (size_t i = 0; i < Result->Objects.size(); ++i) {
+                if (!VanishedObjects.contains(i) && !Ineligible.contains(i)) {
+                    objects.push_back(std::move(Result->Objects[i]));
+                }
+            }
+            Result->Objects = std::move(objects);
+        }
+        YDB_LOG_INFO("Schema round completed",
+            {"roundId", RoundId},
+            {"objects", Result->Objects.size()},
+            {"listedDirs", Result->ListedDirs.size()},
+            {"absent", Result->Absent.size()});
+        Send(Parent, Result.Release());
+        PassAway();
+    }
+
+    // The round ends once no call it sent is live, so the next round never overlaps its requests.
+    void Fail(const TString& error) {
+        if (FailedError) {
+            return;
+        }
+        YDB_LOG_WARN("Schema round failed",
+            {"roundId", RoundId},
+            {"error", error},
+            {"draining", Inflight.size()});
+        FailedError = error;
+        Pending.clear();
+        Waiting.clear();
+        MaybeReportFailure();
+    }
+
+    void MaybeReportFailure() {
+        if (!Inflight.empty()) {
+            return;
+        }
+        auto result = MakeHolder<TResult>(ReplicationId, RoundId, *FailedError);
+        result->RootNotDirectory = RootNotDirectory;
+        Send(Parent, result.Release());
+        PassAway();
+    }
+
+public:
+    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+        return NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DISCOVERER;
+    }
+
+    explicit TSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,
+            TSchemaRoundRequest request)
+        : Parent(parent)
+        , ReplicationId(rid)
+        , RoundId(roundId)
+        , YdbProxy(proxy)
+        , Request(std::move(request))
+        , LogPrefix(CreateActorLogPrefix("SchemaPoller", ReplicationId))
+        , Result(new TResult(ReplicationId, RoundId))
+    {
+        for (const auto& [src, dst] : Request.Roots) {
+            Roots.emplace_back(CanonizePath(src), CanonizePath(dst));
+        }
+        for (const auto& known : Request.Known) {
+            Known.emplace(CanonizePath(known.SrcPath), known.Identity);
+            KnownKinds.emplace(CanonizePath(known.SrcPath), known.Kind);
+        }
+        if (Request.FollowTopics) {
+            MirrorError = Request.TopicMirrorError;
+        }
+    }
+
+    void Bootstrap() {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        Become(&TThis::StateWork);
+        if (!Request.Paths.empty()) {
+            return Fail("Path-scoped rounds are not supported yet");
+        }
+        if (Request.SourceDatabase) {
+            // Read before the walk: a change made during the walk moves the version past this value.
+            return SendRequest(TRequest{.Kind = EKind::DescribeDatabase, .SrcPath = CanonizePath(Request.SourceDatabase)});
+        }
+        StartWalk();
+    }
+
+    void StartWalk() {
+        const auto database = CanonizePath(Request.SourceDatabase);
+        Result->VersionCoversScope = !Request.SourceDatabase.empty() && AllOf(Roots, [&](const auto& root) {
+            return root.first == database || root.first.StartsWith(database + "/");
+        });
+        if (Roots.empty()) {
+            return MaybeDone();
+        }
+        for (const auto& [src, dst] : Roots) {
+            SendRequest(TRequest{.Kind = EKind::DescribeRoot, .SrcPath = src, .DstPath = dst});
+        }
+    }
+
+    STATEFN(StateWork) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateWork"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
+            hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+private:
+    const TActorId Parent;
+    const ui64 ReplicationId;
+    const ui64 RoundId;
+    const TActorId YdbProxy;
+    const TSchemaRoundRequest Request;
+    const NActors::NStructuredLog::TStructuredMessage LogPrefix;
+
+    TVector<std::pair<TString, TString>> Roots;
+    THashSet<std::pair<TString, TString>> Known;
+    THashMap<TString, TReplication::ETargetKind> KnownKinds;
+    TString MirrorError;
+
+    ui64 NextId = 1;
+    THashMap<ui64, TRequest> Inflight;
+    std::optional<TString> FailedError; // set: the round drains its live calls before it reports
+    THashMap<ui64, TRequest> Waiting;
+    THashSet<TString> QueuedDirs;
+    TDeque<TRequest> Pending;
+    THashSet<TString> SeenObjects;
+    THashSet<size_t> VanishedObjects;
+    THashSet<size_t> Ineligible;
+    THashSet<TString> ReplacedPaths; // known objects replaced by an object this round skips
+    THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed topic describes by directory, not yet listed again
+    THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
+    bool Checking = false;
+    bool RootNotDirectory = false;
+    THolder<TResult> Result;
+
+}; // TSchemaPoller
+
+IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,
+    TSchemaRoundRequest request)
+{
+    return new TSchemaPoller(parent, rid, roundId, proxy, std::move(request));
+}
+
+}

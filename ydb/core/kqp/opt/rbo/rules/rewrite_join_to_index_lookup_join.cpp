@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/opt/rbo/rules/kqp_rules_include.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_lookup_join.h>
+#include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -11,13 +12,14 @@ using namespace NYql::NNodes;
 
 std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter* filter, bool& supported) {
     TVector<TExpression> conjuncts;
-    if (read.RangeInfo.has_value()) {
-        if (!read.OriginalPredicate.has_value()) {
-            supported = false;
-            return std::nullopt;
-        }
+    // Ranges absorb conjuncts of the read predicate, so the fetched rows need the original one. A read with only
+    // point prefixes may carry it too (a lookup source read holds its whole predicate there).
+    if (read.OriginalPredicate.has_value()) {
         const auto original = read.OriginalPredicate->SplitConjunct();
         conjuncts.insert(conjuncts.end(), original.begin(), original.end());
+    } else if (read.HasRanges()) {
+        supported = false;
+        return std::nullopt;
     }
 
     if (filter) {
@@ -33,6 +35,12 @@ std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter*
     const auto& readOutputs = read.GetColumns();
     for (const auto& conjunct : conjuncts) {
         if (!conjunct.GetInputIUs(/*includeSubplanVars=*/true, /*includeCorrelatedDeps=*/true).IsSubsetOf(readOutputs)) {
+            supported = false;
+            return std::nullopt;
+        }
+        // The filter runs once per fetched row of every probe, so a row matched by several left rows is filtered
+        // several times. A volatile filter has to stay on the scan, which filters each row once.
+        if (!IsRepeatable(conjunct.Node)) {
             supported = false;
             return std::nullopt;
         }

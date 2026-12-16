@@ -25,6 +25,7 @@ RECURSE_FOR_TESTS(
     ut_shred
     ut_shred_reboots
     ut_export
+    ut_export_bench
     ut_export_reboots_s3
     ut_external_data_source
     ut_external_data_source_reboots
@@ -379,6 +380,7 @@ PEERDIR(
     ydb/core/audit
     ydb/core/base
     ydb/core/backup/common
+    ydb/library/table_digest
     ydb/core/backup/regexp
     ydb/core/blob_depot
     ydb/core/blobstorage/base

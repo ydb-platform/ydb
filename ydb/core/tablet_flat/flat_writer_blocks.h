@@ -24,27 +24,27 @@ namespace NWriter {
         using TPageId = NTable::NPage::TPageId;
         using TPageOffset = NTable::NPage::TPageOffset;
         using TPageLocation = NTable::NPage::TPageLocation;
-        using EPageAddressing = NPageCollection::EPageAddressing;
 
         using TResult = TWrittenPageCollection;
 
         TBlocks(
                 ICone* cone,
                 ui8 channel,
+                ui8 pageTableChannel,
                 ECache cache,
                 ECacheMode cacheMode,
                 ui32 block,
                 bool stickyFlatIndex,
-                EPageAddressing addressing,
-                bool v2Only = false)
+                bool isOuter,
+                bool v2Only)
             : Cone(cone)
-            , Channel(channel)
+            , PageTableChannel(pageTableChannel)
             , Cache(cache)
             , CacheMode(cacheMode)
             , StickyFlatIndex(stickyFlatIndex)
-            , Addressing(addressing)
-            , V2OnlyMode(v2Only)
-            , Writer(Cone->CookieRange(1), Channel, block, V2OnlyMode)
+            , IsOuter(isOuter)
+            , V2OnlyMode(v2Only && !isOuter)
+            , Writer(Cone->CookieRange(ICone::RawCookieRange), channel, block, V2OnlyMode)
         {}
 
         explicit operator bool() const noexcept
@@ -61,20 +61,22 @@ namespace NWriter {
                     Cone->Put(std::move(glob));
                 }
 
-                auto largeGlobId = CutToChunks(meta);
+                // Use Raw for redirected metadata so multiple tiers can share the descriptor channel without exhausting Pack.
+                const ui32 cookieRange = PageTableChannel == Writer.Channel ? ICone::PackCookieRange : ICone::RawCookieRange;
+                const NPageCollection::TPageCollectionId id(
+                    Cone->Put(cookieRange, PageTableChannel, meta, Writer.MaxBlobSize), Writer.DataGroup());
 
-                if (Addressing == EPageAddressing::PageIndex) {
-                    Result.PageCollection =
-                        MakeIntrusiveConst<NPageCollection::TPageIndexCollection>(
-                            largeGlobId, std::move(meta));
+                if (IsOuter) {
+                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(id, std::move(meta));
                 } else {
-                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TPageCollection>(largeGlobId, std::move(meta));
+                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(meta));
                 }
             }
 
             Y_ENSURE(!Writer, "Block writer is not empty after Finish");
 
             Offset = 0;
+            WrittenPageCount = 0;
             LastPageId = Max<ui32>();
             return std::exchange(Result, {});
         }
@@ -94,12 +96,14 @@ namespace NWriter {
             }
 
             TPageLocation location;
-            if (Addressing == EPageAddressing::PageIndex) {
-                location = TPageLocation::FromPageIndex(pageId, raw.size(), type, crc32);
-            } else {
+            if (IsOuter) {
+                location = TPageLocation::FromPageIndex(WrittenPageCount, raw.size(), type, crc32);
+            }
+            else {
                 location = TPageLocation::FromByteOffset(Offset, raw.size(), type, crc32);
             }
             Offset += raw.size();
+            WrittenPageCount++;
             LastPageId = pageId;
 
             if (NTable::TLoader::NeedIn(type) || Cache == ECache::Ever || StickyFlatIndex && type == EPage::FlatIndex) {
@@ -129,23 +133,18 @@ namespace NWriter {
         }
 
     private:
-        NPageCollection::TLargeGlobId CutToChunks(TArrayRef<const char> body)
-        {
-            return Cone->Put(0, Channel, body, Writer.MaxBlobSize);
-        }
-
-    private:
         ICone * const Cone = nullptr;
-        const ui8 Channel = Max<ui8>();
+        const ui8 PageTableChannel;
         const ECache Cache = ECache::None;
         const ECacheMode CacheMode = ECacheMode::Regular;
         const bool StickyFlatIndex;
-        const EPageAddressing Addressing;
+        const bool IsOuter;
         const bool V2OnlyMode;
 
         NPageCollection::TWriter Writer;
         TResult Result;
         ui64 Offset = 0;
+        ui32 WrittenPageCount = 0;
         ui32 LastPageId = Max<ui32>();
     };
 }

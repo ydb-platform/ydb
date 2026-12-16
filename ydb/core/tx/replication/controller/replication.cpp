@@ -300,7 +300,7 @@ class TReplication::TImpl: public TLagProvider {
         request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
         for (const auto& [tid, target] : Targets) {
             if (EqualToOneOf(target->GetKind(), ETargetKind::Table, ETargetKind::IndexTable)
-                && target->GetStreamState() == EStreamState::Ready && !ScanDoneTargets.contains(tid))
+                && target->GetStreamState() == EStreamState::Ready && !SyncDoneTargets.contains(tid))
             {
                 // The stream's parent is the table that carries it, the impl table for an index.
                 request.ScanChecks.push_back({tid, TString(ExtractParent(target->GetStreamPath())), target->GetStreamName()});
@@ -377,7 +377,7 @@ public:
             TLagProvider::RemoveLag(it->second, id);
             LateTargets.erase(id);
             HeldTargets.erase(id);
-            ScanDoneTargets.erase(id);
+            SyncDoneTargets.erase(id);
             Targets.erase(it);
             NotifyLagChanged(previousLag);
         }
@@ -651,7 +651,7 @@ private:
     THashMap<TString, THashSet<ui64>> IndexTargetsByTable; // canonical base table src path
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
-    THashSet<ui64> ScanDoneTargets;
+    THashSet<ui64> SyncDoneTargets;
     ui64 ScanCheckCursor = 0;
     std::optional<bool> VersionCoversScope; // known after a walk
     bool SchemaWalkAgain = false;
@@ -1028,12 +1028,12 @@ bool TReplication::CanConfirmHold(ui64 id, ui64 roundId) const {
     return hold && roundId > hold->RoundId;
 }
 
-void TReplication::MarkInitialScanDone(ui64 id) {
-    Impl->ScanDoneTargets.insert(id);
+void TReplication::MarkInitialSyncDone(ui64 id) {
+    Impl->SyncDoneTargets.insert(id);
 }
 
-bool TReplication::IsInitialScanDone(ui64 id) const {
-    return Impl->ScanDoneTargets.contains(id);
+bool TReplication::IsInitialSyncDone(ui64 id) const {
+    return Impl->SyncDoneTargets.contains(id);
 }
 
 void TReplication::SetScanCheckCursor(ui64 id) {

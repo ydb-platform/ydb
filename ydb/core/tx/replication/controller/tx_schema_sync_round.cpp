@@ -87,8 +87,8 @@ public:
             Replication->SetScanCheckCursor(result.LastScanCheck);
         }
         for (const ui64 tid : result.ScanDone) {
-            if (Replication->FindTarget(tid) && !Replication->IsInitialScanDone(tid)) {
-                Replication->MarkInitialScanDone(tid);
+            if (Replication->FindTarget(tid) && !Replication->IsInitialSyncDone(tid)) {
+                Replication->MarkInitialSyncDone(tid);
                 db.Table<Schema::Targets>().Key(rid, tid).Update(NIceDb::TUpdate<Schema::Targets::InitialScanDone>(true));
             }
         }
@@ -831,8 +831,8 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     static constexpr TStringBuf notScanned = "Replica may be incomplete: initial scan not confirmed at DONE";
     const auto rid = replication.GetId();
     auto& state = replication.GetSchemaSync();
-    // Table targets whose own scan or the scan of one of their index targets is not confirmed.
-    THashSet<ui64> unscannedTables;
+    // Table targets whose own initial sync or that of one of their index targets is not done.
+    THashSet<ui64> unsyncedTables;
     if (replication.GetConfig().GetInitialScan()) {
         THashMap<TString, ui64> tables;
         for (const auto* target : replication.GetTargets()) {
@@ -841,26 +841,26 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
             }
         }
         for (const auto* target : replication.GetTargets()) {
-            if (replication.IsInitialScanDone(target->GetId())) {
+            if (replication.IsInitialSyncDone(target->GetId())) {
                 continue;
             }
             if (target->GetKind() == TReplication::ETargetKind::Table) {
-                unscannedTables.insert(target->GetId());
+                unsyncedTables.insert(target->GetId());
             } else if (target->GetKind() == TReplication::ETargetKind::IndexTable) {
                 if (const auto* tid = tables.FindPtr(CanonizePath(TString(ExtractParent(target->GetSrcIndexPath()))))) {
-                    unscannedTables.insert(*tid);
+                    unsyncedTables.insert(*tid);
                 }
             }
         }
     }
     TMap<ui64, TSchemaObject> kept;
     for (auto& [id, object] : state.Objects) {
-        const bool unscanned = unscannedTables.contains(object.TargetId);
+        const bool unsynced = unsyncedTables.contains(object.TargetId);
         // A table that lacks indexes on the replica is listed with them, unlinked from its target.
-        if (object.State == ESchemaObjectState::Active && (unscanned || !object.TargetId || !object.NotReplicatedIndexes.empty())) {
+        if (object.State == ESchemaObjectState::Active && (unsynced || !object.TargetId || !object.NotReplicatedIndexes.empty())) {
             if (object.TargetId) {
                 object.TargetId = 0;
-                if (unscanned) {
+                if (unsynced) {
                     object.Issue = TString(notScanned);
                 }
                 PersistSchemaObject(db, rid, object);

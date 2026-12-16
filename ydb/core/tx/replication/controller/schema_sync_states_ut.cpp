@@ -51,7 +51,7 @@ void DoneDuringRemoval(bool keep, bool reboot) {
     }
     TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), setup);
     env.WaitFor([&] { return env.Describe().TargetsSize() == setup.size() && DstExists(env, "/Root/dst/t"); }, "targets");
-    env.WaitFor([&] { return env.ScanConfirmedTargets() == setup.size(); }, "initial scans confirmed");
+    env.WaitFor([&] { return env.SyncDoneTargets() == setup.size(); }, "initial scans confirmed");
 
     env.SetDropStreamLimit(0);
     env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
@@ -199,7 +199,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
             "/Root/src", {}, {}, "root@builtin", 0, 600);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "initial round");
         env.WaitFor([&] { return env.Counters()["SchemaSyncNotReplicatedObjects"] == 1; }, "skipped topic counted");
-        env.WaitFor([&] { return env.ScanConfirmedTargets() == 1; }, "initial scan confirmed");
+        env.WaitFor([&] { return env.SyncDoneTargets() == 1; }, "initial scan confirmed");
 
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(),
             {CreateT, "CREATE TABLE `/Root/src/keep` (key Uint32, value Utf8, PRIMARY KEY (key));"});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
-        env.WaitFor([&] { return env.ScanConfirmedTargets() == 2; }, "initial scans confirmed");
+        env.WaitFor([&] { return env.SyncDoneTargets() == 2; }, "initial scans confirmed");
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/keep` (key, value) VALUES (1u, "a"u);)");
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/keep") == R"([[[1u];["a"]]])"; }, "keep replicated");
 
@@ -354,7 +354,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
             UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetReason(), "Async index replication is not enabled");
         };
         env.WaitFor([&] {
-            return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 1 && env.ScanConfirmedTargets() == 1;
+            return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 1 && env.SyncDoneTargets() == 1;
         }, "index listed, scan confirmed");
         checkIndex(env.Describe());
 
@@ -458,7 +458,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
             "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));"});
         env.CreateTopic(env.Source, "/Root/src/topic");
         env.WaitFor([&] {
-            return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 2 && env.ScanConfirmedTargets() == 1;
+            return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 2 && env.SyncDoneTargets() == 1;
         }, "index and topic listed, scan confirmed");
         SetState(env, "STATE = 'PAUSED'");
         env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
@@ -499,7 +499,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
             "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));"});
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
-        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && env.ScanConfirmedTargets() == 2; },
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && env.SyncDoneTargets() == 2; },
             "table and index scans confirmed");
 
         // The index scan reads as unconfirmed; no round runs while paused to confirm it again.
@@ -510,7 +510,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
             (return (AsList (UpdateRow 'Targets key '('('InitialScanDone (Bool 'false))))))
         ))", env.GetReplicationId(), TargetId(env, "/Root/src/t/by_value")));
         env.RebootController();
-        UNIT_ASSERT_VALUES_EQUAL(env.ScanConfirmedTargets(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.SyncDoneTargets(), 1);
 
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
@@ -532,7 +532,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         using TObject = NKikimrReplication::TSchemaSyncState;
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
-        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && env.ScanConfirmedTargets() == 1; }, "t scanned");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && env.SyncDoneTargets() == 1; }, "t scanned");
 
         // late's source stream, and so its initial scan, waits for permission.
         env.SetCreateStreamLimit(0);
@@ -544,7 +544,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.SetCreateStreamLimit(1);
         env.PokeCreateStreamQueue();
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
-        UNIT_ASSERT_VALUES_EQUAL(env.ScanConfirmedTargets(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.SyncDoneTargets(), 1);
 
         for (bool reboot : {false, true}) {
             if (reboot) {

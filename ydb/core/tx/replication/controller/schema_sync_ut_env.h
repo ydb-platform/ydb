@@ -525,8 +525,8 @@ public:
         return result;
     }
 
-    // Targets whose initial scan a round has confirmed.
-    ui32 ScanConfirmedTargets() {
+    // Targets a round has marked initial sync done.
+    ui32 SyncDoneTargets() {
         const auto rows = LocalQuery(R"((
             (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
             (return (AsList (SetResult 'R (SelectRange 'Targets range '('InitialScanDone) '()))))

@@ -159,19 +159,6 @@ log_config:
 
 Once enabled, the server writes [logs](../../devops/observability/logging.md) on every lock conflict, including identifiers and query texts of both victims and violators. For details on the log entry format, event correlation, and the `find_tli_chain` utility, see [{#T}](../../troubleshooting/performance/queries/tli-logging.md).
 
-### Logging ListEndpoints requests
-
-To log `ListEndpoints` requests, enable `INFO` for the `GRPC_LIST_ENDPOINTS` component. If you previously used `GRPC_SERVER` for these entries, update your log configuration and collection filters.
-
-```yaml
-log_config:
-  entry:
-    - component: GRPC_LIST_ENDPOINTS
-      level: 6  # INFO
-```
-
-Each gRPC proxy actor logs the first request for each combination of database and `x-ydb-sdk-build-info` header and suppresses repeats for five minutes. The cache holds 4,096 combinations. Eviction or a proxy restart can cause an earlier repeat. Log entry counts cannot be used to count requests or clients.
-
 ### Sampling Configuration
 
 ```yaml

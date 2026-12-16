@@ -125,7 +125,7 @@ class BackupStorage:
         assert self.kind == "s3"
         with PortManager() as ports:
             port = ports.get_port()
-            with S3UploadProxy(port, paused=True, discard_paused=False) as proxy:
+            with S3UploadProxy(port, paused=True) as proxy:
                 server = Thread(target=proxy.serve_forever, daemon=True)
                 server.start()
                 try:

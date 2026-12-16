@@ -177,6 +177,28 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         UNIT_ASSERT_STRING_CONTAINS(test.Response(), "400 Bad Request");
     }
 
+    Y_UNIT_TEST(SummaryMarksOpenLatencyBucket) {
+        TMonTest test;
+        test.Request(test.PBParam());
+        test.ListBuffers();
+        auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
+        auto reply = std::make_unique<NDDisk::TEvPersistentBufferInfo>();
+        reply->StartedAt = TInstant::Now();
+        reply->SectorSize = 4096;
+        reply->ChunkSize = 4096;
+        reply->OpStats.push_back({
+            .Name = "ReadPersistentBuffer",
+            .LatencyP50 = {12.5, false},
+            .LatencyP99 = {13.25, false},
+            .LatencyMax = {16.00060000000001, true},
+        });
+        test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+        const auto response = test.Response();
+        UNIT_ASSERT_STRING_CONTAINS(response, ">12.500</td>");
+        UNIT_ASSERT_STRING_CONTAINS(response, ">13.250</td>");
+        UNIT_ASSERT_STRING_CONTAINS(response, ">&gt; 16.00060000000001</td>");
+    }
+
     Y_UNIT_TEST(TabletsApiRequestsOneBufferAndOnePage) {
         TMonTest test;
         test.Request("action=tablets&" + test.PBParam() + "&page=2");

@@ -264,7 +264,7 @@ void TUdfStoreService::Bootstrap() {
     ArtifactChunksTablePath = GetArtifactChunksTablePath(LocalCpuSpec);
 
     Become(&TUdfStoreService::StateMain);
-    Register(new TUdfStoreInitializer(SelfId(), KvStorageMedia));
+    Register(new TUdfStoreInitializer(SelfId(), EnableUnsafeNativeUdfFlag, KvStorageMedia));
 }
 
 void TUdfStoreService::EnsureArtifactTable() {

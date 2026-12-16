@@ -19,6 +19,8 @@
 #include <ydb/core/blob_depot/schema.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
+#include <ydb/core/tablet_flat/test/libs/exec/s3_part.h>
+#include <ydb/core/tablet_flat/test/libs/exec/dummy.h>
 #include <ydb/core/blob_depot/types.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/tx_proxy.pb.h>
@@ -1013,7 +1015,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_C(predicate() && env.Runtime->GetClock() <= deadline, "timed out waiting for S3 condition");
     }
 
-    TLogoBlobID CompactBlobDepotTable(TEnvironmentSetup& env, ui64 tabletId, ui32 tableId) {
+    void SetupTabletCompactionServices(TEnvironmentSetup& env) {
         auto& runtime = *env.Runtime;
         // The blob-storage fixture normally keeps tablet tables in memory.
         for (const auto node : runtime.GetNodes()) {
@@ -1023,6 +1025,11 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             runtime.RegisterService(NSharedCache::MakeSharedPageCacheId(),
                 runtime.Register(NSharedCache::CreateSharedPageCache({}, counters), node));
         }
+    }
+
+    TLogoBlobID CompactBlobDepotTable(TEnvironmentSetup& env, ui64 tabletId, ui32 tableId) {
+        SetupTabletCompactionServices(env);
+        auto& runtime = *env.Runtime;
         TLogoBlobID collection;
         runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == NSharedCache::TEvAttach::EventType) {
@@ -1410,6 +1417,15 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
     }
 
+    void SetS3KeepFlagTwice(TEnvironmentSetup& env, const TActorId& edge, ui32 groupId, TLogoBlobID id) {
+        for (ui32 counter = 1; counter <= 2; ++counter) {
+            SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), id.Generation(), counter, id.Channel(), false,
+                id.Generation(), id.Step(), new TVector<TLogoBlobID>{id}, nullptr, false, false);
+            const auto result = CaptureTEvCollectGarbageResult(env, edge, false);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
+        }
+    }
+
     TString ReadFromS3VirtualGroup(TEnvironmentSetup& env, const TActorId& edge, ui32 groupId, TLogoBlobID id,
             ui32 shift = 0, ui32 size = 0, bool waitForHttp = false) {
         const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(10);
@@ -1513,6 +1529,112 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         RebootBlobDepotTablet(env, WaitForS3VirtualGroup(env, group));
         const auto newReader = env.Runtime->AllocateEdgeActor(3);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, newReader, group, id, 0, 0, true), "original");
+    }
+
+    Y_UNIT_TEST_QUAD(RowTablePartsOnS3AfterRestart, keyIndexInDescriptor, groupIndexesInDescriptor) {
+        namespace T = NFake::NS3PartTest;
+        using NTable::NPage::EPage;
+        using namespace NWrappers::NExternalStorage;
+        const TString bucket = "row-table-parts";
+        const ui64 tabletId = MakeTabletID(false, 61294);
+        TEnvironmentSetup env(MakeCoolingTestSettings(false));
+        auto& runtime = *env.Runtime;
+        const ui32 s3Group = CreateS3VirtualGroup(env, bucket);
+        const ui32 hotGroup = env.GetGroups().at(0);
+        SetupTabletCompactionServices(env);
+        for (const auto node : runtime.GetNodes()) {
+            auto& flags = runtime.GetNode(node)->AppData->FeatureFlags;
+            flags.SetEnableDataTiering(true);
+            flags.SetEnableLocalDBBtreeIndex(true);
+            flags.SetEnableLocalDBBtreeIndexV2(false);
+            flags.SetEnableLocalDBFlatIndex(false);
+        }
+
+        TActorId owner, tablet, bootstrapper;
+        auto boot = [&](ui32 node) {
+            owner = runtime.AllocateEdgeActor(node);
+            auto* info = TTestActorSystem::CreateTestTabletInfo(tabletId, TTabletTypes::Dummy,
+                env.Settings.Erasure.GetErasure(), hotGroup, 4);
+            info->Channels[3].History[0].GroupID = s3Group;
+            bootstrapper = runtime.CreateTestBootstrapper(info, [owner](TActorId tablet, TTabletStorageInfo* info) {
+                return new NFake::TDummy(tablet, info, owner, ui32(NFake::TDummy::EFlg::Comp));
+            }, node);
+            auto ready = env.WaitForEdgeActorEvent<NFake::TEvReady>(owner, false, runtime.GetClock() + TDuration::Seconds(30));
+            UNIT_ASSERT_C(ready, "test tablet did not boot on node " << node);
+            tablet = ready->Get()->ActorId;
+        };
+        auto run = [&](T::EAction action) {
+            runtime.Send(new IEventHandle(tablet, owner,
+                T::MakeRequest(action, owner, keyIndexInDescriptor, groupIndexesInDescriptor)), owner.NodeId());
+            UNIT_ASSERT(env.WaitForEdgeActorEvent<TEvents::TEvWakeup>(owner, false, runtime.GetClock() + TDuration::Seconds(30)));
+        };
+
+        boot(1);
+        run(T::EAction::Create);
+        run(T::EAction::WriteHot);
+        run(T::EAction::WriteCold);
+        THashSet<TLogoBlobID> coldData;
+        bool hotData = false;
+        bool hotDescriptor = false;
+        runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NSharedCache::TEvAttach::EventType) {
+                const auto& collection = *ev->Get<NSharedCache::TEvAttach>()->PageCollection;
+                if (collection.Label().TabletID() == tabletId) {
+                    UNIT_ASSERT_VALUES_EQUAL(collection.Label().Channel(), 2u);
+                    for (ui32 page = 0; page < collection.MetaPages(); ++page) {
+                        const auto type = EPage(collection.Page(page).Type);
+                        if (type == EPage::DataPage || type == EPage::Schem2) {
+                            const auto glob = collection.Glob(collection.Bounds(page).Lo.Blob);
+                            if (type == EPage::DataPage && glob.Group == s3Group) {
+                                coldData.insert(glob.Logo);
+                            } else {
+                                UNIT_ASSERT_VALUES_EQUAL(glob.Group, hotGroup);
+                                hotData |= type == EPage::DataPage;
+                                hotDescriptor |= type == EPage::Schem2;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        runtime.Send(new IEventHandle(tablet, owner, new NFake::TEvCompact(T::TableId, true)), owner.NodeId());
+        UNIT_ASSERT(env.WaitForEdgeActorEvent<NFake::TEvCompacted>(owner, false, runtime.GetClock() + TDuration::Seconds(30)));
+        WaitForS3Condition(env, [&] { return hotData && hotDescriptor && !coldData.empty(); });
+        runtime.FilterFunction = {};
+        run(T::EAction::Read);
+
+        THashSet<TString> dataObjects;
+        const auto& objects = Singleton<TFakeExternalStorage>()->GetBucket(bucket);
+        for (const auto& blob : coldData) {
+            const auto resolved = WaitForPublishedS3Range(env, owner, s3Group, blob, blob);
+            const auto locator = TS3Locator::FromProto(resolved.GetResolvedKeys(0).GetValueChain(0).GetS3Locator());
+            const auto key = locator.MakeObjectName("vg");
+            UNIT_ASSERT_C(objects.GetObject(key), "missing S3 object for data blob " << blob);
+            dataObjects.insert(key);
+        }
+
+        // The second node has never cached pages from this tablet.
+        runtime.Send(new IEventHandle(bootstrapper, owner, new TEvents::TEvPoisonPill), owner.NodeId());
+        WaitForS3Condition(env, [&] { return !runtime.GetActor(tablet); });
+        runtime.DestroyActor(owner);
+        boot(2);
+        bool readDataObject = false;
+        runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvGetObjectRequest::EventType) {
+                const auto& request = ev->Get<TEvGetObjectRequest>()->GetRequest();
+                if (request.GetBucket() == bucket && dataObjects.contains(TString(request.GetKey().c_str()))) {
+                    UNIT_ASSERT_STRING_CONTAINS(request.GetRange().c_str(), "bytes=");
+                    readDataObject = true;
+                }
+            }
+            return true;
+        };
+        run(T::EAction::ReadHot);
+        run(T::EAction::ReadCold);
+        run(T::EAction::Read);
+        UNIT_ASSERT_C(readDataObject, "cold-cache reads did not fetch any row data object from S3");
+        runtime.FilterFunction = {};
     }
 
     Y_UNIT_TEST(S3ScannerRetriesATimedOutPageAndCollectsTheOrphan) {
@@ -3048,12 +3170,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
 
         PutToS3VirtualGroup(env, edge, groupId, id, "abcdefgh");
         WaitForS3Condition(env, [&] { return injectedError; });
-        for (ui32 counter = 1; counter <= 2; ++counter) {
-            SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), 1, counter, id.Channel(), false, 1, 1,
-                new TVector<TLogoBlobID>{id}, nullptr, false, false);
-            auto result = CaptureTEvCollectGarbageResult(env, edge, false);
-            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
-        }
+        SetS3KeepFlagTwice(env, edge, groupId, id);
 
         WaitForS3Condition(env, [&] { return bucket.GetSize() == 1; });
         UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 2);
@@ -4008,6 +4125,8 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         RebootBlobDepotTablet(env, tabletId);
         runtime.Send(std::move(dataPage), dataNode);
         WaitForS3Condition(env, [&] { return !bucket.GetObject(singleKey); });
+        // The last owner must retain the pack both when the keep flag changes and when it is repeated.
+        SetS3KeepFlagTwice(env, edge, groupId, second);
         const auto reader = runtime.AllocateEdgeActor(3);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, first), "abcd");
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, second), "wxyz");

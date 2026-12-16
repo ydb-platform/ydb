@@ -595,7 +595,7 @@ bool TLoader::TLoaderEnv::BeginMetadata(
     }
     for (ui32 slot = 0; slot < components.size(); ++slot) {
         if (!HasCollection(slot) && !components[slot].RawMeta) {
-            context.LoadRaw(slot, components[slot].LargeGlobId);
+            context.LoadRaw(slot, components[slot].Id.LargeGlobId);
         }
     }
     return true;

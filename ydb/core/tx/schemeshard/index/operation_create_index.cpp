@@ -1,3 +1,4 @@
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -225,6 +226,13 @@ public:
                 result->SetError(TEvSchemeShard::EStatus::StatusInvalidParameter, errStr);
                 return result;
             }
+        }
+
+        // Older SchemeShards require a non-empty description when committing a pending index after rollback.
+        if (auto* bloom = std::get_if<NKikimrSchemeOp::TBloomFilter>(&newIndexData->AlterData->SpecializedIndexDescription);
+            bloom && !bloom->HasFalsePositiveProbability())
+        {
+            bloom->SetFalsePositiveProbability(NTable::DefaultBloomFilterFpp);
         }
 
         auto guard = context.DbGuard();

@@ -5,6 +5,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
 #include <ydb/library/testlib/helpers.h>
@@ -1353,6 +1354,22 @@ indexes {
     false_positive_probability: 0.05
   }
 })");
+    }
+
+    Y_UNIT_TEST(IndexDescriptionLocalBloomFilterDefaultFpp) {
+        NKikimrSchemeOp::TTableDescription table;
+        auto* index = table.AddTableIndexes();
+        index->SetName("bloom_idx");
+        index->SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+        index->SetState(NKikimrSchemeOp::EIndexStateReady);
+        index->AddKeyColumnNames("key");
+        index->MutableBloomFilterDescription()->SetFalsePositiveProbability(NTable::DefaultBloomFilterFpp);
+
+        Ydb::Table::DescribeTableResult result;
+        FillIndexDescription(result, table);
+        UNIT_ASSERT_VALUES_EQUAL(result.indexes_size(), 1);
+        UNIT_ASSERT(result.indexes(0).has_local_bloom_filter_index());
+        UNIT_ASSERT(!result.indexes(0).local_bloom_filter_index().has_false_positive_probability());
     }
 
     Y_UNIT_TEST(IndexDescriptionLocalBloomNgramFilter) {

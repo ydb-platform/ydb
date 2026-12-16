@@ -1,6 +1,7 @@
 #include <ydb/core/protos/blockstore_config.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_effective_acl.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -7747,6 +7748,58 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             UNIT_ASSERT_VALUES_EQUAL(cfg.GetEnableFilterByKey(), false);
             UNIT_ASSERT_VALUES_EQUAL(cfg.ByKeyFilterPrefixesSize(), 0);
         }
+    }
+
+    Y_UNIT_TEST(RowTableLocalBloomIndexEmptyDescription) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        constexpr ui64 txId = 100;
+
+        // Restart with TableIndexAlterData persisted but before the index is committed.
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetTabletID() == TTestTxConfig::SchemeShard
+                && AnyOf(record.GetTransactions(), [](const auto& tx) { return tx.GetTxId() == txId; });
+        });
+
+        // A replication target can receive a named Bloom index with the default FPP omitted.
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(CreateIndexedTableRequest(txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+                Name: "idx_bloom_1"
+                Type: EIndexTypeLocalBloomFilter
+                State: EIndexStateReady
+                KeyColumnNames: ["key"]
+                BloomFilterDescription {}
+            }
+        )")));
+        TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+        runtime.WaitFor("blocked index creation plan", [&] { return !plans.empty(); });
+        plans.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        plans.Unblock();
+        env.TestWaitNotification(runtime, txId);
+
+        auto checkIndex = [&]() {
+            const auto result = DescribePath(runtime, "/MyRoot/Table", true);
+            const auto& table = result.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+            const auto& index = table.GetTableIndexes(0);
+            UNIT_ASSERT_VALUES_EQUAL(index.GetName(), "idx_bloom_1");
+            UNIT_ASSERT_VALUES_EQUAL(index.GetType(), NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+            UNIT_ASSERT(index.HasBloomFilterDescription());
+            UNIT_ASSERT(index.GetBloomFilterDescription().HasFalsePositiveProbability());
+            UNIT_ASSERT_VALUES_EQUAL(index.GetBloomFilterDescription().GetFalsePositiveProbability(),
+                NTable::DefaultBloomFilterFpp);
+        };
+        checkIndex();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkIndex();
     }
 
     Y_UNIT_TEST(RowTableLocalBloomIndexMigration) {

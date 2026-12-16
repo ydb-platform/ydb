@@ -25,6 +25,7 @@
 #include <library/cpp/streams/zstd/zstd.h>
 
 #include <util/charset/utf8.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/stream/str.h>
 #include <util/string/printf.h>
@@ -591,8 +592,20 @@ protected:
                 continue;
             }
 
-            auto& value = indexes[index.GetName()];
             const auto type = index.GetType();
+            // DROP INDEX can leave a legacy Bloom entry in DataShard. Keep it for old CDC
+            // readers unless a new index reused the name, so their columns never get merged.
+            if (type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter
+                && AnyOf(fullSchema.GetTableIndexes(), [&](const auto& other) {
+                    return other.GetState() == NKikimrSchemeOp::EIndexStateReady
+                        && other.GetType() != NKikimrSchemeOp::EIndexTypeLocalBloomFilter
+                        && other.GetName() == index.GetName();
+                }))
+            {
+                continue;
+            }
+
+            auto& value = indexes[index.GetName()];
             const TString typeName = NKikimrSchemeOp::EIndexType_Name(type);
             TStringBuf typeSuffix(typeName);
             Y_ENSURE(type != NKikimrSchemeOp::EIndexTypeInvalid && typeSuffix.SkipPrefix("EIndexType"),

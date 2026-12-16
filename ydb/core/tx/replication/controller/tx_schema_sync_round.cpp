@@ -178,13 +178,33 @@ private:
         YDB_LOG_NOTICE_CTX(ctx, "Schema object joined", {"rid", rid}, {"srcPath", object.SrcPath}, {"tid", objectTid});
     }
 
+    std::optional<THashMap<ui64, TVector<ui64>>> HeldByTable; // held target ids by base table id, built once a round
+
     // The table is still the one we replicate: the held worker error was real.
     void FailHeldTargets(NIceDb::TNiceDb& db, const TSchemaObject& object, ui64 roundId, const TActorContext& ctx) {
         if (!Replication->HasHeldTargets()) {
             return;
         }
+        if (!HeldByTable) {
+            HeldByTable.emplace();
+            for (auto* target : Replication->GetTargets()) {
+                if (!Replication->IsTargetHeld(target->GetId())) {
+                    continue;
+                }
+                const auto* table = target->GetKind() == TReplication::ETargetKind::IndexTable
+                    ? Replication->FindBaseTableTarget(*target)
+                    : target;
+                if (table) {
+                    (*HeldByTable)[table->GetId()].push_back(target->GetId());
+                }
+            }
+        }
+        const auto* held = HeldByTable->FindPtr(object.TargetId);
+        if (!held) {
+            return;
+        }
         const auto rid = Replication->GetId();
-        for (const auto tid : Self->CollectSchemaObjectTargets(*Replication, object)) {
+        for (const auto tid : *held) {
             if (!Replication->CanConfirmHold(tid, roundId)) {
                 continue;
             }

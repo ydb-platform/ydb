@@ -469,6 +469,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(state, static_cast<ui32>(TReplication::EState::Error)); // durable for the next boot
     }
 
+    // One held index error among many unadoptable legacy tables: only its own base table confirms it.
+    Y_UNIT_TEST(LegacyHeldIndexErrorAmongUnadoptable) {
+        TVector<TString> creates;
+        for (int i = 1; i <= 5; ++i) {
+            creates.push_back(Sprintf("CREATE TABLE `/Root/src/t%d` (key Uint32, value Utf8, PRIMARY KEY (key),"
+                " INDEX by_value GLOBAL SYNC ON (value));", i));
+        }
+        TSchemaSyncEnv env(false, LegacyFlags(), creates);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 10; }, "legacy targets");
+        ui64 heldTid = 0;
+        const auto legacy = env.Describe();
+        for (const auto& target : legacy.GetTargets()) {
+            if (target.GetSrcPath().StartsWith("/Root/src/t3/")) {
+                heldTid = target.GetId();
+            }
+        }
+        UNIT_ASSERT(heldTid);
+
+        // Paused: no worker runs on the dropped sources.
+        NKikimrSchemeOp::TReplicationDescription paused;
+        paused.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(paused), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        for (int i = 2; i <= 5; ++i) {
+            env.Exec(env.Source, Sprintf("DROP TABLE `/Root/src/t%d`;", i));
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets t '('('HeldError (Utf8 '"held worker error"))))))
+        ))", env.GetReplicationId(), heldTid));
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError();
+        }, "held error confirmed");
+        UNIT_ASSERT_STRING_CONTAINS(desc.GetState().GetError().ShortDebugString(), "held worker error");
+        UNIT_ASSERT_STRING_CONTAINS(desc.GetState().GetError().ShortDebugString(), Sprintf("target #%lu", heldTid));
+        UNIT_ASSERT(!HeldError(env, heldTid));
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString()); // t1 adopted
+    }
+
     // A controller without the catalog made the targets (rolling upgrade): unmarked destinations, no catalog rows.
     Y_UNIT_TEST(LegacyTargetsAreAdopted) {
         TSchemaSyncEnv env(false, LegacyFlags(), {

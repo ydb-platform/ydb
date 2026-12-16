@@ -429,6 +429,7 @@ private:
     TWorkerLagExpiryQueue LagExpiryQueue;
     bool LagExpiryScheduled = false;
     THashSet<TWorkerId> StoppingWorkers;
+    THashSet<std::pair<ui64, ui64>> TargetsWithStoppedIndexedTable;
     static constexpr TDuration WorkerLagTimeout = TDuration::Seconds(60);
     THashSet<std::pair<ui64, ui64>> CompleteWorkerSets;
     TMap<std::pair<ui64, ui64>, TSchemaBarrier> SchemaBarriers;

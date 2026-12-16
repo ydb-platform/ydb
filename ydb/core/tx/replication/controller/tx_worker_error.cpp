@@ -274,6 +274,10 @@ void TController::StopIndexedTableWorkers(const std::pair<ui64, ui64>& key) {
         return;
     }
 
+    if (!TargetsWithStoppedIndexedTable.insert(key).second) {
+        return;
+    }
+
     for (const auto& id : CollectIndexedTableWorkers(*replication, *target)) {
         const auto* worker = Workers.FindPtr(id);
         if (StoppingWorkers.contains(id) || !worker || !worker->HasSession()) {

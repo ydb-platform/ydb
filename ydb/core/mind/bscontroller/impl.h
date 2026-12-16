@@ -2024,7 +2024,7 @@ private:
     void FillInSelfHealGroups(TEvControllerUpdateSelfHealInfo& msg, TConfigState *state);
     void PushStaticGroupsToSelfHeal();
     THashSet<TGroupId> StaticGroupsInSelfHeal; // the ones last pushed, to delete them when they go away
-    void ProcessVDiskStatus(const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s);
+    void ProcessVDiskStatus(TNodeId nodeId, const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s);
 
     void UpdateSelfHealCounters();
 

@@ -17,9 +17,7 @@ namespace NKikimr::NStorage {
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, TStringStream *out,
         bool allowConfigQuorum = false);
 
-    // Count drives in the piles requiring config quorum (or in the single pile given).
-    // DC-aware configurations omit excluded datacenters. Each pile requires a strict majority of its
-    // participating datacenters, each with a strict majority of its drives confirmed.
+    // Each pile needs a majority of active DCs, each with a majority of its drives.
     class TDiskQuorumLayout {
     public:
         using TCounts = std::vector<ui32>; // drives confirmed, by cell
@@ -55,8 +53,7 @@ namespace NKikimr::NStorage {
     bool HasDiskQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, IOutputStream *out, const char *name);
 
-    // Require disk and storage quorum for the proposal. Also check the previous storage layout and,
-    // for DC-aware membership, its configuration drives.
+    // The previous layout requires storage quorum and, during DC failover, disk quorum too.
     bool HasConfigQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, const NKikimrBlobStorage::TStorageConfig *prev = nullptr,
         TStringStream *out = nullptr);

@@ -465,7 +465,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
 
     Y_UNIT_TEST(DataCenterQuorumsAfterSequentialFailure) {
         auto config = MakeStorageConfig(7, 2, {1, 2, 3}, TBlobStorageGroupType::ErasureMirror3dc);
-        // A and B have three config drives each. Only the first drive in each hosts a static realm.
+        // Only the first drive in each DC hosts a static realm.
         for (ui32 i : {3, 4, 5, 6}) {
             config.MutableAllNodes(i)->MutableLocation()->SetDataCenter(i < 5 ? "dc-1" : "dc-2");
         }
@@ -494,7 +494,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT(!HasQuorum(config, {1, 2}));
         UNIT_ASSERT(!HasQuorum(config, {1, 2, 3}));
         UNIT_ASSERT(HasQuorum(config, {1, 2, 4, 6}));
-        UNIT_ASSERT(!quorum(disks({1, 2, 3, 4}))); // B has one of three drives. C cannot vote for B.
+        UNIT_ASSERT(!quorum(disks({1, 2, 3, 4})));
         UNIT_ASSERT(quorum(disks({1, 2, 4, 6})));
 
         auto *group = config.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0);
@@ -504,9 +504,9 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         exclude("dc-2");
         UNIT_ASSERT(HasQuorum(config, {1, 4}));
         UNIT_ASSERT(!HasQuorum(config, {1, 2, 3}));
-        UNIT_ASSERT(!HasQuorum(config, {4, 5})); // A's disk majority alone cannot confirm the static group.
+        UNIT_ASSERT(!HasQuorum(config, {4, 5}));
         UNIT_ASSERT(quorum(disks({1, 4})));
-        UNIT_ASSERT(!quorum(disks({1, 2, 4}), &both)); // The previous group is present, but B lacks a drive majority.
+        UNIT_ASSERT(!quorum(disks({1, 2, 4}), &both));
         auto wrongGuid = disks({1, 4});
         std::get<2>(wrongGuid.front()) = 42;
         UNIT_ASSERT(!quorum(wrongGuid));
@@ -6186,7 +6186,6 @@ selector_config: []
         const auto disabled = NStorage::ValidateConfigUpdate(prepared, next);
         UNIT_ASSERT(disabled && disabled->Contains("Cannot disable distconf"));
 
-        // An extra node without drives or replicas must not change the count used for 2 -> 1 recovery.
         next = MakeNextConfig(prepared, 3);
         auto *node = next.AddAllNodes();
         node->SetNodeId(4);
@@ -6200,7 +6199,6 @@ selector_config: []
         node->MutableLocation()->SetDataCenter("dc-1");
         UNIT_ASSERT(!NStorage::ValidateConfigUpdate(prepared, next));
 
-        // Keep three DCs in the node list but place the first two static realms in the same one.
         next.MutableAllNodes(1)->MutableLocation()->SetDataCenter("dc-1");
         next.MutableAllNodes(3)->MutableLocation()->SetDataCenter("dc-2");
         for (auto *ss : {next.MutableStateStorageConfig(), next.MutableStateStorageBoardConfig(), next.MutableSchemeBoardConfig()}) {
@@ -6282,7 +6280,6 @@ selector_config: []
         UNIT_ASSERT(!NStorage::HasExcludedDataCenters(restored));
         UNIT_ASSERT(NStorage::HasExcludedDataCenters(restored.GetPrevConfig()));
         UNIT_ASSERT_VALUES_EQUAL(restored.GetGeneration(), two.GetGeneration() + 1);
-        // The two retries and the rejoin preflight each confirm the original two-DC snapshot.
         UNIT_ASSERT_VALUES_EQUAL(snapshots.size(), 6);
         for (size_t i = 1; i < 5; ++i) {
             UNIT_ASSERT_VALUES_EQUAL(snapshots[i].SerializeAsString(), two.GetDataCenterStates().SerializeAsString());
@@ -6383,7 +6380,6 @@ selector_config: []
         };
         publish(fixture.Config);
         runtime.Start();
-        // Only DC1 has a running keeper. Its applied configuration still describes three active DCs.
         auto keeper = RegisterKeeper(runtime, fixture.Config, 1, fixture.State);
         runtime.RegisterService(MakeTabletResolverID(), runtime.Register(new TIgnoreActor, 1));
         UNIT_ASSERT(SimUntil(runtime, [&] {
@@ -6393,7 +6389,7 @@ selector_config: []
 
         const bool prepared = scenario != EDataCenterRecoveryTest::Unprepared;
         auto published = prepared ? MakeTwoDataCenterConfig(fixture.Config) : MakeNextConfig(fixture.Config);
-        published.MutableSelfManagementConfig()->SetAutomaticBootstrap(true); // unrelated acknowledged update
+        published.MutableSelfManagementConfig()->SetAutomaticBootstrap(true);
         if (prepared) {
             auto *group = published.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0);
             group->SetMirror3dcState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
@@ -6406,7 +6402,6 @@ selector_config: []
         publish(published);
         TString pendingFingerprint;
         if (scenario == EDataCenterRecoveryTest::OutstandingProposal) {
-            // DC2 may have accepted the same successor. Its disappearance cannot cancel that proposal.
             *fixture.Metadata(1).MutableProposedStorageConfig() = MakeNextConfig(published, published.GetGeneration() + 1);
         }
 
@@ -6419,8 +6414,7 @@ selector_config: []
         bool resumed = false;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             SetMetadataDiskGuid(nodeId, *ev);
-            // After a partial write, drive 1 reports the proposal and drive 2 reports only its parent.
-            // Drive 3 is unreadable, so its vote could have completed the quorum.
+            // Drive 3 is unreadable and could have supplied the deciding acknowledgement.
             if (partial && ev->GetTypeRewrite() == TWrite::EventType) {
                 const auto& write = *ev->Get<TWrite>();
                 const auto& pending = write.Record.GetProposedStorageConfig();
@@ -6455,7 +6449,7 @@ selector_config: []
                 UNIT_ASSERT_VALUES_EQUAL(policy.DataCenterSize(), 2);
                 ++snapshots;
                 if (afterPublication && snapshots == 1) {
-                    return false; // restart before BSC acknowledges the published configuration
+                    return false;
                 }
                 auto reply = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
                 auto *response = reply->Record.MutableResponse();
@@ -6491,7 +6485,6 @@ selector_config: []
             runtime.StopNode(1);
             fixture.State.NodeWardenConfigs.erase(1);
             if (scenario == EDataCenterRecoveryTest::DifferentProposal) {
-                // Only an unresolved proposal must match the requested failover exactly. This one carries an extra change.
                 auto *pending = fixture.Metadata(1).MutableProposedStorageConfig();
                 pending->MutableSelfManagementConfig()->SetAutomaticBootstrap(false);
                 NStorage::TDistributedConfigKeeper::UpdateFingerprint(pending);
@@ -6510,7 +6503,6 @@ selector_config: []
         UNIT_ASSERT(SimUntil(runtime, [&] { return result.has_value(); }));
         UNIT_ASSERT(reads);
         if (scenario == EDataCenterRecoveryTest::AfterProposal && result->GetStatus() == TResult::RACE) {
-            // The one-drive quorum already chose the proposal. Recovering it can make this keeper root during the next read.
             UNIT_ASSERT_STRING_CONTAINS(result->GetErrorReason(), "Configuration changed during data center recovery");
             UNIT_ASSERT_VALUES_EQUAL(snapshots, 0);
             failSecondDc();
@@ -6768,7 +6760,7 @@ selector_config: []
         const auto& committed = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig();
         const auto newer = MakeNextConfig(committed, committed.GetGeneration() + 1);
         response.reset();
-        change(false); // retry the rejoin while the configuration changes
+        change(false);
         UNIT_ASSERT(SimUntil(runtime, [&] { return requests == 5; }));
         UNIT_ASSERT_VALUES_EQUAL(snapshot.DataCenterSize(), 0);
         UNIT_ASSERT(runtime.WrapInActorContext(root, [&](IActor *actor) {
@@ -16305,7 +16297,6 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
             }
         }
 
-        // A+B can supply five votes with one disabled ring in A; A alone can still supply two.
         group->MutableRing(0)->SetIsDisabled(true);
         auto layouts = {config.MutableStateStorageConfig(), config.MutableStateStorageBoardConfig(), config.MutableSchemeBoardConfig()};
         for (auto* ss : layouts) {
@@ -16320,7 +16311,7 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
             UNIT_ASSERT_C(disabled && disabled->Contains("4 enabled rings"), disabled.value_or("accepted four votes for a quorum of five"));
 
             rings->MutableRing()->DeleteSubrange(6, 3);
-            rings->SetNToSelect(6); // No rings in C, so the first exclusion would otherwise skip validation.
+            rings->SetNToSelect(6);
             rings->MutableRing(0)->SetIsDisabled(false);
             rings->MutableRing(1)->SetIsDisabled(false);
             const auto missingDc = NStorage::ValidateDataCenterStateStorage(config);

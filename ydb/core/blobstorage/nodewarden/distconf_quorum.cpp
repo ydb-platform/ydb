@@ -154,7 +154,6 @@ namespace NKikimr::NStorage {
             }
         }
 
-        // Connectivity is evaluated before reading metadata, so disk GUIDs are not available here.
         std::vector<TSuccessfulDisk> disks;
         EnumerateConfigDrives(config, 0, [&](const auto& node, const auto& drive) {
             if (TNodeIdentifier nodeId(node); successfulNodes.contains(nodeId)) {

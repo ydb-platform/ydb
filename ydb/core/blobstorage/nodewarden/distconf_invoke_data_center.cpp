@@ -47,7 +47,6 @@ namespace NKikimr::NStorage {
                 states[command.GetName()] = TState::EXCLUDED;
                 active.erase(command.GetName());
             } else if (active.insert(command.GetName()).second) {
-                // Preserve an explicitly included DC when the requested state is already in effect.
                 states.erase(command.GetName());
             }
             Y_ENSURE(!active.empty(), "Cannot exclude the last data center");
@@ -73,7 +72,6 @@ namespace NKikimr::NStorage {
                 throw TExRace() << "Data center capability collection did not cover the connected nodes";
             }
         }
-        // Returning replicas must speak the current protocol before their DC rejoins the quorum.
         for (const auto& node : next.GetAllNodes()) {
             if (!command.GetFailed() && node.GetLocation().GetDataCenter() == command.GetName()
                     && !capable.contains(TNodeIdentifier(node))) {
@@ -120,8 +118,7 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Configuration bodies are required for data center recovery";
             }
             auto *collected = res->MutableCollectConfigs();
-            // A survivor can still be running a configuration from before the first DC was excluded.
-            // Use the newest published layout to evaluate the collection, then let recovery decide the base.
+            // The local config may predate the first exclusion.
             const auto *base = Self->StorageConfig.get();
             THashSet<const TStorageConfig*> verifiedCommittedConfigs;
             for (const auto& item : collected->GetCommittedConfigs()) {
@@ -168,8 +165,6 @@ namespace NKikimr::NStorage {
                         TStorageConfigMeta(pending.GetPrevConfig()) != TStorageConfigMeta(*base)) {
                     throw TExNoQuorum() << "Cannot complete an unrelated proposal on the surviving quorum";
                 }
-                // A restart may leave the original failover on disk before its commit is published.
-                // Recreate the command at that generation, including its compact parent.
                 change.Next.SetGeneration(pending.GetGeneration());
                 if (auto error = Self->PrepareProposition(change.Next, *base)) {
                     throw TExError() << *error;
@@ -190,7 +185,7 @@ namespace NKikimr::NStorage {
             }
             if (TStorageConfigMeta(recovered) != TStorageConfigMeta(*Self->StorageConfig)) {
                 InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, recovered);
-                return ChangeDataCenterState(command); // repeat the read against the recovered membership
+                return ChangeDataCenterState(command);
             }
             Self->ConfigRecoveryRequired = false;
             if (!change.Changed) {
@@ -204,8 +199,6 @@ namespace NKikimr::NStorage {
                 DataCenterPreflight = true;
                 return StartDataCenterReconciliation(recovered);
             }
-            // Only 2 -> 1 can replace the previous quorum. Its survivors already participated in
-            // every prepared two-DC write. Other transitions still require the previous layout.
             StartPropositionImpl(&change.Next, /*mindPrev=*/!emergency, nullptr, false);
         });
     }

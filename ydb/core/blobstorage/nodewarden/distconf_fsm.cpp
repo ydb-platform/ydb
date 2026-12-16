@@ -426,14 +426,11 @@ namespace NKikimr::NStorage {
                 if (!alreadyVerified && !ObserveConfigGeneration(config)) {
                     continue;
                 }
-                // A legacy voter might have persisted the bytes without understanding the quorum.
-                // A recovery collect must not turn a rejected activation into a chosen configuration.
+                // A node can persist a proposal without supporting its quorum rules.
                 if (!isCommitted && needsCapableVoters(item)
                         && std::ranges::any_of(item.GetDisks(), [&](const auto& disk) {
                         return !capableNodes.contains(TNodeIdentifier(disk.GetNodeId()));
                     })) {
-                    // Committed records were scanned first. An old node can retain a proposed copy
-                    // after publication or after a newer configuration superseded it.
                     const auto it = persistentConfigs.find(config);
                     if (config.GetGeneration() >= maxSeenGeneration &&
                             (it == persistentConfigs.end() || it->second.HavingDisksCommitted.empty())) {
@@ -612,8 +609,7 @@ namespace NKikimr::NStorage {
         // Create quorums for committed and proposed configurations; we have one such quorum for main cluster part
         // (when in bridge mode) and for every unsynced pile
 
-        // A proposed-only membership change needs the same intersection as its original proposal.
-        // A committed copy or a commit-pending certificate already passed that proposal quorum.
+        // Recovery must enforce the original proposal quorum.
         auto hasProposalQuorum = [&](const auto& config, std::span<TSuccessfulDisk> disks) {
             const NKikimrBlobStorage::TStorageConfig *parent = nullptr;
             if (RequiresDataCenterQuorumSupport(config)) {
@@ -1271,7 +1267,6 @@ namespace NKikimr::NStorage {
             const auto& proposed = request.GetConfig();
             if (!request.GetSupportsDataCenterQuorum() && (HasExcludedDataCenters(*StorageConfig)
                     || RequiresDataCenterQuorumSupport(proposed))) {
-                // A legacy root would count disks in excluded DCs using its old quorum rules.
                 auto *status = task.Response.MutableProposeStorageConfig()->AddStatus();
                 SelfNode.Serialize(status->MutableNodeId());
                 status->SetStatus(TEvGather::TProposeStorageConfig::ERROR);

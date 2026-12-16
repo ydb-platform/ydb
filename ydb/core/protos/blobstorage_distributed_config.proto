@@ -145,7 +145,7 @@ message TEvNodeConfigGather {
         message TNode {
             repeated TNodeIdentifier NodeIds = 1; // nodes with the same config
             TStorageConfig BaseConfig = 2; // config from config.yaml
-            bool SupportsDataCenterQuorum = 3; // all nodes in this entry can vote under DC-aware rules
+            bool SupportsDataCenterQuorum = 3;
         }
         message TDiskIdentifier {
             TNodeIdentifier NodeId = 1;
@@ -385,8 +385,7 @@ message TEvNodeConfigInvokeOnRoot {
     }
 
     message TChangeDataCenterState {
-        // Upgrade all nodes before first use. Fence the failed DC externally before requesting failover.
-        // Commands are serialized by the operator. Retry only while the same target state is intended.
+        // Fence the failed DC externally before exclusion.
         string Name = 1;
         optional bool Failed = 2;
     }

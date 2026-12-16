@@ -223,12 +223,7 @@ namespace NKikimr::NStorage {
             return "DC state snapshot cannot be removed";
         }
         if (HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed)) {
-            auto smaller = GetExcludedDataCenters(current);
-            auto larger = GetExcludedDataCenters(proposed);
-            if (smaller.size() > larger.size()) {
-                smaller.swap(larger);
-            }
-            if (larger.size() > smaller.size() + 1 || !std::ranges::includes(larger, smaller)) {
+            if (ClassifyDataCenterTransition(current, proposed) == EDataCenterTransition::Invalid) {
                 return "Only one data center may change availability at a time";
             }
             const auto equals = google::protobuf::util::MessageDifferencer::Equals;

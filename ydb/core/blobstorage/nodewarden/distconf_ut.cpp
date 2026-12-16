@@ -6211,11 +6211,15 @@ selector_config: []
     }
 
     Y_UNIT_TEST(DataCenterFailoverChangesOneDataCenterAtATime) {
+        using NStorage::ClassifyDataCenterTransition;
+        using NStorage::EDataCenterTransition;
         TCommitConfirmationFixture fixture;
         StartDataCenterFixture(fixture);
         const auto two = MakeTwoDataCenterConfig(fixture.Config);
         auto next = MakeNextConfig(two, 3);
         UNIT_ASSERT_VALUES_EQUAL(next.GetPrevConfig().GetDataCenterStates().SerializeAsString(), two.GetDataCenterStates().SerializeAsString());
+        UNIT_ASSERT(ClassifyDataCenterTransition(fixture.Config, two) == EDataCenterTransition::Exclude);
+        UNIT_ASSERT(ClassifyDataCenterTransition(two, next) == EDataCenterTransition::Unchanged);
 
         auto *excluded = next.MutableDataCenterStates()->MutableDataCenter(0);
         excluded->SetName("dc-2");
@@ -6223,6 +6227,9 @@ selector_config: []
         UNIT_ASSERT(swap && swap->Contains("Only one data center"));
 
         *next.MutableDataCenterStates()->AddDataCenter() = two.GetDataCenterStates().GetDataCenter(0);
+        UNIT_ASSERT(ClassifyDataCenterTransition(two, next) == EDataCenterTransition::ToSingle);
+        UNIT_ASSERT(ClassifyDataCenterTransition(next, two) == EDataCenterTransition::Rejoin);
+        UNIT_ASSERT(ClassifyDataCenterTransition(next, next) == EDataCenterTransition::Unchanged);
         const auto skip = NStorage::ValidateConfigUpdate(fixture.Config, next);
         UNIT_ASSERT(skip && skip->Contains("Only one data center"));
     }

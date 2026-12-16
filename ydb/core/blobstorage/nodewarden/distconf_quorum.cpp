@@ -2,6 +2,7 @@
 
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
+#include <algorithm>
 #include <iterator>
 #include <map>
 
@@ -21,7 +22,7 @@ namespace NKikimr::NStorage {
         });
     }
 
-    std::set<TString> GetExcludedDataCenters(const NKikimrBlobStorage::TStorageConfig& config) {
+    static std::set<TString> GetExcludedDataCenters(const NKikimrBlobStorage::TStorageConfig& config) {
         std::set<TString> excluded;
         for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
             if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED) {
@@ -29,6 +30,25 @@ namespace NKikimr::NStorage {
             }
         }
         return excluded;
+    }
+
+    EDataCenterTransition ClassifyDataCenterTransition(const NKikimrBlobStorage::TStorageConfig& current,
+            const NKikimrBlobStorage::TStorageConfig& proposed) {
+        const auto before = GetExcludedDataCenters(current);
+        const auto after = GetExcludedDataCenters(proposed);
+        if (before.size() > 2 || after.size() > 2) {
+            return EDataCenterTransition::Invalid;
+        }
+        if (before == after) {
+            return EDataCenterTransition::Unchanged;
+        }
+        if (after.size() == before.size() + 1 && std::ranges::includes(after, before)) {
+            return after.size() == 2 ? EDataCenterTransition::ToSingle : EDataCenterTransition::Exclude;
+        }
+        if (before.size() == after.size() + 1 && std::ranges::includes(before, after)) {
+            return EDataCenterTransition::Rejoin;
+        }
+        return EDataCenterTransition::Invalid;
     }
 
     static bool UsesDataCenterQuorum(const NKikimrBlobStorage::TStorageConfig& config) {

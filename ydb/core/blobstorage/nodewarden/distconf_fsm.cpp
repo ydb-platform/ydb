@@ -25,10 +25,14 @@ namespace NKikimr::NStorage {
         return HasExcludedDataCenters(config) || HasExcludedDataCenters(config.GetPrevConfig());
     }
 
-    static bool IsTransitionToSingleDataCenter(const NKikimrBlobStorage::TStorageConfig& config) {
-        const auto before = GetExcludedDataCenters(config.GetPrevConfig());
-        const auto after = GetExcludedDataCenters(config);
-        return before.size() == 1 && after.size() == 2 && after.contains(*before.begin());
+    static EDataCenterTransition RecoverDataCenterTransition(const NKikimrBlobStorage::TStorageConfig& proposal,
+            const NKikimrBlobStorage::TStorageConfig *base) {
+        const auto& parent = proposal.GetPrevConfig();
+        if (!base || TStorageConfigMeta(*base) != TStorageConfigMeta(parent)
+                || ClassifyDataCenterTransition(*base, parent) != EDataCenterTransition::Unchanged) {
+            return EDataCenterTransition::Invalid;
+        }
+        return ClassifyDataCenterTransition(*base, proposal);
     }
 
     void TDistributedConfigKeeper::UpdateQuorums() {
@@ -618,13 +622,12 @@ namespace NKikimr::NStorage {
                     parent = &it->second.Config;
                 } else if (StorageConfig && TStorageConfigMeta(*StorageConfig) == parentMeta) {
                     parent = StorageConfig.get();
-                } else {
+                }
+                const auto transition = RecoverDataCenterTransition(config, parent);
+                if (transition == EDataCenterTransition::Invalid) {
                     return false;
                 }
-                if (GetExcludedDataCenters(*parent) != GetExcludedDataCenters(config.GetPrevConfig())) {
-                    return false;
-                }
-                if (IsTransitionToSingleDataCenter(config)) {
+                if (transition == EDataCenterTransition::ToSingle) {
                     parent = nullptr;
                 }
             }
@@ -1801,12 +1804,11 @@ namespace NKikimr::NStorage {
                 return "Recovery proposition fingerprint is incorrect";
             }
             if (RequiresDataCenterQuorumSupport(*configToPropose)) {
-                const auto& parent = configToPropose->GetPrevConfig();
-                if (!propositionBase || TStorageConfigMeta(*propositionBase) != TStorageConfigMeta(parent)
-                        || GetExcludedDataCenters(*propositionBase) != GetExcludedDataCenters(parent)) {
+                const auto transition = RecoverDataCenterTransition(*configToPropose, propositionBase.get());
+                if (transition == EDataCenterTransition::Invalid) {
                     return "Cannot recover the previous data center quorum of this proposal";
                 }
-                mindPrev = !IsTransitionToSingleDataCenter(*configToPropose);
+                mindPrev = transition != EDataCenterTransition::ToSingle;
             }
         } else {
             if (propositionBase->GetGeneration() == configToPropose->GetGeneration()) {

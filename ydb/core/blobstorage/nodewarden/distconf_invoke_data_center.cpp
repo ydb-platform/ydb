@@ -16,7 +16,6 @@ namespace NKikimr::NStorage {
             TStorageConfig Next;
             THashSet<TString> ActiveDataCenters;
             bool Changed = false;
-            bool SingleSurvivor = false;
         };
 
         TDataCenterChange MakeDataCenterChange(const TStorageConfig& base, const TChange& command) {
@@ -44,7 +43,6 @@ namespace NKikimr::NStorage {
                 }
             }
 
-            const auto before = active.size();
             if (command.GetFailed()) {
                 states[command.GetName()] = TState::EXCLUDED;
                 active.erase(command.GetName());
@@ -54,7 +52,6 @@ namespace NKikimr::NStorage {
             }
             Y_ENSURE(!active.empty(), "Cannot exclude the last data center");
 
-            change.SingleSurvivor = before == 2 && active.size() == 1;
             change.Changed = ApplyStaticDataCenterStates(&change.Next, *previous, states);
             return change;
         }
@@ -155,7 +152,11 @@ namespace NKikimr::NStorage {
                 throw TExError() << ex.what();
             }
 
-            const bool emergency = change.SingleSurvivor;
+            const auto transition = ClassifyDataCenterTransition(*base, change.Next);
+            if (transition == EDataCenterTransition::Invalid) {
+                throw TExError() << "Invalid data center transition";
+            }
+            const bool emergency = transition == EDataCenterTransition::ToSingle;
             if (!Self->Scepter && !emergency && change.Changed) {
                 throw TExNoQuorum() << "No working root or previously prepared two-data-center configuration";
             }
@@ -204,7 +205,7 @@ namespace NKikimr::NStorage {
             if (!emergency) {
                 CheckDataCenterCapabilities(*collected, command, change.Next, change.ActiveDataCenters);
             }
-            if (!command.GetFailed() && recovered.HasDataCenterStates()) {
+            if (transition == EDataCenterTransition::Rejoin) {
                 ProposedStorageConfig = std::move(change.Next);
                 DataCenterPreflight = true;
                 return StartDataCenterReconciliation(recovered);

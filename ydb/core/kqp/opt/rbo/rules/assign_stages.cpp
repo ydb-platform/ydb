@@ -75,7 +75,7 @@ ui32 OutputIndex(const IOperator& input, TStageGraph& graph) {
     return graph.AllocateOutput(graph.GetStage(*input.Props.StageId));
 }
 
-void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props);
+bool AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props);
 
 // Preserve the requested hash order. A column can participate in comparisons
 // at different types, so rebind each pair before TJoinIUs sorts the new IDs.
@@ -109,7 +109,7 @@ void RebindShuffleKeys(TOpJoin& join, const TJoinIUs::TPairs& converted) {
     }
 }
 
-void MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props) {
+bool MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props) {
     // Only the comparison gets a new ID. Projections and later joins can
     // still reference the original value and its original distribution.
     auto& exprCtx = ctx.ExprCtx;
@@ -128,11 +128,14 @@ void MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props)
     auto keys = join.JoinKeys.Items();
     for (auto& key : keys) {
         const auto [left, right, common] = GetJoinKeyTypes(join, key, exprCtx, ctx.TypeCtx);
+        // Unlike the legacy optimizer, New RBO cannot lower a join without
+        // a common key type. Let optimizer fallback retry the original query.
+        Y_ENSURE(common, "No common types for join keys.");
         key.first = castKey(leftCasts, key.first, left, common);
         key.second = castKey(rightCasts, key.second, right, common);
     }
     if (leftCasts.Keys().Empty() && rightCasts.Keys().Empty()) {
-        return;
+        return false;
     }
 
     auto makeMap = [&](TIntrusivePtr<IOperator> producer, TMapIUs casts) {
@@ -149,19 +152,21 @@ void MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props)
     }
     RebindShuffleKeys(join, keys);
     join.JoinKeys = TJoinIUs(std::move(keys));
+    return true;
 }
 
-void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
+bool AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
     YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << input->ToString(ctx.ExprCtx, props.InfoUnitRegistry);
 
     if (input->Props.StageId.has_value()) {
         YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << input->ToString(ctx.ExprCtx, props.InfoUnitRegistry) << " stage assigned already";
-        return;
+        return false;
     }
 
     for (const auto& child : input->GetChildren()) {
         Y_ENSURE(child->Props.StageId, "Stage assignment requires postorder traversal");
     }
+    bool rewritten = false;
 
     if (input->Kind == EOperator::EmptySource || input->Kind == EOperator::Source) {
         TString readName;
@@ -198,10 +203,14 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         const auto join = CastOperator<TOpJoin>(input);
         FinalizeJoinPhysicalProps(*join, ctx);
         if (join->Props.JoinAlgo != EJoinAlgoType::MapJoin) {
-            MaterializeJoinKeyCasts(*join, ctx, props);
+            rewritten = MaterializeJoinKeyCasts(*join, ctx, props);
         }
-        join->Props.OutputIUs.reset();
-        join->ComputeMetadata(ctx, props);
+        if (rewritten) {
+            // The connections below immediately consume the converted keys'
+            // shuffle decision. Later assignments use normal property recomputation.
+            join->Props.OutputIUs.reset();
+            join->ComputeMetadata(ctx, props);
+        }
         const auto leftOutput = OutputIndex(*join->GetLeftInput(), props.StageGraph);
         const auto rightOutput = OutputIndex(*join->GetRightInput(), props.StageGraph);
 
@@ -392,27 +401,19 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
     else {
         Y_ENSURE(false, TStringBuilder() << "Unknown operator encountered: " << input->GetExplainName());
     }
-
+    return rewritten;
 }
 
 } // anonymous namespace
 
 void TAssignStagesStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
-    // Rebuild distribution equalities as each join gets its physical keys. The
-    // logical pass may have equated keys whose hash representations differ.
-    root.PlanProps.ShuffleEquivalences = TDisjointSets(0);
+    bool recomputeProps = false;
     for (const auto& item : root) {
-        auto& op = *item.Current;
-        op.Props.OutputIUs.reset();
-        // Sources are unchanged. Joins refresh metadata after inserting their
-        // conversion Maps; other operators propagate the updated input metadata.
-        if (op.Kind != EOperator::Source && op.Kind != EOperator::EmptySource && op.Kind != EOperator::Join) {
-            op.ComputeMetadata(ctx, root.PlanProps);
+        if (recomputeProps) {
+            ComputeRequiredProps(root, Props, ctx, StageName);
         }
-        AssignStage(&op, ctx, root.PlanProps);
-
+        recomputeProps = AssignStage(item.Current, ctx, root.PlanProps);
     }
-    root.ComputeParents();
     Y_ENSURE(root.PlanProps.StageGraph.IsConnected(), "Stage graph must be connected");
     Y_DEBUG_ABORT_UNLESS(!root.PlanProps.StageGraph.ContainsCycles(), "Stage graph must be acyclic");
 }

@@ -645,6 +645,8 @@ TKikimrSettings MakeHashCompatibilitySettings(const TVector<TString>& tables, bo
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
@@ -2696,18 +2698,27 @@ PRAGMA ydb.OptimizerHints = '
             TKikimrRunner kikimr(settings);
             auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
             CreateHashCompatibilityTables(tableSession, tables);
+            for (const auto& table : tables) {
+                TValueBuilder rows;
+                rows.BeginList().AddListItem().BeginStruct()
+                    .AddMember("id").Int32(1).AddMember("k").OptionalInt32(1)
+                    .AddMember("payload").OptionalInt32(0).EndStruct().EndList();
+                const auto inserted = kikimr.GetTableClient().BulkUpsert("/Root/" + table, rows.Build()).GetValueSync();
+                UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+            }
             auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
             const TString query = TStringBuilder()
                 << "PRAGMA ydb.OptimizerHints = 'JoinType(a b " << (Shuffle ? "Shuffle" : "Broadcast")
-                << ") JoinOrder(a b)'; SELECT COUNT(*) FROM `/Root/a` AS a "
-                << "LEFT JOIN (SELECT CAST(k AS String) AS v FROM `/Root/b` AS b) AS bb ON a.id = bb.v";
+                << ") JoinOrder(a b)'; SELECT aa.id, bb.id "
+                << "FROM (SELECT id, AsTuple(id) AS v FROM `/Root/a` AS a) AS aa "
+                << "LEFT JOIN (SELECT id, AsTuple(k, id) AS v FROM `/Root/b` AS b) AS bb ON aa.v = bb.v";
             const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
             const auto issues = result.GetIssues().ToString();
             UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), fallback, issues);
             UNIT_ASSERT_STRING_CONTAINS(issues, "No common types for join keys.");
             if (fallback) {
                 UNIT_ASSERT_STRING_CONTAINS(issues, "Compilation with the new RBO failed");
-                UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[0u]]");
+                UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1;#]]");
             }
         }
     }

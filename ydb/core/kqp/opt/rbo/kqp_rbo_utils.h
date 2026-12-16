@@ -38,6 +38,7 @@ TString GetValidJoinKind(const TString& joinKind);
 struct TJoinKeyTypes {
     const TTypeAnnotationNode* Left;
     const TTypeAnnotationNode* Right;
+    // Null when New RBO must fall back rather than lower the join.
     const TTypeAnnotationNode* Common;
 };
 

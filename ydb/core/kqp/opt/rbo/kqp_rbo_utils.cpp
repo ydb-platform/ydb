@@ -66,9 +66,6 @@ TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprCon
     } else {
         common = JoinCommonDryKeyType(join.Pos, keepOptional, left, right, ctx, typesCtx);
     }
-    // The legacy optimizer handles joins without a common key type. Reject
-    // this plan so the normal optimizer fallback can retry the whole query.
-    Y_ENSURE(common, "No common types for join keys.");
     return {left, right, common};
 }
 

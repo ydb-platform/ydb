@@ -261,6 +261,9 @@ void TPhysicalJoinBuilder::PrepareJoinKeys(TVector<TString>& leftJoinKeys, TVect
         const bool duplicateRightKey = !seenRightKeys.insert(rightKey).second;
 
         const auto [leftKeyType, rightKeyType, commonType] = GetJoinKeyTypes(Join, joinKeyPair, Ctx, typesCtx);
+        // Broadcast inputs and mark keys are not converted during stage assignment.
+        // Preserve fallback for them too; the legacy no-common-type lowering is not ported.
+        Y_ENSURE(commonType, "No common types for join keys.");
         if (!IsSameAnnotation(*leftKeyType, *commonType) || duplicateLeftKey) {
             const TString rename = Names.GetTemporaryName(TString("_rbo_join_key_left_") + ToString(i) + "_");
             const auto joinKey = Ctx.NewAtom(Pos, leftKey);

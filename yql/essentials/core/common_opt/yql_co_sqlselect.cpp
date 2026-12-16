@@ -6,6 +6,7 @@
 #include <yql/essentials/core/type_ann/type_ann_pg.h>
 #include <yql/essentials/core/type_ann/type_ann_yql.h>
 #include <yql/essentials/core/type_ann/type_ann_yql_flatten.h>
+#include <yql/essentials/core/type_ann/type_ann_yql_group_by.h>
 
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_join.h>
@@ -2813,7 +2814,7 @@ TExprNode::TPtr BuildAggregationTraits(
 }
 
 TExprNode::TPtr MakeAbsentGroupingKey(const TExprNode& group, TExprContext& ctx) {
-    const TTypeAnnotationNode* type = group.Tail().GetTypeAnn().Get();
+    const TTypeAnnotationNode* type = group.Child(1)->GetTypeAnn().Get();
     if (type->GetKind() == ETypeAnnotationKind::Null) {
         return ctx.NewCallable(group.Pos(), "Null", {});
     }
@@ -2823,11 +2824,73 @@ TExprNode::TPtr MakeAbsentGroupingKey(const TExprNode& group, TExprContext& ctx)
     return ctx.NewCallable(group.Pos(), "Nothing", {ExpandType(group.Pos(), *type, ctx)});
 }
 
+TExprNode::TPtr BuildKeyExprsLambda(
+    TPositionHandle pos,
+    const TExprNode& groups,
+    bool isAnyGroupByAliasPresent,
+    TExprNode::TListType& groupKeysItems,
+    TExprContext& ctx)
+{
+    if (!groups.ChildrenSize()) {
+        return {};
+    }
+
+    auto arg = ctx.NewArgument(pos, "row");
+    auto arguments = ctx.NewArguments(pos, {arg});
+
+    TExprNode::TListType newColumns;
+    for (ui32 i = 0; i < groups.ChildrenSize(); ++i) {
+        const auto& group = groups.Child(i);
+        const auto& lambda = *group->Child(1);
+        TStringBuf columnName;
+
+        if (!isAnyGroupByAliasPresent && NTypeAnnImpl::IsPlainMemberOverArg(lambda.Tail(), columnName)) {
+            groupKeysItems.push_back(ctx.NewAtom(pos, columnName));
+            continue;
+        }
+
+        auto name = "_yql_agg_key_" + ToString(i);
+        groupKeysItems.push_back(ctx.NewAtom(pos, name));
+
+        // clang-format off
+        newColumns.push_back(ctx.Builder(pos)
+            .List()
+                .Atom(0, name)
+                .Apply(1, lambda)
+                    .With(0, arg)
+                .Seal()
+            .Seal()
+            .Build());
+        // clang-format on
+    }
+
+    auto newColumnsNode = ctx.NewCallable(pos, "AsStruct", std::move(newColumns));
+
+    // clang-format off
+    auto root = ctx.Builder(pos)
+        .Callable("FlattenMembers")
+            .List(0)
+                .Atom(0, "")
+                .Add(1, arg)
+            .Seal()
+            .List(1)
+                .Atom(0, "")
+                .Add(1, newColumnsNode)
+            .Seal()
+        .Seal()
+        .Build();
+    // clang-format on
+
+    return ctx.NewLambda(pos, std::move(arguments), std::move(root));
+}
+
 TExprNode::TPtr BuildGroup(
     TPositionHandle pos,
     TExprNode::TPtr list,
     const TAggs& aggs,
     const TExprNode::TPtr& groupExprs,
+    const TExprNode::TListType& groupKeysItems,
+    TExprNode::TPtr keyExprsLambda,
     const TExprNode::TPtr& groupSets,
     bool isCompact,
     const TExprNode::TPtr& finalExtTypes,
@@ -2973,61 +3036,8 @@ TExprNode::TPtr BuildGroup(
         }
     }
 
-    TExprNode::TListType groupKeysItems;
-    if (groupExprs->Tail().ChildrenSize()) {
-        auto arg = ctx.NewArgument(pos, "row");
-        auto arguments = ctx.NewArguments(pos, { arg });
-
-        TExprNode::TListType newColumns;
-        for (ui32 i = 0; i < groupExprs->Tail().ChildrenSize(); ++i) {
-            const auto& group = groupExprs->Tail().Child(i);
-            const auto& lambda = group->Tail();
-            TStringBuf columnName;
-            if (NTypeAnnImpl::IsPlainMemberOverArg(lambda.Tail(), columnName)) {
-                groupKeysItems.push_back(ctx.NewAtom(pos, columnName));
-                continue;
-            }
-
-            auto name = "_yql_agg_key_" + ToString(i);
-            groupKeysItems.push_back(ctx.NewAtom(pos, name));
-            // clang-format off
-            newColumns.push_back(ctx.Builder(pos)
-                .List()
-                    .Atom(0, name)
-                    .Apply(1, lambda)
-                        .With(0, arg)
-                    .Seal()
-                .Seal()
-                .Build());
-            // clang-format on
-        }
-
-        auto newColumnsNode = ctx.NewCallable(pos, "AsStruct", std::move(newColumns));
-        // clang-format off
-        auto root = ctx.Builder(pos)
-            .Callable("FlattenMembers")
-                .List(0)
-                    .Atom(0, "")
-                    .Add(1, arg)
-                .Seal()
-                .List(1)
-                    .Atom(0, "")
-                    .Add(1, newColumnsNode)
-                .Seal()
-            .Seal()
-            .Build();
-        // clang-format on
-
-        auto keyExprsLambda = ctx.NewLambda(pos, std::move(arguments), std::move(root));
-
-        // clang-format off
-        list = ctx.Builder(pos)
-            .Callable("OrderedMap")
-                .Add(0, list)
-                .Add(1, keyExprsLambda)
-            .Seal()
-            .Build();
-        // clang-format on
+    if (keyExprsLambda) {
+        list = ctx.NewCallable(pos, "OrderedMap", {std::move(list), std::move(keyExprsLambda)});
     }
 
     TVector<ui32> currentSetIndices;
@@ -4920,7 +4930,28 @@ TExprNode::TPtr ExpandSqlSelectImpl(
                 std::tie(list, joinedUniqueExt) = JoinOuter(node->Pos(), list, finalExtTypes, outerInputs, outerInputAliases, cleanedInputs, inputAliases, ctx);
             }
 
-            if (filter) {
+            TExprNode::TListType groupKeysItems;
+            TExprNode::TPtr keyExprsLambda;
+            const bool groupByExprBeforeWhere = HasSetting(setItem->Tail(), "group_by_expr_before_where");
+            YQL_ENSURE(!groupByExprBeforeWhere || isYql);
+
+            const bool isAnyGroupByAliasPresent = groupExprs && NTypeAnnImpl::HasAnyGroupByAlias(groupExprs->Tail());
+            YQL_ENSURE(!isAnyGroupByAliasPresent || isYql);
+
+            if (groupExprs) {
+                keyExprsLambda = BuildKeyExprsLambda(node->Pos(), groupExprs->Tail(), isAnyGroupByAliasPresent, groupKeysItems, ctx);
+            }
+
+            if (filter && !groupByExprBeforeWhere) {
+                list = BuildFilter(node->Pos(), list, filter->Tail().TailPtr(), inputAliases, cleanedInputs, ctx, optCtx, /*isYql=*/isYql);
+            }
+
+            if (keyExprsLambda && (groupByExprBeforeWhere || isAnyGroupByAliasPresent)) {
+                // Aggregate arguments can read a named key, including during DISTINCT extraction.
+                list = ctx.NewCallable(node->Pos(), "OrderedMap", {std::move(list), std::move(keyExprsLambda)});
+            }
+
+            if (filter && groupByExprBeforeWhere) {
                 list = BuildFilter(node->Pos(), list, filter->Tail().TailPtr(), inputAliases, cleanedInputs, ctx, optCtx, /*isYql=*/isYql);
             }
 
@@ -4956,7 +4987,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
             }
 
             if (groupExprs) {
-                list = BuildGroup(node->Pos(), list, aggs, groupExprs, groupSets, isCompact, finalExtTypes, joinedUniqueExt, /*isYql=*/isYql, ctx, optCtx);
+                list = BuildGroup(node->Pos(), list, aggs, groupExprs, groupKeysItems, std::move(keyExprsLambda), groupSets, isCompact, finalExtTypes, joinedUniqueExt, /*isYql=*/isYql, ctx, optCtx);
             }
 
             if (having) {

@@ -1476,15 +1476,30 @@ private:
     TSQLResult<TGroupBy> Build(const TRule_grouping_element_list& rule) {
         TVector<TGroupBy::TElement> elements(Reserve(1 + rule.GetBlock2().size()));
 
+        const auto append = [&](TGroupBy::TElement element) {
+            if (const auto* key = std::get_if<TNodePtr>(&element)) {
+                if (const auto* keys = (*key)->ContentListPtr()) {
+                    if (keys->empty()) {
+                        elements.emplace_back(TGroupingSets{.Sets = {{}}});
+                    } else {
+                        elements.insert(elements.end(), keys->begin(), keys->end());
+                    }
+                    return;
+                }
+            }
+
+            elements.emplace_back(std::move(element));
+        };
+
         if (auto result = Build(rule.GetRule_grouping_element1())) {
-            elements.emplace_back(std::move(*result));
+            append(std::move(*result));
         } else {
             return std::unexpected(result.error());
         }
 
         for (const auto& block : rule.GetBlock2()) {
             if (auto result = Build(block.GetRule_grouping_element2())) {
-                elements.emplace_back(std::move(*result));
+                append(std::move(*result));
             } else {
                 return std::unexpected(result.error());
             }
@@ -1513,34 +1528,37 @@ private:
     }
 
     TNodeResult Build(const TRule_ordinary_grouping_set& rule) {
-        const auto& namedExpr = rule.GetRule_named_expr1();
-        if (namedExpr.HasBlock2()) {
-            return Unsupported("GROUP BY aliases");
-        }
-
-        TNodeResult result = Build(
-            namedExpr.GetRule_expr1(),
-            EColumnRefState::Allow,
-            ESmartParenthesis::GroupBy);
-
+        TColumnRefScope scope(Ctx_, EColumnRefState::Allow);
+        TNodeResult result = NamedExpr(rule.GetRule_named_expr1(), EExpr::GroupBy);
         if (!result) {
             return std::unexpected(result.error());
         }
 
         TNodePtr expr = std::move(*result);
 
-        const TString label = expr->GetLabel();
-        const bool isColumn = expr->GetColumnName();
-        const bool isGroupingSet = expr->ContentListPtr();
+        const auto validateKey = [&](const TNodePtr& key) {
+            if (Ctx_.YqlSelectAllowUnnamedGroupByExpr || key->GetLabel() || key->GetColumnName()) {
+                return true;
+            }
 
-        if (isGroupingSet) {
-            return TNonNull(std::move(expr));
-        }
-
-        if (!label && !isColumn && !Ctx_.YqlSelectAllowUnnamedGroupByExpr) {
-            Ctx_.Error()
+            Ctx_.Error(key->GetPos())
                 << "Unnamed expressions are not supported here. "
                 << "Please use '<expr> AS <name>' or PRAGMA YqlSelectAllowUnnamedGroupByExpr";
+            return false;
+        };
+
+        if (const auto* keys = expr->ContentListPtr()) {
+            if (expr->GetLabel()) {
+                TPosition pos = expr->GetLabelPos().GetOrElse(expr->GetPos());
+                Ctx_.Error(std::move(pos)) << "Unable to use aliases for list of named expressions";
+                return std::unexpected(ESQLError::Basic);
+            }
+            for (const auto& key : *keys) {
+                if (!validateKey(key)) {
+                    return std::unexpected(ESQLError::Basic);
+                }
+            }
+        } else if (!validateKey(expr)) {
             return std::unexpected(ESQLError::Basic);
         }
 

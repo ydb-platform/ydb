@@ -681,20 +681,19 @@ IGraphTransformer::TStatus PromoteYqlAggOptions(
     return IGraphTransformer::TStatus::Repeat;
 }
 
-TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
-    const TExprNode& groupExprs, const TExprNode& groupSets, TExprContext& ctx)
-{
-    TVector<TExprNode::TPtr> types(Reserve(groupExprs.ChildrenSize()));
+namespace {
 
+template <class TKeyAt>
+TVector<TExprNode::TPtr> MakeGroupRefTypes(ui32 size, TKeyAt keyAt, const TExprNode& groupSets, TExprContext& ctx) {
+    TVector<TExprNode::TPtr> types(Reserve(size));
     const TVector<ui32> notNulls = GroupingSetsSortedNotNullIndexes(groupSets);
     const auto isNullable = [&](ui32 index) -> bool {
         return !std::ranges::binary_search(notNulls, index);
     };
 
-    for (ui32 i = 0; i < groupExprs.ChildrenSize(); ++i) {
-        const auto& g = *groupExprs.Child(i);
-        const auto& lambda = g.Tail();
-        const TTypeAnnotationNode& typeAnn = *lambda.GetTypeAnn();
+    for (ui32 i = 0; i < size; ++i) {
+        const TExprNode& g = keyAt(i);
+        const TTypeAnnotationNode& typeAnn = *g.GetTypeAnn();
 
         TExprNode::TPtr type = ExpandType(g.Pos(), typeAnn, ctx);
 
@@ -712,6 +711,24 @@ TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
     }
 
     return types;
+}
+
+} // namespace
+
+TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
+    const TExprNode& groupExprs, const TExprNode& groupSets, TExprContext& ctx)
+{
+    return MakeGroupRefTypes(groupExprs.ChildrenSize(), [&](ui32 i) -> const TExprNode& {
+        return *groupExprs.Child(i)->Child(1);
+    }, groupSets, ctx);
+}
+
+TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
+    TArrayRef<const TExprNode*> keys, const TExprNode& groupSets, TExprContext& ctx)
+{
+    return MakeGroupRefTypes(keys.size(), [&](ui32 i) -> const TExprNode& {
+        return *keys[i];
+    }, groupSets, ctx);
 }
 
 IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(

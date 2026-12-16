@@ -4,6 +4,7 @@
 #include "type_ann_pg.h"
 #include "type_ann_yql.h"
 #include "type_ann_yql_flatten.h"
+#include "type_ann_yql_group_by.h"
 #include "type_ann_yql_projection.h"
 #include "type_ann_yql_without.h"
 
@@ -26,6 +27,7 @@ struct TGroupExpr {
     TExprNode::TPtr Row;
     ui64 Hash;
     TExprNode::TPtr TypeNode;
+    TStringBuf MemberName;
 };
 
 TMaybe<ui32> TInput::FindColumn(TStringBuf name, bool* isVirtual) const {
@@ -699,7 +701,9 @@ bool ScanColumns(
             }
 
             hasColumnRef = true;
+
             const auto match = ResolveSqlColumnRef(*reference, inputs, possibleAliases, scanColumnsOnly, projectionRefsResolved, allowProjection);
+
             const auto deferred = columnOrType && match.Status != ESqlColumnRefStatus::AmbiguousTable;
             if (const auto* column = FindUniqueUsingColumn(usedInUsing, reference->Tail().Content(), match);
                 reference->ChildrenSize() == 1 && column)
@@ -812,7 +816,8 @@ bool ScanColumnsForSublinks(
                 needRebuildTestExprs = true;
 
                 if (!ScanColumns(testRowLambda.TailPtr(), inputs, possibleAliases, /*hasStar=*/nullptr, hasColumnRef,
-                    refs, qualifiedRefs, ctx, scanColumnsOnly)) {
+                    refs, qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, {},
+                    /*projectionRefsResolved=*/false, /*allowProjection=*/true)) {
                     return false;
                 }
             }
@@ -945,29 +950,18 @@ TMaybe<bool> ScanExprForMatchedGroup(
                 continue;
             }
 
-            TStringBuf memberName;
-            if (IsPlainMemberOverArg(root, memberName)) {
-                // clang-format off
-                replaces[&root] = ctx.Builder(root.Pos())
-                    .Callable(isYql ? "YqlGroupRef" : "PgGroupRef")
-                        .Add(0, row)
-                        .Add(1, exprs[i].TypeNode)
-                        .Atom(2, ToString(i))
-                        .Atom(3, memberName)
-                    .Seal()
-                    .Build();
-                // clang-format on
-            } else {
-                // clang-format off
-                replaces[&root] = ctx.Builder(root.Pos())
-                    .Callable(isYql ? "YqlGroupRef" : "PgGroupRef")
-                        .Add(0, row)
-                        .Add(1, exprs[i].TypeNode)
-                        .Atom(2, ToString(i))
-                    .Seal()
-                    .Build();
-                // clang-format on
-            }
+            // clang-format off
+            replaces[&root] = ctx.Builder(root.Pos())
+                .Callable(isYql ? "YqlGroupRef" : "PgGroupRef")
+                    .Add(0, row)
+                    .Add(1, exprs[i].TypeNode)
+                    .Atom(2, ToString(i))
+                    .Do([&](TExprNodeBuilder& ref) -> TExprNodeBuilder& {
+                        return exprs[i].MemberName.IsInited() ? ref.Atom(3, exprs[i].MemberName) : ref;
+                    })
+                .Seal()
+                .Build();
+            // clang-format on
 
             nodeVisited[&root] = false;
             return false;
@@ -1003,20 +997,31 @@ TExprNode::TPtr ReplaceGroupByExpr(
     TVector<TExprNode::TPtr> types = InferSqlGroupRefTypes(groupExprs, groupSets, ctx, isYql);
     YQL_ENSURE(types.size() == groupExprs.ChildrenSize());
 
+    const bool isAnyGroupByAliasPresent = HasAnyGroupByAlias(groupExprs);
     TVector<TGroupExpr> exprs(Reserve(groupExprs.ChildrenSize()));
     for (ui32 index = 0; index < groupExprs.ChildrenSize(); ++index) {
-        const auto& lambda = groupExprs.Child(index)->Tail();
+        const auto& group = *groupExprs.Child(index);
+        // Named keys follow all unnamed keys and are resolved by name alone.
+        if (HasGroupByAlias(group)) {
+            break;
+        }
+        const auto& lambda = *group.Child(1);
 
         TNodeMap<ui64> visited;
         visited[&lambda.Head().Head()] = MakeArgumentHash(0, 0);
         RegisterArgumentHashes(lambda.Tail(), visited);
         ui64 hash = CalculateExprHash(lambda.Tail(), visited);
 
+        TStringBuf memberName;
+        if (!isAnyGroupByAliasPresent) {
+            IsPlainMemberOverArg(lambda.Tail(), memberName);
+        }
         exprs.push_back({
             .OriginalRoot = lambda.TailPtr(),
             .Row = lambda.Head().HeadPtr(),
             .Hash = hash,
             .TypeNode = std::move(types[index]),
+            .MemberName = memberName,
         });
     }
 
@@ -1491,6 +1496,10 @@ IGraphTransformer::TStatus RebuildLambdaColumns(
     };
 
     auto status = OptimizeExpr(resolvedRoot, newRoot, [&](const TExprNode::TPtr& node, TExprContext&) -> TExprNode::TPtr {
+        if (node->IsCallable("YqlGroupAliasRef")) {
+            return BindYqlGroupAliasRef(*node, argNode, ctx.Expr);
+        }
+
         if (node->IsCallable("YqlAgg") && node->ChildrenSize() > 2U && node->Child(2U)->IsCallable("Void")) {
             return ctx.Expr.ChangeChild(*node, 2U, TExprNode::TPtr(argNode));
         }
@@ -1901,18 +1910,18 @@ bool ValidateGroups(
             return false;
         }
 
-        YQL_ENSURE(group->Tail().IsLambda());
+        YQL_ENSURE(group->Child(1)->IsLambda());
         THashSet<TString> refs;
         THashMap<TString, THashSet<TString>> qualifiedRefs;
         if (group->Child(0)->IsCallable("Void")) {
             if (!scanColumnsOnly && projectionOrders && projectionAliases) {
-                auto newLambda = group->TailPtr();
+                auto newLambda = group->ChildPtr(1);
                 const bool caseSensitive = !inputs.empty() && inputs.front().CaseSensitive;
                 if (!ReplaceGroupByProjectionAlias(newLambda, inputs, possibleAliases, *projectionOrders, *projectionAliases, caseSensitive, ctx.Expr)) {
                     return false;
                 }
 
-                if (newLambda != group->TailPtr()) {
+                if (newLambda != group->ChildPtr(1)) {
                     newGroups.push_back(ctx.Expr.ChangeChild(*group, 1, std::move(newLambda)));
                     hasNewGroups = true;
                     continue;
@@ -1920,8 +1929,8 @@ bool ValidateGroups(
             }
 
             // no effective type yet, scan lambda body
-            if (!ScanColumns(group->Tail().TailPtr(), inputs, possibleAliases, /*hasStar=*/nullptr, hasColumnRef,
-                refs, &qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, usedInUsing)) {
+            if (!ScanColumns(group->Child(1)->TailPtr(), inputs, possibleAliases, /*hasStar=*/nullptr, hasColumnRef,
+                             refs, &qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, usedInUsing)) {
                 return false;
             }
 
@@ -1930,7 +1939,7 @@ bool ValidateGroups(
             }
 
             bool hasNestedAggregations = false;
-            ScanAggregations(group->Tail().TailPtr(), hasNestedAggregations, isUniversal);
+            ScanAggregations(group->Child(1)->TailPtr(), hasNestedAggregations, isUniversal);
             if (isUniversal) {
                 return true;
             }
@@ -1972,7 +1981,7 @@ bool ValidateGroups(
             auto argNode = ctx.Expr.NewArgument(group->Pos(), "row");
             auto arguments = ctx.Expr.NewArguments(group->Pos(), { argNode });
             TExprNode::TPtr newRoot;
-            auto status = RebuildLambdaColumns(group->Tail().TailPtr(), argNode, newRoot, inputs, /*expandedColumns=*/nullptr, ctx, usedInUsing);
+            auto status = RebuildLambdaColumns(group->Child(1)->TailPtr(), argNode, newRoot, inputs, /*expandedColumns=*/nullptr, ctx, usedInUsing);
             if (status == IGraphTransformer::TStatus::Error) {
                 return false;
             }
@@ -1988,12 +1997,12 @@ bool ValidateGroups(
         }
 
         if (groupExprs) {
-            auto ret = ReplaceGroupByExpr(group->TailPtr(), groupExprs->Tail(), groupSets->Tail(), ctx.Expr, isYql);
+            auto ret = ReplaceGroupByExpr(group->ChildPtr(1), groupExprs->Tail(), groupSets->Tail(), ctx.Expr, isYql);
             if (!ret) {
                 return false;
             }
 
-            if (ret != group->TailPtr()) {
+            if (ret != group->ChildPtr(1)) {
                 newGroups.push_back(ctx.Expr.ChangeChild(*group, 1, std::move(ret)));
                 hasNewGroups = true;
                 continue;
@@ -2022,7 +2031,8 @@ bool ScanColumnsAndSubLinks(
     TUsingColumns usedInUsing = {})
 {
     if (!ScanColumns(root, inputs, aliases, /*hasStar=*/nullptr, hasColumnRef,
-        refs, &qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, usedInUsing)) {
+        refs, &qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, usedInUsing,
+        /*projectionRefsResolved=*/false, /*allowProjection=*/true)) {
         return false;
     }
     return ScanColumnsForSublinks(rebuildSubLinks, rebuildTestExprs, sublinks,
@@ -2430,26 +2440,29 @@ ui32 RegisterGroupExpression(
     const TExprNode::TPtr& root,
     const TExprNode::TPtr& args,
     const TExprNode::TPtr& group,
+    const TExprNode* alias,
     THashMap<ui64, TVector<ui32>>& hashes,
     TExprNode::TListType& groupExprsItems,
     TExprContext& ctx)
 {
-    TNodeMap<ui64> visitedHashes;
-    visitedHashes[&args->Head()] = MakeArgumentHash(0, 0);
-    RegisterArgumentHashes(*root, visitedHashes);
-    auto hash = CalculateExprHash(*root, visitedHashes);
-    auto it = hashes.find(hash);
-    if (it != hashes.end()) {
-        for (auto i : it->second) {
+    const auto index = groupExprsItems.size();
+
+    if (!alias) {
+        TNodeMap<ui64> visitedHashes;
+        visitedHashes[&args->Head()] = MakeArgumentHash(0, 0);
+        RegisterArgumentHashes(*root, visitedHashes);
+        const auto hash = CalculateExprHash(*root, visitedHashes);
+        auto& candidates = hashes[hash];
+        for (auto i : candidates) {
             const auto& groupLambda = groupExprsItems[i]->Tail();
             if (ExprNodesEquals(*root, args->Head(), groupLambda.Tail(), groupLambda.Head().Head())) {
                 return i;
             }
         }
+
+        candidates.push_back(index);
     }
 
-    auto index = groupExprsItems.size();
-    hashes[hash].push_back(index);
     // clang-format off
     auto newLambda = ctx.Builder(group->Pos())
         .Lambda()
@@ -2462,28 +2475,88 @@ ui32 RegisterGroupExpression(
     // clang-format on
 
     newLambda->Head().Head().SetArgIndex(0);
-    auto newExpr = ctx.ChangeChild(*group, 1, std::move(newLambda));
-    groupExprsItems.push_back(newExpr);
+    // clang-format off
+    groupExprsItems.push_back(ctx.Builder(group->Pos())
+        .Callable(group->Content())
+            .Add(0, group->HeadPtr())
+            .Add(1, std::move(newLambda))
+            .Do([&](TExprNodeBuilder& key) -> TExprNodeBuilder& {
+                return alias ? key.Atom(2, alias->Pos(), alias->Content()) : key;
+            })
+        .Seal()
+        .Build());
+    // clang-format on
     return index;
 }
 
-bool BuildGroupingSets(const TExprNode& data, TExprNode::TPtr& groupSets, TExprNode::TPtr& groupExprs, TExprContext& ctx) {
+bool RegisterGroupingKeys(const TExprNode& data, TVector<TSqlGroupingKeys>& elements, TExprNode::TListType& groupExprsItems,
+                          THashMap<TString, ui32>& aliasIndices, TVector<const TExprNode*>& keyRoots, TExprContext& ctx) {
+    elements.resize(data.ChildrenSize());
+    bool isAnyGroupByAliasPresent = false;
+    for (ui32 i = 0; i < elements.size(); ++i) {
+        const auto& group = *data.Child(i);
+        if (!ReadSqlGroupingKeys(group, elements[i], ctx)) {
+            return false;
+        }
+
+        isAnyGroupByAliasPresent |= HasGroupByAlias(group);
+    }
+
+    THashMap<ui64, TVector<ui32>> hashes;
+    // Structural lookup takes the first equal expression. Register unnamed keys
+    // first, before expanding any sets, so that an input reference keeps its slot.
+    for (ui32 pass = 0; pass < (isAnyGroupByAliasPresent ? 2U : 1U); ++pass) {
+        const bool named = (pass == 1);
+
+        for (ui32 i = 0; i < elements.size(); ++i) {
+            const auto& group = data.ChildPtr(i);
+            const auto& args = group->Child(1)->HeadPtr();
+
+            for (auto& component : elements[i]) {
+                for (auto& key : component) {
+                    const bool hasName = (key.Alias && !key.Alias->Content().empty());
+                    if (hasName != named) {
+                        continue;
+                    }
+
+                    key.Index = RegisterGroupExpression(key.Expression, args, group, named ? key.Alias : nullptr, hashes, groupExprsItems, ctx);
+                    if (isAnyGroupByAliasPresent && key.Index == keyRoots.size()) {
+                        keyRoots.push_back(key.Expression.Get());
+                    }
+
+                    if (named) {
+                        aliasIndices.emplace(key.Alias->Content(), key.Index);
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+bool BuildGroupingSets(const TExprNode& data, TExprNode::TPtr& groupSets, TExprNode::TPtr& groupExprs,
+                       THashMap<TString, ui32>& aliasIndices, TVector<const TExprNode*>& keyRoots, TExprContext& ctx) {
     TExprNode::TListType groupSetsItems;
     TExprNode::TListType groupExprsItems;
-    THashMap<ui64, TVector<ui32>> hashes;
-    for (const auto& child : data.Children()) {
-        const auto& lambda = child->Tail();
+    TVector<TSqlGroupingKeys> elements;
+    if (!RegisterGroupingKeys(data, elements, groupExprsItems, aliasIndices, keyRoots, ctx)) {
+        return false;
+    }
+
+    for (ui32 groupIndex = 0; groupIndex < elements.size(); ++groupIndex) {
+        const auto& lambda = *data.Child(groupIndex)->Child(1);
+        const auto& components = elements[groupIndex];
         TExprNode::TPtr sets;
         if (lambda.Tail().IsCallable({"PgGroupingSet", "YqlGroupingSet"})) {
             const auto& gs = lambda.Tail();
             auto kind = gs.Head().Content();
             if (kind == "cube" || kind == "rollup") {
                 TVector<TExprNode::TListType> indices;
-                for (const auto& expr : gs.Tail().Children()) {
+                for (const auto& component : components) {
                     TExprNode::TListType group;
-                    for (const auto& key : expr->IsList() ? expr->ChildrenList() : TExprNode::TListType{expr}) {
-                        auto index = RegisterGroupExpression(key, lambda.HeadPtr(), child, hashes, groupExprsItems, ctx);
-                        group.push_back(ctx.NewAtom(key->Pos(), ToString(index)));
+                    for (const auto& key : component) {
+                        group.push_back(ctx.NewAtom(key.Expression->Pos(), ToString(key.Index)));
                     }
                     indices.push_back(std::move(group));
                 }
@@ -2518,19 +2591,13 @@ bool BuildGroupingSets(const TExprNode& data, TExprNode::TPtr& groupSets, TExprN
                 sets = ctx.NewList(data.Pos(), std::move(setsItems));
             } else {
                 YQL_ENSURE(kind == "sets" || kind == "sets_with_keys");
-                if (kind == "sets_with_keys") {
-                    // Declared keys may be absent from every set (Hive-compatible GROUPING SETS).
-                    for (const auto& expr : gs.Child(1)->Children()) {
-                        RegisterGroupExpression(expr, lambda.HeadPtr(), child, hashes, groupExprsItems, ctx);
-                    }
-                }
                 TExprNode::TListType setsItems;
-                for (ui32 setIndex = kind == "sets_with_keys" ? 2 : 1; setIndex < gs.ChildrenSize(); ++setIndex) {
-                    const auto& g = gs.Child(setIndex);
+                // Declared keys may be absent from every set (Hive-compatible GROUPING SETS).
+                for (ui32 setIndex = kind == "sets_with_keys" ? 1 : 0; setIndex < components.size(); ++setIndex) {
+                    const auto& g = components[setIndex];
                     TExprNode::TListType oneSetItems;
-                    for (const auto& expr : g->Children()) {
-                        auto index = RegisterGroupExpression(expr, lambda.HeadPtr(), child, hashes, groupExprsItems, ctx);
-                        oneSetItems.push_back(ctx.NewAtom(expr->Pos(), ToString(index)));
+                    for (const auto& key : g) {
+                        oneSetItems.push_back(ctx.NewAtom(key.Expression->Pos(), ToString(key.Index)));
                     }
 
                     setsItems.push_back(ctx.NewList(data.Pos(), std::move(oneSetItems)));
@@ -2539,7 +2606,7 @@ bool BuildGroupingSets(const TExprNode& data, TExprNode::TPtr& groupSets, TExprN
                 sets = ctx.NewList(data.Pos(), std::move(setsItems));
             }
         } else {
-            auto index = RegisterGroupExpression(lambda.TailPtr(), lambda.HeadPtr(), child, hashes, groupExprsItems, ctx);
+            auto index = components.front().front().Index;
             // clang-format off
             sets = ctx.Builder(data.Pos())
                 .List()
@@ -2705,6 +2772,16 @@ bool EnsureSqlSelectWarnings(TExprNode& option, TExprContext& ctx) {
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TStringBuf ResolveUnqualifiedColumnSource(const TExprNode& reference, const TInputs& inputs) {
+    const auto match = ResolveSqlColumnRef(reference, inputs, {}, /*scanColumnsOnly=*/false);
+    return match.Status == ESqlColumnRefStatus::Found ? TStringBuf(match.Input->Alias) : TStringBuf{};
+}
+
+bool MatchesCurrentInputColumn(const TExprNode& reference, const TInputs& inputs) {
+    const auto match = ResolveSqlColumnRef(reference, inputs, {}, /*scanColumnsOnly=*/true);
+    return match.Status == ESqlColumnRefStatus::Found && match.Input->Priority == TInput::Current;
+}
 
 bool ScanSqlLambdaColumns(
     const TExprNode::TPtr& lambda, TInputs& inputs, const THashSet<TString>& aliases,
@@ -3341,8 +3418,14 @@ IGraphTransformer::TStatus SqlReplaceUnknownWrapper(const TExprNode::TPtr& input
 
 IGraphTransformer::TStatus SqlWhereWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
     Y_UNUSED(output);
-    if (!EnsureArgsCount(*input, 2, ctx.Expr)) {
+    const bool hasAliases = (input->IsCallable("YqlGroup") && (input->ChildrenSize() == 3));
+    if (!hasAliases && !EnsureArgsCount(*input, 2, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (hasAliases && input->Tail().GetTypeAnn() && input->Tail().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Tail().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     bool hasType = false;
@@ -3368,6 +3451,13 @@ IGraphTransformer::TStatus SqlWhereWrapper(const TExprNode::TPtr& input, TExprNo
     if (isUniversal) {
         input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
         return IGraphTransformer::TStatus::Ok;
+    }
+
+    if (hasAliases) {
+        TSqlGroupingKeys keys;
+        if (!ReadSqlGroupingKeys(*input, keys, ctx.Expr)) {
+            return IGraphTransformer::TStatus::Error;
+        }
     }
 
     if (!hasType) {
@@ -3488,10 +3578,16 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
         return IGraphTransformer::TStatus::Error;
     }
 
+    THashSet<TStringBuf> groupAliases;
+
     if (isYql) {
         if (auto status = PromoteYqlAggOptions(input, output, ctx);
             status != IGraphTransformer::TStatus::Ok) {
             return status;
+        }
+
+        if (const auto status = CollectYqlGroupAliases(input, groupAliases, ctx.Expr)) {
+            return *status;
         }
     }
 
@@ -3541,6 +3637,20 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
         // pass 6 - distinct_all, distinct_on
         // pass 7 - sort
         for (ui32 pass = 0; pass < 8; ++pass) {
+            if (pass == 1 && !groupAliases.empty()) {
+                if (HasSetting(options, "group_by_expr_before_where")) {
+                    if (auto where = GetSetting(options, "where"); where && where->ChildrenSize() == 2 &&
+                        !ValidateWhereGroupAliases(where->TailPtr(), groupAliases, inputs, possibleAliases, ctx.Expr)) {
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                }
+                const TStringBuf sourceAlias = inputs.size() == 1 ? TStringBuf(inputs.front().Alias) : TStringBuf{};
+                if (auto resolved = ResolveYqlGroupAliases(options, groupAliases, sourceAlias, possibleAliases, ctx.Expr)) {
+                    output = ctx.Expr.ChangeChild(*input, 0, std::move(resolved));
+                    return IGraphTransformer::TStatus::Repeat;
+                }
+            }
+
             if (pass > 1 && !inputs.empty() && !hasJoinOps) {
                 ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()), "Missing join_ops"));
                 return IGraphTransformer::TStatus::Error;
@@ -3669,7 +3779,9 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                     }
 
                     result = option;
-                    if (pass == 2 && GetSetting(options, "projection_order")) {
+                    // Grouped projections must expand again after JOIN binding, even with cached projection order.
+                    const bool canReuseProjectionOrder = scanColumnsOnly || groupAliases.empty();
+                    if (pass == 2 && GetSetting(options, "projection_order") && canReuseProjectionOrder) {
                         continue;
                     }
 
@@ -3691,8 +3803,10 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         }
                     }
 
-                    if (isYql && pass == 5 && !scanColumnsOnly) {
-                        auto settings = RewriteYqlProjection(options, data, joinInputs, repeatedColumnsInUsing, ctx.Expr);
+                    const bool groupedProjection = pass == 2 && !canReuseProjectionOrder;
+                    if (groupedProjection || (isYql && pass == 5 && !scanColumnsOnly)) {
+                        auto settings = RewriteYqlProjection(options, data, groupedProjection ? inputs : joinInputs,
+                            repeatedColumnsInUsing, ctx.Expr, groupedProjection ? &GetSetting(options, "group_by")->Tail() : nullptr);
                         if (!settings.Defined()) {
                             return IGraphTransformer::TStatus::Error;
                         }
@@ -4374,7 +4488,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                     }
                 }
                 else if (optionName == "where" || optionName == "having") {
-                    if (optionName == "where" && pass != 3) {
+                    if (optionName == "where" && pass != (HasSetting(options, "group_by_expr_before_where") ? 4U : 3U)) {
                         continue;
                     }
 
@@ -4416,6 +4530,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         THashMap<TString, THashSet<TString>> qualifiedRefs;
                         bool needRebuildSubLinks;
                         bool needRebuildTestExprs;
+
                         if (!ScanColumnsAndSubLinks(newLambda->TailPtr(),
                             joinInputs, joinInputs, possibleAliases, sublinks,
                             hasColumnRef, refs, qualifiedRefs, needRebuildSubLinks, needRebuildTestExprs,
@@ -5169,13 +5284,19 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                     if (!scanColumnsOnly) {
                         TExprNode::TPtr groupSets;
                         TExprNode::TPtr groupExprs;
-                        if (!BuildGroupingSets(data, groupSets, groupExprs, ctx.Expr)) {
+                        THashMap<TString, ui32> aliasIndices;
+                        TVector<const TExprNode*> keyRoots;
+                        if (!BuildGroupingSets(data, groupSets, groupExprs, aliasIndices, keyRoots, ctx.Expr)) {
                             return IGraphTransformer::TStatus::Error;
                         }
 
                         auto newSettings = RemoveSetting(options, "group_by", ctx.Expr);
                         newSettings = AddSetting(*newSettings, {}, "group_sets", groupSets, ctx.Expr);
                         newSettings = AddSetting(*newSettings, {}, "group_exprs", groupExprs, ctx.Expr);
+                        if (!AnnotateYqlGroupAliasRefs(newSettings, *groupSets, aliasIndices, keyRoots, ctx.Expr)) {
+                            return IGraphTransformer::TStatus::Error;
+                        }
+
                         output = ctx.Expr.ChangeChild(*input, 0, std::move(newSettings));
                         return IGraphTransformer::TStatus::Repeat;
                     }
@@ -5203,7 +5324,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                             return IGraphTransformer::TStatus::Error;
                         }
 
-                        if (child->Tail().Tail().IsCallable(sqlGroupingSet)) {
+                        if (child->Child(1)->Tail().IsCallable(sqlGroupingSet)) {
                             ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(child->Pos()), "Grouping sets aren't expanded"));
                             return IGraphTransformer::TStatus::Error;
                         }
@@ -5601,7 +5722,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         return IGraphTransformer::TStatus::Error;
                     }
                 }
-                else if (isYql && optionName == "group_by_compact") {
+                else if (isYql && (optionName == "group_by_compact" || optionName == "group_by_expr_before_where")) {
                     if (!EnsureTupleSize(*option, 1, ctx.Expr)) {
                         return IGraphTransformer::TStatus::Error;
                     }

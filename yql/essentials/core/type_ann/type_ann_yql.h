@@ -32,6 +32,9 @@ IGraphTransformer::TStatus PromoteYqlAggOptions(
 TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
     const TExprNode& groupExprs, const TExprNode& groupSets, TExprContext& ctx);
 
+TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
+    TArrayRef<const TExprNode*> keys, const TExprNode& groupSets, TExprContext& ctx);
+
 IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(
     const TExprNode::TPtr& predicate,
     const TInputs& groupInputs,

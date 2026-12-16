@@ -1239,19 +1239,6 @@ Y_UNIT_TEST(GroupByDisableCompactPragma) {
     UNIT_ASSERT_VALUES_EQUAL(stat["group_by_compact"], 0);
 }
 
-Y_UNIT_TEST(GroupByExprAliasUnsupported) {
-    NSQLTranslation::TTranslationSettings settings;
-    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
-
-    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
-        PRAGMA YqlSelect = 'force';
-        SELECT a1 FROM plato.x GROUP BY a + 1 AS a1;
-    )sql", settings);
-    UNIT_ASSERT(!res.IsOk());
-
-    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "YqlSelect unsupported: GROUP BY aliases");
-}
-
 Y_UNIT_TEST(GroupByExprUnnamed) {
     NSQLTranslation::TTranslationSettings settings;
     settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
@@ -1273,6 +1260,7 @@ Y_UNIT_TEST(GroupByExprAllowUnnamed) {
         PRAGMA YqlSelect = 'force';
         PRAGMA YqlSelectAllowUnnamedGroupByExpr;
         SELECT a + 1 FROM plato.x GROUP BY a + 1;
+        SELECT c FROM plato.x GROUP BY (a AS c, b + 1);
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 }

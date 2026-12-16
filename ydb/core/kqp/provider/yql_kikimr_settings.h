@@ -73,6 +73,7 @@ public:
     NCommon::TConfSetting<bool, Static> EnableBlockHashJoinEqualNulls;
     NCommon::TConfSetting<bool, Static> EnableBlockHashJoinMark;
     NCommon::TConfSetting<bool, Static> UseScalarHashJoin;
+    NCommon::TConfSetting<bool, Static> UseScalarHashJoinFallback;
     NCommon::TConfSetting<bool, Static> UseScalarHashJoinForMap;
     NCommon::TConfSetting<bool, Static> EnableLookupJoinPointPrefixes;
     NCommon::TConfSetting<bool, Static> EnableOrderPreservingLookupJoin;
@@ -283,6 +284,7 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
     bool GetEnableBlockHashJoinEqualNulls() const;
     bool GetEnableBlockHashJoinMark() const;
     bool GetUseScalarHashJoin() const;
+    bool GetUseScalarHashJoinFallback() const;
     bool GetUseScalarHashJoinForMap() const;
     bool GetEnableLookupJoinPointPrefixes() const;
     bool GetEnableNewRBOPhysicalStagePeephole() const;

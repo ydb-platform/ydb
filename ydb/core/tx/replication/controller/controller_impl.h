@@ -465,7 +465,10 @@ private:
     bool LagExpiryScheduled = false;
     THashSet<TWorkerId> StoppingWorkers;
     THashSet<std::pair<ui64, ui64>> TargetsWithStoppedIndexedTable;
+<<<<<<< HEAD
     THashSet<std::pair<ui64, ui64>> TargetsWithDeferredSchemaReport;
+=======
+>>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
     static constexpr TDuration WorkerLagTimeout = TDuration::Seconds(60);
     THashSet<std::pair<ui64, ui64>> CompleteWorkerSets;
     TMap<std::pair<ui64, ui64>, TSchemaBarrier> SchemaBarriers;

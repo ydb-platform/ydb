@@ -239,7 +239,10 @@ void TController::Reset() {
     LagExpiryScheduled = false;
     StoppingWorkers.clear();
     TargetsWithStoppedIndexedTable.clear();
+<<<<<<< HEAD
     TargetsWithDeferredSchemaReport.clear();
+=======
+>>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();

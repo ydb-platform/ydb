@@ -84,6 +84,7 @@ class TController::TTxAlterReplication: public TTxBase {
     bool ResetFailedSchemaBarriers = false;
     bool ChecksumsAborted = false;
     TVector<std::pair<ui64, ui64>> AlterersToStop;
+    TVector<std::pair<ui64, ui64>> FailedTargets;
     THashSet<TWorkerId> BarrierWorkersToRestart;
 <<<<<<< HEAD
     bool RecheckCommits = false;
@@ -248,6 +249,7 @@ class TController::TTxAlterReplication: public TTxBase {
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(*error);
             Self->SetReplicationError(*Replication, *target);
+            FailedTargets.emplace_back(rid, target->GetId());
             db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
@@ -491,6 +493,10 @@ public:
 
         for (const auto& key : AlterersToStop) {
             Self->StopSchemaChangeDstAlter(key, ctx);
+        }
+
+        for (const auto& key : FailedTargets) {
+            Self->StopIndexedTableWorkers(key);
         }
 
         if (Result) {

@@ -698,12 +698,21 @@ typename TEvent::TPtr GrabEdgeEventWithin(TTestEnv& env, TDuration timeout) {
     for (;;) {
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvents<TEvent, TEvents::TEvWakeup>(handle);
+<<<<<<< HEAD
         if (handle->Recipient == deadline) {
             return nullptr;
         }
         if (handle->GetTypeRewrite() == TEvent::EventType) {
             return IEventHandle::Downcast<TEvent>(std::move(handle));
         }
+=======
+        if (handle->GetTypeRewrite() == TEvent::EventType) {
+            return IEventHandle::Downcast<TEvent>(std::move(handle));
+        }
+        if (handle->Recipient == deadline) {
+            return nullptr;
+        }
+>>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
     }
 }
 
@@ -5519,7 +5528,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(base && index);
         const auto failed = IndexFails ? *index : *base;
         const auto other = IndexFails ? *base : *index;
+<<<<<<< HEAD
         const auto failedSibling = RegisterSecondWorker(env, info.ControllerId, failed);
+=======
+        const auto failedSibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, failed);
+>>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
 
         // when
         env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(failed,
@@ -5593,7 +5606,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             }
         }
         UNIT_ASSERT(index);
+<<<<<<< HEAD
         const auto sibling = RegisterSecondWorker(env, info.ControllerId, *index);
+=======
+        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, *index);
+>>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
         env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(*index,
             NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
             NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
@@ -5642,7 +5659,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         TEnv env(flags);
         const auto info = StartReplication(env, 1, "root@builtin", false, true);
         const auto [base, index] = GrabStartedBaseAndIndexWorkers(env);
+<<<<<<< HEAD
         const auto sibling = RegisterSecondWorker(env, info.ControllerId, base);
+=======
+        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+>>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, MakeSchemaChange()));
 
         // when

@@ -681,6 +681,10 @@ TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
 }
 
+bool TReplication::HasIndexTableTargets() const {
+    return !Impl->IndexTargetsByTable.empty();
+}
+
 TVector<TReplication::ITarget*> TReplication::GetIndexTargets(const TString& tableSrcPath) const {
     return Impl->GetIndexTargets(tableSrcPath);
 }

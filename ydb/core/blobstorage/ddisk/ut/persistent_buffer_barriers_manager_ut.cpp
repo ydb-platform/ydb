@@ -179,6 +179,39 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         }
     }
 
+    Y_UNIT_TEST(RestoreReusesTrailingSlotInPreviousBarrierHeader) {
+        constexpr ui32 headerLimit = 2;
+        constexpr ui32 slotsPerHeader = TPersistentBufferBarriers::MaxBarriersPerHeader;
+        constexpr ui64 newTabletId = headerLimit * slotsPerHeader + 1;
+        auto mgr = MakeManager();
+        auto alloc = MakeAllocator();
+
+        TPersistentBufferBarriers first{};
+        first.Header.Flags = TPersistentBufferHeader::IS_BARRIER;
+        first.Header.RecordLsn = 1;
+        auto last = first;
+        last.Header.RecordIdx = 1;
+        for (ui32 slot = 0; slot < slotsPerHeader; ++slot) {
+            first.Barriers[slot] = {slot + 1, 0, 0, 0};
+            last.Barriers[slot] = {slotsPerHeader + slot + 1, 0, 0, 0};
+        }
+        first.Barriers[slotsPerHeader - 1] = {};
+        UNIT_ASSERT(mgr.AddBarrier(&first.Header, 0, 1));
+        UNIT_ASSERT(mgr.AddBarrier(&last.Header, 0, 2));
+
+        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
+        mgr.RestoreBarriers(buffers, alloc);
+
+        UNIT_ASSERT(mgr.CanMoveBarrier(newTabletId, headerLimit));
+        const auto [oldChunk, oldSector, updated] = mgr.MoveBarrier(newTabletId, 0, 0, MakeSector(0, 3));
+        UNIT_ASSERT_VALUES_EQUAL(oldChunk, 0);
+        UNIT_ASSERT_VALUES_EQUAL(oldSector, 1);
+        UNIT_ASSERT_VALUES_EQUAL(updated.Header.Header.RecordIdx, 0);
+        UNIT_ASSERT_VALUES_EQUAL(updated.Header.Barriers[slotsPerHeader - 1].TabletId, newTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers.size(), headerLimit);
+        UNIT_ASSERT(!mgr.CanMoveBarrier(newTabletId + 1, headerLimit));
+    }
+
     Y_UNIT_TEST(CompactDoesNotSetFlagWhenFitsRaw) {
         auto mgr = MakeManager();
 

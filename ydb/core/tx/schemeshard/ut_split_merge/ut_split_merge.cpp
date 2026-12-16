@@ -425,6 +425,26 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
 
         env.TestWaitTabletDeletion(runtime, xrange(TTestTxConfig::FakeHiveTablets, TTestTxConfig::FakeHiveTablets+1000));
 
+        // The bounded merge-group width turns consolidation into a cascade: the
+        // dst of each wave must report stats before the next merge fires, and
+        // its bootstrap-time report raced with the in-flight ops. Release its
+        // periodic reports (the 5s wakeups) until the table converges to one
+        // partition.
+        while (true) {
+            TVector<THolder<IEventHandle>> suppressed;
+            auto prevObserver = SetSuppressObserver(runtime, suppressed, TEvDataShard::TEvPeriodicTableStats::EventType);
+
+            WaitForSuppressed(runtime, suppressed, 1, prevObserver);
+            for (auto& msg : suppressed) {
+                runtime.Send(msg.Release());
+            }
+
+            const auto result = DescribePath(runtime, "/MyRoot/Table", true);
+            if (result.GetPathDescription().TablePartitionsSize() == 1) {
+                break;
+            }
+        }
+
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
                            {NLs::PartitionCount(1)});
     }

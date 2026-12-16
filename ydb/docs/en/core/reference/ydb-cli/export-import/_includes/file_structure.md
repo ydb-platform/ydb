@@ -109,7 +109,7 @@ Table checksums help detect differences between the data exported to S3 or the f
 
 Server-side export calculates one checksum per base row table as it scans the data. The checksum includes the row count and a combined hash of the same column values as [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md), including `NULL` values. It is independent of row order and partitioning. A checksum calculation error fails the export.
 
-The hash excludes columns whose names start with `_yql_` or a recognized `__ydb_` system prefix. The backup includes their values.
+The hash excludes columns whose names start with `_yql_` or `__ydb_`. The backup includes their values.
 
 When export calculates a checksum for a table, {{ ydb-short-name }} sets `"table_checksum_enabled": true` in that table's `metadata.json` and writes the checksum to `table_checksum.json`. An unencrypted CSV export of `series` with checksums enabled includes these files in the table directory.
 
@@ -127,13 +127,11 @@ For encrypted exports, the files are named `metadata.json.enc` and `table_checks
 {"version":1,"algorithm":"CityHash64","count":"123","hash":"35AA8C37C0CAF564"}
 ```
 
-Import validates a table checksum when `enable_backup_table_checksum` is enabled on the destination cluster, `skip_checksum_validation` is `false`, and the table's `metadata.json` contains `"table_checksum_enabled": true`. Import reads the checksum file, calculates the checksum as it writes the rows, and compares the two values when the table restore finishes. A mismatch or a missing, invalid, or unsupported advertised checksum fails the import. Restored tables and their data remain in the database, including the table with the checksum mismatch. To retry the import, use an unused destination path.
+Import validates a table checksum when [`enable_backup_table_checksum`](../../../configuration/feature_flags.md#functional-flags) is enabled on the destination cluster, `skip_checksum_validation` is `false`, and the table's `metadata.json` contains `"table_checksum_enabled": true`. Import reads the checksum file, calculates the checksum as it writes the rows, and compares the two values when the table restore finishes. A mismatch or a missing, invalid, or unsupported advertised checksum fails the import. Restored tables and their data remain in the database, including the table with the checksum mismatch. To retry the import, use an unused destination path.
 
 After the first table checksum error, {{ ydb-short-name }} stops starting restores for the remaining tables and requests cancellation of table restores still in progress. The operation also reports checksum mismatches found in other table restores that completed by the time cancellation began. Use [`ydb operation get`](../../operation-get.md) to see the issues.
 
 Use `--skip-checksum-validation` in the CLI or `skip_checksum_validation` in the API to skip validation of table checksums and file checksums for individual objects. When the root `metadata.json` advertises checksums, an import that uses a shared object mapping still validates that file and the metadata and mapping files in `SchemaMapping`. The option is off by default.
-
-See the [configuration reference](../../../configuration/feature_flags.md#functional-flags) to enable table checksums for export and import. An import can succeed without comparing a table's checksum if table checksum validation is disabled on the destination cluster or the table's backup metadata does not declare a checksum.
 
 If the backup includes `table_checksum.json`, you can verify the restored data manually with [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md) using the algorithm recorded in that file. This SQL command requires the separate `enable_checksum_table` flag. For the result to reflect the restored data, the table must remain unchanged from the end of import until the query finishes.
 

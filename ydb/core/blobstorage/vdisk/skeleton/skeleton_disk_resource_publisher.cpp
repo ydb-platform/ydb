@@ -23,6 +23,7 @@ public:
         , Interval(interval)
         , PublishResourceValues(publishResourceValues)
         , Window(interval * 3)
+        , NextReport(TMonotonic::Zero())
     {}
 
     void Bootstrap() {

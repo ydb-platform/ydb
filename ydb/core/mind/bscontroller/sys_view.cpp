@@ -694,6 +694,11 @@ void TBlobStorageController::UpdateSystemViews() {
                 pb.SetExpectedVDiskCount(0);
                 pb.SetReportingVDiskCount(0);
             }
+            if (!pb.GetReportingVDiskCount()) {
+                pb.ClearDiskResourceAvailable();
+                pb.ClearDiskResourceConsumed();
+                pb.ClearBurstDurationRatio();
+            }
             if (const auto poolState = DatabaseSpace.GetPoolState(poolId)) {
                 if (poolState->BestColor) {
                     pb.SetBestSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(*poolState->BestColor));

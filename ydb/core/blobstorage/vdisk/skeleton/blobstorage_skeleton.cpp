@@ -141,6 +141,8 @@ namespace NKikimr {
             // Local recovery creates the cost tracker on another actor.
             if (LocalDbInitialized && VCtx->CostTracker) {
                 if (const std::optional<TVDiskResourceValues> values = VCtx->CostTracker->GetPublishedDiskResourceValues()) {
+                    // This constructor adds the single entry for this VDisk's status and metrics.
+                    Y_ABORT_UNLESS(report->Record.VDisksMetricsSize() == 1);
                     auto* metrics = report->Record.MutableVDisksMetrics(0);
                     metrics->SetDiskResourceAvailable(values->DiskResourceAvailable);
                     metrics->SetDiskResourceConsumed(values->DiskResourceConsumed);

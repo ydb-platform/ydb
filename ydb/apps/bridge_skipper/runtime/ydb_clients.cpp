@@ -403,24 +403,44 @@ void TTokenSource::Reload() {
     if (!File) {
         return;
     }
-    TMaybe<TString> token;
-    try {
-        token = Loader(File);
-    } catch (const yexception&) {
-        return;
-    }
-    {
-        std::lock_guard lock(Mutex);
-        if (Current->Value == *token) {
+
+    // Allow a fresh open while another reader is stuck on a replaced file.
+    // If a concurrent refresh wins, re-read once before replacing its token.
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        ui64 generation;
+        {
+            std::lock_guard lock(Mutex);
+            generation = ReloadGeneration;
+        }
+
+        TMaybe<TString> token;
+        try {
+            token = Loader(File);
+        } catch (const yexception&) {
             return;
         }
-        // A request retains its first version, including versions installed
-        // before the SDK actually asks for its credential. With no such owner,
-        // the previous version is destroyed instead of becoming global history.
-        Current->Next = std::make_shared<TTokenVersion>(*token);
-        Current = Current->Next;
+        if (!token) {
+            return;
+        }
+
+        {
+            std::lock_guard lock(Mutex);
+            if (generation != ReloadGeneration) {
+                continue;
+            }
+            // A successful read of the unchanged token also supersedes
+            // overlapping snapshots, including after rotation back to it.
+            ++ReloadGeneration;
+            if (Current->Value == *token) {
+                return;
+            }
+            // In-flight requests retain the versions the SDK might have read.
+            Current->Next = std::make_shared<TTokenVersion>(*token);
+            Current = Current->Next;
+        }
+        Cerr << "{\"event\":\"token_reloaded\",\"level\":\"info\",\"category\":\"credentials\"}\n";
+        return;
     }
-    Cerr << "{\"event\":\"token_reloaded\",\"level\":\"info\",\"category\":\"credentials\"}\n";
 }
 
 std::string TTokenSource::GetAuthInfo() const {

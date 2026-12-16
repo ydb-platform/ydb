@@ -1,4 +1,5 @@
 #include "distconf.h"
+#include "distconf_quorum.h"
 #include "node_warden_impl.h"
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
@@ -202,6 +203,9 @@ namespace NKikimr::NStorage {
             }
             const ui64 prevGeneration = StorageConfig ? StorageConfig->GetGeneration() : 0;
             StorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
+            if (IsSelfStatic && UsesConfigBallot(config) && config.GetGeneration() >= VotingLayout.GetGeneration()) {
+                VotingLayout = GetConfigVoters(config);
+            }
             OnPileLeaseConfigApplied(prevGeneration);
 
             if (IsSelfStatic) {

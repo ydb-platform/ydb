@@ -287,6 +287,18 @@ Y_UNIT_TEST_SUITE(AdminMutation) {
         UNIT_ASSERT(MayResend(late - TDuration::Seconds(300), EMutationOutcome::Ambiguous, late, backoff, 60));
     }
 
+    Y_UNIT_TEST(AmbiguousRetryWaitsForLongClientDeadline) {
+        const auto sentAt = TMonotonic::Seconds(100);
+        const auto timeout = TDuration::Seconds(602);
+        for (ui64 resends : {0, 1, 60}) {
+            UNIT_ASSERT(!MayResend(sentAt, EMutationOutcome::Ambiguous, sentAt + TDuration::Minutes(5),
+                timeout, resends));
+            UNIT_ASSERT(!MayResend(sentAt, EMutationOutcome::Ambiguous, sentAt + timeout - TDuration::MicroSeconds(1),
+                timeout, resends));
+            UNIT_ASSERT(MayResend(sentAt, EMutationOutcome::Ambiguous, sentAt + timeout, timeout, resends));
+        }
+    }
+
     Y_UNIT_TEST(NewerViewsAndTerminalOutcomesResolveTheRecord) {
         const TPersistentState state{"cluster", 7, TPendingMutation{7, Failover()}};
         UNIT_ASSERT(!ResolvedBy(*state.PendingMutation, View(7)));

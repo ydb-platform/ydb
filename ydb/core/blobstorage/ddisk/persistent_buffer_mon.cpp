@@ -369,7 +369,8 @@ function renderTablets(panel, data) {
         ['tabletId', 'generation', 'directBlockGroupIndex', 'barrier', 'fastErasesCount', 'lsnsCount', 'space',
             'firstLsn', 'firstLsnUptime', 'lastLsn', 'lastLsnUptime'].forEach(function(key, column) {
             var cell = row.cells[column] || row.insertCell();
-            var value = tablet[key] ?? '';
+            var value = tablet[key];
+            if (value == null) value = '';
             if (cell.textContent !== value) {
                 cell.textContent = value;
                 cell.title = value;

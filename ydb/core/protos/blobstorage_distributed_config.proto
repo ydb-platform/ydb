@@ -41,13 +41,6 @@ message TStorageConfig { // contents of storage metadata
     NKikimrBridge.TClusterStateDetails ClusterStateDetails = 17; // history of unsynced state changes
     NKikimrBridge.TBridgeRollbackRecord BridgeRollback = 18; // set when the bridged cluster has been rolled back
     TDataCenterStates DataCenterStates = 19;
-    // When enabled, only non-excluded data centers vote in the distconf quorum.
-    // Single-DC recovery requires this flag in the committed two-DC configuration.
-    bool DataCenterQuorumEnabled = 20;
-    // Set on the embedded PrevConfig only for an explicitly authorized two-DC to single-DC transition.
-    bool SingleDataCenterFailover = 21;
-    // A DC quorum change starts fresh SchemeBoard replicas. Zero selects the original replica group.
-    uint32 SchemeBoardReplicaGroup = 22;
 }
 
 message TConfigBallot {

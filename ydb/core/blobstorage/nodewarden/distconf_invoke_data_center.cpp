@@ -54,14 +54,8 @@ namespace NKikimr::NStorage {
             }
             Y_ENSURE(!active.empty(), "Cannot exclude the last data center");
 
-            change.SingleSurvivor = base.GetDataCenterQuorumEnabled() && before == 2 && active.size() == 1;
-            const bool quorumEnabled = active.size() < 3 && (base.GetDataCenterQuorumEnabled() || command.GetFailed());
-            change.Next.SetDataCenterQuorumEnabled(quorumEnabled);
+            change.SingleSurvivor = before == 2 && active.size() == 1;
             change.Changed = ApplyStaticDataCenterStates(&change.Next, *previous, states);
-            change.Changed |= quorumEnabled != base.GetDataCenterQuorumEnabled();
-            const ui64 replicaGroup = ExpectedSchemeBoardReplicaGroup(base, change.Next);
-            Y_ENSURE(replicaGroup <= Max<ui32>(), "SchemeBoard replica group number exhausted");
-            change.Next.SetSchemeBoardReplicaGroup(static_cast<ui32>(replicaGroup));
             return change;
         }
     }
@@ -180,9 +174,9 @@ namespace NKikimr::NStorage {
                     throw TExNoQuorum() << "Cannot complete an unrelated proposal on the surviving quorum";
                 }
                 // A restart may leave the original failover on disk before its commit is published.
-                // Recreate the command at that generation, including its compact parent and transition marker.
+                // Recreate the command at that generation, including its compact parent.
                 change.Next.SetGeneration(pending.GetGeneration());
-                if (auto error = Self->PrepareProposition(change.Next, *base, /*mindPrev=*/false)) {
+                if (auto error = Self->PrepareProposition(change.Next, *base)) {
                     throw TExError() << *error;
                 }
                 if (change.Next.GetFingerprint() != pending.GetFingerprint()) {
@@ -207,7 +201,7 @@ namespace NKikimr::NStorage {
             if (!change.Changed) {
                 return StartDataCenterReconciliation(recovered);
             }
-            if ((!base->GetDataCenterQuorumEnabled() && change.Next.GetDataCenterQuorumEnabled()) || !command.GetFailed()) {
+            if (!emergency) {
                 CheckDataCenterCapabilities(*collected, command, change.Next, change.ActiveDataCenters);
             }
             if (!command.GetFailed() && recovered.HasDataCenterStates()) {

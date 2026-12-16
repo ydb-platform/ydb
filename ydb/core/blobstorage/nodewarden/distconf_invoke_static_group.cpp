@@ -93,7 +93,9 @@ namespace NKikimr::NStorage {
             dataCenters.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
         }
         auto *serviceSet = config->MutableBlobStorageConfig()->MutableServiceSet();
-        const bool dcQuorum = config->GetDataCenterQuorumEnabled();
+        const bool dcQuorum = std::ranges::any_of(nextStates, [](const auto& item) {
+            return item.second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
+        });
         Y_ENSURE(!dcQuorum || serviceSet->GroupsSize(), "DC failover requires static mirror-3-dc groups");
         THashMap<TGroupId, ui32> generations;
         for (auto& group : *serviceSet->MutableGroups()) {

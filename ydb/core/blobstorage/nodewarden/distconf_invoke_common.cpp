@@ -500,8 +500,7 @@ namespace NKikimr::NStorage {
         }
         std::expected<TDataCenterStates, TString> before = ParseDataCenterStates(current.GetDataCenterStates());
         std::expected<TDataCenterStates, TString> after = ParseDataCenterStates(proposed.GetDataCenterStates());
-        if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled()
-                || current.HasDataCenterStates() != proposed.HasDataCenterStates()
+        if (current.HasDataCenterStates() != proposed.HasDataCenterStates()
                 || !before || !after || *before != *after) {
             throw TExError() << "Use ChangeDataCenterState to change DC availability";
         }

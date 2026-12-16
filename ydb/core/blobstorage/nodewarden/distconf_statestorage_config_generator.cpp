@@ -55,7 +55,7 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
-        if (!config.GetDataCenterQuorumEnabled()) {
+        if (!HasExcludedDataCenters(config)) {
             return {};
         }
         THashMap<ui32, TString> dcByNode;

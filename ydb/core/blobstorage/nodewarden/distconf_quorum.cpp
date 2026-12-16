@@ -15,8 +15,24 @@ namespace NKikimr::NStorage {
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+    bool HasExcludedDataCenters(const NKikimrBlobStorage::TStorageConfig& config) {
+        return std::ranges::any_of(config.GetDataCenterStates().GetDataCenter(), [](const auto& dc) {
+            return dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
+        });
+    }
+
+    std::set<TString> GetExcludedDataCenters(const NKikimrBlobStorage::TStorageConfig& config) {
+        std::set<TString> excluded;
+        for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
+            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED) {
+                excluded.insert(dc.GetName());
+            }
+        }
+        return excluded;
+    }
+
     static bool UsesDataCenterQuorum(const NKikimrBlobStorage::TStorageConfig& config) {
-        return config.GetDataCenterQuorumEnabled() && config.GetGeneration() && !config.HasClusterState();
+        return config.GetGeneration() && !config.HasClusterState() && HasExcludedDataCenters(config);
     }
 
     static std::optional<bool> HasBootstrapNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config,
@@ -161,14 +177,7 @@ namespace NKikimr::NStorage {
         const auto registry = config.HasClusterState()
             ? GetPileRegistry(config, nwConfig.BridgeConfig.get())
             : std::nullopt;
-        THashSet<TString> excluded;
-        if (UsesDataCenterQuorum(config)) {
-            for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
-                if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED) {
-                    excluded.insert(dc.GetName());
-                }
-            }
-        }
+        const auto excluded = UsesDataCenterQuorum(config) ? GetExcludedDataCenters(config) : std::set<TString>{};
 
         THashMap<std::tuple<size_t, TString>, size_t> cellIndexes; // (pile index, datacenter) -> cell index
         EnumerateConfigDrives(config, 0, [&](const NKikimrBlobStorage::TNodeIdentifier& node, const auto& drive) {

@@ -22,11 +22,13 @@ namespace NKikimr::NStorage {
     }
 
     static bool RequiresDataCenterQuorumSupport(const NKikimrBlobStorage::TStorageConfig& config) {
-        return config.GetDataCenterQuorumEnabled() || config.GetPrevConfig().GetDataCenterQuorumEnabled();
+        return HasExcludedDataCenters(config) || HasExcludedDataCenters(config.GetPrevConfig());
     }
 
-    static bool RequiresPreviousDataCenterQuorum(const NKikimrBlobStorage::TStorageConfig& config) {
-        return RequiresDataCenterQuorumSupport(config) && !config.GetPrevConfig().GetSingleDataCenterFailover();
+    static bool IsTransitionToSingleDataCenter(const NKikimrBlobStorage::TStorageConfig& config) {
+        const auto before = GetExcludedDataCenters(config.GetPrevConfig());
+        const auto after = GetExcludedDataCenters(config);
+        return before.size() == 1 && after.size() == 2 && after.contains(*before.begin());
     }
 
     void TDistributedConfigKeeper::UpdateQuorums() {
@@ -610,7 +612,7 @@ namespace NKikimr::NStorage {
         // A committed copy or a commit-pending certificate already passed that proposal quorum.
         auto hasProposalQuorum = [&](const auto& config, std::span<TSuccessfulDisk> disks) {
             const NKikimrBlobStorage::TStorageConfig *parent = nullptr;
-            if (RequiresPreviousDataCenterQuorum(config)) {
+            if (RequiresDataCenterQuorumSupport(config)) {
                 const TStorageConfigMeta parentMeta(config.GetPrevConfig());
                 if (const auto it = persistentConfigs.find(parentMeta); it != persistentConfigs.end()) {
                     parent = &it->second.Config;
@@ -618,6 +620,12 @@ namespace NKikimr::NStorage {
                     parent = StorageConfig.get();
                 } else {
                     return false;
+                }
+                if (GetExcludedDataCenters(*parent) != GetExcludedDataCenters(config.GetPrevConfig())) {
+                    return false;
+                }
+                if (IsTransitionToSingleDataCenter(config)) {
+                    parent = nullptr;
                 }
             }
             return HasConfigQuorum(config, disks, TBridgePileId(), *Cfg, parent);
@@ -1258,7 +1266,7 @@ namespace NKikimr::NStorage {
         if (task.Request.HasProposeStorageConfig()) {
             const auto& request = task.Request.GetProposeStorageConfig();
             const auto& proposed = request.GetConfig();
-            if (!request.GetSupportsDataCenterQuorum() && (StorageConfig->GetDataCenterQuorumEnabled()
+            if (!request.GetSupportsDataCenterQuorum() && (HasExcludedDataCenters(*StorageConfig)
                     || RequiresDataCenterQuorumSupport(proposed))) {
                 // A legacy root would count disks in excluded DCs using its old quorum rules.
                 auto *status = task.Response.MutableProposeStorageConfig()->AddStatus();
@@ -1761,14 +1769,11 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig& parent, bool mindPrev) {
+            const NKikimrBlobStorage::TStorageConfig& parent) {
         if (auto error = TransformConfigBeforeCommit(&config, parent)) {
             return error;
         }
         SetStorageConfigParent(config, parent);
-        if (!mindPrev && parent.GetDataCenterQuorumEnabled() && config.GetDataCenterQuorumEnabled()) {
-            config.MutablePrevConfig()->SetSingleDataCenterFailover(true);
-        }
         UpdateFingerprint(&config);
         return std::nullopt;
     }
@@ -1795,12 +1800,13 @@ namespace NKikimr::NStorage {
             if (!CheckFingerprint(*configToPropose)) {
                 return "Recovery proposition fingerprint is incorrect";
             }
-            if (propositionBase && RequiresPreviousDataCenterQuorum(*configToPropose)) {
-                if (TStorageConfigMeta(*propositionBase) != TStorageConfigMeta(configToPropose->GetPrevConfig())) {
+            if (RequiresDataCenterQuorumSupport(*configToPropose)) {
+                const auto& parent = configToPropose->GetPrevConfig();
+                if (!propositionBase || TStorageConfigMeta(*propositionBase) != TStorageConfigMeta(parent)
+                        || GetExcludedDataCenters(*propositionBase) != GetExcludedDataCenters(parent)) {
                     return "Cannot recover the previous data center quorum of this proposal";
                 }
-                // A possible proposal still needs both quorums. Both recovery entry points reach here.
-                mindPrev = true;
+                mindPrev = !IsTransitionToSingleDataCenter(*configToPropose);
             }
         } else {
             if (propositionBase->GetGeneration() == configToPropose->GetGeneration()) {
@@ -1816,7 +1822,7 @@ namespace NKikimr::NStorage {
                 configToPropose->SetGeneration(Max(configToPropose->GetGeneration(), observedGeneration + 1));
             }
 
-            if (auto error = PrepareProposition(*configToPropose, *propositionBase, mindPrev)) {
+            if (auto error = PrepareProposition(*configToPropose, *propositionBase)) {
                 return error;
             }
         }

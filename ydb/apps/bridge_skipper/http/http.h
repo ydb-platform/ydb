@@ -14,11 +14,14 @@ struct THttpResponse {
 // Main opens admission only after bind and the private controller-ready handshake.
 class TCommandAdmission {
 public:
+    explicit TCommandAdmission(std::shared_ptr<const std::atomic<bool>> shutdownRequested = {});
+
     void Open(NActors::TActorId controller);
     void Close();
     std::optional<NActors::TActorId> Read() const;
 
 private:
+    const std::shared_ptr<const std::atomic<bool>> ShutdownRequested;
     mutable std::mutex Mutex;
     std::optional<NActors::TActorId> Controller;
 };

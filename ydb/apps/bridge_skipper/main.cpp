@@ -19,6 +19,7 @@
 
 #include <util/stream/output.h>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <thread>
@@ -27,10 +28,12 @@ namespace NBridgeSkipper {
 
 namespace {
 
-volatile std::sig_atomic_t StopRequested = 0;
+// The handler may run on any thread. Only lock-free atomic operations are signal-safe.
+static_assert(std::atomic<bool>::is_always_lock_free);
+constinit std::atomic<bool> StopRequested{false};
 
 void OnSignal(int) {
-    StopRequested = 1;
+    StopRequested.store(true);
 }
 
 NActors::NLog::EPriority LogPriority(const TString& level) {
@@ -70,8 +73,9 @@ int Run(
 {
     using namespace NActors;
     auto snapshots = std::make_shared<TSnapshotStore>();
-    auto shutdownRequested = std::make_shared<std::atomic<bool>>(false);
-    auto admission = std::make_shared<TCommandAdmission>();
+    // The flag has process lifetime; the actor and HTTP admission observe the signal directly.
+    const std::shared_ptr<std::atomic<bool>> shutdownRequested(std::shared_ptr<void>{}, &StopRequested);
+    auto admission = std::make_shared<TCommandAdmission>(shutdownRequested);
     const auto bootId = CreateGuidAsString();
     auto diagnostics = std::make_shared<TDiagnosticStore>(bootId, config.Logging.Level);
     auto tokens = std::make_shared<TTokenSource>(config.Auth.TokenFile, credentials.Token);
@@ -125,8 +129,8 @@ int Run(
     const char* failureCategory = "startup";
     // Returns false when the actor did not acknowledge the stop.
     const auto shutdown = [&] {
-        admission->Close();
         shutdownRequested->store(true);
+        admission->Close();
         // Main may wait; no actor handler waits on a future. The actor stops
         // starting calls before the driver drains its callbacks. Processed drain
         // outcomes may be persisted; restart reconciles any remaining pending record.
@@ -169,6 +173,9 @@ int Run(
         listen->Address = listenEndpoint.Host.StartsWith('[')
             ? TString(TStringBuf(listenEndpoint.Host).substr(1, listenEndpoint.Host.size() - 2)) : listenEndpoint.Host;
         system->Ask<NHttp::TEvHttpProxy::TEvConfirmListen>(proxy, std::move(listen), TDuration::Seconds(10)).GetValueSync();
+        if (StopRequested.load()) {
+            return shutdown() ? 0 : 1;
+        }
         failureCategory = "startup";
         TSkipperOptions options;
         options.Config = config;
@@ -180,6 +187,9 @@ int Run(
         options.Diagnostics = diagnostics;
         skipper = system->Register(CreateSkipperActor(std::move(options)), TMailboxType::HTSwap, 1);
         system->Ask<TEvSkipper::TEvReadyAck>(skipper, MakeHolder<TEvSkipper::TEvReady>(), TDuration::Seconds(10)).GetValueSync();
+        if (StopRequested.load()) {
+            return shutdown() ? 0 : 1;
+        }
         admission->Open(skipper);
         size_t endpointCount = 0;
         for (const auto& [pile, endpoints] : config.Endpoints) {
@@ -195,7 +205,7 @@ int Run(
                 {"event", "plaintext_token"});
         }
         failureCategory = "runtime";
-        while (!StopRequested) {
+        while (!StopRequested.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         return shutdown() ? 0 : 1;

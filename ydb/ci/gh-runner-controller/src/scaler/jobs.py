@@ -26,7 +26,7 @@ def get_jobs_summary(ch: Clickhouse):
     FROM
     (
         SELECT
-            arraySort(groupArray(status))[-1] AS last_status,
+            argMax(status, updated_at) AS last_status,
             labels,
             id,
             run_id,

@@ -130,6 +130,14 @@ bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& mark
     return !IsIn(listed, consumer) && publicName != marked && IsIn(listed, publicName);
 }
 
+TVector<TString> NotReplicatedPaths(const TVector<TNotReplicated>& entries) {
+    TVector<TString> paths(Reserve(entries.size()));
+    for (const auto& entry : entries) {
+        paths.push_back(entry.Path);
+    }
+    return paths;
+}
+
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicated>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;

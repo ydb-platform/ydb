@@ -64,7 +64,9 @@ ui64 ReadSchemaObjectId(TSchemaSyncEnv& env, ui64 rid) {
 
 void WaitForNotReplicatedIndex(TSchemaSyncEnv& env) {
     env.WaitFor([&] {
-        return JoinSeq(",", env.Describe().GetSchemaSync().GetNotReplicated()) == "/Root/src/table/by_async";
+        const auto record = env.Describe();
+        return record.GetSchemaSync().NotReplicatedDetailsSize() == 1
+            && record.GetSchemaSync().GetNotReplicatedDetails(0).GetPath() == "/Root/src/table/by_async";
     }, "the index in not_replicated");
 }
 

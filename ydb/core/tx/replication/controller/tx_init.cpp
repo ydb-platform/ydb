@@ -282,7 +282,7 @@ class TController::TTxInit: public TTxBase {
             for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
                 auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
                 if (target && target->GetKind() == TReplication::ETargetKind::Table) {
-                    target->SetNotReplicatedIndexes(object.NotReplicatedIndexes);
+                    target->SetNotReplicatedIndexes(NotReplicatedPaths(object.NotReplicatedIndexes));
                 }
             }
         }

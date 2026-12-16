@@ -99,6 +99,7 @@ bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked
 // Listed only by its public name, not marked: a federated source after the marker was cleared, or an unrelated consumer.
 bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer);
 
+TVector<TString> NotReplicatedPaths(const TVector<TNotReplicated>& entries);
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicated>>& indexes); // nullopt: unknown, keep
 bool SetNotReplicated(TSchemaSyncState& state, TVector<TNotReplicated> walked); // sorted; false: unchanged
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

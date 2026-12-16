@@ -1281,7 +1281,7 @@ public:
         if (replication && it->second.Schema.HasIndexes()) {
             auto* base = replication->FindTarget(key.second);
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {
-                Self->SaveNotReplicatedIndexes(db, key.first, *base, Event->Get()->NotReplicatedIndexes, ctx);
+                Self->SaveNotReplicatedIndexes(db, key.first, *base, NotReplicatedPaths(Event->Get()->NotReplicatedIndexes), ctx);
                 for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
                     if (index.GetType() != "GlobalSync") {
                         continue;

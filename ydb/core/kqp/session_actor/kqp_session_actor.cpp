@@ -39,7 +39,6 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 
 #include <ydb/core/util/ulid.h>
-#include <util/generic/guid.h>
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
@@ -947,10 +946,6 @@ public:
             return;
         }
 
-        SendCompileRequest(std::move(query), txCtx);
-    }
-
-    void SendCompileRequest(TMaybe<TKqpQueryId> query, TKqpTransactionContext* txCtx) {
         // TODO: in some cases we could reply right here (e.g. there is uid and query is missing), but
         // for extra sanity we make extra hop to the compile service, which might handle the issue better
 

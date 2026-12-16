@@ -806,8 +806,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]", " WHERE t1.v = 11ul");
         checkJoin(poolC, poolD, EHit::Miss, "[[33u;44u]]", " WHERE t1.v = 33ul");
 
-        // A missing optional parameter is materialized as NULL on a cold compile and on both kinds of hits:
-        // the stored plan keeps the parameter descriptions.
+        // A missing optional parameter is materialized as NULL on a cold compile and on both kinds of hits.
         auto optionalParam = [&](const char* table) -> TString {
             TText text;
             const TString ref = text.Ref(table);
@@ -818,8 +817,8 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(optionalParam(poolC), EHit::GenericPlan, "[]");
         checkQuery(optionalParam(poolC), EHit::Exact, "[]");
         {
-            // A Full statistics request collects diagnostics and compiles on its own; served from the exact
-            // cache after a bind outside the compiler, it still gets the plans of the transactions.
+            // A Full statistics request collects diagnostics and skips the generic plan; served from the
+            // exact cache after a generic plan hit, it still gets the plans of the transactions.
             checkQuery(optionalParam(poolD), EHit::GenericPlan, "[]");
             const auto full = session.ExecuteQuery(optionalParam(poolD), tx,
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
@@ -1039,7 +1038,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         };
         select("tmp_1", 0);
         select("tmp_2", 1);
-        // The second bound plan evicted the first UID from the two-entry LRU.
+        // The query compiled for tmp_2 evicted the first UID from the two-entry LRU.
         select("tmp_1", 1);
 
         // A physical path in the text is an ordinary query, whatever the table is used for elsewhere.

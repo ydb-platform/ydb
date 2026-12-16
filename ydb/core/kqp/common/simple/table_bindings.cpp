@@ -17,8 +17,8 @@ bool IsNameChar(char c) {
     return IsAsciiAlnum(c) || c == '_';
 }
 
-// The logical name must occupy whole path components: a prefix match inside a longer component
-// (`__ydb_bind/0x`) or a name glued to the previous component (`a__ydb_bind/0`) does not count.
+// In free text a logical name starts after a character that cannot belong to a name: `a__ydb_bind/0`
+// does not count. A longer name (`__ydb_bind/01`) fails the lookup of its whole spelling.
 bool AtComponentStart(TStringBuf text, size_t pos) {
     return pos == 0 || text[pos - 1] == '/' || !IsNameChar(text[pos - 1]);
 }

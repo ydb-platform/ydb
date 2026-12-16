@@ -297,7 +297,7 @@ private:
     TTypeAnnotationContext& Types;
 };
 
-// Copies the metadata of a pool table and of its index tables under the slot name. The loaded
+// Copies the metadata of a bound table and of its index tables under the logical name. The loaded
 // objects stay as they are; the copies get the real names back in TKikimrTablesData::BindFdwSlots.
 TIntrusivePtr<TKikimrTableMetadata> RenameFdwSlotTable(const TKikimrTableMetadata& loaded, const TString& slotPath) {
     auto table = MakeIntrusive<TKikimrTableMetadata>(loaded);
@@ -530,7 +530,7 @@ public:
                 } else {
                     tablePath = it.first.second;
                 }
-                // A pool table is loaded by its real path and compiled under its slot name.
+                // A bound table is loaded by its real path and compiled under its logical name.
                 if (const auto realPath = SessionCtx->Tables().ResolveFdwSlotPath(tablePath); realPath != tablePath) {
                     res.Metadata = RenameFdwSlotTable(*res.Metadata, tablePath);
                     SessionCtx->Tables().RecordFdwSlot(tablePath, realPath);
@@ -654,7 +654,7 @@ protected:
                     "Table bindings are disabled"));
                 return false;
             }
-            // The session actor reads the first line only; a second declaration would bind other tables.
+            // One declaration per request: a second one would silently replace the first.
             if (const auto& bindings = SessionCtx->Config().TableBindings.Get()) {
                 if (!SessionCtx->Tables().SetBindings(std::make_shared<const NKikimr::NKqp::TTableBindings>(*bindings), ctx.GetPosition(pos))) {
                     ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,

@@ -1,5 +1,4 @@
 #include "kqp_compile_service.h"
-
 #include <ydb/core/kqp/common/warmup/warmup.h>
 
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
@@ -45,8 +44,6 @@ inline TString GetQueryTextForLog(const TString& queryText) {
     return EscapeC(NKikimr::ProtectQueryForLoggingIfSensitive(queryText));
 }
 
-} // namespace
-
 // Picks the optimizer for one compilation. NewRBORolloutRatio applies only when EnableNewRBO is set.
 bool ShouldUseNewRBO(const NKikimrConfig::TTableServiceConfig& config, const TKqpQueryId& queryId) {
     // ANALYZE scans use UDAF factories unsupported by new RBO.
@@ -64,6 +61,8 @@ bool ShouldUseNewRBO(const NKikimrConfig::TTableServiceConfig& config, const TKq
     }
     return RandomNumber<double>() < ratio;
 }
+
+} // namespace
 
 using namespace NKikimrConfig;
 using namespace NThreading;
@@ -359,34 +358,33 @@ private:
     }
 
     void StartCompilationWithSettings(IKqpHost::TPrepareSettings& prepareSettings) {
-        const TKqpQueryRef& queryRef = QueryRef;
         NCpuTime::TCpuTimer timer(CompileCpuTime);
 
         switch (QueryId.Settings().QueryType) {
             case NKikimrKqp::QUERY_TYPE_SQL_DML:
-                AsyncCompileResult = KqpHost->PrepareDataQuery(queryRef, prepareSettings);
+                AsyncCompileResult = KqpHost->PrepareDataQuery(QueryRef, prepareSettings);
                 break;
 
             case NKikimrKqp::QUERY_TYPE_AST_DML:
-                AsyncCompileResult = KqpHost->PrepareDataQueryAst(queryRef, prepareSettings);
+                AsyncCompileResult = KqpHost->PrepareDataQueryAst(QueryRef, prepareSettings);
                 break;
 
             case NKikimrKqp::QUERY_TYPE_SQL_SCAN:
             case NKikimrKqp::QUERY_TYPE_AST_SCAN:
-                AsyncCompileResult = KqpHost->PrepareScanQuery(queryRef, QueryId.IsSql(), prepareSettings);
+                AsyncCompileResult = KqpHost->PrepareScanQuery(QueryRef, QueryId.IsSql(), prepareSettings);
                 break;
 
             case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY:
                 prepareSettings.ConcurrentResults = false;
-                AsyncCompileResult = KqpHost->PrepareGenericQuery(queryRef, prepareSettings, SplitExpr.get());
+                AsyncCompileResult = KqpHost->PrepareGenericQuery(QueryRef, prepareSettings, SplitExpr.get());
                 break;
 
             case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY:
-                AsyncCompileResult = KqpHost->PrepareGenericQuery(queryRef, prepareSettings, SplitExpr.get());
+                AsyncCompileResult = KqpHost->PrepareGenericQuery(QueryRef, prepareSettings, SplitExpr.get());
                 break;
 
             case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT:
-                AsyncCompileResult = KqpHost->PrepareGenericScript(queryRef, prepareSettings, SplitExpr.get());
+                AsyncCompileResult = KqpHost->PrepareGenericScript(QueryRef, prepareSettings, SplitExpr.get());
                 break;
 
             default:
@@ -541,8 +539,6 @@ private:
         ReplayMessage = std::move(message);
     }
 
-    // A plan bound outside the compiler is served to EXPLAIN from the query cache, so it carries the
-    // explain plan of this compilation with the bound tables under their logical names.
     void Reply(std::optional<TString> preCboSnapshot = std::nullopt) {
         Y_ENSURE(KqpCompileResult);
         YDB_LOG_DEBUG("Send response",
@@ -622,7 +618,7 @@ private:
         auto preparedQueryHolder = std::make_shared<TPreparedQueryHolder>(
             preparingQuery.release(), AppData()->FunctionRegistry, !success);
         preparedQueryHolder->SetUseKqpTasksGraphV2(Config->GetUseKqpTasksGraphV2());
-        preparedQueryHolder->MutableLlvmSettings().Fill(*Config, queryType);
+        preparedQueryHolder->MutableLlvmSettings().Fill(Config, queryType);
         KqpCompileResult->PreparedQuery = preparedQueryHolder;
         KqpCompileResult->AllowCache = CanCacheQuery(KqpCompileResult->PreparedQuery->GetPhysicalQuery()) && allowCache;
     }

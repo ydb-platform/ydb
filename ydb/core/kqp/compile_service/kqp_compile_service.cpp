@@ -61,7 +61,6 @@ struct TKqpCompileSettings {
     bool IsWarmupCompilation = false;
 };
 
-// Shared by the compile actor doing the lookup and the service publishing its result.
 struct TKqpCompileRequest {
     TKqpCompileRequest(const TActorId& sender, const TString& uid, TKqpQueryId query, const TKqpCompileSettings& compileSettings,
         const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TString& clientAddress, TKqpDbCountersPtr dbCounters, const TGUCSettings::TPtr& gUCSettings,

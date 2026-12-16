@@ -18,8 +18,8 @@ namespace NKikimr::NKqp {
 //
 // The JSON is an object with the format version (1) and the map `tables`; other top level fields are
 // an error, so that a typo does not pass silently. A logical name is `__ydb_bind/` followed by letters,
-// digits and underscores. A physical path is absolute: the request is resolved before compilation,
-// where TablePathPrefix is not known yet.
+// digits and underscores. A physical path is absolute: it replaces the whole path the translator built
+// for the logical name, TablePathPrefix included.
 class TTableBindings {
 public:
     static constexpr TStringBuf Prefix = "__ydb_bind/";

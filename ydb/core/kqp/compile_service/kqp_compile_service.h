@@ -207,7 +207,7 @@ private:
         std::shared_ptr<const TFdwGenericPlan> GenericPlan = {};
     };
 
-    // Bound queries and generic graphs share capacity, TTL and eviction order.
+    // Compiled queries and generic plans share capacity, TTL and eviction order.
     using TList = TLRUList<std::variant<TString, TFdwGenericPlanKey>, TCacheEntry>;
     using TItem = TList::TItem;
 
@@ -272,9 +272,6 @@ bool HasTempTablesNameClashes(
     TKqpCompileResult::TConstPtr compileResult,
     TKqpTempTablesState::TConstPtr tempTablesState,
     bool withSessionId = false);
-
-// Whether a query of this shape compiles with the new RBO; the compile actor and the session actor agree.
-bool ShouldUseNewRBO(const NKikimrConfig::TTableServiceConfig& config, const TKqpQueryId& queryId);
 
 IActor* CreateKqpCompileService(
     TKqpQueryCachePtr queryCache,

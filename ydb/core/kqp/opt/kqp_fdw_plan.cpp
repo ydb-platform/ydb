@@ -104,9 +104,8 @@ bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable,
     return true;
 }
 
-// Describes a bound table with its indexes. Called by the compiler for its slots and by the session
-// actor for a plan found by text, so both must see the same bytes for the same table shape.
-bool DescribeBoundTableImpl(const TKikimrTableMetadata& root, bool compareStatistics, const TTypeAnnotationContext* types,
+// Describes a bound table with its indexes: the schema part of the generic plan key for its slot.
+bool DescribeBoundTable(const TKikimrTableMetadata& root, bool compareStatistics, const TTypeAnnotationContext* types,
         TStringOutput& out, TVector<TFdwTableSize>& sizes, const std::function<bool(const TKikimrTableMetadata&, const TString&)>& onTable) {
     if (root.IsIndexImplTable || root.ImplTables.size() != root.Indexes.size()) {
         return false;
@@ -136,9 +135,6 @@ bool DescribeBoundTableImpl(const TKikimrTableMetadata& root, bool compareStatis
     return true;
 }
 
-} // namespace
-
-namespace {
 
 // Bound tables first, in the order of their logical names, then the fixed ones by path.
 bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& session, const TString& cluster,
@@ -184,7 +180,7 @@ bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& sessio
             return physicalIds.insert(meta.PathId.ToString()).second
                 && tables.ByPath.emplace(meta.Name, TSlotTables::TPhysicalTable{&meta, slot, indexName, real, false, meta.Name}).second;
         };
-        if (!DescribeBoundTableImpl(*it->second.Metadata, compareStatistics, &types, boundOut, sizes, record)) {
+        if (!DescribeBoundTable(*it->second.Metadata, compareStatistics, &types, boundOut, sizes, record)) {
             return false;
         }
         // The compiler registers the index tables under their own names as well.
@@ -232,7 +228,7 @@ bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& sessio
     return tables.ByPath.size() == loaded.size();
 }
 
-// Only FDW tables get slots. Keep every other KqpTable bound to its original path, ID and version.
+// Only bound tables get slots. Keep every other KqpTable bound to its original path, ID and version.
 TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TSlotTables& tables, TExprContext& ctx) {
     TNodeOnNodeOwnedMap replace;
     bool valid = true;

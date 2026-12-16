@@ -607,11 +607,13 @@ TString TBlocksDirtyMap::CheckInvariantsDebugOnly() const
             const TInflightInfo& record = item.Value;
 
             for (THostIndex host: record.GetInflightFlushes()) {
-                const TInflightFlushTransportMap* transports =
-                    host < InflightFlushTransports.size()
-                        ? InflightFlushTransports[host].get()
-                        : nullptr;
-                if (!transports || !transports->GetValue(item.Key)) {
+                // The check reports a host outside the registry like any
+                // other missing Sync; it does not abort.
+                const bool pending =
+                    host < InflightFlushTransports.size() &&
+                    InflightFlushTransports[host] &&
+                    InflightFlushTransports[host]->GetValue(item.Key);
+                if (!pending) {
                     error << "the record " << item.Key.Print()
                           << " requests a flush to " << PrintHostIndex(host)
                           << ", but has no pending Sync to it";
@@ -1266,6 +1268,7 @@ void TBlocksDirtyMap::ResizeHosts(size_t newHostCount)
 {
     Y_ABORT_UNLESS(newHostCount <= MaxHostCount);
     Y_ABORT_UNLESS(DDiskStates.size() == PBufferCounters.size());
+    Y_ABORT_UNLESS(DDiskStates.size() == InflightFlushTransports.size());
 
     if (newHostCount <= PBufferCounters.size()) {
         return;
@@ -1391,9 +1394,11 @@ bool TBlocksDirtyMap::HasInflightFlush(
     THostIndex host,
     TBlockRange16 range) const
 {
-    return host < InflightFlushTransports.size() &&
-           InflightFlushTransports[host] &&
-           InflightFlushTransports[host]->HasOverlaps(range);
+    // A host outside the registry is a bug of the caller. Treating it as a
+    // host with no pending Sync would let a Sync or a range sync through.
+    Y_ABORT_UNLESS(host < InflightFlushTransports.size());
+    const auto& transports = InflightFlushTransports[host];
+    return transports && transports->HasOverlaps(range);
 }
 
 void TBlocksDirtyMap::StartUnblockedRangeSyncs(THostIndex host)

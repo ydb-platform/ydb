@@ -29,23 +29,6 @@ namespace {
 
 constexpr size_t MaxOutputFieldBytes = 1024 * 1024; // 1 MiB per heavy text field
 constexpr TStringBuf TruncatedSuffix = "...[truncated]";
-constexpr TStringBuf FailedToFindUdfPrefix = "Failed to find UDF function: ";
-
-TString ExtractMissingUdfModule(const TString& message) {
-    const size_t pos = message.find(FailedToFindUdfPrefix);
-    if (pos == TString::npos) {
-        return {};
-    }
-    TStringBuf rest = TStringBuf(message).SubString(
-        pos + FailedToFindUdfPrefix.size(),
-        message.size() - (pos + FailedToFindUdfPrefix.size()));
-    const size_t dot = rest.find('.');
-    if (dot == TStringBuf::npos || dot == 0) {
-        return {};
-    }
-    return TString(rest.SubString(0, dot));
-}
-
 TString TruncateOutputField(TString value, TStringBuf fieldName, TStringBuf queryId) {
     if (value.size() <= MaxOutputFieldBytes) {
         return value;
@@ -140,17 +123,6 @@ public:
             default:
                 return "unspecified";
         }
-    }
-
-    TString ResolveFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status,
-        const TString& message) const {
-        if (UdfLoadFailed && status == TQueryReplayEvents::CompileError) {
-            const TString module = ExtractMissingUdfModule(message);
-            if (!module.empty() && !FunctionRegistry->IsLoadedUdfModule(module)) {
-                return "udf_load_failed";
-            }
-        }
-        return GetFailReason(status);
     }
 
     TQueryReplayMapper() = default;
@@ -264,7 +236,7 @@ public:
 
             auto status = response.Get()->Status;
 
-            TString failReason = ResolveFailReason(status, response.Get()->Message);
+            TString failReason = GetFailReason(status);
 
             if (failReason == "unspecified" || status == TQueryReplayEvents::MissingTableMetadata) {
                 continue;
@@ -385,7 +357,7 @@ int main(int argc, const char** argv) {
         }
 
         auto status = result.Get()->Status;
-        TString failReason = fakeMapper.ResolveFailReason(status, result.Get()->Message);
+        TString failReason = TQueryReplayMapper::GetFailReason(status);
         Cerr << failReason << Endl;
         Cerr << result.Get()->Message << Endl;
         if (fakeMapper.HasUdfLoadFailed()) {

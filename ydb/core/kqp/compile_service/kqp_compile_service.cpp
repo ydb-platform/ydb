@@ -28,6 +28,7 @@
 #include <library/cpp/cache/cache.h>
 
 #include <util/string/escape.h>
+#include <util/string/subst.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
 
@@ -990,6 +991,10 @@ private:
                 }
 
                 if (ev->Get()->ReplayMessage && !QueryReplayBackend->IsNull()) {
+                    if (compileResult->Uid != compileRequest.Uid) {
+                        // Republished under a new UID (WithNewUid): replay the handle the client gets.
+                        SubstGlobal(*ev->Get()->ReplayMessage, compileRequest.Uid, compileResult->Uid);
+                    }
                     QueryReplayBackend->Collect(*ev->Get()->ReplayMessage);
                     if (published || rule.AttachReplayWithoutPublication) {
                         QueryCache->AttachReplayMessage(compileResult->Uid, *ev->Get()->ReplayMessage);
@@ -1178,9 +1183,14 @@ private:
 
 private:
     static std::shared_ptr<TKqpCompileResult> WithNewUid(const TKqpCompileResult& result, TKqpQueryId query) {
-        auto copy = TKqpCompileResult::Make(CreateGuidAsString(), result.Status, result.Issues, result.MaxReadType,
+        const TString uid = CreateGuidAsString();
+        auto userView = result.ReplayMessageUserView;
+        if (userView) {
+            SubstGlobal(*userView, result.Uid, uid);  // the diagnostics name the published handle
+        }
+        auto copy = TKqpCompileResult::Make(uid, result.Status, result.Issues, result.MaxReadType,
             result.CompilationDuration, std::move(query), result.CompileMeta, result.NeedToSplit, result.CommandTagName,
-            result.ReplayMessageUserView);
+            userView);
         copy->AllowCache = result.AllowCache;
         copy->UsedNewRbo = result.UsedNewRbo;
         copy->PreparedQuery = result.PreparedQuery;

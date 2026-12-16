@@ -289,8 +289,12 @@ private:
             const THashSet<TString>& indeterminate, ui64 roundId, const TActorContext& ctx)
     {
         THashSet<ui64> linked;
+        state.Identified.clear();
         for (const auto& [_, object] : state.Objects) {
             linked.insert(object.TargetId);
+            if (object.TargetId && object.SrcIdentity) {
+                state.Identified.insert(object.TargetId);
+            }
         }
         state.Unadoptable.clear();
         for (auto* target : Replication->GetTargets()) {
@@ -342,6 +346,7 @@ private:
             return true;
         }
         if (!seen.Targets || (row.Kind == TReplication::ETargetKind::Table && !seen.DstIndexes)) {
+            row.Issue = seen.Issue; // e.g. a source index build
             AdoptionDeferred.insert(target->GetId());
             return true; // not described: wait for a round that does
         }

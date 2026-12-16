@@ -358,9 +358,8 @@ bool TTargetWithStream::AwaitsCatalog(TReplication& replication) const {
     if (!IsSchemaSync(replication.GetConfig())) {
         return false;
     }
-    auto& state = replication.GetSchemaSync();
-    const auto* object = state.FindByTargetId(GetId());
-    return object ? !object->SrcIdentity : !state.Unadoptable.contains(GetId());
+    const auto& state = replication.GetSchemaSync();
+    return !state.Identified.contains(GetId()) && !state.Unadoptable.contains(GetId());
 }
 
 void TTargetWithStream::Shutdown(const TActorContext& ctx) {

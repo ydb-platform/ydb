@@ -3,6 +3,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/testlib/helpers.h>
@@ -593,6 +594,53 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         }, "the stale target detached");
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
+    }
+
+    // Adoption deferred by a source index build: Describe names the index.
+    // Paused, so the legacy worker does not fail on the sync index add in ROW mode; the initial walk still runs.
+    Y_UNIT_TEST(LegacyAdoptionShowsBuildingIndex) {
+        using namespace NResourceBroker;
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        const auto legacy = TargetIds(env.Describe());
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+
+        // A task holding the whole build queue keeps the source index build from filling.
+        auto& source = env.Source.GetRuntime();
+        const auto edge = source.AllocateEdgeActor();
+        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvConfigRequest("queue_build_index")));
+        const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(edge)->Get()->QueueConfig;
+        UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
+        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvSubmitTask(
+            "hold", {{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
+        const auto hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(edge)->Get()->TaskId;
+        NYdb::NTable::TTableClient client(env.Source.GetDriver());
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        auto build = session.ExecuteSchemeQuery("ALTER TABLE `/Root/src/t1` ADD INDEX by_value GLOBAL SYNC ON (value);");
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().TableIndexesSize() == 1;
+        }, "source index under build");
+
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || desc.GetSchemaSync().GetInitialRoundDone();
+        }, "initial walk");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        const TString issue = desc.GetSchemaSync().GetObjects(0).GetIssue();
+        UNIT_ASSERT_STRING_CONTAINS_C(issue, "by_value", desc.ShortDebugString());
+        UNIT_ASSERT(!build.HasValue());
+
+        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvFinishTask(hold)));
+        const auto built = build.GetValueSync();
+        UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
     }
 
     // A running table worker fails on the feed of a re-created source before the catalog has classified its target.

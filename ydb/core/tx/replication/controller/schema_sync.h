@@ -62,6 +62,7 @@ struct TSchemaSyncState {
     TVector<TString> NotReplicated; // last round only, not persisted
     ui64 NotReplicatedCount = 0; // size of NotReplicated at the last walk, persisted
     THashSet<ui64> Unadoptable; // unlinked targets the last walk did not defer: not persisted, so a boot waits for a walk
+    THashSet<ui64> Identified; // linked targets with a known source identity: rebuilt by each walk and at boot
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);

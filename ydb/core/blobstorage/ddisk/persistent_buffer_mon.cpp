@@ -594,6 +594,9 @@ reschedule();
                         str << "<br> Disk operations inflight: " << b->DiskOperationsInflight;
 
                         if (!b->OpStats.empty()) {
+                            const auto formatLatency = [](const NDDisk::TEvPersistentBufferInfo::TLatency& latency) {
+                                return Sprintf("%s%.3f", latency.IsLowerBound ? "&gt; " : "", latency.Milliseconds);
+                            };
                             str << "<h3>Operation latency &amp; IOPS (last 15 sec)</h3>";
                             TABLE_CLASS ("table") {
                                 TABLEHEAD() {
@@ -615,9 +618,9 @@ reschedule();
                                             TABLED() {str << op.Name;}
                                             TABLED() {str << op.RequestsInFlight;}
                                             TABLED() {str << iops;}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyP50Ms);}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyP99Ms);}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyMaxMs);}
+                                            TABLED() {str << formatLatency(op.LatencyP50);}
+                                            TABLED() {str << formatLatency(op.LatencyP99);}
+                                            TABLED() {str << formatLatency(op.LatencyMax);}
                                         }
                                     }
                                 }

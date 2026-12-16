@@ -135,8 +135,11 @@ Y_UNIT_TEST_SUITE(KqpOlapSysView) {
         helper.SendDataViaActorSystem("/Root/olapStore/newTable", extendedBatch.ValueOrDie());
         const auto after = checkTierNames();
         UNIT_ASSERT_GT(after.size(), before.size());
+        const auto newTablePathId = kikimr.GetTestClient().Describe(
+            kikimr.GetTestServer().GetRuntime(), "/Root/olapStore/newTable").GetPathId();
         hasIndex = false;
         bool hasExtraColumn = false;
+        bool hasWrittenUid = false;
         for (const auto& row : after) {
             if (GetUtf8(row.at("EntityType")) == "IDX" && GetUint32(row.at("InternalEntityId")) == oldIndexId) {
                 hasIndex = true;
@@ -144,6 +147,10 @@ Y_UNIT_TEST_SUITE(KqpOlapSysView) {
             }
             if (GetUtf8(row.at("EntityType")) == "COL" && GetUtf8(row.at("EntityName")) == "extra") {
                 hasExtraColumn = true;
+            }
+            if (GetUint64(row.at("PathId")) == newTablePathId && GetUtf8(row.at("EntityName")) == "uid") {
+                UNIT_ASSERT_VALUES_EQUAL(GetUtf8(row.at("TierName")), NOlap::NBlobOperations::TGlobal::DefaultStorageId);
+                hasWrittenUid = true;
             }
         }
         UNIT_ASSERT(hasIndex);

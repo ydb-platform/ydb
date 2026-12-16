@@ -402,7 +402,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         if (added) {
-            if (!GlobalConsistency) {
+            if (!GlobalConsistency && !AppData()->FeatureFlags.GetEnableAsyncReplicationRowSyncIndex()) {
                 error = "ADD SYNC INDEX replication requires global consistency";
                 return false;
             }

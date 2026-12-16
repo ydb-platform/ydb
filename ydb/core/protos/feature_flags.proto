@@ -504,4 +504,6 @@ message TFeatureFlags {
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
     // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
     optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
+    // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
+    optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
 }

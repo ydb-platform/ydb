@@ -4153,7 +4153,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
                                           NPersQueue::TTopicConverterPtr topicConverter,
                                           const TActorContext& ctx)
 {
-    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config);
+    const bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
+        || MirroringEnabled(Config) != MirroringEnabled(config);
 
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);

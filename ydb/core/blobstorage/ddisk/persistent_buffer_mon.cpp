@@ -219,6 +219,7 @@ namespace NKikimr {
                             NJson::TJsonValue row(NJson::JSON_MAP);
                             row["tabletId"] = ToString(ti.TabletId);
                             row["generation"] = ToString(ti.Generation);
+                            row["directBlockGroupIndex"] = ToString(ui32(ti.DirectBlockGroupIndex));
                             const auto barrier = info->EraseBarriers.find({ti.TabletId, ti.DirectBlockGroupIndex});
                             row["barrier"] = barrier == info->EraseBarriers.end() ? TString("No barrier") : ToString(barrier->second);
                             row["fastErasesCount"] = ToString(ti.FastErasesCount);
@@ -344,11 +345,11 @@ function renderTablets(panel, data) {
         panel.table = document.createElement('table');
         panel.table.className = 'table pb-mon-tablet-table';
         var header = panel.table.createTHead().insertRow();
-        ['TabletId', 'Generation', 'Barrier', 'Fast erases', 'Lsns count', 'Total space',
+        ['TabletId', 'Generation', 'DBG', 'Barrier', 'Fast erases', 'Lsns count', 'Total space',
             'First lsn', 'Uptime', 'Last lsn', 'Uptime'].forEach(function(label, index) {
             var th = document.createElement('th');
             th.textContent = label;
-            th.style.width = [18, 6, 9, 7, 7, 16, 10, 8, 10, 9][index] + '%';
+            th.style.width = [16, 6, 5, 9, 7, 7, 14, 10, 8, 10, 8][index] + '%';
             header.appendChild(th);
         });
         panel.rows = panel.table.createTBody();
@@ -365,12 +366,13 @@ function renderTablets(panel, data) {
     if (panel.pageLabel.textContent !== label) panel.pageLabel.textContent = label;
     data.tablets.forEach(function(tablet, index) {
         var row = panel.rows.rows[index] || panel.rows.insertRow();
-        ['tabletId', 'generation', 'barrier', 'fastErasesCount', 'lsnsCount', 'space',
+        ['tabletId', 'generation', 'directBlockGroupIndex', 'barrier', 'fastErasesCount', 'lsnsCount', 'space',
             'firstLsn', 'firstLsnUptime', 'lastLsn', 'lastLsnUptime'].forEach(function(key, column) {
             var cell = row.cells[column] || row.insertCell();
-            if (cell.textContent !== tablet[key]) {
-                cell.textContent = tablet[key];
-                cell.title = tablet[key];
+            var value = tablet[key] ?? '';
+            if (cell.textContent !== value) {
+                cell.textContent = value;
+                cell.title = value;
             }
         });
     });

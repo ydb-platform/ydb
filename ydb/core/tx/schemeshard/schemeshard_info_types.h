@@ -158,6 +158,8 @@ struct TBackupToS3Settings {
     TControlWrapper EnableSysViewPermissionsImport;
     // Coordination Nodes
     TControlWrapper EnableKesusExport;
+    // Secrets
+    TControlWrapper EnableSecretsExport;
 
     TBackupToS3Settings()
         : EnableAsyncReplicationExport(1, 0, 1)
@@ -171,6 +173,7 @@ struct TBackupToS3Settings {
         , EnableSysViewPermissionsExport(1, 0, 1)
         , EnableSysViewPermissionsImport(1, 0, 1)
         , EnableKesusExport(0, 0, 1)
+        , EnableSecretsExport(0, 0, 1)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -190,6 +193,7 @@ struct TBackupToS3Settings {
         TControlBoard::RegisterSharedControl(EnableSysViewPermissionsImport, icb->BackupControls.S3Controls.EnableSysViewPermissionsImport);
 
         TControlBoard::RegisterSharedControl(EnableKesusExport, icb->BackupControls.S3Controls.EnableKesusExport);
+        TControlBoard::RegisterSharedControl(EnableSecretsExport, icb->BackupControls.S3Controls.EnableSecretsExport);
     }
 };
 
@@ -606,6 +610,30 @@ private:
 void FillTableStats(NKikimrTableStats::TTableStats* stats, const TPartitionStats& tableStats);
 void FillTableMetrics(NKikimrTabletBase::TMetrics* metrics, const TPartitionStats& tableStats);
 
+// A run of concatenated ready wire entries [tag + len + payload] of one
+// repeated-field section (see the PreserializedTable*Chunks members). The
+// chunk covers `Count` consecutive partition positions; a chunk's position is
+// the prefix sum of the Counts before it. Empty Bytes = dirty: the chunk
+// re-serializes all its entries from the current state on the next describe.
+struct TDescribeChunk {
+    TString Bytes;
+    ui32 Count = 0;
+};
+
+// Splice the chunk vector together with a partitioning mutation: chunks
+// overlapping the removed window [splitFirstIdx, splitFirstIdx + kRemoved)
+// are marked dirty (Bytes cleared) and their Counts absorb the
+// kAdded - kRemoved delta (distributed back-to-front, clamped at 0); a stale
+// tiling (Counts do not sum to sectionEntryCount) drops the whole vector.
+// Bytes content is irrelevant to this function - only emptiness matters.
+void SpliceChunks(
+    TVector<TDescribeChunk>& chunks,
+    ui64 sectionEntryCount,
+    ui64 splitFirstIdx,
+    ui64 kRemoved,
+    ui64 kAdded
+);
+
 // Per-shard ready wire entries of TablePartitionStats/TablePartitionMetrics
 // (see BuildTableDescribe); element-wise so a stats report renews one shard.
 struct TShardStatsElems {
@@ -989,6 +1017,11 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         ui32 SuccessShardCount;
         THashMap<TShardIdx, TTxState::TShardStatus> ShardStatuses;
         ui64 DataTotalSize;
+        TString TableDigest;
+
+        NYql::NDigest::TState GetMergedTableDigest(
+            TStringBuf algorithm,
+            bool validateRowCount) const;
     };
 
     struct TAlterTableInfo : TSimpleRefCount<TAlterTableInfo> {
@@ -1069,26 +1102,19 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
     TMap<TTxId, TBackupRestoreResult> BackupHistory;
     TMap<TTxId, TBackupRestoreResult> RestoreHistory;
 
-    // Per-partition ready wire entries that the describe concatenates into
-    // one PathDescription chunk (BuildTableDescribe). Boundaries are
-    // partition-aligned (last slot unused). Empty entries rebuild lazily;
-    // split/merge splices so only touched positions rebuild.
-    //
-    // Compacts: the sections concatenated in assembly order (see the members
-    // below), rebuilt lazily after any mutation.
-    TVector<TString> PreserializedTablePartitionsElems;
-    TVector<TString> PreserializedTablePartitionsNoKeysElems;
-    TVector<TString> PreserializedTableSplitBoundariesElems;
-    // The sections above concatenated in assembly order, rebuilt lazily after
-    // any mutation; lets a warm describe append the whole section in one bulk
-    // copy instead of per entry. Cleared by every mutation path, so a stale
-    // compact cannot match the section size (the validity token at use).
-    TString PreserializedTablePartitionsCompact;
-    TString PreserializedTablePartitionsNoKeysCompact;
-    TString PreserializedTableSplitBoundariesCompact;
-    // Positional twin of the caches above, for TablePartitionStats/Metrics.
-    // Renewed eagerly on leader stats reports (RenewShardStatsElems); not on
-    // follower reports (TopCpuUsage is not serialized).
+    // Per-partition ready wire entries, grouped into chunks of ~1000
+    // concatenated entries (TDescribeChunk). Empty chunk bytes = dirty chunk:
+    // it rebuilds lazily from the current partitioning. Split/merge marks the
+    // chunks overlapping the mutation window dirty; survivor bytes are
+    // immutable wire entries and stay valid as their positional range drifts
+    // (chunk positioning is the prefix sum of Counts).
+    TVector<TDescribeChunk> PreserializedTablePartitionsChunks;
+    TVector<TDescribeChunk> PreserializedTablePartitionsNoKeysChunks;
+    TVector<TDescribeChunk> PreserializedTableSplitBoundariesChunks;
+    // Positional twin of the chunk caches above, for
+    // TablePartitionStats/Metrics, kept per-element (not chunked): stats
+    // reports renew one shard eagerly (~2 us) via RenewShardStatsElems;
+    // follower reports do not renew (TopCpuUsage is not serialized).
     TVector<TShardStatsElems> PreserializedTablePartitionStatsElems;
 
 
@@ -1292,6 +1318,7 @@ public:
         bool EnableGeneratedVirtual = false;
         bool EnableDataTiering = false;
         bool EnableDefaultFromExpression = false;
+        bool EnableAddColumnGeneratedVirtual = false;
     };
 
     static TAlterDataPtr CreateAlterData(
@@ -3829,14 +3856,12 @@ struct TCdcStreamInfo
 
         AlterVersion = AlterData->AlterVersion;
         static_cast<TCdcStreamSettings&>(*this) = static_cast<TCdcStreamSettings&>(*AlterData);
-        AggregatorShardIdx = AlterData->AggregatorShardIdx;
 
         AlterData.Reset();
     }
 
     ui64 AlterVersion = 1;
     TCdcStreamInfo::TPtr AlterData = nullptr;
-    TShardIdx AggregatorShardIdx = InvalidShardIdx;
 
     TMap<TShardIdx, TShardStatus> ScanShards;
     THashSet<TShardIdx> PendingShards;
@@ -4041,6 +4066,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TMaybe<TString> CancelRequestedBy;
 
+    bool EnableBackupTableChecksum = false;
     bool EnableChecksums = false;
     bool EnablePermissions = false;
     bool IncludeIndexData = false;
@@ -4086,6 +4112,12 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     bool IsWorking() const {
         return State == EState::Transferring;
+    }
+
+    bool ShouldComputeTableChecksum(ui32 itemIdx) const {
+        return EnableBackupTableChecksum && Kind != EKind::YT && itemIdx < Items.size()
+            && Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
+            && Items[itemIdx].ParentIdx == Max<ui32>();
     }
 
     bool IsDropping() const {
@@ -4225,6 +4257,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TActorId SchemaMappingGetter;
     bool CanRestoreRateLimiterMetering = false;
 
+    bool EnableBackupTableChecksum = false;
     EState State = EState::Invalid;
     TString Issue;
     TVector<TItem> Items;
@@ -4307,6 +4340,10 @@ public:
         return Visit([](const auto& settings) {
             return settings.skip_checksum_validation();
         });
+    }
+
+    bool ShouldValidateTableChecksum() const {
+        return EnableBackupTableChecksum && !GetSkipChecksumValidation();
     }
 
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode GetIndexPopulationMode() const {

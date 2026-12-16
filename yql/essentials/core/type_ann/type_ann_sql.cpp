@@ -2866,6 +2866,14 @@ bool IsPlainMemberOverArg(const TExprNode& expr, TStringBuf& memberName) {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TString AllocateSqlColumnName(size_t position, THashSet<TString>& usedNames) {
+    TString name;
+    do {
+        name = "column" + ToString(position++);
+    } while (!usedNames.insert(name).second);
+    return name;
+}
+
 TString MakeAliasedColumn(TStringBuf alias, TStringBuf column) {
     if (!alias) {
         return TString(column);
@@ -4010,6 +4018,22 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                     }
 
                     if (updateProjectionOrders) {
+                        if (isYql) {
+                            THashSet<TString> starNames;
+                            for (const auto& order : projectionOrders) {
+                                const auto& [columns, isExpression] = *order;
+                                if (!isExpression) {
+                                    for (const auto& column : columns) {
+                                        starNames.emplace(RemoveAlias(column.LogicalName));
+                                    }
+                                }
+                            }
+                            if (auto renamed = AssignYqlSyntheticNames(data, std::move(starNames), ctx.Expr)) {
+                                auto settings = ReplaceSetting(options, {}, "result", std::move(renamed), ctx.Expr);
+                                output = ctx.Expr.ChangeChild(*input, 0, std::move(settings));
+                                return IGraphTransformer::TStatus::Repeat;
+                            }
+                        }
                         TExprNode::TListType projectionOrderItems;
                         for (const auto& x : projectionOrders) {
                             if (x->second) {

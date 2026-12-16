@@ -164,8 +164,7 @@ namespace NKikimr::NBsController {
         }
 
         void ProcessResult() {
-            auto& checker = Topology->GetQuorumChecker();
-            if (!checker.CheckFailModelForGroup(FailedGroupDisks)) {
+            if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(FailedGroupDisks)) {
                 YDB_LOG_DEBUG("Reassigner ProcessResult quorum checker failed",
                     {"marker", "BSSH06"},
                     {"groupId", GroupId});
@@ -645,7 +644,6 @@ namespace NKikimr::NBsController {
                 }
             }
 
-            const TBlobStorageGroupInfo::IQuorumChecker& checker = topology->GetQuorumChecker();
             std::multimap<ESelfHealReassignmentPriority, TVDiskID,
                 std::greater<ESelfHealReassignmentPriority>> candidates;
 
@@ -661,12 +659,12 @@ namespace NKikimr::NBsController {
                 const TGroupVDisks candidateMask = TGroupVDisks(topology, vdiskId);
                 const TGroupVDisks newNonReady = nonReady | candidateMask;
 
-                if (checker.IsDegraded(nonReady) < checker.IsDegraded(newNonReady)) {
+                if (TBlobStorageGroupInfo::IsDegraded(nonReady) < TBlobStorageGroupInfo::IsDegraded(newNonReady)) {
                     // failure model degradation
                     continue;
                 }
 
-                if (!checker.CheckFailModelForGroup(newNonReady | withUnavailabilityRisk)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(newNonReady | withUnavailabilityRisk)) {
                     // risk of disintegration
                     continue;
                 }
@@ -677,7 +675,7 @@ namespace NKikimr::NBsController {
                 }
 
                 *isSelfHealReasonDecommit = priority == ESelfHealReassignmentPriority::DecommitStatus;
-                *ignoreDegradedGroupsChecks = checker.IsDegraded(nonReady) && *EnableSelfHealWithDegraded;
+                *ignoreDegradedGroupsChecks = TBlobStorageGroupInfo::IsDegraded(nonReady) && *EnableSelfHealWithDegraded;
                 return vdiskId;
             }
 

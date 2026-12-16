@@ -312,6 +312,18 @@ The following system view contains detailed information about current sessions a
 | `WmState` | Query state in Workload Manager.<br/>Type: `Utf8`. |
 | `WmEnterTime` | Time when the query transitioned to PENDING or DELAYED status.<br/>Type: `Timestamp`. |
 | `WmExitTime` | Time when the query was submitted for execution.<br/>Type: `Timestamp`. |
+| `DurationUs` | Execution time of the current query since `QueryStartAt`, in microseconds. Time spent waiting in the Workload Manager queue is not included.<br/>Type: `Uint64`. |
+| `CpuTimeUs` | CPU time accumulated by the current query according to the latest statistics snapshot, in microseconds.<br/>Type: `Uint64`. |
+| `ComputeMemoryBytes` | Total current memory quota of the query's compute tasks, in bytes.<br/>Type: `Uint64`. |
+| `ReadIngressBytesRate` | Average rate at which data from sources arrives at the query's compute tasks between consecutive statistics snapshots, in bytes per second.<br/>Type: `Uint64`. |
+
+The `DurationUs`, `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns contain values only for a running query. While the session is waiting for a new query or the query is waiting in the Workload Manager queue, the values are `NULL`.
+
+The `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns are filled from query execution statistics snapshots. Collection of these statistics is controlled by the [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md) flag, which is enabled by default. If the flag is disabled, these three columns are `NULL` even for a running query. The flag does not affect `DurationUs`. To check the flag value on your cluster, follow [these instructions](../reference/configuration/feature_flags.md#check-availability).
+
+The values of these columns come from the latest published statistics snapshot. The first snapshot is published within about 30 seconds after the query starts executing. If part of the query runs on other cluster nodes, the first snapshot is usually published within a few seconds. Until the first snapshot, these columns are `NULL`. Subsequent snapshots are published every 30 seconds, so the values may lag behind the current state of the query.
+
+In the first snapshot, `ReadIngressBytesRate` is `NULL` because calculating a rate requires two measurements. In later snapshots, the value is also `NULL` if no fresh query execution statistics report has arrived since the previous publication. A value of `0` means that a fresh report was received, but the read bytes counter did not increase.
 
 Possible values of the `WmState` field:
 
@@ -347,6 +359,25 @@ SELECT
 FROM `.sys/query_sessions`
 WHERE State = 'EXECUTING'
 ORDER BY QueryStartAt ASC
+LIMIT 20
+```
+
+
+Top 20 running queries by data read rate:
+
+
+```yql
+SELECT
+    Query,
+    SessionId,
+    DurationUs,
+    CpuTimeUs,
+    ComputeMemoryBytes,
+    ReadIngressBytesRate
+FROM `.sys/query_sessions`
+WHERE State = 'EXECUTING'
+  AND ReadIngressBytesRate IS NOT NULL
+ORDER BY ReadIngressBytesRate DESC
 LIMIT 20
 ```
 

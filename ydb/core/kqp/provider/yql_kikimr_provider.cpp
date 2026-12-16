@@ -962,18 +962,15 @@ void TableDescriptionToTableInfoImpl(const TKikimrTableDescription& desc, TYdbOp
     }
 }
 
-void FillQueryTableAccess(const NNodes::TKiDataQueryBlock& block, const TString& cluster,
-        TKikimrTablesData& tables, NKqpProto::TKqpPhyQuery& query, TExprContext& ctx) {
-    auto ops = TableOperationsToProto(block.Operations(), ctx);
-    for (auto& op : ops) {
-        const auto& desc = tables.GetTable(cluster, op.GetTable());
-        const auto operation = static_cast<TYdbOperation>(op.GetOperation());
-        if (tables.HasFdwSlots()) {
-            op.SetTable(tables.ResolveFdwSlotPath(op.GetTable()));
-        }
-        *query.AddTableOps() = std::move(op);
-        TableDescriptionToTableInfo(desc, operation, *query.MutableTableInfos());
+void AddQueryTableAccess(NKqpProto::TKqpTableOp op, const TString& cluster, TKikimrTablesData& tables,
+        NKqpProto::TKqpPhyQuery& query) {
+    const auto& desc = tables.GetTable(cluster, op.GetTable());
+    const auto operation = static_cast<TYdbOperation>(op.GetOperation());
+    if (tables.HasFdwSlots()) {
+        op.SetTable(tables.ResolveFdwSlotPath(op.GetTable()));
     }
+    *query.AddTableOps() = std::move(op);
+    TableDescriptionToTableInfo(desc, operation, *query.MutableTableInfos());
 }
 
 void TableDescriptionToTableInfo(const TKikimrTableDescription& desc, TYdbOperation op, NProtoBuf::RepeatedPtrField<NKqpProto::TKqpTableInfo>& infos) {

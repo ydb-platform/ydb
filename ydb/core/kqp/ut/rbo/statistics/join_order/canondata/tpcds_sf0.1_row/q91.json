@@ -15,13 +15,13 @@
                     "args":
                       [
                         {
+                          "op_name":"TableFullScan",
+                          "table":"customer_demographics"
+                        },
+                        {
                           "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"customer_demographics"
-                              },
                               {
                                 "op_name":"InnerJoin (BlockHash)",
                                 "args":
@@ -35,28 +35,28 @@
                                       "table":"customer_address"
                                     }
                                   ]
-                              }
-                            ]
-                        },
-                        {
-                          "op_name":"InnerJoin (BlockHash)",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"catalog_returns"
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"date_dim"
+                                "table":"household_demographics"
                               }
                             ]
                         }
                       ]
                   },
                   {
-                    "op_name":"TableFullScan",
-                    "table":"household_demographics"
+                    "op_name":"InnerJoin (BlockHash)",
+                    "args":
+                      [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"catalog_returns"
+                        },
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"date_dim"
+                        }
+                      ]
                   }
                 ]
             },

@@ -338,12 +338,16 @@ const TTypeAnnotationNode* GetReadTableRowType(TExprContext& ctx, const TKikimrT
     const TString& cluster, const TString& table, TPositionHandle pos, bool withSystemColumns);
 
 TYdbOperation GetTableOp(const NNodes::TKiWriteTable& write);
+// insertOnlyColumns lists non-key columns omitted from the UPSERT whose values are supplied
+// only for new rows. These include defaults and may include NULL placeholders for RETURNING.
+bool NeedsLegacyUpsertDefaultLookup(const TKikimrTableMetadata& table, const NNodes::TCoAtomList& insertOnlyColumns, bool hasReturning);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TCoNameValueTupleList& operations,
     TExprContext& ctx);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TKiOperationList& operations, TExprContext& ctx);
 
-void FillQueryTableAccess(const NNodes::TKiDataQueryBlock& block, const TString& cluster,
-    TKikimrTablesData& tables, NKqpProto::TKqpPhyQuery& query, TExprContext& ctx);
+// Adds the operation and the infos of its table to the query. A bound table is named by its physical path.
+void AddQueryTableAccess(NKqpProto::TKqpTableOp op, const TString& cluster, TKikimrTablesData& tables,
+    NKqpProto::TKqpPhyQuery& query);
 
 void TableDescriptionToTableInfo(const TKikimrTableDescription& desc, TYdbOperation op,
     NProtoBuf::RepeatedPtrField<NKqpProto::TKqpTableInfo>& infos);

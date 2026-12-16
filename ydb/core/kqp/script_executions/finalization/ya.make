@@ -7,6 +7,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/fq/libs/checkpoint_storage/events
     ydb/core/kqp/counters
     ydb/core/kqp/federated_query/actors
     ydb/core/kqp/script_executions/common
@@ -14,6 +15,7 @@ PEERDIR(
     ydb/core/mind
     ydb/core/tx/scheme_cache
     ydb/library/table_creator
+    ydb/library/yql/dq/actors/compute
     ydb/library/yql/providers/s3/actors_factory
 )
 

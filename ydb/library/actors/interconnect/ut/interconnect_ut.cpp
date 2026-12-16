@@ -10,6 +10,7 @@
 #include <library/cpp/logger/backend.h>
 #include <library/cpp/logger/record.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <library/cpp/monlib/metrics/metric_registry.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/digest/md5/md5.h>
 #include <atomic>
@@ -87,7 +88,7 @@ void RunScopeClassCounterRebindTest(TScopeId peerScopeId, TStringBuf expectedPee
 
     auto counters = CreateInterconnectCounters(common);
     counters->SetPeerInfo("peer-host:19001", "dc-1", "unknown");
-    counters->SetConnected(0);
+    counters->SetConnected(0, EInterconnectSessionVersion::V1);
     counters->SetRdmaRetryWatchdogPending(0);
 
     UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "unknown", "Connected"), 0);
@@ -95,7 +96,7 @@ void RunScopeClassCounterRebindTest(TScopeId peerScopeId, TStringBuf expectedPee
     UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "unknown", "Disconnections"), 0);
 
     counters->SetPeerScopeId(peerScopeId);
-    counters->SetConnected(1);
+    counters->SetConnected(1, EInterconnectSessionVersion::V1);
     counters->SetRdmaRetryWatchdogPending(1);
     counters->IncDisconnections();
 
@@ -107,6 +108,44 @@ void RunScopeClassCounterRebindTest(TScopeId peerScopeId, TStringBuf expectedPee
     UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "unknown", "Disconnections"), 0);
     UNIT_ASSERT_C(!common->MonCounters->FindSubgroup("peer", "peer-host:19001"),
         "scope class aggregation must not publish counters under the original peer host label");
+}
+
+// Two proxies feed the node-wide per-version connected peer gauges; each contributes at most one peer, the version
+// may change between sessions, and destroying the metrics object withdraws its contribution.
+template <typename TCreateMetrics, typename TGetValue>
+void RunConnectedPeersBySessionVersionTest(TCreateMetrics&& createMetrics, TGetValue&& getValue) {
+    using EVersion = EInterconnectSessionVersion;
+    auto check = [&](i64 v1, i64 v2) {
+        UNIT_ASSERT_VALUES_EQUAL(getValue("v1"), v1);
+        UNIT_ASSERT_VALUES_EQUAL(getValue("v2"), v2);
+    };
+
+    std::shared_ptr<IInterconnectMetrics> a = createMetrics();
+    std::shared_ptr<IInterconnectMetrics> b = createMetrics();
+    a->SetPeerInfo("peer-a:19001", "dc-1", "");
+    b->SetPeerInfo("peer-b:19001", "dc-1", "");
+    a->SetConnected(0, EVersion::V1);
+    b->SetConnected(0, EVersion::V2);
+    check(0, 0);
+
+    a->SetConnected(1, EVersion::V1);
+    b->SetConnected(1, EVersion::V2);
+    check(1, 1);
+
+    a->SetConnected(1, EVersion::V1); // repeated update does not count twice
+    check(1, 1);
+
+    a->SetConnected(0, EVersion::V1);
+    check(0, 1);
+
+    a->SetConnected(1, EVersion::V2); // the next session of the same proxy is v2
+    check(0, 2);
+
+    b.reset(); // proxy goes away while connected
+    check(0, 1);
+
+    a->SetConnected(0, EVersion::V2);
+    check(0, 0);
 }
 
 ui64 GetHistogramSamples(const NMonitoring::THistogramPtr& histogram) {
@@ -1398,6 +1437,34 @@ Y_UNIT_TEST_SUITE(Interconnect) {
         WaitForCondition(TDuration::Seconds(60), [&] {
             return context->Received.load(std::memory_order_acquire);
         }, "regular TCP event delivery after oversized event");
+    }
+
+    Y_UNIT_TEST(ConnectedPeersBySessionVersionCounters) {
+        auto common = MakeIntrusive<TInterconnectProxyCommon>();
+        common->MonCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        RunConnectedPeersBySessionVersionTest(
+            [&] { return CreateInterconnectCounters(common); },
+            [&](TStringBuf version) -> i64 {
+                if (auto group = common->MonCounters->FindSubgroup("sessionVersion", TString(version))) {
+                    if (auto counter = group->FindCounter("ConnectedPeers")) {
+                        return counter->Val();
+                    }
+                }
+                return 0;
+            });
+    }
+
+    Y_UNIT_TEST(ConnectedPeersBySessionVersionMetrics) {
+        auto common = MakeIntrusive<TInterconnectProxyCommon>();
+        common->Metrics = std::make_shared<NMonitoring::TMetricRegistry>();
+        RunConnectedPeersBySessionVersionTest(
+            [&] { return CreateInterconnectMetrics(common); },
+            [&](TStringBuf version) -> i64 {
+                return common->Metrics->IntGauge(NMonitoring::MakeLabels({
+                    {"sensor", "interconnect.connected_peers"},
+                    {"session_version", TString(version)},
+                }))->Get();
+            });
     }
 
     Y_UNIT_TEST(ScopeClassCountersRebindPeerLabel) {

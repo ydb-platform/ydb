@@ -160,7 +160,7 @@ namespace NKikimr::NDDisk {
         };
 
         ui32 needSpace = sectorsCount - result.size();
-        TSpaceRange searchSpace{0, needSpace};
+        TSpaceRange searchSpace{0, needSpace - 1};
         if (auto it = FreeSectorsPriorityQueue.lower_bound(searchSpace); it != FreeSectorsPriorityQueue.end() && it->Size() == needSpace) {
             process(it);
             Y_ABORT_UNLESS(result.size() == sectorsCount);

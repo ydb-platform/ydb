@@ -450,9 +450,6 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
         table.Row("Index commits in flight", IndexCommits.size());
         table.Row("Completed index commits", CompletedIndexCommits.size());
         table.Row("Schema destination alterers", SchemaChangeDstAlterers.size());
-        table.Row("Schema target flushes", SchemaTargetFlushes.size());
-        table.Row("Active schema target flush", ActiveSchemaTargetFlush
-            ? TStringBuilder() << ActiveSchemaTargetFlush->first << "/" << ActiveSchemaTargetFlush->second : TString("none"));
     }
     {
         auto table = makeTable("Worker queues", {"Queue", "Replication", "Target", "Worker", "Node", "Boot status"});
@@ -503,7 +500,8 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     }
     {
         auto table = makeTable("Schema barriers", {"Replication", "Target", "Phase", "Schema version", "Record version", "Expected",
-            "Reported", "Index metadata", "Applied", "Completed", "Destination alter tx", "Target flush progress", "Blocks commit"});
+            "Reported", "Index metadata", "Applied", "Completed", "Destination alter tx",
+            "Write txs before schema change", "Blocks commit"});
         for (const auto& [key, barrier] : SchemaBarriers) {
             if (!matches(key.first)) {
                 continue;
@@ -514,13 +512,12 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
             case ESchemaBarrierPhase::Altering: phase = "Altering"; break;
             case ESchemaBarrierPhase::Applied: phase = "Applied"; break;
             case ESchemaBarrierPhase::Error: phase = "Error"; break;
-            case ESchemaBarrierPhase::FlushingTarget: phase = "FlushingTarget"; break;
             case ESchemaBarrierPhase::Verifying: phase = "Verifying"; break;
             }
             table.Row(key.first, key.second, phase, barrier.Schema.GetSourceSchemaVersion(),
                 barrier.Schema.GetVersion().ShortDebugString(), barrier.ExpectedWorkers.size(), barrier.ReportedWorkers.size(),
                 barrier.IndexMetadataWorkers.size(), barrier.AppliedWorkers.size(), barrier.CompletedWorkers.size(), barrier.DstAlterTxId,
-                TStringBuilder() << barrier.NextTargetFlushTxId << "/" << barrier.TargetFlushTxIds.size(), BlocksGlobalCommit(barrier));
+                barrier.WriteTxIdsBeforeSchemaChange.size(), BlocksGlobalCommit(barrier));
         }
     }
     {
@@ -637,8 +634,8 @@ public:
                 S::Targets::SchemaBarrierChange, S::Targets::DstAlterTxId, S::Targets::SchemaBarrierFlushTxIds,
                 S::Targets::IndexBuild>(db, {"Replication", "Target", "Kind", "Source", "Destination", "Destination state",
                     "Path owner", "Path local ID", "Pending path owner", "Pending path local ID", "Issue", "Worker set complete",
-                    "Barrier phase (1 collecting, 2 altering, 3 applied, 4 error, 5 flushing, 6 verifying)", "Schema change",
-                    "Destination alter tx", "Flush tx IDs", "Index build"});
+                    "Barrier phase (1 collecting, 2 altering, 3 applied, 4 error, 6 verifying)", "Schema change",
+                    "Destination alter tx", "Write txs before schema change", "Index build"});
         } else if (TableName == "Workers") {
             return ReadTable<S::Workers, S::Workers::ReplicationId, S::Workers::TargetId, S::Workers::WorkerId,
                 S::Workers::HeartbeatVersionStep, S::Workers::HeartbeatVersionTxId>(db,

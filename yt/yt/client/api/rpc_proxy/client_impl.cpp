@@ -8,8 +8,8 @@
 #include "request_tags.h"
 #include "row_batch_reader.h"
 #include "row_batch_writer.h"
-#include "row_stream.h"
 #include "table_mount_cache.h"
+#include "table_reader.h"
 #include "table_writer.h"
 #include "target_cluster_injecting_channel.h"
 #include "timestamp_provider.h"
@@ -53,8 +53,6 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 #include <yt/yt/core/yson/protobuf_helpers.h>
-
-#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NApi::NRpcProxy {
 
@@ -2252,60 +2250,6 @@ TFuture<ITablePartitionReaderPtr> TClient::CreateTablePartitionReader(
         }));
 }
 
-class TDeserializingRowStream
-    : public IFormattedTableReader
-{
-public:
-    TDeserializingRowStream(
-        IAsyncZeroCopyInputStreamPtr stream,
-        const NProfiling::TWallTimer& totalTimer,
-        bool isStreamWithStatistics)
-        : Underlying_(std::move(stream))
-        , TotalTimer_(totalTimer)
-        , IsStreamWithStatistics_(isStreamWithStatistics)
-    { }
-
-    TFuture<TSharedRef> Read() override
-    {
-        return Underlying_->Read().Apply(BIND([this, this_ = MakeStrong(this)] (const TSharedRef& block) {
-            if (block.Empty()) {
-                return TSharedRef();
-            }
-
-            NProto::TRowsetDescriptor descriptor;
-            NProto::TRowsetStatistics statistics;
-            auto payloadRef = DeserializeRowStreamBlockEnvelope(block, &descriptor, IsStreamWithStatistics_ ? &statistics : nullptr);
-            if (statistics.has_timing_statistics()) {
-                auto guard = Guard(StatisticsLock_);
-                RemoteTimingStatistics_ = FromProto<TRemoteTableReaderTimingStatistics>(statistics.timing_statistics());
-            }
-            return payloadRef;
-        }));
-    }
-
-    TTableReaderTimingStatistics GetTimingStatistics() const override
-    {
-        // The client does not parse rows here, so only the total time and the proxy-side part are meaningful.
-        TTableReaderTimingStatistics statistics{
-            .TotalTime = TotalTimer_.GetElapsedTime(),
-        };
-
-        auto guard = Guard(StatisticsLock_);
-        statistics.Remote = RemoteTimingStatistics_;
-        return statistics;
-    }
-
-private:
-    const IAsyncZeroCopyInputStreamPtr Underlying_;
-    const NProfiling::TWallTimer TotalTimer_;
-    const bool IsStreamWithStatistics_;
-
-    YT_DECLARE_SPIN_LOCK(mutable TSpinLock, StatisticsLock_);
-    std::optional<TRemoteTableReaderTimingStatistics> RemoteTimingStatistics_;
-};
-
-DEFINE_REFCOUNTED_TYPE(TDeserializingRowStream);
-
 TFuture<IFormattedTableReaderPtr> TClient::CreateFormattedTableReader(
     const TRichYPath& path,
     const TYsonString& format,
@@ -2331,7 +2275,10 @@ TFuture<IFormattedTableReaderPtr> TClient::CreateFormattedTableReader(
                     THROW_ERROR_EXCEPTION("Failed to deserialize table reader meta information");
                 }
 
-                return New<TDeserializingRowStream>(std::move(inputStream), totalTimer, /*isStreamWithStatistics*/ true);
+                return NRpcProxy::CreateFormattedTableReader(
+                    inputStream,
+                    totalTimer,
+                    /*isStreamWithStatistics*/ true);
             }));
         }));
 }
@@ -2363,7 +2310,10 @@ TFuture<IFormattedTableReaderPtr> TClient::CreateFormattedTablePartitionReader(
                     THROW_ERROR_EXCEPTION("Failed to deserialize partition table reader meta information");
                 }
 
-                return New<TDeserializingRowStream>(std::move(inputStream), totalTimer, /*isStreamWithStatistics*/ false);
+                return NRpcProxy::CreateFormattedTableReader(
+                    inputStream,
+                    totalTimer,
+                    /*isStreamWithStatistics*/ false);
             }));
         }));
 }

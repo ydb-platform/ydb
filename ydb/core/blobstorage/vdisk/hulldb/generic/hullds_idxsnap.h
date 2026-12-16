@@ -19,11 +19,6 @@ namespace NKikimr {
         typedef TIntrusivePtr<TLevelSlice> TLevelSlicePtr;
         typedef ::NKikimr::TFreshData<TKey, TMemRec> TFreshData;
         typedef ::NKikimr::TFreshDataSnapshot<TKey, TMemRec> TFreshDataSnapshot;
-        typedef typename TFreshDataSnapshot::TForwardIterator TFreshForwardIterator;
-        typedef typename TFreshDataSnapshot::TBackwardIterator TFreshBackwardIterator;
-        typedef typename TLevelSliceSnapshot::TForwardIterator TSliceForwardIterator;
-        typedef typename TLevelSliceSnapshot::TBackwardIterator TSliceBackwardIterator;
-
         friend class TLevelIndex<TKey, TMemRec>;
 
         // TLevelIndexSnapshot is created via TLevelIndex::GetSnapshot
@@ -50,8 +45,18 @@ namespace NKikimr {
             SliceSnap.Output(str);
         }
 
-        struct TForwardIterator;
-        struct TBackwardIterator;
+        template <bool Forward>
+        using TIterator = THeapIterator<TKey, Forward,
+            typename TFreshSegmentSnapshot<TKey, TMemRec>::template TIndexIterator<Forward>,
+            typename TFreshAppendix<TKey, TMemRec>::TIterator, typename TLevelSliceSnapshot::TReadIterator>;
+        using TForwardIterator = TIterator<true>;
+        using TBackwardIterator = TIterator<false>;
+
+        template <class THeap>
+        void AddToHeap(const THullCtxPtr& hullCtx, THeap& heap) const {
+            FreshSnap.AddToHeap(hullCtx, heap);
+            SliceSnap.AddToHeap(hullCtx, heap);
+        }
 
         class TIndexForwardIterator;
         class TIndexBackwardIterator;

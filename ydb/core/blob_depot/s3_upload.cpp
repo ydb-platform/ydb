@@ -22,20 +22,16 @@ namespace NKikimr::NBlobDepot {
     using NTabletFlatExecutor::TTransactionContext;
 
     struct TS3Manager::TEvUploadResult : TEventLocal<TEvUploadResult, TEvPrivate::EvUploadResult> {
-        TString Error;
-        std::optional<size_t> FailedSource;
+        TPackOutcome PackOutcome;
         ES3PutOutcome PutOutcome;
 
-        TEvUploadResult(TString error, std::optional<size_t> failedSource, ES3PutOutcome putOutcome)
-            : Error(std::move(error))
-            , FailedSource(failedSource)
+        TEvUploadResult(TPackOutcome packOutcome, ES3PutOutcome putOutcome)
+            : PackOutcome(std::move(packOutcome))
             , PutOutcome(putOutcome)
         {}
     };
 
     class TS3Manager::TUploaderActor : public TActorBootstrapped<TUploaderActor> {
-        static constexpr size_t MaxReadsInFlight = 16;
-
         struct TRead {
             std::variant<TLogoBlobID, TS3Locator> Source;
             ui32 Begin;
@@ -94,8 +90,11 @@ namespace NKikimr::NBlobDepot {
 
     private:
         void PumpReads() {
+            // Queued SDK work must stop when its uploader exits.
+            const std::weak_ptr<std::atomic_bool> uploader = PutRetried;
+            const auto canContinue = [uploader](const auto*) { return !uploader.expired(); };
             const TMonotonic deadline = TActivationContext::Monotonic() + TS3RequestTimer::Timeout;
-            while (NextRead < Reads.size() && ReadDeadlines.size() < MaxReadsInFlight) {
+            while (NextRead < Reads.size() && ReadDeadlines.size() < MaxCoolingReadsPerUploader) {
                 const size_t index = NextRead++;
                 const auto& read = Reads[index];
                 ReadDeadlines.emplace(index, deadline);
@@ -111,7 +110,10 @@ namespace NKikimr::NBlobDepot {
                         .WithBucket(Bucket)
                         .WithKey(name)
                         .WithRange(TStringBuilder() << "bytes=" << read.Begin << '-' << inclusiveEnd);
-                    Send(WrapperId, new TEvExternalStorage::TEvGetObjectRequest(request), IEventHandle::FlagTrackDelivery);
+                    request.SetContinueRequestHandler(canContinue);
+                    Send(WrapperId, new TEvExternalStorage::TEvGetObjectRequest(request,
+                        std::make_shared<TS3GetContext>(deadline, TS3GetContext::ESource::Cooling)),
+                        IEventHandle::FlagTrackDelivery);
                 }
             }
 
@@ -124,12 +126,10 @@ namespace NKikimr::NBlobDepot {
             const auto putDeadline = TActivationContext::Monotonic() + PutTimeout;
             Timer.Arm(putDeadline);
             auto request = Aws::S3::Model::PutObjectRequest().WithBucket(Bucket).WithKey(ObjectName);
-            // Queued SDK work can outlive the tablet. Stop it when its uploader has exited.
-            const std::weak_ptr<std::atomic_bool> put = PutRetried;
-            request.SetContinueRequestHandler([put](const auto*) { return !put.expired(); });
+            request.SetContinueRequestHandler(canContinue);
             // A final 4xx only rules out the last attempt. An earlier request may still reach S3.
-            request.SetRequestRetryHandler([put](const auto&) {
-                if (const auto retried = put.lock()) {
+            request.SetRequestRetryHandler([uploader](const auto&) {
+                if (const auto retried = uploader.lock()) {
                     retried->store(true);
                 }
             });
@@ -145,14 +145,17 @@ namespace NKikimr::NBlobDepot {
             }
             const auto& read = Reads[index];
             auto& result = *ev->Get();
+            if (result.Status == NKikimrProto::DEADLINE) {
+                return FinishSourceTimeout();
+            }
             if (result.Status != NKikimrProto::OK || result.ResponseSz != 1 ||
                     result.Responses[0].Status != NKikimrProto::OK ||
                     result.Responses[0].Id != std::get<TLogoBlobID>(read.Source)) {
-                return Finish(TStringBuilder() << "local read failed: " << result.ToString(), read.ItemIndex);
+                return Finish(TStringBuilder() << "local read failed: " << result.ToString(), {read.ItemIndex});
             }
             auto& rope = result.Responses[0].Buffer;
             if (rope.GetSize() != read.Size()) {
-                return Finish("local read returned unexpected length", read.ItemIndex);
+                return Finish("local read returned unexpected length", {read.ItemIndex});
             }
             const bool copied = rope.ExtractFrontPlain(Buffer.Detach() + read.OutputOffset, read.Size());
             Y_ABORT_UNLESS(copied);
@@ -165,10 +168,12 @@ namespace NKikimr::NBlobDepot {
             const auto [begin, end] = response.GetReadInterval();
             const auto it = response.Key ? PendingS3Reads.find(std::tuple{*response.Key, begin, end}) : PendingS3Reads.end();
             if (!response.IsSuccess()) {
-                const bool missing = IsS3MissingKey(response.GetError());
-                const auto failed = missing && it != PendingS3Reads.end()
-                    ? std::optional(Reads[it->second].ItemIndex) : std::nullopt;
-                return Finish(TStringBuilder() << "S3 read failed: " << response.GetError().GetMessage().c_str(), failed);
+                THashSet<size_t> failedSources;
+                if (IsS3MissingKey(response.GetError()) && it != PendingS3Reads.end()) {
+                    failedSources.insert(Reads[it->second].ItemIndex);
+                }
+                return Finish(TStringBuilder() << "S3 read failed: " << response.GetError().GetMessage().c_str(),
+                    std::move(failedSources));
             }
             if (it == PendingS3Reads.end()) {
                 return Finish("S3 read returned an unexpected object or range");
@@ -176,7 +181,7 @@ namespace NKikimr::NBlobDepot {
             const size_t index = it->second;
             const auto& read = Reads[index];
             if (response.Body.size() != read.Size()) {
-                return Finish("S3 read returned unexpected length", read.ItemIndex);
+                return Finish("S3 read returned unexpected length", {read.ItemIndex});
             }
             memcpy(Buffer.Detach() + read.OutputOffset, response.Body.data(), response.Body.size());
             PendingS3Reads.erase(it);
@@ -195,9 +200,8 @@ namespace NKikimr::NBlobDepot {
             }
         }
 
-        void Finish(TString error, std::optional<size_t> failedSource = std::nullopt,
-                ES3PutOutcome outcome = ES3PutOutcome::NotStored) {
-            Send(Owner, new TEvUploadResult(std::move(error), failedSource, outcome));
+        void Finish(TString error, THashSet<size_t> failedSources = {}, ES3PutOutcome putOutcome = ES3PutOutcome::NotStored) {
+            Send(Owner, new TEvUploadResult({std::move(error), std::move(failedSources)}, putOutcome));
             PassAway();
         }
 
@@ -224,12 +228,19 @@ namespace NKikimr::NBlobDepot {
             if (ReadDeadlines.empty()) {
                 return Finish("cooling S3 PUT deadline exceeded", {}, ES3PutOutcome::MayArriveLate);
             }
-            std::optional<size_t> failedSource;
-            const auto& read = Reads[ReadDeadlines.begin()->first];
-            if (std::holds_alternative<TLogoBlobID>(read.Source)) {
-                failedSource = read.ItemIndex;
+            FinishSourceTimeout();
+        }
+
+        void FinishSourceTimeout() {
+            // Retrying any stalled local source immediately can block the next pack of healthy keys.
+            THashSet<size_t> failedSources;
+            for (const auto& [index, deadline] : ReadDeadlines) {
+                const auto& read = Reads[index];
+                if (std::holds_alternative<TLogoBlobID>(read.Source)) {
+                    failedSources.insert(read.ItemIndex);
+                }
             }
-            Finish("cooling source read deadline exceeded", failedSource);
+            Finish("cooling source read deadline exceeded", std::move(failedSources));
         }
     };
 
@@ -302,12 +313,11 @@ namespace NKikimr::NBlobDepot {
 
     void TS3Manager::MaybeScheduleCooling() {
         if (WrapperId && Self->CoolingIndex && Self->Data->IsLoaded() && Self->CoolingIndex->HasWork(Self->GetHotWriteCoolingBytesNeeded())) {
-            ScheduleCooling(TActivationContext::Monotonic());
+            ScheduleCooling(Self->CoolingIndex->GetBackoffUntil());
         }
     }
 
     void TS3Manager::ScheduleCooling(TMonotonic when) {
-        when = Max(when, CoolingBackoffUntil);
         if (when <= TActivationContext::Monotonic()) {
             if (!std::exchange(CoolingRunScheduled, true)) {
                 Self->Send(new IEventHandle(TEvPrivate::EvRunCooling, 0,
@@ -324,11 +334,7 @@ namespace NKikimr::NBlobDepot {
         } else if (!CoolingTimer.Consume(ev->Cookie)) {
             return;
         }
-        if (TActivationContext::Monotonic() < CoolingBackoffUntil) {
-            ScheduleCooling(CoolingBackoffUntil);
-        } else {
-            RunCooling();
-        }
+        RunCooling();
     }
 
     void TS3Manager::RunCooling() {
@@ -365,18 +371,19 @@ namespace NKikimr::NBlobDepot {
         auto [locator, pack] = std::move(it->second);
         ActiveUploaders.erase(it);
         const auto& result = *ev->Get<TEvUploadResult>();
-        if (result.Error) {
+        if (result.PackOutcome.Error) {
+            Self->TabletCounters->Cumulative()[NKikimrBlobDepot::COUNTER_COOLING_UPLOAD_FAILURES].Increment(1);
             YDB_LOG_WARN("Cooling pack failed",
                 {"id", Self->GetLogId()},
                 {"locator", locator},
-                {"error", result.Error});
+                {"error", result.PackOutcome.Error});
             Self->Execute(std::make_unique<TCoroTx>(Self, TTokens{{Self->Token}},
                 [this, locator, outcome = result.PutOutcome](TCoroTx::TContextBase& tx) {
                     Self->Data->FinishS3Put(locator, outcome, false, *tx, &tx);
                     tx.FinishTx();
                     Self->Data->CommitTrash(&tx);
                 }));
-            FinishCoolingPack(locator, pack, &result);
+            FinishCoolingPack(locator, pack, result.PackOutcome);
         } else {
             auto& counters = Self->TabletCounters->Cumulative();
             counters[NKikimrBlobDepot::COUNTER_S3_PUTS_OK].Increment(1);
@@ -385,22 +392,12 @@ namespace NKikimr::NBlobDepot {
         }
     }
 
-    void TS3Manager::FinishCoolingPack(TS3Locator locator, const TPack& pack, const TEvUploadResult *failure) {
+    void TS3Manager::FinishCoolingPack(TS3Locator locator, const TPack& pack, const TPackOutcome& outcome) {
         CoolingObjectsInFlight.erase(locator.GetObjectKey());
         Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_COOLING_UPLOADS_IN_FLIGHT] =
             CoolingObjectsInFlight.size();
 
-        const auto now = TActivationContext::Monotonic();
-        const auto failedSource = failure ? failure->FailedSource : std::nullopt;
-        Self->CoolingIndex->FinishPack(pack, failedSource, now);
-        if (failure) {
-            Self->TabletCounters->Cumulative()[NKikimrBlobDepot::COUNTER_COOLING_UPLOAD_FAILURES].Increment(1);
-            if (!failedSource) {
-                CoolingBackoffUntil = Max(CoolingBackoffUntil, now + CoolingBackoff.Next());
-            }
-        } else if (now >= CoolingBackoffUntil) {
-            CoolingBackoff.Reset();
-        }
+        Self->CoolingIndex->FinishPack(pack, outcome, TActivationContext::Monotonic());
         MaybeScheduleCooling();
     }
 

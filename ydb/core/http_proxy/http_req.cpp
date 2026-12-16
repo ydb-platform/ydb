@@ -77,7 +77,6 @@ namespace NKikimr::NHttpProxy {
         SourceAddress = NKikimr::NNet::FormatSourceAddress(
             Request->Address ? Request->Address->SockAddr() : nullptr);
 
-        DatabasePath = ParseDatabasePathFromRequestUrl(Request->URL);
         CgiParameters = TCgiParameters(Request->URL.After('?'));
         if (auto it = CgiParameters.Find("folderId"); it != CgiParameters.end()) {
             FolderId = it->second;
@@ -97,6 +96,10 @@ namespace NKikimr::NHttpProxy {
                 MethodName = it->second;
             }
         }
+
+        // QueueUrl targets belong to SQS. Data Streams paths that share the
+        // length-prefixed shape, such as /v1/4/prod/5/queue/4/live, stay canonical.
+        DatabasePath = ParseDatabasePathFromRequestUrl(Request->URL, ApiVersion == "AmazonSQS");
     }
 
     THolder<NKikimr::NSQS::TAwsRequestSignV4> THttpRequestContext::GetSignature() {

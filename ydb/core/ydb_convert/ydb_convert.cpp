@@ -42,17 +42,20 @@ namespace {
         return true;
     }
 
+    void FillPermission(const NACLibProto::TACE& ace, Ydb::Scheme::Permissions* permission) {
+        permission->set_subject(ace.GetSID());
+        for (const auto& name : ConvertACLMaskToYdbPermissionNames(ace.GetAccessRight())) {
+            permission->add_permission_names(name);
+        }
+    }
+
     void FillPermissionsField(
         const NACLib::TACL& acl,
         google::protobuf::RepeatedPtrField<Ydb::Scheme::Permissions>* permissions
     ) {
         Y_ENSURE(permissions);
         for (const auto& ace : acl.GetACE()) {
-            auto entry = permissions->Add();
-            entry->set_subject(ace.GetSID());
-            for (const auto& name : ConvertACLMaskToYdbPermissionNames(ace.GetAccessRight())) {
-                entry->add_permission_names(name);
-            }
+            FillPermission(ace, permissions->Add());
         }
     }
 
@@ -850,10 +853,10 @@ void FillPermissionsFromAcl(
 ) {
     Y_ENSURE(!withEffectiveAcl);
     const NACLib::TACL acl(from.GetACL());
-    NProtoBuf::RepeatedPtrField<Ydb::Scheme::Permissions> toGrant;
-    FillPermissionsField(acl, &toGrant);
-    for (const auto& permission : toGrant) {
-        *to->mutable_actions()->Add()->mutable_grant() = permission;
+    for (const auto& ace : acl.GetACE()) {
+        if (ace.GetAccessType() == static_cast<ui32>(NACLib::EAccessType::Allow)) {
+            FillPermission(ace, to->add_actions()->mutable_grant());
+        }
     }
     if (acl.GetInterruptInheritance()) {
         to->set_interrupt_inheritance(true);

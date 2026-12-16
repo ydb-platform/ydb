@@ -503,7 +503,9 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         }
         // The compiler describes the tables of this request itself.
         for (const auto& block : *transform.DataQueryBlocks) {
-            FillQueryTableAccess(block, cluster, session->Tables(), physical, ctx);
+            for (auto& op : TableOperationsToProto(block.Operations(), ctx)) {
+                AddQueryTableAccess(std::move(op), cluster, session->Tables(), physical);
+            }
         }
         prepared.SetVersion(NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
         output = BindFdwGenericPlan(*request->Candidate, state->Tables, input->Pos(), ctx);
@@ -532,7 +534,7 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
     });
     auto capture = CreateSinglePassFunctorTransformer([request, state, &transform, newRbo](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         output = input;
-        if (!state->Key || !transform.ExplainTransformerInput || transform.CacheOutput.CacheSnapshot || !transform.CacheOutput.NewPeephole.empty()) {
+        if (!state->Key || !transform.ExplainTransformerInput || transform.CacheOutput.PreCboGraph || !transform.CacheOutput.NewPeephole.empty()) {
             return IGraphTransformer::TStatus::Ok;
         }
         const auto& compiled = transform.QueryCtx->PreparingQuery->GetPhysicalQuery();

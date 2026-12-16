@@ -1,6 +1,32 @@
 #include "kqp_opt_join_tree_node.h"
 
+#include <yql/essentials/ast/yql_expr.h>
+
 namespace NKikimr::NKqp {
+
+namespace {
+
+const NYql::TTypeAnnotationNode* GetKeyType(const TRelOptimizerNode& relation, const TJoinColumn& column) {
+    const auto* row = NYql::GetSeqItemType(relation.InputType.value_or(nullptr));
+    if (!row || row->GetKind() != NYql::ETypeAnnotationKind::Struct) {
+        return nullptr;
+    }
+    return row->Cast<NYql::TStructExprType>()->FindItemType(column.AttributeName);
+}
+
+} // namespace
+
+bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
+                     const TRelOptimizerNode& right, const TJoinColumn& rhs) {
+    // Only synthetic graphs without input expressions may assume compatible types.
+    if (!left.InputType && !right.InputType) {
+        return true;
+    }
+    const auto* leftType = GetKeyType(left, lhs);
+    const auto* rightType = GetKeyType(right, rhs);
+    // Ordinary equality already excludes nulls.
+    return leftType && rightType && IsSameAnnotation(RemoveOptionality(*leftType), RemoveOptionality(*rightType));
+}
 
 std::shared_ptr<TJoinOptimizerNodeInternal> MakeJoinInternal(
     TOptimizerStatistics&& stats,

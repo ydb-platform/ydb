@@ -9,7 +9,7 @@
 #include <ydb/library/actors/core/log.h>
 
 #include <yql/essentials/minikql/aligned_page_pool.h>
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 
@@ -65,6 +65,8 @@ public:
         try {
             programHolder->CreateProgram(Factory);
         } catch (const NKikimr::TMemoryLimitExceededException& error) {
+            status = TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error, "while preparing a filter"));
+        } catch (const NYql::NPureCalc::TMemoryException& error) {
             status = TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error, "while preparing a filter"));
         } catch (const NYql::NPureCalc::TCompileError& error) {
             status = TStatus::Fail(EStatusId::INTERNAL_ERROR, TStringBuilder() << "Compile issues: " << error.GetIssues())

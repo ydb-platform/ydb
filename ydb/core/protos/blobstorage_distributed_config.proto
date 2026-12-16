@@ -56,6 +56,11 @@ message TPDiskMetadataRecord {
     TConfigBallot AcceptedBallot = 5; // ballot that accepted ProposedStorageConfig
 }
 
+message TConfigVoters {
+    uint64 Generation = 1;
+    repeated TEvNodeConfigGather.TCollectConfigs.TDiskIdentifier Disks = 2;
+}
+
 message TCacheUpdate {
     message TKeyValuePair {
         string Key = 1; // unique cache item key
@@ -81,6 +86,7 @@ message TEvNodeConfigPush {
     optional uint32 SubtreeHeight = 6;
     optional uint64 RequestedCommittedConfigGeneration = 7;
     optional bool SupportsMetadataOnlyCollect = 8;
+    TConfigVoters VotingLayout = 9;
 }
 
 // Used to reverse-propagate configuration and to confirm/reject initial TEvNodePushBinding query.
@@ -107,6 +113,7 @@ message TEvNodeConfigScatter {
     message TProposeStorageConfig {
         TStorageConfig Config = 1;
         bool Commit = 2;
+        TConfigBallot Ballot = 3;
     }
 
     message TDemandRetroTrace {
@@ -120,12 +127,14 @@ message TEvNodeConfigScatter {
     optional fixed64 TaskId = 4; // random (and not necessarily unique) identifier
     optional bool Targeted = 5; // set when issuing updates to newly added nodes
     optional uint64 TimeoutUs = 8;
+    TConfigVoters VotingLayout = 10;
 
     oneof Request {
         TCollectConfigs CollectConfigs = 2;
         TProposeStorageConfig ProposeStorageConfig = 3;
         TDemandRetroTrace DemandRetroTrace = 6;
         TCollectBridgeCapability CollectBridgeCapability = 7;
+        TConfigBallot PrepareStorageConfig = 9;
     }
 }
 
@@ -175,11 +184,33 @@ message TEvNodeConfigGather {
             reserved 4;
             repeated TDrive SuccessfulDrives = 5;
             bool Commit = 6;
+
+            // leases of the grant from the beats the node has acknowledged may last this long after the reply (see
+            // TEvNodeConfigBeat); zero epoch stands for any grant (the node has restarted lately)
+            message TPileLeaseHorizon {
+                uint32 BridgePileId = 1;
+                uint32 Epoch = 2;
+                uint64 RemainingUs = 3;
+            }
+            repeated TPileLeaseHorizon PileLeaseHorizons = 7;
         }
         repeated TStatus Status = 1;
+        TConfigBallot Ballot = 2;
+        TStorageConfigMeta Config = 3;
+        uint64 HigherRound = 4;
     }
 
     message TDemandRetroTrace {
+    }
+
+    message TPrepareStorageConfig {
+        message TGroup {
+            TPDiskMetadataRecord Record = 1; // durable snapshot returned by prepare
+            repeated TCollectConfigs.TDiskIdentifier Disks = 2;
+        }
+        TConfigBallot Ballot = 1;
+        repeated TGroup Groups = 2;
+        uint64 HigherRound = 3;
     }
 
     message TCollectBridgeCapability {
@@ -201,6 +232,7 @@ message TEvNodeConfigGather {
         TProposeStorageConfig ProposeStorageConfig = 3;
         TDemandRetroTrace DemandRetroTrace = 5;
         TCollectBridgeCapability CollectBridgeCapability = 6;
+        TPrepareStorageConfig PrepareStorageConfig = 7;
     }
 }
 
@@ -544,6 +576,37 @@ message TEvNodeConfigInvokeOnRootResult {
         TBridgeRollbackStatus BridgeRollbackStatus = 16;
         TDataCenterStates AppliedDataCenterStates = 17; // DC policy acknowledged by BSC
     }
+}
+
+// Beat extending pile leases (see NBridge::PileLeaseDuration). The root sends it down the binding tree every period,
+// every node acknowledges it to its parent, and the beat acknowledged by the config quorum is confirmed with the next one;
+// static nodes relay it to their dynamic subscribers. Leases of the confirmed beat last until its stamp by the root plus
+// the lease duration; nodes know the stamp only by its lower bound in their own clock, the anchor.
+message TEvNodeConfigBeat {
+    message TGrant {
+        uint32 BridgePileId = 1;
+        uint32 Epoch = 2;
+    }
+    message TConfirmation {
+        uint64 Seq = 1; // the beat confirmed
+        repeated TGrant Grants = 2; // extended by it
+        // the recipient's acknowledgement the sender has got last, and the sender's time it has got it at minus the
+        // sender's anchor of the beat; the recipient's anchor is the time it has sent the acknowledgement minus this
+        uint64 AckCookie = 3;
+        sint64 AckDelayUs = 4;
+    }
+    uint64 Seq = 1; // the beat to acknowledge (nonzero within the tree)
+    uint64 RootConfigGeneration = 2; // of the storage config of the root
+    repeated TGrant Grants = 3; // the beat extends
+    TConfirmation Confirmation = 4;
+    fixed64 RootGuid = 5; // random per root process, so that acks relayed late don't count for beats of other roots
+}
+
+message TEvNodeConfigBeatAck {
+    uint64 Cookie = 1; // unique within the sender
+    uint64 Seq = 2; // the beat acknowledged by the nodes listed
+    repeated uint32 NodeIds = 3;
+    fixed64 RootGuid = 4; // of the beat
 }
 
 message TEvNodeWardenDynamicConfigSubscribe {

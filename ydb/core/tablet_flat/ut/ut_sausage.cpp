@@ -761,14 +761,20 @@ Y_UNIT_TEST_SUITE(NPageCollection) {
         UNIT_ASSERT_VALUES_EQUAL(tmeta.GetPageSize(0), 260);
         UNIT_ASSERT_VALUES_EQUAL(tmeta.GetPageType(0), (ui32)NTable::NPage::EPage::Skip);
 
-        // GetLocation(0) should assert — test by checking the type instead
-        // (calling GetLocation(0) would trigger Y_ENSURE for Skip type)
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            tmeta.GetPageOffsetAndType(0), yexception,
+            "Cannot get location for skip page entry by pageId");
 
         // Structural page 1 (Frames): byte range [260, 360)
-        auto loc1 = tmeta.GetLocation(1);
-        UNIT_ASSERT_VALUES_EQUAL(loc1.GetByteOffset(), 260);
+        const auto [offset, type] = tmeta.GetPageOffsetAndType(1);
+        UNIT_ASSERT(offset.IsByteOffset());
+        UNIT_ASSERT_VALUES_EQUAL(offset.AsByteOffset(), 260);
+        UNIT_ASSERT(type == NTable::NPage::EPage::Frames);
+        const auto loc1 = tmeta.CompleteLocation(1, offset, type);
+        UNIT_ASSERT(loc1.Offset == offset);
+        UNIT_ASSERT(loc1.Type == type);
         UNIT_ASSERT_VALUES_EQUAL(loc1.Size, 100);
-        UNIT_ASSERT(loc1.Type == NTable::NPage::EPage::Frames);
+        UNIT_ASSERT_VALUES_EQUAL(loc1.Crc32, NPageCollection::Checksum(framesPage));
 
         // Structural page 2 (Schem2): byte range [360, 410)
         auto loc2 = tmeta.GetLocation(2);

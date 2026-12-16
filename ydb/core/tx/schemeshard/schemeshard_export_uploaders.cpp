@@ -19,6 +19,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/datashard/export_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export_helpers.h>
+#include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/schemeshard_scheme_builders.h>
 #include <ydb/core/wrappers/abstract.h>
@@ -232,32 +233,64 @@ private:
     static constexpr TDuration MaxDelay = TDuration::Minutes(10);
 };
 
-class TExportCompletionUploader: public TExportFilesUploader<TExportCompletionUploader, Ydb::Export::ExportToS3Settings> {
+template <typename TSettings>
+class TExportCompletionUploader
+    : public TExportFilesUploader<TExportCompletionUploader<TSettings>, TSettings>
+{
 public:
     TExportCompletionUploader(
             TActorId schemeShard,
             ui64 exportId,
             ui32 itemIdx,
-            const Ydb::Export::ExportToS3Settings& settings,
-            const TString& destinationPrefix)
-        : TExportFilesUploader(settings, destinationPrefix)
+            const TSettings& settings,
+            const TString& destinationPrefix,
+            const TString& checksumJson,
+            bool enableChecksums,
+            const TMaybe<NBackup::TEncryptionIV>& iv)
+        : TExportFilesUploader<TExportCompletionUploader, TSettings>(settings, destinationPrefix)
         , SchemeShard(schemeShard)
         , ExportId(exportId)
         , ItemIdx(itemIdx)
+        , EnableChecksums(enableChecksums)
+        , IV(iv)
+        , ChecksumJson(checksumJson)
     {}
 
     void Bootstrap() {
-        Become(&TExportCompletionUploader::StateWait);
+        this->Become(&TExportCompletionUploader::StateWait);
     }
 
 private:
+    bool AddTableChecksumFile() {
+        if (!ChecksumJson) {
+            return true;
+        }
+        const TString fileName = NBackup::TableChecksumFileName;
+        return this->AddFile(
+            fileName, ChecksumJson, MakeSchemeFileIV(IV, NBackup::EBackupFileType::TableChecksum))
+            && (!EnableChecksums
+                || this->AddFile(
+                    NBackup::ChecksumKey(fileName),
+                    NBackup::ComputeChecksum(ChecksumJson) + " " + fileName));
+    }
+
     void Upload() {
-        const TString fileName(ItemIdx == Max<ui32>() ? ExportCompleteFileName : ExportDataCompleteFileName);
-        NJson::TJsonValue content(NJson::JSON_MAP);
-        content["version"] = 1;
-        content["export_id"] = ToString(ExportId);
-        if (AddFile(fileName, NJson::WriteJson(content, false, true))) {
-            UploadFiles();
+        try {
+            if (!AddTableChecksumFile()) {
+                return;
+            }
+            if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>) {
+                const TString marker(ItemIdx == Max<ui32>() ? ExportCompleteFileName : ExportDataCompleteFileName);
+                NJson::TJsonValue content(NJson::JSON_MAP);
+                content["version"] = 1;
+                content["export_id"] = ToString(ExportId);
+                if (!this->AddFile(marker, NJson::WriteJson(content, false, true))) {
+                    return;
+                }
+            }
+            this->UploadFiles();
+        } catch (const std::exception& e) {
+            this->Fail(e.what());
         }
     }
 
@@ -267,31 +300,60 @@ private:
             issue = TStringBuilder() << "Data uploaded, but completion marker publication failed: " << error;
         }
 
-        Send(SchemeShard, new TEvPrivate::TEvExportCompletionUploadResult(ExportId, ItemIdx, success, issue));
-        PassAway();
+        this->Send(
+            SchemeShard,
+            new TEvPrivate::TEvExportCompletionUploadResult(ExportId, ItemIdx, success, issue));
+        this->PassAway();
     }
 
     STATEFN(StateWait) {
         switch (ev->GetTypeRewrite()) {
             sFunc(TEvents::TEvWakeup, Upload);
-            sFunc(TEvents::TEvPoisonPill, PassAway);
+            sFunc(TEvents::TEvPoisonPill, this->PassAway);
         }
     }
 
     const TActorId SchemeShard;
     const ui64 ExportId;
     const ui32 ItemIdx;
+    const bool EnableChecksums;
+    const TMaybe<NBackup::TEncryptionIV> IV;
+    const TString ChecksumJson;
 };
 
+template <typename TSettings>
 IActor* CreateExportCompletionUploader(
     TActorId schemeShard,
     ui64 exportId,
     ui32 itemIdx,
-    const Ydb::Export::ExportToS3Settings& settings,
-    const TString& destinationPrefix)
+    const TSettings& settings,
+    const TString& destinationPrefix,
+    const TString& checksumJson,
+    bool enableChecksums,
+    const TMaybe<NBackup::TEncryptionIV>& iv)
 {
-    return new TExportCompletionUploader(schemeShard, exportId, itemIdx, settings, destinationPrefix);
+    return new TExportCompletionUploader<TSettings>(
+        schemeShard, exportId, itemIdx, settings, destinationPrefix, checksumJson, enableChecksums, iv);
 }
+
+template IActor* CreateExportCompletionUploader(
+    TActorId,
+    ui64,
+    ui32,
+    const Ydb::Export::ExportToS3Settings&,
+    const TString&,
+    const TString&,
+    bool,
+    const TMaybe<NBackup::TEncryptionIV>&);
+template IActor* CreateExportCompletionUploader(
+    TActorId,
+    ui64,
+    ui32,
+    const Ydb::Export::ExportToFsSettings&,
+    const TString&,
+    const TString&,
+    bool,
+    const TMaybe<NBackup::TEncryptionIV>&);
 
 class TKesusResourcesDescriber: public TActorBootstrapped<TKesusResourcesDescriber> {
 public:
@@ -490,7 +552,11 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
     using TBase = TExportFilesUploader<TThis, TSettings>;
 
     void GetDescription() {
-        this->Send(SchemeShard, new TEvSchemeShard::TEvDescribeScheme(SourcePathId));
+        auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(SourcePathId);
+        if (PathType == NKikimrSchemeOp::EPathTypeSecret) {
+            request->Record.MutableOptions()->SetReturnSecretValue(true);
+        }
+        this->Send(SchemeShard, request.Release());
         this->Become(&TThis::StateDescribe);
     }
 
@@ -691,6 +757,7 @@ public:
         ui64 exportId,
         ui32 itemIdx,
         TPathId sourcePathId,
+        NKikimrSchemeOp::EPathType sourcePathType,
         const TSettings& settings,
         const TString& databaseRoot,
         NBackup::TMetadata metadata,
@@ -703,6 +770,7 @@ public:
         , ExportId(exportId)
         , ItemIdx(itemIdx)
         , SourcePathId(sourcePathId)
+        , PathType(sourcePathType)
         , IV(iv)
         , DatabaseRoot(databaseRoot)
         , EnablePermissions(enablePermissions)
@@ -875,11 +943,12 @@ private:
 
 template <typename TSettings>
 IActor* CreateSchemeUploader(TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
+    NKikimrSchemeOp::EPathType sourcePathType,
     const TSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 ) {
-    return new TSchemeUploader(schemeShard, exportId, itemIdx, sourcePathId, settings, databaseRoot,
-        std::move(metadata), enablePermissions, enableChecksums, iv);
+    return new TSchemeUploader(schemeShard, exportId, itemIdx, sourcePathId, sourcePathType,
+        settings, databaseRoot, std::move(metadata), enablePermissions, enableChecksums, iv);
 }
 
 template <typename TSettings>
@@ -892,12 +961,14 @@ NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui6
 
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToS3Settings>(
     TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
+    NKikimrSchemeOp::EPathType sourcePathType,
     const Ydb::Export::ExportToS3Settings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 );
 
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToFsSettings>(
     TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
+    NKikimrSchemeOp::EPathType sourcePathType,
     const Ydb::Export::ExportToFsSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 );

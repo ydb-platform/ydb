@@ -14,6 +14,8 @@
 #include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <algorithm>
+
 namespace NYql {
 
 namespace {
@@ -519,6 +521,15 @@ bool ExploreNode(TExprBase node, TExprContext& ctx, const TKiDataSink& dataSink,
                         break;
                     }
                 }
+            }
+            // With EnableIndexStreamWrite=false, an UPSERT can look up omitted defaults even without RETURNING.
+            // If the flag were always true, this check could move into the hasReturning block above because
+            // AddWriteOpToQueryBlock already accounts for reads needed by index writes.
+            if (tableOp == TYdbOperation::Upsert && !needMainTableRead) {
+                auto setting = GetSetting(write.Settings().Ref(), "generate_columns_if_insert");
+                YQL_ENSURE(setting);
+                const auto insertOnlyColumns = TCoNameValueTuple(setting).Value().Cast<TCoAtomList>();
+                needMainTableRead = NeedsLegacyUpsertDefaultLookup(*tableData.Metadata, insertOnlyColumns, hasReturning);
             }
 
             txRes.AddWriteOpToQueryBlock(node, tableData.Metadata->Name, tableData.Metadata->Indexes, needMainTableRead, false, {},
@@ -1412,6 +1423,21 @@ TExprNode::TPtr KiBuildResult(TExprBase node, const TString& cluster, TExprConte
             .Build()
         .Settings(execSettings.BuildNode(ctx, node.Pos()))
         .Done().Ptr();
+}
+
+bool NeedsLegacyUpsertDefaultLookup(const TKikimrTableMetadata& table, const TCoAtomList& insertOnlyColumns, bool hasReturning) {
+    if (insertOnlyColumns.Empty() || table.IsOlap()) {
+        return false;
+    }
+    // Insert-only columns are omitted from the UPSERT. Their values are filled in only when the UPSERT inserts a row.
+    // The legacy plan reads their stored values on a key conflict. For a DataShard UPSERT without RETURNING
+    // or index writes, one writable expression default lets the shard handle all insert-only columns locally.
+    return table.Kind != EKikimrTableKind::Datashard || hasReturning
+        || std::ranges::any_of(table.Indexes, &TIndexDescription::ItUsedForWrite)
+        || std::none_of(insertOnlyColumns.begin(), insertOnlyColumns.end(), [&](const TCoAtom& name) {
+            const auto& column = table.Columns.at(name.Value());
+            return column.IsDefaultFromExpression() && column.DefaultExpression->Writable;
+        });
 }
 
 TYdbOperation GetTableOp(const TKiWriteTable& write) {

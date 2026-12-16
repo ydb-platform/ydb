@@ -143,6 +143,7 @@ public:
         if (settings.AbcId_) (*props.mutable_attributes())["_abc_id"] = ToString(*settings.AbcId_);
         if (settings.AbcSlug_) (*props.mutable_attributes())["_abc_slug"] = *settings.AbcSlug_;
         if (settings.FederationAccount_) (*props.mutable_attributes())["_federation_account"] = ToString(*settings.FederationAccount_);
+        if (settings.WriteMode_) (*props.mutable_attributes())["_write_mode"] = *settings.WriteMode_;
         if (settings.MetricsLevel_.has_value()) { props.set_metrics_level(*settings.MetricsLevel_); }
         if (settings.AdvancedMonitoringSettings_.has_value()) (*props.mutable_attributes())["_advanced_monitoring"] = *settings.AdvancedMonitoringSettings_;
         if (settings.ReplicationConsumer_.has_value()) (*props.mutable_attributes())["_ydb_replication_consumer"] = *settings.ReplicationConsumer_;

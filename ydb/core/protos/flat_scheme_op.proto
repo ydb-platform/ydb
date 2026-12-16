@@ -132,6 +132,8 @@ message TColumnDescription {
     // flag that indicates that SET NOT NULL operation is currently in progress
     // for this column (full scan is running to verify no nulls exist).
     optional bool SetNotNullInProgress = 14 [default = false];
+    // DataShard-persisted authorization for generated-column backfill uploads.
+    optional uint64 BuildIndexId = 16;
 }
 
 message TStorageSettings {
@@ -1299,7 +1301,6 @@ message TCdcStreamDescription {
     optional ECdcStreamCompression Compression = 15 [default = ECdcStreamCompressionNone];
     optional int32 CompressionLevel = 16;
     optional ECdcStreamPartitioningMode PartitioningMode = 17;
-    optional fixed64 AggregatorTabletId = 18;
 }
 
 message TCreateCdcStream {
@@ -2061,6 +2062,7 @@ message TApplyIf {
     optional uint64 LockedTxId = 3;
     optional bool CheckEntityVersion = 4 [default = false];
     repeated EPathType PathTypes = 5;
+    optional uint64 PathOwnerId = 6; // Defaults to the executing SchemeShard for PathId.
 }
 
 message TUpgradeSubDomain {

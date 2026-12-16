@@ -1019,7 +1019,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         const auto tx = NQuery::TTxControl::BeginTx().CommitTx();
         const auto directory = kikimr.GetSchemeClient().MakeDirectory("/Root/_temp").GetValueSync();
         UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
-        for (const auto* name : {"tmp_1", "tmp_2"}) {
+        for (const auto* name : {"tmp_1", "tmp_2", "tmp_3"}) {
             const auto create = scheme.ExecuteSchemeQuery(TStringBuilder() << "CREATE TABLE `/Root/_temp/"
                 << name << "` (id Uint64 NOT NULL, PRIMARY KEY (id))").GetValueSync();
             UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
@@ -1038,7 +1038,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         };
         select("tmp_1", 0);
         select("tmp_2", 1);
-        // The query compiled for tmp_2 evicted the first UID from the two-entry LRU.
+        select("tmp_3", 1);
+        // The query for tmp_3 evicted the first one from the two-entry compiled query cache. The generic
+        // plan lives in its own cache, so the first query reuses it.
         select("tmp_1", 1);
 
         // A physical path in the text is an ordinary query, whatever the table is used for elsewhere.
@@ -1204,9 +1206,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_C(TString(missing.GetIssues().ToString()).Contains("tmp_404"), missing.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(QueryCacheTtl) {
+    Y_UNIT_TEST_TWIN(QueryCacheTtl, CompileCacheV2) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetCompileQueryCacheTTLSec(2);
+        appConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
 
         TKikimrRunner kikimr(appConfig);
         auto db = kikimr.GetTableClient();
@@ -1252,8 +1255,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_VALUES_EQUAL(stats.compilation().from_cache(), false);
     }
 
-    Y_UNIT_TEST(QueryCacheInvalidate) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(QueryCacheInvalidate, CompileCacheV2) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(appConfig);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

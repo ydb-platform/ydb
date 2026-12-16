@@ -38,10 +38,12 @@ namespace {
 
 class TCheckpointCreationBlocker : public TActor<TCheckpointCreationBlocker> {
 public:
-    explicit TCheckpointCreationBlocker(TActorId storageProxy)
+    TCheckpointCreationBlocker(TActorId storageProxy, std::optional<std::pair<ui64, ui64>> lastAllowed)
         : TActor(&TCheckpointCreationBlocker::StateFunc)
         , StorageProxy(storageProxy)
-    {}
+        , LastAllowed(lastAllowed)
+    {
+    }
 
 private:
     STFUNC(StateFunc) {
@@ -54,17 +56,19 @@ private:
             return;
         }
 
-        if (Blocked && ev->GetTypeRewrite() == NFq::TEvCheckpointStorage::TEvCreateCheckpointRequest::EventType
-            && ev->Get<NFq::TEvCheckpointStorage::TEvCreateCheckpointRequest>()->CheckpointId.SeqNo > 1)
-        {
-            Pending.emplace_back(ev.Release());
-            return;
+        if (Blocked && ev->GetTypeRewrite() == NFq::TEvCheckpointStorage::TEvCreateCheckpointRequest::EventType) {
+            const auto& id = ev->Get<NFq::TEvCheckpointStorage::TEvCreateCheckpointRequest>()->CheckpointId;
+            if (LastAllowed ? std::pair(id.CoordinatorGeneration, id.SeqNo) > *LastAllowed : id.SeqNo > 1) {
+                Pending.emplace_back(ev.Release());
+                return;
+            }
         }
 
         Forward(ev, StorageProxy);
     }
 
     const TActorId StorageProxy;
+    const std::optional<std::pair<ui64, ui64>> LastAllowed;
     bool Blocked = true;
     std::vector<THolder<IEventHandle>> Pending;
 };
@@ -938,14 +942,14 @@ void TStreamingTestFixture::CheckScriptExecutionsCount(ui64 expectedExecutionsCo
     });
 }
 
-std::function<void()> TStreamingTestFixture::BlockCheckpointCreation() {
+std::function<void()> TStreamingTestFixture::BlockCheckpointCreation(std::optional<std::pair<ui64, ui64>> lastAllowed) {
     auto& runtime = GetRuntime();
     std::vector<TActorId> blockers;
     for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
         const auto serviceId = NYql::NDq::MakeCheckpointStorageID();
         const auto storageProxy = runtime.GetLocalServiceId(serviceId, nodeIndex);
         UNIT_ASSERT(storageProxy);
-        const auto blocker = runtime.Register(new TCheckpointCreationBlocker(storageProxy), nodeIndex);
+        const auto blocker = runtime.Register(new TCheckpointCreationBlocker(storageProxy, lastAllowed), nodeIndex);
         runtime.RegisterService(serviceId, blocker, nodeIndex);
         blockers.push_back(blocker);
     }

@@ -11,6 +11,19 @@
 namespace NKikimr {
     namespace NHullComp {
 
+        // The first empty partially sorted level, the one Level 0 SSTs are compacted into; 0 if
+        // every one of them is in use.
+        template <class TLevelSliceSnapshot>
+        ui32 FindEmptyPartiallySortedLevel(const TLevelSliceSnapshot &sliceSnap, const TBoundaries &boundaries) {
+            const ui32 numSortedLevels = sliceSnap.GetLevelXNumber();
+            for (ui32 i = 0; i < boundaries.SortedParts * 2; ++i) {
+                if (i >= numSortedLevels || sliceSnap.GetLevelXRef(i).Empty()) {
+                    return i + 1;
+                }
+            }
+            return 0;
+        }
+
         ////////////////////////////////////////////////////////////////////////////
         // NHullComp::TUtils
         ////////////////////////////////////////////////////////////////////////////
@@ -85,9 +98,32 @@ namespace NKikimr {
                 // metadata, otherwise high-part-count blobs can exceed the broker grant.
                 const ui64 outboundBytes = ui64(sst.Info.OutboundItems) * sizeof(TDiskPart);
                 if (TSstRatioPtr ratio = sst.StorageRatio.Get()) {
+                    if (ratio->CanDeleteSst()) {
+                        return 0; // no record is written again, and collected ones stay collected
+                    }
                     return ratio->IndexBytesKeep + ratio->InplacedDataKeep + outboundBytes;
                 }
                 return ui64(sst.Info.IdxTotalSize) + sst.Info.InplaceDataTotalSize + outboundBytes;
+            }
+
+            // Live data of the SST that decides where a merge puts a blob. A compaction that takes no
+            // new huge slots (a planned one, or one selected in emergency mode) writes a blob inline
+            // when it finds inline parts of the blob next to huge ones, and reads the huge parts into
+            // its output. So another input SST that holds the same keys and live inline data can add
+            // this SST's live huge payload to the output.
+            struct TSstLiveData {
+                ui64 HugeBytes = 0;
+                bool Inplaced = false;
+                // what of that payload, and of other SSTs' one, blobs they share make inline, once the ratio
+                // is calculated (TSstRatio::InlinableHugeDataKeep)
+                std::optional<ui64> InlinableHugeBytes;
+            };
+
+            static TSstLiveData SstLiveData(const TLevelSegment &sst) {
+                if (TSstRatioPtr ratio = sst.StorageRatio.Get()) {
+                    return {ratio->HugeDataKeep, ratio->InplacedDataKeep > 0, ratio->InlinableHugeDataKeep};
+                }
+                return {sst.Info.HugeDataTotalSize, sst.Info.InplaceDataTotalSize > 0, std::nullopt};
             }
 
             static ui64 SstHugeGarbageBytes(const TLevelSegment &sst) {

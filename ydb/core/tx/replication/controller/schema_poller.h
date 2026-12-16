@@ -3,6 +3,7 @@
 #include "replication.h"
 
 #include <ydb/core/base/defs.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/string.h>
@@ -48,6 +49,10 @@ struct TSchemaRoundRequest {
     bool JoinNewTopics = true; // EnableTopicReplication off: keep following known topics, join no new ones
     bool RowConsistency = true;
     TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
+    TPathId CdcOwner;
+    ui64 DiscoveryRevision = 0;
+    bool HasCdcTargets = false;
+    std::optional<bool> RegisteredCdc;
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

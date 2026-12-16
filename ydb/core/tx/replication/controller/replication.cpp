@@ -229,11 +229,20 @@ class TReplication::TImpl: public TLagProvider {
         request.WalkDue = IsWalkDue(now);
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
-        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
-            == NKikimrReplication::TConsistencySettings::kRow;
+        request.RowConsistency = Config.GetConsistencySettings().HasRow()
+            || (Config.GetConsistencySettings().HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
         if (request.FollowTopics) {
             // The consumer name does not affect the check.
             request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
+        }
+        if (Config.GetReplicateChangefeeds() && request.RowConsistency) {
+            request.CdcOwner = PathId;
+            request.DiscoveryRevision = ++DiscoveryRevision;
+            request.HasCdcTargets = !CdcChildren.empty();
+            request.RegisteredCdc = std::exchange(SchemaSync.RegisteredCdc, std::nullopt);
+            if (request.RegisteredCdc != request.HasCdcTargets) {
+                request.WalkDue = true;
+            }
         }
 
         SchemaRoundRequested = false;

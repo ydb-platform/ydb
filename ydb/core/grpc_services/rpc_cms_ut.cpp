@@ -412,15 +412,22 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         TBlockEvents<TEvConsole::TEvGetOperationRequest> polling(env.Runtime);
         const TString id = MakeCmsOperationId();
         const TString token = NACLib::TUserToken("read-only-admin", {}).SerializeAsString();
+        const TString idempotencyKey = "freeze-request";
+        const ui64 generation = 17;
 
         Ydb::Cms::AlterDatabaseRequest request;
         request.set_data_read_only(true);
+        request.set_idempotency_key(idempotencyKey);
+        request.set_generation(generation);
         request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
         auto started = env.StartAlter(std::move(request), token);
         env.Runtime.WaitFor("async Alter request to Console", [&] { return !alterations.empty(); }, TDuration::Seconds(30));
         const auto& alter = alterations.front()->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL(alter.GetUserToken(), token);
-        const auto& params = alter.GetRequest().operation_params();
+        const auto& forwardedAlter = alter.GetRequest();
+        UNIT_ASSERT_VALUES_EQUAL(forwardedAlter.idempotency_key(), idempotencyKey);
+        UNIT_ASSERT_VALUES_EQUAL(forwardedAlter.generation(), generation);
+        const auto& params = forwardedAlter.operation_params();
         UNIT_ASSERT_C(params.operation_mode() == TOperationParams::ASYNC, params.ShortDebugString());
         TOperation pending;
         pending.set_id(id);
@@ -634,15 +641,28 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
 
     Y_UNIT_TEST(InitialScanFinalizationMustComplete) {
         TEnv env;
-        env.CreateTable();
+        const auto shards = env.CreateTable().first;
         UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
         TBlockEvents<TEvDataShard::TEvCdcStreamScanResponse> scans(env.Runtime, [](const auto& ev) {
             return ev->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvCdcStreamScanResponse::DONE;
         });
         env.AddStream(false, true);
         env.Runtime.WaitFor("initial scan completion", [&] { return !scans.empty(); });
+
+        bool waitingForScan = false;
+        auto drain = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
+            const auto& result = ev->Get()->Record;
+            if (result.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_INDEXES
+                && Find(shards, result.GetTabletId()) != shards.end())
+            {
+                UNIT_ASSERT_C(!result.GetReady(), result.ShortDebugString());
+                waitingForScan = true;
+            }
+        });
         const auto readOnly = env.SetDataReadOnly(true);
+        env.Runtime.WaitFor("freeze waiting for initial scan finalization", [&] { return waitingForScan; }, TDuration::Seconds(30));
         UNIT_ASSERT(!env.Get(readOnly.id()).ready());
+        drain.Remove();
         scans.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
         auto reader = env.Reader();

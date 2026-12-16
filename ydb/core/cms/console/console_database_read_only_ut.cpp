@@ -467,9 +467,13 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         UNIT_ASSERT_VALUES_EQUAL(env.FreezeRequests, freezeRequests);
         const auto active = env.SetDataReadOnly(true, "active-read-only");
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(active.id()).status(), Ydb::StatusIds::SUCCESS);
+        const auto thawRequests = env.ThawRequests;
         const auto& oldReadWrite = history[1];
         UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, oldReadWrite.Key).id(), oldReadWrite.Id);
         env.AssertAlterStatus(TStatus::PRECONDITION_FAILED);
+        // Give any worker started by the replay time to reach SchemeShard.
+        env.Runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(env.ThawRequests, thawRequests);
         const auto readWrite = env.SetDataReadOnly(false, "active-read-write");
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
     }

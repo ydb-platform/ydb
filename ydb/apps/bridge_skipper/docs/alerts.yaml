@@ -27,7 +27,8 @@ groups:
           summary: "Skipper cluster-state view is stale"
           description: "Warn before the default 8s TTL removes the selected-view series. Use 1s scrape/evaluation intervals for this rule, or retune the threshold and TTL together; inspect endpoint errors and view selection."
       - alert: SkipperPileDown
-        expr: skipper_pile_verdict{job="bridge_skipper", verdict=~"FAILED|LOST"} == 1
+        # Keep the same alert instance when the pile stays Down but its verdict changes.
+        expr: max without (verdict) (skipper_pile_verdict{job="bridge_skipper", verdict=~"FAILED|LOST"}) == 1
         for: 30s
         labels:
           severity: critical

@@ -3439,6 +3439,8 @@ private:
                 "initial_scan",
                 "consumer",
                 "bootstrap",
+                "bootstrap_storage",
+                "bootstrap_prefix",
                 "availability_period",
             };
             settings.insert(begin(REPLICATION_AND_TRANSFER_SECRETS_SETTINGS), end(REPLICATION_AND_TRANSFER_SECRETS_SETTINGS));

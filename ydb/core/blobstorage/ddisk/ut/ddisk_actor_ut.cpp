@@ -16046,6 +16046,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         constexpr ui32 SectorsPerChunk = TTestContext::ChunkSize / BlockSize;
         UNIT_ASSERT_VALUES_EQUAL(GetPBFreeSectors(ctx, disk),
             freeSectorsBeforeErase + 129 - SectorsPerChunk);
+        UNIT_ASSERT_VALUES_EQUAL(GetPBAllocatedChunks(ctx, disk), PersistentBufferInitChunks);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -16462,6 +16463,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         space->NormalizedOccupancy = 0.8;
         ctx.SendPDiskResponse(disk, *check, space);
         auto fresh = snapshot();
+        UNIT_ASSERT_VALUES_EQUAL(fresh->Get()->AllocatedChunks, 4u);
+        UNIT_ASSERT(fresh->Get()->MonInfo);
+        UNIT_ASSERT_VALUES_EQUAL(fresh->Get()->MonInfo->AllocatedChunks, 4u);
         UNIT_ASSERT(fresh->Get()->MonInfo->PDiskSpace);
         UNIT_ASSERT(fresh->Get()->MonInfo->NormalizedOccupancy == 0.8);
         for (ui32 i = 0; i < 4; ++i) {

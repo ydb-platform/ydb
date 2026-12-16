@@ -122,7 +122,7 @@ public:
             Self->CheckUnsyncedBridgePiles();
         }
 
-        Self->ProcessSyncers();
+        Self->ScheduleSyncers();
     }
 };
 
@@ -187,7 +187,7 @@ public:
         }
 
         Self->CheckUnsyncedBridgePiles();
-        Self->ProcessSyncers();
+        Self->ScheduleSyncers();
     }
 };
 
@@ -543,7 +543,6 @@ private:
                 Self->EnqueueSyncer(it->second);
             }
         }
-        Self->ProcessSyncers();
     }
 };
 
@@ -1543,11 +1542,11 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
         Execute(std::make_unique<TTxUpdateBridgeSyncState>(this, std::move(updates), TActivationContext::Now()));
     }
 
-    THashSet<TNodeId> nodesToUpdate;
     if (updateNodeWarden) {
-        nodesToUpdate.insert(nodeId);
+        ProcessSyncers({nodeId});
+    } else if (BridgeSyncNodeRatesDirty) {
+        ScheduleSyncers();
     }
-    ProcessSyncers(std::move(nodesToUpdate));
 }
 
 void TBlobStorageController::UpdateStaticGroupBridgeGroupInfo(TGroupId groupId, ui32 generation,
@@ -1576,9 +1575,6 @@ void TBlobStorageController::UpdateStaticGroupBridgeGroupInfo(TGroupId groupId, 
         Y_ABORT_UNLESS(syncerState.InCommit);
         syncerState.InCommit = false;
         EnqueueSyncer(syncerState);
-        if (result.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
-            ProcessSyncers();
-        }
     });
 }
 
@@ -1606,6 +1602,7 @@ void TBlobStorageController::CheckSyncerDisconnectedNodes() {
             }
             NodeToSyncerState.erase(beginIt, it);
             BridgeSyncNodeRatesDirty = true;
+            ScheduleSyncers();
         }
     }
 
@@ -1626,6 +1623,27 @@ void TBlobStorageController::EnqueueSyncer(TSyncerState& syncerState) {
     } else {
         SyncersRequiringAction.PushBack(&syncerState);
     }
+    ScheduleSyncers();
+}
+
+void TBlobStorageController::ScheduleSyncers() {
+    // A rejoining pile can have thousands of blocked targets. Coalesce changes that can make them runnable.
+    if (!Loaded || SyncersScheduled || (SyncersRequiringAction.Empty() && !BridgeSyncNodeRatesDirty)) {
+        return;
+    }
+    SyncersScheduled = true;
+    auto *ev = new IEventHandle(TEvPrivate::EvProcessSyncers, 0, SelfId(), {}, nullptr, 0);
+    if (const auto when = LoadedAt + SyncerReportingTime; TActivationContext::Monotonic() < when) {
+        TActivationContext::Schedule(when, ev);
+    } else {
+        TActivationContext::Send(ev);
+    }
+}
+
+void TBlobStorageController::HandleProcessSyncers() {
+    if (SyncersScheduled) {
+        ProcessSyncers();
+    }
 }
 
 void TBlobStorageController::HandleRetrySyncers() {
@@ -1642,6 +1660,11 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
         return;
     }
 
+    if (!only) {
+        // A full pass on a syncer report or retry also handles any pending wakeup.
+        SyncersScheduled = false;
+    }
+
     auto limitReached = [&] {
         return BridgeSyncMaxSyncers && BridgeSyncMaxSyncers <= NodeToSyncerState.size();
     };
@@ -1653,7 +1676,7 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
             TSyncerState& syncerState = *it++;
 
             if (limitReached() && !StaticGroups.contains(syncerState.BridgeProxyGroupId)) {
-                break; // only syncers of static groups don't wait, and they are all ahead; this runs on every event
+                break; // only syncers of static groups don't wait, and they are all ahead
             }
             if (syncerState.InCommit || syncerState.NodeIds) { // can't happen
                 Y_FAIL_S("InCommit# " << syncerState.InCommit
@@ -1953,6 +1976,28 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateSyncerSta
         {"marker", "BSCBR04"},
         {"nodeId", nodeId},
         {"msg", ev->Get()->Record});
+<<<<<<< HEAD
+=======
+    for (const auto& item : ev->Get()->Record.GetStandbyDirty()) {
+        const auto targetGroupId = TGroupId::FromProto(&item, &std::decay_t<decltype(item)>::GetTargetGroupId);
+        if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end()) {
+            if (it->second.StandbyDirty == EStandbyDirty::None) {
+                ScheduleSyncers();
+            }
+            MarkStandbyDirty(it->second, item.GetData() ? EStandbyDirty::Data : EStandbyDirty::Garbage);
+        }
+    }
+    // the marks of the node come before its seals, in this message or in a previous one
+    for (const auto& item : ev->Get()->Record.GetStandbySealed()) {
+        const auto targetGroupId = TGroupId::FromProto(&item, &std::decay_t<decltype(item)>::GetTargetGroupId);
+        if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end() &&
+                it->second.StandbySealId == item.GetSealId()) {
+            if (it->second.StandbySealPendingNodes.erase(nodeId) && it->second.StandbySealPendingNodes.empty()) {
+                ScheduleSyncers();
+            }
+        }
+    }
+>>>>>>> 8ac7e0038ed (Avoid repeated syncer scans during bridge pile rejoin (#63463))
     TSet<TGroupId> groupIdsToRead;
     ApplySyncerState(nodeId, ev->Get()->Record, groupIdsToRead, false);
     if (groupIdsToRead) {
@@ -2248,6 +2293,7 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
                 }
             }
             SendSyncersToNodes(nodeIds);
+            ScheduleSyncers();
         });
     }
 
@@ -2274,6 +2320,7 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
         state.Callbacks.push_back([this] {
             RecheckUnsyncedBridgePiles = true;
             CheckUnsyncedBridgePiles();
+            ScheduleSyncers();
         });
     }
 }

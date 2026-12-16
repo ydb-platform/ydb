@@ -43,10 +43,13 @@ public:
                 if (!std::exchange(tablet->IsMarkedForReassign, true)) {
                     Self->UpdateCounterTabletsReassigning(+1);
                 }
-                tablet->ActorsToNotify.push_back(Sender);
-                db.Table<Schema::Tablet>().Key(tablet->Id).Update(
-                            NIceDb::TUpdate<Schema::Tablet::ActorsToNotify>(tablet->ActorsToNotify),
-                            NIceDb::TUpdate<Schema::Tablet::ReassignReason>(tablet->ChannelProfileReassignReason));
+                auto row = db.Table<Schema::Tablet>().Key(tablet->Id);
+                row.Update<Schema::Tablet::ReassignReason>(tablet->ChannelProfileReassignReason);
+                // Async jobs that subscribed to restart notifications finish when the channels are marked.
+                if (!Async || Find(tablet->ActorsToNotifyOnRestart, Sender) == tablet->ActorsToNotifyOnRestart.end()) {
+                    tablet->ActorsToNotify.push_back(Sender);
+                    row.Update<Schema::Tablet::ActorsToNotify>(tablet->ActorsToNotify);
+                }
 
                 const ui32 channels = tablet->GetChannelCount();
                 for (ui32 channelId = 0; channelId < channels; ++channelId) {

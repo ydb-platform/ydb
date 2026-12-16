@@ -808,6 +808,10 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
         auto onlineTabletIt = OnlineTablets.find(tabletId);
         if (onlineTabletIt != OnlineTablets.end()) {
+            if (onlineTabletIt->second.IsPromoting) {
+                // The follower is superseded. The same actor now handles the in-boot leader.
+                return;
+            }
             if (generation == 0 || onlineTabletIt->second.Generation <= generation) {
                 ctx.Send(onlineTabletIt->second.Tablet, new TEvTablet::TEvTabletStop(tabletId.first, TEvTablet::TEvTabletStop::ReasonStop));
             }

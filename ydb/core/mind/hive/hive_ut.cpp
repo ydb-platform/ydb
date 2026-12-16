@@ -5362,6 +5362,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 const auto& promotion = blockPromote.front();
                 const ui32 generation = promotion->Get()->SuggestedGeneration;
                 const TActorId local = promotion->Sender;
+                // A stop for the superseded follower must leave the booting leader alive.
+                UNIT_ASSERT_UNEQUAL(promotedFollowerId, 0);
+                runtime.Send(new IEventHandle(local, superseded.front()->GetRecipientRewrite(),
+                    new TEvLocal::TEvStopTablet({tabletId, promotedFollowerId})), local.NodeId() - runtime.GetFirstNodeId());
                 std::optional<NKikimrLocal::TEvSyncTablets> report;
                 auto sync = runtime.AddObserver<TEvLocal::TEvSyncTablets>([&](auto& ev) {
                     if (ev->Sender == local && !report) {
@@ -13419,6 +13423,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const auto marked = cluster.Monitor(TStringBuilder() << "page=ReassignTablet&tablet=" << runningId
             << "&channel=1&async=1", HTTP_METHOD_POST);
         UNIT_ASSERT_VALUES_EQUAL(marked["total"].GetIntegerSafe(), 1);
+
+        const auto state = cluster.Monitor(TStringBuilder() << "page=TabletInfo&tablet=" << runningId, HTTP_METHOD_GET);
+        UNIT_ASSERT(state["ActorsToNotify"].GetArraySafe().empty());
 
         selection.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL(cluster.GrabMonitorResponse()["total"].GetIntegerSafe(), 1);

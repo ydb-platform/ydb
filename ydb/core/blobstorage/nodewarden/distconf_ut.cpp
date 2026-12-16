@@ -3676,6 +3676,15 @@ selector_config: []
         return updated;
     }
 
+    // Non-bootstrap proposals from main carry only this subset of the parent (SetStorageConfigParent).
+    void SetCompactParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent) {
+        auto *prev = config.MutablePrevConfig();
+        prev->Clear();
+        prev->SetGeneration(parent.GetGeneration());
+        prev->SetFingerprint(parent.GetFingerprint());
+        prev->MutableAllNodes()->CopyFrom(parent.GetAllNodes());
+    }
+
     NStorage::TDistributedConfigKeeper::TProcessCollectConfigsResult ProcessCollectedConfigs(
             TCommitConfirmationFixture& fixture, TCollectedConfigs& collected, bool dryRun = false) {
         NStorage::TDistributedConfigKeeper::TProcessCollectConfigsResult result;
@@ -3791,10 +3800,13 @@ selector_config: []
         UNIT_ASSERT(QueryKeeper(fixture.Runtime, fixture.Root()).HasScepter());
     }
 
-    Y_UNIT_TEST(RecoveryReproposesPossiblyChosenProposal) {
+    Y_UNIT_TEST_TWIN(RecoveryReproposesPossiblyChosenProposal, fullParent) {
         TCommitConfirmationFixture fixture(true);
         fixture.Start(true);
         auto updated = MakeNextConfig(fixture.Config);
+        if constexpr (!fullParent) {
+            SetCompactParent(updated, fixture.Config);
+        }
         updated.MutableSelfManagementConfig()->SetAutomaticBootstrap(true);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&updated);
         auto collected = MakeCollectedConfigs(fixture.Config, {2, 3});
@@ -3807,7 +3819,7 @@ selector_config: []
         UNIT_ASSERT(result.ConfigToPropose);
         UNIT_ASSERT(result.PropositionBase);
         UNIT_ASSERT_VALUES_EQUAL(result.ConfigToPropose->GetFingerprint(), updated.GetFingerprint());
-        UNIT_ASSERT_VALUES_EQUAL(result.PropositionBase->GetFingerprint(), updated.GetFingerprint());
+        UNIT_ASSERT_VALUES_EQUAL(result.PropositionBase->SerializeAsString(), fixture.Config.SerializeAsString());
         UNIT_ASSERT(result.ConfigToPropose->GetSelfManagementConfig().GetAutomaticBootstrap());
         UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig().GetFingerprint(),
             fixture.Config.GetFingerprint());
@@ -7309,6 +7321,63 @@ selector_config: []
         return config;
     }
 
+    Y_UNIT_TEST_TWIN(RecoveredTakedownUsesCompleteParent, fullParent) {
+        using TKeeper = NStorage::TDistributedConfigKeeper;
+        TCommitConfirmationFixture fixture(true, 8);
+        auto& bridge = fixture.Runtime.GetAppDataBridgeConfig();
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        fixture.Config = MakeBridgeStorageConfig();
+        for (const auto& node : fixture.Config.GetAllNodes()) {
+            fixture.Metadata(node.GetNodeId()).MutableCommittedStorageConfig()->CopyFrom(fixture.Config);
+        }
+        fixture.Start(false, &bridge);
+
+        // The recovering root is one generation behind the config that granted the lease.
+        auto parent = MakeNextConfig(fixture.Config);
+        auto enabled = bridge;
+        enabled.SetEnableLocalLeaseConfirmation(true);
+        bool changed = false;
+        UNIT_ASSERT(!NStorage::UpdatePileRegistry(enabled, &parent, &bridge, &bridge, &changed));
+        UNIT_ASSERT(!TKeeper::TransformConfigBeforeCommit(&parent));
+        TKeeper::UpdateFingerprint(&parent);
+        const auto pile = TBridgePileId::FromPileIndex(1);
+        UNIT_ASSERT(NBridge::GetLocalLeaseGrant(parent, pile));
+
+        auto next = MakeNextConfig(parent, parent.GetGeneration() + 1);
+        next.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::SUSPENDED);
+        UNIT_ASSERT(!TKeeper::TransformConfigBeforeCommit(&next));
+        UNIT_ASSERT(!NBridge::GetLocalLeaseGrant(next, pile));
+        if constexpr (!fullParent) {
+            SetCompactParent(next, parent);
+        }
+        TKeeper::UpdateFingerprint(&next);
+
+        auto collect = [&](const auto& committed) {
+            auto collected = MakeCollectedConfigs(fixture.Config, {1, 2, 3, 4, 5, 6, 7, 8});
+            AddCollectedConfig(collected, committed, {1, 2, 3, 4, 5, 6, 7, 8});
+            AddCollectedConfig(collected, next, {1, 2, 3, 4, 5, 6, 7, 8}, false);
+            return ProcessCollectedConfigs(fixture, collected, true);
+        };
+        auto result = collect(fixture.Config);
+        if constexpr (!fullParent) {
+            // With just a compact parent, direct publication must go through a new proposal.
+            UNIT_ASSERT(result.RequiresRecoveryProposition);
+            UNIT_ASSERT(!result.PropositionBase);
+            UNIT_ASSERT(result.ConfigToPropose);
+            UNIT_ASSERT_VALUES_EQUAL(result.ConfigToPropose->SerializeAsString(), next.SerializeAsString());
+            result = collect(parent);
+        }
+        UNIT_ASSERT(result.RetryAt);
+        UNIT_ASSERT(!result.RecoveredConfig);
+        SimUntil(fixture.Runtime, [] { return false; }, NBridge::PileLeaseDuration + TDuration::Seconds(1));
+        result = collect(fullParent ? fixture.Config : parent);
+        UNIT_ASSERT_C(!result.ErrorReason, result.ErrorReason.value_or(""));
+        UNIT_ASSERT(!result.RequiresRecoveryProposition);
+        UNIT_ASSERT(result.RecoveredConfig);
+        UNIT_ASSERT_VALUES_EQUAL(result.RecoveredConfig->SerializeAsString(), next.SerializeAsString());
+    }
+
     Y_UNIT_TEST(RecoveredLayoutChangeNeedsPileLeaseQuorum) {
         TCommitConfirmationFixture fixture(true, 8);
         auto& bridge = fixture.Runtime.GetAppDataBridgeConfig();
@@ -7342,6 +7411,8 @@ selector_config: []
         auto result = ProcessCollectedConfigs(fixture, collected, true);
         UNIT_ASSERT_C(!result.ErrorReason, result.ErrorReason.value_or(""));
         UNIT_ASSERT(result.RequiresRecoveryProposition);
+        UNIT_ASSERT(result.PropositionBase);
+        UNIT_ASSERT_VALUES_EQUAL(result.PropositionBase->SerializeAsString(), current.SerializeAsString());
         UNIT_ASSERT_VALUES_EQUAL(result.ConfigToPropose->GetFingerprint(), next.GetFingerprint());
 
         // A majority of the old layout in just one pile is enough, and no grant needs to expire.

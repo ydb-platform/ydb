@@ -418,8 +418,7 @@ namespace NKikimr::NStorage {
     TMonotonic TDistributedConfigKeeper::GetPileLeaseGate(const TProposition& proposition,
             const TEvGather::TProposeStorageConfig& res) const {
         const THashSet<ui64> kept = GetGrantKeys(proposition.StorageConfig);
-        const auto *base = proposition.StorageConfig.HasPrevConfig() ? &proposition.StorageConfig.GetPrevConfig() : nullptr;
-        auto retired = GetRetiredGrantKeys(kept, base);
+        auto retired = GetRetiredGrantKeys(kept, proposition.Base.get());
 
         // the leases from the beats the nodes accepting the proposition have acknowledged (see HasPileLeaseQuorum)
         const TMonotonic now = TActivationContext::Monotonic();

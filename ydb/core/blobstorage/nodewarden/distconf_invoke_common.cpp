@@ -613,16 +613,19 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (!propositionBase && !RecoveryProposition) {
-            propositionBase = Self->StorageConfig.get();
+        TStorageConfigPtr base;
+        if (propositionBase) {
+            base = std::make_shared<NKikimrBlobStorage::TStorageConfig>(*propositionBase);
+        } else if (!RecoveryProposition) {
+            base = Self->StorageConfig;
         }
 
-        if (propositionBase && !propositionBase->GetGeneration() && !fromBootstrap) {
+        if (base && !base->GetGeneration() && !fromBootstrap) {
             throw TExError() << "First distconf config-changing command has to be BootstrapCluster";
         }
 
         Y_ABORT_UNLESS(InvokePipelineGeneration == Self->InvokePipelineGeneration);
-        auto error = InvokeOtherActor(*Self, &TDistributedConfigKeeper::StartProposition, config, propositionBase,
+        auto error = InvokeOtherActor(*Self, &TDistributedConfigKeeper::StartProposition, config, std::move(base),
                                       SelfId(), mindPrev, AdvancesConflictingGeneration, RecoveryProposition);
         if (error) {
             YDB_LOG_DEBUG("Config update validation failed",

@@ -705,13 +705,24 @@ namespace NKikimr::NStorage {
         }
 
         if (recoveryProposal) {
+            // The ancestry check found the immediate parent as an independent record in this collection.
+            const auto& parent = persistentConfigs.at(TStorageConfigMeta(recoveryProposal->GetPrevConfig())).Config;
             return {.RecoveredConfig = *persistedConfig,
                     .RequiresRecoveryProposition = true,
-                    .PropositionBase = *recoveryProposal,
+                    .PropositionBase = parent,
                     .ConfigToPropose = *recoveryProposal};
         }
         if (persistedConfig && !persistedPublished && persistedConfig->GetGeneration() > StorageConfig->GetGeneration()) {
-            const auto *parent = persistedConfig->HasPrevConfig() ? &persistedConfig->GetPrevConfig() : nullptr;
+            const TStorageConfigMeta parentMeta(persistedConfig->GetPrevConfig());
+            const auto it = persistentConfigs.find(parentMeta);
+            const auto *parent = parentMeta == TStorageConfigMeta(*StorageConfig)
+                ? StorageConfig.get()
+                : it != persistentConfigs.end() ? &it->second.Config : nullptr;
+            // 26.4 also embeds the full parent, minus its own PrevConfig. A compact parent from main
+            // omits the drive layout and lease grants for non-bootstrap proposals.
+            if (!parent && persistedConfig->GetPrevConfig().HasBlobStorageConfig()) {
+                parent = &persistedConfig->GetPrevConfig();
+            }
             auto& drives = persistentConfigs.at(TStorageConfigMeta(*persistedConfig)).HavingDisksProposedOrCommitted;
             const auto until = GetRecoveredRetirement(*persistedConfig, parent, drives);
             if (!until) { // proposed again to get through the gate
@@ -877,12 +888,11 @@ namespace NKikimr::NStorage {
         }
 
         const bool advancesConflict = IsConflictingGenerationAdvance(proposition);
-        const auto *base = proposition.StorageConfig.HasPrevConfig() ? &proposition.StorageConfig.GetPrevConfig() : nullptr;
         if (!IsPropositionCurrent(proposition)) {
             finishWithError("Configuration changed while proposing; configuration recovery is required");
             ScheduleConfigRecovery();
         } else if (TStringStream err; HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(),
-                *Cfg, proposition.MindPrev, &err) && HasPileLeaseQuorum(base, successfulDisks, &err)) {
+                *Cfg, proposition.MindPrev, &err) && HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err)) {
             // Apply the config once the leases of the grants it retires have run out. A queued failover waits too,
             // as it would have to recover the proposition with quorum anyway.
             const TMonotonic now = TActivationContext::Monotonic();
@@ -1487,7 +1497,7 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
-            const NKikimrBlobStorage::TStorageConfig *propositionBase, TActorId actorId, bool mindPrev,
+            TStorageConfigPtr propositionBase, TActorId actorId, bool mindPrev,
             bool advancesConflictingGeneration, bool recoveryProposition) {
         // ensure we are not proposing any other config right now
         Y_ABORT_UNLESS(!CurrentProposition);
@@ -1496,7 +1506,6 @@ namespace NKikimr::NStorage {
             if (!CheckFingerprint(*configToPropose)) {
                 return "Recovery proposition fingerprint is incorrect";
             }
-            propositionBase = configToPropose->HasPrevConfig() ? &configToPropose->GetPrevConfig() : nullptr;
         } else {
             if (propositionBase) {
                 if (propositionBase->GetGeneration() == configToPropose->GetGeneration()) {
@@ -1526,7 +1535,7 @@ namespace NKikimr::NStorage {
         YDB_LOG_INFO("StartProposition",
             {"marker", "NWDC60"},
             {"configToPropose", *configToPropose},
-            {"propositionBase", propositionBase},
+            {"propositionBase", propositionBase.get()},
             {"storageConfig", StorageConfig.get()},
             {"actorId", actorId});
 
@@ -1546,6 +1555,7 @@ namespace NKikimr::NStorage {
         // remember proposition
         CurrentProposition.emplace(TProposition{
             .StorageConfig = *configToPropose,
+            .Base = std::move(propositionBase),
             .ActorId = actorId,
             .MindPrev = mindPrev,
             .ConfigRecoveryGeneration = ConfigRecoveryGeneration,

@@ -4046,13 +4046,16 @@ public:
     TKqpTableWriteActor* EnsureWriteActor(const TWriteSettings& settings, TWriteInfo& writeInfo,
             const TTableId& tableId, const TString& tablePath,
             const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> keyColumns) {
+        // A stream write creates index writers from the same sink settings as the user table.
+        const bool collectAffectedRows = settings.TransactionSettings.CollectAffectedRows
+            && tableId.PathId == settings.TableId.PathId && !settings.IsIndexImplTable;
         auto& actors = writeInfo.Actors;
         if (actors.contains(tableId.PathId)) {
             auto* actor = actors.at(tableId.PathId).WriteActor;
             if (!CheckSchemaVersion(actor, tableId, tablePath)) {
                 return nullptr;
             }
-            actor->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows);
+            actor->SetCollectAffectedRows(collectAffectedRows);
             return actor;
         }
 
@@ -4072,7 +4075,7 @@ public:
                 ? settings.TransactionSettings.MvccSnapshot
                 : std::nullopt),
             settings.TransactionSettings.LockMode,
-            settings.TransactionSettings.CollectAffectedRows,
+            collectAffectedRows,
             TxManager,
             SessionActorId,
             Counters,
@@ -4685,7 +4688,7 @@ public:
                 return std::nullopt;
             }
             writeInfo.Actors.at(settings.TableId.PathId).WriteActor
-                ->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows);
+                ->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows && !settings.IsIndexImplTable);
         }
 
         // Ensure lock actor for main table (pessimistic_none only)
@@ -4742,6 +4745,10 @@ public:
 
         if (!BuildMainTableWriteTask(settings, token, writeInfo, writes, lookups, locks)) {
             return std::nullopt;
+        }
+
+        if (settings.TransactionSettings.CollectAffectedRows) {
+            AffectedRowsTargets.insert(settings.TablePath);
         }
 
         return token;
@@ -6768,6 +6775,16 @@ public:
         });
         TKqpTableWriterStatistics::AddLockStats(&result, LocksBrokenAsBreaker, LocksBrokenAsVictim, BreakerQuerySpanIds,
                                                 DeferredBreakerQuerySpanIds, DeferredBreakerNodeIds);
+        // An empty DML input can finish without any shard request that reports a table access.
+        if (!AffectedRowsTargets.empty()) {
+            for (const auto& table : result.GetTables()) {
+                AffectedRowsTargets.erase(table.GetTablePath());
+            }
+            for (const auto& path : AffectedRowsTargets) {
+                result.AddTables()->SetTablePath(path);
+            }
+            AffectedRowsTargets.clear();
+        }
         return result;
     }
 
@@ -6860,6 +6877,8 @@ private:
     // The same table must not appear in both sets.
     THashSet<TPathId> StreamWrittenIndexImplTables;
     THashSet<TPathId> DirectWrittenIndexImplTables;
+    // Include these DML targets in affected-row statistics even if the input was empty.
+    THashSet<TString> AffectedRowsTargets;
 
     bool IsImmediateCommit = false;
     bool TxPlanned = false;

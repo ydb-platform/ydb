@@ -203,7 +203,8 @@ def _set_node_errors(node_errors: list[NodeErrors]) -> str:
     <a target="_blank" href="https://coredumps.yandex-team.ru/v3/cores/{core_id}" style="background-color: #{color}">{core_hash}</a></br>'
             else:
                 host_cores[node.node.host] += f'{node.node.slot.split(" @ ")[0]} - <div style="background-color: #{color}">{core_hash}</div></br>'
-    for host, problems in host_errors.items():
+    for host in sorted(host_errors.keys() | host_cores.keys()):
+        problems = host_errors[host]
         html += '<tr>'
         html += f'<td>{host}</td>'
         html += f'<td>{'<br/>'.join(problems.values())}</td>'

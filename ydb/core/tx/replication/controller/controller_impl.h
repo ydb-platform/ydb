@@ -6,8 +6,10 @@
 #include "partition_split_merge_transitions.h"
 #include "private_events.h"
 #include "public_events.h"
+#include "replica_checksum_table.h"
 #include "replication.h"
 #include "schema.h"
+#include "schema_sync.h"
 #include "session_info.h"
 #include "sys_params.h"
 #include "worker_lag_expiry_queue.h"
@@ -18,10 +20,12 @@
 #include <ydb/core/protos/counters_replication.pb.h>
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
+#include <ydb/core/tx/replication/checksum/checksum.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/util/backoff.h>
+
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
@@ -29,6 +33,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
+#include <util/generic/set.h>
 #include <util/stream/fwd.h>
 
 #include <optional>
@@ -69,8 +74,7 @@ private:
         Altering = 2,
         Applied = 3,
         Error = 4,
-        FlushingTarget = 5,
-        Verifying = 6,
+        Verifying = 5,
     };
 
     struct TSchemaBarrier {
@@ -83,11 +87,9 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
-        // These IDs remain in AssignedTxIds after their target-only commits.
-        // The next ordinary global commit retires them across all targets.
-        TVector<ui64> TargetFlushTxIds;
-        size_t NextTargetFlushTxId = 0;
+        const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
 
         bool IsDestinationSchemaReady() const {
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;
@@ -117,6 +119,27 @@ private:
             return IsInProgress()
                 || (Phase == ESchemaBarrierPhase::Applied && !AreAllWorkersCompleted());
         }
+    };
+
+    struct TSchemaBarrierRelease {
+        NKikimrReplication::TSchemaChange Change;
+        TVector<std::pair<TWorkerId, ui64>> Workers;
+
+        void Prepare(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, ESchemaBarrierPhase phase, NIceDb::TNiceDb& db);
+        void Send(TController& controller, const TActorContext& ctx) const;
+    };
+
+    struct TChecksumCleanup {
+        struct TSnapshotToDiscard {
+            TString Database;
+            TString Path;
+            TRowVersion Version;
+        };
+
+        TVector<TSchemaBarrierRelease> Barriers;
+        TVector<TSnapshotToDiscard> Snapshots;
+
+        void Complete(TController& controller, const TActorContext& ctx) const;
     };
 
 public:
@@ -151,6 +174,8 @@ private:
     void Handle(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvAssignStreamName::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDropStreamResult::TPtr& ev, const TActorContext& ctx);
@@ -200,9 +225,12 @@ private:
     bool IsValidWorker(const TWorkerId& id) const;
     bool HasWorkerSession(const TWorkerId& id, ui32 nodeId) const;
     bool TracksSourceOffsets(const TWorkerId& id) const;
+    // A ROW index build ends its fill on a heartbeat that older writers cannot read.
+    bool NeedsRowIndexHeartbeats(const TWorkerId& id) const;
     void SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const;
     void DeleteProcessedSourceOffsets(ui64 replicationId, ui64 targetId, NIceDb::TNiceDb&);
     void StopWorkersForMismatch(ui64 replicationId, const TActorContext& ctx);
+    void StopIndexedTableWorkers(const std::pair<ui64, ui64>& key);
     TWorkerInfo* GetOrCreateWorker(const TWorkerId& id);
     void BootWorker(ui32 nodeId, const TWorkerId& id, const NKikimrReplication::TRunWorkerCommand& cmd);
     void ReplaySchemaChangeRecovery(ui32 nodeId, const TWorkerId& id);
@@ -229,6 +257,24 @@ private:
     void ProcessCreateStreamQueue(const TActorContext& ctx);
     void ProcessDropStreamQueue(const TActorContext& ctx);
     void RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId);
+    ui64 PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
+        const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
+    static void SaveNotReplicatedIndexes(NIceDb::TNiceDb& db, ui64 rid, TReplication::ITarget& target,
+        const TVector<TString>& indexes, const TActorContext& ctx);
+    void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
+    TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
+    TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
+    bool IsSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
+    bool IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
+    bool RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication); // under DONE no round retries them; true if any
+    static bool HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table);
+    static bool IsParkedTable(const TReplication::ITarget& target);
+    static void EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication);
+    void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, bool retryFailed = true);
+    void BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, const TString& issue, TInstant now);
+    // With now, a failed removal waits out the object's backoff; DONE and DROP retry it at once.
+    void ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target,
+        std::optional<TInstant> now);
 
     // local transactions
     class TTxInitSchema;
@@ -239,6 +285,7 @@ private:
     class TTxDropReplication;
     class TTxDescribeReplication;
     class TTxDiscoveryTargetsResult;
+    class TTxSchemaSyncRoundResult;
     class TTxAssignStreamName;
     class TTxCreateStreamResult;
     class TTxDropStreamResult;
@@ -257,6 +304,8 @@ private:
     class TTxRunWorker;
     class TTxRemoveWorker;
     class TTxCompleteWorkerSet;
+    class TTxChecksum;
+    class TTxChecksumSnapshot;
     class TTxSchemaChangeReport;
     class TTxSchemaChangeWorkerDataEnd;
     class TTxSchemaChangeDstAlterTxId;
@@ -273,6 +322,7 @@ private:
     void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDescribeReplication(TEvPrivate::TEvDescribeTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDiscoveryTargetsResult(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
+    void RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
     void RunTxAssignStreamName(TEvPrivate::TEvAssignStreamName::TPtr& ev, const TActorContext& ctx);
     void RunTxCreateStreamResult(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDropStreamResult(TEvPrivate::TEvDropStreamResult::TPtr& ev, const TActorContext& ctx);
@@ -296,10 +346,31 @@ private:
     void RunTxSchemaChangeDstAlterResult(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResumeDeferredAlter(TEvPrivate::TEvResumeDeferredAlter::TPtr& ev, const TActorContext& ctx);
 
+    void Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& ctx);
+    void Handle(NChecksum::TEvResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
+    TReplicaChecksumTable* FindOrCreateReplicaCheck(
+        const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
+    void ObserveChecksumResult(
+        const std::pair<ui64, ui64>& key,
+        const NKikimrReplication::TSchemaChange& schema,
+        NIceDb::TNiceDb& db,
+        TInstant now,
+        TChecksumCleanup& cleanup);
+    void StartChecksumSnapshot(
+        const std::pair<ui64, ui64>& key, TRowVersion version, const TString& database, const TString& path, const TActorContext& ctx);
+    TReplicaChecksumTable* FindReplicaCheck(const std::pair<ui64, ui64>& key, TRowVersion version);
+    void ReleaseReplicaCheckIfNeeded(
+        const std::pair<ui64, ui64>& key, TReplicaChecksumTable& check, NIceDb::TNiceDb& db, TChecksumCleanup& cleanup);
+    void SaveChecksumChanges(const std::pair<ui64, ui64>& key, TReplicaChecksumTable& check, NIceDb::TNiceDb& db);
+    bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;
+    bool AbortChecksums(const TReplication& replication, NIceDb::TNiceDb& db, TInstant now);
+    void RunTxChecksum(const TActorContext& ctx);
+    void ProgressChecksumsAndAlters(const TActorContext& ctx);
+
     void StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
-    void StartSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
-    void StopSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key);
+    void EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
     bool IsReadingWorker(const TWorkerId& id) const;
@@ -307,8 +378,9 @@ private:
     bool EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb& db, const TActorContext& ctx);
     bool AdvanceCollectingSchemaBarrier(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, NIceDb::TNiceDb& db, const TActorContext& ctx);
     void StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
+    void MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx);
     bool HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const;
-    bool HasPendingTargetFlushTxId(const TSchemaBarrier& barrier) const;
+    bool HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const;
     bool BlocksGlobalCommit(const TSchemaBarrier& barrier) const;
     void AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db);
 
@@ -363,12 +435,39 @@ private:
     TWorkerLagExpiryQueue LagExpiryQueue;
     bool LagExpiryScheduled = false;
     THashSet<TWorkerId> StoppingWorkers;
+    THashSet<std::pair<ui64, ui64>> TargetsWithStoppedIndexedTable;
     static constexpr TDuration WorkerLagTimeout = TDuration::Seconds(60);
     THashSet<std::pair<ui64, ui64>> CompleteWorkerSets;
     TMap<std::pair<ui64, ui64>, TSchemaBarrier> SchemaBarriers;
     THashMap<std::pair<ui64, ui64>, TActorId> SchemaChangeDstAlterers;
+
+    struct TTargetChecksums {
+        TMap<TRowVersion, TReplicaChecksumTable> Checks;
+        // Check state and retained comparisons have independent storage lifetimes.
+        TSet<TRowVersion> CheckStateVersions;
+        TSet<TRowVersion> Results;
+
+        TReplicaChecksumTable* FindOrCreateCheck(TRowVersion version, TInstant now, bool create);
+        void RestoreCheck(TRowVersion version, const TString& data);
+        void RestoreResult(TRowVersion version, const TString& data);
+        void Remove(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db) const;
+        void PruneResults(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db);
+        void PruneCheckStates(const std::pair<ui64, ui64>& key, const TSchemaBarrier* barrier, NIceDb::TNiceDb& db);
+        bool ShouldReleaseBarrier(const TSchemaBarrier& barrier) const;
+    };
+
+    THashMap<std::pair<ui64, ui64>, TTargetChecksums> ChecksumStates;
+    struct TChecksumQuery {
+        std::pair<ui64, ui64> Target;
+        TRowVersion SourceSnapshot;
+    };
+    THashMap<TActorId, TChecksumQuery> ChecksumQueries;
+    bool ChecksumTimerScheduled = false;
+
     THashSet<ui64> DeferredAlters;
     THashSet<TWorkerId> BootQueue;
+    // Why the last boot pass held back a queued worker.
+    THashMap<TWorkerId, TStringBuf> BootSkipReasons;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;
     THashSet<TWorkerId> RemoveQueue;
     TPartitionSplitMergeTransitions SplitMergeTransitions;
@@ -407,8 +506,6 @@ private:
     bool PendingRecheck = false;
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
-    THashMap<ui64, std::pair<ui64, ui64>> SchemaTargetFlushes;
-    std::optional<std::pair<ui64, ui64>> ActiveSchemaTargetFlush;
     THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
     static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
     static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);

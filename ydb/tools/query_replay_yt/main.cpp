@@ -20,6 +20,7 @@
 #include <util/string/split.h>
 #include <util/system/fs.h>
 #include <util/datetime/base.h>
+#include <util/generic/yexception.h>
 #include <exception>
 
 using namespace NActors;
@@ -28,7 +29,6 @@ namespace {
 
 constexpr size_t MaxOutputFieldBytes = 1024 * 1024; // 1 MiB per heavy text field
 constexpr TStringBuf TruncatedSuffix = "...[truncated]";
-
 TString TruncateOutputField(TString value, TStringBuf fieldName, TStringBuf queryId) {
     if (value.size() <= MaxOutputFieldBytes) {
         return value;
@@ -87,6 +87,7 @@ class TQueryReplayMapper
     ui32 ActorSystemThreadsCount = 5;
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
+    bool UdfLoadFailed = false;
 
 public:
     static TString GetFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) {
@@ -124,7 +125,6 @@ public:
         }
     }
 
-public:
     TQueryReplayMapper() = default;
 
     Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError);
@@ -147,17 +147,36 @@ public:
         NKikimr::NMiniKQL::TUdfModuleRemappings remappings;
         THashSet<TString> usedUdfPaths;
 
-        for(const auto& [realPath, udfPath]: GetJobFiles(UdfFiles)) {
-            if (usedUdfPaths.insert(udfPath).second) {
-                if (NFs::Exists(udfPath)) {
-                    FunctionRegistry->LoadUdfs(udfPath, remappings, 0);
-                    continue;
+        auto tryLoadUdf = [&](const TString& path) -> bool {
+            try {
+                THashSet<TString> loadedModules;
+                FunctionRegistry->LoadUdfs(path, remappings, 0, {}, &loadedModules);
+                if (loadedModules.empty()) {
+                    Cerr << "Failed to load UDF '" << path
+                        << "': no UDF modules registered" << Endl;
+                    UdfLoadFailed = true;
+                    return false;
                 }
+                return true;
+            } catch (const yexception& e) {
+                Cerr << "Failed to load UDF '" << path << "': " << e.what() << Endl;
+                UdfLoadFailed = true;
+                return false;
+            }
+        };
 
-                if (NFs::Exists(realPath)) {
-                    FunctionRegistry->LoadUdfs(realPath, remappings, 0);
-                    continue;
-                }
+        for (const auto& [realPath, udfPath] : GetJobFiles(UdfFiles)) {
+            if (!usedUdfPaths.insert(udfPath).second) {
+                continue;
+            }
+            if (NFs::Exists(udfPath)) {
+                tryLoadUdf(udfPath);
+            } else if (NFs::Exists(realPath)) {
+                tryLoadUdf(realPath);
+            } else {
+                Cerr << "Failed to load UDF '" << realPath << "': file not found"
+                    << " (also missing as '" << udfPath << "' in job cwd)" << Endl;
+                UdfLoadFailed = true;
             }
         }
 
@@ -255,6 +274,10 @@ public:
     void Finish(NYT::TTableWriter<NYT::TNode>*) override {
         ActorSystem->Stop();
     }
+
+    bool HasUdfLoadFailed() const {
+        return UdfLoadFailed;
+    }
 };
 
 static NYT::TTableSchema OutputSchema() {
@@ -326,11 +349,21 @@ int main(int argc, const char** argv) {
         }
 
         auto result = fakeMapper.RunReplay(std::move(queryJson));
+        if (!result) {
+            if (fakeMapper.HasUdfLoadFailed()) {
+                Cerr << "One or more --udf-file failed to load" << Endl;
+            }
+            return EXIT_FAILURE;
+        }
 
         auto status = result.Get()->Status;
         TString failReason = TQueryReplayMapper::GetFailReason(status);
         Cerr << failReason << Endl;
         Cerr << result.Get()->Message << Endl;
+        if (fakeMapper.HasUdfLoadFailed()) {
+            Cerr << "One or more --udf-file failed to load" << Endl;
+            return EXIT_FAILURE;
+        }
         return 0;
     }
 
@@ -350,7 +383,11 @@ int main(int argc, const char** argv) {
     auto userJobSpec = NYT::TUserJobSpec();
     userJobSpec.MemoryLimit(5_GB);
 
-    for(const auto& [udf, udfInJob]: GetJobFiles(config.UdfFiles)) {
+    for (const auto& [udf, udfInJob] : GetJobFiles(config.UdfFiles)) {
+        if (!NFs::Exists(udf)) {
+            Cerr << "Skipping missing --udf-file for YT upload: " << udf << Endl;
+            continue;
+        }
         userJobSpec.AddLocalFile(udf, NYT::TAddLocalFileOptions().PathInJob(udfInJob));
     }
 

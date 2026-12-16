@@ -236,6 +236,8 @@ STATEFN(TNodeWarden::StateOnline) {
         fFunc(TEvBlobStorage::EvNodeConfigScatter, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeConfigGather, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeConfigInvokeOnRoot, ForwardToDistributedConfigKeeper);
+        fFunc(TEvBlobStorage::EvNodeConfigBeat, ForwardToDistributedConfigKeeper);
+        fFunc(TEvBlobStorage::EvNodeConfigBeatAck, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeWardenDynamicConfigSubscribe, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeWardenDynamicConfigPush, ForwardToDistributedConfigKeeper);
         fFunc(TEvBlobStorage::EvNodeWardenUpdateCache, ForwardToDistributedConfigKeeper);
@@ -706,6 +708,7 @@ void TNodeWarden::Bootstrap() {
 
     InferPDiskSlotCountSettings.CopyFrom(Cfg->BlobStorageConfig->GetInferPDiskSlotCountSettings());
     VDiskHeapAllocatorNumLeadingDisks = Cfg->BlobStorageConfig->GetVDiskHeapAllocatorNumLeadingDisks();
+    VDiskFreshLogoBlobBTreeNumLeadingDisks = Cfg->BlobStorageConfig->GetVDiskFreshLogoBlobBTreeNumLeadingDisks();
     ui32 blobStorageConfigItem = NKikimrConsole::TConfigItem::BlobStorageConfigItem;
     Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
         new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(blobStorageConfigItem));
@@ -759,7 +762,7 @@ void TNodeWarden::HandleReadCache() {
 
                 if (ex) {
                     std::rethrow_exception(ex);
-                } else if (!google::protobuf::TextFormat::ParseFromString(data, &proto)) {
+                } else if (!ParseCache(data, proto)) {
                     throw yexception() << "failed to parse node warden cache protobuf";
                 }
 
@@ -1673,6 +1676,7 @@ void TNodeWarden::Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPt
         const auto& bsConfig = record.GetConfig().GetBlobStorageConfig();
         ApplyReplBrokerConfig(bsConfig.GetServiceSet().GetReplBrokerConfig());
         VDiskHeapAllocatorNumLeadingDisks = bsConfig.GetVDiskHeapAllocatorNumLeadingDisks();
+        VDiskFreshLogoBlobBTreeNumLeadingDisks = bsConfig.GetVDiskFreshLogoBlobBTreeNumLeadingDisks();
         const auto& inferSettings = bsConfig.GetInferPDiskSlotCountSettings();
         auto equals = ::google::protobuf::util::MessageDifferencer::Equals;
         if (!equals(InferPDiskSlotCountSettings, inferSettings)) {
@@ -2111,6 +2115,10 @@ bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& app
     if (appConfig.HasBridgeConfig()) {
         const auto& p = appConfig.GetBridgeConfig().GetPiles();
         for (int i = 0; i < p.size(); ++i) {
+            if (const auto error = NStorage::ValidateBackupPileConfig(p[i].GetType(), p[i].HasBackup() ? &p[i].GetBackup() : nullptr)) {
+                *errorReason = TStringBuilder() << "pile '" << p[i].GetName() << "': " << *error;
+                return false;
+            }
             if (!p[i].HasName()) {
                 *errorReason = "missing pile name";
                 return false;

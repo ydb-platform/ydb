@@ -233,19 +233,21 @@ namespace {
         return found.front();
     }
 
-    // One character per VDisk of the group in order-number order, as its gauges report the heap it latched at start:
-    // '1' for the stripe heap, '0' for the size-class one.
-    TString HeapModes(TEnvironmentSetup& env, ui32 groupId) {
+    TString VDiskModes(TEnvironmentSetup& env, ui32 groupId, const char* offGauge, const char* onGauge) {
         const auto info = env.GetGroupInfo(groupId);
         TString modes;
         for (ui32 orderNumber = 0; orderNumber < info->GetTotalVDisksNum(); ++orderNumber) {
             const auto state = VDiskStateCounters(env, groupId, orderNumber, info->GetActorId(orderNumber));
-            const i64 sizeClass = state->GetCounter("HeapAllocatorSizeClass")->Val();
-            const i64 stripe = state->GetCounter("HeapAllocatorStripe")->Val();
-            UNIT_ASSERT_VALUES_EQUAL_C(sizeClass + stripe, 1, "orderNumber# " << orderNumber);
-            modes.push_back(stripe ? '1' : '0');
+            const i64 off = state->GetCounter(offGauge)->Val();
+            const i64 on = state->GetCounter(onGauge)->Val();
+            UNIT_ASSERT_VALUES_EQUAL_C(off + on, 1, "orderNumber# " << orderNumber);
+            modes.push_back(on ? '1' : '0');
         }
         return modes;
+    }
+
+    TString HeapModes(TEnvironmentSetup& env, ui32 groupId) {
+        return VDiskModes(env, groupId, "HeapAllocatorSizeClass", "HeapAllocatorStripe");
     }
 
     // Restarts just these VDisks, so that each one latches the record its NodeWarden holds now.
@@ -730,6 +732,49 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
         RestartVDisks(env, groupId, {0, 1, 2, 3, 4, 5, 6, 7});
         UNIT_ASSERT_VALUES_EQUAL(HeapModes(env, groupId), "11111111");
         UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, generation);
+    }
+
+    Y_UNIT_TEST(FreshLogoBlobBTreePoolOverride) {
+        TEnvironmentSetup env({
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .VDiskFreshLogoBlobBTreeNumLeadingDisks = 2,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const ui32 groupId = env.GetGroups().front();
+        auto modes = [&] {
+            return VDiskModes(env, groupId, "FreshLogoBlobIndexSkipList", "FreshLogoBlobIndexBTree");
+        };
+        auto update = [&](std::optional<ui32> count) {
+            NKikimrBlobStorage::TConfigRequest request;
+            auto* cmd = request.AddCommand()->MutableUpdateStoragePoolSettings();
+            cmd->SetBoxId(1);
+            cmd->SetStoragePoolId(1);
+            if (count) {
+                cmd->MutableSettings()->SetVDiskFreshLogoBlobBTreeNumLeadingDisks(*count);
+            } else {
+                cmd->AddReset("VDiskFreshLogoBlobBTreeNumLeadingDisks");
+            }
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+            const auto settings = ReadStoragePool(env).GetSettings();
+            UNIT_ASSERT_VALUES_EQUAL(settings.HasVDiskFreshLogoBlobBTreeNumLeadingDisks(), bool(count));
+            if (count) {
+                UNIT_ASSERT_VALUES_EQUAL(settings.GetVDiskFreshLogoBlobBTreeNumLeadingDisks(), *count);
+            }
+        };
+        UNIT_ASSERT_VALUES_EQUAL(modes(), "11000000");
+        update(0);
+        UNIT_ASSERT_VALUES_EQUAL(modes(), "11000000");
+        RestartVDisks(env, groupId, {0, 1});
+        UNIT_ASSERT_VALUES_EQUAL(modes(), "00000000");
+        update(1);
+        RestartVDisks(env, groupId, {0, 1});
+        UNIT_ASSERT_VALUES_EQUAL(modes(), "10000000");
+        update(std::nullopt);
+        RestartVDisks(env, groupId, {1});
+        UNIT_ASSERT_VALUES_EQUAL(modes(), "11000000");
     }
 
     // DefineStoragePool, as Console issues it from its own template, neither carries nor resets the settings.

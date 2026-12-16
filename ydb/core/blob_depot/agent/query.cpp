@@ -105,24 +105,32 @@ namespace NKikimr::NBlobDepot {
 
         std::unique_ptr<IEventHandle> p(ev.Release());
 
-        if (Mode != EMode::Connected || !PendingEventQ.empty()) {
-            size_t size;
-            TInstant deadline = TInstant::Max();
-            const auto inspect = [&](const auto& request) {
-                size = request.CalculateSize();
-                if constexpr (requires { request.Deadline; }) {
-                    deadline = request.Deadline;
-                }
-            };
-            switch (type) {
-#define XX(TYPE) case TEvBlobStorage::TYPE: inspect(*p->Get<TEvBlobStorage::T##TYPE>()); break;
-                ENUMERATE_INCOMING_EVENTS(XX)
-#undef XX
-                default:
-                    Y_ABORT();
+        size_t size = sizeof(IEventHandle) + sizeof(TQuery);
+        TInstant deadline = TInstant::Max();
+        const auto inspect = [&](const auto& request) {
+            size += request.CalculateSize();
+            if constexpr (requires { request.ExtraBlockChecks; }) {
+                size += request.ExtraBlockChecks.size() * sizeof(request.ExtraBlockChecks.front());
             }
+            if constexpr (requires { request.Diffs; }) {
+                for (size_t i = 0; i < request.DiffCount; ++i) {
+                    size += request.Diffs[i].Buffer.size();
+                }
+            }
+            if constexpr (requires { request.Deadline; }) {
+                deadline = request.Deadline;
+            }
+        };
+        switch (type) {
+#define XX(TYPE) case TEvBlobStorage::TYPE: inspect(*p->Get<TEvBlobStorage::T##TYPE>()); break;
+            ENUMERATE_INCOMING_EVENTS(XX)
+#undef XX
+            default:
+                Y_ABORT();
+        }
 
-            if (size > MaxPendingEventBytes - PendingEventBytes) {
+        if (Mode != EMode::Connected || !PendingEventQ.empty()) {
+            if (size > MaxRequestBytes - RequestBytes) {
                 ++*PendingEventQueueOverflows;
                 CreateQuery<0>(std::move(p), received)->EndWithError(NKikimrProto::ERROR, "pending event queue overflow");
                 return;
@@ -133,13 +141,18 @@ namespace NKikimr::NBlobDepot {
             auto item = PendingEventQ.insert(PendingEventQ.end(), TPendingEvent{
                 std::move(p), size, received, expiration.AtRequestDeadline, {}});
             item->ExpirationIt = PendingEventExpirations.emplace(expiration.Time, item);
-            PendingEventBytes += size;
+            RequestBytes += size;
 
             ++*PendingEventQueueItems;
             *PendingEventQueueBytes += size;
             SchedulePendingEventQueueWatchdog();
         } else {
-            ProcessStorageEvent(std::move(p), received);
+            // The executor can send a GC batch larger than the budget. The agent splits it
+            // only after admission, so allow one such batch to run alone.
+            if (type == TEvBlobStorage::EvCollectGarbage) {
+                size = Min(size, MaxRequestBytes);
+            }
+            ProcessStorageEvent(std::move(p), received, size);
         }
     }
 
@@ -150,7 +163,7 @@ namespace NKikimr::NBlobDepot {
                 ExpirePendingEvent(PendingEventQ.begin());
             } else {
                 auto item = ExtractPendingEvent(PendingEventQ.begin());
-                ProcessStorageEvent(std::move(item.Event), item.Received);
+                ProcessStorageEvent(std::move(item.Event), item.Received, item.Size);
             }
             if (!PendingEventQ.empty() && EventBudgetUsed(timer, ++processed)) {
                 if (!ProcessPendingEventInFlight) {
@@ -175,8 +188,8 @@ namespace NKikimr::NBlobDepot {
         PendingEventExpirations.erase(std::exchange(item.ExpirationIt, {}));
         PendingEventQ.erase(it);
 
-        Y_ABORT_UNLESS(PendingEventBytes >= item.Size);
-        PendingEventBytes -= item.Size;
+        Y_ABORT_UNLESS(RequestBytes >= item.Size);
+        RequestBytes -= item.Size;
         --*PendingEventQueueItems;
         *PendingEventQueueBytes -= item.Size;
         return item;
@@ -200,7 +213,7 @@ namespace NKikimr::NBlobDepot {
         }
     }
 
-    void TBlobDepotAgent::ProcessStorageEvent(std::unique_ptr<IEventHandle> ev, TMonotonic received) {
+    void TBlobDepotAgent::ProcessStorageEvent(std::unique_ptr<IEventHandle> ev, TMonotonic received, size_t size) {
         TQuery *query = CreateQuery<0>(std::move(ev), received);
         YDB_LOG_DEBUG("New query",
             {"marker", "BDA13"},
@@ -210,6 +223,9 @@ namespace NKikimr::NBlobDepot {
         if (!TabletId) {
             query->EndWithError(NKikimrProto::ERROR, "group is in error state");
         } else if (!query->CheckDeadline(TActivationContext::Monotonic())) {
+            if (!query->TryCharge(size)) {
+                return query->EndWithError(NKikimrProto::TRYLATER_SIZE, "agent request size limit exceeded");
+            }
             query->Start();
         }
     }
@@ -366,9 +382,21 @@ namespace NKikimr::NBlobDepot {
     }
 
     TBlobDepotAgent::TQuery::~TQuery() {
+        Y_DEBUG_ABORT_UNLESS(ChargedBytes <= Agent.RequestBytes);
+        Agent.RequestBytes -= ChargedBytes;
         if (!Destroyed) {
             Agent.QueryWatchdogMap.erase(QueryWatchdogMapIter);
         }
+    }
+
+    bool TBlobDepotAgent::TQuery::TryCharge(size_t bytes) {
+        if (bytes > MaxRequestBytes - Agent.RequestBytes) {
+            ++*Agent.PendingEventQueueOverflows;
+            return false;
+        }
+        Agent.RequestBytes += bytes;
+        ChargedBytes += bytes;
+        return true;
     }
 
     void TBlobDepotAgent::TQuery::CheckQueryExecutionTime(TMonotonic now) {
@@ -396,6 +424,15 @@ namespace NKikimr::NBlobDepot {
         }
         EndWithError(NKikimrProto::TIMEOUT, "request deadline exceeded");
         return true;
+    }
+
+    void TBlobDepotAgent::TQuery::LimitHotWriteCreditWait() {
+        if (Deadline == TInstant::Max()) {
+            // Allow cooling to retry after one stalled upload before giving up on admission.
+            const auto timeout = 2 * GetS3PutTimeout(Agent.S3BackendSettings->GetSettings(), AppData()->AwsClientConfig);
+            Deadline = TActivationContext::Now() + timeout;
+            DeadlineMonotonic = TActivationContext::Monotonic() + timeout;
+        }
     }
 
     void TBlobDepotAgent::TQuery::LimitS3Deadline(TInstant callerDeadline) {

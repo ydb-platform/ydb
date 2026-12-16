@@ -36,7 +36,7 @@ def parse_args(argv):
     return parsed + [argv[i + 1 :]]
 
 
-def add_error_prone_to_cmd(error_prone_tool, cmd):
+def add_error_prone_to_cmd(error_prone_tool, cmd, plugin_paths):
     if not error_prone_tool:
         return cmd
     error_prone_flags = []
@@ -47,14 +47,16 @@ def add_error_prone_to_cmd(error_prone_tool, cmd):
         elif '-proc:none' != f:  # Remove disabling AP when error_prone present
             cmd_wo_epf.append(f)
     cmd = cmd_wo_epf
+    # Error Prone plugins (NullAway and friends) live next to error_prone.jar on the processorpath.
+    processorpath = os.pathsep.join([error_prone_tool] + [p for p in plugin_paths if p])
     if '-processor' in cmd:
         classpath = get_classpath(cmd)
         if classpath:
-            error_prone_tool = error_prone_tool + os.pathsep + classpath
+            processorpath = processorpath + os.pathsep + classpath
     return (
         cmd
         + JAVA10_EXPORTS
-        + ['-processorpath', error_prone_tool, '-XDcompilePolicy=byfile']
+        + ['-processorpath', processorpath, '-XDcompilePolicy=byfile']
         + [' '.join(['-Xplugin:ErrorProne'] + error_prone_flags)]
     )
 

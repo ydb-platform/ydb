@@ -520,6 +520,20 @@
             "uri": "file://test.test_datetime-date_tz_expand_gmt-default.txt-Results_/extracted"
         }
     ],
+    "test.test[dynamic_library-query_library_import--Debug]": [
+        {
+            "checksum": "32e8517e970c7258405b410948474e58",
+            "size": 421,
+            "uri": "https://{canondata_backend}/1936842/fc6f50902fd3c13f3b2b6c10a04b6f9b0c84d7c2/resource.tar.gz#test.test_dynamic_library-query_library_import--Debug_/opt.yql"
+        }
+    ],
+    "test.test[dynamic_library-query_library_import--Results]": [
+        {
+            "checksum": "d9f5bf8565395deee05090ac2a6f50cf",
+            "size": 696,
+            "uri": "https://{canondata_backend}/1936842/fc6f50902fd3c13f3b2b6c10a04b6f9b0c84d7c2/resource.tar.gz#test.test_dynamic_library-query_library_import--Results_/results.txt"
+        }
+    ],
     "test.test[expr-as_dict_tuple_key-default.txt-Debug]": [
         {
             "checksum": "d7d8984857c539592bebaacd8344006f",

@@ -397,6 +397,42 @@ public:
     }
 };
 
+class TDynamicImport final: public TCallNode {
+public:
+    TDynamicImport(TPosition pos, const TVector<TNodePtr>& args)
+        : TCallNode(pos, "LazyBind!", 2, 2, args)
+    {
+    }
+
+    bool DoInit(TContext& ctx, ISource* src) override {
+        if (!ctx.EnsureAvailable(Pos_, NYql::NFeature::DynamicLibrary) || !ValidateArguments(ctx)) {
+            return false;
+        }
+        const auto* name = Args_[0]->GetLiteral("String");
+        const auto* symbol = Args_[1]->GetLiteral("String");
+        if (!name || !symbol) {
+            ctx.Error(Pos_) << "DynamicImport requires literal module name and symbol strings";
+            return false;
+        }
+        if (name->empty() || symbol->empty()) {
+            ctx.Error(Pos_) << "DynamicImport module name and symbol name must not be empty";
+            return false;
+        }
+        if (name->Contains('/')) {
+            ctx.Error(Pos_) << "Dynamic library name must not contain '/': " << *name;
+            return false;
+        }
+        const TString moduleName = TStringBuilder() << "/dynlib/" << *name;
+        Args_[0] = BuildQuotedAtom(Args_[0]->GetPos(), moduleName);
+        Args_[1] = BuildQuotedAtom(Args_[1]->GetPos(), *symbol);
+        return TCallNode::DoInit(ctx, src);
+    }
+
+    TPtr DoClone() const override {
+        return new TDynamicImport(GetPos(), CloneContainer(Args_));
+    }
+};
+
 class TYqlData: public TCallNode {
 public:
     TYqlData(TPosition pos, const TString& type, const TVector<TNodePtr>& args)
@@ -3334,6 +3370,7 @@ struct TBuiltinFuncData {
 
             // Atom builtins
             {"asatom", {"AsAtom", "Normal", BuildSimpleBuiltinFactoryCallback<TYqlAsAtom>()}},
+            {"dynamicimport", {"DynamicImport", "Normal", BuildSimpleBuiltinFactoryCallback<TDynamicImport>(), NYql::NFeature::DynamicLibrary.MinLangVer}},
             {"secureparam", {"SecureParam", "Normal", BuildNamedBuiltinFactoryCallback<TYqlAtom>("SecureParam")}},
 
             {"void", {"Void", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("Void", 0, 0)}},

@@ -94,6 +94,11 @@ private:
     void HandleConnectResult(
         const NKikimr::NDDisk::TEvConnectResult::TPtr& ev,
         const NActors::TActorContext& ctx);
+    void CompleteConnect(
+        ui64 requestId,
+        TEvTransportPrivate::TConnect::TResult result,
+        TEvTransportPrivate::TConnect& request);
+    void CompletePBufferConnection(ui64 requestId, ui32 status, TString reason);
     void HandleGetPersistentBufferRegistrationTokenResult(
         const NKikimr::NDDisk::TEvGetPersistentBufferRegistrationTokenResult::
             TPtr& ev,
@@ -108,7 +113,6 @@ private:
     void HandleRegisterPersistentBufferUndelivery(
         const NKikimr::NDDisk::TEvRegisterPersistentBuffer::TPtr& ev,
         const NActors::TActorContext& ctx);
-    void CompletePBufferConnection(ui64 requestId, ui32 status, TString reason);
     void SendPBufferRegistration(
         ui64 requestId,
         const NActors::TActorContext& ctx);

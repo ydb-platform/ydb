@@ -3328,6 +3328,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     void TestReplicationBackupRestore(const TMaybe<ESecretType>& tokenSecretType) {
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         server.GetRuntime()->GetAppData().FeatureFlags.SetEnableSchemaSecrets(tokenSecretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", server.GetPort());
@@ -3364,6 +3365,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         AssertAuthAndSecretTypes(config);
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         server.GetRuntime()->GetAppData().FeatureFlags.SetEnableSchemaSecrets(config.SecretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", server.GetPort());
@@ -3408,6 +3410,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         using namespace fmt::literals;
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecrets(false);
 
         const auto endpoint = Sprintf("localhost:%u", server.GetPort());
         auto driver = TDriver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root").SetAuthToken("root@builtin"));
@@ -3467,6 +3470,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     void TestExternalDataSourceBackupRestore(const TMaybe<ESecretType>& secretType, EAuthType authType) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        config.MutableFeatureFlags()->SetDisableOldSecrets(false);
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
         TKikimrWithGrpcAndRootSchema server(config);
         server.GetRuntime()->GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
@@ -3511,6 +3515,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     Y_UNIT_TEST_TWIN(RestoreExternalDataSourceWithoutSecret, UseSchemeSecret) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        config.MutableFeatureFlags()->SetDisableOldSecrets(false);
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
         TKikimrWithGrpcAndRootSchema server(config);
         server.GetRuntime()->GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
@@ -3729,6 +3734,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
 
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        config.MutableFeatureFlags()->SetDisableOldSecrets(false);
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
         TKikimrWithGrpcAndRootSchema server(config);
 
@@ -3840,6 +3846,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     Y_UNIT_TEST(TestReplaceRestoreOptionOnNonExistingSchemeObjects) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);
+        config.MutableFeatureFlags()->SetDisableOldSecrets(false);
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
         TKikimrWithGrpcAndRootSchema server(config);
 
@@ -4504,6 +4511,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         using namespace fmt::literals;
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecrets(false);
 
         const auto endpoint = Sprintf("localhost:%u", server.GetPort());
         auto driver = TDriver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root").SetAuthToken("root@builtin"));
@@ -5600,6 +5608,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         TS3TestEnv testEnv(alwaysSetSystemOwner);
         auto& featureFlags = testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags;
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableSchemaSecrets(tokenSecretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", testEnv.GetServer().GetPort());
@@ -5636,6 +5645,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         TS3TestEnv testEnv(alwaysSetSystemOwner);
         auto& featureFlags = testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags;
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableSchemaSecrets(tokenSecretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", testEnv.GetServer().GetPort());
@@ -5704,6 +5714,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         auto& featureFlags = testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags;
         featureFlags.SetEnableExternalDataSources(true);
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableSchemaSecrets(secretType == ESecretType::SecretTypeScheme);
 
         const auto endpoint = Sprintf("localhost:%u", testEnv.GetServer().GetPort());

@@ -83,7 +83,7 @@ class PatchPolicy:
 def load_patch_policy(path: Path, flag: str) -> PatchPolicy:
     """Read the trusted Codecov YAML's JSON form, never a second threshold.
 
-    The workflow uses Ruby's safe YAML loader (already used by helper CI) so
+    The workflow uses Ruby's safe YAML loader to pass config as JSON, so
     this offline checker needs no additional Python packages. Missing, auto or
     ambiguous patch targets are errors, not a fallback to a hardcoded value.
     """
@@ -485,8 +485,15 @@ def check(args: argparse.Namespace) -> int:
     if args.check_result:
         # A low score is a valid measurement. The commit status gets the
         # failing conclusion; the job that produced the result succeeds.
+        # Also report the full component total from the same verified file,
+        # independent of whether any measured lines intersected the patch.
+        report_lines = sum(len(report["coverage"]) for report in reports.values())
+        report_hits = sum(line["coverage"] == "H" for report in reports.values() for line in report["coverage"])
         try:
-            result = {**totals.check_result(policy), "upload_name": receipt.name}
+            result = {
+                **totals.check_result(policy), "upload_name": receipt.name,
+                "report_totals": {"lines": report_lines, "hits": report_hits},
+            }
             args.check_result.write_text(json.dumps(result) + "\n", encoding="utf-8")
         except OSError as exc:
             raise CoverageError("could not write the patch check result") from exc

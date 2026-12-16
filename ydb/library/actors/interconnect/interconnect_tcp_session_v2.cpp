@@ -54,10 +54,9 @@ namespace NActors {
 
     void TInterconnectSessionTCPv2::Init(const TSessionParams& params) {
         Params = params;
-        // v2 does not support encryption
-        Y_ABORT_UNLESS(!Params.Encryption);
+        Y_ABORT_UNLESS(!Params.AuthOnly);
         Proxy->Metrics->SetPeerScopeId(Params.PeerScopeId);
-        Proxy->Metrics->SetConnected(0);
+        Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V2);
         SetPrefix(YDB_LOG_CREATE_MESSAGE(
             {"selfActorKind", "SessionV2"},
             {"selfActorId", SelfId()},
@@ -81,21 +80,26 @@ namespace NActors {
             {"sender", ev->Sender},
             {"self", ev->Get()->Self},
             {"peer", ev->Get()->Peer},
-            {"socket", i64(*ev->Get()->Socket)});
+            {"socket", i64(*ev->Get()->Socket)},
+            {"compression", Params.GetCompressionName()});
 
         Socket = std::move(ev->Get()->Socket);
         XdcSocket = std::move(ev->Get()->XdcSocket);
 
-        Proxy->Metrics->SetConnected(1);
+        Proxy->Metrics->SetConnected(1, EInterconnectSessionVersion::V2);
 
         // Register the socket with the shared io_uring engine and start driving traffic.
         Y_ABORT_UNLESS(Proxy->Common->UringEngineV2);
         auto onDisconnectCallback = [selfId = SelfId(), as = TActivationContext::ActorSystem()](TDisconnectReason reason) {
             as->Send(selfId, new TEvPrivate::TEvTerminate(reason));
         };
-        SetNonBlock(*Socket, false);
+        // OpenSSL performs nonblocking socket operations on encrypted sessions; plain sessions use io_uring
+        // data operations and can leave the descriptor in blocking mode.
+        if (!Params.Encryption) {
+            SetNonBlock(*Socket, false);
+        }
         const bool useXdc = Params.UseExternalDataChannel && XdcSocket;
-        if (useXdc) {
+        if (useXdc && !Params.Encryption) {
             SetNonBlock(*XdcSocket, false);
         }
         EngineHandle = Proxy->Common->UringEngineV2->Register(Socket, SelfId(), Params.PeerScopeId,
@@ -123,7 +127,7 @@ namespace NActors {
 
         Proxy->UpdateErrorStateLog(TActivationContext::Now(), "close_socket", reason.ToString().data());
         Proxy->Metrics->IncDisconnections();
-        Proxy->Metrics->SetConnected(0);
+        Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V2);
         Proxy->RegisterDisconnect();
 
         IActor::InvokeOtherActor(*Proxy, &TInterconnectProxyTCP::UnregisterSession, this);
@@ -274,12 +278,11 @@ namespace NActors {
         str << "<table class=\"table\">";
         str << "<tr><td>EngineHandle</td><td>" << EngineHandle << "</td></tr>";
         str << "<tr><td>Subscribers.size()</td><td>" << Subscribers.size() << "</td></tr>";
+        str << "<tr><td>Params.Encryption</td><td>" << Params.Encryption << "</td></tr>";
         str << "<tr><td>Params.UseExternalDataChannel</td><td>" << Params.UseExternalDataChannel << "</td></tr>";
         str << "<tr><td>Params.UseCompressionZstd</td><td>" << Params.UseCompressionZstd << "</td></tr>";
         str << "<tr><td>Params.UseXdcCompression</td><td>" << Params.UseXdcCompression << "</td></tr>";
-        const TV2CompressionMode compression = GetCompressionMode();
-        str << "<tr><td>Compression</td><td>" << (compression.Xdc ? "zstd main+xdc" : compression.Main ? "zstd main" : "none")
-            << "</td></tr>";
+        str << "<tr><td>Compression</td><td>" << Params.GetCompressionName() << "</td></tr>";
         str << "</table>";
         str << "</div></div>";
         Proxy->Common->UringEngineV2->IssueMonRequest(EngineHandle, std::move(ev));

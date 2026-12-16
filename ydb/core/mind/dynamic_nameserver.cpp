@@ -454,7 +454,8 @@ void TDynamicNameserver::SendNodesList(TActorId recipient, bool onlyAliveDynamic
                 newExpire = std::min(newExpire, pr.second.EffectiveExpire(EnableLongLease));
                 if (newPileMap) {
                     TNodeLocation location(pr.second.Location);
-                    // pile name may be omitted for the implicit pile
+                    // pile name may be omitted for the implicit pile; until bridge info comes, such node is left out
+                    // of the map in multi-pile config, as only the pile registry knows the implicit pile
                     if (BridgeInfo) {
                         if (const auto *pile = BridgeInfo->ResolvePile(location.GetBridgePileName())) {
                             newPileMap->at(pile->BridgePileId.GetPileIndex()).push_back(pr.first);

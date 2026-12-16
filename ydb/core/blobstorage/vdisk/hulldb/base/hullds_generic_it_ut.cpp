@@ -1,7 +1,8 @@
-#include "hullds_generic_it.h"
+#include "hullds_heap_it.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_ut.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/deque.h>
 #include <util/stream/null.h>
 
 // change to Cerr if you want logging
@@ -11,13 +12,56 @@ using namespace NKikimr;
 
 Y_UNIT_TEST_SUITE(THullDsGenericNWayIt) {
 
+    struct TBatchIterator {
+        TDeque<int>& Batch;
+
+        bool Valid() const { return !Batch.empty(); }
+        int GetCurKey() const { return Batch.front(); }
+
+        template <bool Forward, class TMerger>
+        void PutToMergerAndAdvance(TMerger* merger) {
+            static_assert(Forward);
+            merger->push_back(GetCurKey());
+            Batch.pop_front();
+        }
+    };
+
+    Y_UNIT_TEST(RefilledSourceRejoinsAtItsNextKey) {
+        TDeque<int> first{1, 3};
+        TDeque<int> second{1};
+        THeapIterator<int, true, TBatchIterator> it;
+        const auto a = it.Add(TBatchIterator{first});
+        const auto b = it.Add(TBatchIterator{second});
+        it.ActivateSource(a);
+        it.ActivateSource(b);
+        TVector<int> records;
+        it.PutToMergerAndAdvance(&records);
+        UNIT_ASSERT_VALUES_EQUAL(records, (TVector<int>{1, 1}));
+        UNIT_ASSERT_VALUES_EQUAL(it.GetCurKey(), 3);
+
+        second.push_back(2);
+        it.ActivateSource(b);
+        it.PutToMergerAndAdvance(&records);
+        it.PutToMergerAndAdvance(&records);
+        UNIT_ASSERT(!it.Valid());
+
+        first.push_back(4);
+        it.ActivateSource(a);
+        it.PutToMergerAndAdvance(&records);
+        UNIT_ASSERT_VALUES_EQUAL(records, (TVector<int>{1, 1, 2, 3, 4}));
+        UNIT_ASSERT(!it.Valid());
+    }
+
     Y_UNIT_TEST(ForwardIteration) {
         TIntContainer ds1(TVector<int>{1, 4, 5, 7, 8, 10});
         TIntContainer ds2(TVector<int>{2, 4, 5, 6, 8, 9, 10, 11, 15});
         TIntContainer ds3(TVector<int>{4, 6, 8, 9});
 
         TVector<int> allData;
-        TGenericNWayForwardIterator<int, TVectorIt> it(nullptr, {&ds1, &ds2, &ds3});
+        THeapIterator<int, true, TVectorIt> it;
+        for (auto* data : {&ds1, &ds2, &ds3}) {
+            it.Add(TVectorIt(nullptr, data));
+        }
         // full iteration
         it.SeekToFirst();
         while (it.Valid()) {
@@ -44,8 +88,7 @@ Y_UNIT_TEST_SUITE(THullDsGenericNWayIt) {
 
         // copy iterator
         it.Seek(10);
-        STR << "ToString: " << it.ToString() << "\n";
-        TGenericNWayForwardIterator<int, TVectorIt> it2(it);
+        auto it2 = it;
         UNIT_ASSERT(it2.Valid() && it2.GetCurKey() == 10);
         allData.clear();
         while (it2.Valid()) {
@@ -61,7 +104,10 @@ Y_UNIT_TEST_SUITE(THullDsGenericNWayIt) {
         TIntContainer ds3(TVector<int>{4, 6, 8, 9});
 
         TVector<int> allData;
-        TGenericNWayBackwardIterator<int, TVectorIt> it(nullptr, {&ds1, &ds2, &ds3});
+        THeapIterator<int, false, TVectorIt> it;
+        for (auto* data : {&ds1, &ds2, &ds3}) {
+            it.Add(TVectorIt(nullptr, data));
+        }
         // full iteration
         it.Seek(17);
         while (it.Valid()) {
@@ -88,8 +134,7 @@ Y_UNIT_TEST_SUITE(THullDsGenericNWayIt) {
 
         // copy iterator
         it.Seek(10);
-        STR << "ToString: " << it.ToString() << "\n";
-        TGenericNWayBackwardIterator<int, TVectorIt> it2(it);
+        auto it2 = it;
         UNIT_ASSERT(it2.Valid() && it2.GetCurKey() == 10);
         allData.clear();
         while (it2.Valid()) {

@@ -446,6 +446,20 @@ struct TCommonAppOptions {
             .RequiredArgument("ADDR").StoreResult(&NodeAddress);
         opts.AddLongOption("bridge-pile-name", "pile name for bridged mode")
             .RequiredArgument("PILE").StoreResult(&BridgePileName);
+        // The configs dispatcher replays the startup arguments when rebuilding its candidate configuration.
+        // Only the server command acts on these options.
+        opts.AddLongOption("bridge-failover-pile", "Disconnect this primary pile once at startup after it has been stopped or fenced")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-new-primary", "Make this synchronized pile the new primary by starting a node in it")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-expected-generation",
+            "Latest committed bridge cluster-state generation. Independently verify the generation and that the new "
+            "primary was SYNCHRONIZED in that state before attempting failover. The starting pile's local state can be stale")
+            .RequiredArgument("GENERATION");
+        opts.AddLongOption("bridge-failover-attempt-file",
+            "Unused absolute path in a trusted directory on persistent local storage. The server creates this file "
+            "before attempting startup failover. Keep the file and remove the startup failover options after the attempt")
+            .RequiredArgument("PATH");
         opts.AddLongOption("node-host", "hostname for dynamic node")
             .RequiredArgument("NAME").StoreResult(&NodeHost);
         opts.AddLongOption("node-resolve-host", "resolve hostname for dynamic node")
@@ -1213,6 +1227,9 @@ public:
 
     void ValidateOptions(const NLastGetopt::TOpts& opts, const NLastGetopt::TOptsParseResult& parseResult) override {
         MbusAppOptions.ValidateCliOptions(opts, parseResult);
+        if (parseResult.Has("bridge-failover-pile") && !CommonAppOptions.IsStaticNode()) {
+            throw TMisuseException() << "Startup bridge failover requires a static storage node";
+        }
     }
 
     void Parse(const TVector<TString>& freeArgs, NYamlConfig::IConfigSwissKnife* csk) override {

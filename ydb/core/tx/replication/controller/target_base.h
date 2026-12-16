@@ -82,6 +82,9 @@ public:
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
 
+    const TVector<TString>& GetNotReplicatedIndexes() const override;
+    void SetNotReplicatedIndexes(const TVector<TString>& value) override;
+
     void AddWorker(ui64 id) override;
     void RemoveWorker(ui64 id) override;
     TVector<ui64> GetWorkers() const override;
@@ -97,6 +100,11 @@ public:
 
     TString GetSrcIndexPath() const override;
 
+    bool HasOwnershipMark() const override { return true; }
+    bool RunsWorkers() const override { return true; }
+    bool CreatesDstWhilePaused() const override { return true; }
+    bool CleansDstBeforeStream() const override { return false; }
+
 private:
     TReplication* const Replication;
     const ETargetKind Kind;
@@ -109,6 +117,7 @@ private:
     EStreamState StreamState = EStreamState::Ready;
     std::optional<bool> StreamSchemaChanges;
     TString Issue;
+    TVector<TString> NotReplicatedIndexes;
     bool IndexBuild = false;
 
     TActorId DstCreator;

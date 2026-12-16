@@ -2862,6 +2862,39 @@ THashMap<TString, TPragmaDescr>::value_type TableElemExt(TPragmaDescr pragma) {
 
 THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
+        .CanonicalName = "DynamicLibrary",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            auto& ctx = query.Context();
+            if (!ctx.EnsureAvailable(ctx.Pos(), NYql::NFeature::DynamicLibrary)) {
+                return {};
+            }
+            if ((values.size() != 2 && values.size() != 3) || pragmaValueDefault) {
+                query.Error() << "Expected module name, content and optional syntax for DynamicLibrary";
+                return {};
+            }
+            TString name;
+            TString syntax = "yql";
+            if (!values[0].GetLiteral(name, ctx) || (values.size() == 3 && !values[2].GetLiteral(syntax, ctx))) {
+                return {};
+            }
+            if (name.empty()) {
+                query.Error() << "Dynamic library name must not be empty";
+                return {};
+            }
+            if (name.Contains('/')) {
+                query.Error() << "Dynamic library name must not contain '/': " << name;
+                return {};
+            }
+            if (syntax != "yql" && syntax != "yqls") {
+                query.Error() << "Dynamic library syntax must be 'yql' or 'yqls'";
+                return {};
+            }
+            return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "DynamicLibrary", values, /*valueDefault=*/false);
+        },
+    }),
+    TableElemExt({
         .CanonicalName = "Udf",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
@@ -4111,7 +4144,7 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
         }
     }
 
-    const bool withConfigure = prefix || normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "udf" || normalizedPragma == "layer";
+    const bool withConfigure = prefix || normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "udf" || normalizedPragma == "layer" || normalizedPragma == "dynamiclibrary";
     const bool hasLexicalScope = withConfigure || LexicalScopePragmas.contains(normalizedPragma);
     const bool withFileAlias = normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "library" || normalizedPragma == "udf";
     const bool allowTopLevelPragmas = TopLevel_ || AllowTopLevelPragmas_;

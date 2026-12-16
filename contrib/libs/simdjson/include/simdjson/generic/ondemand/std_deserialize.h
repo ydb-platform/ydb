@@ -6,12 +6,15 @@
 #include "simdjson/generic/ondemand/object.h"
 #include "simdjson/generic/ondemand/array.h"
 #include "simdjson/generic/ondemand/base.h"
+#include "simdjson/annotations.h"
 #endif // SIMDJSON_CONDITIONAL_INCLUDE
 
 #include <concepts>
 #include <limits>
+#include <type_traits>
 #if SIMDJSON_STATIC_REFLECTION
 #error #include <meta>
+#include <vector>
 // #include <static_reflection> // for std::define_static_string - header not available yet
 #endif
 
@@ -36,10 +39,25 @@ error_code tag_invoke(deserialize_tag, auto &val, T &out) noexcept {
 
 template <std::floating_point T>
 error_code tag_invoke(deserialize_tag, auto &val, T &out) noexcept {
-  double x;
-  SIMDJSON_TRY(val.get_double().get(x));
-  out = static_cast<T>(x);
-  return SUCCESS;
+  if constexpr (std::is_same_v<T, float>) {
+    // Going through binary64 and then rounding to binary32 would round twice
+    // and could produce a value that is not the float nearest to the JSON
+    // number, so we parse to binary32 directly.
+    return val.get_float().get(out);
+#if SIMDJSON_SUPPORTS_FLOAT32_T
+  } else if constexpr (std::is_same_v<T, std::float32_t>) {
+    // Same reason as float.
+    float x;
+    SIMDJSON_TRY(val.get_float().get(x));
+    out = static_cast<T>(x);
+    return SUCCESS;
+#endif // SIMDJSON_SUPPORTS_FLOAT32_T
+  } else {
+    double x;
+    SIMDJSON_TRY(val.get_double().get(x));
+    out = static_cast<T>(x);
+    return SUCCESS;
+  }
 }
 
 template <std::signed_integral T>
@@ -73,12 +91,83 @@ error_code tag_invoke(deserialize_tag, auto &val, char &out) noexcept {
 // any string-like type (can be constructed from std::string_view)
 template <concepts::constructible_from_string_view T, typename ValT>
 error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(std::is_nothrow_constructible_v<T, std::string_view>) {
+  if constexpr (std::is_same_v<T, std::string>) {
+    // get_string(std::string&) has a faster path for short strings.
+    return val.get_string(out);
+  }
   std::string_view str;
   SIMDJSON_TRY(val.get_string().get(str));
-  out = T{str};
+  if constexpr (requires { out.assign(str.data(), str.size()); }) {
+    // Copy straight into out (e.g., std::string): building a temporary and
+    // move-assigning it is markedly slower.
+    out.assign(str.data(), str.size());
+  } else {
+    out = T{str};
+  }
   return SUCCESS;
 }
 
+#if SIMDJSON_SUPPORTS_CHAR8_T
+// any C++20 char8_t string-like type (can be constructed from std::u8string_view),
+// such as std::u8string
+template <concepts::constructible_from_u8string_view T, typename ValT>
+error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(std::is_nothrow_constructible_v<T, std::u8string_view>) {
+  std::u8string_view str;
+  SIMDJSON_TRY(val.get_u8string().get(str));
+  if constexpr (requires { out.assign(str.data(), str.size()); }) {
+    // Copy straight into out (e.g., std::u8string), as for std::string above.
+    out.assign(str.data(), str.size());
+  } else {
+    out = T{str};
+  }
+  return SUCCESS;
+}
+#endif // SIMDJSON_SUPPORTS_CHAR8_T
+
+
+namespace details {
+// Whether to deserialize the elements of the container T directly into a new
+// element (emplace_one(out) and then get) rather than into a temporary that is
+// then moved into the container. A temporary of a trivially copyable type lives
+// in registers and is cheap to move, and value-initializing a small element in
+// place costs more than it saves (GCC zeroes it with rep stos). But moving a
+// large element, or a string (whose deserialization then needs a temporary
+// string and a move assignment of its own), is expensive.
+template <typename T>
+concept deserialize_in_place =
+    concepts::returns_reference<T> && requires(T &c) { c.pop_back(); } &&
+    !std::is_trivially_copyable_v<typename T::value_type> &&
+    (sizeof(typename T::value_type) > 32 || concepts::constructible_from_string_view<typename T::value_type>);
+
+// A container with try_emplace_back, such as std::inplace_vector, has a fixed
+// capacity and throws when it is exceeded.
+template <typename T>
+concept fixed_capacity = requires(T &c, typename T::value_type &&v) {
+  c.try_emplace_back(std::move(v));
+  { c.size() } -> std::convertible_to<size_t>;
+  { c.max_size() } -> std::convertible_to<size_t>;
+};
+
+// Removes the last element of the container on destruction while armed.
+template <typename T>
+struct pop_back_guard {
+  T &container;
+  bool armed{true};
+  ~pop_back_guard() {
+    if (armed) { container.pop_back(); }
+  }
+};
+
+// Empties the optional on destruction while armed.
+template <typename T>
+struct reset_guard {
+  T &optional;
+  bool armed{true};
+  ~reset_guard() {
+    if (armed) { optional.reset(); }
+  }
+};
+} // namespace details
 
 /**
  * STL containers have several constructors including one that takes a single
@@ -95,7 +184,7 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
       "The specified type inside the container must itself be deserializable");
   static_assert(
       std::is_default_constructible_v<value_type>,
-      "The specified type inside the container must default constructible.");
+      "The specified type inside the container must be default constructible.");
   SIMDJSON_IMPLEMENTATION::ondemand::array arr;
   if constexpr (std::is_same_v<std::remove_cvref_t<ValT>, SIMDJSON_IMPLEMENTATION::ondemand::array>) {
     arr = val;
@@ -103,22 +192,84 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     SIMDJSON_TRY(val.get_array().get(arr));
   }
 
-  for (auto v : arr) {
-    if constexpr (concepts::returns_reference<T>) {
-      if (auto const err = v.get<value_type>().get(concepts::emplace_one(out));
-          err) {
-        // If an error occurs, the empty element that we just inserted gets
-        // removed. We're not using a temp variable because if T is a heavy
-        // type, we want the valid path to be the fast path and the slow path be
-        // the path that has errors in it.
-        if constexpr (requires { out.pop_back(); }) {
-          static_cast<void>(out.pop_back());
+  if constexpr (std::is_same_v<T, std::vector<value_type>> && !std::is_same_v<value_type, bool>) {
+    // Collect the elements in a per-thread scratch vector that keeps its
+    // capacity from call to call, then move them into out after reserving the
+    // exact size: out is allocated once instead of being regrown. A nested
+    // array of the same type finds the scratch busy and takes the paths below.
+    // Prior related work: jsonifier keeps a thread-local vector and sizes the
+    // caller's vector from that element count (parse_impl.hpp,
+    // https://github.com/nihilai-collective/Jsonifier).
+    struct scratch_space {
+      std::vector<value_type> elements{};
+      bool busy{false};
+    };
+    static thread_local scratch_space scratch;
+    if (!scratch.busy && out.empty()) {
+      struct release_scratch {
+        scratch_space &s;
+        T &out;
+        size_t parsed{0};
+        bool complete{false};
+        // On an error or an exception, out gets the elements parsed so far (as
+        // with the loops below), without allocating. Kept out of the hot path.
+        simdjson_never_inline void keep_parsed() noexcept {
+          s.elements.resize(parsed);
+          out.swap(s.elements);
         }
-        return err;
+        ~release_scratch() {
+          if (simdjson_unlikely(!complete)) { keep_parsed(); }
+          s.elements.clear();
+          // Do not hold on to the memory of a very large array.
+          if (s.elements.capacity() * sizeof(value_type) > (1 << 20)) { std::vector<value_type>().swap(s.elements); }
+          s.busy = false;
+        }
+      } release{scratch, out};
+      scratch.busy = true;
+      for (auto v : arr) {
+        SIMDJSON_TRY(v.get<value_type>(scratch.elements.emplace_back()));
+        release.parsed++;
       }
-    } else {
+      if constexpr (std::is_trivially_copyable_v<value_type>) {
+        out.assign(scratch.elements.begin(), scratch.elements.end());
+        release.complete = true;
+      } else if (sizeof(value_type) <= 32 && scratch.elements.capacity() / 2 < release.parsed) {
+        // Hand the buffer over only when it is at least half full, so that out
+        // does not keep the capacity of an earlier, larger array. Swapping
+        // large structs is slower than moving them (recipe_book benchmark).
+        size_t const capacity = scratch.elements.capacity();
+        out.swap(scratch.elements);
+        release.complete = true;
+        if (capacity * sizeof(value_type) <= (1 << 20)) { scratch.elements.reserve(capacity); }
+      } else {
+        out.reserve(release.parsed);
+        release.complete = true;
+        for (auto &e : scratch.elements) { out.emplace_back(std::move(e)); }
+      }
+      return SUCCESS;
+    }
+  }
+  if constexpr (details::deserialize_in_place<T>) {
+    for (auto v : arr) {
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
+      auto &slot = concepts::emplace_one(out);
+      // An error or an exception (a user tag_invoke may throw) must not leave
+      // a partially deserialized element behind.
+      details::pop_back_guard<T> guard{out};
+      SIMDJSON_TRY(v.get<value_type>(slot));
+      guard.armed = false;
+    }
+  } else {
+    for (auto v : arr) {
+      // Deserialize into a temporary first: an error or an exception (a user
+      // tag_invoke may throw) must not leave a default-constructed element behind.
+      if constexpr (details::fixed_capacity<T>) {
+        if (out.size() >= out.max_size()) { return CAPACITY; }
+      }
       value_type temp;
-      if (auto const err = v.get<value_type>().get(temp); err) {
+      if (auto const err = v.get<value_type>(temp); err) {
         return err;
       }
       concepts::emplace_one(out, std::move(temp));
@@ -132,35 +283,22 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
  * We want to support std::map and std::unordered_map but only for
  * string-keyed types.
  */
- template <concepts::string_view_keyed_map T, typename ValT>
+template <concepts::string_view_keyed_map T, typename ValT>
 error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   using value_type = typename std::remove_cvref_t<T>::mapped_type;
   static_assert(
-     deserializable<value_type, ValT>,
-     "The specified value type inside the container must itself be deserializable");
+      deserializable<value_type, SIMDJSON_IMPLEMENTATION::ondemand::value>,
+      "The specified value type inside the container must itself be deserializable");
   static_assert(
       std::is_default_constructible_v<value_type>,
-      "The specified value type inside the container must default constructible.");
- SIMDJSON_IMPLEMENTATION::ondemand::object obj;
- SIMDJSON_TRY(val.get_object().get(obj));
- for (auto field : obj) {
-    std::string_view key;
-    SIMDJSON_TRY(field.unescaped_key().get(key));
-    value_type this_value;
-    SIMDJSON_TRY(field.value().get<value_type>().get(this_value));
-    [[maybe_unused]] std::pair<typename T::iterator, bool> result = out.emplace(key, this_value);
-    // unclear what to do if the key already exists
-    // if (result.second == false) {
-    //   // key already exists
-    // }
- }
- (void)out;
- return SUCCESS;
-}
+      "The specified value type inside the container must be default constructible.");
 
-template <concepts::string_view_keyed_map T>
-error_code tag_invoke(deserialize_tag, SIMDJSON_IMPLEMENTATION::ondemand::object &obj, T &out) noexcept {
-  using value_type = typename std::remove_cvref_t<T>::mapped_type;
+  SIMDJSON_IMPLEMENTATION::ondemand::object obj;
+  if constexpr (std::is_same_v<std::remove_cvref_t<ValT>, SIMDJSON_IMPLEMENTATION::ondemand::object>) {
+    obj = val;
+  } else {
+    SIMDJSON_TRY(val.get_object().get(obj));
+  }
 
   out.clear();
   for (auto field : obj) {
@@ -177,35 +315,10 @@ error_code tag_invoke(deserialize_tag, SIMDJSON_IMPLEMENTATION::ondemand::object
   return SUCCESS;
 }
 
-template <concepts::string_view_keyed_map T>
-error_code tag_invoke(deserialize_tag, SIMDJSON_IMPLEMENTATION::ondemand::value &val, T &out) noexcept {
-  SIMDJSON_IMPLEMENTATION::ondemand::object obj;
-  SIMDJSON_TRY(val.get_object().get(obj));
-  return simdjson::deserialize(obj, out);
-}
-
-template <concepts::string_view_keyed_map T>
-error_code tag_invoke(deserialize_tag, SIMDJSON_IMPLEMENTATION::ondemand::document &doc, T &out) noexcept {
-  SIMDJSON_IMPLEMENTATION::ondemand::object obj;
-  SIMDJSON_TRY(doc.get_object().get(obj));
-  return simdjson::deserialize(obj, out);
-}
-
-template <concepts::string_view_keyed_map T>
-error_code tag_invoke(deserialize_tag, SIMDJSON_IMPLEMENTATION::ondemand::document_reference &doc, T &out) noexcept {
-  SIMDJSON_IMPLEMENTATION::ondemand::object obj;
-  SIMDJSON_TRY(doc.get_object().get(obj));
-  return simdjson::deserialize(obj, out);
-}
-
 
 /**
  * This CPO (Customization Point Object) will help deserialize into
  * smart pointers.
- *
- * If constructing T is nothrow, this conversion should be nothrow as well since
- * we return MEMALLOC if we're not able to allocate memory instead of throwing
- * the error message.
  *
  * @tparam T The type inside the smart pointer
  * @tparam ValT document/value type
@@ -214,7 +327,7 @@ error_code tag_invoke(deserialize_tag, SIMDJSON_IMPLEMENTATION::ondemand::docume
  * @return status of the conversion
  */
 template <concepts::smart_pointer T, typename ValT>
-error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(nothrow_deserializable<typename std::remove_cvref_t<T>::element_type, ValT>) {
+error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   using element_type = typename std::remove_cvref_t<T>::element_type;
 
   // For better error messages, don't use these as constraints on
@@ -224,23 +337,40 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(nothrow_deser
       "The specified type inside the unique_ptr must itself be deserializable");
   static_assert(
       std::is_default_constructible_v<element_type>,
-      "The specified type inside the unique_ptr must default constructible.");
+      "The specified type inside the unique_ptr must be default constructible.");
 
-  auto ptr = new (std::nothrow) element_type();
-  if (ptr == nullptr) {
+  // A null pointer is serialized as null.
+  bool is_null_value;
+  SIMDJSON_TRY( val.is_null().get(is_null_value) );
+  if (is_null_value) {
+    out.reset();
+    return SUCCESS;
+  }
+
+  // Own the allocation before get(): a user tag_invoke may throw.
+  std::unique_ptr<element_type> ptr(new (std::nothrow) element_type());
+  if (!ptr) {
     return MEMALLOC;
   }
   SIMDJSON_TRY(val.template get<element_type>(*ptr));
-  out.reset(ptr);
+  out = std::move(ptr);
   return SUCCESS;
 }
 
 /**
  * This CPO (Customization Point Object) will help deserialize into optional types.
  */
-template <concepts::optional_type T>
-error_code tag_invoke(deserialize_tag, auto &val, T &out) noexcept(nothrow_deserializable<typename std::remove_cvref_t<T>::value_type, decltype(val)>) {
+template <concepts::optional_type T, typename ValT>
+error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(
+    nothrow_deserializable<typename std::remove_cvref_t<T>::value_type, std::remove_cvref_t<ValT>>) {
   using value_type = typename std::remove_cvref_t<T>::value_type;
+
+  static_assert(
+      deserializable<value_type, ValT>,
+      "The specified type inside the optional must itself be deserializable");
+  static_assert(
+      std::is_default_constructible_v<value_type>,
+      "The specified type inside the optional must be default constructible.");
 
   // Check if the value is null
   bool is_null_value;
@@ -250,10 +380,22 @@ error_code tag_invoke(deserialize_tag, auto &val, T &out) noexcept(nothrow_deser
     return SUCCESS;
   }
 
+  // On an error or an exception (a user tag_invoke may throw), out is left as
+  // it was: empty, or holding its previous value.
   if (!out) {
+    // Deserialize in place (no temporary to move, which matters for large
+    // types), and empty out again if that fails.
     out.emplace();
+    details::reset_guard<std::remove_cvref_t<T>> guard{out};
+    SIMDJSON_TRY(val.template get<value_type>(*out));
+    guard.armed = false;
+  } else {
+    // out holds a value: deserialize into a fresh value and replace it on
+    // success. (A container is thus replaced rather than appended to.)
+    value_type temp;
+    SIMDJSON_TRY(val.template get<value_type>(temp));
+    out.emplace(std::move(temp));
   }
-  SIMDJSON_TRY(val.template get<value_type>(out.value()));
   return SUCCESS;
 }
 
@@ -263,53 +405,603 @@ error_code tag_invoke(deserialize_tag, auto &val, T &out) noexcept(nothrow_deser
 
 template <typename T>
 constexpr bool user_defined_type = (std::is_class_v<T>
-&& !std::is_same_v<T, std::string> && !std::is_same_v<T, std::string_view> && !concepts::optional_type<T> &&
-!concepts::appendable_containers<T>);
+&& !std::is_same_v<T, std::string> && !std::is_same_v<T, std::string_view>
+#if SIMDJSON_SUPPORTS_CHAR8_T
+// The char8_t string types are class types with no reflectable members, so
+// without this they would be taken for user structs and the reflection
+// overload below would compete with the u8 string overload in
+// std_deserialize.h, making every tag_invoke call on them ambiguous.
+&& !std::is_same_v<T, std::u8string> && !std::is_same_v<T, std::u8string_view>
+#endif // SIMDJSON_SUPPORTS_CHAR8_T
+&& !concepts::optional_type<T> &&
+!concepts::appendable_containers<T>
+// Smart pointers are handled by the generic smart-pointer tag_invoke.
+&& !concepts::smart_pointer<T>
+// String-keyed maps are handled by the generic string_view_keyed_map tag_invoke.
+&& !concepts::string_view_keyed_map<T>
+// simdjson's own types (array, object, value, raw_json_string, number,
+// document, document_reference) have dedicated get<T>() specializations and
+// must never go through reflection.
+&& !is_builtin_deserializable_v<T>
+&& !std::is_same_v<T, SIMDJSON_IMPLEMENTATION::ondemand::number>
+&& !std::is_same_v<T, SIMDJSON_IMPLEMENTATION::ondemand::document>
+&& !std::is_same_v<T, SIMDJSON_IMPLEMENTATION::ondemand::document_reference>);
 
 
+// key_selector_reflection_detail is defined unconditionally (it only requires
+// static reflection). It provides the compile-time machinery for building a
+// key_selector from a struct's members, the per-member helpers shared by every
+// deserialization path (they implement the annotations of annotations.h), the
+// ordered per-member path used by the opt-out build (see
+// deserialize_struct_ordered below), and the scan used for structs annotated
+// with deny_unknown_fields and as an automatic fallback (see
+// deserialize_struct_scan and keys_fit_selector below).
+namespace key_selector_reflection_detail {
+
+// A member participates if it is public, non-const, and not annotated with skip
+// or skip_deserializing.
+consteval bool is_eligible_member(std::meta::info mem) {
+  return !std::meta::is_const(mem) && std::meta::is_public(mem)
+      && !simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_tag)
+      && !simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_deserializing_tag);
+}
+
+// A field is a data member reached from T through a chain of members: usually a
+// direct member of T (a path of length one), or a member of a member annotated
+// with flatten (the members of a flattened structure are fields of the enclosing
+// one). A field is identified by the type member_path<m1, m2, ..., leaf>.
+template <std::meta::info First, std::meta::info... Rest>
+struct member_path {
+  // The data member holding the value; its annotations drive (de)serialization.
+  static constexpr std::meta::info leaf = [] {
+    std::meta::info members[] = {First, Rest...};
+    return members[sizeof...(Rest)];
+  }();
+  template <typename T>
+  static simdjson_inline constexpr auto &get(T &obj) noexcept {
+    if constexpr (sizeof...(Rest) == 0) {
+      return obj.[:First:];
+    } else {
+      return member_path<Rest...>::get(obj.[:First:]);
+    }
+  }
+};
+
+// True when T can be flattened: a structure deserialized member by member (not
+// a string, a container, an optional, a smart pointer, ...).
+template <typename T>
+constexpr bool flattenable_type = user_defined_type<T> && !concepts::string_view_keyed_map<T>
+    && !concepts::container_but_not_string<T> && !concepts::smart_pointer<T>;
+
+consteval void append_eligible_fields(std::meta::info type, std::vector<std::meta::info> &prefix,
+                                      std::vector<std::meta::info> &fields) {
+  for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
+    if (!is_eligible_member(mem)) { continue; }
+    prefix.push_back(std::meta::reflect_constant(mem));
+    if (simdjson::detail::has_annotation(mem, ^^simdjson::detail::flatten_tag)) {
+      std::meta::info flattened = simdjson::detail::flattened_type(mem);
+      if (!std::meta::extract<bool>(std::meta::substitute(^^flattenable_type, {flattened}))) {
+#if defined(__cpp_exceptions)
+        throw std::meta::exception(u8"simdjson::flatten requires a member whose type is a structure deserialized member by member", mem);
+#else
+        simdjson::detail::flatten_requires_a_member_deserialized_member_by_member();
+#endif
+      }
+      append_eligible_fields(flattened, prefix, fields);
+    } else {
+      fields.push_back(std::meta::substitute(^^member_path, prefix));
+    }
+    prefix.pop_back();
+  }
+}
+
+// The fields of `type` that participate in deserialization, in declaration order
+// (the fields of a flattened member take its place). A field's position in this
+// list is its "field index" below.
+consteval std::vector<std::meta::info> eligible_fields(std::meta::info type) {
+  std::vector<std::meta::info> prefix;
+  std::vector<std::meta::info> fields;
+  append_eligible_fields(type, prefix, fields);
+  return fields;
+}
+
+// The data member at the end of a field path.
+consteval std::meta::info field_leaf(std::meta::info path) {
+  return std::meta::extract<std::meta::info>(std::meta::template_arguments_of(path).back());
+}
+
+// Number of fields that participate in deserialization. A class can have zero
+// eligible fields (e.g. std::chrono::time_point, whose only data member is
+// private): an empty key_selector cannot be built, so the tag_invoke below
+// special-cases this count.
+template <typename T>
+consteval std::size_t eligible_field_count() {
+  return eligible_fields(^^T).size();
+}
+
+// The keys accepted for a member (or an enumerator): its JSON key followed by its
+// aliases. They are static strings, so they can be used as template arguments.
+consteval std::vector<const char *> accepted_keys_of(std::meta::info entity) {
+  std::vector<const char *> keys;
+  for (std::string_view key : simdjson::detail::json_key_names(entity)) {
+    bool repeated = false;
+    for (const char *previous : keys) { repeated = repeated || std::string_view(previous) == key; }
+    if (!repeated) { keys.push_back(std::define_static_string(key)); }
+  }
+  return keys;
+}
+
+// Every key accepted for T: the eligible fields in order, each followed by its
+// aliases. This is the key list of T's key_selector.
+consteval std::vector<const char *> accepted_keys(std::meta::info type) {
+  std::vector<const char *> keys;
+  for (std::meta::info path : eligible_fields(type)) {
+    for (const char *key : accepted_keys_of(field_leaf(path))) { keys.push_back(key); }
+  }
+  return keys;
+}
+
+// The field index of each entry of accepted_keys(type).
+consteval std::vector<std::size_t> accepted_key_fields(std::meta::info type) {
+  std::vector<std::size_t> key_fields;
+  std::vector<std::meta::info> fields = eligible_fields(type);
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    for (std::size_t j = 0; j < accepted_keys_of(field_leaf(fields[i])).size(); ++j) { key_fields.push_back(i); }
+  }
+  return key_fields;
+}
+
+// True when no two eligible fields of T accept the same key. Otherwise one JSON
+// key would have to fill several members: this is reported at compile time.
+template <typename T>
+consteval bool accepted_keys_are_distinct() {
+  std::vector<const char *> keys = accepted_keys(^^T);
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    for (std::size_t j = i + 1; j < keys.size(); ++j) {
+      if (std::string_view(keys[i]) == std::string_view(keys[j])) { return false; }
+    }
+  }
+  return true;
+}
+
+// True when some accepted key of T is written with escape sequences in JSON (a
+// double quote, a backslash or a control character). Such a key can only be
+// matched by comparing unescaped keys (deserialize_struct_scan): obj[key] and
+// the key_selector compare the raw bytes.
+template <typename T>
+consteval bool keys_need_unescaping() {
+  for (std::string_view key : accepted_keys(^^T)) {
+    for (char c : key) {
+      if (c == '\\' || c == '"' || static_cast<unsigned char>(c) < 0x20) { return true; }
+    }
+  }
+  return false;
+}
+
+// True when some eligible field of T has aliases: several selector keys may then
+// map to the same field.
+template <typename T>
+consteval bool has_aliases() {
+  return accepted_keys(^^T).size() != eligible_fields(^^T).size();
+}
+
+// True when `mem` is annotated with default_value or default_from (directly, or
+// through a default_value annotation on the enclosing structure).
+template <auto mem>
+consteval bool has_default() {
+  return simdjson::detail::has_annotation(mem, ^^simdjson::detail::default_value_tag)
+      || simdjson::detail::has_annotation(std::meta::parent_of(mem), ^^simdjson::detail::default_value_tag)
+      || simdjson::detail::annotation_of_template(mem, ^^simdjson::detail::default_from_t) != std::meta::info{};
+}
+
+// True when a missing key for `mem` is not an error: optional members and
+// members with a default.
+template <auto mem>
+consteval bool may_be_absent() {
+  return concepts::optional_type<typename [: std::meta::type_of(mem) :]> || has_default<mem>();
+}
+
+// True when every eligible field of T is required (none may be absent). In that
+// case presence can be checked with a single match count instead of a per-field
+// "seen" array.
+template <typename T>
+consteval bool all_eligible_fields_required() {
+  bool all_required = true;
+  template for (constexpr auto path : std::define_static_array(eligible_fields(^^T))) {
+    if constexpr (may_be_absent<[: path :]::leaf>()) {
+      all_required = false;
+    }
+  }
+  return all_required;
+}
+
+// `key` as a constevalutil::fixed_string usable as an NTTP.
+template <const char *key>
+consteval auto key_fixed_string() {
+  constexpr std::string_view key_view{ key };
+  char buffer[key_view.size() + 1] = {};
+  for (std::size_t i = 0; i < key_view.size(); ++i) { buffer[i] = key_view[i]; }
+  return constevalutil::fixed_string<key_view.size() + 1>(buffer);
+}
+
+// key_selector template arguments (one fixed_string per accepted key), in the
+// order of accepted_keys.
+template <typename T>
+consteval std::vector<std::meta::info> selector_key_args() {
+  std::vector<std::meta::info> args;
+  template for (constexpr const char *key : std::define_static_array(accepted_keys(^^T))) {
+    args.push_back(std::meta::reflect_constant(key_fixed_string<key>()));
+  }
+  return args;
+}
+
+// key_selector whose keys are exactly T's accepted keys (index i <-> i-th key).
+template <typename T>
+using selector_for = typename [: std::meta::substitute(
+    ^^SIMDJSON_IMPLEMENTATION::ondemand::key_selector, selector_key_args<T>()) :];
+
+// True when T's accepted keys satisfy every key_selector requirement, so a
+// key_selector can be built for T without a compile-time error. This mirrors the
+// key_selector limits (see key_selector.h): at most 255 keys, each key non-empty
+// and at most 63 characters, no backslash / double-quote / null byte, and all
+// keys distinct. Keys with any other control character are excluded too: they
+// are escaped in JSON, so their raw bytes never match. When this returns false
+// the deserializer falls back to deserialize_struct_scan instead of failing to
+// compile.
+template <typename T>
+consteval bool keys_fit_selector() {
+  std::vector<std::string_view> keys;
+  for (const char *key : accepted_keys(^^T)) { keys.push_back(key); }
+  if (keys.size() > 255) { return false; }
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    if (keys[i].empty() || keys[i].size() > 63) { return false; }
+    for (char c : keys[i]) {
+      if (c == '\\' || c == '"' || static_cast<unsigned char>(c) < 0x20) { return false; }
+    }
+    for (std::size_t j = i + 1; j < keys.size(); ++j) {
+      if (keys[i] == keys[j]) { return false; }
+    }
+  }
+  return true;
+}
+
+// True when the class `adapter` declares a member named deserialize.
+consteval bool declares_deserialize(std::meta::info adapter) {
+  for (std::meta::info m : std::meta::members_of(adapter, std::meta::access_context::unchecked())) {
+    if (std::meta::has_identifier(m) && std::meta::identifier_of(m) == "deserialize") { return true; }
+  }
+  return false;
+}
+
+// Deserialize a JSON value into `target`, the storage of member `mem`, through
+// the member's with<Adapter> annotation when the adapter provides a deserialize
+// function.
+template <auto mem, typename ValueT, typename M>
+simdjson_warn_unused simdjson_inline error_code deserialize_member_value(ValueT &field_value, M &target) noexcept(false) {
+  constexpr std::meta::info with_type = simdjson::detail::annotation_of_template(mem, ^^simdjson::detail::with_t);
+  if constexpr (with_type != std::meta::info{}) {
+    using adapter = typename [: with_type :]::adapter;
+    using ondemand_value = SIMDJSON_IMPLEMENTATION::ondemand::value;
+    if constexpr (requires { { adapter::deserialize(field_value, target) } -> std::convertible_to<error_code>; }) {
+      return adapter::deserialize(field_value, target);
+    } else if constexpr (requires(ondemand_value &v) { { adapter::deserialize(v, target) } -> std::convertible_to<error_code>; }
+                         && requires { field_value.get_value(); }) {
+      // A transparent structure read from a document: the adapter takes an
+      // ondemand::value. A scalar document cannot be viewed as a value, so it
+      // reports SCALAR_DOCUMENT_AS_VALUE (an adapter taking auto& receives the
+      // document itself and has no such limitation).
+      ondemand_value v;
+      SIMDJSON_TRY(field_value.get_value().get(v));
+      return adapter::deserialize(v, target);
+    } else {
+      static_assert(!declares_deserialize(^^adapter),
+                    "the deserialize function of a simdjson::with adapter must be callable as "
+                    "Adapter::deserialize(simdjson::ondemand::value &, T &) and return an error_code");
+      return field_value.get(target);
+    }
+  } else {
+    return field_value.get(target);
+  }
+}
+
+// Deserialize the storage `target` of member `mem` from a JSON value.
+template <auto mem, typename ValueT, typename M>
+simdjson_warn_unused simdjson_inline error_code deserialize_member(ValueT &field_value, M &target) noexcept(false) {
+  if constexpr (has_default<mem>() && std::is_default_constructible_v<M> && std::is_move_assignable_v<M>) {
+    // A present key replaces the default value: deserialize into a fresh
+    // temporary so that, e.g., a container does not append to its default
+    // content, and a failure leaves the default untouched.
+    M value{};
+    SIMDJSON_TRY(deserialize_member_value<mem>(field_value, value));
+    target = std::move(value);
+    return SUCCESS;
+  } else {
+    return deserialize_member_value<mem>(field_value, target);
+  }
+}
+
+// Deserialize the field with the given field index.
+template <typename T>
+simdjson_warn_unused simdjson_inline error_code deserialize_field_at(
+    std::size_t field_index, SIMDJSON_IMPLEMENTATION::ondemand::value field_value, T &out) noexcept(false) {
+  std::size_t counter = 0;
+  template for (constexpr auto path : std::define_static_array(eligible_fields(^^T))) {
+    using field = [: path :];
+    if (field_index == counter) { return deserialize_member<field::leaf>(field_value, field::get(out)); }
+    ++counter;
+  }
+  return SUCCESS;
+}
+
+// Called when the key(s) of member `mem`, stored in `target`, are missing from
+// the JSON object: an error for a required member, a call to the default_from
+// factory, or nothing at all.
+template <auto mem, typename M>
+simdjson_warn_unused simdjson_inline error_code on_missing_member(M &target) noexcept(false) {
+  constexpr std::meta::info default_from_type = simdjson::detail::annotation_of_template(mem, ^^simdjson::detail::default_from_t);
+  if constexpr (default_from_type != std::meta::info{}) {
+    target = [: default_from_type :]::factory();
+    return SUCCESS;
+  } else if constexpr (may_be_absent<mem>()) {
+    // For optional and default_value members, a missing key is not an error:
+    // leave the member at its current (default) value.
+    (void)target;
+    return SUCCESS;
+  } else {
+    (void)target;
+    return NO_SUCH_FIELD;
+  }
+}
+
+// Report or handle every field that was not seen in the JSON object.
+template <typename T, std::size_t N>
+simdjson_warn_unused simdjson_inline error_code handle_missing_fields(
+    const std::array<bool, N> &seen_field, T &out) noexcept(false) {
+  std::size_t counter = 0;
+  template for (constexpr auto path : std::define_static_array(eligible_fields(^^T))) {
+    using field = [: path :];
+    if (!seen_field[counter]) { SIMDJSON_TRY(on_missing_member<field::leaf>(field::get(out))); }
+    ++counter;
+  }
+  return SUCCESS;
+}
+
+// Ordered, per-field deserialization: one obj[key] lookup per eligible field
+// (and per alias, until one is found). This is the opt-out path
+// (-DSIMDJSON_DISABLE_KEY_SELECTOR_REFLECTION=1), except for structs with keys
+// that need unescaping (see keys_need_unescaping).
+template <typename T>
+simdjson_warn_unused error_code deserialize_struct_ordered(
+    SIMDJSON_IMPLEMENTATION::ondemand::object &obj, T &out) noexcept(false) {
+  template for (constexpr auto path : std::define_static_array(eligible_fields(^^T))) {
+    using field = [: path :];
+    SIMDJSON_IMPLEMENTATION::ondemand::value field_value;
+    error_code error = NO_SUCH_FIELD;
+    template for (constexpr const char *key : std::define_static_array(accepted_keys_of(field::leaf))) {
+      if (error == NO_SUCH_FIELD) { error = obj[std::string_view(key)].get(field_value); }
+    }
+    if (error == NO_SUCH_FIELD) {
+      SIMDJSON_TRY(on_missing_member<field::leaf>(field::get(out)));
+    } else if (error) {
+      return error;
+    } else {
+      SIMDJSON_TRY(deserialize_member<field::leaf>(field_value, field::get(out)));
+    }
+  }
+  return SUCCESS;
+}
+
+// Appends the JSON keys that serialization writes for members of `type` that
+// deserialization cannot assign (const or non-public members, directly or
+// through flatten). `all` is true inside a flattened member that is itself
+// unassignable. Keys of skip_deserializing members are not included: they are
+// unknown keys, as documented.
+consteval void append_unassignable_keys(std::meta::info type, bool all, std::vector<const char *> &keys) {
+  for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
+    if (simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_tag)
+        || simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_serializing_tag)
+        || simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_deserializing_tag)) {
+      continue;
+    }
+    bool unassignable = all || !is_eligible_member(mem);
+    if (simdjson::detail::has_annotation(mem, ^^simdjson::detail::flatten_tag)) {
+      append_unassignable_keys(simdjson::detail::flattened_type(mem), unassignable, keys);
+    } else if (unassignable) {
+      keys.push_back(std::define_static_string(simdjson::detail::json_key_name(mem)));
+    }
+  }
+}
+
+consteval std::vector<const char *> unassignable_keys(std::meta::info type) {
+  std::vector<const char *> keys;
+  append_unassignable_keys(type, false, keys);
+  return keys;
+}
+
+// Deserialization by a single pass over every field of the object, comparing
+// unescaped keys. It is used for structs annotated with deny_unknown_fields
+// (DenyUnknown = true), where a key that does not map to an eligible field is
+// reported as UNKNOWN_FIELD, and as the fallback for structs whose keys the
+// key_selector or obj[key] cannot match (see keys_fit_selector and
+// keys_need_unescaping). As with object::for_each, the first occurrence of a
+// field wins (later duplicates, or aliases of a field already seen, are ignored).
+template <bool DenyUnknown, typename T>
+simdjson_warn_unused error_code deserialize_struct_scan(
+    SIMDJSON_IMPLEMENTATION::ondemand::object &obj, T &out) noexcept(false) {
+  static constexpr auto keys = std::define_static_array(accepted_keys(^^T));
+  static constexpr auto key_fields = std::define_static_array(accepted_key_fields(^^T));
+  std::array<bool, eligible_field_count<T>()> seen_field{};
+  for (auto field_result : obj) {
+    SIMDJSON_IMPLEMENTATION::ondemand::field json_field;
+    SIMDJSON_TRY(std::move(field_result).get(json_field));
+    std::string_view key;
+    SIMDJSON_TRY(json_field.unescaped_key().get(key));
+    std::size_t key_index = keys.size();
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      if (key == std::string_view(keys[i])) { key_index = i; break; }
+    }
+    if (key_index == keys.size()) {
+      if constexpr (DenyUnknown) {
+        // A key that T itself serializes (e.g. of a const member) is not
+        // unknown: a serialized value must parse back.
+        static constexpr auto ignored_keys = std::define_static_array(unassignable_keys(^^T));
+        bool ignored = false;
+        for (const char *ignored_key : ignored_keys) {
+          if (key == std::string_view(ignored_key)) { ignored = true; break; }
+        }
+        if (!ignored) { return UNKNOWN_FIELD; }
+      }
+      continue;
+    }
+    const std::size_t field_index = key_fields[key_index];
+    if (seen_field[field_index]) { continue; }
+    seen_field[field_index] = true;
+    SIMDJSON_TRY(deserialize_field_at(field_index, json_field.value(), out));
+  }
+  return handle_missing_fields(seen_field, out);
+}
+
+template <typename T>
+consteval bool is_transparent() {
+  return simdjson::detail::has_annotation(^^T, ^^simdjson::detail::transparent_tag);
+}
+
+} // namespace key_selector_reflection_detail
+
+// Deserialize a reflected struct. By default this builds a compile-time
+// key_selector from the struct's members and walks each object once with
+// object::for_each (perfect-hash key matching), instead of one obj[key] lookup
+// per member. Other paths are used instead:
+//   - globally, the ordered per-member path when defining
+//     -DSIMDJSON_DISABLE_KEY_SELECTOR_REFLECTION=1;
+//   - automatically and per-type, a scan of the object comparing unescaped keys
+//     when the struct's keys do not fit the key_selector limits (see
+//     keys_fit_selector) or cannot be compared raw (see keys_need_unescaping),
+//     so that long member names and the like keep compiling rather than
+//     tripping a static_assert.
+// Structs annotated with deny_unknown_fields always use the strict scan, and
+// structs annotated with transparent are deserialized as their single member.
+//
+// noexcept(false): a member's tag_invoke may throw and the exception must reach
+// the caller of get<T>().
 template <typename T, typename ValT>
   requires(user_defined_type<T> && std::is_class_v<T>)
-error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept {
+error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
+  if constexpr (key_selector_reflection_detail::is_transparent<T>()) {
+    constexpr auto mem = simdjson::detail::transparent_member(^^T);
+    if constexpr (std::is_same_v<std::remove_cvref_t<ValT>, SIMDJSON_IMPLEMENTATION::ondemand::object>) {
+      // We were handed an object: only a structure can be deserialized from it.
+      if constexpr (user_defined_type<typename [: std::meta::type_of(mem) :]>) {
+        return tag_invoke(deserialize_tag{}, val, out.[:mem:]);
+      } else {
+        return INCORRECT_TYPE;
+      }
+    } else {
+      return key_selector_reflection_detail::deserialize_member<mem>(val, out.[:mem:]);
+    }
+  } else {
+  static_assert(key_selector_reflection_detail::accepted_keys_are_distinct<T>(),
+                "two members of this structure accept the same JSON key (check rename, alias, "
+                "rename_all and flatten)");
   SIMDJSON_IMPLEMENTATION::ondemand::object obj;
   if constexpr (std::is_same_v<std::remove_cvref_t<ValT>, SIMDJSON_IMPLEMENTATION::ondemand::object>) {
     obj = val;
   } else {
     SIMDJSON_TRY(val.get_object().get(obj));
   }
-  template for (constexpr auto mem : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) {
-    if constexpr (!std::meta::is_const(mem) && std::meta::is_public(mem)) {
-      constexpr std::string_view key = std::define_static_string(std::meta::identifier_of(mem));
-      if constexpr (concepts::optional_type<decltype(out.[:mem:])>) {
-        // for optional members, it's ok if the key is missing
-        auto error = obj[key].get(out.[:mem:]);
-        if (error && error != NO_SUCH_FIELD) {
-          if(error == NO_SUCH_FIELD) {
-            out.[:mem:].reset();
-            continue;
-          }
-          return error;
-        }
-      } else {
-        // for non-optional members, the key must be present
-        SIMDJSON_TRY(obj[key].get(out.[:mem:]));
+  if constexpr (simdjson::detail::has_annotation(^^T, ^^simdjson::detail::deny_unknown_fields_tag)) {
+    return key_selector_reflection_detail::deserialize_struct_scan<true>(obj, out);
+  } else {
+#if defined(SIMDJSON_DISABLE_KEY_SELECTOR_REFLECTION) && SIMDJSON_DISABLE_KEY_SELECTOR_REFLECTION
+  // Opt-out build: use the ordered per-member path, unless obj[key] cannot
+  // match T's keys.
+  if constexpr (key_selector_reflection_detail::keys_need_unescaping<T>()) {
+    return key_selector_reflection_detail::deserialize_struct_scan<false>(obj, out);
+  } else {
+    return key_selector_reflection_detail::deserialize_struct_ordered(obj, out);
+  }
+#else
+  if constexpr (key_selector_reflection_detail::eligible_field_count<T>() == 0) {
+    // No fields to deserialize: an empty key_selector cannot be built, so just
+    // validate that the input is an object (done above) and succeed. Mirrors the
+    // ordered per-member path, which iterates over zero members.
+    (void)out;
+    (void)obj;
+    return SUCCESS;
+  } else if constexpr (!key_selector_reflection_detail::keys_fit_selector<T>()) {
+    // Automatic fallback: T's accepted keys do not fit the key_selector limits
+    // (e.g. a member name longer than 63 characters, or a key with a double
+    // quote), so building a selector would be a compile error. Scan the object
+    // instead, so the default never breaks a struct that the opt-out path would
+    // accept.
+    return key_selector_reflection_detail::deserialize_struct_scan<false>(obj, out);
+  } else {
+  using selector = key_selector_reflection_detail::selector_for<T>;
+  if constexpr (key_selector_reflection_detail::all_eligible_fields_required<T>()
+                && !key_selector_reflection_detail::has_aliases<T>()) {
+    // Fast path: every member is required and has a single key. A single
+    // for_each pass parses each matched field; the returned match count then
+    // tells us whether every member was present (matched_count ==
+    // selector::size()) without a per-member "seen" array. A value-parse error
+    // (e.g. a type mismatch) is propagated by for_each.
+    auto walk = obj.template for_each<selector>(
+        [&](std::size_t matched_index, SIMDJSON_IMPLEMENTATION::ondemand::value field_value) -> error_code {
+      std::size_t counter = 0;
+      template for (constexpr auto path : std::define_static_array(key_selector_reflection_detail::eligible_fields(^^T))) {
+        using field = [: path :];
+        if (matched_index == counter) { return key_selector_reflection_detail::deserialize_member<field::leaf>(field_value, field::get(out)); }
+        ++counter;
       }
-    }
-  };
-  return simdjson::SUCCESS;
+      return SUCCESS;
+    });
+    if (walk.error) { return walk.error; }
+    // A missing required member shows up as a short match count and is reported as
+    // NO_SUCH_FIELD, mirroring the ordered obj[key] path.
+    if (walk.matched_count != selector::size()) { return NO_SUCH_FIELD; }
+    return SUCCESS;
+  } else {
+    static constexpr auto key_fields = std::define_static_array(key_selector_reflection_detail::accepted_key_fields(^^T));
+    std::array<bool, key_selector_reflection_detail::eligible_field_count<T>()> seen_field{};
+    // Single pass over the object: each field whose key matches a member (or one
+    // of its aliases) yields its selector index, which we map back to the
+    // corresponding member. The first key seen for a member wins. The callback
+    // returns an error_code so that a value-parse error (e.g. a type mismatch on
+    // a matched field) is propagated by for_each instead of being silently dropped.
+    error_code walk_error = obj.template for_each<selector>(
+        [&](std::size_t matched_index, SIMDJSON_IMPLEMENTATION::ondemand::value field_value) -> error_code {
+      const std::size_t field_index = key_fields[matched_index];
+      if (seen_field[field_index]) { return SUCCESS; }
+      seen_field[field_index] = true;
+      return key_selector_reflection_detail::deserialize_field_at(field_index, field_value, out);
+    });
+    if (walk_error) { return walk_error; }
+    // Required members must be present: a missing one is reported as
+    // NO_SUCH_FIELD, mirroring the ordered obj[key] path. Optional and defaulted
+    // members may be absent.
+    return key_selector_reflection_detail::handle_missing_fields(seen_field, out);
+  }
+  }
+#endif // SIMDJSON_DISABLE_KEY_SELECTOR_REFLECTION
+  }
+  }
 }
 
-// Support for enum deserialization - deserialize from string representation using expand approach from P2996R12
+// Support for enum deserialization - deserialize from string representation using
+// expand approach from P2996R12. The accepted strings are the enumerator's JSON key
+// (see rename and rename_all) and its aliases.
 template <typename T, typename ValT>
   requires(std::is_enum_v<T>)
 error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept {
 #if SIMDJSON_STATIC_REFLECTION
   std::string_view str;
   SIMDJSON_TRY(val.get_string().get(str));
-  constexpr auto enumerators = std::define_static_array(std::meta::enumerators_of(^^T));
+  static constexpr auto enumerators = std::define_static_array(std::meta::enumerators_of(^^T));
   template for (constexpr auto enum_val : enumerators) {
-    if (str == std::meta::identifier_of(enum_val)) {
-      out = [:enum_val:];
-      return SUCCESS;
+    template for (constexpr const char *key : std::define_static_array(key_selector_reflection_detail::accepted_keys_of(enum_val))) {
+      if (str == std::string_view(key)) {
+        out = [:enum_val:];
+        return SUCCESS;
+      }
     }
   };
 
@@ -323,258 +1015,7 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept {
 #endif
 }
 
-template <typename simdjson_value, typename T>
-  requires(user_defined_type<std::remove_cvref_t<T>>)
-error_code tag_invoke(deserialize_tag, simdjson_value &val, std::unique_ptr<T> &out) noexcept {
-  if (!out) {
-    out = std::make_unique<T>();
-    if (!out) {
-      return MEMALLOC;
-    }
-  }
-  if (auto err = val.get(*out)) {
-    out.reset();
-    return err;
-  }
-  return SUCCESS;
-}
-
-template <typename simdjson_value, typename T>
-  requires(user_defined_type<std::remove_cvref_t<T>>)
-error_code tag_invoke(deserialize_tag, simdjson_value &val, std::shared_ptr<T> &out) noexcept {
-  if (!out) {
-    out = std::make_shared<T>();
-    if (!out) {
-      return MEMALLOC;
-    }
-  }
-  if (auto err = val.get(*out)) {
-    out.reset();
-    return err;
-  }
-  return SUCCESS;
-}
-
 #endif // SIMDJSON_STATIC_REFLECTION
-
-////////////////////////////////////////
-// Unique pointers
-////////////////////////////////////////
-error_code tag_invoke(deserialize_tag, auto &val, std::unique_ptr<bool> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_unique<bool>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_bool().get(*out));
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::unique_ptr<int64_t> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_unique<int64_t>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_int64().get(*out));
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::unique_ptr<uint64_t> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_unique<uint64_t>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_uint64().get(*out));
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::unique_ptr<double> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_unique<double>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_double().get(*out));
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::unique_ptr<std::string_view> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_unique<std::string_view>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_string().get(*out));
-  return SUCCESS;
-}
-
-
-////////////////////////////////////////
-// Shared pointers
-////////////////////////////////////////
-error_code tag_invoke(deserialize_tag, auto &val, std::shared_ptr<bool> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_shared<bool>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_bool().get(*out));
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::shared_ptr<int64_t> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_shared<int64_t>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_int64().get(*out));
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::shared_ptr<uint64_t> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_shared<uint64_t>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_uint64().get(*out));
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::shared_ptr<double> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_shared<double>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_double().get(*out));
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::shared_ptr<std::string_view> &out) noexcept {
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset();
-    return SUCCESS;
-  }
-  if (!out) {
-    out = std::make_shared<std::string_view>();
-    if (!out) { return MEMALLOC; }
-  }
-  SIMDJSON_TRY(val.get_string().get(*out));
-  return SUCCESS;
-}
-
-
-////////////////////////////////////////
-// Explicit optional specializations
-////////////////////////////////////////
-
-////////////////////////////////////////
-// Explicit smart pointer specializations for string and int types
-////////////////////////////////////////
-error_code tag_invoke(deserialize_tag, auto &val, std::unique_ptr<std::string> &out) noexcept {
-  // Check if the value is null
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset(); // Set to nullptr
-    return SUCCESS;
-  }
-
-  if (!out) {
-    out = std::make_unique<std::string>();
-  }
-  std::string_view str;
-  SIMDJSON_TRY(val.get_string().get(str));
-  *out = std::string{str};
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::shared_ptr<std::string> &out) noexcept {
-  // Check if the value is null
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset(); // Set to nullptr
-    return SUCCESS;
-  }
-
-  if (!out) {
-    out = std::make_shared<std::string>();
-  }
-  std::string_view str;
-  SIMDJSON_TRY(val.get_string().get(str));
-  *out = std::string{str};
-  return SUCCESS;
-}
-
-error_code tag_invoke(deserialize_tag, auto &val, std::unique_ptr<int> &out) noexcept {
-  // Check if the value is null
-  bool is_null_value;
-  SIMDJSON_TRY( val.is_null().get(is_null_value) );
-  if (is_null_value) {
-    out.reset(); // Set to nullptr
-    return SUCCESS;
-  }
-
-  if (!out) {
-    out = std::make_unique<int>();
-  }
-  int64_t temp;
-  SIMDJSON_TRY(val.get_int64().get(temp));
-  *out = static_cast<int>(temp);
-  return SUCCESS;
-}
 
 } // namespace simdjson
 

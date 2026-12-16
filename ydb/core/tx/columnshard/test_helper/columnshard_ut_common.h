@@ -513,6 +513,7 @@ inline void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, const NOlap
     PlanCommit(runtime, sender, TPlanStep{ snapshot.GetPlanStep() }, snapshot.GetTxId());
 }
 
+void AdvanceMediatorTime(TTestBasicRuntime& runtime, const TActorId& sender, ui64 step);
 void Wakeup(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 shardId);
 
 ui64 CountLocalDbTableRows(

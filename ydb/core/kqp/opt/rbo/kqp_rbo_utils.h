@@ -12,8 +12,14 @@ namespace NKqp {
 using namespace NYql;
 
 class IOperator;
+class TOpRoot;
 class TOpAggregate;
 class TExpression;
+
+// Transfer properties to a newly constructed root, rebind expressions in both
+// the operator graph and scalar subplans, then refresh outputs and parent links.
+// Expressions must not retain pointers to the previous owner after this call.
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props);
 
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props);
 // Ordered keys for a new aggregation shuffle, expressed in input/output column IDs.

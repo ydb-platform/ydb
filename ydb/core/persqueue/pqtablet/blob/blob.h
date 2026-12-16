@@ -45,6 +45,8 @@ struct TClientBlob {
     ui32 UncompressedSize;
     TString PartitionKey;
     TString ExplicitHashKey;
+    // Computed when a record is added to a storage batch or unpacked from one.
+    ui64 OffsetFromBatchStart = 0;
     ui32 LogicalMessageCount = 1;
     bool IsBatch = false;
 

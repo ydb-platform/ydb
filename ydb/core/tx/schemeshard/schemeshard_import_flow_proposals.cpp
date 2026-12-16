@@ -13,6 +13,7 @@
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/topic_description.h>
@@ -24,6 +25,23 @@
 
 namespace NKikimr {
 namespace NSchemeShard {
+
+NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
+    const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig)
+{
+    NKikimrCompaction::TCompactionPolicy result;
+    if (basePartitionConfig.HasCompactionPolicy()) {
+        result = basePartitionConfig.GetCompactionPolicy();
+    } else if (basePartitionConfig.HasNamedCompactionPolicy() &&
+        AppData()->DomainsInfo->NamedCompactionPolicies.contains(basePartitionConfig.GetNamedCompactionPolicy()))
+    {
+        AppData()->DomainsInfo->NamedCompactionPolicies.at(
+            basePartitionConfig.GetNamedCompactionPolicy())->Serialize(result);
+    } else {
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(result);
+    }
+    return result;
+}
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateKesusPropose(
     TSchemeShard* ss,
@@ -319,6 +337,30 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             }
         }
 
+        // The index data is imported in batches, so the gen==max segments of a token may be incomplete
+        // for a while. A final compaction would re-split them in a new order that may then intersect
+        // the segments imported later, breaking the max_id ordering the reader relies on. Keep the
+        // imported layout until the import is finished (the import finalize resets the flag).
+        bool hasCompactFulltextIndex = false;
+        for (const auto& index : indexedTable.GetIndexDescription()) {
+            hasCompactFulltextIndex = hasCompactFulltextIndex
+                || NTableIndex::IsCompactFulltextIndex(NTableIndex::GetIndexType(index));
+        }
+        if (hasCompactFulltextIndex) {
+            auto implPolicy = GetIndexImplTableCompactionPolicy(tableDesc.GetPartitionConfig());
+            implPolicy.SetKeepEraseMarkers(true);
+
+            for (auto& index : *indexedTable.MutableIndexDescription()) {
+                if (!NTableIndex::IsCompactFulltextIndex(NTableIndex::GetIndexType(index))) {
+                    continue;
+                }
+
+                for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
+                    implTable.MutablePartitionConfig()->MutableCompactionPolicy()->CopyFrom(implPolicy);
+                }
+            }
+        }
+
         if (!FillDefaultValues(item, indexedTable, error)) {
             return nullptr;
         }
@@ -512,6 +554,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
 
     if (!metadata->HasVersion() || metadata->GetVersion() > 0) {
         task.SetValidateChecksums(!importInfo.GetSkipChecksumValidation());
+    }
+
+    if (item.ParentIdx == Max<ui32>() && importInfo.ShouldValidateTableChecksum()) {
+        if (const auto& checksum = metadata->GetTableChecksum(); checksum && !checksum->Error) {
+            task.SetTableChecksumAlgorithm(checksum->Algorithm);
+        }
     }
 
     return propose;

@@ -10,7 +10,8 @@ import fnmatch
 import os
 import os.path
 import ssl
-from google.protobuf import text_format
+from google.protobuf import json_format, text_format
+from ydb.public.api.protos.annotations import sensitive_pb2
 from argparse import FileType
 from functools import wraps
 from inspect import signature
@@ -673,12 +674,36 @@ def fetch_storage_state(storage_pools=False, groups=False, vdisks=False, pdisks=
 
 
 def _bsc_request_for_display(request):
-    if isinstance(request, kikimr_msgbus.TBlobStorageConfigRequest):
-        result = type(request)()
-        result.CopyFrom(request)
-        result.ClearField('SecurityToken')
-        return result
-    return request
+    if not isinstance(request, (kikimr_msgbus.TBlobStorageConfigRequest, kikimr_bsconfig.TConfigRequest)):
+        return request
+
+    def clear_sensitive(msg):
+        for field, value in msg.ListFields():
+            if field.GetOptions().Extensions[sensitive_pb2.sensitive]:
+                msg.ClearField(field.name)
+            elif field.message_type is not None:
+                if field.label == field.LABEL_REPEATED:
+                    if field.message_type.GetOptions().map_entry:
+                        value = value.values()
+                    for item in value:
+                        if hasattr(item, 'ListFields'):
+                            clear_sensitive(item)
+                else:
+                    clear_sensitive(value)
+
+    result = type(request)()
+    result.CopyFrom(request)
+    result.DiscardUnknownFields()
+    clear_sensitive(result)
+    return result
+
+
+def parse_s3_settings(data, message):
+    try:
+        json_format.Parse(data, message)
+    except json_format.ParseError:
+        # The protobuf parser can include the submitted value in its error.
+        raise QueryError('Invalid S3 settings JSON') from None
 
 
 def invoke_grpc_bsc_request(request, endpoint=None):
@@ -1051,33 +1076,34 @@ def pdisk_matches_storage_pool(pdisk, sp, location=None):
     if pdisk.BoxId != sp.BoxId:
         return False
 
-    for pdisk_filter in sp.PDiskFilter:
+    def matches(pdisk_filter):
         for prop in pdisk_filter.Property:
             if prop.HasField('Type'):
                 if prop.Type != pdisk.Type:
-                    break
+                    return False
             elif prop.HasField('SharedWithOs'):
                 if prop.SharedWithOs != convert_tristate_bool(pdisk.SharedWithOs):
-                    break
+                    return False
             elif prop.HasField('ReadCentric'):
                 if prop.ReadCentric != convert_tristate_bool(pdisk.ReadCentric):
-                    break
+                    return False
             elif prop.HasField('Kind'):
                 if prop.Kind != pdisk.Kind:
-                    break
+                    return False
             elif prop.HasField('Location'):
-                if location is None or not all(
-                    location.HasField(field.name) and getattr(location, field.name) == value
+                if not all(
+                    location is not None and location.HasField(field.name) and getattr(location, field.name) == value
                     for field, value in prop.Location.ListFields()
                 ):
-                    break
+                    return False
             else:
                 print('ERROR: unknown property in StoragePool filter', file=sys.stderr)
                 sys.exit(1)
-        else:
-            return True
+        return True
 
-    return False
+    if not any(matches(f) for f in sp.PDiskFilter):
+        return False
+    return all(any(matches(f) for f in group.Filters) for group in sp.AdditionalPDiskFilters)
 
 
 def select_groups(base_config, group_ids=None):
@@ -1555,7 +1581,9 @@ def print_result(format: str, status: str, description: str = None, file=None):
 
 def print_request_result(args, request, response):
     success = is_successful_bsc_response(response)
-    error_reason = 'Request has failed: \n{0}\n{1}\n'.format(_bsc_request_for_display(request), response)
+    error_reason = None
+    if not success:
+        error_reason = 'Request has failed: \n{0}\n{1}\n'.format(_bsc_request_for_display(request), response)
     print_status(args, success, error_reason)
 
 

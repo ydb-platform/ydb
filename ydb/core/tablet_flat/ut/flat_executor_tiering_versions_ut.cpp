@@ -394,6 +394,56 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TieringVersions) {
         checkSchemaChanges(false);
     }
 
+    Y_UNIT_TEST(HistoryCutPreservesColdPayloadAfterChannelReassignment) {
+        TEnv env;
+        env.RestartTablet(ui32(NFake::TDummy::EFlg::Vac));
+        env.Enable();
+        // Avoid external blobs and drain the GC log so only the page collection pins the data.
+        env.Write({{1, env.NowSeconds() - TDuration::Days(30).Seconds(), "cold"}});
+        env.RawCall([](TExecutor& executor) { executor.StartVacuum(1ull); });
+        env.WaitFor<NFake::TEvDataCleaned>();
+        const auto parts = env.Parts();
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 1u);
+        const auto* collection = parts.front()->GetPageCollection(parts.front()->DataSlot({}));
+        UNIT_ASSERT_VALUES_EQUAL(collection->Label().Channel(), 1u);
+        UNIT_ASSERT(collection->BackingSize());
+        const auto payload = collection->Glob(0).Logo;
+        UNIT_ASSERT_VALUES_EQUAL(payload.Channel(), 2u);
+        env.SendSync(new TEvents::TEvPoison, false, true);
+
+        struct TStarter : NFake::TStarter {
+            ui32 ReassignedAt;
+
+            NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32 channels) override {
+                auto* info = NFake::TStarter::MakeTabletInfo(tablet, channels);
+                auto& history = info->Channels[2].History;
+                history.front().GroupID = 3;
+                history.emplace_back(1, 2);
+                history.emplace_back(ReassignedAt, 3);
+                return info;
+            }
+        } starter;
+        starter.ReassignedAt = payload.Generation() + 1;
+        env.Env.GetAppData().FeatureFlags.SetEnableCutHistory(true);
+        NActors::TBlockEvents<TEvTablet::TEvCutTabletHistory> cuts(env.Env);
+        auto observer = env.Env.AddObserver<TEvBlobStorage::TEvCollectGarbage>([&](auto& event) {
+            const auto* gc = event->Get();
+            if (gc->Channel == 2 && gc->Hard) {
+                // Only generation 0 is empty. A barrier covering the payload would delete live data.
+                UNIT_ASSERT_VALUES_EQUAL(gc->CollectGeneration, 0u);
+            }
+        });
+        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+            return new NFake::TDummy(tablet, info, env.Edge);
+        }, 0, &starter);
+        env.WaitFor<NFake::TEvReady>();
+        env.Env.WaitFor("cutting the empty generation", [&] { return !cuts.empty(); });
+        env.Read(1, "cold");
+        UNIT_ASSERT_VALUES_EQUAL(cuts.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(cuts.front()->Get()->Record.GetChannel(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(cuts.front()->Get()->Record.GetFromGeneration(), 0u);
+    }
+
     Y_UNIT_TEST(PageCollectionCacheModeFollowsTheDestinationTier) {
         using NTable::NPage::ECacheMode;
         TEnv env;

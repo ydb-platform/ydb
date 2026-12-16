@@ -6,7 +6,7 @@ SRCS(
 
 PEERDIR(
     library/cpp/yson/node
-    yql/essentials/public/langver
+    yql/essentials/core/user_data
 )
 
 END()

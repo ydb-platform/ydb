@@ -1,7 +1,7 @@
 #include "yql_skiff_schema.h"
 
 #include <yql/essentials/providers/common/schema/parser/yql_type_parser.h>
-#include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
+#include <yql/essentials/providers/common/codec/type_flags/yql_codec_type_flags.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <library/cpp/yson/node/node_io.h>

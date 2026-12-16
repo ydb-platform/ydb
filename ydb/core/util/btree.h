@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <type_traits>
 #include <vector>
 
 namespace NKikimr {
@@ -22,13 +23,16 @@ namespace NKikimr {
      * WARNING: only one thread is allowed to call TBTree methods at any given time.
      *
      * All other threads must use TSafeAccess and TSafeIterator to guarantee thread safety.
+     * An optional leaf split policy defines SameStream(key, key) and SpareSlots
+     * to split at stream boundaries and leave room for late inserts.
      */
     template<
         class TKey,
         class TValue,
         class TCompare = TLess<TKey>,
         class TAllocator = TMemoryPool,
-        size_t PageSize = 512>
+        size_t PageSize = 512,
+        class TLeafSplitPolicy = void>
     class TBTree : private TCompare {
     private:
         struct TPage;
@@ -133,6 +137,13 @@ namespace NKikimr {
             }
         };
 
+        // A split creates a permanent boundary between two key ranges. Its edges point to
+        // their current leaves, so a reader parked on an old leaf pins only that leaf.
+        struct TLeafBoundary {
+            TEdge Left;
+            TEdge Right;
+        };
+
         using TLayout = TBTreeLayout<PageSize>;
 
         template<class THeader>
@@ -143,6 +154,16 @@ namespace NKikimr {
 
         using TRefCount = ui32;
         using TKeyCount = ui32;
+
+        static constexpr bool HasLeafSplitPolicy = !std::is_void_v<TLeafSplitPolicy>;
+
+        struct TPageStats {
+            size_t Requests = 0;
+            size_t LeafCopies = 0;
+            size_t LeafRecordsCopied = 0;
+        };
+
+        struct TNoPageStats {};
 
         /**
          * Pages start with the same basic header
@@ -169,7 +190,9 @@ namespace NKikimr {
          */
         struct TLeafPage : public TPage {
             std::atomic<TKeyCount> Count_{ 0 }; // number of currently present keys
-            TEdge Prev, Next;
+            TLeafBoundary* LeftBoundary = nullptr;
+            // A stream rollover can split off a right sibling while retaining this leaf.
+            std::atomic<TLeafBoundary*> RightBoundary{nullptr};
 
             TKeyCount SafeCount() const {
                 return Count_.load(std::memory_order_acquire);
@@ -247,6 +270,9 @@ namespace NKikimr {
         }
 
         void* AllocateRawPage() {
+            if constexpr (HasLeafSplitPolicy) {
+                ++PageStats.Requests;
+            }
             if (!FreePages) {
                 void* raw = Allocator.Allocate(PageSize);
                 FreeRawPage(raw);
@@ -282,8 +308,6 @@ namespace NKikimr {
                     (values++)->~TValue();
                 }
             }
-            UnRefTag(leaf->Prev.GetUnsafe());
-            UnRefTag(leaf->Next.GetUnsafe());
             leaf->~TLeafPage();
             NSan::Poison(leaf, PageSize);
             FreeRawPage(leaf);
@@ -427,6 +451,9 @@ namespace NKikimr {
         size_t Size() const { return Size_; }
         size_t GetFreePages() const { return FreePagesCount; }
         size_t GetTotalPages() const { return TotalPagesCount; }
+        size_t GetPageRequests() const requires (HasLeafSplitPolicy) { return PageStats.Requests; }
+        size_t GetLeafCopies() const requires (HasLeafSplitPolicy) { return PageStats.LeafCopies; }
+        size_t GetLeafRecordsCopied() const requires (HasLeafSplitPolicy) { return PageStats.LeafRecordsCopied; }
         size_t GetLiveReaders() const { return Domain->RefCount() - 1; }
 
     private:
@@ -514,6 +541,15 @@ namespace NKikimr {
                 Invalidate();
             }
 
+            TSafeIterator(const TSafeIterator&) noexcept = default;
+
+            TSafeIterator& operator=(const TSafeIterator& rhs) noexcept {
+                if (this != &rhs) {
+                    *this = TSafeIterator(rhs);
+                }
+                return *this;
+            }
+
             TSafeIterator(TSafeIterator&& rhs) noexcept
                 : Tree(std::move(rhs.Tree))
                 , CurrentPointer(std::move(rhs.CurrentPointer))
@@ -546,7 +582,7 @@ namespace NKikimr {
             bool SeekFirst() {
                 Y_ABORT_UNLESS(Tree, "Uninitialized iterator");
 
-                auto* page = Tree->First.Follow(CurrentPointer).ToLeafPage();
+                auto* page = Tree->First.Right.Follow(CurrentPointer).ToLeafPage();
                 Y_DEBUG_ABORT_UNLESS(page, "Tree is missing the first page");
                 auto count = page->SafeCount();
                 if (count == 0) {
@@ -565,7 +601,7 @@ namespace NKikimr {
             bool SeekLast() {
                 Y_ABORT_UNLESS(Tree, "Uninitialized iterator");
 
-                auto* page = Tree->Last.Follow(CurrentPointer).ToLeafPage();
+                auto* page = Tree->Last.Left.Follow(CurrentPointer).ToLeafPage();
                 Y_DEBUG_ABORT_UNLESS(page, "Tree is missing the last page");
                 auto count = page->SafeCount();
                 if (count == 0) {
@@ -745,7 +781,7 @@ namespace NKikimr {
                 if (index == 0) {
                     // We need to follow to the previous page
                     TAutoHazardPointer prevPointer(Tree.Domain());
-                    page = page->Prev.Follow(prevPointer).ToLeafPage();
+                    page = page->LeftBoundary->Left.Follow(prevPointer).ToLeafPage();
                     if (!page) {
                         // This page was the first page
                         CurrentPage = nullptr;
@@ -766,7 +802,7 @@ namespace NKikimr {
                 if (index == count) {
                     // We need to follow to the next page
                     TAutoHazardPointer nextPointer(Tree.Domain());
-                    page = page->Next.Follow(nextPointer).ToLeafPage();
+                    page = page->RightBoundary.load(std::memory_order_acquire)->Right.Follow(nextPointer).ToLeafPage();
                     if (!page) {
                         // This page was the last page
                         CurrentPage = nullptr;
@@ -872,7 +908,7 @@ namespace NKikimr {
                 --index;
             } else {
                 // The upper bound for the first key on the page
-                leaf = leaf->Prev.GetUnsafe().ToLeafPage();
+                leaf = leaf->LeftBoundary->Left.GetUnsafe().ToLeafPage();
                 if (!leaf) {
                     return nullptr;
                 }
@@ -1037,6 +1073,21 @@ namespace NKikimr {
             Y_DEBUG_ABORT_UNLESS(index <= count);
             const size_t newCount = count + 1;
 
+            if constexpr (HasLeafSplitPolicy) {
+                static_assert(TLeafSplitPolicy::SpareSlots < LeafPageCapacity);
+                constexpr size_t fillTarget = LeafPageCapacity - TLeafSplitPolicy::SpareSlots;
+                if (index == count && count >= fillTarget && TLeafSplitPolicy::SameStream(leaf->Keys()[count - 1], key)) {
+                    const auto* next = leaf->RightBoundary.load(std::memory_order_relaxed)->Right.GetUnsafe().ToLeafPage();
+                    if (!next || !TLeafSplitPolicy::SameStream(key, next->Keys()[0])) {
+                        auto* sibling = AllocateLeafPage();
+                        new (sibling->Keys()) TKey(std::forward<TKeyArg>(key));
+                        new (sibling->Values()) TValue(std::forward<TValueArg>(value));
+                        sibling->SetCountUnsafe(1);
+                        return { leaf, sibling, sibling->Keys() };
+                    }
+                }
+            }
+
             // We don't expect any split
             if (newCount <= LeafPageCapacity) {
                 if (index == count) {
@@ -1078,6 +1129,10 @@ namespace NKikimr {
                 }
 
                 // Case #2b: create a new leaf page that has new key inserted
+                if constexpr (HasLeafSplitPolicy) {
+                    ++PageStats.LeafCopies;
+                    PageStats.LeafRecordsCopied += count;
+                }
                 auto* oldKeys = leaf->Keys();
                 auto* oldValues = leaf->Values();
 
@@ -1102,8 +1157,15 @@ namespace NKikimr {
             auto* oldKeys = leaf->Keys();
             auto* oldValues = leaf->Values();
 
-            const size_t rightCount = newCount / 2; // we want less on the right leaf
-            const size_t leftCount = newCount - rightCount; // we want more on the left leaf
+            size_t leftCount = newCount - newCount / 2;
+            if constexpr (HasLeafSplitPolicy) {
+                if (index > 0 && index < count && TLeafSplitPolicy::SameStream(oldKeys[index - 1], key)
+                        && !TLeafSplitPolicy::SameStream(key, oldKeys[index])) {
+                    leftCount = index + 1;
+                }
+                PageStats.LeafRecordsCopied += count;
+            }
+            const size_t rightCount = newCount - leftCount;
             Y_DEBUG_ABORT_UNLESS(leftCount > 0 && rightCount > 0);
 
             auto* newLeft = AllocateLeafPage();
@@ -1137,24 +1199,28 @@ namespace NKikimr {
             }
             newLeft->SetCountUnsafe(leftCount);
             newRight->SetCountUnsafe(rightCount);
-            newLeft->Next.SetUnsafe(RefTag(newRight));
-            newRight->Prev.SetUnsafe(RefTag(newLeft));
 
             return { newLeft, newRight, newRight->Keys() };
         }
 
         void ReplaceLeafNode(TLeafPage* leaf, TLeafPage* newLeft, TLeafPage* newRight) {
-            // We expect chain from newLeft to newRight to already be wired internally
-            auto* currentLeft = leaf->Prev.GetUnsafe().ToLeafPage();
-            auto* currentRight = leaf->Next.GetUnsafe().ToLeafPage();
-            newLeft->Prev.SetUnsafe(RefTag(currentLeft));
-            newRight->Next.SetUnsafe(RefTag(currentRight));
+            auto* left = leaf->LeftBoundary;
+            auto* right = leaf->RightBoundary.load(std::memory_order_relaxed);
+            newRight->RightBoundary.store(right, std::memory_order_relaxed);
+            if (newLeft != leaf) {
+                newLeft->LeftBoundary = left;
+            }
+            if (newLeft != newRight) {
+                auto* middle = new(Allocator.Allocate(sizeof(TLeafBoundary))) TLeafBoundary();
+                middle->Left.SetUnsafe(newLeft);
+                middle->Right.SetUnsafe(newRight);
+                newRight->LeftBoundary = middle;
+                newLeft->RightBoundary.store(middle, std::memory_order_release);
+            }
 
-            // Safely publish new leaf chain
-            auto oldRightLink = (currentLeft ? &currentLeft->Next : &First)->Publish(RefTag(newLeft));
-            auto oldLeftLink = (currentRight ? &currentRight->Prev : &Last)->Publish(RefTag(newRight));
-            UnRefTag(oldRightLink);
-            UnRefTag(oldLeftLink);
+            // The tree owns the pages. Publish the neighbors before retiring the old parent edge.
+            left->Right.Publish(newLeft);
+            right->Left.Publish(newRight);
         }
 
         struct TInnerInsert {
@@ -1253,9 +1319,7 @@ namespace NKikimr {
                     prevEdge->~TEdge();
                     nextEdge = prevEdge;
                 }
-                UnRefTag(newEdge1->GetUnsafe());
-                newEdge1->~TEdge();
-                new (newEdge1) TEdge(RefTag(left));
+                UnRefTag(newEdge1->SwapUnsafe(RefTag(left)));
                 new (newEdge2) TEdge(RefTag(right));
 
                 inner->Count = newCount;
@@ -1322,12 +1386,15 @@ namespace NKikimr {
             Size_ = 0;
             FreePagesCount = 0;
             TotalPagesCount = 0;
+            PageStats = {};
             FreePages = nullptr;
 
             auto* initial = AllocateLeafPage();
             Root.Publish(RefTag(initial));
-            First.Publish(RefTag(initial));
-            Last.Publish(RefTag(initial));
+            initial->LeftBoundary = &First;
+            initial->RightBoundary.store(&Last, std::memory_order_relaxed);
+            First.Right.SetUnsafe(initial);
+            Last.Left.SetUnsafe(initial);
             InsertPath.clear();
 
             Hazards.clear();
@@ -1337,18 +1404,6 @@ namespace NKikimr {
 
         void Destroy() noexcept {
             UnRefTag(Root.SwapUnsafe({ }));
-            CollectGarbage(true);
-
-            auto current = First.SwapUnsafe({ });
-            while (current) {
-                auto* leaf = current.ToLeafPage();
-                UnRefTag(leaf->Prev.SwapUnsafe({ }));
-                auto next = leaf->Next.SwapUnsafe({ });
-                UnRefTag(current);
-                CollectGarbage(true);
-                current = next;
-            }
-            UnRefTag(Last.SwapUnsafe({ }));
             CollectGarbage(true);
 
             Y_DEBUG_ABORT_UNLESS(FreePagesCount == TotalPagesCount,
@@ -1369,8 +1424,10 @@ namespace NKikimr {
         size_t FreePagesCount;
         size_t TotalPagesCount;
         TFreePage* FreePages;
+        [[no_unique_address]] std::conditional_t<HasLeafSplitPolicy, TPageStats, TNoPageStats> PageStats;
 
-        TEdge Root, First, Last;
+        TEdge Root;
+        TLeafBoundary First, Last;
         std::vector<TInsertPath> InsertPath; // for insertions
 
         const TTreeDomainRef Domain;

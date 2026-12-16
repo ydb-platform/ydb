@@ -403,6 +403,9 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
+        if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
+            throw TExRace() << "Configuration changed while confirming the repeated Replace";
+        }
 
         IsDryRun = request.GetDryRun();
 
@@ -422,6 +425,13 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Switching dedicated storage section mode without providing any new config";
             } else if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
+                if (Self->UsesConfigBallot(*Self->StorageConfig)) {
+                    if (CommitQuorumConfirmed) {
+                        return FinishConfigChange();
+                    }
+                    ConfigAwaitingCommit = Self->StorageConfig;
+                    return PrepareConfigBallot();
+                }
                 return StartCommitConfirmation();
             } else { // finish this request prematurely: no configs are actually changed
                 return Finish(TResult::OK, std::nullopt);
@@ -436,7 +446,8 @@ namespace NKikimr::NStorage {
         try {
             auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
                 state = TStringBuilder() << "loading " << expectedKind << " YAML";
-                NJson::TJsonValue json = NYaml::Yaml2Json(YAML::Load(yaml), true);
+                const auto document = YAML::Load(yaml);
+                NJson::TJsonValue json = NYaml::Yaml2Json(document, true);
 
                 state = TStringBuilder() << "extracting " << expectedKind << " metadata";
                 if (!json.Has("metadata") || !json["metadata"].IsMap()) {
@@ -448,8 +459,9 @@ namespace NKikimr::NStorage {
                     throw yexception() << "missing or invalid kind provided";
                 }
                 version = metadata["version"].GetUIntegerRobust();
-                if (metadata.Has("cluster") && metadata["cluster"] != AppData()->ClusterName) {
-                    throw yexception() << "cluster name mismatch: provided# " << metadata["cluster"]
+                const TString clusterName(document["metadata"]["cluster"].Scalar());
+                if (clusterName != AppData()->ClusterName) {
+                    throw yexception() << "cluster name mismatch: provided# " << NJson::TJsonValue(clusterName)
                         << " expected# " << AppData()->ClusterName;
                 }
 
@@ -897,15 +909,19 @@ namespace NKikimr::NStorage {
         NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
     }
 
-    void TInvokeRequestHandlerActor::YieldIfValidatingReplace() const {
-        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER && Self->ShouldYieldToFailover(SelfId())) {
+    void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
+        if (OnLeasesRetired && Self->IsFailoverQueuedBehind(SelfId())) {
+            // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
+            throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+        } else if (Self->ShouldYieldToFailover(SelfId()) && WaitingForConfigValidation &&
+                ControllerOp == EControllerOp::OTHER) {
             throw TExRace() << "Config validation interrupted by bridge failover";
         }
     }
 
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
-        YieldIfValidatingReplace();
+        HandleFailoverQueued();
         TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
@@ -1001,6 +1017,15 @@ namespace NKikimr::NStorage {
             {"response", response});
         if (response.StatusSize() != 1 || response.GetStatus(0).GetInterfaceVersion() < BSC_INTERFACE_DISTCONF_CONTROL) {
             throw TExError() << "BS_CONTROLLER is way too old to process this query";
+        }
+
+        const auto requiresBackupPiles = [](const NKikimrBlobStorage::TStorageConfig& config) {
+            return std::ranges::any_of(config.GetClusterStateDetails().GetPileRegistry().GetPiles(),
+                [](const auto& pile) { return pile.GetType() == NKikimrBridge::BACKUP; });
+        };
+        if (response.GetStatus(0).GetInterfaceVersion() < BSC_INTERFACE_BACKUP_PILES &&
+                (requiresBackupPiles(*Self->StorageConfig) || requiresBackupPiles(ProposedStorageConfig))) {
+            throw TExError() << "BS_CONTROLLER must support backup piles to validate this operation";
         }
 
         auto request = std::make_unique<TEvBlobStorage::TEvControllerDistconfRequest>();

@@ -55,6 +55,11 @@ void TDeletionFilter::ReportTracing(NCommon::IDataSource& source, const TFetchin
         step.GetStepIndex(), step.GetTracingName(), durationMs, source.GetRecordsCount(), source.GetReservedMemory());
 }
 
+TConclusion<TExecutionResult> TProjectionStep::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& /*step*/) const {
+    source.MutableStageData().MutableTable().RemainOnly(ColumnIds, true);
+    return TExecutionResult::Done();
+}
+
 TConclusion<TExecutionResult> TDeletionFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
     if (!source.GetStageData().GetTable().HasColumn((ui32)IIndexInfo::ESpecialColumn::DELETE_FLAG)) {
         ReportTracing(source, step);

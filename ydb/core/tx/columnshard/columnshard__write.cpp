@@ -303,7 +303,7 @@ public:
         }
         proto.SetLockId(WriteCommit->GetLockId());
         TxOperator = Self->GetProgressTxController().StartProposeOnExecute(
-            TTxController::TTxInfo(kind, WriteCommit->GetTxId(), Source, Self->GetProgressTxController().GetAllowedStep(), Cookie, {}),
+            TTxController::TTxInfo(kind, WriteCommit->GetTxId(), Source, Self->GetSnapshotOrdering().GetMinStepForTxProposal(), Cookie, {}),
             proto.SerializeAsString(), txc);
         return true;
     }

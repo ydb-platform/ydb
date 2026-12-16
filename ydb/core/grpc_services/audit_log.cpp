@@ -38,6 +38,7 @@ void AuditClusterAdmin(bool connection, const TAuditLogParts& parts) {
         AUDIT_PART("schema_changes", parts.at("schema_changes"), parts.contains("schema_changes"))
         AUDIT_PART("storage_pool", parts.at("storage_pool"), parts.contains("storage_pool"))
         AUDIT_PART("group", parts.at("group"), parts.contains("group"))
+        AUDIT_PART("pile_name", parts.at("pile_name"), parts.contains("pile_name"))
         AUDIT_PART("hive_id", parts.at("hive_id"), parts.contains("hive_id"))
         AUDIT_PART("request", parts.at("request"), parts.contains("request"))
         AUDIT_PART("status", (parts.contains("status") && !parts.at("status").empty() ? parts.at("status") : "{none}"))
@@ -314,7 +315,7 @@ void AuditLogConn(const IRequestProxyCtx* ctx, const TString& database,
     if (NAudit::AUDIT_LOG_ENABLED.load()) {
         GetAuditWriter(ctx->GetAuditMode().LogClass)(true, {
             {"status", "SUCCESS"},
-            {"remote_address", NAddressClassifier::ExtractAddress(ctx->GetPeerName())},
+            {"remote_address", NAddressClassifier::ExtractIPAddress(ctx->GetPeerName())},
             {"subject", userSID},
             {"sanitized_token", sanitizedToken},
             {"database", database},
@@ -355,7 +356,7 @@ void AuditLogConnectDbAccessDenied(
 ) {
     if (NAudit::AUDIT_LOG_ENABLED.load()) {
         AuditLog(ctx->GetAuditMode().LogClass, Ydb::StatusIds::UNAUTHORIZED, {
-            {"remote_address", NAddressClassifier::ExtractAddress(ctx->GetPeerName())},
+            {"remote_address", NAddressClassifier::ExtractIPAddress(ctx->GetPeerName())},
             {"subject", userSID},
             {"sanitized_token", sanitizedToken},
             {"database", database},

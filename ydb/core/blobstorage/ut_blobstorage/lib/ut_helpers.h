@@ -6,7 +6,13 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/driver_lib/version/ut/ut_helpers.h>
 
+namespace NKikimrMiniKQL {
+    class TResult;
+}
+
 namespace NKikimr {
+
+NKikimrMiniKQL::TResult RunTabletLocalQuery(TEnvironmentSetup& env, ui64 tabletId, const TString& program);
 
 TString MakeData(ui32 dataSize, ui32 step = 1);
 

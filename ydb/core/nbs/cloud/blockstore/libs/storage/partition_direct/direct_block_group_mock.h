@@ -45,6 +45,8 @@ struct TOracleMock: public IOracle
     void OnHostRemoved(THostIndex hostIndex) override;
 
     TDuration GetHostReconnectDelay(THostIndex hostIndex) override;
+    void OnPBufferConnected(THostIndex hostIndex) override;
+    TDuration GetPBufferReconnectDelay(THostIndex hostIndex) override;
 
     [[nodiscard]] THostIndex SelectBestPBufferHost(
         THostMask hosts,

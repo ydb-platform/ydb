@@ -9,7 +9,6 @@ if __name__ == '__main__':
     parser.add_argument('--database', default=None, required=True, help='A database to connect')
     parser.add_argument('--duration', default=10 ** 9, type=lambda x: int(x), help='A duration of workload in seconds.')
     parser.add_argument('--mode', default="row", choices=["row", "column"], help='STORE mode for CREATE TABLE')
-    parser.add_argument('--no-cascade-compaction', action='store_true', help='Use plain COMPACT for servers without CASCADE support')
     args = parser.parse_args()
-    with Workload(args.endpoint, args.database, args.duration, args.mode, cascade_compaction=not args.no_cascade_compaction) as workload:
+    with Workload(args.endpoint, args.database, args.duration, args.mode) as workload:
         workload.start()

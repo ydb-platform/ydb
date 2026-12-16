@@ -242,13 +242,12 @@ class WorkloadStats(object):
 
 
 class YdbQueue(object):
-    def __init__(self, idx, database, stats, driver, pool, mode, in_memory, blob_min_size=BLOB_MIN_SIZE, table_name=None,
-                 *, cascade_compaction=True):
+    def __init__(self, idx, database, stats, driver, pool, mode, in_memory, blob_min_size=BLOB_MIN_SIZE, table_name=None):
         self.working_dir = os.path.join(database, socket.gethostname().split('.')[0].replace('-', '_') + f"_{mode}_" + str(idx))
         self.copies_dir = os.path.join(self.working_dir, 'copies')
         self.table_name = table_name if table_name is not None else self.table_name_with_timestamp()
         self.queries = {}
-        self._last_missing_write_table = None
+        self.write_scheme_error = False
         self.pool = pool
         self.driver = driver
         self.stats = stats
@@ -260,7 +259,6 @@ class YdbQueue(object):
         self._make_directory(self.working_dir)
         self._make_directory(self.copies_dir)
         self.mode = mode
-        self.cascade_compaction = cascade_compaction
         self.in_memory = in_memory
         print("Working dir %s" % self.working_dir)
         if table_name is None:
@@ -315,7 +313,7 @@ class YdbQueue(object):
         except ydb.Error as e:
             self.stats.save_event(event_kind, e.status)
             if event_kind == EventKind.WRITE and isinstance(e, ydb.SchemeError):
-                self._refresh_write_table()
+                self.write_scheme_error = True
             return None
         except Exception as e:
             # print(f'{event_kind}: produced an unxpected error {e}')
@@ -346,24 +344,12 @@ class YdbQueue(object):
             self.copies_dir, response, switch=False
         )
 
-    def _refresh_write_table(self):
-        # Another worker may already have rotated and dropped this table.
-        # Check once per table between regular directory scans.
-        if self.table_name == self._last_missing_write_table:
-            return
-        failed_table = self.table_name
-        try:
-            self.list_working_dir()
-        except ydb.Error as error:
-            print(f"Could not refresh queue after a write to {failed_table}: {error}")
-        self._last_missing_write_table = failed_table
-
     def list_working_dir(self):
         response = self.driver.scheme_client.list_directory(self.working_dir, settings=self.ops)
         self.process_dir_content(
             self.working_dir, response, switch=True,
         )
-        self._last_missing_write_table = None
+        self.write_scheme_error = False
 
     def generate_alter_column_id(self):
         val = random.randint(1, 100000)
@@ -506,10 +492,8 @@ class YdbQueue(object):
                 self.nullable_columns_with_default.get(self.table_name, set()).discard(val)
 
     def compact_table(self):
-        query = f"ALTER TABLE `{self.table_name}` COMPACT"
-        if self.cascade_compaction:
-            query += " WITH (CASCADE = true)"
-        self.send_query(query, None, EventKind.COMPACT)
+        query = "ALTER TABLE `{}` COMPACT WITH (CASCADE = true)".format(self.table_name)
+        self.send_query(query, parameters=None, event_kind=EventKind.COMPACT)
 
     def pending_table_drops(self):
         duplicates = set()
@@ -548,8 +532,7 @@ class WorkloadWorker:
             in_memory_modes.append(True)
         self.ydb_queues = [
             YdbQueue(idx, workload.database, self.workload_stats, workload.driver, workload.pool,
-                     self.mode, in_memory, blob_min_size, table_names[idx] if table_names is not None else None,
-                     cascade_compaction=workload.cascade_compaction)
+                     self.mode, in_memory, blob_min_size, table_names[idx] if table_names is not None else None)
             for idx, in_memory in enumerate(in_memory_modes)
         ]
 
@@ -596,6 +579,9 @@ class WorkloadWorker:
                     print("step_id %d" % step_id)
 
                 yield ydb_queue.write
+                if ydb_queue.write_scheme_error:
+                    # Another worker may have dropped the table. Start a new round to rescan the queues.
+                    break
                 yield ydb_queue.find_outdated
                 yield ydb_queue.remove_outdated
 
@@ -619,11 +605,10 @@ class WorkloadWorker:
 
 
 class Workload:
-    def __init__(self, endpoint, database, duration, mode, *, stop_event=None, cascade_compaction=True):
+    def __init__(self, endpoint, database, duration, mode, *, stop_event=None):
         self.database = database
         self.duration = duration
         self.mode = mode
-        self.cascade_compaction = cascade_compaction
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.workload_stats = WorkloadStats(*EventKind.list())
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))

@@ -278,8 +278,6 @@ def _init_stress_utils():
 
     if yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None)):
         _all_stress_utils['NodeBroker']['args'].extend(('--bridge-pile-name', '{bridge_pile_name}'))
-        # The pinned bridge YDBD predates CASCADE support for column tables.
-        _all_stress_utils['SimpleQueue_column']['args'].append('--no-cascade-compaction')
         _all_stress_utils['Streaming']['args'].append('--row-only-joins')
         _all_stress_utils['Oltp']['args'].extend(('--optional-tli-span', '--monitoring-endpoint', 'http://{node_host}:8765'))
 

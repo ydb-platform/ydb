@@ -26,7 +26,7 @@ public:
 
     grpc::Status ImportFromS3(grpc::ServerContext* context, const Ydb::Import::ImportFromS3Request* request, Ydb::Import::ImportFromS3Response* response) override {
         Y_UNUSED(context);
-        ++ImportCalls;
+        ++ImportFromS3Calls;
         CheckS3Params(request);
         CheckItems(request);
         return FillImportResponse<Ydb::Import::ImportFromS3Result>(response, "s3");
@@ -38,7 +38,7 @@ public:
         Ydb::Import::ImportFromFsResponse* response) override
     {
         Y_UNUSED(context);
-        ++ImportCalls;
+        ++ImportFromFsCalls;
         const bool skipChecksumValidation = request->settings().skip_checksum_validation();
         CHECK_EXP(
             skipChecksumValidation == SkipChecksumValidation,
@@ -156,8 +156,13 @@ public:
 
     void CheckExpectations() override {
         CHECK_EXP(
-            ImportCalls == ExpectedImportCalls,
-            "Incorrect import calls count: " << ImportCalls << " instead of " << ExpectedImportCalls);
+            ImportFromS3Calls == ExpectedImportFromS3Calls,
+            "Incorrect ImportFromS3 calls count: " << ImportFromS3Calls
+                << " instead of " << ExpectedImportFromS3Calls);
+        CHECK_EXP(
+            ImportFromFsCalls == ExpectedImportFromFsCalls,
+            "Incorrect ImportFromFs calls count: " << ImportFromFsCalls
+                << " instead of " << ExpectedImportFromFsCalls);
         CHECK_EXP(ListCalls == ExpectedListCalls, "Incorrect ListObjectsInS3Export calls count: " << ListCalls << " instead of " << ExpectedListCalls);
         TChecker::CheckExpectations();
     }
@@ -181,9 +186,11 @@ public:
         SkipChecksumValidation = false;
         IndexPopulationMode = Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD;
         ExcludeRegexps.clear();
-        ExpectedImportCalls = 1;
+        ExpectedImportFromS3Calls = 1;
+        ExpectedImportFromFsCalls = 0;
         ExpectedListCalls = 0;
-        ImportCalls = 0;
+        ImportFromS3Calls = 0;
+        ImportFromFsCalls = 0;
         ListCalls = 0;
     }
 
@@ -210,13 +217,20 @@ public:
     }
 
     TImportImpl& ExpectListCall() {
-        ExpectedImportCalls = 0;
+        ExpectNoImportCall();
         ExpectedListCalls = 1;
         return *this;
     }
 
     TImportImpl& ExpectNoImportCall() {
-        ExpectedImportCalls = 0;
+        ExpectedImportFromS3Calls = 0;
+        ExpectedImportFromFsCalls = 0;
+        return *this;
+    }
+
+    TImportImpl& ExpectImportFromFsCall() {
+        ExpectedImportFromS3Calls = 0;
+        ExpectedImportFromFsCalls = 1;
         return *this;
     }
 
@@ -313,9 +327,11 @@ public:
     bool SkipChecksumValidation = false;
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode IndexPopulationMode = Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD;
     std::vector<TString> ExcludeRegexps;
-    int ExpectedImportCalls = 1;
+    int ExpectedImportFromS3Calls = 1;
+    int ExpectedImportFromFsCalls = 0;
     int ExpectedListCalls = 0;
-    int ImportCalls = 0;
+    int ImportFromS3Calls = 0;
+    int ImportFromFsCalls = 0;
     int ListCalls = 0;
 };
 
@@ -404,7 +420,7 @@ Y_UNIT_TEST_SUITE(ImportTest) {
     }
 
     Y_UNIT_TEST_F(PassNfsSkipChecksumValidation, TImportFixture) {
-        Service<TImportImpl>().ExpectSkipChecksumValidation(true);
+        Service<TImportImpl>().ExpectImportFromFsCall().ExpectSkipChecksumValidation(true);
 
         RunCli(
             {

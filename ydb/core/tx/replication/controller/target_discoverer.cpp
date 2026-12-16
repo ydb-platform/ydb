@@ -357,6 +357,25 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             }
             return false;
         });
+
+        if (Failed) {
+            return;
+        }
+
+        for (const auto& [dst, owner] : owners) {
+            // Index implementation tables are generated below their base table.
+            if (owner.first == TReplication::ETargetKind::IndexTable) {
+                continue;
+            }
+
+            for (auto parent = ExtractParent(dst); parent; parent = parent.RBefore('/')) {
+                if (owners.contains(parent)) {
+                    AddFailure(owner.second, TStringBuilder() << "Conflicting replication targets for destination "
+                        << dst << ": " << parent << " is also a target and cannot be a directory");
+                    return;
+                }
+            }
+        }
     }
 
     void MaybeReply() {

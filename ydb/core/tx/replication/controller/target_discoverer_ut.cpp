@@ -547,7 +547,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             {"/Root/Nested", "/Root/Replicated/Nested"},
             {"/Root/Nested/Table", "/Root/Replicated/Nested/Table"},
             {"/Root/Nested/Topic", "/Root/Replicated/Nested/Topic"},
-            {"/Root/Nested/Table", "/Root/RenamedTable"},
+            {"/Root/Nested/Table", "/Root/Replicated/Nested/TopicArchive/Table"},
         });
         config.MutableConsistencySettings()->MutableRow();
         env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
@@ -559,7 +559,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         const TVector<std::tuple<ETargetKind, TString, TString>> expected = {
             {ETargetKind::Table, "/Root/Nested/Table", "/Root/Replicated/Nested/Table"},
             {ETargetKind::Topic, "/Root/Nested/Topic", "/Root/Replicated/Nested/Topic"},
-            {ETargetKind::Table, "/Root/Nested/Table", "/Root/RenamedTable"},
+            {ETargetKind::Table, "/Root/Nested/Table", "/Root/Replicated/Nested/TopicArchive/Table"},
         };
         UNIT_ASSERT_VALUES_EQUAL(targets.size(), expected.size());
         for (const auto& [kind, source, destination] : expected) {
@@ -587,7 +587,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(), "multiple destinations");
     }
 
-    Y_UNIT_TEST(RejectsSharedDestination) {
+    Y_UNIT_TEST(RejectsConflictingDestinations) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableTopicReplication(true);
         TEnv env(flags);
@@ -616,6 +616,12 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         checkConflict("/Root/Topic", "/Root/Replicated/Table");
         checkConflict("/Root/Table", "/Root/Replicated/Table");
         checkConflict("/Root/Topic", "/Root/Replicated/Table/Index/indexImplTable");
+
+        checkConflict("/Root/Topic", "/Root/Replicated/Topic/archive");
+        checkConflict("/Root/Table", "/Root/Replicated//Topic/logs/archive");
+        checkConflict("/Root/Topic", "/Root/Replicated/Table/archive");
+        checkConflict("/Root/Table", "/Root/Replicated/Table/archive");
+        checkConflict("/Root/Topic", "/Root/Replicated");
     }
 
     Y_UNIT_TEST(RejectsStaticCredentialsOnlyWhenDirectoryContainsTopics) {

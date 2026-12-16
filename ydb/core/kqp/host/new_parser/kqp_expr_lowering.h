@@ -61,4 +61,7 @@ NYql::TExprNode::TPtr LowerExpression(const TExpression& expression, const TScri
 NYql::TExprNode::TPtr LowerType(const TTypeSyntax& type, const TScriptAST& script,
     NYql::TExprContext& ctx, const TExpressionLoweringSettings& settings = {});
 
+NYql::TExprNode::TPtr LowerAlterTableTiers(const TScriptAST& script, const TNameResolutionSettings& names,
+    NYql::TExprContext& ctx);
+
 } // namespace NKikimr::NKqp::NNewYql

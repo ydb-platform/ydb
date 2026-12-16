@@ -63,6 +63,47 @@ void CheckType(const TString& expression, TStringBuf expected) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlExpressionLowering) {
+    Y_UNIT_TEST(TierDdlUsesSchemaWriteAndTablePathPrefix) {
+        TNameResolutionSettings names;
+        names.DefaultCluster = "test";
+        names.TablePathPrefix = "/Root";
+        names.ClusterPathPrefixes["test"] = "/Root/db/";
+        for (const auto& table : {TString("T"), TString("`/Root/db/T`")}) {
+            TFixture f;
+            f.Parse("ALTER TABLE " + table + " ADD TIER cold (), "
+                "ALTER TIER cold SET COMPRESSION 'zstd', ALTER TIER cold SET COMPRESSION_LEVEL 3;");
+            auto write = LowerAlterTableTiers(*f.Ast, names, f.Ctx);
+            UNIT_ASSERT_C(write, f.Ctx.IssueManager.GetIssues().ToString());
+            UNIT_ASSERT(write->IsCallable("Write!"));
+            const auto& key = write->Child(2)->Head();
+            UNIT_ASSERT_VALUES_EQUAL(key.Head().Content(), "tablescheme");
+            UNIT_ASSERT_VALUES_EQUAL(key.Tail().Head().Content(), "/Root/db/T");
+            const auto& actions = write->Tail().Tail().Tail();
+            UNIT_ASSERT_VALUES_EQUAL(actions.ChildrenSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(actions.Head().Head().Content(), "addTiers");
+            UNIT_ASSERT_VALUES_EQUAL(actions.Tail().Head().Content(), "alterTiers");
+            const auto& altered = actions.Tail().Tail();
+            UNIT_ASSERT_VALUES_EQUAL(altered.ChildrenSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(altered.Head().ChildrenSize(), 3);
+        }
+    }
+
+    Y_UNIT_TEST(InvalidTierSettingsFailBeforeSchemaWrite) {
+        for (const auto* action : {
+                "ADD TIER cold (NAME = 'x')",
+                "ADD TIER cold (DATA = false)",
+                "ADD TIER cold (COMPRESSION_LEVEL = 4294967296)",
+                "ADD TIER cold (KEY_INDEX_IN_DESCRIPTOR = 'true')",
+                "ADD TIER cold (DATA = 'ssd', data = 'rot')",
+                "ADD TIER cold (), ADD TIER cold ()",
+                "ALTER TIER cold SET CACHE_MODE 'regular', ALTER TIER cold SET cache_mode 'in_memory'"}) {
+            TFixture f;
+            f.Parse(TString("ALTER TABLE T ") + action);
+            UNIT_ASSERT_C(!LowerAlterTableTiers(*f.Ast, {}, f.Ctx), action);
+            UNIT_ASSERT_C(!f.Ctx.IssueManager.GetIssues().Empty(), action);
+        }
+    }
+
     Y_UNIT_TEST(ScalarConstructorsAndJsonShapes) {
         CheckType("Int8('12')", "Int8");
         CheckType("Int16('-17')", "Int16");

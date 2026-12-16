@@ -16,6 +16,18 @@
 #include <type_traits>
 
 namespace NKikimr::NKqp::NNewYql {
+
+TString TNameResolutionSettings::ResolveTablePath(const TString& cluster, TString path) const {
+    if (!path.StartsWith('/')) {
+        const auto prefix = ClusterPathPrefixes.FindPtr(cluster);
+        const TString& base = prefix ? *prefix : TablePathPrefix;
+        if (!base.empty()) {
+            return base + (base.EndsWith('/') ? "" : "/") + path;
+        }
+    }
+    return path;
+}
+
 namespace {
 
 struct TResolutionError {
@@ -130,13 +142,7 @@ public:
 private:
     std::pair<TString, TString> TablePath(const TTable& table) const {
         const auto cluster = table.Cluster ? Name(*table.Cluster) : Settings.DefaultCluster;
-        TString path = Name(table.Name);
-        if (!path.StartsWith('/')) {
-            const auto prefix = Settings.ClusterPathPrefixes.FindPtr(cluster);
-            const TString& base = prefix ? *prefix : Settings.TablePathPrefix;
-            path = base.empty() ? path : base + (base.EndsWith('/') ? "" : "/") + path;
-        }
-        return {cluster, path};
+        return {cluster, Settings.ResolveTablePath(cluster, Name(table.Name))};
     }
 
     void CollectExpression(const TExpression& expression, const THashSet<TString>& ctes) {

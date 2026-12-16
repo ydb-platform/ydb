@@ -688,4 +688,7 @@ message TTableServiceConfig {
         optional uint32 MaxQueuedRequests = 5 [default = 1000]; // Waiting validations per node.
     }
     optional TColumnExpressionValidationConfig ColumnExpressionValidationConfig = 164;
+
+    // Allow the new YQL parser to translate ALTER TABLE ADD/ALTER TIER.
+    optional bool EnableNativeTierDDL = 165 [default = false, (InvalidateCompileCache) = true];
 };

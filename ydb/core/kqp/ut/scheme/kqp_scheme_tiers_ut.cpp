@@ -13,6 +13,18 @@ TKikimrSettings TierTestSettings() {
     return settings;
 }
 
+TKikimrSettings TierSqlSettings(bool nativeParser, bool tierDdl) {
+    auto settings = TierTestSettings();
+    auto* config = settings.AppConfig.MutableTableServiceConfig();
+    config->SetEnableNewYqlParser(nativeParser);
+    config->SetEnableNativeTierDDL(tierDdl);
+    return settings;
+}
+
+void AssertSuccess(const NYdb::TStatus& result) {
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+}
+
 void EnableTiers(TKikimrRunner& kikimr) {
     auto& flags = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags;
     flags.SetEnableDataTiering(true);
@@ -83,6 +95,105 @@ void AssertTableMissing(TKikimrRunner& kikimr, const TString& path) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
+    Y_UNIT_TEST_QUAD(NativeTierDDLFlags, NativeParser, TierDDL) {
+        auto settings = TierSqlSettings(NativeParser, TierDDL);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        TKikimrRunner kikimr(settings);
+        EnableTiers(kikimr);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto execute = [&](const TString& sql) {
+            return session.ExecuteSchemeQuery(sql).ExtractValueSync();
+        };
+        AssertSuccess(execute("CREATE TABLE T (Key Uint64, tier String, PRIMARY KEY (Key));"));
+        AssertSuccess(execute("ALTER TABLE T ADD COLUMN Added String;"));
+
+        const bool enabled = NativeParser && TierDDL;
+        const auto add = execute("ALTER TABLE T ADD TIER tier ();");
+        UNIT_ASSERT_VALUES_EQUAL_C(add.IsSuccess(), enabled, add.GetIssues().ToString());
+        const auto alter = execute("ALTER TABLE T ALTER TIER tier SET COMPRESSION 'lz4';");
+        UNIT_ASSERT_VALUES_EQUAL_C(alter.IsSuccess(), enabled, alter.GetIssues().ToString());
+        const auto config = DescribeConfig(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), enabled ? 1 : 0);
+        if (enabled) {
+            UNIT_ASSERT(FindTier(config, "tier").GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
+            kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableDataTiering(false);
+            const auto disabled = execute("ALTER TABLE T ADD TIER archive ();");
+            UNIT_ASSERT(!disabled.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(disabled.GetIssues().ToString(), "Data tiering is not enabled");
+            UNIT_ASSERT_VALUES_EQUAL(DescribeConfig(kikimr).TiersSize(), 1);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(NativeTierDDL, UseQueryService) {
+        TKikimrRunner kikimr(TierSqlSettings(true, true));
+        EnableTiers(kikimr);
+        kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableRowTableZstdCompression(true);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto queryClient = kikimr.GetQueryClient();
+        const auto execute = [&](const TString& sql) -> NYdb::TStatus {
+            if (UseQueryService) {
+                return queryClient.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            }
+            return session.ExecuteSchemeQuery(sql).ExtractValueSync();
+        };
+
+        AssertSuccess(execute("CREATE TABLE T (Key Uint64, PRIMARY KEY (Key));"));
+        AssertSuccess(execute(R"sql(
+            ALTER TABLE `/Root/T` ADD TIER `cold-tier` (
+                DATA = "rot", COMPRESSION = "zstd", COMPRESSION_LEVEL = 0,
+                CACHE_MODE = "regular", KEY_INDEX_IN_DESCRIPTOR = false,
+                GROUP_INDEXES_IN_DESCRIPTOR = true
+            );
+        )sql"));
+        const auto initial = DescribeConfig(kikimr);
+        const auto& cold = FindTier(initial, "cold-tier");
+        UNIT_ASSERT(cold.HasColumnCodecLevel() && cold.GetColumnCodecLevel() == 0);
+        UNIT_ASSERT(cold.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
+        UNIT_ASSERT(!cold.GetKeyIndexInDescriptor() && cold.GetGroupIndexesInDescriptor());
+
+        AssertSuccess(execute(R"sql(
+            ALTER TABLE T
+                ADD TIER archive (),
+                ALTER TIER archive SET DATA "rot",
+                ALTER TIER `cold-tier` SET COMPRESSION_LEVEL 5,
+                ALTER TIER `cold-tier` SET CACHE_MODE "in_memory",
+                ALTER TIER `cold-tier` SET GROUP_INDEXES_IN_DESCRIPTOR false,
+                ALTER TIER default SET COMPRESSION "lz4";
+        )sql"));
+        const auto updated = DescribeConfig(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(updated.TiersSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(FindTier(updated, "archive").GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(DefaultFamily(updated).GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
+        const auto& stored = FindTier(updated, "cold-tier");
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetId(), cold.GetId());
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(stored.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetColumnCodecLevel(), 5);
+        UNIT_ASSERT(stored.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        UNIT_ASSERT(!stored.GetKeyIndexInDescriptor() && !stored.GetGroupIndexesInDescriptor());
+
+        for (const auto* sql : {
+                "ALTER TABLE T ADD TIER extra (), ALTER TIER default SET CACHE_MODE 'unknown';",
+                "ALTER TABLE T ALTER TIER default SET COMPRESSION 'off', ALTER TIER default SET COMPRESSION_LEVEL 5;",
+                "ALTER TABLE T ADD TIER extra (), ADD COLUMN Added String;",
+                "ALTER TABLE T ADD COLUMN Added String, ADD TIER extra ();",
+                "ALTER TABLE T DROP TIER `cold-tier`;"}) {
+            const auto rejected = execute(sql);
+            UNIT_ASSERT_C(!rejected.IsSuccess(), sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(DescribeConfig(kikimr).DebugString(), updated.DebugString(), sql);
+        }
+        // The rejected mixed statements must leave the column name available as well.
+        AssertSuccess(execute("ALTER TABLE T ADD COLUMN Added String;"));
+        UNIT_ASSERT(!execute("CREATE TABLE U (Key Uint64, PRIMARY KEY (Key), TIER cold ());").IsSuccess());
+        AssertTableMissing(kikimr, "/Root/U");
+
+        AssertSuccess(execute("CREATE TABLE C (Key Uint64 NOT NULL, PRIMARY KEY (Key)) WITH (STORE = COLUMN);"));
+        const auto columnTable = execute("ALTER TABLE C ADD TIER cold ();");
+        UNIT_ASSERT(!columnTable.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(columnTable.GetIssues().ToString(), "TIER");
+    }
+
     Y_UNIT_TEST(PublicCreateTablePreservesTiers) {
         TKikimrRunner kikimr(TierTestSettings());
         EnableTiers(kikimr);

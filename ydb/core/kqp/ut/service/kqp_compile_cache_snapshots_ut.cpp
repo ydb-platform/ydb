@@ -214,7 +214,17 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
     Y_UNIT_TEST(FragmentPublicationAndInvalidation) {
         auto settings = MakeSettings(true, true, 100, {});
         settings.AppConfig.MutableFeatureFlags()->SetEnableKqpPeepholeCache(true);
+        settings.SetEnableTempTables(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
         TPreCboFixture f(settings);
+        auto client = f.Kikimr.GetQueryClient();
+        auto session = f.Kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto executeInSession = [&](const char* sql, NYdb::NQuery::TTxControl tx) {
+            auto result = f.Kikimr.RunCall([&] { return session.ExecuteQuery(sql, tx).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        executeInSession("CREATE TEMP TABLE TempFragments (id Int64 NOT NULL, PRIMARY KEY (id));", NYdb::NQuery::TTxControl::NoTx());
+
         auto setEnabled = [&](bool enabled) {
             auto& appData = f.Runtime.GetAppData();
             NKikimrConfig::TFeatureFlags flags = appData.FeatureFlags;
@@ -255,15 +265,15 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
         UNIT_ASSERT(lastFragment.expired());
         UNIT_ASSERT(!firstFragment.expired());
 
-        // A session with an unrelated temp table produces a fragment that another query can reuse.
-        sendOneOff(NTest::SomeTempTables());
-        const auto producerUid = f.Receive(false)->Uid;
+        // The predicate is independent of the temp table read by this query.
+        executeInSession("SELECT id FROM TempFragments WHERE id > 1;", NYdb::NQuery::TTxControl::BeginTx().CommitTx());
         UNIT_ASSERT(hasLookup);
         const auto shared = lastFragment;
         UNIT_ASSERT(!shared.expired());
         UNIT_ASSERT(firstFragment.expired());
         f.Send("root@builtin", nullptr, "SELECT name FROM `/Root/foo` WHERE id > 1;");
-        UNIT_ASSERT_VALUES_UNEQUAL(f.Receive(false)->Uid, producerUid);
+        f.Receive(false);
+        UNIT_ASSERT_EQUAL(lastFragment.lock(), shared.lock());
         sendOneOff(NTest::SomeTempTables());
         f.Receive(false);
         UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, false, true, true}));

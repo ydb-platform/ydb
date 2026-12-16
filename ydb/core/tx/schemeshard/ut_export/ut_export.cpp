@@ -1519,7 +1519,8 @@ namespace {
 
         void TestReplication(const TString& scheme, const TString& expected) {
             auto options = TTestEnvOptions()
-                .InitYdbDriver(true);
+                .InitYdbDriver(true)
+                .EnableCdcKeyRangePartitioning(true);
             TTestEnv env(Runtime(), options);
             ui64 txId = 100;
 

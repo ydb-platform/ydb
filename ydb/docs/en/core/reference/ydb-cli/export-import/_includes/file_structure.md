@@ -127,7 +127,7 @@ feature_flags:
 
 For filesystem/NFS export and import, also enable `enable_fs_backups`, which is disabled by default. See the [NFS backup requirements](../../../../recipes/backup/nfs-backup/nfs-backup.md#nfs-feature-flags).
 
-{{ ydb-short-name }} reads the flag when each operation starts. An import can succeed without comparing table checksums if the flag is disabled on the destination or the backup contains no table checksum. Check the [effective configuration](../../../configuration/feature_flags.md#check-availability) on the nodes serving the source and destination databases.
+{{ ydb-short-name }} reads `enable_backup_table_checksum` when each operation starts. An import can succeed without comparing a table's checksum if `enable_backup_table_checksum` is disabled on the destination cluster or the table's backup metadata does not declare a checksum. Check the [effective configuration](../../../configuration/feature_flags.md#check-availability) on the nodes serving the source and destination databases.
 
 A manual check can use [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md) with the algorithm recorded in `table_checksum.json`. This SQL command requires the separate `enable_checksum_table` flag. For the result to reflect the restored data, the table must remain unchanged from the end of import until the query finishes.
 

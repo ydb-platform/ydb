@@ -199,6 +199,28 @@ bool Sync(int fd) {
     return result == 0;
 }
 
+bool SyncParent(int directoryFd) {
+    TFd parent(openat(directoryFd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (parent.Get() >= 0) {
+        return Sync(parent.Get());
+    }
+#if defined(_linux_)
+    if (errno == EACCES) {
+        // With a search-only parent, flush through the state directory only
+        // when that descriptor also covers the parent's filesystem.
+        struct stat directoryInfo;
+        struct stat parentInfo;
+        if (fstat(directoryFd, &directoryInfo) == 0 &&
+            fstatat(directoryFd, "..", &parentInfo, 0) == 0 &&
+            directoryInfo.st_dev == parentInfo.st_dev)
+        {
+            return syncfs(directoryFd) == 0;
+        }
+    }
+#endif
+    return false;
+}
+
 } // namespace
 
 TStateFile::TStateFile(int directoryFd, int lockFd, const TString& clusterId)
@@ -234,10 +256,8 @@ std::unique_ptr<TStateFile> TStateFile::Open(const TString& directory, const TSt
         Require(errno == ENOENT, "cannot open state.json");
         // A previous startup may have created the directory but failed to sync
         // its entry. Retry before creating state.json while holding the lock.
-        TFd parent(openat(result->DirectoryFd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        Require(parent.Get() >= 0, "cannot open parent of state directory");
-        Require(!(failParentSyncForTests && failParentSyncForTests()) && Sync(parent.Get()),
-            "cannot fsync parent of state directory");
+        Require(!(failParentSyncForTests && failParentSyncForTests()) && SyncParent(result->DirectoryFd),
+            "cannot sync parent of state directory");
         Require(result->Write(result->State).empty(), "cannot create state.json");
     } else {
         auto state = Decode(ReadState(input.Get()));

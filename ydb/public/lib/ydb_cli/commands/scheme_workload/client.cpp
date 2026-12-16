@@ -21,8 +21,14 @@ using NThreading::TFuture;
 constexpr auto RequestTimeout = TDuration::Minutes(2);
 
 void Check(const TStatus& status, TStringBuf operation, const std::string& path) {
-    Y_ENSURE(status.IsSuccess(), operation << " " << path << ": " << status.GetStatus() << " " << status.GetIssues().ToString()
-        << ". Workload stopped; timed-out operations may still complete on the server.");
+    if (status.IsSuccess()) {
+        return;
+    }
+    const auto code = status.GetStatus();
+    const bool uncertain = code == EStatus::TIMEOUT || code == EStatus::CLIENT_DEADLINE_EXCEEDED
+        || code == EStatus::UNDETERMINED || code == EStatus::TRANSPORT_UNAVAILABLE;
+    ythrow yexception() << operation << " " << path << ": " << code << " " << status.GetIssues().ToString()
+        << (uncertain ? " The operation may still complete on the server." : "");
 }
 
 bool CheckBatch(const std::unordered_set<std::string>& names, const std::string& prefix, const TObject& object) {

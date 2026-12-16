@@ -14,9 +14,9 @@
 namespace NYdb::NConsoleClient {
 namespace {
 
-class TCommandSchemeLoad final : public TYdbCommand, private TInterruptableCommand {
+class TCommandSchemeWorkloadAction final : public TYdbCommand, private TInterruptableCommand {
 public:
-    explicit TCommandSchemeLoad(bool init)
+    explicit TCommandSchemeWorkloadAction(bool init)
         : TYdbCommand(init ? "init" : "run", {}, init ? "Create initial_count tables and topics" : "Run configured schema operations on tables and topics")
         , Init_(init)
     {}
@@ -114,8 +114,8 @@ private:
 TCommandWorkloadScheme::TCommandWorkloadScheme()
     : TClientCommandTree("scheme", {}, "Stress schema creation, alteration, description and directory listing")
 {
-    AddCommand(std::make_unique<TCommandSchemeLoad>(true));
-    AddCommand(std::make_unique<TCommandSchemeLoad>(false));
+    AddCommand(std::make_unique<TCommandSchemeWorkloadAction>(true));
+    AddCommand(std::make_unique<TCommandSchemeWorkloadAction>(false));
 }
 
 } // namespace NYdb::NConsoleClient

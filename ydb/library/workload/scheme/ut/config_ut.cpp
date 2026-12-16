@@ -74,6 +74,14 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
         }
     }
 
+    Y_UNIT_TEST(DistinguishesInvalidIntegerFormatFromOutOfRange) {
+        const TString yaml = "path: load\ntables: {count: 1, partitions: ";
+        for (const TString& value : {"-1", "1.5", "1e3", "true"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig(yaml + value + "}"), yexception, "tables.partitions must be an integer");
+        }
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig(yaml + "0}"), yexception, "tables.partitions must be in [1, 4294967295]");
+    }
+
     Y_UNIT_TEST(EnforcesAlterBatchSizeForTablesAndTopics) {
         for (const TString& group : {"tables", "topics"}) {
             const TString yaml = "path: load\n" + group + ": {count: 1, partitions: 1, alter_batch_size: ";

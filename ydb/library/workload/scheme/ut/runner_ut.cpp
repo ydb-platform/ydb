@@ -302,6 +302,20 @@ Y_UNIT_TEST_SUITE(SchemeWorkloadRunner) {
         UNIT_ASSERT_VALUES_EQUAL(runner.Statistics()[static_cast<size_t>(EOperation::ListDirectory)], client.Lists);
     }
 
+    Y_UNIT_TEST(ListOnlySkipsInspectionOfConfiguredObjects) {
+        const auto config = ParseConfig(R"(
+path: load
+operations: {list: 1}
+tables: {count: 2, partitions: 1}
+topics: {count: 3, partitions: 1}
+)");
+        TClient client;
+        TRunner(config, client).Run(TDuration::MilliSeconds(50));
+        UNIT_ASSERT_GT(client.Lists, 0);
+        UNIT_ASSERT_VALUES_EQUAL(client.Inspects, 0);
+        UNIT_ASSERT_VALUES_EQUAL(client.Creates + client.Alters + client.Describes, 0);
+    }
+
     Y_UNIT_TEST(ReadFailuresPropagateWithoutCountingSuccess) {
         for (bool list : {false, true}) {
             auto config = Config();

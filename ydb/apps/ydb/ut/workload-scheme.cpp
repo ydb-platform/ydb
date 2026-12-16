@@ -321,6 +321,36 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         UNIT_ASSERT_VALUES_EQUAL(listing.GetChildren().size(), 2);
     }
 
+    Y_UNIT_TEST(TopicAutoPartitioningMismatchFailsBeforeMutation) {
+        WriteConfig("topics: {count: 2, initial_count: 0, partitions: 3}");
+        Init();
+        auto driver = Driver();
+        NYdb::NTopic::TTopicClient topics(driver);
+        const auto path = std::string(FullPath("topic_0"));
+        NYdb::NTopic::TCreateTopicSettings settings;
+        settings.BeginConfigurePartitioningSettings()
+            .MinActivePartitions(3)
+            .MaxActivePartitions(6)
+            .BeginConfigureAutoPartitioningSettings()
+            .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
+        const auto created = topics.CreateTopic(path, settings).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        const auto before = topics.DescribeTopic(path).GetValueSync();
+        UNIT_ASSERT_C(before.IsSuccess(), before.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(before.GetTopicDescription().GetPartitions().size(), 3);
+        UNIT_ASSERT(before.GetTopicDescription().GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
+            == NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Run(), yexception, "Partition settings do not match config at " + FullPath("topic_0"));
+        const auto after = topics.DescribeTopic(path).GetValueSync();
+        UNIT_ASSERT_C(after.IsSuccess(), after.GetIssues().ToString());
+        UNIT_ASSERT(after.GetTopicDescription().GetConsumers().empty());
+        NYdb::NScheme::TSchemeClient scheme(driver);
+        const auto listing = scheme.ListDirectory(std::string(Database() + "/" + Path)).GetValueSync();
+        UNIT_ASSERT_C(listing.IsSuccess(), listing.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(listing.GetChildren().size(), 1);
+    }
+
     Y_UNIT_TEST(IndexKeyColumnFailsBeforeMutation) {
         CheckIndexedColumnRejected({"extra_0"});
     }
@@ -402,8 +432,11 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
     }
 
     Y_UNIT_TEST(ReadOnlyDoesNotCreateMissingDirectoryOrObjects) {
-        UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "run"}, {"--path", Path,
-            "--operations", "list=1", "-s", "1"}), yexception, "DescribePath");
+        TString error;
+        RunYdb({"workload", "scheme", "run"}, {"--path", Path,
+            "--operations", "list=1", "-s", "1"}, true, true, {}, 1, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "DescribePath");
+        UNIT_ASSERT_C(!error.Contains("may still complete"), error);
         auto driver = Driver();
         NYdb::NScheme::TSchemeClient scheme(driver);
         UNIT_ASSERT(!scheme.DescribePath(std::string(Database() + "/" + Path)).GetValueSync().IsSuccess());

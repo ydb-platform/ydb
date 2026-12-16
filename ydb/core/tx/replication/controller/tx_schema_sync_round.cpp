@@ -187,16 +187,26 @@ private:
         }
         if (!HeldByTable) {
             HeldByTable.emplace();
-            for (auto* target : Replication->GetTargets()) {
+            const auto targets = Replication->GetTargets();
+            THashMap<TString, ui64> tableBySrcPath; // first match wins, as in FindBaseTableTarget
+            for (const auto* target : targets) {
+                if (target->GetKind() == TReplication::ETargetKind::Table) {
+                    tableBySrcPath.emplace(CanonizePath(target->GetSrcPath()), target->GetId());
+                }
+            }
+            for (const auto* target : targets) {
                 if (!Replication->IsTargetHeld(target->GetId())) {
                     continue;
                 }
-                const auto* table = target->GetKind() == TReplication::ETargetKind::IndexTable
-                    ? Replication->FindBaseTableTarget(*target)
-                    : target;
-                if (table) {
-                    (*HeldByTable)[table->GetId()].push_back(target->GetId());
+                ui64 tableId = target->GetId();
+                if (target->GetKind() == TReplication::ETargetKind::IndexTable) {
+                    const auto* id = tableBySrcPath.FindPtr(CanonizePath(TString(ExtractParent(target->GetSrcIndexPath()))));
+                    if (!id) {
+                        continue;
+                    }
+                    tableId = *id;
                 }
+                (*HeldByTable)[tableId].push_back(target->GetId());
             }
         }
         const auto* held = HeldByTable->FindPtr(object.TargetId);

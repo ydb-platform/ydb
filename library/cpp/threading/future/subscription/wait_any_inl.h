@@ -34,12 +34,13 @@ private:
     void Set(TFuture<T> const& future) {
         with_lock (TBase::Lock) {
             TBase::Unsubscribe();
-            try {
-                future.TryRethrow();
-                TBase::Promise.TrySetValue();
-            } catch (...) {
-                TBase::Promise.TrySetException(std::current_exception());
-            }
+        }
+        // The promise selects the winner. Its subscribers may wait for another signal to return.
+        try {
+            future.TryRethrow();
+            TBase::Promise.TrySetValue();
+        } catch (...) {
+            TBase::Promise.TrySetException(std::current_exception());
         }
     }
 };

@@ -1150,6 +1150,10 @@ TIntrusivePtr<NMonitoring::TDynamicCounters> GetPersistentBufferCounters(TTestCo
     return disk.DiskCounters->GetSubgroup("subsystem", "persistent_buffer");
 }
 
+TIntrusivePtr<NMonitoring::TDynamicCounters> GetPersistentBufferEraseCounters(const TDiskHandle& disk) {
+    return disk.DiskCounters->GetSubgroup("subsystem", "interface")->GetSubgroup("operation", "ErasePersistentBuffer");
+}
+
 bool IsIntegrityUringWrite(NPDisk::TUringOperationBase* op) {
     UNIT_ASSERT(op->GetOperationType() == NPDisk::TUringOperationBase::EWRITE);
     UNIT_ASSERT(op->GetOperationBytes() >= sizeof(ui64));
@@ -3279,6 +3283,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const auto eraseResult = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
         AssertStatus(eraseResult, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(eraseResult->Cookie, 101);
+        const auto eraseCounters = GetPersistentBufferEraseCounters(disk);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("Requests", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("ReplyOk", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("RequestsInFlight", false)->Val(), 0);
 
         const auto actorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
         UNIT_ASSERT(ctx.Runtime.WrapInActorContext(actorId, [](IActor* actor) {
@@ -4623,6 +4631,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const auto disk = ctx.CreateDDisk(97, 1, format);
         const auto counters = GetPersistentBufferCounters(ctx, disk);
         const auto count = counters->GetCounter("RegisteredTablets", false);
+        const auto eraseCounters = GetPersistentBufferEraseCounters(disk);
         UNIT_ASSERT_VALUES_EQUAL(count->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("RegisteredTabletsLimit", false)->Val(),
             NDDisk::TPersistentBufferBarriersManager::MaxRegistrations(format.MaxBarriersLimit));
@@ -4699,6 +4708,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ctx.SendPDiskResponse(disk, *removal, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(count->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("Requests", true)->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("ReplyOk", true)->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("ReplyErr", true)->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("RequestsInFlight", false)->Val(), 0);
         // the removal released the connection, so check over a new one of the same generation
         const auto reconnected = Connect(ctx, disk.PBServiceId, 100, 1, 7, false);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
@@ -15130,6 +15143,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto eraseResult = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
             AssertStatus(eraseResult, TReplyStatus::OK);
         }
+
+        const auto eraseCounters = GetPersistentBufferEraseCounters(disk);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("Requests", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("ReplyOk", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(eraseCounters->GetCounter("RequestsInFlight", false)->Val(), 0);
 
         // Install a filter that injects a failure for the erase of lsn=20.
         bool intercepted = false;

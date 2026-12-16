@@ -33,20 +33,19 @@ namespace {
 struct TJoinTestData {
     TJoinTestData() {
         Setup->Alloc.SetLimit(1);
-        Setup->Alloc.Ref().SetIncreaseMemoryLimitCallback([&](ui64 limit, ui64 required) {
-            auto newLimit = std::max(required, limit);
-            Setup->Alloc.SetLimit(newLimit);
+        // The allocator stays in place when TJoinTestData is moved into Test().
+        Setup->Alloc.Ref().SetIncreaseMemoryLimitCallback([&alloc = Setup->Alloc](ui64 limit, ui64 required) {
+            alloc.SetLimit(std::max(required, limit));
         });
     }
 
     auto MakeHardLimitIncreaseMemCallback(ui64 hardLimit) {
-        return [hardLimit, this](ui64 limit, ui64 required) {
+        return [hardLimit, &alloc = Setup->Alloc](ui64 limit, ui64 required) {
             auto newLimit = std::min(std::max(limit, required), hardLimit);
             Cout << std::format("hard limit: {}, limit: {}, required: {}, alloc limit {} -> {}, TotalAllocated_: {}",
-                                hardLimit, limit, required, Setup->Alloc.GetLimit(), newLimit,
-                                Setup->Alloc.GetAllocated())
+                                hardLimit, limit, required, alloc.GetLimit(), newLimit, alloc.GetAllocated())
                  << Endl;
-            Setup->Alloc.SetLimit(std::min(std::max(limit, required), hardLimit));
+            alloc.SetLimit(newLimit);
         };
     }
 

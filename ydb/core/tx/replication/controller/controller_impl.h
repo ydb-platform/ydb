@@ -225,9 +225,12 @@ private:
     bool IsValidWorker(const TWorkerId& id) const;
     bool HasWorkerSession(const TWorkerId& id, ui32 nodeId) const;
     bool TracksSourceOffsets(const TWorkerId& id) const;
+    // A ROW index build ends its fill on a heartbeat that older writers cannot read.
+    bool NeedsRowIndexHeartbeats(const TWorkerId& id) const;
     void SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const;
     void DeleteProcessedSourceOffsets(ui64 replicationId, ui64 targetId, NIceDb::TNiceDb&);
     void StopWorkersForMismatch(ui64 replicationId, const TActorContext& ctx);
+    void StopIndexedTableWorkers(const std::pair<ui64, ui64>& key);
     TWorkerInfo* GetOrCreateWorker(const TWorkerId& id);
     void BootWorker(ui32 nodeId, const TWorkerId& id, const NKikimrReplication::TRunWorkerCommand& cmd);
     void ReplaySchemaChangeRecovery(ui32 nodeId, const TWorkerId& id);
@@ -256,6 +259,8 @@ private:
     void RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId);
     ui64 PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
         const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
+    static void SaveNotReplicatedIndexes(NIceDb::TNiceDb& db, ui64 rid, TReplication::ITarget& target,
+        const TVector<TString>& indexes, const TActorContext& ctx);
     void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
     TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
     TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
@@ -428,6 +433,7 @@ private:
     TWorkerLagExpiryQueue LagExpiryQueue;
     bool LagExpiryScheduled = false;
     THashSet<TWorkerId> StoppingWorkers;
+    THashSet<std::pair<ui64, ui64>> TargetsWithStoppedIndexedTable;
     static constexpr TDuration WorkerLagTimeout = TDuration::Seconds(60);
     THashSet<std::pair<ui64, ui64>> CompleteWorkerSets;
     TMap<std::pair<ui64, ui64>, TSchemaBarrier> SchemaBarriers;
@@ -458,6 +464,8 @@ private:
 
     THashSet<ui64> DeferredAlters;
     THashSet<TWorkerId> BootQueue;
+    // Why the last boot pass held back a queued worker.
+    THashMap<TWorkerId, TStringBuf> BootSkipReasons;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;
     THashSet<TWorkerId> RemoveQueue;
     TPartitionSplitMergeTransitions SplitMergeTransitions;

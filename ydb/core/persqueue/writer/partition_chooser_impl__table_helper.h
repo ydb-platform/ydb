@@ -247,6 +247,7 @@ public:
     THolder<NKqp::TEvKqp::TEvQueryRequest> MakeUpdateQueryRequest(ui32 partitionId, std::optional<ui64> seqNo, const NActors::TActorContext& ctx, std::optional<ui64> accessTime = std::nullopt, EUpdateMode mode = EUpdateMode::Auto) {
         auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
 
+        ev->Record.MutableRequest()->SetIsInternalCall(true);
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         if (mode == EUpdateMode::AccessTimeReturning) {
@@ -320,6 +321,7 @@ private:
                                                                       const NActors::TActorContext& ctx) {
         auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
 
+        ev->Record.MutableRequest()->SetIsInternalCall(true);
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         ev->Record.MutableRequest()->SetQuery(SelectQuery);

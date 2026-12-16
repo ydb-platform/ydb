@@ -622,6 +622,33 @@ Y_UNIT_TEST_SUITE(KqpNewYqlTypeAnnotation) {
         UNIT_ASSERT_VALUES_EQUAL(f.Ctx.RepeatTransformCounter, 17);
     }
 
+    Y_UNIT_TEST(PreambleLambdasBindDecimalTypeParameters) {
+        TFixture f;
+        f.Ok(R"(
+            $precision = '12';
+            $todecimal = ($x, $p, $s) -> { return CAST(CAST($x AS String?) AS Decimal($p, $s)); };
+            $convert = ($x) -> ($todecimal($x, $precision, '2'));
+            $precision = '20';
+            SELECT $todecimal(id, '15', '3'), $todecimal(value, '22', '9'), $convert(id) FROM t;
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(0, 4), "Optional<Decimal(15,3)>");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(1, 4), "Optional<Decimal(22,9)>");
+        UNIT_ASSERT_VALUES_EQUAL(f.Output(2, 4), "Optional<Decimal(12,2)>");
+        TFixture nested;
+        nested.Ok("$p = '12'; $s = '2'; SELECT CAST(NULL AS List<Decimal($p, $s)>);");
+        UNIT_ASSERT_VALUES_EQUAL(nested.Output(0, 2), "Optional<List<Decimal(12,2)>>");
+        TFixture computed;
+        UNIT_ASSERT_EXCEPTION(computed.Run("$p = '1' || '2'; SELECT CAST('1' AS Decimal($p, 2));"), TNewYqlParserFallback);
+        TFixture declaration;
+        UNIT_ASSERT_EXCEPTION(declaration.Run("$p = '12'; DECLARE $value AS Decimal($p, 2); SELECT $value;"), TNewYqlParserFallback);
+        for (const TString parameters : {"'0', '0'", "'12', '13'", "'bad', '2'"}) {
+            TFixture invalid;
+            invalid.Run("$f = ($p, $s) -> (CAST('1' AS Decimal($p, $s))); SELECT $f(" + parameters + ");");
+            UNIT_ASSERT_C(!invalid.Result, parameters);
+            UNIT_ASSERT(!invalid.Ctx.IssueManager.GetIssues().Empty());
+        }
+    }
+
     Y_UNIT_TEST(PreambleQueriesUseTypedLambdasAndOuterJoinSchemas) {
         TFixture f;
         f.Ok("$inc = ($x) -> ($x + 1); $q = SELECT $inc(id) AS k FROM t; "

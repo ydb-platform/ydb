@@ -284,6 +284,8 @@ private:
     }
 
     void Handle(NKqp::TEvKqp::TEvQueryRequest::TPtr& ev, const TActorContext& ctx) {
+        UNIT_ASSERT(ev->Get()->IsInternalCall());
+        const bool isUpdate = ev->Get()->Record.GetRequest().GetTxControl().commit_tx();
         const auto& request = ev->Get()->Record.GetRequest();
         const bool isUpdate = request.GetTxControl().commit_tx();
         const bool shared = Settings.Migration && request.GetDatabase() == "/Root/shared";

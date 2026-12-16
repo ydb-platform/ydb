@@ -20,6 +20,7 @@
 
 #include <util/generic/queue.h>
 #include <util/generic/hash_set.h>
+#include <util/string/cast.h>
 #include <util/string/split.h>
 #include <util/system/types.h>
 #include <util/system/mutex.h>
@@ -594,6 +595,13 @@ reschedule();
                         str << "<br> Disk operations inflight: " << b->DiskOperationsInflight;
 
                         if (!b->OpStats.empty()) {
+                            const auto formatLatency = [](const NDDisk::TEvPersistentBufferInfo::TLatency& latency) {
+                                if (latency.IsLowerBound) {
+                                    // Preserve the cutoff for fractional open bucket boundaries.
+                                    return "&gt; " + FloatToString(latency.Milliseconds);
+                                }
+                                return Sprintf("%.3f", latency.Milliseconds);
+                            };
                             str << "<h3>Operation latency &amp; IOPS (last 15 sec)</h3>";
                             TABLE_CLASS ("table") {
                                 TABLEHEAD() {
@@ -615,9 +623,9 @@ reschedule();
                                             TABLED() {str << op.Name;}
                                             TABLED() {str << op.RequestsInFlight;}
                                             TABLED() {str << iops;}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyP50Ms);}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyP99Ms);}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyMaxMs);}
+                                            TABLED() {str << formatLatency(op.LatencyP50);}
+                                            TABLED() {str << formatLatency(op.LatencyP99);}
+                                            TABLED() {str << formatLatency(op.LatencyMax);}
                                         }
                                     }
                                 }

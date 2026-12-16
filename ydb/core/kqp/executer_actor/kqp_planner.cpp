@@ -205,7 +205,15 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
         return true;
     }
 
-    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber()) {
+    // Keep sorted reads on the executor. An older worker can ignore their ordering requirement.
+    const auto canRelocate = [&] {
+        return !AnyOf(requestData.TaskIds, [&](ui64 taskId) {
+            return AnyOf(TasksGraph.GetTask(taskId).Inputs, [](const auto& input) {
+                return input.Meta.FullTextSourceSettings && input.Meta.FullTextSourceSettings->GetSorted();
+            });
+        });
+    };
+    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber() && canRelocate()) {
         YDB_LOG_ERROR("Retry failed by retries limit",
             {"txId", TxId},
             {"ctx", *UserRequestContext},

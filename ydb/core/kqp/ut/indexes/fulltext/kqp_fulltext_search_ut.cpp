@@ -2,6 +2,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <library/cpp/json/json_reader.h>
+#include <ydb/core/kqp/runtime/kqp_full_text_source.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 
@@ -4028,6 +4029,139 @@ Y_UNIT_TEST(NgramScanFallback) {
     }
 }
 
+Y_UNIT_TEST_TWIN(OrderedPrimaryKeyLimit, Compact) {
+    const auto oldSegment = NDataShard::gFulltextMaxSegment;
+    const auto oldQuota = gFulltextPostingReadMaxBytesWithLimit;
+    Y_DEFER {
+        NDataShard::gFulltextMaxSegment = oldSegment;
+        gFulltextPostingReadMaxBytesWithLimit = oldQuota;
+    };
+    NDataShard::gFulltextMaxSegment = 1;
+    gFulltextPostingReadMaxBytesWithLimit = 128;
+
+    auto flags = CompactRegexFlags();
+    flags.SetEnableCompactFulltextIndex(Compact);
+    auto settings = TKikimrSettings().SetFeatureFlags(flags).SetUseRealThreads(false);
+    settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+    TKikimrRunner kikimr(settings);
+    auto db = kikimr.GetQueryClient();
+    auto& server = kikimr.GetTestServer();
+    auto& runtime = *server.GetRuntime();
+    kikimr.RunCall([&] {
+        ExecOk(db, R"sql(
+            CREATE TABLE `/Root/Texts` (Key Uint64, Text Utf8, Visible Bool, PRIMARY KEY (Key))
+            WITH (PARTITION_AT_KEYS = (2, 3));
+        )sql");
+        ExecOk(db, R"sql(
+            UPSERT INTO `/Root/Texts` (Key, Text, Visible) VALUES
+                (1, "cob oba bal alt", true), (2, "cobalt", true), (3, "cobalt", false), (4, "cobalt", true);
+            $tail = ListMap(ListFromRange(5ul, 1029ul), ($key) -> (
+                AsStruct($key AS Key, "cobalt"u AS Text, true AS Visible)
+            ));
+            UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($tail);
+        )sql");
+        AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+    });
+
+    const auto query = [&](TStringBuf view, TStringBuf predicate, TStringBuf pattern) {
+        const auto sql = TStringBuilder() << "DECLARE $p AS Utf8; DECLARE $n AS Uint64; "
+            << "SELECT Key FROM `/Root/Texts` VIEW " << view
+            << " WHERE " << predicate << " AND Visible ORDER BY Key LIMIT $n;";
+        const auto params = TParamsBuilder().AddParam("$p").Utf8(TString(pattern)).Build().AddParam("$n").Uint64(2).Build().Build();
+        return kikimr.RunInThreadPool([&, sql = TString(sql), params] {
+            auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        });
+    };
+    const TString postingTable = TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable;
+    // Key 2 matches on its own shard. Deliver key 3 first and keep key 2's response
+    // until the source has had a chance to request more candidates.
+    const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/Texts");
+    UNIT_ASSERT_VALUES_EQUAL(shards.size(), 3);
+    TActorId source;
+    ui64 lowerRead = 0, higherRead = 0, higherKeys = 0;
+    bool higherReady = false;
+    auto requests = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+        const auto& forward = *ev->Get();
+        if (forward.Ev->Type() == TEvDataShard::TEvRead::EventType &&
+            (forward.TabletId == shards[1] || forward.TabletId == shards[2])) {
+            source = ev->Sender;
+            const auto& read = *static_cast<const TEvDataShard::TEvRead*>(forward.Ev.Get());
+            if (forward.TabletId == shards[1]) {
+                lowerRead = read.Record.GetReadId();
+            } else {
+                higherRead = read.Record.GetReadId();
+                higherKeys += read.Keys.size();
+            }
+        }
+    });
+    NActors::TBlockEvents<TEvDataShard::TEvReadResult> delayed(runtime, [&](const auto& ev) {
+        if (ev->Recipient != source) {
+            return false;
+        }
+        const auto& msg = *ev->Get();
+        if (msg.Record.GetReadId() == higherRead) {
+            higherReady = true;
+        }
+        return msg.Record.GetReadId() == lowerRead;
+    });
+    auto pending = query("fulltext_idx", "Text REGEXP $p", "cobalt");
+    runtime.WaitFor("higher key returned while key 2 is delayed",
+        [&] { return !delayed.empty() && higherReady; }, TDuration::Minutes(1));
+    // Drain the events triggered by key 3 without advancing the simulated clock.
+    runtime.DispatchEvents({}, TInstant::Zero());
+    UNIT_ASSERT_VALUES_EQUAL(higherKeys, 1u);
+    delayed.Stop().Unblock();
+    requests.Remove();
+    const auto result = runtime.WaitFuture(pending);
+    const auto primary = runtime.WaitFuture(query("PRIMARY KEY", "Text REGEXP $p", "cobalt"));
+    CompareYson("[[[2u]];[[4u]]]", FormatResultSetYson(primary.GetResultSet(0)));
+    const auto checkLimited = [&](const auto& result) {
+        CompareYson(FormatResultSetYson(primary.GetResultSet(0)), FormatResultSetYson(result.GetResultSet(0)));
+
+        ui64 sourceReads = 0;
+        ui64 postingReads = 0;
+        for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == "/Root/Texts") {
+                    sourceReads += access.reads().rows();
+                } else if (access.name() == postingTable) {
+                    postingReads += access.reads().rows();
+                }
+            }
+        }
+        UNIT_ASSERT_GT(postingReads, 0);
+        // Four candidates suffice. Allow one extra batch of lookups across shards.
+        UNIT_ASSERT_LE(sourceReads, 8u);
+        if (Compact) {
+            // Each of the four trigrams has over 1,000 one-document segments.
+            UNIT_ASSERT_LE(postingReads, 64u);
+        }
+    };
+    checkLimited(result);
+    checkLimited(runtime.WaitFuture(query("fulltext_idx", "Text LIKE $p", "%cobalt%")));
+
+    const auto exact = kikimr.RunCall([&] {
+        return db.ExecuteQuery("SELECT Key, Visible FROM `/Root/Texts` VIEW fulltext_idx "
+            "WHERE Text REGEXP 'cob' ORDER BY Key LIMIT 2;", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    });
+    UNIT_ASSERT_C(exact.IsSuccess(), exact.GetIssues().ToString());
+    CompareYson("[[[1u];[%true]];[[2u];[%true]]]", FormatResultSetYson(exact.GetResultSet(0)));
+
+    const auto fallback = runtime.WaitFuture(query("fulltext_idx", "Text REGEXP $p", "b"));
+    CompareYson("[[[1u]];[[2u]]]", FormatResultSetYson(fallback.GetResultSet(0)));
+    AssertTableStats(fallback, postingTable, {.ExpectedReads = 0});
+
+    kikimr.RunCall([&] {
+        DropIndex(db);
+        AddIndex(db);
+    });
+    checkLimited(runtime.WaitFuture(query("fulltext_idx", "FulltextMatch(Text, $p)", "cobalt")));
+}
+
 Y_UNIT_TEST(FullTextLegacyMainTableCoverage) {
     auto kikimr = KikimrWithCompact(true, false);
     auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -4515,6 +4649,21 @@ Y_UNIT_TEST(FulltextRelevanceTopKReadBatches) {
     TResultSetParser parser(result.GetResultSet(0));
     UNIT_ASSERT(parser.TryNextRow());
     UNIT_ASSERT_VALUES_EQUAL(*parser.ColumnParser("Key").GetOptionalUint64(), 300);
+
+    // Ordering by key must honor DESC and take precedence over a projected score.
+    const auto byKey = db.ExecuteQuery(R"sql(
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx
+        WHERE FulltextMatch(Text, "cats") ORDER BY Key DESC LIMIT 1;
+        SELECT Key, FulltextScore(Text, "cats") AS Relevance FROM `/Root/Texts` VIEW fulltext_idx
+        WHERE FulltextScore(Text, "cats") > 0 ORDER BY Key LIMIT 1;
+    )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(byKey.IsSuccess(), byKey.GetIssues().ToString());
+    CompareYson("[[[300u]]]", FormatResultSetYson(byKey.GetResultSet(0)));
+    TResultSetParser scored(byKey.GetResultSet(1));
+    UNIT_ASSERT(scored.TryNextRow());
+    UNIT_ASSERT_VALUES_EQUAL(*scored.ColumnParser("Key").GetOptionalUint64(), 100);
+    UNIT_ASSERT_GT(scored.ColumnParser("Relevance").GetDouble(), 0.0);
+    UNIT_ASSERT(!scored.TryNextRow());
 }
 
 Y_UNIT_TEST(FulltextMatchReadBatchesRowId) {
@@ -5718,6 +5867,8 @@ Y_UNIT_TEST(InsertWithFulltextRowIdSequenceBitReversed) {
         while (parser.TryNextRow()) {
             rowIds.push_back(parser.ColumnParser("__ydb_row_id").GetUint64());
         }
+        // The two matches below have opposite primary-key and document-ID orders.
+        UNIT_ASSERT_GT(rowIds[0], rowIds[1]);
         // Bit-reversed values of consecutive small ints land in the high bits — they all become
         // very large numbers and no two are adjacent. Plain monotonic 1,2,3,4 would fail this.
         for (ui64 v : rowIds) {
@@ -5727,11 +5878,11 @@ Y_UNIT_TEST(InsertWithFulltextRowIdSequenceBitReversed) {
     }
 
     {
-        // Fulltext search must still surface the rows by their resolved PKs.
+        // The smallest primary key must win even though its posting comes last.
         TString query = R"sql(
             SELECT Pk FROM `/Root/RowIdTexts` VIEW `fulltext_idx`
-            WHERE FulltextMatch(Text, "alpha")
-            ORDER BY Pk;
+            WHERE FulltextMatch(Text, "alpha beta", "Or" AS DefaultOperator)
+            ORDER BY Pk LIMIT 1;
         )sql";
         auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());

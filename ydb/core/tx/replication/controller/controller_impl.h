@@ -236,6 +236,8 @@ private:
     bool IsValidWorker(const TWorkerId& id) const;
     bool HasWorkerSession(const TWorkerId& id, ui32 nodeId) const;
     bool TracksSourceOffsets(const TWorkerId& id) const;
+    // A ROW index build ends its fill on a heartbeat that older writers cannot read.
+    bool NeedsRowIndexHeartbeats(const TWorkerId& id) const;
     void SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const;
     void DeleteProcessedSourceOffsets(ui64 replicationId, ui64 targetId, NIceDb::TNiceDb&);
     void StopWorkersForMismatch(ui64 replicationId, const TActorContext& ctx);
@@ -496,6 +498,8 @@ private:
     THashMap<ui64, TDoneWait> DoneWaits;
     TControlWrapper DoneCommitTimeoutSeconds{30, 0, 86400};
     THashSet<TWorkerId> BootQueue;
+    // Why the last boot pass held back a queued worker.
+    THashMap<TWorkerId, TStringBuf> BootSkipReasons;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;
     THashSet<TWorkerId> RemoveQueue;
     TPartitionSplitMergeTransitions SplitMergeTransitions;

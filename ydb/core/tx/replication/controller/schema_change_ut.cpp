@@ -23,6 +23,7 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/executor_pool_base.h>
+#include <ydb/library/actors/core/mon.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
@@ -78,6 +79,7 @@ NTestHelpers::TFeatureFlags MakeIndexReplicationFlags() {
     NTestHelpers::TFeatureFlags flags;
     flags.SetEnableChangefeedsOnIndexTables(true);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+    flags.FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(true);
     return flags;
 }
 
@@ -440,6 +442,36 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
+// Holds index-build progress, so an index stays write-only until released.
+class TIndexBuildProgressGate: public TDecorator {
+public:
+    static constexpr ui64 Release = 35;
+
+    explicit TIndexBuildProgressGate(THolder<IActor> actor)
+        : TDecorator(std::move(actor))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        if (Blocking && ev->GetTypeRewrite() == TEvService::TEvIndexBuildProgress::EventType) {
+            Pending.push_back(std::move(ev));
+            return false;
+        }
+        if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Release) {
+            Blocking = false;
+            for (auto& pending : Pending) {
+                ctx.Send(pending.Release());
+            }
+            Pending.clear();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    bool Blocking = true;
+    TVector<TAutoPtr<IEventHandle>> Pending;
+};
+
 using TCompleteWorkerSetGate = TTargetEventGate<TEvPrivate::TEvCompleteWorkerSet>;
 using TDropDstResultGate = TTargetEventGate<TEvPrivate::TEvDropDstResult>;
 using TRunWorkerGate = TTargetEventGate<TEvService::TEvRunWorker, TCompleteWorkerSetGate::Released + 1>;
@@ -719,15 +751,28 @@ NKikimrReplication::TIndexBuildState ReadIndexBuild(TTestEnv& env, ui64 controll
     return build;
 }
 
+void WriteIndexBuild(TTestEnv& env, ui64 controllerId, const TWorkerId& worker, const NKikimrReplication::TIndexBuildState& build) {
+    TStringBuilder escaped;
+    for (const unsigned char c : build.SerializeAsString()) {
+        escaped << Sprintf("\\x%02x", c);
+    }
+    NKikimrMiniKQL::TResult result;
+    const auto status = LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'Targets key '('('IndexBuild (String '"%s"))))))
+    ))", worker.ReplicationId(), worker.TargetId(), escaped.c_str()), result);
+    UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::OK);
+}
+
 struct TIndexBuildTestEnv: public TTestEnv {
     const TReplicationTestInfo Info;
     const TWorkerId Base;
     NYdb::NTable::TTableClient Client;
     NYdb::NTable::TSession Session;
 
-    explicit TIndexBuildTestEnv(const NTestHelpers::TFeatureFlags& flags = MakeIndexReplicationFlags())
+    explicit TIndexBuildTestEnv(const NTestHelpers::TFeatureFlags& flags = MakeIndexReplicationFlags(), bool globalConsistency = true)
         : TTestEnv(flags)
-        , Info(StartReplication(*this, 1, "root@builtin", true))
+        , Info(StartReplication(*this, 1, "root@builtin", globalConsistency))
         , Base(TWorkerId::Parse(GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(GetSender())
             ->Get()->Record.GetWorker()))
         , Client(GetDriver(), NYdb::NTable::TClientSettings()
@@ -4342,11 +4387,18 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             index->AddIndexColumns("value");
             TSchemaAltererTestEnv env(schema, 100);
             env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncIndexReplication(false);
+            env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(true);
 
             env.ReplyMatchingDescription();
             if (type == "GlobalSync") {
+                // A sync index is added under ROW too: it is built for replication.
+                const auto transaction = env.GrabAlter();
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(transaction.GetOperationType()),
+                    static_cast<int>(NKikimrSchemeOp::ESchemeOpCreateIndexBuild));
+                env.CompleteAlter(100);
+                env.ReplyMatchingDescription(false, true);
                 const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
-                UNIT_ASSERT(!result->Get()->IsSuccess());
+                UNIT_ASSERT(result->Get()->IsSuccess());
             } else {
                 const auto subscription = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
                 UNIT_ASSERT_VALUES_EQUAL(subscription->Get()->Ev->Type(),
@@ -7771,6 +7823,132 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
     }
 
+    void CheckRowSyncIndexJoinFromOlderController(bool done) {
+        TIndexBuildTestEnv env(MakeIndexReplicationFlags(), false);
+        const auto& info = env.Info;
+        const auto worker = env.StartIndexBuild();
+        CompleteSchemaChange(env, info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        WaitForAppliedSchemaBarrier(env, info.ControllerId, env.Base);
+        env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::FILLING);
+
+        // A controller that predates ROW index builds takes the GLOBAL path and persists a join
+        // with its write tx and one opened after it.
+        auto build = ReadIndexBuild(env, info.ControllerId, worker);
+        build.SetPhase(NKikimrReplication::TIndexBuildState::JOINING);
+        TRowVersion(300, 0).ToProto(build.MutableJoinVersion());
+        WriteIndexBuild(env, info.ControllerId, worker, build);
+        const auto txIdQuery = [](ui64 step) {
+            return Sprintf(R"((
+                (let key '('('VersionStep (Uint64 '%lu)) '('VersionTxId (Uint64 '0))))
+                (return (AsList (SetResult 'Row (SelectRow 'TxIds key '('WriteTxId)))))
+            ))", step);
+        };
+        const auto hasTxId = [&](ui64 step) {
+            const auto result = ReadControllerQuery(env.GetRuntime(), info.ControllerId, txIdQuery(step));
+            return result.GetValue().GetStruct(0).GetOptional().HasOptional();
+        };
+        for (const ui64 step : {300, 400}) {
+            NKikimrMiniKQL::TResult result;
+            UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), info.ControllerId, Sprintf(R"((
+                (let key '('('VersionStep (Uint64 '%lu)) '('VersionTxId (Uint64 '0))))
+                (let row '('('WriteTxId (Uint64 '%lu)) '('FromVersionStep (Uint64 '%lu)) '('FromVersionTxId (Uint64 '0))))
+                (return (AsList (UpdateRow 'TxIds key row)))
+            ))", step, 900000 + step, step), result), NKikimrProto::OK);
+        }
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {env.Base, worker});
+        env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::JOINING);
+        env.AssertIndexWriteOnly();
+        UNIT_ASSERT(hasTxId(300) && hasTxId(400));
+
+        if (done) {
+            env.AlterReplication(MakeDoneRequest(info, 1007));
+            UNIT_ASSERT(WaitFor([&] {
+                return ReadIndexBuild(env, info.ControllerId, worker).GetPhase() == NKikimrReplication::TIndexBuildState::CANCELLING;
+            }, 600));
+            UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+            RestartController(env, info.ControllerId);
+            UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+            return;
+        }
+
+        env.ReportProgress(worker, 1, TRowVersion(200, 8));
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, info.ControllerId, worker).GetPhase() == NKikimrReplication::TIndexBuildState::READY;
+        }, 600), ReadIndexBuild(env, info.ControllerId, worker).DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
+            .GetTable().GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateReady);
+        UNIT_ASSERT(!ReadIndexBuild(env, info.ControllerId, worker).HasJoinVersion());
+        UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+
+        RestartController(env, info.ControllerId);
+        UNIT_ASSERT(!hasTxId(300) && !hasTxId(400));
+    }
+
+    Y_UNIT_TEST(RowSyncIndexRecoversJoinFromOlderController) {
+        CheckRowSyncIndexJoinFromOlderController(false);
+    }
+
+    Y_UNIT_TEST(RowSyncIndexCancelsJoinFromOlderController) {
+        CheckRowSyncIndexJoinFromOlderController(true);
+    }
+
+    Y_UNIT_TEST(RowSyncIndexFillSurvivesControllerRestart) {
+        TIndexBuildTestEnv env(MakeIndexReplicationFlags(), false);
+        const auto& info = env.Info;
+        const auto worker = env.StartIndexBuild();
+        CompleteSchemaChange(env, info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        WaitForAppliedSchemaBarrier(env, info.ControllerId, env.Base);
+        env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::FILLING);
+        env.AssertIndexWriteOnly();
+
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {env.Base, worker});
+        env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::FILLING);
+        env.AssertIndexWriteOnly();
+
+        // ROW has no join: a heartbeat below the scanned maximum still ends the fill.
+        env.ReportProgress(worker, 1, TRowVersion(200, 8));
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, info.ControllerId, worker).GetPhase() == NKikimrReplication::TIndexBuildState::READY;
+        }, 600), ReadIndexBuild(env, info.ControllerId, worker).DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
+            .GetTable().GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateReady);
+        UNIT_ASSERT(!ReadIndexBuild(env, info.ControllerId, worker).HasJoinVersion());
+    }
+
+    // A pre-upgrade service would take a ROW index heartbeat for a row and abort.
+    Y_UNIT_TEST(RowIndexWorkerWaitsForHeartbeatSupport) {
+        TIndexBuildTestEnv env(MakeIndexReplicationFlags(), false);
+        const auto& info = env.Info;
+        AttachWorkers(env, info.ControllerId, {env.Base}, false);
+        env.AddSourceIndex();
+        env.ReportSchemaChange();
+        // A boot pass has held the worker back for the older service.
+        UNIT_ASSERT(WaitFor([&] {
+            NActorsProto::TRemoteHttpInfo request;
+            request.SetMethod(HTTP_METHOD_GET);
+            request.SetPath("/app");
+            return env.Send<NMon::TEvRemoteHttpInfoRes>(info.ControllerId, new NMon::TEvRemoteHttpInfo(std::move(request)))
+                ->Get()->Html.Contains("skipped: waiting for ROW index heartbeat support");
+        }, 600));
+        env.GetRuntime().Send(new IEventHandle(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()));
+        TAutoPtr<IEventHandle> handle;
+        const auto [early, marker] = env.GetRuntime().GrabEdgeEvents<TEvService::TEvRunWorker, TEvents::TEvWakeup>(handle);
+        UNIT_ASSERT_C(marker && !early, "index-build worker was assigned to a service without ROW index heartbeats");
+
+        AttachWorkers(env, info.ControllerId, {env.Base});
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        UNIT_ASSERT_VALUES_UNEQUAL(worker.TargetId(), env.Base.TargetId());
+        UNIT_ASSERT(run->Get()->Record.GetCommand().GetLocalTableWriter().GetIndexBuild());
+
+        // An older service that reports it running gets it stopped.
+        AttachWorkers(env, info.ControllerId, {env.Base, worker}, false);
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
+    }
+
     Y_UNIT_TEST(ShouldReplyRequestedIntervalWhenScopedIndexWriteReusesLaterTxId) {
         // given
         TIndexBuildTestEnv env;
@@ -8308,6 +8486,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         AssertEventuallyDone(env, env.Info);
     }
 
+<<<<<<< HEAD
     Y_UNIT_TEST(ShouldFinishDoneWhenColumnBarrierWaitsForStalledIndexJoin) {
         // given
         constexpr ui32 AppliedPhase = 3;
@@ -8633,8 +8812,11 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     }
 
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
+=======
+    void CheckSourceAddSyncIndex(bool globalConsistency) {
+>>>>>>> 97d5dee8c3f (feat: join a sync index added later under ROW by an initial scan (#62011))
         TEnv env(MakeIndexReplicationFlags());
-        const auto info = StartReplication(env, 1, "root@builtin", true, false,
+        const auto info = StartReplication(env, 1, "root@builtin", globalConsistency, false,
             NKikimrSchemeOp::EIndexTypeGlobal, false);
         NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
             .DiscoveryEndpoint(env.GetEndpoint())
@@ -8651,7 +8833,17 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
             return std::move(*result);
         };
+        // Until the checks during the fill are done, the index cannot leave write-only.
+        const auto progressGate = InstallControllerGate(env, info.ControllerId, [](THolder<IActor> actor, TActorId) {
+            return new TIndexBuildProgressGate(std::move(actor));
+        });
         execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'old'), (2, 'deleted');");
+        // The index must be added after the changefeed exists, so that it arrives as a schema change.
+        UNIT_ASSERT(WaitFor([&] {
+            const auto rows = session.ExecuteDataQuery("SELECT key FROM `/Root/replica1`;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            return rows.IsSuccess() && rows.GetResultSet(0).RowsCount() == 2;
+        }, 600));
         AddSyncIndex(session, "/Root/table1", "by_value");
         execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'new'), (3, 'inserted');");
         execute("DELETE FROM `/Root/table1` WHERE key = 2;");
@@ -8677,6 +8869,12 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             const bool filling = index && index->GetState() == NKikimrSchemeOp::EIndexStateWriteOnly;
             if (!restartedDuringBuild && filling) {
                 assertCompactionPolicy();
+                const auto unfilled = session.ExecuteDataQuery(
+                    "SELECT key FROM `/Root/replica1` VIEW by_value;",
+                    NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+                UNIT_ASSERT_C(!unfilled.IsSuccess(), "Index is readable before it is filled");
+                execute("UPSERT INTO `/Root/table1` (key, value) VALUES (5, 'during-fill');");
+                env.SendAsync(progressGate, new TEvents::TEvWakeup(TIndexBuildProgressGate::Release));
                 env.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());
                 InvalidateTabletResolverCache(env.GetRuntime(), info.ControllerId);
                 restartedDuringBuild = true;
@@ -8701,17 +8899,33 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         const auto replication = DescribeReplication(env, info);
         UNIT_ASSERT_C(!replication->Get()->Record.GetState().HasError(), replication->Get()->Record.DebugString());
 
-        // Query through the index: backfill, update, insertion and delete must
-        // all be visible once the first shared commit has made it Ready.
-        const auto rows = execute("SELECT key, value FROM `/Root/replica1` VIEW by_value ORDER BY key;");
-        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 2);
-        NYdb::TResultSetParser parser(rows.GetResultSet(0));
-        UNIT_ASSERT(parser.TryNextRow());
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("key").GetOptionalUint32().value(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("value").GetOptionalUtf8().value(), "new");
-        UNIT_ASSERT(parser.TryNextRow());
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("key").GetOptionalUint32().value(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("value").GetOptionalUtf8().value(), "inserted");
+        const auto readIndex = [&] {
+            const auto result = execute("SELECT key, value FROM `/Root/replica1` VIEW by_value ORDER BY key;");
+            TVector<std::pair<ui32, TString>> rows;
+            NYdb::TResultSetParser parser(result.GetResultSet(0));
+            while (parser.TryNextRow()) {
+                rows.emplace_back(parser.ColumnParser("key").GetOptionalUint32().value(),
+                    TString(parser.ColumnParser("value").GetOptionalUtf8().value()));
+            }
+            return rows;
+        };
+        using TRows = TVector<std::pair<ui32, TString>>;
+        const TRows original = {{1, "new"}, {3, "inserted"}};
+        if (globalConsistency) {
+            // GLOBAL joins at a commit point: the first read after Ready has every row written before the fill.
+            auto first = readIndex();
+            if (first.size() == 3 && first.back() == std::make_pair(5u, TString("during-fill"))) {
+                first.pop_back();
+            }
+            UNIT_ASSERT_C(first == original, "first read after Ready has " << first.size() << " original rows");
+        }
+        // The write during the fill, and ROW, may lag behind Ready.
+        TRows rows;
+        const TRows expected = {{1, "new"}, {3, "inserted"}, {5, "during-fill"}};
+        UNIT_ASSERT_C(WaitFor([&] {
+            rows = readIndex();
+            return rows == expected;
+        }, 600), rows.size());
 
         // A controller restart must retain global membership after Ready.
         env.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());
@@ -8720,6 +8934,78 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             const auto result = execute("SELECT key FROM `/Root/replica1` VIEW by_value WHERE value = 'after-restart';");
             return result.GetResultSet(0).RowsCount() == 1;
         }, 600), "Index did not resume after controller restart");
+    }
+
+    Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
+        CheckSourceAddSyncIndex(true);
+    }
+
+    Y_UNIT_TEST(SourceAddSyncIndexWithRowConsistency) {
+        CheckSourceAddSyncIndex(false);
+    }
+
+    Y_UNIT_TEST(SourceAddSyncIndexWithRowConsistencyNeedsFlag) {
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, false,
+            NKikimrSchemeOp::EIndexTypeGlobal, false);
+        NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
+            .DiscoveryEndpoint(env.GetEndpoint())
+            .Database(env.GetDatabase()));
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        // The index must be added after the changefeed exists, so that it arrives as a schema change.
+        UNIT_ASSERT(WaitFor([&] {
+            session.ExecuteDataQuery("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'one');",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            const auto rows = session.ExecuteDataQuery("SELECT key FROM `/Root/replica1`;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            return rows.IsSuccess() && rows.GetResultSet(0).RowsCount() == 1;
+        }, 600));
+        AddSyncIndex(session, "/Root/table1", "by_value");
+
+        TString issue;
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto replication = DescribeReplication(env, info);
+            const auto& state = replication->Get()->Record.GetState();
+            issue = state.DebugString();
+            return state.HasError();
+        }, 600), "Replication did not fail after ADD SYNC INDEX: " << issue);
+        UNIT_ASSERT_STRING_CONTAINS(issue, "ADD SYNC INDEX replication requires global consistency");
+        const auto description = env.GetDescription("/Root/replica1");
+        UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().TableIndexesSize(), 0);
+    }
+
+    Y_UNIT_TEST(SourceAddUniqueIndexWithRowConsistencyFails) {
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", false, false,
+            NKikimrSchemeOp::EIndexTypeGlobal, false);
+        NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
+            .DiscoveryEndpoint(env.GetEndpoint())
+            .Database(env.GetDatabase()));
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        // The index must be added after the changefeed exists, so that it arrives as a schema change.
+        UNIT_ASSERT(WaitFor([&] {
+            session.ExecuteDataQuery("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'one');",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            const auto rows = session.ExecuteDataQuery("SELECT key FROM `/Root/replica1`;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            return rows.IsSuccess() && rows.GetResultSet(0).RowsCount() == 1;
+        }, 600));
+        const auto result = session.ExecuteSchemeQuery(
+            "ALTER TABLE `/Root/table1` ADD INDEX by_value GLOBAL UNIQUE SYNC ON (value);").GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        TString issue;
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto replication = DescribeReplication(env, info);
+            const auto& state = replication->Get()->Record.GetState();
+            issue = state.DebugString();
+            return state.HasError();
+        }, 600), "Replication did not fail after ADD UNIQUE INDEX: " << issue);
+        UNIT_ASSERT_STRING_CONTAINS(issue, "ADD INDEX replication is not supported");
+        const auto description = env.GetDescription("/Root/replica1");
+        UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().TableIndexesSize(), 0);
     }
 
 }

@@ -426,6 +426,8 @@ message TEvHandshake {
 message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
+    // Older writers take a ROW index-build heartbeat for a row and abort.
+    optional bool SupportsRowIndexHeartbeats = 3 [default = false];
 }
 
 message TEvSourceOffsetReport {

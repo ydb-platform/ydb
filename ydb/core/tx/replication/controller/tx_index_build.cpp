@@ -263,12 +263,24 @@ class TController::TTxIndexBuild: public TTxBase {
     }
 
     void Progress(NIceDb::TNiceDb& db) {
+<<<<<<< HEAD
         const auto isBaseTableAlterPending = [this](const TReplication& replication, const TReplication::ITarget& target) {
             const auto* base = replication.FindBaseTableTarget(target);
             const auto* barrier = base
                 ? Self->SchemaBarriers.FindPtr(std::make_pair(replication.GetId(), base->GetId()))
                 : nullptr;
             return barrier && barrier->IsInProgress() && !barrier->IsDestinationSchemaReady();
+=======
+        // Without a GLOBAL replication nothing commits the write txs of a join left by an older controller.
+        const bool hasGlobal = AnyOf(Self->Replications, [](const auto& item) {
+            return item.second->GetConfig().GetConsistencySettings().HasGlobal();
+        });
+        const auto dropAbandonedJoin = [&](const auto& build) {
+            if (build.GetPhase() == TBuild::JOINING && !hasGlobal) {
+                Self->GlobalWriteTxs.DropIndexJoin(TRowVersion::FromProto(build.GetJoinVersion()), Self->CommittingTxId);
+                Self->SaveGlobalWriteTxs(db);
+            }
+>>>>>>> 97d5dee8c3f (feat: join a sync index added later under ROW by an initial scan (#62011))
         };
 
         for (auto& [key, build] : Self->IndexBuilds) {
@@ -285,6 +297,7 @@ class TController::TTxIndexBuild: public TTxBase {
             if (unfinished && finishing && !isBaseTableAlterPending(*replication, *target)) {
                 // Stop every writer before dropping its table. Persist this
                 // phase and its paused destination before starting cancellation.
+                dropAbandonedJoin(build);
                 build.SetPhase(TBuild::CANCELLING);
                 target->SetDstState(TReplication::EDstState::Paused);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
@@ -338,6 +351,19 @@ class TController::TTxIndexBuild: public TTxBase {
             }
 
             if (!complete) {
+                continue;
+            }
+
+            if (!replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+                // ROW: every partition is past its first heartbeat, so the scan is applied.
+                // JOINING here was left by a controller that predates ROW index builds.
+                if (build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING) {
+                    dropAbandonedJoin(build);
+                    build.ClearJoinVersion();
+                    build.ClearAssignments();
+                    build.SetPhase(TBuild::MAKING_READY);
+                    Self->SaveIndexBuild(db, key, build);
+                }
                 continue;
             }
 

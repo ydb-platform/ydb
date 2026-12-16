@@ -499,6 +499,7 @@ message TFeatureFlags {
     // Existing TTL settings continue to execute when the flag is disabled.
     optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
     optional bool EnablePartitionMappingTableMigrationPhase1 = 432 [default = false];
+<<<<<<< HEAD
     optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
@@ -507,4 +508,9 @@ message TFeatureFlags {
     // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
     optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
 >>>>>>> 04e0323dacb (feat: add EnableAsyncReplicationSchemaSync feature flag (#61688))
+=======
+    optional bool EnableKqpPeepholeCache = 433 [default = false];
+    // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
+    optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
+>>>>>>> 97d5dee8c3f (feat: join a sync index added later under ROW by an initial scan (#62011))
 }

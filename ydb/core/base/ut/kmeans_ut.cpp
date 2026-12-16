@@ -9,6 +9,48 @@ namespace NKikimr::NKMeans {
 
 Y_UNIT_TEST_SUITE(NKMeans) {
 
+    Y_UNIT_TEST(ClusterLookupsPreferHigherClusterNumberOnEqualDistance) {
+        Ydb::Table::VectorIndexSettings settings;
+        settings.set_metric(Ydb::Table::VectorIndexSettings::SIMILARITY_COSINE);
+        settings.set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8);
+        settings.set_vector_dimension(2);
+        TString error;
+        auto clusters = CreateClusters(settings, 1, error);
+        UNIT_ASSERT_C(clusters, error);
+
+        auto makeEmbedding = [&](ui8 x, ui8 y) {
+            auto embedding = clusters->GetEmptyRow();
+            auto coords = embedding.MutRef();
+            coords[0] = x;
+            coords[1] = y;
+            return embedding;
+        };
+        const auto centroid = makeEmbedding(1, 0);
+        UNIT_ASSERT(clusters->SetClusters({centroid, centroid, centroid, makeEmbedding(0, 1)}));
+
+        const auto embedding = makeEmbedding(2, 0);
+        const auto single = clusters->FindCluster(embedding);
+        UNIT_ASSERT(single);
+        UNIT_ASSERT_VALUES_EQUAL(*single, 2u);
+
+        std::vector<std::pair<ui32, double>> found;
+        clusters->FindClusters(embedding, found, 1, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, *single);
+
+        clusters->FindClusters(embedding, found, 2, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
+
+        clusters->FindClusters(embedding, found, 4, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(found[2].first, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(found[3].first, 3u);
+    }
+
     Y_UNIT_TEST(ValidateSettings) {
         Ydb::Table::KMeansTreeSettings settings;
         TString error;

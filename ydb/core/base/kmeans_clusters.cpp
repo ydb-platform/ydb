@@ -361,7 +361,7 @@ public:
         std::optional<ui32> closest = {};
         for (size_t i = 0; const auto& cluster : Clusters) {
             auto distance = TMetric::Distance(cluster, embedding);
-            if (distance < min) {
+            if (distance <= min) {
                 min = distance;
                 closest = i;
             }

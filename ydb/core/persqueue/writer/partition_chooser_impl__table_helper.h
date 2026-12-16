@@ -193,6 +193,7 @@ public:
     THolder<NKqp::TEvKqp::TEvQueryRequest> MakeUpdateQueryRequest(ui32 partitionId, std::optional<ui64> seqNo, const NActors::TActorContext& ctx) {
         auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
 
+        ev->Record.MutableRequest()->SetIsInternalCall(true);
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         ev->Record.MutableRequest()->SetQuery(TxId ? UpdateQuery : UpdateAccessTimeQuery);
@@ -245,6 +246,58 @@ public:
     }
 
 private:
+<<<<<<< HEAD
+=======
+    THolder<NKqp::TEvKqp::TEvQueryRequest> MakeSelectQueryRequestImpl(const TString& topicKey,
+                                                                      const NPQ::NSourceIdEncoding::TEncodedSourceId& encodedSourceId,
+                                                                      const NActors::TActorContext& ctx) {
+        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+
+        ev->Record.MutableRequest()->SetIsInternalCall(true);
+        ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
+        ev->Record.MutableRequest()->SetQuery(SelectQuery);
+
+        ev->Record.MutableRequest()->SetDatabase(GetDatabaseName(ctx));
+        ev->Record.MutableRequest()->SetSessionId(KqpSessionId);
+        ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(false);
+        if (TxId) {
+            // The name-fallback select continues the transaction opened by the primary
+            // select so the whole read-modify-write stays atomic and serializable.
+            ev->Record.MutableRequest()->MutableTxControl()->set_tx_id(TxId);
+        } else {
+            // Begin a new serializable tx; it is committed later by the update query.
+            ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
+        }
+        ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
+        // keep compiled query in cache.
+        ev->Record.MutableRequest()->MutableQueryCachePolicy()->set_keep_in_cache(true);
+
+        NYdb::TParamsBuilder paramsBuilder = NYdb::TParamsBuilder();
+
+        SetHashToTParamsBuilder(paramsBuilder, encodedSourceId);
+
+        paramsBuilder
+            .AddParam("$Topic")
+                .Utf8(topicKey)
+                .Build()
+            .AddParam("$SourceId")
+                .Utf8(encodedSourceId.EscapedSourceId)
+                .Build();
+
+        NYdb::TParams params = paramsBuilder.Build();
+
+        ev->Record.MutableRequest()->MutableYdbParameters()->swap(*(NYdb::TProtoAccessor::GetProtoMapPtr(params)));
+
+        return ev;
+    }
+
+    enum class ESelectPhase {
+        Primary,
+        LegacyKey,
+    };
+
+>>>>>>> 1e610d1d8ac ([PQ] Mark internal metadata queries as internal KQP calls (#63253))
     const TString TopicName;
     const TString TopicHashName;
 

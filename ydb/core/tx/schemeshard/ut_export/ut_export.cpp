@@ -15,7 +15,6 @@
 #include <ydb/core/grpc_services/rpc_export_base.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/metering/metering.h>
-#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -38,7 +37,6 @@
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/library/table_digest/aggregate.h>
 #include <ydb/public/lib/value/value.h>
-#include <ydb/services/lib/sharding/sharding.h>
 #include <util/string/hex.h>
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
@@ -6095,6 +6093,10 @@ state: STATE_ENABLED
         Env().TestWaitNotification(Runtime(), txId);
         UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table").size(), 5);
 
+        const auto source = DescribePrivatePath(Runtime(), "/MyRoot/Table/feed/streamImpl", true);
+        const auto& original = source.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(original.PartitionsSize(), 15);
+
         TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
                 endpoint: "localhost:%d"
@@ -6112,6 +6114,15 @@ state: STATE_ENABLED
         UNIT_ASSERT_VALUES_EQUAL(partitioning.min_active_partitions(), 15);
         UNIT_ASSERT_VALUES_EQUAL(partitioning.auto_partitioning_settings().strategy(),
             Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
+
+        UNIT_ASSERT_VALUES_EQUAL(exportedTopic.partitions_size(), original.PartitionsSize());
+        for (int i = 0; i < exportedTopic.partitions_size(); ++i) {
+            const auto& saved = exportedTopic.partitions(i);
+            const auto& partition = original.GetPartitions(i);
+            UNIT_ASSERT_VALUES_EQUAL(saved.partition_id(), partition.GetPartitionId());
+            UNIT_ASSERT_VALUES_EQUAL(saved.key_range().from_bound(), partition.GetKeyRange().GetFromBound());
+            UNIT_ASSERT_VALUES_EQUAL(saved.key_range().to_bound(), partition.GetKeyRange().GetToBound());
+        }
 
         TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {
@@ -6131,23 +6142,11 @@ state: STATE_ENABLED
         const auto& config = topic.GetPQTabletConfig();
         UNIT_ASSERT(!config.HasPartitionStrategy());
         UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).GetTypeId(), NScheme::NTypeIds::String);
-        for (const auto& partition : topic.GetPartitions()) {
-            const ui32 id = partition.GetPartitionId();
-            const auto range = NPQ::TPartitionKeyRange::Parse(partition.GetKeyRange());
-            if (id + 1 == topic.GetTotalGroupCount()) {
-                UNIT_ASSERT(!range.ToBound);
-                continue;
-            }
-
-            UNIT_ASSERT(range.ToBound);
-            const auto cells = range.ToBound->GetCells();
-            UNIT_ASSERT_VALUES_EQUAL(cells.size(), 1);
-            const auto& cell = cells.front();
-            UNIT_ASSERT_VALUES_EQUAL(cell.Size(), 16);
-            const auto bound = NPQ::AsInt<NYql::NDecimal::TUint128>(TString(cell.Data(), cell.Size()));
-            UNIT_ASSERT_VALUES_EQUAL(NDataStreams::V1::ShardFromDecimal(bound - 1, topic.GetTotalGroupCount()), id);
-            UNIT_ASSERT_VALUES_EQUAL(NDataStreams::V1::ShardFromDecimal(bound, topic.GetTotalGroupCount()), id + 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).SerializeAsString(),
+            original.GetPQTabletConfig().GetPartitionKeySchema(0).SerializeAsString());
+        for (size_t i = 0; i < topic.PartitionsSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions(i).GetKeyRange().SerializeAsString(),
+                original.GetPartitions(i).GetKeyRange().SerializeAsString());
         }
 
         bool delivered = false;

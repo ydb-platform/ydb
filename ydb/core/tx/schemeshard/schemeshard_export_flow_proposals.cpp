@@ -369,8 +369,9 @@ void FillTableDescription(
             auto cdcPathDesc =  GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
             for (const auto& child : cdcPathDesc.GetChildren()) {
                 if (child.GetPathType() == NKikimrSchemeOp::EPathTypePersQueueGroup) {
-                    *task.AddChangefeedUnderlyingTopics() =
-                        GetDescription(ss, TPathId(child.GetSchemeshardId(), child.GetPathId()));
+                    const TPathId topicId(child.GetSchemeshardId(), child.GetPathId());
+                    auto topic = DescribePath(ss, TlsActivationContext->AsActorContext(), topicId);
+                    *task.AddChangefeedUnderlyingTopics() = topic->GetRecord().GetPathDescription();
                 }
             }
         }

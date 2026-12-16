@@ -507,7 +507,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
         env.LocalQuery(Sprintf(R"((
             (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
-            (return (AsList (UpdateRow 'Targets key '('('InitialScanDone (Bool 'false))))))
+            (return (AsList (UpdateRow 'Targets key '('('InitialSyncDone (Bool 'false))))))
         ))", env.GetReplicationId(), TargetId(env, "/Root/src/t/by_value")));
         env.RebootController();
         UNIT_ASSERT_VALUES_EQUAL(env.SyncDoneTargets(), 1);

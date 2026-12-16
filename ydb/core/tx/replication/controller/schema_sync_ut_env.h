@@ -529,7 +529,7 @@ public:
     ui32 SyncDoneTargets() {
         const auto rows = LocalQuery(R"((
             (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
-            (return (AsList (SetResult 'R (SelectRange 'Targets range '('InitialScanDone) '()))))
+            (return (AsList (SetResult 'R (SelectRange 'Targets range '('InitialSyncDone) '()))))
         ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
         ui32 count = 0;
         for (size_t i = 0; i < rows.ListSize(); ++i) {

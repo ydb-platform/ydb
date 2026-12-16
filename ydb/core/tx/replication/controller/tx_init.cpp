@@ -245,7 +245,7 @@ class TController::TTxInit: public TTxBase {
             if (workerSetComplete) {
                 Self->CompleteWorkerSets.insert({rid, tid});
             }
-            if (rowset.GetValueOrDefault<Schema::Targets::InitialScanDone>(false)) {
+            if (rowset.GetValueOrDefault<Schema::Targets::InitialSyncDone>(false)) {
                 replication->MarkInitialSyncDone(tid);
             }
             if (rowset.HaveValue<Schema::Targets::HeldError>()) {

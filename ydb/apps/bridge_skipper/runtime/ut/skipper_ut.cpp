@@ -2903,7 +2903,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(review.Body["plan"]["endpoint"].GetString(), A2);
         const auto& pending = review.Body["pending_mutation"];
         UNIT_ASSERT(!pending.Has("endpoint"));
-        UNIT_ASSERT_VALUES_EQUAL(pending["expected_generation"].GetString(), ToString(f.Clients->Updates[0].Plan.ExpectedGeneration));
+        UNIT_ASSERT_VALUES_EQUAL(pending["expected_generation"].GetString(), ::ToString(f.Clients->Updates[0].Plan.ExpectedGeneration));
         UNIT_ASSERT_VALUES_EQUAL(pending["update"]["b"].GetString(), "SUSPENDED");
         UNIT_ASSERT_VALUES_EQUAL(pending["kind"].GetString(), "take_offline");
         UNIT_ASSERT_VALUES_EQUAL(pending["origin"].GetString(), "manual");

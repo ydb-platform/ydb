@@ -220,7 +220,7 @@ ui64 IndexTargetId(TSchemaSyncEnv& env, const TString& dstPrefix) {
     return 0;
 }
 
-// Holds the controller's schema round wakeups; notifies on the first one.
+// Holds the controller's schema round wakeups and results (Progress may start a due round directly); notifies on the first one.
 class TSchemaRoundGate: public TDecorator {
 public:
     TSchemaRoundGate(THolder<IActor> actor, TActorId notify)
@@ -229,7 +229,9 @@ public:
     {}
 
     bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
-        if (ev->GetTypeRewrite() != TEvPrivate::TEvRunSchemaSyncRound::EventType) {
+        if (ev->GetTypeRewrite() != TEvPrivate::TEvRunSchemaSyncRound::EventType
+            && ev->GetTypeRewrite() != TEvPrivate::TEvSchemaRoundResult::EventType)
+        {
             return true;
         }
         if (Held.empty()) {
@@ -276,9 +278,9 @@ void HoldSchemaRounds(TSchemaSyncEnv& env) {
     auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TGateInstaller(std::move(installer));
     runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
-    runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30));
-    // A round timer is pending whenever no round runs: once it is held, none runs or starts.
-    runtime.GrabEdgeEvent<TEvents::TEvWakeup>(held, TDuration::Seconds(30));
+    UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
+    // A round timer or result is pending whenever no round applies: once one is held, none applies.
+    UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(held, TDuration::Seconds(30)));
 }
 
 bool IsDropping(TSchemaSyncEnv& env) {
@@ -765,9 +767,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
         // The failure doubles it to the 10 min cap.
         SetObjectColumn(env, "/Root/src/t", "RemovalRetryDelay", TDuration::Minutes(10).MicroSeconds());
+        // Load the seed before a round that sees the drop persists the object over it.
+        env.RebootController();
         env.SetDropStreamLimit(0);
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
-        env.RebootController();
         env.WaitFor([&] { return IsStreamRemoving(env, rid, tid); }, "removal");
         FailStreamDrop(env, rid, tid);
         UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Minutes(10).MicroSeconds());

@@ -2052,6 +2052,7 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrCo
     TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
 
     // Write event logs to otel (full form)
+    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TSimpleOtelLogWriter, GetBaseOtelSettings);
     TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TFullOtelLogWriter, GetBaseOtelSettings);
 
     // Write event logs to columnshard

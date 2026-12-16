@@ -80,6 +80,7 @@ public:
             std::make_shared<TDBLogMessageStringValueColumn>("paths", dict),
             std::make_shared<TDBLogMessageStringValueColumn>("new_owner", dict),
             std::make_shared<TDBLogMessageStringValueColumn>("acl_add", dict),
+            std::make_shared<TDBLogMessageStringValueColumn>("acl_remove", dict),
             std::make_shared<TDBLogMessageStringValueColumn>("user_attrs_add", dict),
             std::make_shared<TDBLogMessageStringValueColumn>("user_attrs_remove", dict),
             std::make_shared<TDBLogMessageStringValueColumn>("login_user", dict),
@@ -142,6 +143,8 @@ public:
             std::make_shared<TDBLogMessageStringValueColumn>("table", dict),
             std::make_shared<TDBLogMessageStringValueColumn>("row_count"),
             std::make_shared<TDBLogMessageStringValueColumn>("tablet_id"),
+            std::make_shared<TDBLogMessageStringValueColumn>("storage_pool"),
+            std::make_shared<TDBLogMessageStringValueColumn>("group"),
         };
         std::copy(ownColumns.begin(), ownColumns.end(), std::back_inserter(result));
         return result;

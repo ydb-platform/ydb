@@ -45,5 +45,13 @@ items:
 - name: Data transfer
   href: transfer.md
   when: feature_transfer
+<<<<<<< HEAD
 - name: Architecture
   href: architecture.md
+=======
+- name: Stream processing
+  href: streaming-query/index.md
+  include:
+    path: streaming-query/toc_p.yaml
+    mode: link
+>>>>>>> 75ee8008cea (Docs: remove duplicate streaming query article and preserve old URLs (#62950))

@@ -257,6 +257,21 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool ApplySchemaObjectNotReplicatedIndexes() {
+        for (const auto& [_, replication] : Self->Replications) {
+            if (!IsSchemaSync(replication->GetConfig())) {
+                continue;
+            }
+            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+                auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
+                if (target && target->GetKind() == TReplication::ETargetKind::Table) {
+                    target->SetNotReplicatedIndexes(object.NotReplicatedIndexes);
+                }
+            }
+        }
+        return true;
+    }
+
     bool LoadSrcStreams(NIceDb::TNiceDb& db) {
         auto rowset = db.Table<Schema::SrcStreams>().Select();
         if (!rowset.IsReady()) {
@@ -498,6 +513,7 @@ class TController::TTxInit: public TTxBase {
             && LoadSchemaSync(db)
             && LoadSchemaObjects(db)
             && LoadTargets(db)
+            && ApplySchemaObjectNotReplicatedIndexes()
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)

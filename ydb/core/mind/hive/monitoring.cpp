@@ -2666,6 +2666,7 @@ var tablets_found = [];
 var tablets_found_filters = null;
 var reassign_query_id = 0;
 var Nodes = {};
+var nodeStateVersion = 0;
 var lastTypesHtml;
 
 function validateReassignChannels() {
@@ -3135,6 +3136,10 @@ function changeNodeState(element, url, oldClass, newClass) {
     function finish(ok, message) {
         if (!isCurrent()) {
             return;
+        }
+        if (ok && (action === 'SetDown' || action === 'SetFreeze')) {
+            // Polls already in flight cannot overwrite this confirmed control state.
+            element.nodeStateVersion = ++nodeStateVersion;
         }
         $(element).addClass(ok ? newClass : oldClass);
         if (!ok) {
@@ -3608,7 +3613,7 @@ function onFreshDataShort(result) {
     setTimeout(function(){updateDataShort();}, 500);
 }
 
-function onFreshDataLong(result) {
+function onFreshDataLong(result, pollStateVersion) {
     var i, nlen;
     try {
         updatingNodes = true;
@@ -3659,12 +3664,12 @@ function onFreshDataLong(result) {
                     }
                 }
                 var element = $(nodeElement.cells[14].children[0]);
-                if (!element[0].inProgress) {
+                if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-ok', !node.Down);
                     element.toggleClass('glyphicon-remove', !!node.Down);
                 }
                 element = $(nodeElement.cells[15].children[0]);
-                if (!element[0].inProgress) {
+                if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-play', !node.Freeze);
                     element.toggleClass('glyphicon-pause', !!node.Freeze);
                 }
@@ -3752,8 +3757,9 @@ function updateDataShort() {
 }
 
 function updateDataLong() {
+    var pollStateVersion = nodeStateVersion;
     $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData&nodes=1&moves=1'),
-        success: function(result){ onFreshDataLong(result); },
+        success: function(result){ onFreshDataLong(result, pollStateVersion); },
         error: function(){ toggleAlert(); setTimeout(updateDataLong, 1000); }
     });
 }

@@ -206,9 +206,8 @@ public:
         return TInstant::Seconds(walk.seconds()) + TDuration::MicroSeconds(walk.nanos() / 1000) > since;
     }
 
-    // Waits for a round that started after now to complete.
-    NKikimrReplication::TEvDescribeReplicationResult WaitRound() {
-        const auto since = TInstant::Now();
+    // Waits for a round that finishes after since.
+    NKikimrReplication::TEvDescribeReplicationResult WaitRound(TInstant since = TInstant::Now()) {
         NKikimrReplication::TEvDescribeReplicationResult result;
         WaitFor([&] {
             result = Describe();

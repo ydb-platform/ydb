@@ -124,6 +124,9 @@ public:
         virtual const TString& GetIssue() const = 0;
         virtual void SetIssue(const TString& value) = 0;
 
+        virtual const TVector<TString>& GetNotReplicatedIndexes() const = 0;
+        virtual void SetNotReplicatedIndexes(const TVector<TString>& value) = 0;
+
         virtual void AddWorker(ui64 id) = 0;
         virtual void RemoveWorker(ui64 id) = 0;
         virtual TVector<ui64> GetWorkers() const = 0;
@@ -175,6 +178,7 @@ public:
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
     TConstArrayRef<TTargetCdcTopic*> GetCdcChildren(ui64 parentId) const;
+    TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
     TVector<TString> GetTargetTablePaths() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
@@ -236,6 +240,7 @@ public:
     // A catalog target whose worker failed waits, workers stopped, for a round to decide.
     void HoldTarget(ui64 id, const TString& error);
     bool IsTargetHeld(ui64 id) const;
+    const TString* GetHeldError(ui64 id) const;
     bool HasHeldTargets() const;
     bool ScheduleHeldRecheck(); // false while one is pending
     void OnHeldRecheck();

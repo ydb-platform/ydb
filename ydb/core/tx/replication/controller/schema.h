@@ -106,6 +106,7 @@ struct TControllerSchema: NIceDb::Schema {
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
         // CDC phase, path IDs and saved creation request for recovery.
         struct CdcState: Column<23, NScheme::NTypeIds::String> {};
+        struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -131,7 +132,8 @@ struct TControllerSchema: NIceDb::Schema {
             IndexBuild,
             SrcIsImpl,
             HeldError,
-            CdcState
+            CdcState,
+            NotReplicatedIndexes
         >;
     };
 

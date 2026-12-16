@@ -560,7 +560,8 @@ message TFeatureFlags {
     // Request INTEROPERABLE_JSON for new replication changefeeds on the source cluster.
     optional bool EnableAsyncReplicationInteroperableJson = 431 [default = false];
     optional bool EnablePartitionMappingTableMigrationPhase1 = 432 [default = false];
+    optional bool EnableKqpPeepholeCache = 433 [default = false];
 
     // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
-    optional bool EnableCdcReplication = 433 [default = false];
+    optional bool EnableCdcReplication = 434 [default = false];
 }

@@ -910,7 +910,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
 
     // This is the logical-to-physical query boundary. Replace the whole query,
     // rather than replacing differently shaped result/effect tuples in place.
-    if (NTesting::RboCacheHook && (KqpCtx.OptimizerInput.EnablePreCboCache || KqpCtx.OptimizerInput.PeepholeLookup)) {
+    if (NTesting::RboCacheHook) {
         (*NTesting::RboCacheHook)(KqpCtx.OptimizerInput, TransformCtx->CacheOutput);
     }
     output = RBO.Optimize(Roots, rboCtx, onCheckpoint, RestoredFromSnapshot);

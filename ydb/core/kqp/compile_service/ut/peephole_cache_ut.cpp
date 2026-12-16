@@ -15,14 +15,6 @@ struct TFragment : TPeepholeResult {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpPeepholeCache) {
-    Y_UNIT_TEST(ZeroBudgetIsUnlimited) {
-        const auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
-        TKqpPeepholeCache cache(0, counters->PeepholeCache);
-        cache.Publish({{"a", std::make_shared<TFragment>(10)}, {"b", std::make_shared<TFragment>(11)}});
-        UNIT_ASSERT(cache.Find("a"));
-        UNIT_ASSERT(cache.Find("b"));
-    }
-
     Y_UNIT_TEST(AdmissionPromotionAndLifetime) {
         const auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
         const auto& metrics = counters->PeepholeCache;

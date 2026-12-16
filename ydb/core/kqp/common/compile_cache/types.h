@@ -23,6 +23,8 @@ struct TPreCboGraph {
     const TString Serialized;
 };
 
+// A published fragment owns its data and supports concurrent reads after its compilation ends.
+// Materialize any TExprNode data needed from the originating expression context before publication.
 struct TPeepholeResult {
     virtual ~TPeepholeResult() = default;
     virtual ui64 ByteSize() const = 0;
@@ -31,7 +33,9 @@ struct TPeepholeResult {
 using TPreCboGraphPtr = std::shared_ptr<const TPreCboGraph>;
 using TPeepholeResultPtr = std::shared_ptr<const TPeepholeResult>;
 
-// Placeholder: an opaque string built by the optimizer. TString because that is what the optimizer builds.
+// All databases on a node share one cache. The optimizer keys each fragment by database,
+// typed expression and all rewrite dependencies, including relevant settings and bound object IDs and versions.
+// Fragments depending on session-local objects, including temporary tables, must skip lookup and publication.
 using TPeepholeKey = TString;
 using TPeepholeResults = std::unordered_map<TPeepholeKey, TPeepholeResultPtr>;
 

@@ -604,8 +604,8 @@ message StreamReadMessage {
         // Ids of partitions which was formed when the ended partition was split or merged.
         repeated int64 child_partition_ids = 3;
 
-        // Boundary of the split.
-        optional bytes split_boundary = 4;
+        // Key ranges in the same order as child_partition_ids. Empty for older servers.
+        repeated PartitionKeyRange child_partition_key_ranges = 4;
     }
 }
 

@@ -148,6 +148,21 @@ Y_UNIT_TEST_SUITE(TabletCli) {
         UNIT_ASSERT_VALUES_EQUAL(output, "{\"x\":\"Void\",\"y\":[1,42]}\n");
     }
 
+    Y_UNIT_TEST(ExecuteWithOptionalVariant) {
+        TTabletFixture fixture;
+        auto* result = fixture.Service.ExecuteResponse.mutable_result();
+        auto* item = result->mutable_type()->mutable_optional_type()->mutable_item();
+        auto* alternatives = item->mutable_variant_type()->mutable_tuple_items();
+        alternatives->add_elements()->set_type_id(Ydb::Type::UTF8);
+        alternatives->add_elements()->set_type_id(Ydb::Type::UINT32);
+        result->mutable_value()->set_variant_index(1);
+        result->mutable_value()->mutable_nested_value()->set_uint32_value(42);
+        UNIT_ASSERT_VALUES_EQUAL(RunTablet({"execute", "123", "--program", "example program"}, fixture.Port), "[1,42]\n");
+
+        result->mutable_value()->set_null_flag_value(google::protobuf::NULL_VALUE);
+        UNIT_ASSERT_VALUES_EQUAL(RunTablet({"execute", "123", "--program", "example program"}, fixture.Port), "null\n");
+    }
+
     Y_UNIT_TEST(ExecuteFromFileWithDryRun) {
         TTabletFixture fixture;
         TTempFileHandle file;

@@ -130,6 +130,10 @@ public:
         return NYdb::GetKind(GetProto(offset));
     }
 
+    const Ydb::Type& GetProto(ui32 offset = 0) const {
+        return *static_cast<const Ydb::Type*>(Path_[Path_.size() - (offset + 1)].Ptr);
+    }
+
     EPrimitiveType GetPrimitive() const {
         CheckKind(ETypeKind::Primitive, "GetPrimitive");
         return EPrimitiveType(GetProto().type_id());
@@ -331,10 +335,6 @@ private:
         }
 
         NYdb::CheckKind(GetKind(1), kind, method);
-    }
-
-    const Ydb::Type& GetProto(ui32 offset = 0) const {
-        return *static_cast<const Ydb::Type*>(Path_[Path_.size() - (offset + 1)].Ptr);
     }
 
     void BackwardStep() {
@@ -1313,7 +1313,7 @@ public:
     void OpenOptional() {
         TypeParser_.OpenOptional();
 
-        if (GetProto().value_case() == Ydb::Value::kNestedValue) {
+        if (GetProto().value_case() == Ydb::Value::kNestedValue && !IsVariantPayload()) {
             AddPath(EParseKind::Value, &GetProto().nested_value());
         } else if (GetProto().value_case() == Ydb::Value::kNullFlagValue) {
             AddPath(EParseKind::Null, &GetProto());
@@ -1460,6 +1460,27 @@ public:
     }
 
 private:
+    // Present optionals and tags are transparent on the wire. Leave the discriminant
+    // and nested_value together for OpenVariant, except for a nested optional null.
+    bool IsVariantPayload() const {
+        const auto* type = &TypeParser_.Impl_->GetProto();
+        const auto* value = &GetProto();
+        while (type->has_optional_type() || type->has_tagged_type()) {
+            if (type->has_tagged_type()) {
+                type = &type->tagged_type().type();
+                continue;
+            }
+            type = &type->optional_type().item();
+            if (value->variant_index() == 0 && value->has_nested_value()) {
+                value = &value->nested_value();
+                if (value->value_case() == Ydb::Value::kNullFlagValue) {
+                    return false;
+                }
+            }
+        }
+        return type->has_variant_type();
+    }
+
     const TProtoPosition& GetPathBack() const {
         if (Path_.empty()) {
             FatalError(TStringBuilder() << "Bad parser state, no open value.");

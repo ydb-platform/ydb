@@ -511,6 +511,67 @@ TEST(YdbValue, ParseValueMaybe) {
     parser.CloseTuple();
 }
 
+TEST(YdbValue, ParseOptionalVariant) {
+    Ydb::Type type;
+    auto* items = type.mutable_optional_type()->mutable_item()->mutable_variant_type()->mutable_tuple_items();
+    items->add_elements()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UTF8);
+    items->add_elements()->set_type_id(Ydb::Type::UINT32);
+
+    Ydb::Value value;
+    value.set_variant_index(1);
+    value.mutable_nested_value()->set_uint32_value(42);
+    TValueParser parser(TValue(type, value));
+    parser.OpenOptional();
+    ASSERT_FALSE(parser.IsNull());
+    ASSERT_EQ(parser.GetVariantIndex(), 1u);
+    parser.OpenVariant();
+    ASSERT_EQ(parser.GetUint32(), 42u);
+    parser.CloseVariant();
+    parser.CloseOptional();
+
+    // Alternative zero may itself be an empty optional.
+    value.set_variant_index(0);
+    value.mutable_nested_value()->set_null_flag_value(google::protobuf::NULL_VALUE);
+    TValueParser emptyItem(TValue(type, value));
+    emptyItem.OpenOptional();
+    ASSERT_FALSE(emptyItem.IsNull());
+    ASSERT_EQ(emptyItem.GetVariantIndex(), 0u);
+    emptyItem.OpenVariant();
+    ASSERT_FALSE(emptyItem.GetOptionalUtf8().has_value());
+    emptyItem.CloseVariant();
+    emptyItem.CloseOptional();
+}
+
+TEST(YdbValue, ParseVariantInsideNestedOptionals) {
+    Ydb::Type type;
+    auto* item = type.mutable_optional_type()->mutable_item()->mutable_optional_type()->mutable_item();
+    auto* tagged = item->mutable_tagged_type();
+    tagged->set_tag("choice");
+    tagged->mutable_type()->mutable_variant_type()->mutable_tuple_items()->add_elements()->set_type_id(Ydb::Type::UINT32);
+
+    Ydb::Value value;
+    value.mutable_nested_value()->set_uint32_value(42);
+    TValueParser parser(TValue(type, value));
+    parser.OpenOptional();
+    parser.OpenOptional();
+    parser.OpenTagged();
+    parser.OpenVariant();
+    ASSERT_EQ(parser.GetUint32(), 42u);
+    parser.CloseVariant();
+    parser.CloseTagged();
+    parser.CloseOptional();
+    parser.CloseOptional();
+
+    value.mutable_nested_value()->set_null_flag_value(google::protobuf::NULL_VALUE);
+    TValueParser empty(TValue(type, value));
+    empty.OpenOptional();
+    ASSERT_FALSE(empty.IsNull());
+    empty.OpenOptional();
+    ASSERT_TRUE(empty.IsNull());
+    empty.CloseOptional();
+    empty.CloseOptional();
+}
+
 TEST(YdbValue, BuildValueIncomplete) {
     ASSERT_THROW({
         auto value = TValueBuilder()

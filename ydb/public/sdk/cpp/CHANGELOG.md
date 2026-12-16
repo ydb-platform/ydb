@@ -6,6 +6,8 @@
 
 * Added draft `TTabletClient::RestartTablet()` and `TTabletClient::ExecuteTabletMiniKQL()` for tablet administration. With `DryRun(true)`, the server only compiles the MiniKQL program; it does not execute it or return a result.
 
+* Fixed `TValueParser` losing the variant index and payload when opening an optional variant.
+
 ## v3.30.0
 
 * Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers, and `NMetrics::IDeltaCounter`, an `ICounter` whose `Add(delta)` is one operation for any delta. `received.bytes` is published only when the registry's counters implement `IDeltaCounter` (the OpenTelemetry plugin's do); with other registries the SDK requests that counter once and never increments it. `ICounter` is unchanged.

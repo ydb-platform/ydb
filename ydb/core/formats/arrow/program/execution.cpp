@@ -9,18 +9,6 @@
 
 namespace NKikimr::NArrow::NSSA {
 
-TConclusion<std::shared_ptr<IFetchLogic>> IDataSource::StartFetchHeader(
-    const TProcessorContext& context, const TFetchHeaderContext& fetchContext) {
-    auto applied = DoApplyPendingFetcher(context, fetchContext.GetColumnId());
-    if (applied.IsFail()) {
-        return applied;
-    }
-    if (context.GetResources().GetAccessorOptional(fetchContext.GetColumnId())) {
-        return std::shared_ptr<IFetchLogic>();
-    }
-    return DoStartFetchHeader(context, fetchContext);
-}
-
 TConclusion<std::shared_ptr<IFetchLogic>> IDataSource::StartFetchData(const TProcessorContext& context, const TDataAddress& addr) {
     auto applied = DoApplyPendingFetcher(context, addr.GetColumnId());
     if (applied.IsFail()) {

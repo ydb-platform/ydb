@@ -63,6 +63,8 @@ public:
             YDB_LOG_ERROR_CTX(ctx, "Drop stream error",
                 {"rid", rid},
                 {"tid", tid},
+                {"srcPath", target->GetSrcPath()},
+                {"stream", target->GetStreamName()},
                 {"status", status.GetStatus()},
                 {"issue", status.GetIssues().ToOneLineString()});
         }
@@ -72,9 +74,12 @@ public:
         // for a later round, unless DROP or a DONE without a source connection gives up on the source.
         const bool abandoned = Replication->GetDesiredState() == TReplication::EState::Done
             && Ev->Get()->Status.GetStatus() == NYdb::EStatus::CLIENT_CANCELLED;
-        if (!Ev->Get()->IsSuccess() && !abandoned && Replication->GetState() != TReplication::EState::Removing
-            && Self->FindSchemaObject(*Replication, *target))
-        {
+        auto* object = Self->FindSchemaObject(*Replication, *target);
+        if (!Ev->Get()->IsSuccess() && !abandoned && Replication->GetState() != TReplication::EState::Removing && object) {
+            if (object->State != ESchemaObjectState::Active) {
+                DelaySchemaObjectRemoval(*object, ctx.Now());
+                PersistSchemaObject(db, rid, *object);
+            }
             target->SetStreamState(TReplication::EStreamState::Error);
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(TStringBuilder() << "Drop stream error: " << Ev->Get()->Status.GetStatus()
@@ -95,7 +100,7 @@ public:
 
         // A failed drop of our destination keeps the target for a retry; only the stream is done.
         const bool keepForDstRetry = target->GetDstState() == TReplication::EDstState::Error && target->GetDstPathId()
-            && Replication->GetState() != TReplication::EState::Removing && Self->FindSchemaObject(*Replication, *target);
+            && Replication->GetState() != TReplication::EState::Removing && object;
         const bool handoffPending = target->GetDstState() == TReplication::EDstState::Alter
             && (TTargetCdcTopic::Cast(target) || !Replication->GetCdcChildren(tid).empty());
         if (target->GetDstState() == TReplication::EDstState::Removing || keepForDstRetry || handoffPending) {

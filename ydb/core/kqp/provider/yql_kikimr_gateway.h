@@ -544,12 +544,19 @@ void FillLocalBloomFilterSetting(TIndexDescription::TLocalBloomFilterDescription
 void FillLocalBloomNgramFilterSetting(TIndexDescription::TLocalBloomNgramFilterDescription& desc,
     const TString& name, const TString& value, TString& error);
 
-struct TColumnFamily {
+struct TDataPlacementSettings {
     TString Name;
     TMaybe<TString> Data;
     TMaybe<TString> Compression;
     TMaybe<i32> CompressionLevel;
     TMaybe<TString> CacheMode;
+};
+
+struct TColumnFamily : TDataPlacementSettings {};
+
+struct TTier : TDataPlacementSettings {
+    TMaybe<bool> KeyIndexInDescriptor;
+    TMaybe<bool> GroupIndexesInDescriptor;
 };
 
 struct TTtlSettings {
@@ -1103,6 +1110,7 @@ struct TKikimrTableMetadata : public TThrRefBase {
     TVector<TMultiColumnStatisticsDescription> MultiColumnStatistics;
 
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
     TTableSettings TableSettings;
 
     std::variant<std::monostate, TExternalTable, TExternalDataSource> ExternalSource;
@@ -1385,6 +1393,7 @@ struct TCreateTableStoreSettings {
     TVector<TString> ColumnOrder;
     TVector<TIndexDescription> Indexes;
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
 };
 
 struct TAlterTableStoreSettings {

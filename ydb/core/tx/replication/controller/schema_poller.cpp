@@ -490,6 +490,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 Waiting.emplace(id, std::move(*req));
                 return;
             }
+            if (const auto& topic = Result->Objects[req->ObjectIdx]; Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+                KeepUndescribed(*req);
+                return MaybeDone();
+            }
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
@@ -824,10 +828,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 Waiting.emplace(id, std::move(retry));
                 return;
             }
-            // Left out of this round; the round is not a full walk, so the next poll walks again.
-            VanishedObjects.insert(failed.ObjectIdx);
-            SeenObjects.erase(failed.SrcPath);
-            return;
+            return KeepUndescribed(failed);
         }
         if (KnownKinds.contains(topic.SrcPath)) {
             // Both listings agree on a replacement of a known object: the known one is gone.
@@ -836,6 +837,12 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
         Result->NotReplicatedObjects.push_back({failed.SrcPath, TStringBuilder() << "Cannot describe topic: " << failed.Error, true});
+    }
+
+    // Still listed by the verified source, so not gone; its partitions stay undecided and the next poll walks again.
+    void KeepUndescribed(const TRequest& req) {
+        Result->Objects[req.ObjectIdx].Targets.clear();
+        Partial = true;
     }
 
     void Vanished(const TRequest& req) {

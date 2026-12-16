@@ -1498,8 +1498,8 @@ private:
         const TString id = BootId + ":plan:" + ::ToString(++NextPlan);
         auto impactJson = AssessDatabases(*decision.Plan, command.Action, now, true).ToJson();
         // Keep only the reviewed assessment's digest for the lifetime of the plan.
-        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120),
-            ImpactDigest(impactJson)});
+        const auto expiresAt = now + TDuration::Seconds(120);
+        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, expiresAt, ImpactDigest(impactJson)});
         ReviewOrder.push_back(id);
         while (ReviewOrder.size() > 256) {
             Reviews.erase(ReviewOrder.front());
@@ -1513,7 +1513,6 @@ private:
         result.Body["target_pile"] = command.Target ? NJson::TJsonValue(*command.Target) : NJson::TJsonValue();
         result.Body["cluster_id"] = Options.Config.ClusterId;
         result.Body["mode_revision"] = ::ToString(ModeRevision);
-        result.Body["expires_at"] = (NActors::TActivationContext::Now() + TDuration::Seconds(120)).ToString();
         result.Body["reason"] = decision.Reason;
         result.Body["before"] = UpdateJson(Selection.View->Piles);
         auto after = Selection.View->Piles;
@@ -1543,6 +1542,9 @@ private:
                 result.Body["evidence"][name]["reasons"].AppendValue(reason);
             }
         }
+        const auto wallNow = NActors::TActivationContext::Now();
+        const auto remaining = expiresAt - NActors::TActivationContext::Monotonic();
+        result.Body["expires_at"] = (wallNow + remaining).ToString();
         return result;
     }
 

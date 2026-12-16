@@ -3,6 +3,7 @@
 #include "setup_sys_locks.h"
 
 #include <ydb/library/actors/async/continuation.h>
+#include <ydb/library/wilson_ids/wilson.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
@@ -21,8 +22,9 @@ class TDataShard::TTxLockRows
     : public NTabletFlatExecutor::ITransaction
 {
 public:
-    TTxLockRows(TAsyncContinuation<void> continuation, std::function<ETxLockRows(TTransactionContext&)> lambda)
-        : Continuation(std::move(continuation))
+    TTxLockRows(NWilson::TTraceId traceId, TAsyncContinuation<void> continuation, std::function<ETxLockRows(TTransactionContext&)> lambda)
+        : ITransaction(std::move(traceId))
+        , Continuation(std::move(continuation))
         , Lambda(std::move(lambda))
     {}
 
@@ -58,9 +60,9 @@ public:
     }
 
     template<class TCallback>
-    static async<void> Run(TDataShard* self, const TCallback& callback) {
+    static async<void> Run(TDataShard* self, NWilson::TTraceId traceId, const TCallback& callback) {
         co_await WithAsyncContinuation<void>([&](TAsyncContinuation<void> continuation) {
-            self->Execute(new TTxLockRows(std::move(continuation), [&callback](TTransactionContext& txc) {
+            self->Execute(new TTxLockRows(std::move(traceId), std::move(continuation), [&callback](TTransactionContext& txc) {
                 return callback(txc);
             }));
         });
@@ -272,6 +274,23 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
         {"lockNode", msg->Record.GetLockNodeId()});
 
     TLockRowsRequestId requestId(ev->Sender, msg->Record.GetRequestId());
+    NWilson::TSpan lockSpan(TWilsonTablet::TabletTopLevel, std::move(ev->TraceId), "Datashard.LockRows", NWilson::EFlags::AUTO_END);
+    if (lockSpan) {
+        lockSpan.Attribute("Shard", std::to_string(TabletID()));
+        lockSpan.Attribute("ydb.request_id", static_cast<i64>(requestId.RequestId));
+    }
+
+    auto sendResult = [&](std::unique_ptr<NEvents::TDataEvents::TEvLockRowsResult> result) {
+        if (lockSpan) {
+            const auto status = result->Record.GetStatus();
+            if (status == NKikimrDataEvents::TEvLockRowsResult::STATUS_SUCCESS) {
+                lockSpan.EndOk();
+            } else {
+                lockSpan.EndError(NKikimrDataEvents::TEvLockRowsResult::EStatus_Name(status));
+            }
+        }
+        Send(ev->Sender, result.release(), 0, ev->Cookie, lockSpan.GetTraceId());
+    };
 
     auto makeError = [&](NKikimrDataEvents::TEvLockRowsResult::EStatus status, TString errorMsg) {
         return std::make_unique<NEvents::TDataEvents::TEvLockRowsResult>(
@@ -279,7 +298,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
     };
 
     auto sendError = [&](NKikimrDataEvents::TEvLockRowsResult::EStatus status, TString errorMsg) {
-        Send(ev->Sender, makeError(status, std::move(errorMsg)).release(), 0, ev->Cookie);
+        sendResult(makeError(status, std::move(errorMsg)));
     };
 
     if (auto it = LockRowsRequests.find(requestId); it != LockRowsRequests.end()) {
@@ -386,7 +405,9 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
     // Make sure we send any pending result before going away
     Y_DEFER {
         if (state.Result && TlsActivationContext) {
-            Send(ev->Sender, state.Result.release(), 0, ev->Cookie);
+            sendResult(std::move(state.Result));
+        } else if (lockSpan) {
+            lockSpan.EndError("Cancelled");
         }
     };
 
@@ -574,7 +595,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
         TLockInfo::TPtr waitForLock;
 
         // We need to run each iteration in a transaction
-        co_await TTxLockRows::Run(this, [&](TTransactionContext& txc) {
+        co_await TTxLockRows::Run(this, lockSpan.GetTraceId(), [&](TTransactionContext& txc) {
             if (lock && lock->IsBroken()) {
                 state.Result = makeError(NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN, TStringBuilder()
                     << "Lock " << lockId << " is broken at shard " << TabletID());
@@ -947,13 +968,19 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
         }
 
         if (runtimeLock.IsValid()) {
+            NWilson::TSpan waitSpan;
+            auto onWait = [&] {
+                setWaiting(true);
+                // Keep one span across changes of the runtime lock predecessor.
+                if (!waitSpan && lockSpan && lockSpan.GetTraceId().GetVerbosity() >= TWilsonTablet::TabletBasic) {
+                    waitSpan = lockSpan.CreateChild(TWilsonTablet::TabletBasic, "Wait for pessimistic lock", NWilson::EFlags::AUTO_END);
+                }
+            };
+
             while (!runtimeLock.IsOwner()) {
                 // Notify long tx service about waiting for the predecessor
                 TLockRowsNotifyWaitGuard waitGuard(*this, state, lock, runtimeLock.Predecessor().GetLock());
-                // Wait until lock predecessor changes
-                co_await runtimeLock.OnChangedEvent.Wait([&]{
-                    setWaiting(true);
-                });
+                co_await runtimeLock.OnChangedEvent.Wait(onWait);
             }
 
             if (waitForLock) {
@@ -962,12 +989,11 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                     // Notify long tx service abour waiting for the predecessor
                     TLockRowsNotifyWaitGuard waitGuard(*this, state, lock, waitForLock);
                     // Wake up when current row owner is broken (removing it also breaks)
-                    co_await waitForLock->OnBrokenEvent.Wait([&]{
-                        setWaiting(true);
-                    });
+                    co_await waitForLock->OnBrokenEvent.Wait(onWait);
                 }
                 waitForLock.Reset();
             }
+            waitSpan.EndOk();
         }
 
         setWaiting(false);
@@ -976,7 +1002,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
         co_await LowPriorityQueue.Next();
     }
 
-    Send(ev->Sender, state.Result.release(), 0, ev->Cookie);
+    sendResult(std::move(state.Result));
 }
 
 void TDataShard::HandleLockRowsCancel(NEvents::TDataEvents::TEvLockRowsCancel::TPtr& ev) {

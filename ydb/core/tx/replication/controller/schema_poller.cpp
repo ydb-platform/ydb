@@ -464,6 +464,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
             if (const auto& topic = Result->Objects[req->ObjectIdx]; Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+                if (!Result->DisputedCreation) {
+                    Result->DisputedCreation = topic.SrcPath;
+                }
                 KeepUndescribed(*req);
                 return MaybeDone();
             }

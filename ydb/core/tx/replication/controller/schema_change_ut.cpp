@@ -3696,7 +3696,44 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         return worker;
     }
 
-    Y_UNIT_TEST(ShouldNotCompleteWorkerSetWhenRunWorkerIsRejected) {
+    struct TReplacedRegistarEnv {
+        TTestEnv Env;
+        TCompleteWorkerSetHold OldCompletion;
+        const TReplicationTestInfo Info;
+        const TWorkerId Worker;
+        bool HoldDescribe = true;
+        TAutoPtr<IEventHandle> ReplacementDescribe;
+        TTestActorRuntime::TEventObserverHolder DescribeObserver;
+
+        TReplacedRegistarEnv()
+            : Env(true, NTestHelpers::ERuntimeMode::Simulated)
+            , OldCompletion(Env.GetRuntime())
+            , Info(StartReplication(Env, 1, "root@builtin", true))
+            , Worker(RejectWorkerRunDuringPause(Env, Info))
+            , DescribeObserver(Env.GetRuntime().AddObserver([this](IEventHandle::TPtr& ev) {
+                HoldReplacementDescribe(ev);
+            }))
+        {
+            RequestStandBy(Env, Info, 705);
+            Env.GetRuntime().WaitFor("replacement registrar topic description",
+                [this] { return bool(ReplacementDescribe); }, TDuration::Seconds(30));
+        }
+
+        void HoldReplacementDescribe(IEventHandle::TPtr& ev) {
+            if (!HoldDescribe || ev->GetTypeRewrite() != TEvYdbProxy::EvDescribeTopicResponse) {
+                return;
+            }
+            auto* recipient = Env.GetRuntime().FindActor(ev->GetRecipientRewrite());
+            if (recipient && recipient->GetActivityType()
+                == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TABLE_WORKER_REGISTAR)
+            {
+                HoldDescribe = false;
+                ReplacementDescribe = std::move(ev);
+            }
+        }
+    };
+
+    Y_UNIT_TEST(ShouldNotCompleteWorkerSetWhenRegistarCompletesAfterPause) {
         // given
         TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
         TCompleteWorkerSetHold completion(env.GetRuntime());
@@ -3738,45 +3775,36 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
 
     Y_UNIT_TEST(ShouldNotCompleteWorkerSetWhenReplacedRegistarCompletes) {
         // given
-        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
-        auto& runtime = env.GetRuntime();
-        TCompleteWorkerSetHold oldCompletion(runtime);
-        const auto info = StartReplication(env, 1, "root@builtin", true);
-        const auto worker = RejectWorkerRunDuringPause(env, info);
-        bool holdDescribe = true;
-        TAutoPtr<IEventHandle> replacementDescribe;
-        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
-            if (!holdDescribe || ev->GetTypeRewrite() != TEvYdbProxy::EvDescribeTopicResponse) {
-                return;
-            }
-            auto* recipient = runtime.FindActor(ev->GetRecipientRewrite());
-            if (recipient && recipient->GetActivityType()
-                == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TABLE_WORKER_REGISTAR)
-            {
-                holdDescribe = false;
-                replacementDescribe = std::move(ev);
-            }
-        });
-        RequestStandBy(env, info, 705);
-        runtime.WaitFor("replacement registrar topic description",
-            [&] { return bool(replacementDescribe); }, TDuration::Seconds(30));
+        TReplacedRegistarEnv env;
 
         // when
-        oldCompletion.Release();
+        env.OldCompletion.Release();
 
         // then
-        DescribeReplication(env, info);
-        UNIT_ASSERT_C(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker),
+        DescribeReplication(env.Env, env.Info);
+        UNIT_ASSERT_C(!ReadPersistedWorkerSetComplete(env.Env, env.Info.ControllerId, env.Worker),
             "A completion from the replaced registrar marked the worker set complete");
-        UNIT_ASSERT(!ReadWorkerHeartbeatStep(env, info.ControllerId, worker).has_value());
-        runtime.Send(replacementDescribe.Release());
-        const auto registered = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(!ReadWorkerHeartbeatStep(env.Env, env.Info.ControllerId, env.Worker).has_value());
+    }
+
+    Y_UNIT_TEST(ShouldCompleteWorkerSetWhenReplacementRegistarRegistersWorkerAfterReplacedRegistarCompletes) {
+        // given
+        TReplacedRegistarEnv env;
+        auto& runtime = env.Env.GetRuntime();
+        env.OldCompletion.Release();
+        DescribeReplication(env.Env, env.Info);
+
+        // when
+        runtime.Send(env.ReplacementDescribe.Release());
+
+        // then
+        const auto registered = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.Env.GetSender(), TDuration::Seconds(30));
         UNIT_ASSERT(registered);
-        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(registered->Get()->Record.GetWorker()), worker);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(registered->Get()->Record.GetWorker()), env.Worker);
         UNIT_ASSERT_C(WaitFor([&] {
-            return ReadPersistedWorkerSetComplete(env, info.ControllerId, worker);
+            return ReadPersistedWorkerSetComplete(env.Env, env.Info.ControllerId, env.Worker);
         }), "The replacement registrar did not complete the worker set");
-        UNIT_ASSERT(ReadWorkerHeartbeatStep(env, info.ControllerId, worker).has_value());
+        UNIT_ASSERT(ReadWorkerHeartbeatStep(env.Env, env.Info.ControllerId, env.Worker).has_value());
     }
 
     Y_UNIT_TEST(ShouldCompleteWorkerSetWhenDeferredPauseRecoversReplicationAfterRejectedCompletion) {

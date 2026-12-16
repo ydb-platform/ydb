@@ -22,6 +22,20 @@ std::function<void(bool, T& r)> TPartition::GetResultPostProcessor(const TString
                 }
             }
 
+            if constexpr (std::is_same_v<T, NKikimrPQ::THasDataInfoResponse>) {
+                if (node->DirectChildren.size() == 2 && !r.AdjacentPartitionIdsSize()) {
+                    // SchemeShard assigns the first child ID to the lower range.
+                    const auto* left = node->DirectChildren[0];
+                    const auto* right = node->DirectChildren[1];
+                    if (!left->To.empty() && left->To == right->From) {
+                        r.SetSplitBoundary(left->To);
+                    } else if (!right->To.empty() && right->To == left->From) {
+                        r.MutableChildPartitionIds()->SwapElements(0, 1);
+                        r.SetSplitBoundary(right->To);
+                    }
+                }
+            }
+
             if constexpr (std::is_same<T, NKikimrClient::TCmdReadResult>::value) {
                 if (consumer) {
                     auto& userInfo = UsersInfoStorage->GetOrCreate(consumer, ActorContext());

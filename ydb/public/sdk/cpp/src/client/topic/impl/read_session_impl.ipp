@@ -1785,9 +1785,15 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         DirectReadSessionManager->StopPartitionSession(msg.partition_session_id());
     }
 
+    std::optional<std::string> splitBoundary;
+    if (msg.has_split_boundary()) {
+        splitBoundary.emplace(msg.split_boundary());
+    }
+
     bool pushRes = EventsQueue->PushEvent(
             partitionStream,
-            TReadSessionEvent::TEndPartitionSessionEvent(partitionStream, std::move(adjacentPartitionIds), std::move(childPartitionIds)),
+            TReadSessionEvent::TEndPartitionSessionEvent(partitionStream, std::move(adjacentPartitionIds),
+                                                        std::move(childPartitionIds), std::move(splitBoundary)),
             deferred);
     if (!pushRes) {
         AbortImpl(&deferred);

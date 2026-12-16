@@ -603,6 +603,9 @@ message StreamReadMessage {
         repeated int64 adjacent_partition_ids = 2;
         // Ids of partitions which was formed when the ended partition was split or merged.
         repeated int64 child_partition_ids = 3;
+
+        // Boundary of the split.
+        optional bytes split_boundary = 4;
     }
 }
 

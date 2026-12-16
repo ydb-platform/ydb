@@ -2603,6 +2603,9 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvReadingFinis
             auto* r = result.mutable_end_partition_session();
             r->set_partition_session_id(partitionInfo->Partition.AssignId);
 
+            if (msg->SplitBoundary) {
+                r->set_split_boundary(*msg->SplitBoundary);
+            }
             for (auto p : msg->AdjacentPartitionIds) {
                 r->add_adjacent_partition_ids(p);
             }

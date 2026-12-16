@@ -1622,8 +1622,17 @@ void TPartitionActor::Handle(TEvPersQueue::TEvHasDataInfoResponse::TPtr& ev, con
             childPartitionIds.reserve(record.GetChildPartitionIds().size());
             childPartitionIds.insert(childPartitionIds.end(), record.GetChildPartitionIds().begin(), record.GetChildPartitionIds().end());
 
+<<<<<<< HEAD
             ctx.Send(ParentId, new TEvPQProxy::TEvReadingFinished(Topic->GetInternalName(), Partition.Partition, FirstRead,
                      std::move(adjacentPartitionIds), std::move(childPartitionIds), EndOffset));
+=======
+            auto finished = MakeHolder<TEvPQProxy::TEvReadingFinished>(Topic->GetInternalName(), Partition.Partition,
+                Partition.AssignId, FirstRead, std::move(adjacentPartitionIds), std::move(childPartitionIds), EndOffset);
+            if (record.HasSplitBoundary()) {
+                finished->SplitBoundary = record.GetSplitBoundary();
+            }
+            ctx.Send(ParentId, finished.Release());
+>>>>>>> ee8f03552be (add replication of split boundary)
         } else if (FirstRead) {
             ctx.Send(ParentId, new TEvPQProxy::TEvReadingStarted(Topic->GetInternalName(), Partition.Partition));
         }

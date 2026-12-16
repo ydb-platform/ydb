@@ -51,20 +51,24 @@ class BackupStorage:
             ydb_operation_pb2.GetOperationRequest(id=operation_id), metadata=self.metadata, timeout=60
         ).operation
 
+    def _poll_operation(self, operation_id, previous_operation):
+        try:
+            result = self.get_operation(operation_id)
+        except grpc.RpcError as error:
+            if error.code() not in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                raise
+            return previous_operation
+        if result.status == ydb_status_codes_pb2.StatusIds.UNAVAILABLE:
+            return previous_operation
+        return result
+
     def wait(self, response, expected=SUCCESS, issue=None):
         operation = response.operation
         operation_id = operation.id
         deadline = time.monotonic() + 300
         while not operation.ready and time.monotonic() < deadline:
             time.sleep(0.2)
-            try:
-                result = self.get_operation(operation_id)
-            except grpc.RpcError as error:
-                if error.code() not in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
-                    raise
-                continue
-            if result.status != ydb_status_codes_pb2.StatusIds.UNAVAILABLE:
-                operation = result
+            operation = self._poll_operation(operation_id, operation)
         assert operation.ready, f"Backup operation did not finish: {operation_id}"
         assert operation.status == expected, str(operation.issues)
         if issue is not None:
@@ -82,6 +86,7 @@ class BackupStorage:
 
     def wait_for_transfer(self, response):
         operation = response.operation
+        operation_id = operation.id
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             assert not operation.ready, str(operation.issues)
@@ -90,9 +95,7 @@ class BackupStorage:
             if metadata.progress == ydb_export_pb2.ExportProgress.PROGRESS_TRANSFER_DATA:
                 return
             time.sleep(0.2)
-            operation = self.operations.GetOperation(
-                ydb_operation_pb2.GetOperationRequest(id=operation.id), metadata=self.metadata, timeout=60
-            ).operation
+            operation = self._poll_operation(operation_id, operation)
         raise AssertionError("Export did not finish creating its table copy")
 
     def start_export(self, items, endpoint=None, data_format="csv", include_index_data=False):

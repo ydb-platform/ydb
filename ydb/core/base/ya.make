@@ -96,6 +96,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/re2
     contrib/libs/snowball
     ydb/library/actors/core
     ydb/library/actors/helpers

@@ -3193,7 +3193,8 @@ Y_UNIT_TEST(NgramScanFallback) {
     UpsertTexts(db);
     auto upsert = db.ExecuteQuery(R"sql(
         UPSERT INTO `/Root/Texts` (Key, Text) VALUES
-            (0, NULL), (1, ""), (2, "unrelated"), (500, "ab"), (600, "é");
+            (0, NULL), (1, ""), (2, "unrelated RELEASES!\\ydb a:א\u200D.!\\ abc"u), (500, "ab"),
+            (600, "é releaſeſ!\\ydb"u);
     )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
 
@@ -3267,6 +3268,41 @@ Y_UNIT_TEST(NgramScanFallback) {
         UNIT_ASSERT_VALUES_EQUAL(lookup["lookup_by"].GetArraySafe().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(lookup["lookup_by"][0].GetStringSafe(), "Key");
         UNIT_ASSERT(FindPlanNodeByKv(table["reads"], "type", "FullScan").IsDefined());
+
+        const TString escapedLike = "Text ILIKE $pattern ESCAPE '!'";
+        const std::string pairedEscape = R"(%releases!!\ydb%)";
+        const auto escapedPlan = explain(escapedLike, pairedEscape);
+        const auto escapedFallback = FindPlanNodeByKv(escapedPlan, "IndexSelectionInfo", fallbackInfo);
+        UNIT_ASSERT_VALUES_EQUAL(escapedFallback["Name"].GetStringSafe(), "TableFullScan");
+
+        // RE2 matches long s (ſ) in row 600, but the lowercase index keeps it distinct from s.
+        const auto pairedPrimary = execute("PRIMARY KEY", escapedLike, pairedEscape);
+        const auto expected = FormatResultSetYson(pairedPrimary.GetResultSet(0));
+        CompareYson("[[[2u]];[[600u]]]", expected);
+        const auto indexed = execute("fulltext_idx", escapedLike, pairedEscape);
+        CompareYson(expected, FormatResultSetYson(indexed.GetResultSet(0)));
+        AssertTableStats(indexed, "/Root/Texts", {.ExpectedReads = 2});
+        const auto scanned = execute("fulltext_idx", escapedLike, R"(%releases!!!\ydb%)");
+        CompareYson(expected, FormatResultSetYson(scanned.GetResultSet(0)));
+        AssertTableStats(scanned, "/Root/Texts", {.ExpectedReads = 9});
+        AssertTableStats(scanned, postingTable, {.ExpectedReads = 0});
+
+        const TString like = "Text LIKE $pattern ESCAPE '!'";
+        for (bool hasSafeTerm : {false, true}) {
+            std::string pattern = "%א\u200D.!!\\";
+            pattern += hasSafeTerm ? " abc%" : "%";
+            const auto primary = execute("PRIMARY KEY", like, pattern);
+            const auto result = execute("fulltext_idx", like, pattern);
+            const auto expectedKeys = FormatResultSetYson(primary.GetResultSet(0));
+            CompareYson("[[[2u]]]", expectedKeys);
+            CompareYson(expectedKeys, FormatResultSetYson(result.GetResultSet(0)));
+            if (hasSafeTerm) {
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 1});
+            } else {
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 9});
+                AssertTableStats(result, postingTable, {.ExpectedReads = 0});
+            }
+        }
 
         const TString keywords = "FulltextMatch(Text, $pattern)";
         const auto keyOnly = execute("fulltext_idx", keywords, "cats");

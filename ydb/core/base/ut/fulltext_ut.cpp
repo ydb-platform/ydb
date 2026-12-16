@@ -1005,6 +1005,12 @@ Y_UNIT_TEST_SUITE(NFulltext) {
                                  (TVector<TString>{}));
         UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%\"א\"ב def%", analyzers, std::nullopt),
                                  (TVector<TString>{"def"}));
+        for (const auto* mode : {"LIKE", "ILIKE"}) {
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("%א\u200D.!!\\%", mode, '!', analyzers),
+                                     (TVector<TString>{}));
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("%א\u200D.!!\\ abc%", mode, '!', analyzers),
+                                     (TVector<TString>{"abc"}));
+        }
 
         analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
         analyzers.set_use_filter_stopwords(true);
@@ -1166,7 +1172,15 @@ Y_UNIT_TEST_SUITE(NFulltext) {
         analyzers.set_use_filter_ngram(true);
         analyzers.set_filter_ngram_min_length(3);
         analyzers.set_filter_ngram_max_length(3);
+        UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases!!\yt%)", "LIKE", '!', analyzers),
+                                 Analyze(R"(releases!\yt)", analyzers));
+        UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases!!\yt%)", "ILIKE", '!', analyzers),
+                                 (TVector<TString>{"rel", "ele", "lea", R"(!\y)", R"(\yt)"}));
+        UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%ΣΣΣ!!\%)", "ILIKE", '!', analyzers),
+                                 (TVector<TString>{}));
         for (const auto* mode : {"LIKE", "ILIKE"}) {
+            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%abc%def!!!\%tail)", mode, '!', analyzers),
+                                     (TVector<TString>{}));
             for (const char escape : {'%', '_'}) {
                 const TString pattern = TString("abc") + escape + "def";
                 const auto terms = BuildStringMatchTerms(pattern, mode, escape, analyzers);

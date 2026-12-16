@@ -167,7 +167,7 @@ message DescribeReplicationResult {
         }
 
         message NotReplicatedObject {
-            string path = 1;
+            string source_path = 1;
             string reason = 2;
         }
 
@@ -185,7 +185,7 @@ message DescribeReplicationResult {
         repeated Object objects = 6;
         reserved 7;
         reserved "not_replicated";
-        // Objects in scope that are not replicated, identified by path, with reasons: other kinds, nested databases, indexes of kinds not followed.
+        // Objects in scope that are not replicated, identified by source path, with reasons: other kinds, nested databases, indexes of kinds not followed.
         repeated NotReplicatedObject not_replicated_objects = 8;
     }
 

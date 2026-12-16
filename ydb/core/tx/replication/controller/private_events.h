@@ -427,7 +427,7 @@ struct TEvPrivate {
         TVector<TSeenObject> Objects;
         THashSet<TString> ListedDirs;
         TVector<TGoneCheck> Absent;
-        TVector<TNotReplicatedObject> NotReplicated;
+        TVector<TNotReplicatedObject> NotReplicatedObjects;
         std::optional<ui64> Version;
         bool Walked = true;
         bool RootNotDirectory = false;

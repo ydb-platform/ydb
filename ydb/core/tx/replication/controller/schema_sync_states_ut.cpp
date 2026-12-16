@@ -350,7 +350,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         auto checkIndex = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
             const auto sync = desc.GetSchemaSync();
             UNIT_ASSERT_VALUES_EQUAL_C(sync.NotReplicatedObjectsSize(), 1, desc.ShortDebugString());
-            UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetPath(), "/Root/src/t/by_async");
+            UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetSrcPath(), "/Root/src/t/by_async");
             UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetReason(), "Async index replication is not enabled");
         };
         env.WaitFor([&] {
@@ -402,7 +402,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
 
         const auto sync = env.Describe().GetSchemaSync();
         UNIT_ASSERT_VALUES_EQUAL_C(sync.NotReplicatedObjectsSize(), 1, sync.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetPath(), "/Root/src/t/by_async");
+        UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetSrcPath(), "/Root/src/t/by_async");
         UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetReason(), "Reason not recorded by an earlier version");
     }
 
@@ -415,7 +415,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         auto listed = [&] {
             const auto desc = env.Describe();
             return AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [](const auto& entry) {
-                return entry.GetPath() == "/Root/src/topic" && entry.GetReason() == "Topics are not followed";
+                return entry.GetSrcPath() == "/Root/src/topic" && entry.GetReason() == "Topics are not followed";
             });
         };
         env.WaitFor(listed, "topic listed with its reason");

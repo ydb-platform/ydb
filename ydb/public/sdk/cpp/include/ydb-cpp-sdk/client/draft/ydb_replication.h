@@ -200,10 +200,10 @@ public:
         // Tracked objects that are not active, and active ones kept at DONE with not replicated indexes or an issue.
         std::vector<TSchemaSyncObject> Objects;
         struct TNotReplicatedObject {
-            std::string Path;
+            std::string SourcePath;
             std::string Reason;
         };
-        // Objects in scope that are not replicated, identified by path, with reasons.
+        // Objects in scope that are not replicated, identified by source path, with reasons.
         std::vector<TNotReplicatedObject> NotReplicatedObjects;
     };
 

@@ -730,7 +730,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     void Success() {
         auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
-        SortBy(result->NotReplicatedIndexes, [](const auto& index) { return index.Path; });
+        SortBy(result->NotReplicatedIndexes, [](const auto& index) { return index.SrcPath; });
         Send(Parent, result.Release());
         PassAway();
     }

@@ -1194,8 +1194,8 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
 
         if (!schemaSync->NotReplicatedObjects.empty()) {
             Out << Endl << "Not replicated objects:";
-            for (const auto& [path, reason] : schemaSync->NotReplicatedObjects) {
-                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(path), TStringBuf(srcDatabase));
+            for (const auto& [sourcePath, reason] : schemaSync->NotReplicatedObjects) {
+                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(sourcePath), TStringBuf(srcDatabase));
                 if (!reason.empty()) {
                     Out << " — " << reason;
                 }

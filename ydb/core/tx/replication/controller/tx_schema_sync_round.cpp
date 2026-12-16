@@ -96,8 +96,8 @@ public:
         if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
-            if (SetNotReplicated(state, result.NotReplicated)) {
-                PersistNotReplicated(db, rid, state.NotReplicated);
+            if (SetNotReplicatedObjects(state, result.NotReplicatedObjects)) {
+                PersistNotReplicatedObjects(db, rid, state.NotReplicatedObjects);
             }
             state.NotReplicatedCount = result.NotReplicated.size();
             Replication->SetSchemaWalkAgain(WalkAgain);
@@ -461,7 +461,7 @@ private:
                     skipped.push_back({index, "Index is missing on the destination table"});
                 }
             }
-            SortBy(skipped, [](const auto& index) { return index.Path; });
+            SortBy(skipped, [](const auto& index) { return index.SrcPath; });
             SetNotReplicatedIndexes(row, skipped);
         }
         row.State = ESchemaObjectState::Active;
@@ -887,11 +887,11 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
             keptPaths.insert(object.SrcPath);
         }
     }
-    for (const auto& entry : state.NotReplicated) {
-        if (!entry.Topic || !keptPaths.insert(entry.Path).second) {
+    for (const auto& entry : state.NotReplicatedObjects) {
+        if (!entry.Topic || !keptPaths.insert(entry.SrcPath).second) {
             continue;
         }
-        TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.Path, .State = ESchemaObjectState::Blocked,
+        TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.SrcPath, .State = ESchemaObjectState::Blocked,
             .Issue = TStringBuilder() << "Not replicated: " << entry.Reason, .Kind = TReplication::ETargetKind::Topic};
         PersistSchemaObject(db, rid, object);
         kept.emplace(object.Id, std::move(object));

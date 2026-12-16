@@ -447,6 +447,7 @@ public:
     bool CleanupRetryReady = false;
     bool CleanupAllocationPending = false;
     bool CreateBuildSequenceTxDone = false;
+    bool TxIdAllocationRequested = false;
 
     bool BillingEventIsScheduled = false;
 

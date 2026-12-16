@@ -165,12 +165,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     {"database", req->SrcPath},
                     {"status", StatusString(result)});
             }
-            if (!Request.WalkDue && Result->Version && Result->Version == Request.KnownVersion) {
-                // Nothing visible changed in the source database since the last walk.
+            const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
+            if (!Request.WalkDue && Result->Version && (Result->Version == Request.KnownVersion || throttled)) {
+                // Nothing visible changed since the last walk, or a change waits for the throttle; it is not stored.
                 Result->Walked = false;
                 YDB_LOG_DEBUG("Schema round skipped the walk",
                     {"roundId", RoundId},
-                    {"version", *Result->Version});
+                    {"version", *Result->Version},
+                    {"knownVersion", *Request.KnownVersion});
+                Result->Version = Request.KnownVersion;
                 Send(Parent, Result.Release());
                 return PassAway();
             }

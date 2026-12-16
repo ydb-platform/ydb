@@ -6247,6 +6247,7 @@ public:
         }
 
         auto& buildInfo = *buildInfoPtr->get();
+        buildInfo.TxIdAllocationRequested = false;
         if (buildInfo.IsBuildGeneratedColumn() &&
             (buildInfo.State == TIndexBuildInfo::EState::Done || buildInfo.State == TIndexBuildInfo::EState::Cancelled ||
              buildInfo.State == TIndexBuildInfo::EState::Rejected))

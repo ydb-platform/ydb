@@ -171,8 +171,8 @@ class BackupStorage:
             return None
         return json.loads(self.read("table_checksum.json", prefix))
 
-    def write(self, name, content):
+    def write(self, name, content, prefix="table"):
         if self.kind == "fs":
-            (self.directory / "table" / name).write_bytes(content)
+            (self.directory / prefix / name).write_bytes(content)
         else:
-            self.s3.put_object(Bucket=self.bucket, Key=f"table/{name}", Body=content)
+            self.s3.put_object(Bucket=self.bucket, Key=f"{prefix}/{name}", Body=content)

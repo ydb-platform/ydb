@@ -4,11 +4,14 @@
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
 
+#include <algorithm>
+
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/topic_description.h>
@@ -18,6 +21,23 @@
 
 namespace NKikimr {
 namespace NSchemeShard {
+
+NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
+    const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig)
+{
+    NKikimrCompaction::TCompactionPolicy result;
+    if (basePartitionConfig.HasCompactionPolicy()) {
+        result = basePartitionConfig.GetCompactionPolicy();
+    } else if (basePartitionConfig.HasNamedCompactionPolicy() &&
+        AppData()->DomainsInfo->NamedCompactionPolicies.contains(basePartitionConfig.GetNamedCompactionPolicy()))
+    {
+        AppData()->DomainsInfo->NamedCompactionPolicies.at(
+            basePartitionConfig.GetNamedCompactionPolicy())->Serialize(result);
+    } else {
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(result);
+    }
+    return result;
+}
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateKesusPropose(
     TSchemeShard* ss,
@@ -153,11 +173,36 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
             *tableDesc.MutableReplicationConfig() = config;
             for (auto& index : *indexedTable.MutableIndexDescription()) {
-                // Match the index types with independent replication targets in
-                // replication/controller/target_discoverer.cpp.
-                if (index.GetType() == NKikimrSchemeOp::EIndexTypeGlobal
-                        || index.GetType() == NKikimrSchemeOp::EIndexTypeGlobalUnique) {
-                    *index.MutableIndexImplTableDescriptions(0)->MutableReplicationConfig() = config;
+                if (!NTableIndex::HasReplicatedImplTables(NTableIndex::GetIndexType(index))) {
+                    continue;
+                }
+
+                for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
+                    *implTable.MutableReplicationConfig() = config;
+                }
+            }
+        }
+
+        // The index data is imported in batches, so the gen==max segments of a token may be incomplete
+        // for a while. A final compaction would re-split them in a new order that may then intersect
+        // the segments imported later, breaking the max_id ordering the reader relies on. Keep the
+        // imported layout until the import is finished (the import finalize resets the flag).
+        bool hasCompactFulltextIndex = false;
+        for (const auto& index : indexedTable.GetIndexDescription()) {
+            hasCompactFulltextIndex = hasCompactFulltextIndex
+                || NTableIndex::IsCompactFulltextIndex(NTableIndex::GetIndexType(index));
+        }
+        if (hasCompactFulltextIndex) {
+            auto implPolicy = GetIndexImplTableCompactionPolicy(tableDesc.GetPartitionConfig());
+            implPolicy.SetKeepEraseMarkers(true);
+
+            for (auto& index : *indexedTable.MutableIndexDescription()) {
+                if (!NTableIndex::IsCompactFulltextIndex(NTableIndex::GetIndexType(index))) {
+                    continue;
+                }
+
+                for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
+                    implTable.MutablePartitionConfig()->MutableCompactionPolicy()->CopyFrom(implPolicy);
                 }
             }
         }
@@ -475,6 +520,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
             } else if (minActivePartitions == 0) {
                 minActivePartitions = 1;
             }
+            if (minActivePartitions > Max<ui32>()) {
+                // Internal fields are uint32, a larger value would silently truncate.
+                error = TStringBuilder() << "min_active_partitions must not exceed " << Max<ui32>();
+                return nullptr;
+            }
             cdcStream.SetTopicPartitions(minActivePartitions);
         }
 
@@ -488,7 +538,16 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
                 error = "maxActivePartitions must be >= 0";
                 return nullptr;
             } else if (maxActivePartitions == 0) {
-                maxActivePartitions = 50;
+                // Unset max keeps the historical ceiling of 50, but never
+                // below the requested min. The effective value is
+                // materialized on the wire so older schemeshards keep
+                // accepting the request during a rolling upgrade.
+                maxActivePartitions = std::max<i64>(cdcStream.GetTopicPartitions(), 50);
+            }
+            if (maxActivePartitions > Max<ui32>()) {
+                // Internal fields are uint32, a larger value would silently truncate.
+                error = TStringBuilder() << "max_active_partitions must not exceed " << Max<ui32>();
+                return nullptr;
             }
             cdcStream.SetMaxPartitionCount(maxActivePartitions);
         }

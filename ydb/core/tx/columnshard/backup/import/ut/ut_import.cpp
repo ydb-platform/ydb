@@ -221,6 +221,11 @@ NKikimrTxColumnShard::TRestoreTxBody MakeRestoreTxBody(const ui64 tableId, const
 }   // namespace
 
 Y_UNIT_TEST_SUITE(Restore) {
+    // The periodic buffer flush keeps rescheduling itself and exhausts the test runtime event limit.
+    void DisableWritingBuffer(TTestBasicRuntime & runtime) {
+        runtime.GetAppData().ColumnShardConfig.SetWritingBufferDurationMs(0);
+    }
+
     [[nodiscard]] TPlanStep ProposeTx(TTestBasicRuntime & runtime, TActorId & sender, NKikimrTxColumnShard::ETransactionKind txKind,
         const TString& txBody, const ui64 txId, std::optional<TMessageSeqNo> seqNo = std::nullopt) {
         auto event = std::make_unique<TEvColumnShard::TEvProposeTransaction>(txKind, sender, txId, txBody);
@@ -304,6 +309,7 @@ Y_UNIT_TEST_SUITE(Restore) {
         {
             TTestBasicRuntime runtime;
             TTester::Setup(runtime);
+            DisableWritingBuffer(runtime);
 
             auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
             auto planStep = PrepareTablet(runtime, tableId, schema, 2);
@@ -331,6 +337,7 @@ Y_UNIT_TEST_SUITE(Restore) {
         {
             TTestBasicRuntime runtime;
             TTester::Setup(runtime);
+            DisableWritingBuffer(runtime);
 
             auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
             Y_UNUSED(PrepareTablet(runtime, tableId, schema, 2));
@@ -401,6 +408,7 @@ Y_UNIT_TEST_SUITE(Restore) {
 
         TTestBasicRuntime runtime;
         TTester::Setup(runtime);
+        DisableWritingBuffer(runtime);
         auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
         Y_UNUSED(PrepareTablet(runtime, 1, MakeRestoreSchema(), 2));
         const auto sender = runtime.AllocateEdgeActor();
@@ -488,6 +496,7 @@ Y_UNIT_TEST_SUITE(Restore) {
 
         TTestBasicRuntime runtime;
         TTester::Setup(runtime);
+        DisableWritingBuffer(runtime);
         // The first write is accepted and exhausts the byte limit. Subsequent writes
         // are rejected until it finishes, regardless of their own payload size.
         runtime.GetAppData().ColumnShardConfig.SetWritingInFlightRequestBytesLimit(1);

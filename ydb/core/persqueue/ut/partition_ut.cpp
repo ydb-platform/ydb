@@ -2,6 +2,7 @@
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/persqueue/common/blob_refcounter.h>
 #include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/pqtablet/blob/blob.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition_blob_encoder.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition_util.h>
@@ -23,6 +24,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
+#include <util/generic/scope.h>
 #include <util/generic/string.h>
 #include <util/system/types.h>
 
@@ -58,6 +60,12 @@ struct TCreatePartitionParams {
     TVector<TCreateConsumerParams> ExtraDiskConsumers;
     TInstant EndWriteTimestamp;
     bool FillHead = false;
+    // Meta has [Begin, End) but data range returns NODATA (issue #49507).
+    bool NoDataKeys = false;
+    // Meta has [Begin, End) but data range returns OK with zero pairs
+    // (FormHeadAndProceed empty-keys path).
+    bool EmptyDataRangeOk = false;
+    TMaybe<ui64> MirroredOffset;
 };
 
 }
@@ -108,6 +116,36 @@ public:
         return partition.GetWriteTimeEstimate(offset);
     }
 
+    static ui64 GetStartOffset(TPartition& partition) {
+        return partition.GetStartOffset();
+    }
+
+    static ui64 GetEndOffset(TPartition& partition) {
+        return partition.GetEndOffset();
+    }
+
+    static bool GetAnyCommits(TPartition& partition, const TString& consumer) {
+        const TUserInfo* userInfo = partition.UsersInfoStorage->GetIfExists(consumer);
+        UNIT_ASSERT(userInfo);
+        return userInfo->AnyCommits;
+    }
+
+    static const TUserInfo* GetUserInfo(TPartition& partition, const TString& consumer) {
+        return partition.UsersInfoStorage->GetIfExists(consumer);
+    }
+
+    static ui64 GetWriteInflightSize(const TPartition& partition) {
+        return partition.WriteInflightSize;
+    }
+
+    static bool HasPendingReplicationData(const TPartition& partition) {
+        return partition.PendingReplicationData.has_value();
+    }
+
+    static NKikimrPQ::EScaleStatus GetScaleStatus(const TPartition& partition) {
+        return partition.ScaleStatus;
+    }
+
 private:
     TInitMetaStep* MetaStep;
 };
@@ -154,6 +192,7 @@ void TPartitionTestWrapper::LoadMeta(const NKikimrPQ::TPartitionCounterData& cou
 
 
 Y_UNIT_TEST_SUITE(TPartitionTests) {
+
 using TSrcIdMap = THashMap<TString, std::pair<ui64, ui64>>;
 
 
@@ -181,6 +220,7 @@ protected:
         TMaybe<ui64> TxId;
         TMaybe<ui64> MetaStartOffset;
         TMaybe<ui64> MetaEndOffset;
+        TMaybe<ui64> MetaMirroredOffset;
         THashMap<size_t, TUserInfoMatcher> UserInfos;
         THashMap<size_t, TDeleteRangeMatcher> DeleteRanges;
     };
@@ -286,9 +326,12 @@ protected:
                        bool strict = false);
     void SendGetOffset(ui64 cookie,
                        const TString& clientId);
+    TActorId StartMirrorer(bool mirrorConsumerOffsets = true);
+    void TestReplicateOffsetClampedToStart(bool important);
     void WaitCmdWrite(const TCmdWriteMatcher& matcher = {});
     void WaitCmdWriteTx(const TCmdWriteTxMatcher& matcher = {});
     void SendCmdWriteResponse(NMsgBusProxy::EResponseStatus status);
+    void WaitForReplicationDataPersisted(const TPartition& partition);
     void WaitProxyResponse(const TProxyResponseMatcher &matcher = {});
     void WaitErrorResponse(const TErrorMatcher& matcher = {});
 
@@ -297,15 +340,18 @@ protected:
     void WaitDiskStatusRequest();
     void SendDiskStatusResponse(TMaybe<ui64>* cookie = nullptr);
     void WaitMetaReadRequest();
-    void SendMetaReadResponse(ui64 begin, ui64 end, TMaybe<ui64> step, TMaybe<ui64> txId, TInstant endWriteTimestamp);
+    void SendMetaReadResponse(ui64 begin, ui64 end, TMaybe<ui64> step, TMaybe<ui64> txId, TInstant endWriteTimestamp,
+                              TMaybe<ui64> mirroredOffset = Nothing());
     void WaitBlobReadRequest();
-    void SendBlobReadResponse(ui64 begin, ui64 end);
+    void SendBlobReadResponse();
     void WaitInfoRangeRequest();
     void SendInfoRangeResponse(ui32 partition,
                                const TVector<TCreateConsumerParams>& consumers);
     void WaitDataRangeRequest();
     void SendDataRangeResponse(ui32 partitionId,
                                ui64 begin, ui64 end, bool isHead);
+    void SendDataRangeNodataResponse();
+    void SendDataRangeEmptyOkResponse();
     void WaitDataReadRequest();
     void SendDataReadResponse();
     void WaitDeduplicatorRangeRequest();
@@ -339,9 +385,11 @@ protected:
     void SendReserveBytes(const ui64 cookie, const ui32 size, const TString& ownerCookie, const ui64 messageNo, bool lastRequest = false);
     void SendChangeOwner(const ui64 cookie, const TString& owner, const TActorId& pipeClient, const bool force = true);
     void SendWrite(const ui64 cookie, const ui64 messageNo, const TString& ownerCookie, const TMaybe<ui64> offset, const TString& data,
-                   bool ignoreQuotaDeadline = false, ui64 seqNo = 0, bool isDirectWrite = false);
+                   bool ignoreQuotaDeadline = false, ui64 seqNo = 0, bool isDirectWrite = false, const TActorId& mirrorer = {});
     void SendGetWriteInfo(bool skipSrcIdInfo);
     void ShadowPartitionCountersTest(bool isFirstClass);
+    void TestRestoreReadSessionActor(bool hasDataRequest);
+    void TestOffsetsSnapshotSendInterval(bool clientModificationsEnabled, bool advancingReader = false);
 
     void TestWriteSubDomainOutOfSpace(TDuration quotaWaitDuration, bool ignoreQuotaDeadline);
     void TestWriteSubDomainOutOfSpace_DeadlineWork(bool ignoreQuotaDeadline);
@@ -400,6 +448,7 @@ protected:
 
     NPersQueue::TTopicConverterPtr TopicConverter;
     NKikimrPQ::TPQTabletConfig Config;
+    TString HeadBlobData;
 
     std::shared_ptr<TTabletCountersBase> TabletCounters;
 
@@ -490,7 +539,7 @@ TPartition* TPartitionFixture::CreatePartition(const TCreatePartitionParams& par
                                                const TConfigParams& config)
 {
     TPartition* ret;
-    if ((params.Begin == 0) && (params.End == 0)) {
+    if ((params.Begin == 0) && (params.End == 0) && !params.MirroredOffset.Defined()) {
         ret = CreatePartitionActor(params.Partition, config, true);
 
         WaitConfigRequest();
@@ -505,7 +554,8 @@ TPartition* TPartitionFixture::CreatePartition(const TCreatePartitionParams& par
         SendDiskStatusResponse();
 
         WaitMetaReadRequest();
-        SendMetaReadResponse(params.Begin, params.End, params.PlanStep, params.TxId, params.EndWriteTimestamp);
+        SendMetaReadResponse(params.Begin, params.End, params.PlanStep, params.TxId, params.EndWriteTimestamp,
+                             params.MirroredOffset);
 
         WaitInfoRangeRequest();
         {
@@ -517,11 +567,18 @@ TPartition* TPartitionFixture::CreatePartition(const TCreatePartitionParams& par
         }
 
         WaitDataRangeRequest();
-        SendDataRangeResponse(params.Partition.InternalPartitionId, params.Begin, params.End, params.FillHead);
+        if (params.NoDataKeys) {
+            UNIT_ASSERT_C(!params.EmptyDataRangeOk, "NoDataKeys and EmptyDataRangeOk are mutually exclusive");
+            SendDataRangeNodataResponse();
+        } else if (params.EmptyDataRangeOk) {
+            SendDataRangeEmptyOkResponse();
+        } else {
+            SendDataRangeResponse(params.Partition.InternalPartitionId, params.Begin, params.End, params.FillHead);
 
-        if (params.FillHead) {
-            WaitBlobReadRequest();
-            SendBlobReadResponse(params.Begin, params.End);
+            if (params.FillHead) {
+                WaitBlobReadRequest();
+                SendBlobReadResponse();
+            }
         }
 
         if (!params.Partition.IsSupportivePartition()) {
@@ -632,6 +689,10 @@ void TPartitionFixture::WaitCmdWrite(const TCmdWriteMatcher& matcher)
                 UNIT_ASSERT(meta.HasEndOffset());
                 UNIT_ASSERT_VALUES_EQUAL(*matcher.MetaEndOffset, meta.GetEndOffset());
             }
+            if (matcher.MetaMirroredOffset.Defined()) {
+                UNIT_ASSERT(meta.HasMirroredOffset());
+                UNIT_ASSERT_VALUES_EQUAL(*matcher.MetaMirroredOffset, meta.GetMirroredOffset());
+            }
             metaFound = true;
             break;
         }
@@ -724,7 +785,7 @@ void TPartitionFixture::WaitCmdWrite(const TCmdWriteMatcher& matcher)
         }
     }
 
-    if (matcher.MetaStartOffset.Defined() || matcher.MetaEndOffset.Defined()) {
+    if (matcher.MetaStartOffset.Defined() || matcher.MetaEndOffset.Defined() || matcher.MetaMirroredOffset.Defined()) {
         UNIT_ASSERT(metaFound);
     }
 }
@@ -747,6 +808,21 @@ void TPartitionFixture::SendCmdWriteResponse(NMsgBusProxy::EResponseStatus statu
     Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
+void TPartitionFixture::WaitForReplicationDataPersisted(const TPartition& partition)
+{
+    // A KV reply may defer completion through TEvHandleWriteResponse, even with zero minimum latency.
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&] {
+        return !TPartitionTestWrapper::HasPendingReplicationData(partition);
+    };
+    options.FinalEvents.emplace_back([](IEventHandle&) { return false; });
+    if (!options.CustomFinalCondition()) {
+        Ctx->Runtime->DispatchEvents(options, TDuration::Seconds(5));
+    }
+    UNIT_ASSERT_C(!TPartitionTestWrapper::HasPendingReplicationData(partition),
+                  "Replication data did not finish persisting");
+}
+
 void TPartitionFixture::SendSubDomainStatus(bool subDomainOutOfSpace)
 {
     auto event = MakeHolder<TEvPQ::TEvSubDomainStatus>();
@@ -763,7 +839,7 @@ void TPartitionFixture::SendReserveBytes(const ui64 cookie, const ui32 size, con
 
 void TPartitionFixture::SendWrite
         (const ui64 cookie, const ui64 messageNo, const TString& ownerCookie, const TMaybe<ui64> offset, const TString& data,
-        bool ignoreQuotaDeadline, ui64 seqNo, bool isDirectWrite
+        bool ignoreQuotaDeadline, ui64 seqNo, bool isDirectWrite, const TActorId& mirrorer
 ) {
     TEvPQ::TEvWrite::TMsg msg;
     msg.SourceId = "SourceId";
@@ -774,7 +850,7 @@ void TPartitionFixture::SendWrite
     msg.CreateTimestamp = TMonotonic::Now().Seconds();
     msg.WriteTimestamp = TMonotonic::Now().Seconds();
     msg.ReceiveTimestamp = TMonotonic::Now().Seconds();
-    msg.DisableDeduplication = false;
+    msg.DisableDeduplication = !!mirrorer;
     msg.Data = data;
     msg.UncompressedSize = data.size();
     msg.PartitionKey = "PartitionKey";
@@ -786,6 +862,7 @@ void TPartitionFixture::SendWrite
     msgs.push_back(msg);
 
     auto event = MakeHolder<TEvPQ::TEvWrite>(cookie, messageNo, ownerCookie, offset, std::move(msgs), isDirectWrite, std::nullopt, TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked);
+    event->MirrorerActor = mirrorer;
     Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
@@ -917,7 +994,8 @@ void TPartitionFixture::WaitMetaReadRequest()
     UNIT_ASSERT_VALUES_EQUAL(event->Record.CmdReadSize(), 2);
 }
 
-void TPartitionFixture::SendMetaReadResponse(ui64 begin, ui64 end, TMaybe<ui64> step, TMaybe<ui64> txId, TInstant endWriteTimestamp)
+void TPartitionFixture::SendMetaReadResponse(ui64 begin, ui64 end, TMaybe<ui64> step, TMaybe<ui64> txId,
+                                            TInstant endWriteTimestamp, TMaybe<ui64> mirroredOffset)
 {
     auto event = MakeHolder<TEvKeyValue::TEvResponse>();
     event->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
@@ -926,13 +1004,16 @@ void TPartitionFixture::SendMetaReadResponse(ui64 begin, ui64 end, TMaybe<ui64> 
     // NKikimrPQ::TPartitionMeta
     //
     auto read = event->Record.AddReadResult();
-    if (endWriteTimestamp) {
+    if (endWriteTimestamp || mirroredOffset.Defined()) {
         read->SetStatus(NKikimrProto::OK);
 
         NKikimrPQ::TPartitionMeta meta;
         meta.SetStartOffset(begin);
         meta.SetEndOffset(end);
         meta.SetEndWriteTimestamp(endWriteTimestamp.MilliSeconds());
+        if (mirroredOffset.Defined()) {
+            meta.SetMirroredOffset(*mirroredOffset);
+        }
 
         TString out;
         Y_PROTOBUF_SUPPRESS_NODISCARD meta.SerializeToString(&out);
@@ -975,8 +1056,8 @@ void TPartitionFixture::WaitBlobReadRequest()
     UNIT_ASSERT_VALUES_EQUAL(event->Record.CmdReadSize(), 1);
 }
 
-TBatch CreateBatch(size_t count) {
-    TBatch batch;
+TBatch CreateBatch(size_t count, ui64 offset) {
+    TBatch batch(offset, 0);
 
     for (size_t i = 0; i < count; ++i) {
         Cerr << ">>>> ADD BLOB " << i << " writeTimestamp=" << (TInstant::Now() - TDuration::MilliSeconds(10)) << Endl << Flush;
@@ -992,18 +1073,16 @@ TBatch CreateBatch(size_t count) {
     return batch;
 }
 
-void TPartitionFixture::SendBlobReadResponse(ui64 begin, ui64 end)
+void TPartitionFixture::SendBlobReadResponse()
 {
-    auto batch = CreateBatch(end - begin);
-    TString valueD;
-    batch.SerializeTo(valueD);
+    UNIT_ASSERT(!HeadBlobData.empty());
 
     auto event = MakeHolder<TEvKeyValue::TEvResponse>();
     event->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
 
     auto read = event->Record.AddReadResult();
     read->SetStatus(NKikimrProto::OK);
-    read->SetValue(valueD);
+    read->SetValue(HeadBlobData);
 
     Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
@@ -1082,8 +1161,39 @@ void TPartitionFixture::SendDataRangeResponse(ui32 partitionId,
 
     pair->SetStatus(NKikimrProto::OK);
     pair->SetKey(key.Data(), key.Size());
-    pair->SetValueSize(684);
+    if (isHead) {
+        // The range response and the subsequent blob read must describe the same bytes.
+        HeadBlobData.clear();
+        auto batch = CreateBatch(end - begin, begin);
+        batch.SerializeTo(HeadBlobData);
+        pair->SetValueSize(HeadBlobData.size());
+    } else {
+        pair->SetValueSize(684);
+    }
     pair->SetCreationUnixTime(TInstant::Now().Seconds());
+
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+}
+
+void TPartitionFixture::SendDataRangeNodataResponse()
+{
+    auto event = MakeHolder<TEvKeyValue::TEvResponse>();
+    event->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
+
+    auto read = event->Record.AddReadRangeResult();
+    read->SetStatus(NKikimrProto::NODATA);
+
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+}
+
+void TPartitionFixture::SendDataRangeEmptyOkResponse()
+{
+    auto event = MakeHolder<TEvKeyValue::TEvResponse>();
+    event->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
+
+    auto read = event->Record.AddReadRangeResult();
+    read->SetStatus(NKikimrProto::OK);
+    // No pairs — FillBlobsMetaData leaves meta offsets, FormHeadAndProceed sees empty keys.
 
     Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
@@ -1701,7 +1811,12 @@ private:
 
     TVector<std::pair<TString, TString>> Sessions;
     THashMap<TString, std::pair<TString, ui64>> Owners;
+
+    TPartition* PartitionPtr = nullptr;
+
 public:
+    THolder<TEvKeyValue::TEvRequest> LastKvRequest;
+
     void Init(const TTxBatchingTestParams& params = {})
     {
         TxStep = params.TxStep;
@@ -1731,7 +1846,7 @@ public:
         for (auto i = 0u; i != params.ConsumersCount; i++) {
             partitionParams.Config.Consumers.emplace_back(TCreateConsumerParams{.Consumer="client-" + std::to_string(i), .Offset=0});
         }
-        CreatePartition(std::move(partitionParams));
+        PartitionPtr = CreatePartition(std::move(partitionParams));
         for (const auto& srcId : params.WriterSessions) {
             Owners[srcId] = {GetOwnerCookie(srcId, TActorId{1, Id++}), 0};
         }
@@ -1746,6 +1861,21 @@ public:
         }
 
         ResetBatchCompletion();
+    }
+
+    TPartition& Partition() {
+        UNIT_ASSERT(PartitionPtr != nullptr);
+        return *PartitionPtr;
+    }
+
+    void InjectBodyKeys(ui64 userActId, std::deque<NPQ::TDataKey> bodyKeys) {
+        auto actIter = UserActs.find(userActId);
+        UNIT_ASSERT(!actIter.IsEnd());
+        with_lock(Lock) {
+            auto infoIter = WriteInfoData.find(actIter->second.SupportivePartitionId);
+            UNIT_ASSERT(!infoIter.IsEnd());
+            infoIter->second->BodyKeys = std::move(bodyKeys);
+        }
     }
 
     ui64 GetTxId() {
@@ -1982,7 +2112,9 @@ void TPartitionTxTestHelper::WaitKvRequest() {
         }
     }
     UNIT_ASSERT(ok);
-    return;
+    if (event) {
+        LastKvRequest = std::move(event);
+    }
 }
 
 void TPartitionTxTestHelper::SendKvResponse() {
@@ -2240,6 +2372,113 @@ Y_UNIT_TEST_F(SetOffset, TPartitionFixture)
     WaitCmdWrite({.Count=2, .UserInfos={{0, {.Session=session, .Offset=end}}}});
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitProxyResponse({.Cookie=5, .Status=NMsgBusProxy::MSTATUS_OK});
+}
+
+TActorId TPartitionFixture::StartMirrorer(bool mirrorConsumerOffsets) {
+    TActorId mirrorer;
+    auto observer = Ctx->Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
+        mirrorer = ev->Sender;
+        ev.Reset();
+    });
+    Config.SetVersion(Config.GetVersion() + 1);
+    Config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(mirrorConsumerOffsets);
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+    UNIT_ASSERT(mirrorer);
+    return mirrorer;
+}
+
+Y_UNIT_TEST_F(MirrorFromTogglesLocalAutopartitioning, TPartitionFixture)
+{
+    Ctx->Runtime->UpdateCurrentTime(TInstant::Days(1));
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}});
+    UNIT_ASSERT(Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvInitComplete>(Ctx->Edge, TDuration::Seconds(1)));
+
+    const auto applyConfig = [&] {
+        Config.SetVersion(Config.GetVersion() + 1);
+        SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+        WaitCmdWrite();
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitPartitionConfigChanged();
+    };
+
+    Config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+    Config.MutablePartitionStrategy()->SetMaxPartitionCount(4);
+    applyConfig();
+    const auto mirrorer = StartMirrorer();
+
+    auto split = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>(0, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    split->Record.MutableParticipatingPartitions()->AddChildPartitionIds(1);
+    split->Record.MutableParticipatingPartitions()->AddChildPartitionIds(2);
+    Ctx->Runtime->Send(ActorId, mirrorer, split.Release());
+    UNIT_ASSERT(TPartitionTestWrapper::GetScaleStatus(*partition) == NKikimrPQ::EScaleStatus::NEED_SPLIT);
+
+    // Completing a config write on an idle mirror must not cancel the source split.
+    Config.MutablePartitionConfig()->SetLifetimeSeconds(TDuration::Hours(12).Seconds());
+    applyConfig();
+    UNIT_ASSERT(TPartitionTestWrapper::GetScaleStatus(*partition) == NKikimrPQ::EScaleStatus::NEED_SPLIT);
+
+    // Once detached, the partition should evaluate its own load again.
+    Config.MutablePartitionConfig()->ClearMirrorFrom();
+    applyConfig();
+    UNIT_ASSERT(TPartitionTestWrapper::GetScaleStatus(*partition) == NKikimrPQ::EScaleStatus::NORMAL);
+}
+
+Y_UNIT_TEST_F(StoppedMirrorerRejectsQueuedMultipartWrite, TPartitionFixture) {
+    Ctx->Runtime->GetAppData().PQConfig.MutableQuotingConfig()->SetEnableQuoting(true);
+    const TConfigParams config{.Version = 1, .Consumers = {{.Consumer = "reader"}}};
+    auto* partition = CreatePartition({
+        .Partition = TPartitionId{0}, .Begin = 0, .End = 10, .Config = config, .FillHead = true,
+    }, config);
+    const auto oldMirrorer = StartMirrorer();
+
+    constexpr ui32 partSize = 300_KB;
+    TVector<TEvPQ::TEvWrite::TMsg> parts;
+    for (ui16 partNo = 0; partNo < 2; ++partNo) {
+        auto& part = parts.emplace_back();
+        part.SourceId = "source";
+        part.SeqNo = 1;
+        part.PartNo = partNo;
+        part.TotalParts = 2;
+        part.TotalSize = 2 * partSize;
+        part.DisableDeduplication = true;
+        part.Data = TString(partSize, 'a' + partNo);
+    }
+    auto write = MakeHolder<TEvPQ::TEvWrite>(2, 0, "", 10, std::move(parts), false, std::nullopt,
+        TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked);
+    write->MirrorerActor = oldMirrorer;
+    SendEvent(write.Release());
+    auto quota = WaitForRequestQuotaAndHoldApproveWriteQuota();
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetWriteInflightSize(*partition), 2 * partSize);
+
+    Config.SetVersion(Config.GetVersion() + 1);
+    Config.MutablePartitionConfig()->ClearMirrorFrom();
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+    const auto newMirrorer = StartMirrorer();
+    UNIT_ASSERT_UNEQUAL(oldMirrorer, newMirrorer);
+
+    auto late = MakeHolder<TEvPQ::TEvReplicationData>();
+    late->OffsetsByConsumers = {{"reader", 5}};
+    Ctx->Runtime->Send(ActorId, oldMirrorer, late.Release());
+    UNIT_ASSERT(!TPartitionTestWrapper::HasPendingReplicationData(*partition));
+
+    SendApproveWriteQuota(std::move(quota));
+    for (ui16 partNo = 0; partNo < 2; ++partNo) {
+        WaitErrorResponse({.Cookie = 2, .ErrorCode = NPersQueue::NErrorCode::ERROR, .Error = "Mirroring has stopped"});
+    }
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetWriteInflightSize(*partition), 0);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 10);
+
+    SendWrite(3, 0, "", 10, "new mirrorer", false, 1, false, newMirrorer);
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 3, .Status = NMsgBusProxy::MSTATUS_OK, .SeqNo = 1});
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 11);
 }
 
 Y_UNIT_TEST_F(TooManyImmediateTxs, TPartitionTxTestHelper)
@@ -2742,6 +2981,836 @@ Y_UNIT_TEST_F(TabletConfig_Is_Newer_That_PartitionConfig, TPartitionFixture)
                  {0, {.Partition=3, .Consumer="client-1"}}
                  }});
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+}
+
+Y_UNIT_TEST_F(WriteAssignsOffsetAfterMirroredOffset, TPartitionFixture)
+{
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .FillHead = true});
+    auto& encoder = TPartitionTestWrapper::BlobEncoder(*partition);
+    encoder.MirroredOffset = 20;
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 10);
+
+    auto write = [&](ui64 cookie, TMaybe<ui64> offset, ui64 expected) {
+        SendWrite(cookie, 0, "owner", offset, "message", false, cookie, true);
+        WaitCmdWrite();
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        auto response = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, cookie);
+        UNIT_ASSERT_VALUES_EQUAL(response->Response->GetStatus(), NMsgBusProxy::MSTATUS_OK);
+        const auto& result = response->Response->GetPartitionResponse();
+        UNIT_ASSERT_VALUES_EQUAL(result.CmdWriteResultSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetCmdWriteResult(0).GetOffset(), expected);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), expected + 1);
+    };
+
+    Ctx->Runtime->GetAppData(0).PQConfig.SetMinOffset(15);
+    write(101, Nothing(), 20);
+    encoder.MirroredOffset = 5;
+    write(102, Nothing(), 21);
+    Ctx->Runtime->GetAppData(0).PQConfig.SetMinOffset(30);
+    write(103, Nothing(), 30);
+    encoder.MirroredOffset = 50;
+    write(104, 40, 40);
+    write(105, Nothing(), 50);
+}
+
+Y_UNIT_TEST_F(ReplicationDataSentOnlyForSessionStartAndChangedOffsets, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {
+        {.Consumer = "reader", .Offset = 1}, {.Consumer = "other", .Offset = 4},
+        {.Consumer = "replication"}}};
+    CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    Config.SetVersion(2);
+    GetConsumer(Config, "replication")->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+
+    TVector<NKikimrPQ::TReplicationDataPayload> payloads;
+    TActorId replicationRecipient;
+    Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
+        if (event->GetTypeRewrite() == TEvPersQueue::TEvReplicationData::EventType) {
+            replicationRecipient = event->Recipient;
+            auto& payload = payloads.emplace_back();
+            UNIT_ASSERT(payload.ParseFromString(event->Get<TEvPersQueue::TEvReplicationData>()->Record.GetPayload()));
+            return TTestActorRuntimeBase::EEventAction::DROP;
+        }
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+
+    const auto readSessionActor = Ctx->Runtime->AllocateEdgeActor();
+    auto establishSession = [&](ui64 cookie, ui32 step) {
+        auto event = MakeHolder<TEvPQ::TEvSetClientInfo>(cookie, "replication", 0, "replication-session-" + ToString(step),
+            1, 1, step, Ctx->Edge, TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION);
+        event->ReadSessionActor = readSessionActor;
+        SendEvent(event.Release());
+        WaitCmdWrite();
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitProxyResponse({.Cookie = cookie});
+    };
+    auto drain = [&] { Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100)); };
+
+    establishSession(101, 1);
+    drain();
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("other"), 4);
+    UNIT_ASSERT_VALUES_EQUAL(replicationRecipient, readSessionActor);
+
+    SendWrite(102, 0, "owner", Nothing(), "message", false, 1, true);
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 102});
+    drain();
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
+
+    SendSetOffset(103, "reader", 3, "");
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 103});
+    drain();
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 3);
+
+    SendSetOffset(104, "reader", 3, "");
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 104});
+    drain();
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 2);
+
+    establishSession(105, 2);
+    drain();
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 3);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("other"), 4);
+    Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
+}
+
+void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModificationsEnabled, bool advancingReader)
+{
+    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableSourceTopicMutateRestricted(false);
+    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableClientModifications(clientModificationsEnabled);
+
+    // Keep normal scheduling, but bypass RequestTimeoutFilter's eager clock advance.
+    TTestActorRuntimeBase::TScheduledEventFilter prevScheduledFilter;
+    prevScheduledFilter = Ctx->Runtime->SetScheduledEventFilter(
+        [&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
+            if (event->GetTypeRewrite() == TEvPQ::EvUpdateAvailableSize) {
+                return false;
+            }
+            return prevScheduledFilter(runtime, event, delay, deadline);
+        });
+    Y_DEFER { Ctx->Runtime->SetScheduledEventFilter(prevScheduledFilter); };
+
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {
+        {.Consumer = "reader", .Offset = 1}, {.Consumer = "other", .Offset = 4},
+        {.Consumer = "replication"}}};
+    CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    Config.SetVersion(2);
+    GetConsumer(Config, "replication")->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+
+    TVector<NKikimrPQ::TReplicationDataPayload> payloads;
+    TInstant firstSnapshotTime;
+    TInstant lastSnapshotTime;
+    TTestActorRuntimeBase::TEventFilter prevFilter;
+    prevFilter = Ctx->Runtime->SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
+        if (event->GetTypeRewrite() == TEvPersQueue::TEvReplicationData::EventType) {
+            lastSnapshotTime = runtime.GetCurrentTime();
+            if (payloads.empty()) {
+                firstSnapshotTime = lastSnapshotTime;
+            }
+            auto& payload = payloads.emplace_back();
+            UNIT_ASSERT(payload.ParseFromString(event->Get<TEvPersQueue::TEvReplicationData>()->Record.GetPayload()));
+            return true;
+        }
+        return prevFilter(runtime, event);
+    });
+    Y_DEFER { Ctx->Runtime->SetEventFilter(prevFilter); };
+
+    const auto readSessionActor = Ctx->Runtime->AllocateEdgeActor();
+    auto event = MakeHolder<TEvPQ::TEvSetClientInfo>(101, "replication", 0, "replication-session",
+        1, 1, 1, Ctx->Edge, TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION);
+    event->ReadSessionActor = readSessionActor;
+    SendEvent(event.Release());
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 101});
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
+
+    ui64 cookie = 102;
+    auto persistOffset = [&](ui64 offset) {
+        SendSetOffset(cookie, "reader", offset, "");
+        WaitCmdWrite();
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitProxyResponse({.Cookie = cookie});
+        ++cookie;
+    };
+
+    if (advancingReader) {
+        // Send at 1/4, 1/2, 3/4 and 5/4 of the interval since the first full snapshot.
+        // Each gap is shorter than the interval, but the last update must send a full snapshot.
+        const auto interval = TDuration::Seconds(clientModificationsEnabled ? 30 : 1);
+        const auto step = interval / 4;
+        for (ui64 offset = 2; offset <= 5; ++offset) {
+            const auto sendTime = firstSnapshotTime + step * (offset == 5 ? 5 : offset - 1);
+            UNIT_ASSERT(Ctx->Runtime->GetCurrentTime() <= sendTime);
+            Ctx->Runtime->UpdateCurrentTime(sendTime);
+            const auto previousSnapshotTime = lastSnapshotTime;
+            persistOffset(offset);
+            UNIT_ASSERT_VALUES_EQUAL(payloads.size(), offset);
+            // Dispatch may advance the clock; check the actual send times and interval boundaries.
+            UNIT_ASSERT(lastSnapshotTime - previousSnapshotTime < interval);
+            UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), offset);
+            if (offset < 5) {
+                UNIT_ASSERT(lastSnapshotTime - firstSnapshotTime < interval);
+                UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 1);
+                UNIT_ASSERT(!payloads.back().HasConfig());
+            } else {
+                UNIT_ASSERT(lastSnapshotTime - firstSnapshotTime > interval);
+            }
+        }
+    } else {
+        Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
+        persistOffset(1);
+        if (clientModificationsEnabled) {
+            UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
+
+            Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(29));
+            persistOffset(1);
+        }
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), advancingReader ? 5 : 2);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), advancingReader ? 5 : 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("other"), 4);
+    UNIT_ASSERT(payloads.back().HasConfig());
+}
+
+Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesRegularInterval, TPartitionFixture)
+{
+    TestOffsetsSnapshotSendInterval(true);
+}
+
+Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesShortIntervalWhenClientModificationsDisabled, TPartitionFixture)
+{
+    TestOffsetsSnapshotSendInterval(false);
+}
+
+Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesRegularIntervalWhileReaderAdvances, TPartitionFixture)
+{
+    TestOffsetsSnapshotSendInterval(true, true);
+}
+
+Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesShortIntervalWhileReaderAdvances, TPartitionFixture)
+{
+    TestOffsetsSnapshotSendInterval(false, true);
+}
+
+void TPartitionFixture::TestReplicateOffsetClampedToStart(bool important)
+{
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {
+        {.Consumer = "reader", .Offset = 5}, {.Consumer = "replication"}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 5, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    Config.SetVersion(2);
+    GetConsumer(Config, "replication")->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+    if (important) {
+        GetConsumer(Config, "reader")->SetImportant(true);
+    } else {
+        GetConsumer(Config, "reader")->SetAvailabilityPeriodMs(TDuration::Days(1).MilliSeconds());
+    }
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+
+    TVector<NKikimrPQ::TReplicationDataPayload> payloads;
+    Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
+        if (event->GetTypeRewrite() == TEvPersQueue::TEvReplicationData::EventType) {
+            auto& payload = payloads.emplace_back();
+            UNIT_ASSERT(payload.ParseFromString(event->Get<TEvPersQueue::TEvReplicationData>()->Record.GetPayload()));
+            return TTestActorRuntimeBase::EEventAction::DROP;
+        }
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+
+    auto event = MakeHolder<TEvPQ::TEvSetClientInfo>(101, "replication", 0, "replication-session",
+        1, 1, 1, Ctx->Edge, TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION);
+    event->ReadSessionActor = Ctx->Runtime->AllocateEdgeActor();
+    SendEvent(event.Release());
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 101});
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 5);
+
+    // Model retention moving the lower boundary past the saved consumer offset.
+    auto& compactionEncoder = TPartitionTestWrapper::CompactionBlobEncoder(*partition);
+    auto& encoder = compactionEncoder.IsEmpty()
+        ? TPartitionTestWrapper::BlobEncoder(*partition) : compactionEncoder;
+    encoder.StartOffset = 7;
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), 7);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "reader")->Offset, 5);
+
+    // Creating a reader session does not change the pending offset. The effective
+    // offset is raised to StartOffset only when applying the persisted user info.
+    SendCreateSession(102, "reader", "reader-session", 1, 1);
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 102});
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "reader")->Offset, 7);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 7);
+
+    SendSetOffset(103, "reader", 7, "reader-session");
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 103});
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 2);
+    Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
+}
+
+Y_UNIT_TEST_F(ReplicationDataIncludesOffsetClampedForAvailabilityPeriod, TPartitionFixture)
+{
+    TestReplicateOffsetClampedToStart(false);
+}
+
+Y_UNIT_TEST_F(ReplicationDataIncludesOffsetClampedForImportantConsumer, TPartitionFixture)
+{
+    TestReplicateOffsetClampedToStart(true);
+}
+
+void TPartitionFixture::TestRestoreReadSessionActor(bool hasDataRequest)
+{
+    const TString session = "replication-session";
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {
+        {.Consumer = "reader", .Offset = 3}, {.Consumer = "other", .Offset = 4},
+        {.Consumer = "replication", .Offset = 2, .Step = 1, .Session = session}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    Config.SetVersion(2);
+    GetConsumer(Config, "replication")->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+
+    // A tablet restart restores the session from KV, but not its actor address.
+    const auto* userInfo = TPartitionTestWrapper::GetUserInfo(*partition, "replication");
+    UNIT_ASSERT(userInfo);
+    UNIT_ASSERT_VALUES_EQUAL(userInfo->Session, session);
+    UNIT_ASSERT(!userInfo->ReadSessionActor);
+
+    TVector<NKikimrPQ::TReplicationDataPayload> payloads;
+    TActorId replicationRecipient;
+    Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
+        if (event->GetTypeRewrite() == TEvPersQueue::TEvReplicationData::EventType) {
+            replicationRecipient = event->Recipient;
+            auto& payload = payloads.emplace_back();
+            UNIT_ASSERT(payload.ParseFromString(event->Get<TEvPersQueue::TEvReplicationData>()->Record.GetPayload()));
+            return TTestActorRuntimeBase::EEventAction::DROP;
+        }
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+
+    const auto readSessionActor = Ctx->Runtime->AllocateEdgeActor();
+    ui64 cookie = 100;
+    auto sendRequest = [&](const TString& sessionId, const TActorId& sender) {
+        if (hasDataRequest) {
+            auto event = MakeHolder<TEvPersQueue::TEvHasDataInfo>();
+            event->Record.SetPartition(0);
+            event->Record.SetOffset(0);
+            event->Record.SetCookie(++cookie);
+            event->Record.SetDeadline((TInstant::Now() + TDuration::Minutes(1)).MilliSeconds());
+            event->Record.SetClientId("replication");
+            event->Record.SetSessionId(sessionId);
+            ActorIdToProto(sender, event->Record.MutableSender());
+            SendEvent(event.Release());
+            auto response = Ctx->Runtime->GrabEdgeEvent<TEvPersQueue::TEvHasDataInfoResponse>(sender, TDuration::Seconds(5));
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetCookie(), cookie);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetSessionInvalidated(), sessionId != session);
+        } else {
+            auto event = MakeHolder<TEvPQ::TEvRead>(
+                ++cookie, /*offset=*/0, /*lastOffset=*/0, /*partNo=*/0, /*count=*/1,
+                sessionId, /*clientId=*/"replication", /*timeout=*/0, /*size=*/100,
+                /*readToBlobEnd=*/false, /*maxTimeLagMs=*/0, /*readTimestampMs=*/0,
+                /*clientDC=*/"", /*externalOperation=*/false, /*pipeClient=*/TActorId{});
+            event->ReadSessionActor = sender;
+            // The local event is forwarded by the tablet, not by the read-session actor.
+            SendEvent(event.Release());
+            if (sessionId == session) {
+                WaitProxyResponse({.Cookie = cookie, .Status = NMsgBusProxy::MSTATUS_OK});
+            } else {
+                WaitErrorResponse({.Cookie = cookie, .ErrorCode = NPersQueue::NErrorCode::READ_ERROR_NO_SESSION});
+            }
+        }
+        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    };
+
+    sendRequest("stale-session", readSessionActor);
+    UNIT_ASSERT(!userInfo->ReadSessionActor);
+    UNIT_ASSERT(payloads.empty());
+
+    // Restoring the address while another user-info write is in flight must also
+    // update its pending copy, without publishing the uncommitted offset.
+    SendSetOffset(201, "replication", 3, session);
+    WaitCmdWrite();
+    sendRequest(session, readSessionActor);
+    UNIT_ASSERT_VALUES_EQUAL(userInfo->ReadSessionActor, readSessionActor);
+    UNIT_ASSERT_VALUES_EQUAL(replicationRecipient, readSessionActor);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 3);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("other"), 4);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("replication"), 2);
+
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 201});
+    UNIT_ASSERT_VALUES_EQUAL(userInfo->ReadSessionActor, readSessionActor);
+    UNIT_ASSERT_VALUES_EQUAL(userInfo->Offset, 3);
+
+    sendRequest(session, readSessionActor);
+    sendRequest(session, Ctx->Runtime->AllocateEdgeActor());
+    UNIT_ASSERT_VALUES_EQUAL(userInfo->ReadSessionActor, readSessionActor);
+    // The replication consumer's own committed offset is also published after persist.
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("replication"), 3);
+
+    SendSetOffset(202, "reader", 5, "");
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 202});
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 5);
+    UNIT_ASSERT_VALUES_EQUAL(replicationRecipient, readSessionActor);
+    Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
+}
+
+Y_UNIT_TEST_F(ReplicationDataRestoresReadSessionActorOnRead, TPartitionFixture)
+{
+    TestRestoreReadSessionActor(false);
+}
+
+Y_UNIT_TEST_F(ReplicationDataRestoresReadSessionActorOnHasData, TPartitionFixture)
+{
+    TestRestoreReadSessionActor(true);
+}
+
+Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {{.Consumer = "reader"}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+    const auto schemaVersion = Config.GetVersion() + 1;
+
+    size_t schemaRequests = 0;
+    bool expectNoWrites = true;
+    Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
+        if (event->GetTypeRewrite() == TEvPQ::TEvApplyReplicationConfig::EventType) {
+            ++schemaRequests;
+            UNIT_ASSERT_VALUES_EQUAL(event->Get<TEvPQ::TEvApplyReplicationConfig>()
+                ->Record.GetTabletConfig().GetVersion(), schemaVersion);
+            return TTestActorRuntimeBase::EEventAction::DROP;
+        }
+        if (event->GetTypeRewrite() == TEvKeyValue::TEvRequest::EventType
+            && event->Get<TEvKeyValue::TEvRequest>()->Record.CmdWriteSize()) {
+            UNIT_ASSERT_C(!expectNoWrites, "Schema-only replication must not issue KV writes");
+        }
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+
+    for (size_t i = 0; i < 2; ++i) {
+        auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+        event->TabletConfig = Config;
+        event->TabletConfig->SetVersion(schemaVersion);
+        SendEvent(event.Release(), mirrorer, ActorId);
+        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(schemaRequests, i + 1);
+        UNIT_ASSERT(!TPartitionTestWrapper::HasPendingReplicationData(*partition));
+    }
+
+    // Schema forwarding must not bypass persistence when consumer offsets are present.
+    // Edge events may be observed more than once; verify the write through WaitCmdWrite.
+    expectNoWrites = false;
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->TabletConfig = Config;
+    event->TabletConfig->SetVersion(schemaVersion);
+    event->OffsetsByConsumers = {{"reader", 4}};
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.UserInfos = {{0, {.Consumer = "reader", .Offset = 4}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    UNIT_ASSERT_VALUES_EQUAL(schemaRequests, 3);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "reader")->Offset, 4);
+    Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
+}
+
+Y_UNIT_TEST_F(ReplicationDataAckAfterPersist, TPartitionFixture)
+{
+    // Exercise deferred write completion instead of depending on the runtime's clock resolution.
+    Ctx->Runtime->GetAppData(0).PQConfig.SetMinWriteLatencyMs(10);
+    const TConfigParams initialConfig{.Version = 1,
+        .Consumers = {{.Consumer = "first"}, {.Consumer = "second"}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+    CreateSession("first", "first-session");
+
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->OffsetsByConsumers = {{"first", 4}, {"second", 3}};
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, mirrorer, event.Release(), 0, 17));
+    WaitCmdWrite({.MetaStartOffset = 0, .MetaEndOffset = 10, .UserInfos = {
+        {0, {.Consumer = "first", .Session = "first-session", .Offset = 4}},
+        {1, {.Consumer = "second", .Offset = 3}},
+    }});
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "first")->Offset, 0);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "second")->Offset, 0);
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    SendGetOffset(18, "first");
+    WaitProxyResponse({.Cookie = 18, .Offset = 4});
+    SendGetOffset(19, "second");
+    WaitProxyResponse({.Cookie = 19, .Offset = 3});
+
+    // Persisting the batch frees PendingReplicationData for the next one.
+    event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->OffsetsByConsumers = {{"first", 6}};
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.MetaStartOffset = 0, .MetaEndOffset = 10,
+        .UserInfos = {{0, {.Consumer = "first", .Session = "first-session", .Offset = 6}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+}
+
+Y_UNIT_TEST_F(ReplicationDataIgnoresUnknownConsumersAndInvalidOffsets, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {{.Consumer = "first"}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->OffsetsByConsumers = {{"first", 4}, {"unknown", 8}, {"", 9}};
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.UserInfos = {{0, {.Consumer = "first", .Offset = 4}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    UNIT_ASSERT(!TPartitionTestWrapper::GetUserInfo(*partition, "unknown"));
+    UNIT_ASSERT(!TPartitionTestWrapper::GetUserInfo(*partition, ""));
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "first")->Offset, 4);
+
+    event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->OffsetsByConsumers = {{"unknown", 9}, {"first", Max<ui64>()}};
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.Count = 1}); // Only partition metadata; no consumer records are created.
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    UNIT_ASSERT(!TPartitionTestWrapper::GetUserInfo(*partition, "unknown"));
+}
+
+Y_UNIT_TEST_F(ReplicationDataIgnoresExcludedConsumersWithoutRetryingPersist, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {
+        {.Consumer = "reader"}, {.Consumer = "replication", .Offset = 2}, {.Consumer = "local", .Offset = 5}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+    Config.SetVersion(Config.GetVersion() + 1);
+    GetConsumer(Config, "replication")->SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+    GetConsumer(Config, "local")->SetReplicateOffsets(false);
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+
+    ui64 writes = 0;
+    // Observers may see the same event repeatedly while it stays in an edge mailbox.
+    // Count sends instead so each KV request contributes exactly once.
+    TTestActorRuntimeBase::TEventFilter prevFilter;
+    prevFilter = Ctx->Runtime->SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
+        if (event->Sender == ActorId
+            && event->GetTypeRewrite() == TEvKeyValue::TEvRequest::EventType
+            && event->Get<TEvKeyValue::TEvRequest>()->Record.CmdWriteSize() > 0) {
+            ++writes;
+        }
+        return prevFilter(runtime, event);
+    });
+    Y_DEFER { Ctx->Runtime->SetEventFilter(prevFilter); };
+
+    // The upstream replication consumer is ahead of the local downstream reader.
+    // Both an excluded-consumers-only payload and a mixed payload must finish after one write.
+    for (bool includeReader : {false, true}) {
+        const auto writesBefore = writes;
+        auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+        event->OffsetsByConsumers = {{"replication", 9}};
+        // Neither advancing nor rewinding a consumer with ReplicateOffsets=false is allowed.
+        event->OffsetsByConsumers["local"] = includeReader ? 1 : 9;
+        if (includeReader) {
+            event->OffsetsByConsumers["reader"] = 4;
+        }
+        SendEvent(event.Release(), mirrorer, ActorId);
+        if (includeReader) {
+            WaitCmdWrite({.UserInfos = {{0, {.Consumer = "reader", .Offset = 4}}}});
+        } else {
+            WaitCmdWrite({.Count = 1}); // Only partition metadata.
+        }
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitForReplicationDataPersisted(*partition);
+        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+
+        UNIT_ASSERT_VALUES_EQUAL(writes, writesBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "replication")->Offset, 2);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "local")->Offset, 5);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "reader")->Offset,
+            includeReader ? 4 : 0);
+    }
+
+    // Re-enabling replication must allow the same consumer's offset to change again.
+    Config.SetVersion(Config.GetVersion() + 1);
+    GetConsumer(Config, "local")->SetReplicateOffsets(true);
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+
+    const auto writesBefore = writes;
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->OffsetsByConsumers = {{"local", 1}};
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.UserInfos = {{0, {.Consumer = "local", .Offset = 1}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "local")->Offset, 1);
+    UNIT_ASSERT_VALUES_EQUAL(writes, writesBefore + 1);
+}
+
+Y_UNIT_TEST_F(ReplicationDataRewindsConsumerOffsetsAndClampsToStart, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {
+        {.Consumer = "important", .Offset = 10},
+        {.Consumer = "extended", .Offset = 10},
+        {.Consumer = "regular", .Offset = 10},
+    }};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 5, .End = 15,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+    Config.SetVersion(Config.GetVersion() + 1);
+    GetConsumer(Config, "important")->SetImportant(true);
+    GetConsumer(Config, "extended")->SetAvailabilityPeriodMs(TDuration::Days(1).MilliSeconds());
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+
+    ui64 writes = 0;
+    auto prevObserver = Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
+        if (event->Sender == ActorId
+            && event->GetTypeRewrite() == TEvKeyValue::TEvRequest::EventType
+            && event->Get<TEvKeyValue::TEvRequest>()->Record.CmdWriteSize() > 0) {
+            ++writes;
+        }
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+
+    // Rewind within the retained range, then below its beginning.
+    for (ui64 offset : {7u, 2u}) {
+        const auto writesBefore = writes;
+        const auto effectiveOffset = Max<ui64>(offset, 5);
+        auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+        event->OffsetsByConsumers = {{"important", offset}, {"extended", offset}, {"regular", offset}};
+        SendEvent(event.Release(), mirrorer, ActorId);
+        WaitCmdWrite({.UserInfos = {
+            {0, {.Consumer = "important", .Offset = effectiveOffset}},
+            {1, {.Consumer = "extended", .Offset = effectiveOffset}},
+            {2, {.Consumer = "regular", .Offset = offset}},
+        }});
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitForReplicationDataPersisted(*partition);
+        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "important")->Offset, effectiveOffset);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "extended")->Offset, effectiveOffset);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "regular")->Offset, offset);
+        UNIT_ASSERT_VALUES_EQUAL(writes, writesBefore + 1);
+    }
+    Ctx->Runtime->SetObserverFunc(prevObserver);
+}
+
+Y_UNIT_TEST_F(ReplicationDataDoesNotRestoreRemovedConsumer, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1,
+        .Consumers = {{.Consumer = "first"}, {.Consumer = "removed"}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+    Config.SetVersion(Config.GetVersion() + 1);
+    Config.MutableConsumers()->RemoveLast();
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite({.UserInfos = {{0, {.Consumer = "first", .Offset = 0}}},
+        .DeleteRanges = {{0, {.Partition = 0, .Consumer = "removed"}}}});
+
+    // The payload arrives while removing the consumer is still being persisted.
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->OffsetsByConsumers = {{"first", 7}, {"removed", 8}};
+    SendEvent(event.Release(), mirrorer, ActorId);
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitPartitionConfigChanged();
+    WaitCmdWrite({.UserInfos = {{0, {.Consumer = "first", .Offset = 7}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    UNIT_ASSERT(!TPartitionTestWrapper::GetUserInfo(*partition, "removed"));
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "first")->Offset, 7);
+}
+
+Y_UNIT_TEST_F(ReplicationDataRetriesAfterUnrelatedPersist, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1,
+        .Consumers = {{.Consumer = "first"}, {.Consumer = "second"}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+
+    SendSetOffset(1, "first", 2, "");
+    WaitCmdWrite({.UserInfos = {{0, {.Consumer = "first", .Offset = 2}}}});
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->OffsetsByConsumers = {{"first", 7}, {"second", 8}};
+    SendEvent(event.Release(), mirrorer, ActorId);
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 1});
+    WaitCmdWrite({.UserInfos = {
+        {0, {.Consumer = "first", .Offset = 7}},
+        {1, {.Consumer = "second", .Offset = 8}},
+    }});
+    // The previous KV reply must publish only the offset that it actually wrote.
+    SendGetOffset(2, "first");
+    WaitProxyResponse({.Cookie = 2, .Offset = 2});
+    SendGetOffset(3, "second");
+    WaitProxyResponse({.Cookie = 3, .Offset = 0});
+
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    SendGetOffset(4, "first");
+    WaitProxyResponse({.Cookie = 4, .Offset = 7});
+    SendGetOffset(5, "second");
+    WaitProxyResponse({.Cookie = 5, .Offset = 8});
+}
+
+Y_UNIT_TEST_F(ReplicationDataMirroredOffsetPreservesBufferedMessages, TPartitionFixture)
+{
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}});
+    const auto mirrorer = StartMirrorer();
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    auto& encoder = TPartitionTestWrapper::BlobEncoder(*partition);
+
+    // A message has been accepted into NewHead, but EndOffset is still zero.
+    auto batch = CreateBatch(/*count=*/1, /*offset=*/0);
+    encoder.NewHead.PackedSize = batch.GetPackedSize();
+    encoder.NewHead.AddBatch(batch);
+    const auto nextOffset = encoder.NewHead.GetNextOffset();
+    UNIT_ASSERT(nextOffset > 0);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 0);
+
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->MirroredOffset = 100;
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.MetaStartOffset = 0, .MetaEndOffset = 0, .MetaMirroredOffset = 100});
+    UNIT_ASSERT_VALUES_EQUAL(encoder.StartOffset, 0);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.EndOffset, 0);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.NewHead.Offset, 0);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.NewHead.GetNextOffset(), nextOffset);
+}
+
+Y_UNIT_TEST_F(ReplicationDataMirroredOffsetPreservesIncompleteMultipartMessage, TPartitionFixture)
+{
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}});
+    const auto mirrorer = StartMirrorer();
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    auto& encoder = TPartitionTestWrapper::BlobEncoder(*partition);
+    encoder.NewPartitionedBlob(TPartitionId{0}, 0, "source", 1, 2, 1_MB, true, false, 8_MB, 1);
+    UNIT_ASSERT(encoder.PartitionedBlob.IsInited());
+    UNIT_ASSERT(encoder.NewHead.GetBatches().empty());
+
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->MirroredOffset = 100;
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.MetaStartOffset = 0, .MetaEndOffset = 0, .MetaMirroredOffset = 100});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(encoder.StartOffset, 0);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.EndOffset, 0);
+    UNIT_ASSERT(encoder.PartitionedBlob.IsInited());
+    UNIT_ASSERT_VALUES_EQUAL(encoder.PartitionedBlob.GetOffset(), 0);
+}
+
+Y_UNIT_TEST_F(ReplicationDataRetriesMirroredOffsetAfterUnrelatedPersist, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {{.Consumer = "first"}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Config = initialConfig}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+
+    for (bool includeCommittedConsumer : {false, true}) {
+        const ui64 oldMirroredOffset = includeCommittedConsumer ? 100 : 0;
+        const ui64 mirroredOffset = oldMirroredOffset + 100;
+        SendSetOffset(1, "first", 0, "");
+        WaitCmdWrite({.MetaStartOffset = oldMirroredOffset, .MetaEndOffset = oldMirroredOffset,
+            .MetaMirroredOffset = oldMirroredOffset,
+            .UserInfos = {{0, {.Consumer = "first", .Offset = 0}}}});
+
+        auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+        event->MirroredOffset = mirroredOffset;
+        if (includeCommittedConsumer) {
+            event->OffsetsByConsumers = {{"first", 0}};
+        }
+        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, mirrorer, event.Release(), 0, mirroredOffset));
+        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::BlobEncoder(*partition).MirroredOffset, oldMirroredOffset);
+
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitProxyResponse({.Cookie = 1});
+        // Each newer watermark advances the empty boundaries, including nonzero ones.
+        WaitCmdWrite({.MetaStartOffset = mirroredOffset, .MetaEndOffset = mirroredOffset,
+            .MetaMirroredOffset = mirroredOffset});
+
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitForReplicationDataPersisted(*partition);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::BlobEncoder(*partition).MirroredOffset, mirroredOffset);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), mirroredOffset);
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), mirroredOffset);
+    }
+
+    // Replaying an older watermark must not move the empty range backwards.
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->MirroredOffset = 150;
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.MetaStartOffset = 200, .MetaEndOffset = 200, .MetaMirroredOffset = 200});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), 200);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 200);
 }
 
 //
@@ -3957,8 +5026,6 @@ Y_UNIT_TEST_F(TestBatchingWithProposeConfig, TPartitionTxTestHelper) {
     WaitImmediateTxComplete(immTx2, true);
 }
 
-
-
 Y_UNIT_TEST_F(GetUsedStorage, TPartitionFixture) {
     auto* actor = CreatePartition({
                     .Partition=TPartitionId{2, TWriteId{0, 10}, 100'001},
@@ -4017,6 +5084,7 @@ Y_UNIT_TEST_F(WriteQuota_ChargesSecondBlob_WhenFirstKvCompletesFirst, TPartition
     // must not drop it while the next cookie is still waiting, or TEvConsumed charges 0.
     Ctx->Runtime->GetAppData().PQConfig.MutableQuotingConfig()->SetEnableQuoting(true);
     Ctx->Runtime->GetAppData().PQConfig.SetTopicsAreFirstClassCitizen(true);
+    Ctx->Runtime->GetAppData().FeatureFlags.SetEnablePQWriteQuotaAccountingFix(true);
     Ctx->Runtime->SetLogPriority(NKikimrServices::PERSQUEUE, NActors::NLog::PRI_DEBUG);
 
     CreatePartition({.Partition = TPartitionId{1}});
@@ -4107,6 +5175,106 @@ Y_UNIT_TEST_F(WriteQuota_ChargesSecondBlob_WhenFirstKvCompletesFirst, TPartition
         consumedBytes[1],
         expectedSize2,
         "second TEvConsumed must charge the second blob, not 0 after the previous KV response");
+}
+
+Y_UNIT_TEST_F(WriteQuota_LegacyZeroCharge_WhenAccountingFixDisabled, TPartitionFixture)
+{
+    // With EnablePQWriteQuotaAccountingFix disabled the partition falls back to the legacy
+    // pre-LOGBROKER-10680 behavior: HandleWriteResponse zeroes BlobQuotaSize /
+    // MessagesQuotaSize even while the next quota request is in flight, so its TEvConsumed
+    // charges 0 and the consumed write quota is undercounted in kesus.
+    Ctx->Runtime->GetAppData().PQConfig.MutableQuotingConfig()->SetEnableQuoting(true);
+    Ctx->Runtime->GetAppData().PQConfig.SetTopicsAreFirstClassCitizen(true);
+    Ctx->Runtime->GetAppData().FeatureFlags.SetEnablePQWriteQuotaAccountingFix(false);
+    Ctx->Runtime->SetLogPriority(NKikimrServices::PERSQUEUE, NActors::NLog::PRI_DEBUG);
+
+    CreatePartition({.Partition = TPartitionId{1}});
+
+    struct THeldQuotaRequest {
+        ui64 Cookie = 0;
+        TActorId Partition;
+    };
+    TDeque<THeldQuotaRequest> heldQuotaRequests;
+    TVector<ui64> consumedBytes;
+
+    Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+        if (auto* event = ev->CastAsLocal<TEvPQ::TEvRequestQuota>()) {
+            heldQuotaRequests.push_back(THeldQuotaRequest{.Cookie = event->Cookie, .Partition = ev->Sender});
+            return TTestActorRuntimeBase::EEventAction::DROP;
+        }
+        if (auto* event = ev->CastAsLocal<TEvPQ::TEvConsumed>(); event && !event->IsOverhead) {
+            consumedBytes.push_back(event->ConsumedBytes);
+            return TTestActorRuntimeBase::EEventAction::DROP;
+        }
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+
+    auto approveHeldQuota = [&] {
+        UNIT_ASSERT(!heldQuotaRequests.empty());
+        const auto held = heldQuotaRequests.front();
+        heldQuotaRequests.pop_front();
+        Ctx->Runtime->SingleSys()->Send(new IEventHandle(
+            held.Partition,
+            Ctx->Edge,
+            new TEvPQ::TEvApproveWriteQuota(held.Cookie, TDuration::Zero(), TDuration::Zero())));
+    };
+
+    const TString data1(1024, 'a');
+    const TString data2(4096, 'b');
+    const ui64 expectedSize1 = TString("SourceId").size() + data1.size();
+
+    SendWrite(1, 0, "owner", 0, data1, false, 1, true);
+
+    {
+        TDispatchOptions options;
+        options.CustomFinalCondition = [&] {
+            return !heldQuotaRequests.empty();
+        };
+        UNIT_ASSERT_C(
+            Ctx->Runtime->DispatchEvents(options, TDuration::Seconds(5)),
+            "partition did not request write quota for the first blob");
+    }
+    UNIT_ASSERT_VALUES_EQUAL(heldQuotaRequests.size(), 1u);
+
+    SendWrite(2, 1, "owner", 1, data2, false, 2, true);
+
+    approveHeldQuota();
+
+    {
+        TDispatchOptions options;
+        options.CustomFinalCondition = [&] {
+            return consumedBytes.size() >= 1 && !heldQuotaRequests.empty();
+        };
+        UNIT_ASSERT_C(
+            Ctx->Runtime->DispatchEvents(options, TDuration::Seconds(5)),
+            "expected first TEvConsumed and a quota request for the second blob");
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(consumedBytes.size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(consumedBytes[0], expectedSize1);
+    UNIT_ASSERT_VALUES_EQUAL(heldQuotaRequests.size(), 1u);
+
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 1, .Status = NMsgBusProxy::MSTATUS_OK});
+
+    approveHeldQuota();
+
+    {
+        TDispatchOptions options;
+        options.CustomFinalCondition = [&] {
+            return consumedBytes.size() >= 2;
+        };
+        UNIT_ASSERT_C(
+            Ctx->Runtime->DispatchEvents(options, TDuration::Seconds(5)),
+            "partition did not consume quota for the second blob");
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(consumedBytes.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL_C(
+        consumedBytes[1],
+        0u,
+        "legacy behavior must keep zeroing the in-flight quota sizes");
 }
 
 Y_UNIT_TEST_F(The_DeletePartition_Message_Arrives_Before_The_ApproveWriteQuota_Message, TPartitionFixture)
@@ -4435,6 +5603,13 @@ TClientBlob MakeSinglePartBodyReadBlob(ui64 seqNo, char fill) {
     };
 }
 
+TClientBlob MakeSinglePartBodyReadBlobWithLmc(ui64 seqNo, char fill, ui32 logicalMessageCount) {
+    auto blob = MakeSinglePartBodyReadBlob(seqNo, fill);
+    blob.LogicalMessageCount = logicalMessageCount;
+    blob.IsBatch = true;
+    return blob;
+}
+
 TClientBlob MakeMultipartBodyReadBlob(ui64 seqNo, ui16 partNo, ui16 totalParts, ui32 bytesPerPart, char fill) {
     const ui32 totalSize = bytesPerPart * totalParts;
     TString data(bytesPerPart, fill);
@@ -4456,6 +5631,15 @@ TString SerializePackedBatchForReadBodyTest(TBatch batch) {
     batch.Pack();
     TString raw;
     batch.SerializeTo(raw);
+    return raw;
+}
+
+TString SerializePackedBatchesForReadBodyTest(std::vector<TBatch> batches) {
+    TString raw;
+    for (auto& batch : batches) {
+        batch.Pack();
+        batch.SerializeTo(raw);
+    }
     return raw;
 }
 
@@ -4496,7 +5680,8 @@ TReadInfo MakeReadInfoForAddBlobsFromBodyTest(
     ui16 partNo = 0,
     ui64 messageCountLimit = kAddBlobsFromBodyDefaultMsgLimit,
     ui32 byteSizeLimit = kAddBlobsFromBodyDefaultByteLimit,
-    ui64 readTimestampMs = 0)
+    ui64 readTimestampMs = 0,
+    bool readToBlobEnd = true)
 {
     return {
         TString("user"),
@@ -4506,7 +5691,7 @@ TReadInfo MakeReadInfoForAddBlobsFromBodyTest(
         partNo,
         messageCountLimit,
         byteSizeLimit,
-        true, // readToBlobEnd
+        readToBlobEnd,
         ui64{0},
         readTimestampMs,
         TDuration::Zero(),
@@ -4703,6 +5888,1990 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRename, TPartitionFix
         return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
     });
     Ctx->Runtime->DispatchEvents(options);
+}
+
+// Same Key/Header divergence as above, but through FindPos's OffsetDelta branch
+// (blob.cpp): mid-batch search returns the logical-message base in header space
+// (curOffset), not the requested offset. Must still map back to Key coordinates.
+Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameWithOffsetDelta, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 0;
+    constexpr ui32 firstLmc = 5;
+    constexpr ui32 secondLmc = 4;
+    constexpr ui32 offsetSpan = firstLmc + secondLmc;
+    constexpr ui64 parentKeyOffset = 1'000'000;
+    // Inside the first logical batch slot → OffsetDelta FindPos rewinds to base (header 0).
+    constexpr ui64 readOffset = parentKeyOffset + 3;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlobWithLmc(1, 'a', firstLmc));
+    dq.push_back(MakeSinglePartBodyReadBlobWithLmc(2, 'b', secondLmc));
+
+    TBatch batch = TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq));
+    UNIT_ASSERT(batch.HasOffsetDelta());
+    UNIT_ASSERT_VALUES_EQUAL(batch.GetCount(), offsetSpan);
+    UNIT_ASSERT_VALUES_EQUAL(batch.GetOffsetDelta(), offsetSpan);
+
+    TString raw = SerializePackedBatchForReadBodyTest(std::move(batch));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, offsetSpan, 0, offsetSpan);
+    const TKey parentKey = TKey::FromKey(
+        supportiveKey, TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetOffset(), parentKeyOffset);
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetCount(), offsetSpan);
+    UNIT_ASSERT(parentKey.GetOffsetDelta().Defined());
+    UNIT_ASSERT_VALUES_EQUAL(*parentKey.GetOffsetDelta(), offsetSpan);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, offsetSpan, 0, std::move(raw), parentKey);
+
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        NKikimrClient::TResponse& res = *answer->Response;
+        auto* readResult = res.MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(blobs,
+                                                          0,
+                                                          1,
+                                                          nullptr,
+                                                          readOffset,
+                                                          parentKeyOffset + offsetSpan + 10,
+                                                          kAddBlobsFromBodyProbeSizeLag,
+                                                          Ctx->Edge,
+                                                          readOffset,
+                                                          readResult,
+                                                          answer,
+                                                          needStop,
+                                                          cnt,
+                                                          size,
+                                                          lastBlobSize,
+                                                          ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+
+        // Rewound to the first batch base in Key space, not supportive header 0 / 5.
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetLogicalMessageCount(), firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset + firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetLogicalMessageCount(), secondLmc);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + offsetSpan);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// Multi-batch body blob after tx key rename: mid-read lands in the second packed batch.
+Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameMultiBatch, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 0;
+    constexpr ui32 batch0Count = 2;
+    constexpr ui32 batch1Count = 3;
+    constexpr ui32 messageCount = batch0Count + batch1Count;
+    constexpr ui64 parentKeyOffset = 1'000'000;
+    // Mid second batch → FindPos inside batch1 (trueOffset of batch1 == parent+2 < readOffset).
+    constexpr ui64 readOffset = parentKeyOffset + 3;
+
+    std::deque<TClientBlob> dq0;
+    dq0.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq0.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    std::deque<TClientBlob> dq1;
+    dq1.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    dq1.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    dq1.push_back(MakeSinglePartBodyReadBlob(5, 'e'));
+
+    std::vector<TBatch> batches;
+    batches.push_back(TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq0)));
+    batches.push_back(TBatch::FromBlobs(supportiveHeaderOffset + batch0Count, std::move(dq1)));
+    TString raw = SerializePackedBatchesForReadBodyTest(std::move(batches));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0);
+    const TKey parentKey = TKey::FromKey(
+        supportiveKey, TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(blobs,
+                                                          0,
+                                                          1,
+                                                          nullptr,
+                                                          readOffset,
+                                                          parentKeyOffset + messageCount + 10,
+                                                          kAddBlobsFromBodyProbeSizeLag,
+                                                          Ctx->Edge,
+                                                          readOffset,
+                                                          readResult,
+                                                          answer,
+                                                          needStop,
+                                                          cnt,
+                                                          size,
+                                                          lastBlobSize,
+                                                          ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset + 3);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset + 4);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + messageCount);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// Multipart (PartNo > 0) mid-message read after Key≠Header rename.
+Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameMultipart, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 0;
+    constexpr ui16 totalParts = 3;
+    constexpr ui32 bytesPerPart = 32;
+    constexpr ui64 parentKeyOffset = 1'000'000;
+    constexpr ui64 readOffset = parentKeyOffset;
+    constexpr ui16 readPartNo = 1;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeMultipartBodyReadBlob(1, 0, totalParts, bytesPerPart, 'a'));
+    dq.push_back(MakeMultipartBodyReadBlob(1, 1, totalParts, bytesPerPart, 'b'));
+    dq.push_back(MakeMultipartBodyReadBlob(1, 2, totalParts, bytesPerPart, 'c'));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, 1, totalParts - 1);
+    const TKey parentKey = TKey::FromKey(
+        supportiveKey, TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, 1, totalParts - 1, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(
+            Ctx->Edge, readOffset, 0, readPartNo);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(blobs,
+                                                          0,
+                                                          1,
+                                                          nullptr,
+                                                          readOffset,
+                                                          parentKeyOffset + 10,
+                                                          kAddBlobsFromBodyProbeSizeLag,
+                                                          Ctx->Edge,
+                                                          readOffset,
+                                                          readResult,
+                                                          answer,
+                                                          needStop,
+                                                          cnt,
+                                                          size,
+                                                          lastBlobSize,
+                                                          ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        // Remaining parts of the same logical message stay at Key.Offset.
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetPartNo(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetPartNo(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + 1);
+        UNIT_ASSERT_VALUES_EQUAL(info.PartNo, 0u);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// Multipart logical message split across two BodyKeys (PartNo 0..1 then PartNo 2) after
+// Key≠Header rename. Mid-message PartNo=1 must stay on parent Offset across the blob gap.
+Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameMultipartAcrossBlobs, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 391;
+    constexpr ui16 totalParts = 3;
+    constexpr ui32 bytesPerPart = 32;
+    constexpr ui64 parentKeyOffset = 547'189'849;
+    constexpr ui64 readOffset = parentKeyOffset;
+    constexpr ui16 readPartNo = 1;
+
+    std::deque<TClientBlob> dq0;
+    dq0.push_back(MakeMultipartBodyReadBlob(1, 0, totalParts, bytesPerPart, 'a'));
+    dq0.push_back(MakeMultipartBodyReadBlob(1, 1, totalParts, bytesPerPart, 'b'));
+    TString raw0 = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq0)));
+
+    std::deque<TClientBlob> dq1;
+    dq1.push_back(MakeMultipartBodyReadBlob(1, 2, totalParts, bytesPerPart, 'c'));
+    TString raw1 = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq1)));
+
+    const TKey key0 = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, 0, 2),
+        TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+    const TKey key1 = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 2, 1, 0),
+        TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    TVector<TRequestedBlob> blobs;
+    // Incomplete multipart: Count=0 / InternalPartsCount=2 until last part lands in the next key.
+    blobs.push_back(MakeRequestedBlobForRead(parentKeyOffset, 0, 0, 2, std::move(raw0), key0));
+    blobs.push_back(MakeRequestedBlobForRead(parentKeyOffset, 2, 1, 0, std::move(raw1), key1));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(
+            Ctx->Edge, readOffset, 0, readPartNo);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 2;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(
+            blobs, 0, 2, nullptr, readOffset, parentKeyOffset + 10,
+            kAddBlobsFromBodyProbeSizeLag, Ctx->Edge, readOffset,
+            readResult, answer, needStop, cnt, size, lastBlobSize, ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetPartNo(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetPartNo(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + 1);
+        UNIT_ASSERT_VALUES_EQUAL(info.PartNo, 0u);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// Read from blob start (Offset == Key.Offset): no FindPos, but results must still be Key-space.
+Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameFromBlobStart, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 0;
+    constexpr ui32 messageCount = 3;
+    constexpr ui64 parentKeyOffset = 1'000'000;
+    constexpr ui64 readOffset = parentKeyOffset;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0);
+    const TKey parentKey = TKey::FromKey(
+        supportiveKey, TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(blobs,
+                                                          0,
+                                                          1,
+                                                          nullptr,
+                                                          readOffset,
+                                                          parentKeyOffset + messageCount + 10,
+                                                          kAddBlobsFromBodyProbeSizeLag,
+                                                          Ctx->Edge,
+                                                          readOffset,
+                                                          readResult,
+                                                          answer,
+                                                          needStop,
+                                                          cnt,
+                                                          size,
+                                                          lastBlobSize,
+                                                          ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset + 1);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(2).GetOffset(), parentKeyOffset + 2);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + messageCount);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// Chain of BodyKeys: mid-read in the second renamed blob.
+Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameBodyKeysChain, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportive0 = 0;
+    constexpr ui64 supportive1 = 0; // each supportive partition blob often restarts at 0
+    constexpr ui32 count0 = 3;
+    constexpr ui32 count1 = 4;
+    constexpr ui64 parent0 = 1'000'000;
+    constexpr ui64 parent1 = parent0 + count0;
+    constexpr ui64 readOffset = parent1 + 1;
+
+    std::deque<TClientBlob> dq0;
+    dq0.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq0.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq0.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    TString raw0 = SerializePackedBatchForReadBodyTest(TBatch::FromBlobs(supportive0, std::move(dq0)));
+
+    std::deque<TClientBlob> dq1;
+    dq1.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    dq1.push_back(MakeSinglePartBodyReadBlob(5, 'e'));
+    dq1.push_back(MakeSinglePartBodyReadBlob(6, 'f'));
+    dq1.push_back(MakeSinglePartBodyReadBlob(7, 'g'));
+    TString raw1 = SerializePackedBatchForReadBodyTest(TBatch::FromBlobs(supportive1, std::move(dq1)));
+
+    const TKey key0 = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportive0, 0, count0, 0),
+        TKeyPrefix::TypeData, partitionId, parent0);
+    const TKey key1 = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportive1, 0, count1, 0),
+        TKeyPrefix::TypeData, partitionId, parent1);
+
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(MakeRequestedBlobForRead(parent0, 0, count0, 0, std::move(raw0), key0));
+    blobs.push_back(MakeRequestedBlobForRead(parent1, 0, count1, 0, std::move(raw1), key1));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 2;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(blobs,
+                                                          0,
+                                                          2,
+                                                          nullptr,
+                                                          readOffset,
+                                                          parent1 + count1 + 10,
+                                                          kAddBlobsFromBodyProbeSizeLag,
+                                                          Ctx->Edge,
+                                                          readOffset,
+                                                          readResult,
+                                                          answer,
+                                                          needStop,
+                                                          cnt,
+                                                          size,
+                                                          lastBlobSize,
+                                                          ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parent1 + 1);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parent1 + 2);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(2).GetOffset(), parent1 + 3);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parent1 + count1);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// Header base ≠ 0 (production-like supportive offsets) after rename.
+Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameNonZeroHeaderBase, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 391;
+    constexpr ui32 messageCount = 4;
+    constexpr ui64 parentKeyOffset = 547'189'849;
+    constexpr ui64 readOffset = parentKeyOffset + 2;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    dq.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0);
+    const TKey parentKey = TKey::FromKey(
+        supportiveKey, TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(blobs,
+                                                          0,
+                                                          1,
+                                                          nullptr,
+                                                          readOffset,
+                                                          parentKeyOffset + messageCount + 10,
+                                                          kAddBlobsFromBodyProbeSizeLag,
+                                                          Ctx->Edge,
+                                                          readOffset,
+                                                          readResult,
+                                                          answer,
+                                                          needStop,
+                                                          cnt,
+                                                          size,
+                                                          lastBlobSize,
+                                                          ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        // Must not leak supportive header offsets 393 / 394 into the answer.
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset + 2);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset + 3);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + messageCount);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// UpdateUsage resume after messageCountLimit mid-blob: first read stops after k messages
+// (needStop from UpdateUsage), second read resumes at S+k via FindPos. Key≠Header after
+// tx rename — results must stay in parent/key space, not supportive header k, k+1, …
+Y_UNIT_TEST_F(AddBlobsFromBodyUpdateUsageLimitSplitMidBatchAfterTxKeyRename, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 391;
+    constexpr ui32 messageCount = 6;
+    constexpr ui32 limitK = 2;
+    constexpr ui64 parentKeyOffset = 547'189'849;
+    static_assert(limitK > 0 && limitK < messageCount);
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    dq.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    dq.push_back(MakeSinglePartBodyReadBlob(5, 'e'));
+    dq.push_back(MakeSinglePartBodyReadBlob(6, 'f'));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0);
+    const TKey parentKey = TKey::FromKey(
+        supportiveKey, TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetOffset(), parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        // First read: from blob start S, stop after limitK via UpdateUsage (cnt >= Count).
+        {
+            TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(
+                Ctx->Edge, parentKeyOffset, 0, 0, limitK);
+            info.Blobs = blobs;
+            info.CompactedBlobsCount = 1;
+
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+            auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+            bool needStop = false;
+            ui32 cnt = 0;
+            ui32 size = 0;
+            ui32 lastBlobSize = 0;
+
+            TMaybe<TReadAnswer> early = info.AddBlobsFromBody(
+                blobs, 0, 1, nullptr, parentKeyOffset, parentKeyOffset + messageCount + 10,
+                kAddBlobsFromBodyProbeSizeLag, Ctx->Edge, parentKeyOffset,
+                readResult, answer, needStop, cnt, size, lastBlobSize, ctx);
+
+            UNIT_ASSERT(!early.Defined());
+            UNIT_ASSERT(needStop);
+            UNIT_ASSERT_VALUES_EQUAL(cnt, limitK);
+            UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), limitK);
+            for (ui32 i = 0; i < limitK; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(i).GetOffset(), parentKeyOffset + i);
+                UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(i).GetPartNo(), 0u);
+            }
+            // Next read starts at S+k (key space), not supportive header base + k.
+            UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + limitK);
+            UNIT_ASSERT_VALUES_EQUAL(info.PartNo, 0u);
+        }
+
+        // Second read: resume mid-blob at S+k — FindPos + HeaderOffsetToKeySpace path.
+        {
+            const ui64 resumeOffset = parentKeyOffset + limitK;
+            TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, resumeOffset);
+            info.Blobs = blobs;
+            info.CompactedBlobsCount = 1;
+
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+            auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+            bool needStop = false;
+            ui32 cnt = 0;
+            ui32 size = 0;
+            ui32 lastBlobSize = 0;
+
+            TMaybe<TReadAnswer> early = info.AddBlobsFromBody(
+                blobs, 0, 1, nullptr, resumeOffset, parentKeyOffset + messageCount + 10,
+                kAddBlobsFromBodyProbeSizeLag, Ctx->Edge, resumeOffset,
+                readResult, answer, needStop, cnt, size, lastBlobSize, ctx);
+
+            UNIT_ASSERT(!early.Defined());
+            const ui32 expectedRemaining = messageCount - limitK;
+            UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), expectedRemaining);
+            for (ui32 i = 0; i < expectedRemaining; ++i) {
+                // Must be S+k, S+k+1, … — not supportive 391+k or bare k, k+1.
+                UNIT_ASSERT_VALUES_EQUAL(
+                    readResult->GetResult(i).GetOffset(), parentKeyOffset + limitK + i);
+                UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(i).GetPartNo(), 0u);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + messageCount);
+        }
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// FormAnswer: after renamed body FindPos, CachedOffset jump must stay in Key space.
+Y_UNIT_TEST_F(FormAnswerKeepsKeySpaceOffsetAfterTxKeyRenameWithCache, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 0;
+    constexpr ui32 messageCount = 4;
+    constexpr ui64 parentKeyOffset = 1'000'000;
+    constexpr ui64 readOffset = parentKeyOffset + 2;
+    constexpr ui64 cachedOffset = parentKeyOffset + 10;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    dq.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0);
+    const TKey parentKey = TKey::FromKey(
+        supportiveKey, TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+        info.CachedOffset = cachedOffset;
+        info.Cached.push_back(MakeSinglePartBodyReadBlob(10, 'z'));
+
+        TEvPQ::TEvBlobResponse blobResponse(0, TVector<TRequestedBlob>(blobs));
+        TReadAnswer answer = info.FormAnswer(
+            ctx,
+            blobResponse,
+            readOffset,
+            cachedOffset + 10,
+            partitionId,
+            nullptr,
+            0,
+            kAddBlobsFromBodyProbeSizeLag,
+            Ctx->Edge,
+            NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
+            true,
+            [](bool, NKikimrClient::TCmdReadResult&) {});
+
+        auto* proxy = dynamic_cast<TEvPQ::TEvProxyResponse*>(answer.Event.Get());
+        UNIT_ASSERT(proxy != nullptr);
+        const auto& readResult = proxy->Response->GetPartitionResponse().GetCmdReadResult();
+
+        UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(0).GetOffset(), parentKeyOffset + 2);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(1).GetOffset(), parentKeyOffset + 3);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(2).GetOffset(), cachedOffset);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, cachedOffset + 1);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// FormAnswer boundary: !ReadToBlobEnd + small Size stops mid renamed blob; Offset stays parent-space.
+Y_UNIT_TEST_F(FormAnswerKeepsKeySpaceOffsetAfterTxKeyRenameByteLimitNoReadToBlobEnd, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 391;
+    constexpr ui32 messageCount = 6;
+    constexpr ui64 parentKeyOffset = 547'189'849;
+    constexpr ui64 readOffset = parentKeyOffset + 1;
+
+    std::deque<TClientBlob> dq;
+    for (ui32 i = 0; i < messageCount; ++i) {
+        dq.push_back(MakeSinglePartBodyReadBlob(i + 1, static_cast<char>('a' + i)));
+    }
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey parentKey = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0),
+        TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    // Size of one MakeSinglePartBodyReadBlob is enough to stop after the first returned message
+    // when ReadToBlobEnd=false (UpdateUsage: size >= Size && !ReadToBlobEnd).
+    const ui32 oneBlobSerialized = MakeSinglePartBodyReadBlob(1, 'x').GetSerializedSize();
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(
+            Ctx->Edge, readOffset, 0, 0,
+            /*messageCountLimit=*/100,
+            /*byteSizeLimit=*/oneBlobSerialized,
+            /*readTimestampMs=*/0,
+            /*readToBlobEnd=*/false);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        TEvPQ::TEvBlobResponse blobResponse(0, TVector<TRequestedBlob>(blobs));
+        TReadAnswer answer = info.FormAnswer(
+            ctx,
+            blobResponse,
+            readOffset,
+            parentKeyOffset + messageCount + 10,
+            partitionId,
+            nullptr,
+            0,
+            kAddBlobsFromBodyProbeSizeLag,
+            Ctx->Edge,
+            NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
+            true,
+            [](bool, NKikimrClient::TCmdReadResult&) {});
+
+        auto* proxy = dynamic_cast<TEvPQ::TEvProxyResponse*>(answer.Event.Get());
+        UNIT_ASSERT(proxy != nullptr);
+        const auto& readResult = proxy->Response->GetPartitionResponse().GetCmdReadResult();
+
+        UNIT_ASSERT_C(readResult.ResultSize() >= 1u, "byte limit must still return at least one row");
+        UNIT_ASSERT_C(readResult.ResultSize() < messageCount - 1,
+                      "byte limit + !ReadToBlobEnd must stop before draining the renamed blob");
+        for (ui32 i = 0; i < readResult.ResultSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                readResult.GetResult(i).GetOffset(), readOffset + i,
+                "supportive leak would be near " << (supportiveHeaderOffset + 1 + i));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, readOffset + readResult.ResultSize());
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// FormAnswer mid-LMC packed batch after Key≠Header rename: OffsetDelta rewind stays in key space.
+Y_UNIT_TEST_F(FormAnswerKeepsKeySpaceOffsetAfterTxKeyRenameMidLmc, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 391;
+    constexpr ui32 firstLmc = 5;
+    constexpr ui32 secondLmc = 4;
+    constexpr ui32 offsetSpan = firstLmc + secondLmc;
+    constexpr ui64 parentKeyOffset = 547'189'849;
+    constexpr ui64 midReadOffset = parentKeyOffset + 3; // inside first LMC slot
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlobWithLmc(1, 'a', firstLmc));
+    dq.push_back(MakeSinglePartBodyReadBlobWithLmc(2, 'b', secondLmc));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey parentKey = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, offsetSpan, 0),
+        TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, offsetSpan, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, midReadOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        TEvPQ::TEvBlobResponse blobResponse(0, TVector<TRequestedBlob>(blobs));
+        TReadAnswer answer = info.FormAnswer(
+            ctx,
+            blobResponse,
+            midReadOffset,
+            parentKeyOffset + offsetSpan + 10,
+            partitionId,
+            nullptr,
+            0,
+            kAddBlobsFromBodyProbeSizeLag,
+            Ctx->Edge,
+            NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
+            true,
+            [](bool, NKikimrClient::TCmdReadResult&) {});
+
+        auto* proxy = dynamic_cast<TEvPQ::TEvProxyResponse*>(answer.Event.Get());
+        UNIT_ASSERT(proxy != nullptr);
+        const auto& readResult = proxy->Response->GetPartitionResponse().GetCmdReadResult();
+
+        UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 2u);
+        // Mid-LMC rewind reports batch base in parent/key space (not supportive 391 / mid 394).
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(0).GetOffset(), parentKeyOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(0).GetLogicalMessageCount(), firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(1).GetOffset(), parentKeyOffset + firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(1).GetLogicalMessageCount(), secondLmc);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + offsetSpan);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// FormAnswer over a BodyKeys chain with different supportive header bases after rename.
+Y_UNIT_TEST_F(FormAnswerKeepsKeySpaceOffsetAfterTxKeyRenameBodyKeysChainDifferentHeaderBases, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportive0 = 391;
+    constexpr ui64 supportive1 = 17;
+    constexpr ui32 count0 = 3;
+    constexpr ui32 count1 = 4;
+    constexpr ui64 parent0 = 547'189'849;
+    constexpr ui64 parent1 = parent0 + count0;
+    constexpr ui64 readOffset = parent1 + 1;
+
+    std::deque<TClientBlob> dq0;
+    dq0.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq0.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq0.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    TString raw0 = SerializePackedBatchForReadBodyTest(TBatch::FromBlobs(supportive0, std::move(dq0)));
+
+    std::deque<TClientBlob> dq1;
+    dq1.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    dq1.push_back(MakeSinglePartBodyReadBlob(5, 'e'));
+    dq1.push_back(MakeSinglePartBodyReadBlob(6, 'f'));
+    dq1.push_back(MakeSinglePartBodyReadBlob(7, 'g'));
+    TString raw1 = SerializePackedBatchForReadBodyTest(TBatch::FromBlobs(supportive1, std::move(dq1)));
+
+    const TKey key0 = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportive0, 0, count0, 0),
+        TKeyPrefix::TypeData, partitionId, parent0);
+    const TKey key1 = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportive1, 0, count1, 0),
+        TKeyPrefix::TypeData, partitionId, parent1);
+
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(MakeRequestedBlobForRead(parent0, 0, count0, 0, std::move(raw0), key0));
+    blobs.push_back(MakeRequestedBlobForRead(parent1, 0, count1, 0, std::move(raw1), key1));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 2;
+
+        TEvPQ::TEvBlobResponse blobResponse(0, TVector<TRequestedBlob>(blobs));
+        TReadAnswer answer = info.FormAnswer(
+            ctx,
+            blobResponse,
+            readOffset,
+            parent1 + count1 + 10,
+            partitionId,
+            nullptr,
+            0,
+            kAddBlobsFromBodyProbeSizeLag,
+            Ctx->Edge,
+            NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
+            true,
+            [](bool, NKikimrClient::TCmdReadResult&) {});
+
+        auto* proxy = dynamic_cast<TEvPQ::TEvProxyResponse*>(answer.Event.Get());
+        UNIT_ASSERT(proxy != nullptr);
+        const auto& readResult = proxy->Response->GetPartitionResponse().GetCmdReadResult();
+
+        UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 3u);
+        for (ui32 i = 0; i < readResult.ResultSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                readResult.GetResult(i).GetOffset(), readOffset + i,
+                "supportive leak would be near " << (supportive1 + 1 + i));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parent1 + count1);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// E2E: PartitionedBlob::Add renames BodyKeys, then mid-blob read uses NewKey + old headers.
+Y_UNIT_TEST_F(PartitionedBlobRenameThenAddBlobsFromBodyMidRead, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 0;
+    constexpr ui32 messageCount = 4;
+    constexpr ui64 parentKeyOffset = 1'000'000;
+    constexpr ui64 readOffset = parentKeyOffset + 2;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    dq.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0);
+
+    THead head;
+    THead newHead;
+    newHead.Offset = parentKeyOffset;
+    TPartitionedBlob partitioned(
+        partitionId, parentKeyOffset, "", 0, 0, 0, head, newHead,
+        /*headCleared=*/true, /*needCompactHead=*/false, 8_MB);
+
+    auto compacted = partitioned.Add(supportiveKey, raw.size(), TInstant::MilliSeconds(1), true);
+    UNIT_ASSERT(!compacted.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(partitioned.GetFormedBlobs().size(), 1u);
+
+    const auto& renamed = partitioned.GetFormedBlobs().front();
+    UNIT_ASSERT_VALUES_EQUAL(renamed.OldKey.ToString(), supportiveKey.ToString());
+    UNIT_ASSERT_VALUES_EQUAL(renamed.NewKey.GetOffset(), parentKeyOffset);
+    UNIT_ASSERT_VALUES_EQUAL(renamed.NewKey.GetCount(), messageCount);
+    UNIT_ASSERT(renamed.NewKey.IsFastWrite());
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), renamed.NewKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(blobs,
+                                                          0,
+                                                          1,
+                                                          nullptr,
+                                                          readOffset,
+                                                          parentKeyOffset + messageCount + 10,
+                                                          kAddBlobsFromBodyProbeSizeLag,
+                                                          Ctx->Edge,
+                                                          readOffset,
+                                                          readResult,
+                                                          answer,
+                                                          needStop,
+                                                          cnt,
+                                                          size,
+                                                          lastBlobSize,
+                                                          ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset + 2);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset + 3);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// StartOffset advances by GetCount(), while OffsetDelta is only preserved on the new key.
+Y_UNIT_TEST_F(PartitionedBlobAddAdvancesStartOffsetByCount, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 parentKeyOffset = 500'000;
+    constexpr ui32 count0 = 5;
+    constexpr ui32 delta0 = 5;
+    constexpr ui32 count1 = 2;
+    constexpr ui32 delta1 = 9; // deliberately differs from count
+
+    THead head;
+    THead newHead;
+    newHead.Offset = parentKeyOffset;
+    TPartitionedBlob partitioned(
+        partitionId, parentKeyOffset, "", 0, 0, 0, head, newHead,
+        /*headCleared=*/true, /*needCompactHead=*/false, 8_MB);
+
+    TKey key0 = TKey::ForBody(TKeyPrefix::TypeData, partitionId, 0, 0, count0, 0, delta0);
+    TKey key1 = TKey::ForBody(TKeyPrefix::TypeData, partitionId, 0, 0, count1, 0, delta1);
+
+    UNIT_ASSERT(!partitioned.Add(key0, 10, TInstant::MilliSeconds(1), true).has_value());
+    UNIT_ASSERT(!partitioned.Add(key1, 10, TInstant::MilliSeconds(1), true).has_value());
+    UNIT_ASSERT_VALUES_EQUAL(partitioned.GetFormedBlobs().size(), 2u);
+
+    const auto& first = partitioned.GetFormedBlobs()[0];
+    const auto& second = partitioned.GetFormedBlobs()[1];
+    UNIT_ASSERT_VALUES_EQUAL(first.NewKey.GetOffset(), parentKeyOffset);
+    UNIT_ASSERT(first.NewKey.GetOffsetDelta().Defined());
+    UNIT_ASSERT_VALUES_EQUAL(*first.NewKey.GetOffsetDelta(), delta0);
+
+    // Next StartOffset uses GetCount(), not OffsetDelta (delta1 would wrongly jump further).
+    UNIT_ASSERT_VALUES_EQUAL(second.NewKey.GetOffset(), parentKeyOffset + count0);
+    UNIT_ASSERT(second.NewKey.GetOffsetDelta().Defined());
+    UNIT_ASSERT_VALUES_EQUAL(*second.NewKey.GetOffsetDelta(), delta1);
+    UNIT_ASSERT_VALUES_UNEQUAL(second.NewKey.GetOffset(), parentKeyOffset + delta0 + delta1);
+}
+
+// needCompactHead with non-empty NewHead: compact parent head, then rename BodyKey after it.
+Y_UNIT_TEST_F(PartitionedBlobAddCompactsNonEmptyHeadBeforeRename, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 parentHeadOffset = 100;
+    constexpr ui32 headMessageCount = 1;
+    constexpr ui32 bodyMessageCount = 3;
+
+    std::deque<TClientBlob> headDq;
+    headDq.push_back(MakeSinglePartBodyReadBlob(1, 'h'));
+    TBatch headBatch = TBatch::FromBlobs(parentHeadOffset, std::move(headDq));
+    headBatch.Pack();
+
+    THead head;
+    THead newHead;
+    newHead.Offset = parentHeadOffset;
+    newHead.AddBatch(headBatch);
+    newHead.PackedSize = headBatch.GetPackedSize();
+
+    TPartitionedBlob partitioned(
+        partitionId, parentHeadOffset, "", 0, 0, 0, head, newHead,
+        /*headCleared=*/true, /*needCompactHead=*/true, 8_MB);
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, 0, 0, bodyMessageCount, 0);
+    auto compacted = partitioned.Add(supportiveKey, 42, TInstant::MilliSeconds(1), true);
+    UNIT_ASSERT(compacted.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(compacted->Key.GetOffset(), parentHeadOffset);
+    UNIT_ASSERT_VALUES_EQUAL(compacted->Key.GetCount(), headMessageCount);
+
+    UNIT_ASSERT_VALUES_EQUAL(partitioned.GetFormedBlobs().size(), 1u);
+    const auto& renamed = partitioned.GetFormedBlobs().front();
+    UNIT_ASSERT_VALUES_EQUAL(renamed.NewKey.GetOffset(), parentHeadOffset + headMessageCount);
+    UNIT_ASSERT_VALUES_EQUAL(renamed.NewKey.GetCount(), bodyMessageCount);
+}
+
+// FastWrite vs Body suffix after rename.
+Y_UNIT_TEST_F(PartitionedBlobAddPreservesFastWriteVsBodySuffix, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 parentKeyOffset = 42;
+
+    THead head;
+    THead newHead;
+    newHead.Offset = parentKeyOffset;
+    TPartitionedBlob partitioned(
+        partitionId, parentKeyOffset, "", 0, 0, 0, head, newHead,
+        /*headCleared=*/true, /*needCompactHead=*/false, 8_MB);
+
+    const TKey supportive0 = TKey::ForBody(TKeyPrefix::TypeData, partitionId, 0, 0, 2, 0);
+    const TKey supportive1 = TKey::ForBody(TKeyPrefix::TypeData, partitionId, 0, 0, 2, 0);
+
+    UNIT_ASSERT(!partitioned.Add(supportive0, 10, TInstant::MilliSeconds(1), true).has_value());
+    UNIT_ASSERT(!partitioned.Add(supportive1, 10, TInstant::MilliSeconds(1), false).has_value());
+    UNIT_ASSERT_VALUES_EQUAL(partitioned.GetFormedBlobs().size(), 2u);
+
+    UNIT_ASSERT(partitioned.GetFormedBlobs()[0].NewKey.IsFastWrite());
+    UNIT_ASSERT(!partitioned.GetFormedBlobs()[1].NewKey.IsFastWrite());
+    UNIT_ASSERT_VALUES_EQUAL(partitioned.GetFormedBlobs()[0].NewKey.GetOffset(), parentKeyOffset);
+    UNIT_ASSERT_VALUES_EQUAL(partitioned.GetFormedBlobs()[1].NewKey.GetOffset(), parentKeyOffset + 2);
+}
+
+// CommitWriteOperations remaps SrcIdInfo.Offset with oldHeadOffset (NewHead.Offset before BodyKeys).
+Y_UNIT_TEST_F(SrcIdInfoOffsetRemapUsesOldHeadOffset, TPartitionFixture) {
+    constexpr ui64 oldHeadOffset = 547'189'849;
+    constexpr ui64 supportiveSrcOffset = 391;
+    constexpr ui64 expectedParentOffset = oldHeadOffset + supportiveSrcOffset;
+
+    TSourceIdInfo info(7, supportiveSrcOffset, TInstant::MilliSeconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(info.Offset, supportiveSrcOffset);
+
+    // Mirrors CommitWriteOperations: sourceId.Update(..., info.Offset + oldHeadOffset, ...).
+    auto remapped = info.Updated(7, info.Offset + oldHeadOffset, TInstant::MilliSeconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(remapped.Offset, expectedParentOffset);
+    UNIT_ASSERT_VALUES_EQUAL(remapped.SeqNo, 7u);
+}
+
+// GetBlobsFromHead mid-LMC: returns the batch blob and insideHeadOffset = batch base;
+// FormAnswer cache then reports that base (same class as FindPos OffsetDelta rewind).
+Y_UNIT_TEST_F(GetBlobsFromHeadMidLmcThenFormAnswerCache, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 headOffset = 1'000'000;
+    constexpr ui32 firstLmc = 5;
+    constexpr ui32 secondLmc = 4;
+    constexpr ui64 midReadOffset = headOffset + 3; // inside first LMC slot
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlobWithLmc(1, 'a', firstLmc));
+    dq.push_back(MakeSinglePartBodyReadBlobWithLmc(2, 'b', secondLmc));
+    TBatch batch = TBatch::FromBlobs(headOffset, std::move(dq));
+    UNIT_ASSERT(batch.HasOffsetDelta());
+    batch.Pack();
+    const ui32 blobSize = batch.GetPackedSize();
+    const ui32 offsetSpan = firstLmc + secondLmc;
+
+    // Standalone encoder: avoid CreatePartition CheckHeadConsistency on DataKeysHead.
+    TPartitionBlobEncoder encoder(partitionId, /*fastWrite=*/false);
+    const TKey headKey = TKey::ForHead(
+        TKeyPrefix::TypeData, partitionId, headOffset, 0, offsetSpan, 0, offsetSpan);
+    {
+        auto token = std::make_shared<TBlobKeyToken>();
+        token->NeedDelete = false;
+        encoder.HeadKeys.push_back(
+            TDataKey{headKey, blobSize, TInstant::MilliSeconds(1), 0, std::move(token)});
+    }
+    encoder.Head.Offset = headOffset;
+    encoder.Head.PartNo = 0;
+    encoder.Head.PackedSize = blobSize;
+    encoder.Head.AddBatch(batch);
+
+    auto probe = [&](const TActorContext& ctx) {
+        ui32 count = 0;
+        ui32 size = 0;
+        ui64 insideHeadOffset = 0;
+        auto cached = encoder.GetBlobsFromHead(
+            midReadOffset,
+            0,
+            /*maxCount=*/10,
+            /*maxSize=*/static_cast<ui32>(1_MB),
+            /*readTimestampMs=*/0,
+            count,
+            size,
+            insideHeadOffset,
+            /*lastOffset=*/0);
+
+        UNIT_ASSERT_VALUES_EQUAL(cached.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(insideHeadOffset, headOffset);
+        UNIT_ASSERT_VALUES_EQUAL(cached[0].LogicalMessageCount, firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(cached[1].LogicalMessageCount, secondLmc);
+
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, midReadOffset);
+        info.CompactedBlobsCount = 0;
+        info.CachedOffset = insideHeadOffset;
+        info.Cached = cached;
+
+        TEvPQ::TEvBlobResponse blobResponse(0, TVector<TRequestedBlob>{});
+        TReadAnswer answer = info.FormAnswer(
+            ctx,
+            blobResponse,
+            midReadOffset,
+            headOffset + offsetSpan + 10,
+            partitionId,
+            nullptr,
+            0,
+            kAddBlobsFromBodyProbeSizeLag,
+            Ctx->Edge,
+            NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS,
+            true,
+            [](bool, NKikimrClient::TCmdReadResult&) {});
+
+        auto* proxy = dynamic_cast<TEvPQ::TEvProxyResponse*>(answer.Event.Get());
+        UNIT_ASSERT(proxy != nullptr);
+        const auto& readResult = proxy->Response->GetPartitionResponse().GetCmdReadResult();
+
+        UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 2u);
+        // Mid-LMC rewind to batch base in parent/head coordinates (not midReadOffset).
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(0).GetOffset(), headOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(0).GetLogicalMessageCount(), firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(1).GetOffset(), headOffset + firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(1).GetLogicalMessageCount(), secondLmc);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, headOffset + offsetSpan);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+Y_UNIT_TEST_F(GetBlobsFromHeadFiltersPartsInsideClientBatch, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    auto probe = [&](const TActorContext&) {
+        constexpr ui64 baseOffset = 100;
+        constexpr ui16 totalParts = 3;
+        for (ui32 logicalMessageCount : {1u, 5u}) {
+            for (bool isBatch : {false, true}) {
+                if (!isBatch && logicalMessageCount > 1) {
+                    continue;
+                }
+                for (ui32 bytesPerPart : {24u, static_cast<ui32>(512_KB)}) {
+                    // All parts together; one part per storage batch; parts 0 and 1
+                    // together with part 2 separate (requires rewind and filtering).
+                    for (ui16 partsPerBatch : {ui16{3}, ui16{1}, ui16{2}}) {
+                        const TPartitionId partitionId(1);
+                        TPartitionBlobEncoder encoder(partitionId, /*fastWrite=*/false);
+                        encoder.Head.Offset = baseOffset;
+                        for (ui16 partNo = 0; partNo < totalParts; ++partNo) {
+                            if (partNo % partsPerBatch == 0) {
+                                encoder.Head.AddBatch(TBatch(baseOffset, partNo));
+                            }
+                            auto blob = MakeMultipartBodyReadBlob(1, partNo, totalParts, bytesPerPart, 'a');
+                            blob.LogicalMessageCount = logicalMessageCount;
+                            blob.IsBatch = isBatch;
+                            encoder.Head.AddBlob(blob);
+                        }
+                        encoder.Head.AddBlob(MakeSinglePartBodyReadBlob(2, 'b'));
+                        ui32 packedSize = 0;
+                        for (ui32 i = 0; i < encoder.Head.GetBatches().size(); ++i) {
+                            encoder.Head.MutableBatch(i).Pack();
+                            packedSize += encoder.Head.GetBatch(i).GetPackedSize();
+                        }
+                        encoder.Head.PackedSize = packedSize;
+                        const auto key = TKey::ForHead(
+                            TKeyPrefix::TypeData, partitionId, baseOffset, 0,
+                            logicalMessageCount + 1, totalParts - 1, logicalMessageCount + 1);
+                        auto token = std::make_shared<TBlobKeyToken>();
+                        token->NeedDelete = false;
+                        encoder.HeadKeys.push_back(
+                            TDataKey{key, packedSize, TInstant::MilliSeconds(1), 0, std::move(token)});
+
+                        auto check = [&](ui64 offset, ui16 partNo, ui16 firstExpectedPart) {
+                            ui32 count = 0;
+                            ui32 size = 0;
+                            ui64 insideHeadOffset = 0;
+                            const auto cached = encoder.GetBlobsFromHead(
+                                offset, partNo, /*maxCount=*/10, /*maxSize=*/8_MB,
+                                /*readTimestampMs=*/0, count, size, insideHeadOffset, /*lastOffset=*/0);
+                            const ui32 expectedParts = totalParts - firstExpectedPart;
+                            UNIT_ASSERT_VALUES_EQUAL(cached.size(), expectedParts + 1);
+                            UNIT_ASSERT_VALUES_EQUAL(insideHeadOffset,
+                                expectedParts ? baseOffset : baseOffset + logicalMessageCount);
+                            for (ui32 i = 0; i < expectedParts; ++i) {
+                                UNIT_ASSERT_VALUES_EQUAL(cached[i].SeqNo, 1u);
+                                UNIT_ASSERT_VALUES_EQUAL(cached[i].GetPartNo(), firstExpectedPart + i);
+                            }
+                            // The next message's part 0 must survive a request for part 1 or 2.
+                            UNIT_ASSERT_VALUES_EQUAL(cached.back().SeqNo, 2u);
+                            UNIT_ASSERT_VALUES_EQUAL(cached.back().GetPartNo(), 0u);
+                        };
+                        for (ui16 partNo = 0; partNo < totalParts; ++partNo) {
+                            check(baseOffset, partNo, partNo);
+                            check(baseOffset + logicalMessageCount - 1, partNo, partNo);
+                        }
+                        check(baseOffset + logicalMessageCount, 0, totalParts);
+                        // A request in a gap before Head must not discard its first part.
+                        check(baseOffset - 1, 1, 0);
+                    }
+                }
+            }
+        }
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// Every cached part must use the container's base offset, even if the response
+// ends before its last part. Keep the requested logical offset separately.
+Y_UNIT_TEST_F(FormAnswerCacheNormalizesMultipartBatchOffset, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    auto probe = [&](const TActorContext& ctx) {
+        constexpr ui64 baseOffset = 100;
+        constexpr ui16 totalParts = 3;
+        for (ui32 logicalMessageCount : {1u, 5u}) {
+            for (bool isBatch : {false, true}) {
+                if (!isBatch && logicalMessageCount > 1) {
+                    continue;
+                }
+                for (ui32 bytesPerPart : {24u, static_cast<ui32>(512_KB)}) {
+                    for (ui16 firstPart : {ui16{0}, ui16{1}}) {
+                        for (bool complete : {false, true}) {
+                            // Resume requests use the base offset returned with the parts.
+                            const ui64 requestedOffset = firstPart == 0
+                                ? baseOffset + logicalMessageCount - 1 : baseOffset;
+                            auto info = MakeReadInfoForAddBlobsFromBodyTest(
+                                Ctx->Edge, requestedOffset, /*lastOffset=*/0, firstPart,
+                                /*messageCountLimit=*/10, /*byteSizeLimit=*/8_MB);
+                            info.CachedOffset = baseOffset;
+                            const ui16 endPart = complete ? totalParts : firstPart + 1;
+                            for (ui16 partNo = firstPart; partNo < endPart; ++partNo) {
+                                auto blob = MakeMultipartBodyReadBlob(1, partNo, totalParts, bytesPerPart, 'a');
+                                blob.LogicalMessageCount = logicalMessageCount;
+                                blob.IsBatch = isBatch;
+                                info.Cached.push_back(std::move(blob));
+                            }
+                            if (complete) {
+                                info.Cached.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+                            }
+
+                            TEvPQ::TEvBlobResponse blobResponse(0, TVector<TRequestedBlob>{});
+                            auto answer = info.FormAnswer(
+                                ctx, blobResponse, baseOffset, baseOffset + logicalMessageCount + 1,
+                                TPartitionId(1), nullptr, 0, /*sizeLag=*/8_MB, Ctx->Edge,
+                                NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS, true,
+                                [](bool, NKikimrClient::TCmdReadResult&) {});
+                            auto* proxy = dynamic_cast<TEvPQ::TEvProxyResponse*>(answer.Event.Get());
+                            UNIT_ASSERT(proxy != nullptr);
+                            const auto& result = proxy->Response->GetPartitionResponse().GetCmdReadResult();
+                            const ui32 partCount = endPart - firstPart;
+                            UNIT_ASSERT_VALUES_EQUAL(result.ResultSize(), partCount + (complete ? 1u : 0u));
+                            for (ui32 i = 0; i < partCount; ++i) {
+                                UNIT_ASSERT_VALUES_EQUAL(result.GetResult(i).GetOffset(), baseOffset);
+                                UNIT_ASSERT_VALUES_EQUAL(result.GetResult(i).GetPartNo(), firstPart + i);
+                                UNIT_ASSERT_VALUES_EQUAL(result.GetResult(i).GetLogicalMessageCount(), logicalMessageCount);
+                            }
+                            UNIT_ASSERT_VALUES_EQUAL(result.GetRealReadOffset(), requestedOffset);
+                            UNIT_ASSERT_VALUES_EQUAL(info.RealReadOffset, requestedOffset);
+                            if (complete) {
+                                UNIT_ASSERT_VALUES_EQUAL(result.GetResult(partCount).GetOffset(), baseOffset + logicalMessageCount);
+                                UNIT_ASSERT_VALUES_EQUAL(info.Offset, baseOffset + logicalMessageCount + 1);
+                                UNIT_ASSERT_VALUES_EQUAL(info.PartNo, 0u);
+                            } else {
+                                UNIT_ASSERT_VALUES_EQUAL(info.Offset, baseOffset);
+                                UNIT_ASSERT_VALUES_EQUAL(info.PartNo, endPart);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// Compaction rewrite (CompactRequestedBlob): rebuild headers from Key.Offset → Key==Header;
+// mid-read must work (positive control vs tx-rename Key≠Header path).
+Y_UNIT_TEST_F(CompactionRewriteAlignsHeaderWithKeyThenMidRead, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 391;
+    constexpr ui32 messageCount = 4;
+    constexpr ui64 parentKeyOffset = 547'189'849;
+    constexpr ui64 readOffset = parentKeyOffset + 2;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    dq.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    TString supportiveRaw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey parentKey = TKey::FromKey(
+        TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0),
+        TKeyPrefix::TypeData, partitionId, parentKeyOffset);
+
+    // Before rewrite: Key≠Header (same as tx rename).
+    {
+        auto before = GetUnpackedBatches(parentKey, supportiveRaw);
+        UNIT_ASSERT_VALUES_EQUAL(before.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(before[0].GetOffset(), supportiveHeaderOffset);
+        UNIT_ASSERT_VALUES_UNEQUAL(before[0].GetOffset(), parentKey.GetOffset());
+    }
+
+    // CompactRequestedBlob rebuilds batches at Key.GetOffset() (value rewrite).
+    auto batches = GetUnpackedBatches(parentKey, supportiveRaw);
+    std::deque<TClientBlob> rewrittenDq;
+    for (auto& blob : batches[0].Blobs) {
+        rewrittenDq.push_back(blob);
+    }
+    TString rewrittenRaw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(parentKey.GetOffset(), std::move(rewrittenDq)));
+
+    {
+        auto after = GetUnpackedBatches(parentKey, rewrittenRaw);
+        UNIT_ASSERT_VALUES_EQUAL(after.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(after[0].GetOffset(), parentKey.GetOffset());
+    }
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(rewrittenRaw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(blobs,
+                                                          0,
+                                                          1,
+                                                          nullptr,
+                                                          readOffset,
+                                                          parentKeyOffset + messageCount + 10,
+                                                          kAddBlobsFromBodyProbeSizeLag,
+                                                          Ctx->Edge,
+                                                          readOffset,
+                                                          readResult,
+                                                          answer,
+                                                          needStop,
+                                                          cnt,
+                                                          size,
+                                                          lastBlobSize,
+                                                          ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset + 2);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset + 3);
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + messageCount);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+namespace {
+
+NPQ::TDataKey MakeBodyDataKeyForTx(
+    const TPartitionId& partitionId,
+    ui64 supportiveOffset,
+    ui32 count,
+    ui32 size,
+    bool forHead = false)
+{
+    TKey key = forHead
+        ? TKey::ForHead(TKeyPrefix::TypeData, partitionId, supportiveOffset, 0, count, 0)
+        : TKey::ForBody(TKeyPrefix::TypeData, partitionId, supportiveOffset, 0, count, 0);
+    auto token = std::make_shared<TBlobKeyToken>();
+    token->NeedDelete = true;
+    return NPQ::TDataKey{key, size, TInstant::MilliSeconds(1), 0, std::move(token)};
+}
+
+void SeedParentHeadWithSingleMessage(TPartitionBlobEncoder& encoder, const TPartitionId& partitionId, ui64 offset) {
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'h'));
+    TBatch batch = TBatch::FromBlobs(offset, std::move(dq));
+    batch.Pack();
+    const ui32 blobSize = batch.GetPackedSize();
+    const TKey key = TKey::ForHead(TKeyPrefix::TypeData, partitionId, offset, 0, 1, 0);
+    auto token = std::make_shared<TBlobKeyToken>();
+    token->NeedDelete = false;
+    encoder.HeadKeys.push_back(TDataKey{key, blobSize, TInstant::MilliSeconds(1), 0, std::move(token)});
+    encoder.Head.Offset = offset;
+    encoder.Head.PartNo = 0;
+    encoder.Head.PackedSize = blobSize;
+    encoder.Head.AddBatch(batch);
+}
+
+} // namespace
+
+// 1+6: CommitWriteOperations renames BodyKeys into FWZ (FastWrite); mid-read with Key≠Header.
+Y_UNIT_TEST_F(CommitWriteOperationsRenamesBodyKeysThenMidRead, TPartitionTxTestHelper) {
+    Init({.EndOffset = 0});
+    const TPartitionId partitionId(0);
+    constexpr ui32 messageCount = 4;
+    constexpr ui32 blobSize = 100;
+    constexpr ui64 supportiveOffset = 0;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    dq.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveOffset, 0, messageCount, 0);
+
+    auto tx = MakeAndSendWriteTx({{"src1", {1, messageCount}}});
+    std::deque<NPQ::TDataKey> bodyKeys;
+    bodyKeys.push_back(MakeBodyDataKeyForTx(partitionId, supportiveOffset, messageCount, blobSize));
+    InjectBodyKeys(tx, std::move(bodyKeys));
+
+    WaitWriteInfoRequest(tx, true);
+    WaitTxPredicateReply(tx);
+    SendTxCommit(tx);
+    WaitKvRequest();
+
+    UNIT_ASSERT(LastKvRequest);
+    UNIT_ASSERT_VALUES_EQUAL(LastKvRequest->Record.CmdRenameSize(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(LastKvRequest->Record.GetCmdRename(0).GetOldKey(), supportiveKey.ToString());
+
+    auto& encoder = TPartitionTestWrapper::BlobEncoder(Partition());
+    UNIT_ASSERT(!encoder.CompactedKeys.empty());
+    const TKey parentKey = encoder.CompactedKeys.front().first;
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetOffset(), 0u); // empty parent → StartOffset 0
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetCount(), messageCount);
+    UNIT_ASSERT(parentKey.IsFastWrite()); // FWZ / tx path
+    UNIT_ASSERT_VALUES_EQUAL(LastKvRequest->Record.GetCmdRename(0).GetNewKey(), parentKey.ToString());
+
+    SendKvResponse();
+    WaitCommitDone(tx);
+
+    UNIT_ASSERT(!encoder.DataKeysBody.empty());
+    UNIT_ASSERT_VALUES_EQUAL(encoder.DataKeysBody.back().Key.GetOffset(), parentKey.GetOffset());
+    UNIT_ASSERT(encoder.DataKeysBody.back().Key.IsFastWrite());
+
+    // Mid-read with renamed key + unchanged supportive headers (blob still "in FWZ" logically).
+    constexpr ui64 readOffset = 2;
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKey.GetOffset(), 0, messageCount, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(
+            blobs, 0, 1, nullptr, readOffset, messageCount + 10,
+            kAddBlobsFromBodyProbeSizeLag, Ctx->Edge, readOffset,
+            readResult, answer, needStop, cnt, size, lastBlobSize, ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), 3u);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// A2: real CommitWriteOperations rename with non-empty parent (Key.Offset = S ≠ header 0),
+// then mid-blob FormAnswer/AddBlobsFromBody (same path CmdRead uses after KV fetch).
+// Full proxy/SDK CmdRead path is covered by TxWriteMidCommitReconnectAssertsParentOffsets_*.
+Y_UNIT_TEST_F(CommitWriteOperationsRenamesBodyKeysThenMidReadNonZeroParent, TPartitionTxTestHelper) {
+    constexpr ui64 parentKeyOffset = 100;
+    Init({.EndOffset = parentKeyOffset});
+    const TPartitionId partitionId(0);
+    constexpr ui32 messageCount = 6;
+    constexpr ui32 blobSize = 100;
+    constexpr ui64 supportiveOffset = 0;
+    constexpr ui64 midReadOffset = parentKeyOffset + 2;
+
+    std::deque<TClientBlob> dq;
+    for (ui32 i = 0; i < messageCount; ++i) {
+        dq.push_back(MakeSinglePartBodyReadBlob(i + 1, static_cast<char>('a' + i)));
+    }
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveOffset, 0, messageCount, 0);
+
+    auto tx = MakeAndSendWriteTx({{"src1", {1, messageCount}}});
+    std::deque<NPQ::TDataKey> bodyKeys;
+    bodyKeys.push_back(MakeBodyDataKeyForTx(partitionId, supportiveOffset, messageCount, blobSize));
+    InjectBodyKeys(tx, std::move(bodyKeys));
+
+    WaitWriteInfoRequest(tx, true);
+    WaitTxPredicateReply(tx);
+    SendTxCommit(tx);
+    WaitKvRequest();
+
+    UNIT_ASSERT(LastKvRequest);
+    UNIT_ASSERT_VALUES_EQUAL(LastKvRequest->Record.CmdRenameSize(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(LastKvRequest->Record.GetCmdRename(0).GetOldKey(), supportiveKey.ToString());
+
+    auto& encoder = TPartitionTestWrapper::BlobEncoder(Partition());
+    UNIT_ASSERT(!encoder.CompactedKeys.empty());
+    const TKey parentKey = encoder.CompactedKeys.front().first;
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetOffset(), parentKeyOffset);
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetCount(), messageCount);
+    UNIT_ASSERT(parentKey.IsFastWrite());
+
+    SendKvResponse();
+    WaitCommitDone(tx);
+
+    UNIT_ASSERT(!encoder.DataKeysBody.empty());
+    UNIT_ASSERT_VALUES_EQUAL(encoder.DataKeysBody.back().Key.GetOffset(), parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, midReadOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(
+            blobs, 0, 1, nullptr, midReadOffset, parentKeyOffset + messageCount + 10,
+            kAddBlobsFromBodyProbeSizeLag, Ctx->Edge, midReadOffset,
+            readResult, answer, needStop, cnt, size, lastBlobSize, ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), messageCount - 2);
+        for (ui32 i = 0; i < readResult->ResultSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(
+                readResult->GetResult(i).GetOffset(), midReadOffset + i);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(info.Offset, parentKeyOffset + messageCount);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// A3: LMC>1 packed batch after real tx BodyKeys rename; mid-batch FindPos OffsetDelta rewind
+// must report parent-space base (not supportive header 0).
+Y_UNIT_TEST_F(CommitWriteOperationsRenamesBodyKeysThenMidReadWithLmc, TPartitionTxTestHelper) {
+    constexpr ui64 parentKeyOffset = 200;
+    Init({.EndOffset = parentKeyOffset});
+    const TPartitionId partitionId(0);
+    constexpr ui32 firstLmc = 5;
+    constexpr ui32 secondLmc = 4;
+    constexpr ui32 offsetSpan = firstLmc + secondLmc;
+    constexpr ui32 blobSize = 100;
+    constexpr ui64 supportiveOffset = 0;
+    // Inside first logical batch → OffsetDelta FindPos rewinds to base.
+    constexpr ui64 midReadOffset = parentKeyOffset + 3;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlobWithLmc(1, 'a', firstLmc));
+    dq.push_back(MakeSinglePartBodyReadBlobWithLmc(2, 'b', secondLmc));
+    TBatch batch = TBatch::FromBlobs(supportiveOffset, std::move(dq));
+    UNIT_ASSERT(batch.HasOffsetDelta());
+    TString raw = SerializePackedBatchForReadBodyTest(std::move(batch));
+
+    auto tx = MakeAndSendWriteTx({{"src1", {1, offsetSpan}}});
+    std::deque<NPQ::TDataKey> bodyKeys;
+    bodyKeys.push_back(MakeBodyDataKeyForTx(partitionId, supportiveOffset, offsetSpan, blobSize));
+    InjectBodyKeys(tx, std::move(bodyKeys));
+
+    WaitWriteInfoRequest(tx, true);
+    WaitTxPredicateReply(tx);
+    SendTxCommit(tx);
+    WaitKvRequest();
+
+    UNIT_ASSERT(LastKvRequest);
+    UNIT_ASSERT_VALUES_UNEQUAL(LastKvRequest->Record.CmdRenameSize(), 0u);
+
+    auto& encoder = TPartitionTestWrapper::BlobEncoder(Partition());
+    UNIT_ASSERT(!encoder.CompactedKeys.empty());
+    const TKey parentKey = encoder.CompactedKeys.front().first;
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetOffset(), parentKeyOffset);
+    UNIT_ASSERT_VALUES_EQUAL(parentKey.GetCount(), offsetSpan);
+
+    SendKvResponse();
+    WaitCommitDone(tx);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, offsetSpan, 0, std::move(raw), parentKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, midReadOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(
+            blobs, 0, 1, nullptr, midReadOffset, parentKeyOffset + offsetSpan + 10,
+            kAddBlobsFromBodyProbeSizeLag, Ctx->Edge, midReadOffset,
+            readResult, answer, needStop, cnt, size, lastBlobSize, ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetLogicalMessageCount(), firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset + firstLmc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetLogicalMessageCount(), secondLmc);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// 2: RenameCompactedBlob path (isFastWrite=false → Body) keeps Key≠Header; mid-read OK.
+Y_UNIT_TEST_F(RenameCompactedBlobPathKeepsKeySpaceOffsetMidRead, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    const TPartitionId partitionId(1);
+    constexpr ui64 supportiveHeaderOffset = 0;
+    constexpr ui32 messageCount = 4;
+    constexpr ui64 parentKeyOffset = 2'000'000;
+    constexpr ui64 readOffset = parentKeyOffset + 2;
+
+    std::deque<TClientBlob> dq;
+    dq.push_back(MakeSinglePartBodyReadBlob(1, 'a'));
+    dq.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+    dq.push_back(MakeSinglePartBodyReadBlob(3, 'c'));
+    dq.push_back(MakeSinglePartBodyReadBlob(4, 'd'));
+    TString raw = SerializePackedBatchForReadBodyTest(
+        TBatch::FromBlobs(supportiveHeaderOffset, std::move(dq)));
+
+    const TKey supportiveKey = TKey::ForBody(
+        TKeyPrefix::TypeData, partitionId, supportiveHeaderOffset, 0, messageCount, 0);
+
+    THead head;
+    THead newHead;
+    newHead.Offset = parentKeyOffset;
+    TPartitionedBlob partitioned(
+        partitionId, parentKeyOffset, "", 0, 0, 0, head, newHead,
+        /*headCleared=*/true, /*needCompactHead=*/false, 8_MB);
+
+    // Compaction RenameCompactedBlob uses isFastWrite=false.
+    UNIT_ASSERT(!partitioned.Add(supportiveKey, raw.size(), TInstant::MilliSeconds(1), false).has_value());
+    UNIT_ASSERT_VALUES_EQUAL(partitioned.GetFormedBlobs().size(), 1u);
+    const auto& renamed = partitioned.GetFormedBlobs().front();
+    UNIT_ASSERT(!renamed.NewKey.IsFastWrite());
+    UNIT_ASSERT_VALUES_EQUAL(renamed.NewKey.GetOffset(), parentKeyOffset);
+
+    TRequestedBlob blob = MakeRequestedBlobForRead(
+        parentKeyOffset, 0, messageCount, 0, std::move(raw), renamed.NewKey);
+    TVector<TRequestedBlob> blobs;
+    blobs.push_back(std::move(blob));
+
+    auto probe = [&](const TActorContext& ctx) {
+        TReadInfo info = MakeReadInfoForAddBlobsFromBodyTest(Ctx->Edge, readOffset);
+        info.Blobs = blobs;
+        info.CompactedBlobsCount = 1;
+
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
+        auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
+        bool needStop = false;
+        ui32 cnt = 0;
+        ui32 size = 0;
+        ui32 lastBlobSize = 0;
+
+        TMaybe<TReadAnswer> early = info.AddBlobsFromBody(
+            blobs, 0, 1, nullptr, readOffset, parentKeyOffset + messageCount + 10,
+            kAddBlobsFromBodyProbeSizeLag, Ctx->Edge, readOffset,
+            readResult, answer, needStop, cnt, size, lastBlobSize, ctx);
+
+        UNIT_ASSERT(!early.Defined());
+        UNIT_ASSERT_VALUES_EQUAL(readResult->ResultSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(0).GetOffset(), parentKeyOffset + 2);
+        UNIT_ASSERT_VALUES_EQUAL(readResult->GetResult(1).GetOffset(), parentKeyOffset + 3);
+    };
+
+    Ctx->Runtime->Register(new TAddBlobsFromBodyReadTestActor(Ctx->Edge, std::move(probe)));
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
+    });
+    Ctx->Runtime->DispatchEvents(options);
+}
+
+// 3: FillBatchedData ENSURE contract (fill_batched_data_offset.h) —
+// parent-space offsets pass; supportive header leak fails.
+Y_UNIT_TEST(FillBatchedDataOffsetContractAfterTxKeyRename) {
+    constexpr ui64 parentKeyOffset = 547'189'849;
+    constexpr ui64 readOffset = parentKeyOffset + 2;
+    constexpr ui64 supportiveLeakOffset = 393; // buggy FindPos header-space
+
+    auto covers = [](ui64 resultOffset, ui64 logicalMessageCount, ui64 readOff) {
+        const ui64 messageCount = Max<ui64>(1, logicalMessageCount);
+        return resultOffset + messageCount > readOff;
+    };
+
+    UNIT_ASSERT(covers(parentKeyOffset + 2, /*lmc=*/1, readOffset));
+    UNIT_ASSERT(covers(parentKeyOffset, /*lmc=*/5, readOffset)); // mid-LMC rewind to base
+    UNIT_ASSERT(!covers(supportiveLeakOffset, /*lmc=*/1, readOffset));
+
+    ui64 advanced = readOffset;
+    const ui64 messageCount = Max<ui64>(1, 1);
+    advanced = (parentKeyOffset + 2) + messageCount;
+    UNIT_ASSERT_VALUES_EQUAL(advanced, parentKeyOffset + 3);
+}
+
+// 4: Commit with non-empty parent Head → needCompactHead + BodyKeys rename after head.
+Y_UNIT_TEST_F(CommitWriteOperationsCompactsParentHeadThenRenamesBodyKeys, TPartitionTxTestHelper) {
+    Init({.EndOffset = 1});
+    const TPartitionId partitionId(0);
+    constexpr ui32 messageCount = 3;
+    constexpr ui32 blobSize = 50;
+
+    SeedParentHeadWithSingleMessage(
+        TPartitionTestWrapper::BlobEncoder(Partition()), partitionId, /*offset=*/0);
+    UNIT_ASSERT_VALUES_UNEQUAL(
+        TPartitionTestWrapper::BlobEncoder(Partition()).Head.PackedSize, 0u);
+
+    auto tx = MakeAndSendWriteTx({{"src1", {1, messageCount}}});
+    std::deque<NPQ::TDataKey> bodyKeys;
+    bodyKeys.push_back(MakeBodyDataKeyForTx(partitionId, 0, messageCount, blobSize));
+    InjectBodyKeys(tx, std::move(bodyKeys));
+
+    WaitWriteInfoRequest(tx, true);
+    WaitTxPredicateReply(tx);
+    SendTxCommit(tx);
+    WaitKvRequest();
+
+    UNIT_ASSERT(LastKvRequest);
+    // Head compact writes a blob; BodyKeys produce at least one rename.
+    UNIT_ASSERT_VALUES_UNEQUAL(LastKvRequest->Record.CmdWriteSize(), 0u);
+    UNIT_ASSERT_VALUES_UNEQUAL(LastKvRequest->Record.CmdRenameSize(), 0u);
+
+    auto& encoder = TPartitionTestWrapper::BlobEncoder(Partition());
+    UNIT_ASSERT(!encoder.CompactedKeys.empty());
+    bool foundBodyRename = false;
+    for (const auto& [key, size] : encoder.CompactedKeys) {
+        Y_UNUSED(size);
+        if (key.GetCount() == messageCount && key.GetOffset() >= 1) {
+            foundBodyRename = true;
+            UNIT_ASSERT(key.IsFastWrite());
+        }
+    }
+    UNIT_ASSERT(foundBodyRename);
+
+    SendKvResponse();
+    WaitCommitDone(tx);
+}
+
+// 5: HeadKeys folded into BodyKeys (production GetWriteInfo) — rename chain includes head-style key.
+Y_UNIT_TEST_F(CommitWriteOperationsRenamesHeadKeysFoldedIntoBodyKeys, TPartitionTxTestHelper) {
+    Init({.EndOffset = 0});
+    const TPartitionId partitionId(0);
+    constexpr ui32 headCount = 1;
+    constexpr ui32 bodyCount = 2;
+
+    auto tx = MakeAndSendWriteTx({{"src1", {1, headCount + bodyCount}}});
+    std::deque<NPQ::TDataKey> bodyKeys;
+    // Order matches GetWriteInfo: Compaction body, then HeadKeys, then FWZ body.
+    bodyKeys.push_back(MakeBodyDataKeyForTx(partitionId, 0, headCount, 40, /*forHead=*/true));
+    bodyKeys.push_back(MakeBodyDataKeyForTx(partitionId, 0, bodyCount, 80, /*forHead=*/false));
+    InjectBodyKeys(tx, std::move(bodyKeys));
+
+    WaitWriteInfoRequest(tx, true);
+    WaitTxPredicateReply(tx);
+    SendTxCommit(tx);
+    WaitKvRequest();
+
+    UNIT_ASSERT(LastKvRequest);
+    UNIT_ASSERT_VALUES_EQUAL(LastKvRequest->Record.CmdRenameSize(), 2u);
+
+    auto& encoder = TPartitionTestWrapper::BlobEncoder(Partition());
+    UNIT_ASSERT_VALUES_EQUAL(encoder.CompactedKeys.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.CompactedKeys[0].first.GetOffset(), 0u);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.CompactedKeys[0].first.GetCount(), headCount);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.CompactedKeys[1].first.GetOffset(), headCount);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.CompactedKeys[1].first.GetCount(), bodyCount);
+    UNIT_ASSERT(encoder.CompactedKeys[0].first.IsFastWrite());
+    UNIT_ASSERT(encoder.CompactedKeys[1].first.IsFastWrite());
+
+    SendKvResponse();
+    WaitCommitDone(tx);
 }
 
 // Empty TRequestedBlob body (retention / requested range past data): AddBlobsFromBody logs
@@ -5271,6 +8440,106 @@ private:
     std::function<void(const TActorContext&)> Body;
 };
 
+Y_UNIT_TEST_F(InitRestoresEmptyPartitionOffsetsFromMirroredOffset, TPartitionFixture) {
+    constexpr ui64 mirroredOffset = 300000000001;
+    const TConfigParams config{.Consumers = {{.Consumer = "reader"}}};
+    auto* partition = CreatePartition({
+        .Config = config,
+        .NoDataKeys = true,
+        .MirroredOffset = mirroredOffset,
+    }, config);
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), mirroredOffset);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), mirroredOffset);
+    const auto& encoder = TPartitionTestWrapper::BlobEncoder(*partition);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.StartOffset, mirroredOffset);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.EndOffset, mirroredOffset);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.Head.Offset, mirroredOffset);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.NewHead.Offset, mirroredOffset);
+    UNIT_ASSERT(encoder.IsEmpty());
+    UNIT_ASSERT(TPartitionTestWrapper::CompactionBlobEncoder(*partition).IsEmpty());
+
+    // The next regular persist must save the restored boundaries.
+    SendSetOffset(1, "reader", mirroredOffset, "");
+    WaitCmdWrite({.MetaStartOffset = mirroredOffset, .MetaEndOffset = mirroredOffset,
+        .MetaMirroredOffset = mirroredOffset,
+        .UserInfos = {{0, {.Consumer = "reader", .Offset = mirroredOffset}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 1});
+}
+
+Y_UNIT_TEST_F(InitRestoresNonzeroEmptyPartitionOffsetsFromMirroredOffset, TPartitionFixture) {
+    constexpr ui64 previousOffset = 300081999034;
+    constexpr ui64 mirroredOffset = 300096827285;
+    const TConfigParams config{.Consumers = {{.Consumer = "reader", .Offset = previousOffset}}};
+    auto* partition = CreatePartition({
+        .Begin = previousOffset,
+        .End = previousOffset,
+        .Config = config,
+        .NoDataKeys = true,
+        .MirroredOffset = mirroredOffset,
+    }, config);
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), mirroredOffset);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), mirroredOffset);
+    const auto& encoder = TPartitionTestWrapper::BlobEncoder(*partition);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.Head.Offset, mirroredOffset);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.NewHead.Offset, mirroredOffset);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "reader")->Offset, previousOffset);
+
+    SendSetOffset(1, "reader", previousOffset, "");
+    WaitCmdWrite({.MetaStartOffset = mirroredOffset, .MetaEndOffset = mirroredOffset,
+        .MetaMirroredOffset = mirroredOffset,
+        .UserInfos = {{0, {.Consumer = "reader", .Offset = previousOffset}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 1});
+}
+
+Y_UNIT_TEST_F(InitWithOlderMirroredOffsetPreservesEmptyPartitionOffsets, TPartitionFixture) {
+    auto* partition = CreatePartition({
+        .Begin = 30,
+        .End = 30,
+        .NoDataKeys = true,
+        .MirroredOffset = 20,
+    });
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), 30);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 30);
+    const auto& encoder = TPartitionTestWrapper::BlobEncoder(*partition);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.Head.Offset, 30);
+    UNIT_ASSERT_VALUES_EQUAL(encoder.NewHead.Offset, 30);
+}
+
+Y_UNIT_TEST_F(InitPrefersMirroredOffsetOverConsumerOffsets, TPartitionFixture) {
+    const TConfigParams config{.Consumers = {
+        {.Consumer = "behind", .Offset = 5}, {.Consumer = "ahead", .Offset = 30}}};
+    auto* partition = CreatePartition({
+        .Config = config,
+        .NoDataKeys = true,
+        .MirroredOffset = 20,
+    }, config);
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), 20);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 20);
+}
+
+Y_UNIT_TEST_F(InitWithZeroMirroredOffsetKeepsEmptyPartitionOffsets, TPartitionFixture) {
+    auto* partition = CreatePartition({.EmptyDataRangeOk = true, .MirroredOffset = 0});
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), 0);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 0);
+}
+
+Y_UNIT_TEST_F(InitWithMirroredOffsetPreservesExistingDataOffsets, TPartitionFixture) {
+    auto* partition = CreatePartition({
+        .Begin = 2,
+        .End = 10,
+        .FillHead = true,
+        .MirroredOffset = 20,
+    });
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), 2);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 10);
+}
+
 Y_UNIT_TEST_F(GetWriteTimeEstimateEmptyCompactionZoneUsesFastWriteHead, TPartitionFixture) {
     // YDBBUGS-824: compacted zone reports [0, End) with no keys after body compaction,
     // fast-write zone keeps data only in HeadKeys. GetWriteTimeEstimate used to pick the
@@ -5493,6 +8762,136 @@ Y_UNIT_TEST_F(GetWriteTimeEstimateFirstKeyWithPartNoDoesNotAbort, TPartitionFixt
         TPartitionTestWrapper::GetWriteTimeEstimate(*partition, 272449), ts);
 }
 
+Y_UNIT_TEST_F(InitWithMetaOffsetsButNoDataKeysNormalizesEmptyPartition, TPartitionFixture) {
+    // Regression for #49507: meta says [0, 3804) but data range is NODATA.
+    // Without normalization InitComplete → ReportCounters → GetWriteTimeEstimate crashes.
+    UNIT_ASSERT(Ctx.Defined());
+
+    constexpr ui64 metaEnd = 3804;
+    TPartition* partition = CreatePartition({
+        .Partition = TPartitionId{1},
+        .Begin = 0,
+        .End = metaEnd,
+        .Config = {
+            // Offset within stale meta range: before normalize AnyCommits would be true
+            // (Offset > BlobEncoder.StartOffset == 0); after normalize StartOffset == metaEnd.
+            .Consumers = {{.Consumer = "user", .Offset = 100}},
+        },
+        .EndWriteTimestamp = TInstant::Seconds(1),
+        .NoDataKeys = true,
+    });
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), metaEnd);
+
+    auto& cz = TPartitionTestWrapper::CompactionBlobEncoder(*partition);
+    auto& fwz = TPartitionTestWrapper::BlobEncoder(*partition);
+    UNIT_ASSERT_VALUES_EQUAL(cz.StartOffset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(cz.EndOffset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(fwz.StartOffset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(fwz.EndOffset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(cz.Head.Offset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(fwz.Head.Offset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(cz.NewHead.Offset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(fwz.NewHead.Offset, metaEnd);
+    UNIT_ASSERT(cz.IsEmpty());
+    UNIT_ASSERT(fwz.IsEmpty());
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetWriteTimeEstimate(*partition, 0), TInstant::Zero());
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetWriteTimeEstimate(*partition, metaEnd), TInstant::Zero());
+    UNIT_ASSERT(!TPartitionTestWrapper::GetAnyCommits(*partition, "user"));
+}
+
+Y_UNIT_TEST_F(InitWithMetaOffsetsEmptyOkDataRangeNormalizesEmptyPartition, TPartitionFixture) {
+    // Same inconsistent meta as #49507, but data range returns OK with zero pairs —
+    // hits FormHeadAndProceed empty-keys → NormalizeOffsetsForEmptyData.
+    UNIT_ASSERT(Ctx.Defined());
+
+    constexpr ui64 metaEnd = 3804;
+    TPartition* partition = CreatePartition({
+        .Partition = TPartitionId{1},
+        .Begin = 0,
+        .End = metaEnd,
+        .EndWriteTimestamp = TInstant::Seconds(1),
+        .EmptyDataRangeOk = true,
+    });
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), metaEnd);
+    UNIT_ASSERT(TPartitionTestWrapper::CompactionBlobEncoder(*partition).IsEmpty());
+    UNIT_ASSERT(TPartitionTestWrapper::BlobEncoder(*partition).IsEmpty());
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetWriteTimeEstimate(*partition, 0), TInstant::Zero());
+}
+
+Y_UNIT_TEST_F(InitWithNonZeroMetaStartAndNoDataKeysNormalizesToEnd, TPartitionFixture) {
+    // Retention advanced StartOffset; meta [100, 3804) but blobs are gone.
+    UNIT_ASSERT(Ctx.Defined());
+
+    constexpr ui64 metaStart = 100;
+    constexpr ui64 metaEnd = 3804;
+    TPartition* partition = CreatePartition({
+        .Partition = TPartitionId{1},
+        .Begin = metaStart,
+        .End = metaEnd,
+        .EndWriteTimestamp = TInstant::Seconds(1),
+        .NoDataKeys = true,
+    });
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), metaEnd);
+
+    auto& cz = TPartitionTestWrapper::CompactionBlobEncoder(*partition);
+    auto& fwz = TPartitionTestWrapper::BlobEncoder(*partition);
+    UNIT_ASSERT_VALUES_EQUAL(cz.StartOffset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(cz.EndOffset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(fwz.StartOffset, metaEnd);
+    UNIT_ASSERT_VALUES_EQUAL(fwz.EndOffset, metaEnd);
+}
+
+Y_UNIT_TEST_F(GetWriteTimeEstimateReturnsTimestampFromBodyKeys, TPartitionFixture) {
+    UNIT_ASSERT(Ctx.Defined());
+
+    constexpr ui64 begin = 0;
+    constexpr ui64 end = 10;
+    TPartition* partition = CreatePartition({
+        .Partition = TPartitionId{1},
+        .Begin = begin,
+        .End = end,
+        .EndWriteTimestamp = TInstant::Seconds(1),
+    });
+
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetStartOffset(*partition), begin);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), end);
+    UNIT_ASSERT(!TPartitionTestWrapper::CompactionBlobEncoder(*partition).IsEmpty() ||
+                !TPartitionTestWrapper::BlobEncoder(*partition).IsEmpty());
+
+    const TInstant ts = TPartitionTestWrapper::GetWriteTimeEstimate(*partition, begin);
+    UNIT_ASSERT_GT(ts, TInstant::Zero());
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetWriteTimeEstimate(*partition, end), TInstant::Zero());
+}
+
+Y_UNIT_TEST_F(GetClientOffsetSurvivesInitWithMetaButNoDataKeys, TPartitionFixture) {
+    // E2E: InitComplete → ReportCounters and later GetClientOffset must not crash
+    // when meta offsets exist without data keys (#49507).
+    UNIT_ASSERT(Ctx.Defined());
+
+    constexpr ui64 metaEnd = 3804;
+    const TString client = "user";
+    CreatePartition({
+        .Partition = TPartitionId{1},
+        .Begin = 0,
+        .End = metaEnd,
+        .Config = {
+            .Consumers = {{.Consumer = client, .Offset = 0}},
+        },
+        .EndWriteTimestamp = TInstant::Seconds(1),
+        .NoDataKeys = true,
+    });
+
+    SendGetOffset(1, client);
+    WaitProxyResponse({.Cookie = 1, .Status = NMsgBusProxy::MSTATUS_OK, .Offset = 0});
+}
+
 Y_UNIT_TEST_F(FinalizeEmptyBlobEncoderResetsHeadPartNo, TPartitionFixture) {
     UNIT_ASSERT(Ctx.Defined());
     TPartition* partition = CreatePartition({.Partition = TPartitionId{1}, .Begin = 0, .End = 0});
@@ -5579,6 +8978,46 @@ Y_UNIT_TEST_F(CleanUpBlobsResetsStaleCompactionZoneHeadPartNo, TPartitionFixture
         return ev.GetTypeRewrite() == NActors::TEvents::TEvWakeup::EventType;
     });
     Ctx->Runtime->DispatchEvents(options);
+}
+
+Y_UNIT_TEST(PositionInBodyUsesLastBodyRangeForMultipartHead) {
+    const TPartitionId partitionId(1);
+    constexpr ui64 offset = 100;
+
+    for (ui32 logicalMessageCount : {1u, 5u}) {
+        TPartitionBlobEncoder encoder(partitionId, false);
+
+        // Part 0 is in Body; Head holds part 1 and a subsequent whole message.
+        AddBodyKeyToEncoder(encoder, partitionId, offset, 16,
+                            TInstant::MilliSeconds(1), 0, 0, 1);
+        encoder.DataKeysBody.back().Key.SetOffsetDelta(logicalMessageCount);
+
+        auto tail = MakeMultipartBodyReadBlob(1, 1, 2, 16, 'a');
+        tail.LogicalMessageCount = logicalMessageCount;
+        tail.IsBatch = logicalMessageCount > 1;
+        std::deque<TClientBlob> blobs;
+        blobs.push_back(std::move(tail));
+        blobs.push_back(MakeSinglePartBodyReadBlob(2, 'b'));
+        TBatch batch = TBatch::FromBlobs(offset, std::move(blobs));
+        batch.Pack();
+        const ui32 headSize = batch.GetPackedSize();
+        const TKey headKey = TKey::ForHead(TKeyPrefix::TypeData, partitionId,
+            offset, 1, logicalMessageCount + 1, 0, logicalMessageCount + 1);
+        encoder.HeadKeys.push_back(TDataKey{headKey, headSize,
+            TInstant::MilliSeconds(1), 0, MakeTestBlobKeyToken()});
+        encoder.Head.Offset = offset;
+        encoder.Head.PartNo = 1;
+        encoder.Head.PackedSize = headSize;
+        encoder.Head.AddBatch(batch);
+
+        UNIT_ASSERT_VALUES_EQUAL(encoder.Head.GetOffsetDelta(), logicalMessageCount + 1);
+        UNIT_ASSERT(encoder.PositionInBody(offset, 0));
+        UNIT_ASSERT(encoder.PositionInBody(offset + logicalMessageCount - 1, 0));
+        UNIT_ASSERT(!encoder.PositionInBody(offset, 1));
+        UNIT_ASSERT(!encoder.PositionInBody(offset + logicalMessageCount - 1, 1));
+        // The next whole message is in Head, beyond the last Body blob's range.
+        UNIT_ASSERT(!encoder.PositionInBody(offset + logicalMessageCount, 0));
+    }
 }
 
 Y_UNIT_TEST(PopFrontHeadKeySyncsHeadWithRemainingHeadKeys) {

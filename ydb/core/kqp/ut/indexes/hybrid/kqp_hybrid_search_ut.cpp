@@ -2059,6 +2059,31 @@ Y_UNIT_TEST_SUITE(KqpHybridSearch) {
         UNIT_ASSERT_VALUES_EQUAL((std::vector<ui64>{1u, 2u}), keys);
     }
 
+    // Regression test for "TKqpTasksGraph(): requirement resultsSize == 1 failed" on hybrid search.
+    // The bug only reproduced without EnableVectorSearchActor.
+    Y_UNIT_TEST(ScanScriptingWithPrefixedIndexes) {
+        auto kikimr = MakeRunnerWithCompact(/*compact=*/true, /*enableFulltextPrefix=*/true);
+        auto db = kikimr.GetQueryClient();
+        CreateDocs(db);
+        UpsertDocs(db);
+        AddPrefixedFulltextIndex(db);
+        AddPrefixedVectorIndex(db);
+
+        NScripting::TScriptingClient client(kikimr.GetDriver());
+        auto it = client.StreamExecuteYqlScript(TargetDecl + R"sql(
+            SELECT Key FROM `/Root/Docs`
+            WHERE Category = "a"
+            ORDER BY HybridRank(
+                FullTextScore(Text, "cats"),
+                Knn::CosineDistance(Embedding, $target),
+                ("ft_idx", "vp_idx") AS Indexes)
+            LIMIT 4;
+        )sql").ExtractValueSync();
+
+        UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+        CompareYson(R"([[[1u]];[[2u]]])", CollectStreamResult(it).ResultSetYson);
+    }
+
     Y_UNIT_TEST(UsesFullPrefixWithPkInVectorIndex) {
         auto kikimr = MakeRunner();
         auto db = kikimr.GetQueryClient();

@@ -291,13 +291,19 @@ struct TTestSchema {
 
     static TString CreateTableTxBody(ui64 pathId, const std::vector<NArrow::NTest::TTestColumn>& columns,
         const std::vector<NArrow::NTest::TTestColumn>& pk, const TTableSpecials& specialsExt = {}, ui64 generation = 0) {
+        return CreateTableTxBody(pathId, false, columns, pk, specialsExt, generation);
+    }
+
+    static TString CreateTableTxBody(ui64 pathId, bool standalone, const std::vector<NArrow::NTest::TTestColumn>& columns,
+        const std::vector<NArrow::NTest::TTestColumn>& pk, const TTableSpecials& specialsExt = {}, ui64 generation = 0) {
         auto specials = specialsExt;
         NKikimrTxColumnShard::TSchemaTxBody tx;
         tx.MutableSeqNo()->SetGeneration(generation);
         auto* table = tx.MutableEnsureTables()->AddTables();
         NColumnShard::TSchemeShardLocalPathId::FromRawValue(pathId).ToProto(*table);
-
-        {   // preset
+        if (standalone) {
+            InitSchema(columns, pk, specials, table->MutableSchema());
+        } else {
             auto* preset = table->MutableSchemaPreset();
             preset->SetId(1);
             preset->SetName("default");

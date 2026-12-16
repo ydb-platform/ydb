@@ -2128,14 +2128,16 @@ Y_UNIT_TEST(SelectWithFulltextLikeBinaryEscape) {
         }
     }
 
-    const auto guardedParams = FulltextPatternParams("abc!\\!def");
-    const auto guarded = db.ExecuteQuery(R"sql(
+    const auto escapedParams = FulltextPatternParams(R"(abc!\!def)");
+    const auto escaped = db.ExecuteQuery(R"sql(
         DECLARE $pattern AS String;
         SELECT Key FROM `/Root/Texts` VIEW fulltext_idx
         WHERE Text LIKE $pattern ESCAPE '!';
-    )sql", NYdb::NQuery::TTxControl::NoTx(), guardedParams).ExtractValueSync();
-    UNIT_ASSERT_VALUES_EQUAL_C(guarded.GetStatus(), EStatus::SUCCESS, guarded.GetIssues().ToString());
-    CompareYson("[[[3u]]]", FormatResultSetYson(guarded.GetResultSet(0)));
+    )sql", NYdb::NQuery::TTxControl::NoTx(), escapedParams,
+        NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(escaped.GetStatus(), EStatus::SUCCESS, escaped.GetIssues().ToString());
+    CompareYson("[[[3u]]]", FormatResultSetYson(escaped.GetResultSet(0)));
+    AssertTableStats(escaped, "/Root/Texts", {.ExpectedReads = 1});
     for (const bool matchFirst : {false, true}) {
         const char* match = "FulltextMatch(Text, 'abc')";
         const char* like = "Text LIKE $pattern ESCAPE '!'";
@@ -2143,7 +2145,7 @@ Y_UNIT_TEST(SelectWithFulltextLikeBinaryEscape) {
             DECLARE $pattern AS String;
             SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE %s AND %s ORDER BY Key;
         )sql", matchFirst ? match : like, matchFirst ? like : match);
-        const auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), guardedParams).ExtractValueSync();
+        const auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), escapedParams).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         CompareYson("[[[3u]]]", FormatResultSetYson(result.GetResultSet(0)));
     }
@@ -3193,7 +3195,7 @@ Y_UNIT_TEST(NgramScanFallback) {
     UpsertTexts(db);
     auto upsert = db.ExecuteQuery(R"sql(
         UPSERT INTO `/Root/Texts` (Key, Text) VALUES
-            (0, NULL), (1, ""), (2, "unrelated"), (500, "ab"), (600, "é");
+            (0, NULL), (1, ""), (2, "unrelated Arc!\\yt"), (500, "ab"), (600, "é");
     )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
 
@@ -3221,6 +3223,18 @@ Y_UNIT_TEST(NgramScanFallback) {
     const TString wildcard = "FulltextMatch(Text, $pattern, \"Wildcard\" AS Mode)";
     const TString fallbackInfo = "fulltext_idx: fallback when analyzer extracts no search terms";
     const TString postingTable = TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable;
+    const auto assertPostingReads = [&](const auto& result) {
+        ui64 postingReads = 0;
+        const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
+        for (const auto& phase : stats.query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == postingTable) {
+                    postingReads += access.reads().rows();
+                }
+            }
+        }
+        UNIT_ASSERT_GT(postingReads, 0);
+    };
 
     for (bool edge : {false, true}) {
         AddIndexNGram(db, 3, 3, false, edge);
@@ -3241,19 +3255,28 @@ Y_UNIT_TEST(NgramScanFallback) {
             } else if (pattern == "cat%") {
                 // Three candidates are looked up, then the prefix postfilter rejects key 200.
                 AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 3});
-                ui64 postingReads = 0;
-                for (const auto& phase : stats.query_phases()) {
-                    for (const auto& access : phase.table_access()) {
-                        if (access.name() == postingTable) {
-                            postingReads += access.reads().rows();
-                        }
-                    }
-                }
-                UNIT_ASSERT_GT(postingReads, 0);
+                assertPostingReads(result);
             } else if (pattern == "missing%") {
                 // Indexable, but no hits: any main-table rows would come from an unwanted scan.
                 AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 0});
             }
+        }
+
+        if (!edge) {
+            // A doubled escape before a literal backslash must not trigger the scan fallback.
+            const TString predicate = "Text ILIKE $pattern ESCAPE '!'";
+            const auto checkEscaped = [&](const std::string& pattern, const TString& expected, ui64 reads) {
+                const auto result = execute("fulltext_idx", predicate, pattern);
+                const auto primary = execute("PRIMARY KEY", predicate, pattern);
+                CompareYson(expected, FormatResultSetYson(primary.GetResultSet(0)), TString(pattern));
+                CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), TString(pattern));
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = reads});
+                if (reads) {
+                    assertPostingReads(result);
+                }
+            };
+            checkEscaped(R"(%releases!!\yt%)", "[]", 0);
+            checkEscaped(R"(%arc!!\yt%)", "[[[2u]]]", 1);
         }
 
         const auto plan = explain(wildcard, "cat%");
@@ -4438,6 +4461,66 @@ Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_Plain) {
     UNIT_ASSERT(seenPks.contains("pk-200"));
     UNIT_ASSERT(!seenPks.contains("pk-300"));
     UNIT_ASSERT(!seenPks.contains("pk-400"));
+}
+
+// Regression: in rowid mode the cached fulltext plan also pins the schema version of the
+// unique secondary index impl table used to resolve __ydb_row_id -> PK. That table is not
+// part of the fulltext index's own impl tables, so registering only Table + IndexTables in
+// TKqpQueryState::FillTables left it out of the cached-plan version check: bumping its
+// schema version alone (e.g. an ALTER of uniq_rowid/indexImplTable) kept replaying the
+// stale plan, whose reads the datashard rejects with SCHEME_ERROR.
+Y_UNIT_TEST(SelectAfterUniqueIndexImplTableSchemaVersionBump) {
+    auto kikimr = KikimrRowIdOptIn();
+    auto db = kikimr.GetQueryClient();
+
+    CreateRowIdTable(db);
+    AddUniqueRowIdIndex(db);
+    AddFulltextIndexPlain(db);
+    UpsertRowIdData(db);
+
+    const auto querySettings = NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(30));
+    const TString sql = R"sql(
+        SELECT Pk, Text FROM `/Root/RowIdTexts` VIEW `fulltext_idx`
+        WHERE FulltextMatch(Text, "cats")
+        ORDER BY Pk;
+    )sql";
+
+    // 1. Execute once to populate the compile cache; the plan now pins the current
+    //    uniq_rowid/indexImplTable schema version.
+    TString expected;
+    {
+        auto result = db.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx(), querySettings).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        expected = NYdb::FormatResultSetYson(result.GetResultSet(0));
+        UNIT_ASSERT_STRING_CONTAINS(expected, "pk-100"); // sanity: the query actually matched rows
+    }
+
+    // 2. Bump ONLY the unique index impl table's schema version, leaving the main table and
+    //    the fulltext index impl tables untouched.
+    {
+        Tests::TClient& client = kikimr.GetTestClient();
+        const TString scheme = R"(
+            Name: "indexImplTable"
+            PartitionConfig {
+                PartitioningPolicy {
+                    MinPartitionsCount: 1
+                    SizeToSplit: 100500
+                }
+            }
+        )";
+        auto result = client.AlterTable("/Root/RowIdTexts/uniq_rowid", scheme, {});
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Record.GetStatus(), NMsgBusProxy::MSTATUS_OK,
+            result->Record.ShortDebugString());
+    }
+
+    // 3. Re-execute the same query. It hits the compile cache; with the unique impl table in
+    //    the version-check set the skew is detected, the query recompiles transparently and
+    //    returns the same rows.
+    {
+        auto result = db.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx(), querySettings).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        CompareYson(expected, NYdb::FormatResultSetYson(result.GetResultSet(0)));
+    }
 }
 
 Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_CompactAutoProvision) {

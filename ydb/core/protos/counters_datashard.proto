@@ -39,6 +39,9 @@ enum ESimpleCounters {
     COUNTER_LOCK_ROWS_INFLIGHT = 29                                [(CounterOpts) = {Name: "LockRowsInFlight"}];
     COUNTER_LOCK_ROWS_WAITING = 30                                 [(CounterOpts) = {Name: "LockRowsWaiting"}];
     COUNTER_CHANGE_QUEUE_BYTES = 31                                [(CounterOpts) = {Name: "ChangeQueueBytes"}];
+    // Keep the main branch counter numbering until lock tracking is backported.
+    COUNTER_LOCKS_TRACKING_ONLY = 32;
+    COUNTER_IMMEDIATE_WRITE_TX_IN_FLY = 33                         [(CounterOpts) = {Name: "ImmediateWriteTxInFly"}];
 }
 
 enum ECumulativeCounters {

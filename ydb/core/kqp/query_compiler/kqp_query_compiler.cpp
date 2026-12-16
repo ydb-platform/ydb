@@ -1151,6 +1151,9 @@ private:
         programProto.SetLangVer(Config->GetDefaultLangVer());
 
         stagePredictor.SerializeToKqpSettings(*programProto.MutableSettings());
+        for (const auto& module : stagePredictor.GetWasmUdfModules()) {
+            stageProto.AddWasmUdfModules(module);
+        }
 
         for (auto member : paramsType->GetItems()) {
             auto paramName = TString(member->GetName());
@@ -3115,6 +3118,9 @@ private:
             if (const auto& secureParams = FindOneSecureParam(lookupSourceWrap.Ptr(), TypesCtx, "streamLookupSource", SecretNames)) {
                 lookupSource.SetSourceName(secureParams->first);
                 lookupSource.SetAuthInfo(secureParams->second);
+            } else if (dataSourceCategory == NYql::KikimrProviderName) {
+                lookupSource.SetSourceName("kqp:kikimr-lookup:token");
+                lookupSource.SetAuthInfo(TStructuredTokenBuilder().SetTransientTokenAuth("").ToJson());
             }
 
             const auto& streamLookupOutput = streamLookup.Output();

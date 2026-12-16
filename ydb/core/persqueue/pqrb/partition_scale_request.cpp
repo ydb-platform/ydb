@@ -17,7 +17,9 @@ TPartitionScaleRequest::TPartitionScaleRequest(
     std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionSplit> splits,
     std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionMerge> merges,
     std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionBoundary> setBoundaries,
-    const NActors::TActorId& parentActorId
+    const NActors::TActorId& parentActorId,
+    TMaybe<NKikimrPQ::TPQTabletConfig> tabletConfig,
+    TMaybe<ui32> totalGroupCount
 )
     : Topic(topicName)
     , TopicPath(topicPath)
@@ -27,6 +29,8 @@ TPartitionScaleRequest::TPartitionScaleRequest(
     , Splits(std::move(splits))
     , Merges(std::move(merges))
     , SetBoundaries(std::move(setBoundaries))
+    , TabletConfig(std::move(tabletConfig))
+    , TotalGroupCount(totalGroupCount)
     , ParentActorId(parentActorId) {
 
     }
@@ -58,8 +62,15 @@ void TPartitionScaleRequest::FillProposeRequest(TEvTxUserProxy::TEvProposeTransa
 
     NKikimrSchemeOp::TPersQueueGroupDescription groupDescription;
     groupDescription.SetName(Topic);
+    if (TotalGroupCount) {
+        groupDescription.SetTotalGroupCount(*TotalGroupCount);
+    }
     TStringBuilder logMessage;
-    logMessage << "TPartitionScaleRequest::FillProposeRequest trying to scale partitions of '" << workingDir << "/" << Topic << "'.";
+    logMessage << "TPartitionScaleRequest::FillProposeRequest trying to alter '" << workingDir << "/" << Topic << "'.";
+    if (TabletConfig) {
+        logMessage << " Replicated config version: " << TabletConfig->GetReplicatedConfigVersion() << ".";
+        groupDescription.MutablePQTabletConfig()->Swap(TabletConfig.Get());
+    }
     if (!Splits.empty()) {
         logMessage << " Spilts:";
         for(const auto& split: Splits) {
@@ -86,7 +97,7 @@ void TPartitionScaleRequest::FillProposeRequest(TEvTxUserProxy::TEvProposeTransa
         *newMerge = merge;
     }
 
-    modifyScheme.MutableAlterPersQueueGroup()->CopyFrom(groupDescription);
+    modifyScheme.MutableAlterPersQueueGroup()->Swap(&groupDescription);
 }
 
 void TPartitionScaleRequest::PassAway() {

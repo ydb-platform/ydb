@@ -56,6 +56,7 @@ void TMerger::DoStart(const std::vector<std::shared_ptr<NArrow::NAccessor::IChun
     }
 
     RemapIndexes.resize(input.size());
+    DictionaryOffsets.resize(input.size());
     NullIndex.reset();
     AFL_VERIFY(NArrow::SwitchType(Context.GetResultField()->type()->id(), [&](const auto type) {
         if constexpr (type.IsAppropriate) {
@@ -67,6 +68,9 @@ void TMerger::DoStart(const std::vector<std::shared_ptr<NArrow::NAccessor::IChun
                         AFL_VERIFY(Iterators[idx].GetCurrentDataChunk().GetType() == NArrow::NAccessor::IChunkedArray::EType::Dictionary);
                         const auto* dict = static_cast<const NArrow::NAccessor::TDictionaryArray*>(&Iterators[idx].GetCurrentDataChunk());
                         const auto* arrDictionary = type.CastArray(dict->GetDictionary().get());
+                        AFL_VERIFY(Iterators[idx].GetCurrentChunkIndex() == DictionaryOffsets[idx].size());
+                        // Each chunk's positions start at zero in its own dictionary.
+                        DictionaryOffsets[idx].emplace_back(RemapIndexes[idx].size());
                         for (ui32 r = 0; r < (ui32)arrDictionary->length(); ++r) {
                             auto it = globalDecoder
                                           .emplace(arrDictionary->IsNull(r) ? ValueType(std::nullopt) : type.GetValue(*arrDictionary, r),
@@ -150,8 +154,12 @@ TColumnPortionResult TMerger::DoExecute(const TChunkMergeContext& chunkContext, 
                 } else {
                     const ui32 dictIdx = type.GetValue(*arr, Iterators[inputIdx].GetLocalPosition());
                     AFL_VERIFY(inputIdx < RemapIndexes.size());
-                    AFL_VERIFY(dictIdx < RemapIndexes[inputIdx].size())("size", RemapIndexes[inputIdx].size())("idx", dictIdx);
-                    const ui32 finalValueIndex = RemapIndexes[inputIdx][dictIdx];
+                    const ui32 chunkIdx = Iterators[inputIdx].GetCurrentChunkIndex();
+                    const auto& dictionaryOffsets = DictionaryOffsets[inputIdx];
+                    AFL_VERIFY(chunkIdx < dictionaryOffsets.size());
+                    AFL_VERIFY(dictionaryOffsets[chunkIdx] + dictIdx < RemapIndexes[inputIdx].size())
+                    ("size", RemapIndexes[inputIdx].size())("offset", dictionaryOffsets[chunkIdx])("idx", dictIdx);
+                    const ui32 finalValueIndex = RemapIndexes[inputIdx][dictionaryOffsets[chunkIdx] + dictIdx];
                     if (finalValueIndex == NullIndex) {
                         records.emplace_back(-1);
                     } else {

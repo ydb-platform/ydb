@@ -301,12 +301,15 @@ class ScaleController:
                 self.delete_vm(instance_id)
 
     def start_runner(self, preset_name: str):
+        if preset_name not in self.cfg.vm_presets:
+            raise ValueError(f"Unconfigured runner preset: {preset_name!r}")
+        preset = self.cfg.vm_presets[preset_name]
+
         runner_name = f"{self.prefix}-{generate_short_id()}"
         new_runner_token = self.gh.get_new_runner_token()
         # FIXME: auto-provisioned defined twice
         labels = [self.prefix, "auto-provisioned", f"build-preset-{preset_name}"]
 
-        preset = self.cfg.vm_presets.get(preset_name, {})
         if 'additional_labels' in preset:
             labels.extend(preset['additional_labels'])
 

@@ -206,16 +206,10 @@ bool SyncParent(int directoryFd) {
     }
 #if defined(_linux_)
     if (errno == EACCES) {
-        // With a search-only parent, flush through the state directory only
-        // when that descriptor also covers the parent's filesystem.
-        struct stat directoryInfo;
-        struct stat parentInfo;
-        if (fstat(directoryFd, &directoryInfo) == 0 &&
-            fstatat(directoryFd, "..", &parentInfo, 0) == 0 &&
-            directoryInfo.st_dev == parentInfo.st_dev)
-        {
-            return syncfs(directoryFd) == 0;
-        }
+        // A directory created by Skipper is on its parent's filesystem.
+        // If a volume was mounted here, its mount point was provisioned
+        // separately. Flush the filesystem that holds the state directory.
+        return syncfs(directoryFd) == 0;
     }
 #endif
     return false;

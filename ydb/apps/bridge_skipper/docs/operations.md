@@ -104,9 +104,9 @@ The service account must protect its configuration and credential files.
 Use local durable storage supporting `flock`, atomic rename and file/directory
 fsync. Startup creates the state directory's final component (mode 0700) if
 its parent exists. Before initializing `state.json`, Skipper synchronizes the
-state directory's entry. On Linux, a searchable parent without read access is
-supported when both directories are on the same filesystem. In that case,
-Skipper synchronizes that filesystem at initialization.
+state directory's entry. On Linux, if the parent is searchable but unreadable,
+Skipper synchronizes the filesystem containing the state directory. If that
+directory is a mount point, provision the mount point durably before startup.
 Keep the state directory private to the service account; Skipper does not
 check its owner or mode. `skipper.lock` excludes another process using
 that directory only. A corrupt state file (including a pending generation above

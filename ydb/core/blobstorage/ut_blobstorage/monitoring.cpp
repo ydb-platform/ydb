@@ -3,6 +3,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
@@ -170,9 +171,6 @@ Y_UNIT_TEST_SUITE(VDiskPoolResourceStats) {
     Y_UNIT_TEST(ReportsResourceValuesAlongsideNormalVDiskMetrics) {
         TEnvironmentSetup env({
             .NodeCount = 1,
-            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) {
-                config.PDiskConfigOverlay.SetExpectedSlotCount(4);
-            },
             .DiskType = NPDisk::DEVICE_TYPE_ROT,
         });
         env.CreateBoxAndPool(1, 2);
@@ -210,16 +208,29 @@ Y_UNIT_TEST_SUITE(VDiskPoolResourceStats) {
         const auto initial = readPool();
         UNIT_ASSERT_VALUES_EQUAL(initial.GetReportingVDiskCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(initial.GetExpectedVDiskCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(initial.GetDiskResourceAvailable(), 500'000'000);
+        // Without an expected slot count the two owners share the whole disk.
+        UNIT_ASSERT_VALUES_EQUAL(initial.GetDiskResourceAvailable(), 1'000'000'000);
         UNIT_ASSERT(initial.HasBurstDurationRatio());
+
+        // The mock learns the slot count through the same event as a live reconfiguration.
+        const auto baseConfig = env.FetchBaseConfig();
+        UNIT_ASSERT_VALUES_EQUAL(baseConfig.PDiskSize(), 1);
+        const auto& pdisk = baseConfig.GetPDisk(0);
+        const TActorId pdiskActor = MakeBlobStoragePDiskID(pdisk.GetNodeId(), pdisk.GetPDiskId());
+        const TActorId sender = env.Runtime->AllocateEdgeActor(pdisk.GetNodeId());
+        env.Runtime->Send(new IEventHandle(pdiskActor, sender, new NPDisk::TEvChangeExpectedSlotCount(4, 1)), pdisk.GetNodeId());
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<NPDisk::TEvChangeExpectedSlotCountResult>(sender)->Get()->Status,
+            NKikimrProto::OK);
 
         const std::vector<ui32> groups = env.GetGroups();
         UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
         constexpr ui32 payloadSize = 1 << 20;
         const TString payload(payloadSize, 'a');
         env.PutBlob(groups.front(), TLogoBlobID(42, 1, 1, 0, payloadSize, 0), payload);
-        env.Sim(TDuration::Seconds(20));
+        env.Sim(TDuration::Seconds(45));
         const auto loaded = readPool();
+        UNIT_ASSERT_VALUES_EQUAL(loaded.GetReportingVDiskCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.GetDiskResourceAvailable(), 500'000'000);
         UNIT_ASSERT_GT(loaded.GetDiskResourceConsumed(), 0);
     }
 }

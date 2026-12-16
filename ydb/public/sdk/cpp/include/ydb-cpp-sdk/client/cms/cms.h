@@ -62,8 +62,13 @@ struct TStorageUnits {
     TStorageUnits() = default;
     TStorageUnits(const Ydb::Cms::StorageUnits& proto);
 
+    void SerializeTo(Ydb::Cms::StorageUnits& proto) const;
+
     std::string UnitKind;
     std::uint64_t Count = 0;
+
+private:
+    std::shared_ptr<const Ydb::Cms::StorageUnits> SourceProto_;
 };
 
 struct TComputationalUnits {
@@ -255,7 +260,8 @@ struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseS
     // The target path and operation parameters come from the destination request.
     explicit TAlterDatabaseSettings(const Ydb::Cms::AlterDatabaseRequest& request);
 
-    // Fills AlterDatabaseRequest proto from this settings
+    // Default-constructed settings apply individual attribute keys, nonempty lists and explicitly set values.
+    // Construct from a request to replace its changes, including clearing lists or quotas.
     void SerializeTo(Ydb::Cms::AlterDatabaseRequest& request) const;
 
     // Empty value drops the attribute.
@@ -263,9 +269,9 @@ struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseS
     FLUENT_SETTING(std::vector<TStorageUnits>, StorageUnitsToAdd);
     FLUENT_SETTING(std::vector<TStorageUnits>, StorageUnitsToRemove);
     FLUENT_SETTING_OPTIONAL(TDatabaseQuotas, DatabaseQuotas);
-    FLUENT_SETTING(std::string, IdempotencyKey);
+    FLUENT_SETTING_OPTIONAL(std::string, IdempotencyKey);
     // A nonzero value guards the update against concurrent changes.
-    FLUENT_SETTING_DEFAULT(std::uint64_t, ExpectedGeneration, 0);
+    FLUENT_SETTING_OPTIONAL(std::uint64_t, ExpectedGeneration);
 
 private:
     std::shared_ptr<const Ydb::Cms::AlterDatabaseRequest> SourceProto_;

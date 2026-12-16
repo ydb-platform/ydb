@@ -34,8 +34,7 @@ namespace {
     }
 
     void SerializeUnit(const TStorageUnits& unit, Ydb::Cms::StorageUnits& proto) {
-        proto.set_unit_kind(unit.UnitKind);
-        proto.set_count(unit.Count);
+        unit.SerializeTo(proto);
     }
 
     void SerializeUnit(const TComputationalUnits& unit, Ydb::Cms::ComputationalUnits& proto) {
@@ -119,7 +118,21 @@ const std::vector<std::string>& TListDatabasesResult::GetPaths() const {
 TStorageUnits::TStorageUnits(const Ydb::Cms::StorageUnits& proto)
     : UnitKind(proto.unit_kind())
     , Count(proto.count())
-{}
+{
+    if (!proto.GetReflection()->GetUnknownFields(proto).empty()) {
+        SourceProto_ = std::make_shared<Ydb::Cms::StorageUnits>(proto);
+    }
+}
+
+void TStorageUnits::SerializeTo(Ydb::Cms::StorageUnits& proto) const {
+    if (SourceProto_) {
+        proto.CopyFrom(*SourceProto_);
+    } else {
+        proto.Clear();
+    }
+    proto.set_unit_kind(UnitKind);
+    proto.set_count(Count);
+}
 
 TComputationalUnits::TComputationalUnits(const Ydb::Cms::ComputationalUnits& proto)
     : UnitKind(proto.unit_kind())
@@ -306,7 +319,9 @@ const NIssue::TIssues& TGetDatabaseStatusResult::GetResourceIssues() const {
 
 void TGetDatabaseStatusResult::SerializeTo(Ydb::Cms::CreateDatabaseRequest& request) const {
     request.set_path(Path_);
-    SerializeToImpl(ResourcesKind_, SchemaOperationQuotas_, &DatabaseQuotas_, ScaleRecommenderPolicies_, request);
+    *request.mutable_attributes() = Proto_->attributes();
+    SerializeToImpl(ResourcesKind_, SchemaOperationQuotas_, Proto_->has_database_quotas() ? &DatabaseQuotas_ : nullptr,
+        ScaleRecommenderPolicies_, request);
 }
 
 void TGetDatabaseStatusResult::SerializeTo(Ydb::Cms::GetDatabaseStatusResult& response) const {
@@ -348,16 +363,24 @@ void TAlterDatabaseSettings::SerializeTo(Ydb::Cms::AlterDatabaseRequest& request
         changes.set_path(request.path());
         changes.set_allocated_operation_params(request.release_operation_params());
         request.Swap(&changes);
+        request.clear_alter_attributes();
+        request.clear_database_quotas();
     }
-    SerializeUnits(StorageUnitsToAdd_, *request.mutable_storage_units_to_add());
-    SerializeUnits(StorageUnitsToRemove_, *request.mutable_storage_units_to_remove());
-    request.clear_database_quotas();
+    if (SourceProto_ || !StorageUnitsToAdd_.empty()) {
+        SerializeUnits(StorageUnitsToAdd_, *request.mutable_storage_units_to_add());
+    }
+    if (SourceProto_ || !StorageUnitsToRemove_.empty()) {
+        SerializeUnits(StorageUnitsToRemove_, *request.mutable_storage_units_to_remove());
+    }
     if (DatabaseQuotas_) {
         DatabaseQuotas_->SerializeTo(*request.mutable_database_quotas());
     }
-    request.set_idempotency_key(IdempotencyKey_);
-    request.set_generation(ExpectedGeneration_);
-    request.clear_alter_attributes();
+    if (IdempotencyKey_) {
+        request.set_idempotency_key(*IdempotencyKey_);
+    }
+    if (ExpectedGeneration_) {
+        request.set_generation(*ExpectedGeneration_);
+    }
     for (const auto& [name, value] : AlterAttributes_) {
         (*request.mutable_alter_attributes())[name] = value;
     }

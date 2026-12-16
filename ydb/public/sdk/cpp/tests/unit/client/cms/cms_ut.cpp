@@ -212,6 +212,30 @@ Y_UNIT_TEST_SUITE(CmsDatabase) {
         UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().storage_quotas(0).data_size_hard_quota(), 100);
     }
 
+    Y_UNIT_TEST(BackupPreservesAttributesAndQuotaPresence) {
+        Ydb::Cms::GetDatabaseStatusResult proto;
+        (*proto.mutable_attributes())["project"] = "orders";
+        Ydb::Cms::CreateDatabaseRequest backup;
+        (*backup.mutable_attributes())["stale"] = "value";
+        backup.mutable_database_quotas()->set_data_size_hard_quota(100);
+
+        TGetDatabaseStatusResult(TStatus(EStatus::SUCCESS, {}), proto).SerializeTo(backup);
+        UNIT_ASSERT_VALUES_EQUAL(backup.attributes().size(), 1);
+        UNIT_ASSERT(backup.attributes().contains("project"));
+        UNIT_ASSERT_VALUES_EQUAL(backup.attributes().at("project"), "orders");
+        UNIT_ASSERT(!backup.has_database_quotas());
+
+        Ydb::Cms::CreateDatabaseRequest restored;
+        TCreateDatabaseSettings(backup).SerializeTo(restored);
+        UNIT_ASSERT_VALUES_EQUAL(restored.attributes().at("project"), "orders");
+        UNIT_ASSERT(!restored.has_database_quotas());
+
+        proto.mutable_database_quotas();
+        TGetDatabaseStatusResult(TStatus(EStatus::SUCCESS, {}), proto).SerializeTo(backup);
+        UNIT_ASSERT(backup.has_database_quotas());
+        UNIT_ASSERT_VALUES_EQUAL(backup.database_quotas().data_size_hard_quota(), 0);
+    }
+
     Y_UNIT_TEST(CreatePreservesUnknownOnlyQuotaFromStatus) {
         Ydb::Cms::GetDatabaseStatusResult proto;
         auto* quota = proto.mutable_database_quotas();
@@ -254,6 +278,54 @@ Y_UNIT_TEST_SUITE(CmsDatabase) {
         UNIT_ASSERT_VALUES_EQUAL(result.operation_params().operation_timeout().seconds(), 3);
         UNIT_ASSERT_VALUES_EQUAL(result.generation(), 7);
         UNIT_ASSERT_VALUES_EQUAL(result.computational_units_to_add_size(), 1);
+    }
+
+    Y_UNIT_TEST(AlterAttributesPreservesExistingRequest) {
+        Ydb::Cms::AlterDatabaseRequest request;
+        request.set_generation(7);
+        request.set_idempotency_key("grow");
+        request.add_storage_units_to_add()->set_count(3);
+        request.add_storage_units_to_remove()->set_count(2);
+        request.mutable_database_quotas()->set_data_size_hard_quota(100);
+        (*request.mutable_alter_attributes())["owner"] = "alice";
+
+        TAlterDatabaseSettings().AlterAttributes({{"project", "orders"}}).SerializeTo(request);
+        UNIT_ASSERT_VALUES_EQUAL(request.generation(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(request.idempotency_key(), "grow");
+        UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_add_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_add(0).count(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_remove_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_remove(0).count(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().data_size_hard_quota(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(request.alter_attributes().at("owner"), "alice");
+        UNIT_ASSERT_VALUES_EQUAL(request.alter_attributes().at("project"), "orders");
+
+        TAlterDatabaseSettings().ExpectedGeneration(0).IdempotencyKey("").SerializeTo(request);
+        UNIT_ASSERT_VALUES_EQUAL(request.generation(), 0);
+        UNIT_ASSERT(request.idempotency_key().empty());
+    }
+
+    Y_UNIT_TEST(AlterPreservesUnknownFieldsPerStorageUnit) {
+        Ydb::Cms::AlterDatabaseRequest input;
+        auto* add = input.add_storage_units_to_add();
+        add->set_unit_kind("ssd");
+        add->set_count(1);
+        add->GetReflection()->MutableUnknownFields(add)->AddVarint(99, 42);
+        auto* remove = input.add_storage_units_to_remove();
+        remove->set_unit_kind("hdd");
+        remove->set_count(2);
+        remove->GetReflection()->MutableUnknownFields(remove)->AddVarint(99, 37);
+
+        TAlterDatabaseSettings settings(input);
+        Ydb::Cms::AlterDatabaseRequest result;
+        settings.ExpectedGeneration(7).SerializeTo(result);
+        input.set_generation(7);
+        UNIT_ASSERT_VALUES_EQUAL(result.SerializeAsString(), input.SerializeAsString());
+
+        settings.StorageUnitsToAdd_.front().Count = 3;
+        settings.SerializeTo(result);
+        input.mutable_storage_units_to_add(0)->set_count(3);
+        UNIT_ASSERT_VALUES_EQUAL(result.SerializeAsString(), input.SerializeAsString());
     }
 
     Y_UNIT_TEST(AlterReplacesStorageChangesWhenReusingRequest) {

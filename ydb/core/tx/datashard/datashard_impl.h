@@ -197,8 +197,8 @@ class TDataShard
     class TTxStartSplit;
     class TTxSplitSnapshotComplete;
     class TTxSplitReplicationSourceOffsets;
-    class TTxReadAsyncIndexChanges;
-    class TTxSaveAsyncIndexChanges;
+    class TTxReadLockChangeRecordsPage;
+    class TTxSaveLockChangeRecordsPage;
     class TTxSplitTransferSnapshot;
     class TTxSplitLastSnapshotReceived;
     class TTxSplitTransferSnapshotAck;
@@ -404,7 +404,7 @@ class TDataShard
             EvRebuildHnswIndex,
             EvStartHnswSnapshotScan,
             EvHnswSnapshotFinished,
-            EvAsyncIndexChanges,
+            EvLockChangeRecordsPage,
             EvEnd
         };
 
@@ -606,16 +606,14 @@ class TDataShard
             THashMap<TString, TVector<TSplitKey>> SourceOffsets;
         };
 
-        struct TEvAsyncIndexChanges : public TEventLocal<TEvAsyncIndexChanges, EvAsyncIndexChanges> {
-            TEvAsyncIndexChanges(ui64 srcTabletId, const TPathId& pathId, NKikimrTxDataShard::TEvAsyncIndexChanges&& page)
+        struct TEvLockChangeRecordsPage : public TEventLocal<TEvLockChangeRecordsPage, EvLockChangeRecordsPage> {
+            TEvLockChangeRecordsPage(ui64 srcTabletId, NKikimrTxDataShard::TEvLockChangeRecords&& page)
                 : SrcTabletId(srcTabletId)
-                , PathId(pathId)
                 , Page(std::move(page))
             { }
 
             const ui64 SrcTabletId;
-            const TPathId PathId;
-            const NKikimrTxDataShard::TEvAsyncIndexChanges Page;
+            const NKikimrTxDataShard::TEvLockChangeRecords Page;
         };
 
         struct TEvMediatorRestoreBackup : public TEventLocal<TEvMediatorRestoreBackup, EvMediatorRestoreBackup> {};
@@ -1024,7 +1022,7 @@ class TDataShard
             using TColumns = TableColumns<SrcTabletId, PathOwnerId, TablePathId>;
         };
 
-        struct AsyncIndexSplitMergeTransfers : Table<46> {
+        struct LockChangeRecordsTransfers : Table<46> {
             struct SrcTabletId : Column<1, NScheme::NTypeIds::Uint64> {};
             struct NextLockId : Column<2, NScheme::NTypeIds::Uint64> {};
             struct NextLockOffset : Column<3, NScheme::NTypeIds::Uint64> {};
@@ -1320,7 +1318,7 @@ class TDataShard
             DeadlineQueue, SchemaOperations, SplitSrcSnapshots, SplitDstReceivedSnapshots, TxArtifacts, ScanProgress,
             Snapshots, S3Uploads, S3Downloads, ChangeRecords, ChangeRecordDetails, ChangeSenders, S3UploadedParts,
             SrcChangeSenderActivations, DstChangeSenderActivations,
-            ReplicationSourceOffsets, ReplicationSources, DstReplicationSourceOffsetsReceived, AsyncIndexSplitMergeTransfers,
+            ReplicationSourceOffsets, ReplicationSources, DstReplicationSourceOffsetsReceived, LockChangeRecordsTransfers,
             UserTablesStats, SchemaSnapshots, Locks, LockRanges, LockConflicts,
             LockChangeRecords, LockChangeRecordDetails, ChangeRecordCommits,
             TxVolatileDetails, TxVolatileParticipants, CdcStreamScans,
@@ -1526,25 +1524,30 @@ class TDataShard
     void Handle(TEvDataShard::TEvSplit::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvReplicationSourceOffsets::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvPrivate::TEvAsyncIndexChanges::TPtr& ev, const TActorContext& ctx);
-    void RequestReplicationSourceOffsets(ui64 srcTabletId, const TPathId& pathId);
 
-    void StartAsyncIndexSplitMergeTransfer(ui64 srcTabletId, const TPathId& pathId);
-    void CompleteAsyncIndexSplitMergeTransfer(NIceDb::TNiceDb& db, ui64 srcTabletId);
-
-    void RequestAsyncIndexChangesFromSrc(
-        ui64 srcTabletId,
-        const TPathId& pathId,
-        const NKikimrTxDataShard::TAsyncIndexChangesPosition& from);
-    void SendAsyncIndexChangesToDst(TEvDataShard::TEvGetAsyncIndexChanges::TPtr& ev, const TActorContext& ctx);
-
-    bool LoadAsyncIndexSplitMergeTransfers(NIceDb::TNiceDb& db);
-    void SaveAsyncIndexChanges(
+    bool ShouldTransferLockChangeRecords(const TEvDataShard::TEvSplitTransferSnapshot& snapshot) const;
+    bool IsLockChangeRecordsTransferRunning(ui64 srcTabletId) const;
+    void RequestLockChangeRecords(ui64 srcTabletId);
+    void Handle(TEvPrivate::TEvLockChangeRecordsPage::TPtr& ev, const TActorContext& ctx);
+    void SaveLockChangeRecords(
+        NIceDb::TNiceDb& db,
+        const google::protobuf::RepeatedPtrField<NKikimrTxDataShard::TLockChangeRecord>& records);
+    void SaveLockChangeRecordsPosition(
         NIceDb::TNiceDb& db,
         ui64 srcTabletId,
-        const TPathId& pathId,
-        const google::protobuf::RepeatedPtrField<NKikimrTxDataShard::TAsyncIndexChange>& changes,
-        const NKikimrTxDataShard::TAsyncIndexChangesPosition& next);
+        const NKikimrTxDataShard::TLockChangeRecordsPosition& next);
+    void ApplySplitSnapshot(TEvDataShard::TEvSplitTransferSnapshot::TPtr&& ev, const TActorContext& ctx);
+    void RemoveLockChangeRecordsTransfer(NIceDb::TNiceDb& db, ui64 srcTabletId);
+    bool LoadLockChangeRecordsTransfers(NIceDb::TNiceDb& db);
+
+    void Handle(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx);
+    const NKikimrTxDataShard::TKeyRangeToTablet* FindSplitDstKeyRange(ui64 dstTabletId) const;
+    void ReplyLockChangeRecordsNotReady(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx);
+    std::optional<NKikimrTxDataShard::TEvLockChangeRecords> ReadLockChangeRecordsPage(
+        NTable::TDatabase& db,
+        const TSerializedTableRange& range,
+        const NKikimrTxDataShard::TLockChangeRecordsPosition& from,
+        ui64 maxBytes) const;
 
     void Handle(TEvDataShard::TEvSplitTransferSnapshotAck::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvSplitPartitioningChanged::TPtr& ev, const TActorContext& ctx);
@@ -2537,6 +2540,7 @@ public:
     void ScheduleRemoveLockChanges(ui64 lockId);
     void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
     void ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db);
+    bool ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const;
     void ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key);
     void ScheduleRemoveAbandonedSchemaSnapshots();
 
@@ -3792,7 +3796,6 @@ private:
     THashMap<ui32, TList<TIntrusivePtr<TCompactBorrowedWaiter>>> CompactBorrowedWaiters;
 
     struct TReplicationSourceOffsetsReceiveState {
-        NKikimrTxDataShard::TAsyncIndexChangesPosition AsyncIndexChangesPosition;
         // A set of tables for which we already received offsets
         THashSet<TPathId> Received;
         // A set of tables for which we are waiting source offsets data
@@ -3803,6 +3806,13 @@ private:
 
     THashMap<ui64, TReplicationSourceOffsetsReceiveState> ReceiveReplicationSourceOffsetsFrom;
     THashMap<ui64, TSerializedTableRange> SrcTabletToRange;
+
+    struct TLockChangeRecordsTransfer {
+        NKikimrTxDataShard::TLockChangeRecordsPosition Position;
+        TEvDataShard::TEvSplitTransferSnapshot::TPtr Snapshot;
+    };
+
+    THashMap<ui64, TLockChangeRecordsTransfer> LockChangeRecordsTransfers;
 
     friend class TReplicationSourceOffsetsDb;
     friend class TReplicationSourceState;
@@ -4024,7 +4034,7 @@ protected:
             HFunc(TEvDataShard::TEvSplit, Handle);
             HFunc(TEvDataShard::TEvSplitTransferSnapshot, Handle);
             HFunc(TEvPrivate::TEvReplicationSourceOffsets, Handle);
-            HFunc(TEvPrivate::TEvAsyncIndexChanges, Handle);
+            HFunc(TEvPrivate::TEvLockChangeRecordsPage, Handle);
             HFunc(TEvDataShard::TEvSplitTransferSnapshotAck, Handle);
             HFunc(TEvDataShard::TEvSplitPartitioningChanged, Handle);
             HFunc(TEvDataShard::TEvGetTableStats, Handle);
@@ -4112,7 +4122,7 @@ protected:
             HFunc(NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult, Handle);
             HFunc(TEvPrivate::TEvAdvanceSequencesTimeout, Handle);
             fFunc(TEvDataShard::EvGetReplicationSourceOffsets, HandleByReplicationSourceOffsetsServer);
-            HFunc(TEvDataShard::TEvGetAsyncIndexChanges, SendAsyncIndexChangesToDst);
+            HFunc(TEvDataShard::TEvGetLockChangeRecords, Handle);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsAck, HandleByReplicationSourceOffsetsServer);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsCancel, HandleByReplicationSourceOffsetsServer);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);

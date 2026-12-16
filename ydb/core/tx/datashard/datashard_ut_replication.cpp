@@ -1671,7 +1671,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         THashMap<ui64, TSet<ui32>> dstTabletIdToKeys;
         ui64 restarted = 0;
         bool resumed = false;
-        auto requests = runtime.AddObserver<TEvDataShard::TEvGetAsyncIndexChanges>([&](auto& ev) {
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
             auto& request = ev->Get()->Record;
             clientToDstTabletId[ev->Sender] = request.GetDstTabletId();
             request.SetMaxBytes(1);
@@ -1683,11 +1683,11 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
                 resumed = true;
             }
         });
-        auto responses = runtime.AddObserver<TEvDataShard::TEvAsyncIndexChanges>([&](auto& ev) {
+        auto responses = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
             const auto dstTabletId = clientToDstTabletId.find(ev->Recipient);
             UNIT_ASSERT(dstTabletId != clientToDstTabletId.end());
-            for (const auto& change : ev->Get()->Record.GetChanges()) {
-                dstTabletIdToKeys[dstTabletId->second].insert(readPrimaryKey(change.GetBody()));
+            for (const auto& record : ev->Get()->Record.GetRecords()) {
+                dstTabletIdToKeys[dstTabletId->second].insert(readPrimaryKey(record.GetBody()));
             }
         });
         WaitTxNotification(server, splitSender, AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5));

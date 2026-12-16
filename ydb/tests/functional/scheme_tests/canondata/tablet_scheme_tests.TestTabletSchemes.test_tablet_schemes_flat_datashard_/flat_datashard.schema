@@ -2634,7 +2634,7 @@
     },
     {
         "TableId": 46,
-        "TableName": "AsyncIndexSplitMergeTransfers",
+        "TableName": "LockChangeRecordsTransfers",
         "TableKey": [
             1
         ],

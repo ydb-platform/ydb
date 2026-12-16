@@ -574,8 +574,8 @@ public:
                 if (sourceOffsetsBytes > 0) {
                     snapshot->SetReplicationSourceOffsetsBytes(sourceOffsetsBytes);
                 }
-                if (tableInfo.IsReplicated() && tableInfo.HasAsyncIndexes() && !Self->LockChangeRecords.empty()) {
-                    snapshot->SetTransferAsyncIndexChanges(true);
+                if (tableInfo.IsReplicated() && !Self->LockChangeRecords.empty()) {
+                    snapshot->SetTransferLockChangeRecords(true);
                 }
 
                 // Logical copies follow CreatedOnRange. Every other destination

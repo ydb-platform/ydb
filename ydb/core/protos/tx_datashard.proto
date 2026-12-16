@@ -1088,29 +1088,31 @@ message TEvSplitTransferSnapshot {
     // mixed-version lock snapshots are not supported. Each record carries its
     // owner's LockNodeId, including broken locks that still need lifetime tracking.
     repeated TSplitSrcLockInfo Locks = 20;
-    optional bool TransferAsyncIndexChanges = 21;
+    optional bool TransferLockChangeRecords = 21;
 }
 
-message TAsyncIndexChangesPosition {
+message TLockChangeRecordsPosition {
     optional uint64 LockId = 1;
     optional uint64 LockOffset = 2;
 }
 
-message TAsyncIndexChange {
-    optional uint64 WriteTxId = 1;
-    optional NKikimrProto.TPathID IndexId = 2;
-    optional uint64 SchemaVersion = 3;
-    optional bytes Body = 4;
+message TLockChangeRecord {
+    optional uint64 LockId = 1;
+    optional uint32 Kind = 2;
+    optional NKikimrProto.TPathID PathId = 3;
+    optional NKikimrProto.TPathID TableId = 4;
+    optional uint64 SchemaVersion = 5;
+    optional bytes Body = 6;
 }
 
-message TEvGetAsyncIndexChanges {
+message TEvGetLockChangeRecords {
     optional uint64 ReadId = 1;
     optional uint64 DstTabletId = 2;
-    optional TAsyncIndexChangesPosition From = 3;
+    optional TLockChangeRecordsPosition From = 3;
     optional uint64 MaxBytes = 4;
 }
 
-message TEvAsyncIndexChanges {
+message TEvLockChangeRecords {
     enum EStatus {
         OK = 0;
         WRONG_SHARD_STATE = 1;
@@ -1118,8 +1120,8 @@ message TEvAsyncIndexChanges {
 
     optional uint64 ReadId = 1;
     optional EStatus Status = 2;
-    repeated TAsyncIndexChange Changes = 3;
-    optional TAsyncIndexChangesPosition Next = 4;
+    repeated TLockChangeRecord Records = 3;
+    optional TLockChangeRecordsPosition Next = 4;
     optional bool Finished = 5;
 }
 

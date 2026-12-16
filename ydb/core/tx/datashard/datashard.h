@@ -419,8 +419,8 @@ namespace TEvDataShard {
         EvPublishChecksumResult,
         EvPublishChecksumResultResponse,
 
-        EvGetAsyncIndexChanges,
-        EvAsyncIndexChanges,
+        EvGetLockChangeRecords,
+        EvLockChangeRecords,
 
         EvEnd
     };
@@ -2078,11 +2078,11 @@ namespace TEvDataShard {
         }
     };
 
-    struct TEvGetAsyncIndexChanges : TEventPB<TEvGetAsyncIndexChanges,
-        NKikimrTxDataShard::TEvGetAsyncIndexChanges, EvGetAsyncIndexChanges> {};
+    struct TEvGetLockChangeRecords : TEventPB<TEvGetLockChangeRecords,
+        NKikimrTxDataShard::TEvGetLockChangeRecords, EvGetLockChangeRecords> {};
 
-    struct TEvAsyncIndexChanges : TEventPB<TEvAsyncIndexChanges,
-        NKikimrTxDataShard::TEvAsyncIndexChanges, EvAsyncIndexChanges> {};
+    struct TEvLockChangeRecords : TEventPB<TEvLockChangeRecords,
+        NKikimrTxDataShard::TEvLockChangeRecords, EvLockChangeRecords> {};
 
     struct TEvGetReplicationSourceOffsets
         : public TEventPB<TEvGetReplicationSourceOffsets,

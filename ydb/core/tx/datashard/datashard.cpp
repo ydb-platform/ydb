@@ -1604,6 +1604,10 @@ void TDataShard::ScheduleRemoveLockChanges(ui64 lockId) {
     }
 }
 
+bool TDataShard::ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const {
+    return table.IsReplicated() && (State == TShardState::SplitDstReceivingSnapshot || db.HasOpenTx(table.LocalTid, writeTxId));
+}
+
 void TDataShard::ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db) {
     bool wasEmpty = PendingLockChangeRecordsToRemove.empty();
 
@@ -1628,8 +1632,7 @@ void TDataShard::ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db)
 
         if (!pr.second.Changes.empty()) {
             const auto table = FindUserTable(pr.second.Changes.front().TableId);
-            if (table && table->IsReplicated() &&
-                (State == TShardState::SplitDstReceivingSnapshot || db.HasOpenTx(table->LocalTid, lockId))) {
+            if (table && ShouldKeepStagedIndexChanges(db, *table, lockId)) {
                 continue;
             }
         }

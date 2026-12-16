@@ -340,7 +340,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::ReplicationSources);
         PRECHARGE_SYS_TABLE(Schema::ReplicationSourceOffsets);
         PRECHARGE_SYS_TABLE(Schema::DstReplicationSourceOffsetsReceived);
-        PRECHARGE_SYS_TABLE(Schema::AsyncIndexSplitMergeTransfers);
+        PRECHARGE_SYS_TABLE(Schema::LockChangeRecordsTransfers);
         PRECHARGE_SYS_TABLE(Schema::UserTablesStats);
         PRECHARGE_SYS_TABLE(Schema::SchemaSnapshots);
         PRECHARGE_SYS_TABLE(Schema::Locks);
@@ -700,7 +700,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     Self->ReceiveReplicationSourceOffsetsFrom.clear();
-    if (!Self->LoadAsyncIndexSplitMergeTransfers(db)) {
+    if (!Self->LoadLockChangeRecordsTransfers(db)) {
         return false;
     }
 

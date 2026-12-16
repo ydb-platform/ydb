@@ -545,6 +545,7 @@ public:
         // Persist the fact that the snapshot has been received, so that duplicate event can be ignored
         db.Table<Schema::SplitDstReceivedSnapshots>().Key(srcTabletId).Update();
         Self->ReceiveSnapshotsFrom.erase(srcTabletId);
+        Self->RemoveLockChangeRecordsTransfer(db, srcTabletId);
 
         if (record.GetWaitForActivation()) {
             Self->ReceiveActivationsFrom.insert(srcTabletId);
@@ -718,9 +719,6 @@ public:
 
         itSrcTablets->second.Pending.erase(msg->PathId);
         itSrcTablets->second.Received.insert(msg->PathId);
-        if (itSrcTablets->second.Snapshot && itSrcTablets->second.Snapshot->Get()->Record.GetTransferAsyncIndexChanges()) {
-            Self->CompleteAsyncIndexSplitMergeTransfer(db, msg->SrcTabletId);
-        }
         db.Table<Schema::DstReplicationSourceOffsetsReceived>()
             .Key(msg->SrcTabletId, msg->PathId.OwnerId, msg->PathId.LocalPathId)
             .Update();
@@ -928,21 +926,32 @@ public:
     }
 };
 
-void TDataShard::RequestReplicationSourceOffsets(ui64 srcTabletId, const TPathId& pathId) {
-    Actors.insert(RegisterWithSameMailbox(CreateReplicationSourceOffsetsClient(SelfId(), srcTabletId, pathId)));
-}
-
 void TDataShard::Handle(TEvDataShard::TEvInitSplitMergeDestination::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxInitSplitMergeDestination(this, ev), ctx);
 }
 
 void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const TActorContext& ctx) {
+    const ui64 srcTabletId = ev->Get()->Record.GetSrcTabletId();
+    if (!ShouldTransferLockChangeRecords(*ev->Get())) {
+        ApplySplitSnapshot(std::move(ev), ctx);
+    } else if (IsLockChangeRecordsTransferRunning(srcTabletId)) {
+        auto& snapshot = LockChangeRecordsTransfers[srcTabletId].Snapshot;
+        if (ev->Get()->Record.GetSrcTabletGeneration() >= snapshot->Get()->Record.GetSrcTabletGeneration()) {
+            snapshot = std::move(ev);
+        }
+    } else {
+        LockChangeRecordsTransfers[srcTabletId].Snapshot = std::move(ev);
+        RequestLockChangeRecords(srcTabletId);
+    }
+}
+
+void TDataShard::ApplySplitSnapshot(TEvDataShard::TEvSplitTransferSnapshot::TPtr&& ev, const TActorContext& ctx) {
     const auto* msg = ev->Get();
     const ui64 srcTabletId = msg->Record.GetSrcTabletId();
     const ui64 srcTabletGen = msg->Record.GetSrcTabletGeneration();
 
     // We delay snapshot processing until all pending source offsets are received and processed
-    if ((msg->Record.GetReplicationSourceOffsetsBytes() > 0 || msg->Record.GetTransferAsyncIndexChanges()) &&
+    if (msg->Record.GetReplicationSourceOffsetsBytes() > 0 &&
         ReceiveSnapshotsFrom.contains(srcTabletId) &&
         srcTabletGen != 0)
     {
@@ -952,11 +961,8 @@ void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const 
             for (const auto& kv : GetUserTables()) {
                 TPathId pathId(GetPathOwnerId(), kv.first);
                 if (!entry.Received.contains(pathId)) {
-                    if (msg->Record.GetTransferAsyncIndexChanges()) {
-                        StartAsyncIndexSplitMergeTransfer(srcTabletId, pathId);
-                    } else {
-                        RequestReplicationSourceOffsets(srcTabletId, pathId);
-                    }
+                    auto actorId = RegisterWithSameMailbox(CreateReplicationSourceOffsetsClient(SelfId(), srcTabletId, pathId));
+                    Actors.insert(actorId);
                     entry.Pending.insert(pathId);
                 }
             }

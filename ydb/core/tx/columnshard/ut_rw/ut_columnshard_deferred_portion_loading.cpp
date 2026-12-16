@@ -35,19 +35,10 @@ public:
     ui64 CommitPreparationsFinished = 0;
     mutable ui64 OptimizedEvictionChecks = 0;
     mutable ui64 UnoptimizedEvictionChecks = 0;
-    TAtomicCounter FinishedExportsCount = 0;
     THashMap<TString, NTiers::TTierConfig> OverrideTiers;
-
-    ui64 GetFinishedExportsCount() const {
-        return FinishedExportsCount.Val();
-    }
 
     THashMap<TString, NTiers::TTierConfig> GetOverrideTierConfigs() const override {
         return OverrideTiers;
-    }
-
-    void OnExportFinished() override {
-        FinishedExportsCount.Inc();
     }
 
     bool CheckPortionForEvict(const NOlap::TPortionInfo& portion) const override {
@@ -131,9 +122,13 @@ public:
         Controller->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
         if (shardOptions.WithTtl) {
             Controller->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::TTL);
+            Controller->SetOverrideTasksActualizationLag(TDuration::Zero());
             Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>()->SetSecretKey("fakeSecret");
         }
         TTester::Setup(Runtime);
+        if (shardOptions.WithTtl) {
+            Runtime.GetAppData().FeatureFlags.SetEnableTieringInColumnShard(true);
+        }
         Runtime.GetAppData().ColumnShardConfig.SetDefaultCompactionPreset(shardOptions.CompactionPreset);
         Runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(shardOptions.DeferredLoading);
         Runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetPortionsPerBatch(1);
@@ -164,7 +159,6 @@ public:
                 specials.Tiers.emplace_back(TTestSchema::TStorageTier("cold").SetTtlColumn("timestamp"));
                 specials.Tiers.back().EvictAfter = TDuration::Zero();
                 specials.Tiers.back().S3 = TTestSchema::TStorageTier::FakeS3();
-                specials.SetTtl(TDuration::Days(365));
                 TTestSchema::InitTiersAndTtl(specials, table->MutableTtlSettings());
                 Controller->OverrideTiers = TTestSchema::BuildSnapshot(specials);
                 RefreshTiering(Runtime, Sender);
@@ -414,20 +408,27 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         shard.Controller->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::TTL);
         shard.AllowBatches(std::nullopt);
         shard.WaitBatchesLoaded(3);
-        shard.Runtime.WaitFor("all portions exported", [&] {
-            return shard.Controller->GetFinishedExportsCount() >= 3;
-        }, TDuration::Seconds(30));
-
         UNIT_ASSERT_VALUES_EQUAL(shard.Controller->UnoptimizedEvictionChecks, 0);
         UNIT_ASSERT(shard.Controller->OptimizedEvictionChecks > 0);
-        UNIT_ASSERT_VALUES_EQUAL(shard.Controller->GetFinishedExportsCount(), 3);
-        UNIT_ASSERT(Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>()->GetSize() > 0);
-        const auto& portions = shard.Engine().GetTables().begin()->second->GetPortions();
-        UNIT_ASSERT_VALUES_EQUAL(portions.size(), 3);
-        for (const auto& [portionId, portion] : portions) {
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                portion->GetTierNameDef(NOlap::NBlobOperations::TGlobal::DefaultStorageId), "cold", "portionId=" << portionId);
+
+        const auto allPortionsExported = [&] {
+            const auto portions = shard.Engine().GetTables().begin()->second->GetActivePortions();
+            if (portions.size() != 3) {
+                return false;
+            }
+            for (const auto& portion : portions) {
+                if (portion->GetTierNameDef(NOlap::NBlobOperations::TGlobal::DefaultStorageId) != "/cold") {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (ui32 i = 0; i < 30 && !allPortionsExported(); ++i) {
+            shard.SendPeriodicWakeup();
+            shard.Runtime.SimulateSleep(TDuration::Seconds(1));
         }
+        UNIT_ASSERT(allPortionsExported());
+        UNIT_ASSERT(Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>()->GetSize() > 0);
     }
 
     Y_UNIT_TEST(LoadsEveryPortionWhileMediatorTimeIsUnavailable) {

@@ -3087,7 +3087,17 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     reason = TStringBuilder() << "shard with tabletId: " << tabletId
         << " " << shardMergeReason;
 
+    // The merge-group width is ICB-configurable (`MaxShardsToMerge`): the
+    // byte caps sum shard sizes, not shard counts, and cannot bound a stretch
+    // of empty or near-empty shards.
+    const ui64 maxShardsToMerge = splitSettings.MaxShardsToMerge;
+    bool widthCapped = false;
+
     for (i64 pi = partitionIdx - 1; pi >= 0; --pi) {
+        if (shardsToMerge.size() >= maxShardsToMerge) {
+            widthCapped = true;
+            break;
+        }
         if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
@@ -3096,6 +3106,10 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     Reverse(shardsToMerge.begin(), shardsToMerge.end());
 
     for (ui64 pi = partitionIdx + 1; pi < GetPartitions().size(); ++pi) {
+        if (shardsToMerge.size() >= maxShardsToMerge) {
+            widthCapped = true;
+            break;
+        }
         if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
@@ -3107,6 +3121,9 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
         << ", sizeToMerge: " << GetSizeToMerge(forceShardSplitSettings)
         << ", totalLoad: " << totalLoad
         << ", loadThreshold: " << cpuMergeThreshold;
+    if (widthCapped) {
+        reason += ", width-capped";
+    }
 
     return shardsToMerge.size() > 1;
 }

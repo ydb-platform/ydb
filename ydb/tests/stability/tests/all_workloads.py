@@ -37,7 +37,8 @@ def _init_stress_utils():
         },
         'Ctas': {
             'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--path", "workload_ctas_{node_host}_iter_{iteration_num}_{uuid}"],
+                     "--path", "workload_ctas_{node_host}_iter_{iteration_num}_{uuid}",
+                     "--max-table-rows", "65536"],
             'local_path': 'ydb/tests/stress/ctas/ctas'
         },
         'Kafka': {

@@ -344,6 +344,157 @@ ui64 WaitForGeneratedRowsCheckpoint(TTestActorRuntime& runtime) {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
+    Y_UNIT_TEST_TWIN(GeneratedAlterAcceptanceSurvivesRestart, Active) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto source = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto shard = source.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        SeedGeneratedInt32Rows(runtime, shard);
+        const auto isAlter = [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
+        };
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> alters(runtime, isAlter);
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("generated ALTER", [&] { return !alters.empty(); }, TDuration::Seconds(30));
+        const auto original = alters.front()->Get()->Record;
+        const auto alterTxId = original.GetTxId();
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& event) {
+            return Active && event->Get()->Record.GetTransaction().GetTxId() == alterTxId;
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> accepted(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == alterTxId;
+        });
+        alters.Stop().Unblock();
+        runtime.WaitFor("accepted generated ALTER", [&] { return !accepted.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(accepted.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        if (Active) {
+            runtime.WaitFor("active ALTER before plan", [&] { return !plans.empty(); }, TDuration::Seconds(30));
+        } else {
+            env.TestWaitNotification(runtime, alterTxId);
+        }
+        ui32 columnId = 0;
+        if (!Active) {
+            const auto hidden = DescribePath(runtime, "/MyRoot/Table");
+            UNIT_ASSERT(FindColumn(hidden, "g"));
+            UNIT_ASSERT(FindColumn(hidden, "g")->GetIsBuildInProgress());
+            columnId = FindColumn(hidden, "g")->GetId();
+        }
+        accepted.clear(); // Lose only the genuine Accepted; the original operation remains durable.
+        accepted.Stop();
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> completion(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == alterTxId && event->Sender == event->Recipient;
+        });
+        if (Active) {
+            plans.clear();
+            SetSchemeshardReadOnlyMode(runtime, true);
+        }
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.WaitFor("original ALTER completion subscription", [&] { return !completion.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(completion.front()->Get()->Record.GetTxId(), alterTxId);
+        if (Active) {
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> refusal(runtime, [&](const auto& event) {
+                return event->Get()->Record.GetTxId() == alterTxId;
+            });
+            const auto actor = completion.front()->Sender;
+            auto replay = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(alterTxId, TTestTxConfig::SchemeShard);
+            replay->Record.CopyFrom(original);
+            completion.clear();
+            runtime.Send(new IEventHandle(actor, actor, replay.Release()));
+            runtime.WaitFor("real read-only ALTER refusal", [&] { return !refusal.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(refusal.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusReadOnly);
+            refusal.Stop().Unblock();
+            runtime.WaitFor("accepted ALTER preserved after refusal", [&] { return !completion.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(completion.front()->Get()->Record.GetTxId(), alterTxId);
+            SetSchemeshardReadOnlyMode(runtime, false);
+            plans.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+            runtime.WaitFor("resumed original ALTER plan", [&] { return !plans.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.GetTransaction().GetTxId(), alterTxId);
+            plans.Stop().Unblock();
+            env.TestWaitNotification(runtime, alterTxId);
+            const auto hidden = DescribePath(runtime, "/MyRoot/Table");
+            UNIT_ASSERT(FindColumn(hidden, "g"));
+            UNIT_ASSERT(FindColumn(hidden, "g")->GetIsBuildInProgress());
+            columnId = FindColumn(hidden, "g")->GetId();
+        }
+        completion.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        auto finalTable = DescribePath(runtime, "/MyRoot/Table");
+        auto* column = FindColumn(finalTable, "g");
+        UNIT_ASSERT_C(!column || !column->GetIsBuildInProgress(), "Terminal generated build left a hidden column: " << build.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT(column);
+        UNIT_ASSERT_VALUES_UNEQUAL(column->GetId(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(column->GetId(), columnId);
+        UNIT_ASSERT_VALUES_EQUAL(column->GetType(), "Int32");
+        CheckGeneratedInt32Values(runtime, shard, 42);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
+    }
+    Y_UNIT_TEST(GeneratedAlterDoesNotAdoptConflictingColumn) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto source = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto shard = source.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        SeedGeneratedInt32Rows(runtime, shard);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> locks(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId).release());
+        runtime.WaitFor("registered build before table lock", [&] { return !locks.empty(); }, TDuration::Seconds(30));
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "g" Type: "Int32" })");
+        env.TestWaitNotification(runtime, txId);
+        const auto ordinary = DescribePath(runtime, "/MyRoot/Table");
+        const auto columnId = FindColumn(ordinary, "g")->GetId();
+        NKikimrMiniKQL::TResult written;
+        TString error;
+        const TString program = "((let row '('('g (Int32 '77)))) (return (AsList "
+            "(UpdateRow '__user__Table '('('key (Uint32 '1))) row))))";
+        UNIT_ASSERT_VALUES_EQUAL_C(LocalMiniKQL(runtime, shard, program, written, error), NKikimrProto::OK, error);
+        UNIT_ASSERT_C(error.empty(), error);
+        ui64 alterTxId = 0;
+        auto alter = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& event) {
+            if (event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable) {
+                alterTxId = event->Get()->Record.GetTxId();
+            }
+        });
+        NKikimrScheme::EStatus alterStatus = NKikimrScheme::StatusSuccess;
+        auto result = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& event) {
+            if (alterTxId && event->Get()->Record.GetTxId() == alterTxId) {
+                alterStatus = event->Get()->Record.GetStatus();
+            }
+        });
+        locks.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT_VALUES_UNEQUAL(alterTxId, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(alterStatus, NKikimrScheme::StatusInvalidParameter);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED);
+        const auto preserved = DescribePath(runtime, "/MyRoot/Table");
+        const auto* column = FindColumn(preserved, "g");
+        UNIT_ASSERT(column);
+        UNIT_ASSERT_VALUES_EQUAL(column->GetId(), columnId);
+        UNIT_ASSERT_VALUES_EQUAL(column->GetType(), "Int32");
+        UNIT_ASSERT(!column->GetIsBuildInProgress());
+        UNIT_ASSERT(!column->HasDefaultFromExpression());
+        CheckGeneratedInt32Values(runtime, shard, 77);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
+    }
+
     Y_UNIT_TEST(AddStoredGeneratedRequiresSeparateFeatureFlag) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

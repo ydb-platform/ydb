@@ -5705,6 +5705,13 @@ public:
         {
             Y_ENSURE(txId == buildInfo.AlterMainTableTxId);
 
+            if (buildInfo.IsBuildGeneratedColumn()
+                && buildInfo.AlterMainTableTxStatus == NKikimrScheme::StatusAccepted)
+            {
+                // Acceptance is committed atomically with the exact ALTER. A late refusal
+                // (including read-only admission on retry) cannot revoke that operation.
+                break;
+            }
             if (shouldRetry()) {
                 buildInfo.AlterMainTableTxId = InvalidTxId;
                 buildInfo.AlterMainTableTxStatus = NKikimrScheme::StatusSuccess;

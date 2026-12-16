@@ -423,7 +423,7 @@ constexpr TStringBuf Javascript = R"js(
         refreshFailoverAction();
         if(review?.plan&&review.expiresMs!=null&&performance.now()>=review.expiresMs){
             $('#review-execute').disabled=true;
-            text($('#review-status'),'This review expired. Refresh the plan before executing.')
+            text($('#review-status'),review.failure||'This review expired. Refresh the plan before executing.')
         }
     }
     function renderHistory(data){

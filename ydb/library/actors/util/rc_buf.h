@@ -1028,7 +1028,7 @@ public:
             return newBegin + offset;
         } else { // make a copy of referenced data
             *this = Copy(GetContiguousSpan(), headroom, tailroom);
-            return Backend.GetDataMut().data();
+            return UnsafeGetDataMut();
         }
     }
 

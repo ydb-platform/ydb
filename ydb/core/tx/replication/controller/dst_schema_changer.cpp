@@ -398,6 +398,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         const bool skipUnsupported = SchemaSync && !FailsReplicationOnObjectError();
+        const bool syncIndexSupported = GlobalConsistency || AppData()->FeatureFlags.GetEnableAsyncReplicationRowSyncIndex();
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
             if (CancelledIndexes.contains(name)) {
@@ -406,8 +407,8 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             }
 
             if (index->GetType() == "GlobalSync") {
-                // ROW cannot build a sync index; schema sync skips it
-                if (skipUnsupported && !GlobalConsistency) {
+                // schema sync skips a sync index this consistency cannot build
+                if (skipUnsupported && !syncIndexSupported) {
                     NotReplicatedIndexes.push_back(name);
                     continue;
                 }
@@ -434,7 +435,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         if (added) {
-            if (!GlobalConsistency && !AppData()->FeatureFlags.GetEnableAsyncReplicationRowSyncIndex()) {
+            if (!syncIndexSupported) {
                 error = "ADD SYNC INDEX replication requires global consistency";
                 return false;
             }

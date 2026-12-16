@@ -5272,6 +5272,27 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
     }
 
+    Y_UNIT_TEST(AddedSyncIndexIsBuiltUnderSchemaSyncWithRowSyncIndex) {
+        auto schema = MakeSchemaChange(100, 10, 2, false);
+        auto* index = schema.MutableIndexes()->AddItems();
+        index->SetName("by_value");
+        index->SetType("GlobalSync");
+        index->AddIndexColumns("value");
+        TSchemaAltererTestEnv env(schema, 100, false, false, true);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(true);
+
+        env.ReplyMatchingDescription();
+        const auto transaction = env.GrabAlter();
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(transaction.GetOperationType()),
+            static_cast<int>(NKikimrSchemeOp::ESchemeOpCreateIndexBuild));
+        env.CompleteAlter(100);
+        env.ReplyMatchingDescription(false, true);
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        UNIT_ASSERT(result->Get()->NotReplicatedIndexes.empty());
+        env.ExpectUnlink();
+    }
+
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
         constexpr ui64 dstAlterTxId = 100;
         TSchemaAltererTestEnv env(MakeSchemaChange(), dstAlterTxId);

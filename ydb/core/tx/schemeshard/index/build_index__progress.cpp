@@ -4908,7 +4908,13 @@ public:
                 << ", shardId: " << shardId
                 << ", shardIdx: " << shardIdx);
             Self->PersistBuildIndexShardStatus(db, BuildId, shardIdx, shardStatus);
-            Self->IndexBuildPipes.Close(BuildId, shardId, ctx);
+            if (buildInfo.IsBuildGeneratedColumn()) {
+                Self->IndexBuildPipes.CloseAll(BuildId, ctx);
+                // Scheduled billing ignores the build after it leaves Filling.
+                Bill(buildInfo);
+            } else {
+                Self->IndexBuildPipes.Close(BuildId, shardId, ctx);
+            }
 
             if (buildInfo.IsBuildIndex()) {
                 ChangeState(buildInfo.Id, TIndexBuildInfo::EState::Rejection_Applying);

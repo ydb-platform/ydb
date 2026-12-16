@@ -6,7 +6,7 @@ import "ydb/core/protos/compaction.proto";
 import "ydb/core/protos/filestore_config.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/fs_settings.proto";
-import public "ydb/core/protos/generated_column.proto";
+import "ydb/core/protos/generated_column.proto";
 import "ydb/core/protos/index_builder.proto";
 import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/replication.proto";

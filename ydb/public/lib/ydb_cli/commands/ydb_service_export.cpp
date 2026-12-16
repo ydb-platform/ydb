@@ -115,16 +115,21 @@ namespace {
         TSettings& settings,
         const TVector<TRegExMatch>& exclusionPatterns,
         const TFilterOp& filter,
-        TStringBuf relativeRoot)
+        TStringBuf relativeRoot,
+        size_t itemOptionCount)
     {
         auto items(std::move(settings.Item_));
-        for (const auto& item : items) {
+        const size_t includeCount = items.size() - itemOptionCount;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& item = items[i];
+            const TStringBuf matchRoot = i < includeCount ? relativeRoot : TStringBuf{};
             for (const auto& [src, dst] : ExpandItem(schemeClient, tableClient, item.Src, item.Dst, filter)) {
-                settings.AppendItem({src, dst});
+                typename TSettings::TItem expanded{src, dst};
+                if (!IsItemExcluded(expanded, exclusionPatterns, matchRoot)) {
+                    settings.AppendItem(std::move(expanded));
+                }
             }
         }
-
-        ExcludeItems(settings, exclusionPatterns, relativeRoot);
     }
 
 } // anonymous namespace
@@ -249,7 +254,8 @@ int TCommandExportToYt::Run(TConfig& config) {
 
     TSchemeClient schemeClient(driver);
     TTableClient tableClient(driver);
-    ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns, FilterTables, /* relativeRoot */ "");
+    ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns, FilterTables,
+        /* relativeRoot */ "", /* itemOptionCount */ 0);
 
     TExportClient client(driver);
     TExportToYtResponse response = client.ExportToYt(std::move(settings)).GetValueSync();
@@ -272,17 +278,20 @@ void TCommandExportBase::Config(TConfig& config) {
     TYdbOperationCommand::Config(config);
     auto colors = NConsoleClient::AutoColors(Cout);
 
-    config.Opts->AddLongOption("root-path", "Root directory in database for the objects being exported, database root if not provided")
+    config.Opts->AddLongOption("root-path", "Export root directory, absolute or relative to the database. Defaults to the database root")
         .RequiredArgument("PATH").StoreResult(&CommonSourcePath);
 
-    config.Opts->AddLongOption("include", "Schema objects to be included in the export. Directories are traversed recursively. The option can be used multiple times")
+    config.Opts->AddLongOption("include", "Schema object path, absolute or relative to the export root directory. "
+        "Directories are traversed recursively. The option can be used multiple times")
         .RequiredArgument("PATH").Handler([this](const TString& arg) {
             TItem item;
             item.Source = arg;
             Items.emplace_back(std::move(item));
         });
 
-    config.Opts->AddLongOption("exclude", "Pattern (PCRE) for paths excluded from export operation")
+    config.Opts->AddLongOption("exclude", "Pattern (PCRE) to exclude paths relative to the export root directory. "
+        "Paths outside the root are matched in full. "
+        "With an absolute database path, objects selected with --item are matched by full path")
         .RequiredArgument("STRING").Handler([this](const TString& arg) {
             if (arg.empty()) {
                 throw TMisuseException() << "--exclude requires a non-empty pattern";
@@ -355,6 +364,9 @@ void TCommandExportBase::Config(TConfig& config) {
 
 void TCommandExportBase::ParseItems(TConfig& config, const TString& optionName) {
     auto items = TItem::Parse(config, "item");
+    // Items already contains the --include entries. ExpandItems uses this count
+    // to apply full-path matching to the --item entries appended below.
+    ItemOptionCount = items.size();
     Items.insert(Items.end(), items.begin(), items.end());
     if (Items.empty() && !CommonDestinationPrefix) {
         throw TMisuseException() << "No " << optionName << " was provided";
@@ -372,7 +384,11 @@ void TCommandExportBase::ExtractParams(TConfig& config) {
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
     // With a relative database name, the server resolves the supplied root and applies exclusions.
     if (CommonSourcePath && !relativeDatabase) {
-        CommonSourcePath = NormalizePath(CommonSourcePath);
+        if (CommonSourcePath.StartsWith('/')) {
+            CommonSourcePath = NormalizePath(CommonSourcePath);
+        } else {
+            NConsoleClient::AdjustPath(CommonSourcePath, config);
+        }
     }
 
     for (auto& item : Items) {
@@ -461,8 +477,7 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
     const TString sourceRoot = CommonSourcePath ? CommonSourcePath
         : (relativeDatabase ? TString(".") : NormalizePath(config.Database));
-    const bool useDefaultSource = expandItems && settings.Item_.empty();
-    if (useDefaultSource) {
+    if (expandItems && settings.Item_.empty()) {
         constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
         settings.AppendItem(typename TSettings::TItem{.Src = sourceRoot, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
     }
@@ -478,15 +493,9 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TTableClient tableClient(driver);
 
     if (expandItems) {
-        TString relativeRoot;
-        if (!relativeDatabase && !ExclusionPatterns.empty()) {
-            relativeRoot = sourceRoot;
-            if (!useDefaultSource && !relativeRoot.StartsWith('/')) {
-                NConsoleClient::AdjustPath(relativeRoot, config);
-            }
-        }
+        const TStringBuf relativeRoot = relativeDatabase || ExclusionPatterns.empty() ? TStringBuf{} : TStringBuf(sourceRoot);
         ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns,
-            FilterAllSupportedSchemeObjects, relativeRoot);
+            FilterAllSupportedSchemeObjects, relativeRoot, ItemOptionCount);
         if (relativeDatabase) {
             TStringBuf sourcePrefix(sourceRoot);
             while (sourcePrefix.ChopSuffix("/")) {

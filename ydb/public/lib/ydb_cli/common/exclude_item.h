@@ -23,27 +23,20 @@ inline bool IsExcluded(const char* str, const TVector<TRegExMatch>& exclusionPat
     return false;
 }
 
-// Match the full path first. If it does not match and the path is at or below the export root,
-// try matching the path relative to that root.
+// Match paths at or below the export root relative to that root.
+// An empty root or a path outside the root uses the full path.
 inline bool IsExcluded(const std::string& str, const TVector<TRegExMatch>& exclusionPatterns, TStringBuf relativeRoot) {
-    if (IsExcluded(str.c_str(), exclusionPatterns)) {
-        return true;
-    }
-    if (relativeRoot.empty()) {
-        return false;
-    }
-
     TStringBuf relativePath(str);
-    const bool hasRootPrefix = relativePath.SkipPrefix(relativeRoot);
+    const bool hasRootPrefix = !relativeRoot.empty() && relativePath.SkipPrefix(relativeRoot);
     if (!hasRootPrefix) {
-        return false;
+        return IsExcluded(str.c_str(), exclusionPatterns);
     }
 
     const bool isRoot = relativePath.empty();
     // The separator distinguishes descendants from siblings with the same prefix.
     const bool isDescendant = relativePath.SkipPrefix("/");
     if (!isRoot && !isDescendant) {
-        return false;
+        return IsExcluded(str.c_str(), exclusionPatterns);
     }
 
     return IsExcluded(relativePath.data(), exclusionPatterns);

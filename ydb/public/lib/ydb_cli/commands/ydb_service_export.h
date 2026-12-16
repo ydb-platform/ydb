@@ -66,6 +66,7 @@ protected:
     DEFINE_PARSEABLE_STRUCT(TItem, TItemFields, Source, Destination);
 
     TVector<TItem> Items;
+    size_t ItemOptionCount = 0;
     TVector<TRegExMatch> ExclusionPatterns;
     TString Description;
     ui32 NumberOfRetries = 10;

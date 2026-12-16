@@ -88,7 +88,7 @@ namespace NKikimr::NStorage {
 
     bool TInvokeRequestHandlerActor::NeedsConfigPrepare() const {
         const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-        if (op && (op->Command.HasDemandRetroTrace() || op->Command.HasSelfHealNodesStateUpdate() || op->Command.HasChangeDataCenterState())) {
+        if (op && (op->Command.HasDemandRetroTrace() || op->Command.HasSelfHealNodesStateUpdate())) {
             return false;
         }
         if (op && op->Command.GetQueryConfig().GetRequireFresh()) {

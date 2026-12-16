@@ -108,9 +108,6 @@ namespace NKikimr::NStorage {
         if (!Self->SelfManagementEnabled || Self->IsBridged()) {
             throw TExError() << "Changing data center state requires non-bridged distconf self-management";
         }
-        if (Self->UsesConfigBallot(*Self->StorageConfig)) {
-            throw TExError() << "Data center failover is not supported with configuration voting";
-        }
 
         TEvScatter task;
         task.MutableCollectConfigs();
@@ -141,9 +138,6 @@ namespace NKikimr::NStorage {
                 } else if (config.GetGeneration() == base->GetGeneration() && config.GetFingerprint() != base->GetFingerprint()) {
                     throw TExNoQuorum() << "Conflicting committed data center configurations";
                 }
-            }
-            if (Self->UsesConfigBallot(*base)) {
-                throw TExRace() << "Configuration voting was enabled during data center recovery";
             }
             TDataCenterChange change;
             try {

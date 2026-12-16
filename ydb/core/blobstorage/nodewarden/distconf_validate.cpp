@@ -590,9 +590,6 @@ namespace NKikimr::NStorage {
             }
         }
         if (HasExcludedDataCenters(config)) {
-            if (IsVotingConfig(config)) {
-                return "Data center failover is not supported with configuration voting";
-            }
             if (!config.GetSelfManagementConfig().GetEnabled()) {
                 return "Cannot disable distconf self-management during data center failover";
             }

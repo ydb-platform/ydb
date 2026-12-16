@@ -6234,47 +6234,6 @@ selector_config: []
         UNIT_ASSERT(skip && skip->Contains("Only one data center"));
     }
 
-    Y_UNIT_TEST(DataCenterFailoverRejectsConfigurationVoting) {
-        TCommitConfirmationFixture fixture;
-        fixture.UseMirror3dcGroup();
-        fixture.AddDataCenterStateStorage();
-        const auto prepared = MakeTwoDataCenterConfig(fixture.Config);
-        auto next = MakeNextConfig(prepared, 3);
-        next.MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
-        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&next);
-
-        constexpr TStringBuf reason = "Data center failover is not supported with configuration voting";
-        const auto checkRejected = [&](const std::optional<TString>& error) {
-            UNIT_ASSERT_C(error && error->Contains(reason), error.value_or("accepted both quorum modes"));
-        };
-        checkRejected(NStorage::ValidateConfig(next));
-        checkRejected(NStorage::ValidateConfigUpdate(prepared, next));
-
-        EnableCommitBarrier(fixture);
-        UNIT_ASSERT(!NStorage::ValidateConfig(fixture.Config));
-        checkRejected(NStorage::ValidateConfigUpdate(fixture.Config, MakeTwoDataCenterConfig(fixture.Config)));
-
-        auto& runtime = fixture.Runtime;
-        runtime.FilterFunction = [](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            SetMetadataDiskGuid(nodeId, *ev);
-            return true;
-        };
-        Y_DEFER { runtime.FilterFunction = nullptr; };
-        fixture.Start();
-        const auto root = fixture.Root();
-        const auto edge = runtime.AllocateEdgeActor(root.NodeId());
-        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        auto *change = request->Record.MutableChangeDataCenterState();
-        change->SetName("dc-3");
-        change->SetFailed(true);
-        runtime.Send(new IEventHandle(root, edge, request.release()), root.NodeId());
-        const auto response = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge);
-        const auto& result = response->Get()->Record;
-        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, result.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), reason);
-        CheckDurableConfigConverges(fixture, fixture.Config);
-    }
-
     Y_UNIT_TEST(DataCenterChangePreservesExplicitInclusionAndReconcilesOnRetry) {
         using TRole = NKikimrBlobStorage::TDataCenterState;
         NKikimrBlobStorage::TDataCenterStates initial;
@@ -6629,9 +6588,6 @@ selector_config: []
         dc->SetName("dc-3");
         dc->SetState(TRole::EXCLUDED);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&committed, policy));
-        if (voting) {
-            committed.ClearDataCenterStates(); // exercise group repair independently of the Distconf DC policy
-        }
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&committed);
         for (const auto& node : committed.GetAllNodes()) {
             *fixture.Metadata(node.GetNodeId()).MutableCommittedStorageConfig() = committed;
@@ -6837,9 +6793,6 @@ selector_config: []
         dc->SetName("dc-3");
         dc->SetState(TRole::EXCLUDED);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&fixture.Config, policy));
-        if (voting) {
-            fixture.Config.ClearDataCenterStates(); // exercise group repair independently of the Distconf DC policy
-        }
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
         for (const auto& node : fixture.Config.GetAllNodes()) {
             *fixture.Metadata(node.GetNodeId()).MutableCommittedStorageConfig() = fixture.Config;

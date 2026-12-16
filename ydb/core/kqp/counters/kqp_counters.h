@@ -347,6 +347,8 @@ public:
     void ReportCompileNewRBOFailed(TKqpDbCountersPtr dbCounters);
     void ReportRecompileRequestGet(TKqpDbCountersPtr dbCounters);
     void ReportCompileQueueWaitTime(const TDuration& duration);
+    void ReportColumnExpressionValidationQueueWaitTime(const TDuration& duration);
+    void ReportColumnExpressionValidationStatus(Ydb::StatusIds::StatusCode status);
 
     const ::NMonitoring::TDynamicCounters::TCounterPtr RecompileRequestGet() const;
     ::NMonitoring::TDynamicCounterPtr GetRootCounters() const;
@@ -386,6 +388,10 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheEvicted;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueueSize;
     ::NMonitoring::THistogramPtr CompileQueueWaitTime;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationQueueSize;
+    ::NMonitoring::THistogramPtr ColumnExpressionValidationQueueWaitTime;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationRejected;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationTimeout;
 
     // Warmup
     ::NMonitoring::TDynamicCounters::TCounterPtr WarmupQueriesFetched;

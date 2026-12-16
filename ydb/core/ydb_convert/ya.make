@@ -2,6 +2,7 @@ YQL_LIBRARY()
 
 SRCS(
     column_families.cpp
+    tiers.cpp
     compression.cpp
     kesus_description.cpp
     table_settings.cpp

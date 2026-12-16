@@ -3632,7 +3632,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT(cm->AllocateQuota(100, /* isOptional = */ false));
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 314);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 314);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 550 + 64);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 550);
 
         // a task grows past its initial limit: 150 - 100 = 50, aligned to 64
         UNIT_ASSERT(t1->AllocateQuota(150, /* isOptional = */ false));
@@ -3679,7 +3679,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(tx->TxExecutionUnits.load(), 2);
         AssertSchedulerTxStats(rm, 128, 98);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 378);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 550 + 64);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 550);
 
         // the one the resource manager refuses takes no memory
         result = query->AllocateTasks(1000, 0);
@@ -3695,7 +3695,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         weak.lock()->FreeTasks(1, 100, 150);
         UNIT_ASSERT_VALUES_EQUAL(weak.lock()->GetCurrentQuota(), 278);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 278);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 300 + 64);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 300);
         UNIT_ASSERT_VALUES_EQUAL(tx->TxExecutionUnits.load(), 1);
         AssertSchedulerTxStats(rm, 128, 99);
         t1.reset(); // then its task quota manager dies and returns the 64 it grew by
@@ -3757,6 +3757,17 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
         t1.reset();
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 100);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
+
+        // Channel step growth beyond declared demand also updates live demand purely via MemoryUsage.
+        auto cm = CreateChannelQuotaManager(query, 0, 16);
+        UNIT_ASSERT(cm->AllocateQuota(250, /* isOptional = */ false)); // +256 aligned to 16 -> 356
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 356);
+        cm->FreeQuota(250); // drains excess steps back down to 10 * 16 = 160 prepaid -> 260
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 260);
+        cm.reset();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
     }
 

@@ -900,10 +900,16 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         addQuery->InitialMemoryDemand = 128_MB;
         runtime.Send(new IEventHandle(service, sender, addQuery.Release(), 0, 1), 0, true);
 
-        auto query = runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender)->Get()->Query;
+        auto response = runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender);
+        auto query = response->Get()->Query;
         UNIT_ASSERT(query);
-        UNIT_ASSERT_VALUES_EQUAL(query->InitialMemoryDemand.load(), 128_MB);
+        UNIT_ASSERT(response->Get()->InitialMemory);
+        UNIT_ASSERT_VALUES_EQUAL(query->MemoryDemand.load(), 128_MB);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 128_MB);
+
+        response->Get()->InitialMemory.reset();
+        UNIT_ASSERT_VALUES_EQUAL(query->MemoryDemand.load(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0u);
     }
 
 }

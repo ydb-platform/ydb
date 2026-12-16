@@ -20,6 +20,7 @@
 
 #include <util/generic/queue.h>
 #include <util/generic/hash_set.h>
+#include <util/string/cast.h>
 #include <util/string/split.h>
 #include <util/system/types.h>
 #include <util/system/mutex.h>
@@ -595,7 +596,11 @@ reschedule();
 
                         if (!b->OpStats.empty()) {
                             const auto formatLatency = [](const NDDisk::TEvPersistentBufferInfo::TLatency& latency) {
-                                return Sprintf("%s%.3f", latency.IsLowerBound ? "&gt; " : "", latency.Milliseconds);
+                                if (latency.IsLowerBound) {
+                                    // Preserve the cutoff for fractional open bucket boundaries.
+                                    return "&gt; " + FloatToString(latency.Milliseconds);
+                                }
+                                return Sprintf("%.3f", latency.Milliseconds);
                             };
                             str << "<h3>Operation latency &amp; IOPS (last 15 sec)</h3>";
                             TABLE_CLASS ("table") {

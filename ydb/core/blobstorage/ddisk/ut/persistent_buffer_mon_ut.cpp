@@ -189,14 +189,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         reply->OpStats.push_back({
             .Name = "ReadPersistentBuffer",
             .LatencyP50 = {12.5, false},
-            .LatencyP99 = {65536, false},
-            .LatencyMax = {65536, true},
+            .LatencyP99 = {13.25, false},
+            .LatencyMax = {16.00060000000001, true},
         });
         test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
         const auto response = test.Response();
         UNIT_ASSERT_STRING_CONTAINS(response, ">12.500</td>");
-        UNIT_ASSERT_STRING_CONTAINS(response, ">65536.000</td>");
-        UNIT_ASSERT_STRING_CONTAINS(response, ">&gt; 65536.000</td>");
+        UNIT_ASSERT_STRING_CONTAINS(response, ">13.250</td>");
+        UNIT_ASSERT_STRING_CONTAINS(response, ">&gt; 16.00060000000001</td>");
     }
 
     Y_UNIT_TEST(TabletsApiRequestsOneBufferAndOnePage) {

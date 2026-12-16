@@ -227,9 +227,6 @@ inline constexpr std::string_view kWriterName = "writer.name";
 
 inline constexpr std::string_view kCodec = "codec";
 inline constexpr std::string_view kOutcome = "outcome";
-
-inline constexpr std::string_view kCodec = "codec";
-inline constexpr std::string_view kOutcome = "outcome";
 using SpanAttr::kErrorType;
 
 inline constexpr std::string_view kRetryDecision = "retry_decision";

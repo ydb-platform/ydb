@@ -144,20 +144,24 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         }
     }
 
-    Y_UNIT_TEST(PublicDefaultTierCompressionLevelRequiresZstd) {
+    Y_UNIT_TEST_TWIN(PublicTierCompressionLevelRequiresZstd, DefaultTier) {
         TKikimrRunner kikimr(TierTestSettings());
         EnableTiers(kikimr);
         kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableRowTableZstdCompression(true);
 
         using TTier = Ydb::Table::Tier;
         const TString path = "/Root/T";
+        const TString name = DefaultTier ? "default" : "cold";
+        const auto storedTier = [&](const auto& config) -> const auto& {
+            return DefaultTier ? DefaultFamily(config) : FindTier(config, name);
+        };
         const auto checkRejected = [](const auto& response) {
             UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::BAD_REQUEST, response.DebugString());
             UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "COMPRESSION_LEVEL is supported only for ZSTD compression");
         };
         auto create = PublicCreateRequest(path);
         auto* tier = create.add_tiers();
-        tier->set_name("default");
+        tier->set_name(name);
         for (auto codec : {TTier::COMPRESSION_LZ4, TTier::COMPRESSION_NONE}) {
             tier->set_compression(codec);
             tier->set_compression_level(codec == TTier::COMPRESSION_LZ4 ? 5 : 0);
@@ -173,16 +177,16 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         Ydb::Table::AlterTableRequest alter;
         alter.set_path(path);
         auto* change = alter.add_alter_tiers();
-        change->set_name("default");
+        change->set_name(name);
         change->set_compression_level(5);
         const auto altered = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, alter);
         UNIT_ASSERT_VALUES_EQUAL_C(altered.operation().status(), Ydb::StatusIds::SUCCESS, altered.DebugString());
         const auto before = DescribeConfig(kikimr);
-        UNIT_ASSERT_VALUES_EQUAL(DefaultFamily(before).GetColumnCodecLevel(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(storedTier(before).GetColumnCodecLevel(), 5);
 
         // ALTER can send the level and the codec in separate entries for the same tier.
         auto* codec = alter.add_alter_tiers();
-        codec->set_name("default");
+        codec->set_name(name);
         codec->set_compression(TTier::COMPRESSION_LZ4);
         checkRejected(TableRpc<Ydb::Table::AlterTableResponse>(kikimr, alter));
         alter.mutable_alter_tiers()->SwapElements(0, 1);
@@ -193,8 +197,8 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         const auto switched = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(alter));
         UNIT_ASSERT_VALUES_EQUAL_C(switched.operation().status(), Ydb::StatusIds::SUCCESS, switched.DebugString());
         const auto after = DescribeConfig(kikimr);
-        UNIT_ASSERT(DefaultFamily(after).GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
-        UNIT_ASSERT(!DefaultFamily(after).HasColumnCodecLevel());
+        UNIT_ASSERT(storedTier(after).GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT(!storedTier(after).HasColumnCodecLevel());
     }
 
     Y_UNIT_TEST(PublicCreateTableChecksTierFeatureAndStoreType) {

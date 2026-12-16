@@ -54,7 +54,8 @@ struct TFamilySettingsFixture {
 
     bool Apply(const TSettings& settings, Ydb::StatusIds::StatusCode* code, TString* error) {
         if constexpr (IsTier) {
-            return Manager.ApplyTierSettings(settings, code, error);
+            return Manager.ApplyTierSettings(settings, code, error)
+                && Manager.FinalizeCompressionLevels(code, error);
         } else {
             return Manager.ApplyFamilySettings(settings, code, error);
         }
@@ -297,6 +298,45 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
             UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
             UNIT_ASSERT(tier.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
             UNIT_ASSERT_VALUES_EQUAL(tier.GetColumnCodecLevel(), 7);
+        });
+    }
+
+    Y_UNIT_TEST(AlterValidatesCompressionLevelsPerTierAfterMerge) {
+        TActorSystemStub actorSystem;
+        ForTierAlterRequests([](auto& request, bool add) {
+            using TTier = Ydb::Table::Tier;
+            request.set_path("/Root/Table");
+            auto* level = add ? request.add_add_tiers() : request.add_alter_tiers();
+            level->set_name("cold");
+            level->set_compression_level(0);
+            auto* archive = request.add_alter_tiers();
+            archive->set_name("archive");
+            archive->set_compression(TTier::COMPRESSION_LZ4);
+            auto* codec = request.add_alter_tiers();
+            codec->set_name("cold");
+            codec->set_compression(TTier::COMPRESSION_NONE);
+
+            NKikimrSchemeOp::TModifyScheme invalid;
+            auto code = Ydb::StatusIds::SUCCESS;
+            TString error;
+            UNIT_ASSERT(!BuildAlterTableModifyScheme(&request, &invalid, TTableProfiles{}, TPathId{}, code, error));
+            UNIT_ASSERT(code == Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(error, "COMPRESSION_LEVEL is supported only for ZSTD compression");
+
+            // The final codec is ZSTD, so the intermediate NONE must not discard the explicit zero.
+            auto* last = request.add_alter_tiers();
+            last->set_name("cold");
+            last->set_compression(TTier::COMPRESSION_ZSTD);
+            NKikimrSchemeOp::TModifyScheme valid;
+            code = Ydb::StatusIds::SUCCESS;
+            error.clear();
+            UNIT_ASSERT_C(BuildAlterTableModifyScheme(&request, &valid, TTableProfiles{}, TPathId{}, code, error), error);
+            const auto& tiers = valid.GetAlterTable().GetPartitionConfig().GetTiers();
+            UNIT_ASSERT_VALUES_EQUAL(tiers.size(), 2);
+            UNIT_ASSERT(tiers[0].GetFamily().GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+            UNIT_ASSERT(tiers[0].GetFamily().HasColumnCodecLevel());
+            UNIT_ASSERT_VALUES_EQUAL(tiers[0].GetFamily().GetColumnCodecLevel(), 0);
+            UNIT_ASSERT(!tiers[1].GetFamily().HasColumnCodecLevel());
         });
     }
 

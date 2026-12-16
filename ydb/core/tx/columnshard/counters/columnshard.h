@@ -105,10 +105,10 @@ private:
     std::shared_ptr<TValueAggregationClient> MoveDataActive;
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataFinishedCount;
     // The denominator for every GateBlocked counter below.
-    NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateCheckedCount;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataCompletionCheckedCount;
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedByVacuumCount;
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedByPortionsCount;
-    NMonitoring::TDynamicCounters::TCounterPtr MoveDataPortionsRejectedCount;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataPortionsWithoutMatchingGroupsCount;
 
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataBytes;
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataCount;
@@ -189,8 +189,8 @@ public:
         MoveDataActive->SetValue(1);
     }
 
-    void OnMoveDataGateChecked() const {
-        MoveDataGateCheckedCount->Add(1);
+    void OnMoveDataCompletionChecked() const {
+        MoveDataCompletionCheckedCount->Add(1);
     }
 
     void OnMoveDataGateBlockedByVacuum() const {
@@ -198,8 +198,8 @@ public:
     }
 
     // A portion left the queues because none of its blobs resolved into a target group.
-    void OnMoveDataPortionsRejected(const ui64 count) const {
-        MoveDataPortionsRejectedCount->Add(count);
+    void OnMoveDataPortionsWithoutMatchingGroups(const ui64 count) const {
+        MoveDataPortionsWithoutMatchingGroupsCount->Add(count);
     }
 
     void OnMoveDataGateBlockedByPortions() const {

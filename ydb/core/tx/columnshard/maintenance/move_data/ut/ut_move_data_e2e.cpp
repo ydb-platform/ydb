@@ -9,6 +9,7 @@
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/engines/changes/ttl.h>
+#include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
@@ -188,6 +189,24 @@ public:
         Write(1, 0, 1000);
         Controller->WaitCompactions(TDuration::Seconds(10));
         return ReassignPastWrittenData();
+    }
+
+    void DropTableWithPendingDeletes() {
+        Controller->DisableBackground(EBackground::GC);
+        const auto& index = Controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>();
+        UNIT_ASSERT_VALUES_EQUAL(index.GetTables().size(), 1u);
+        const auto granule = index.GetTables().begin()->second;
+        const auto dropStep = SetupSchema(Runtime, Sender, TTestSchema::DropTableTxBody(TableId, 2), 1001);
+        for (ui32 i = 0; i < 60 && !granule->IsErasable(); ++i) {
+            AdvanceMediatorTime(Runtime, Sender, dropStep.Val() + i + 1);
+            Wakeup(Runtime, Sender, TabletId);
+            Runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT(granule->IsErasable());
+        const auto storage = Controller->GetTheOnlyShard()->GetStoragesManager()->GetDefaultOperator();
+        const auto blobs = LivePortionBlobs(*OldGroupProxy, TabletId);
+        UNIT_ASSERT(!blobs.empty());
+        UNIT_ASSERT(storage->HasToDelete(NOlap::TUnifiedBlobId(OldGroup, blobs.front()), static_cast<NOlap::TTabletId>(TabletId)));
     }
 
     // Stand in for the mediator so cleanup can advance past the rewrite's removal snapshot.
@@ -528,6 +547,17 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         const auto response = f.StartMoveAndDriveGate();
         UNIT_ASSERT_C(response, "an uncommitted write outside the moved group held the answer back");
         f.AssertSuccess(response);
+    }
+
+    Y_UNIT_TEST(WaitsForTargetDeletesAfterTableDrop) {
+        TMoveDataFixture f;
+        f.WriteAndReassignPastData();
+        f.DropTableWithPendingDeletes();
+        f.StartMove();
+        UNIT_ASSERT_C(!f.DriveGate(30), "Success before GC collected the dropped table's blobs");
+        f.Controller->EnableBackground(EBackground::GC);
+        f.AssertSuccess(f.DriveGate(150));
+        UNIT_ASSERT(LivePortionBlobs(*f.OldGroupProxy, TabletId).empty());
     }
 
     Y_UNIT_TEST(SuccessAfterTargetDeletesAreCollectedSurvivesRestart) {

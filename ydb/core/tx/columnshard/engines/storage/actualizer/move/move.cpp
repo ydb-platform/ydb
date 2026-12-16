@@ -12,27 +12,27 @@ namespace NKikimr::NOlap::NActualizer {
 namespace {
 
 TTieringProcessContext::EAddPortionResult AddPortionToMove(
-    TTieringProcessContext& tasks, const TPortionInfo::TConstPtr& portion, const TVersionedIndex& index) {
+    TTieringProcessContext& context, const TPortionInfo::TConstPtr& portion, const TVersionedIndex& index) {
     const auto schema = portion->GetSchema(index);
     auto tier = portion->GetTierNameDef(IStoragesManager::DefaultStorageId);
     TPortionEvictionFeatures features(portion->GetSchemaVersionVerified(), schema, schema, tier);
     features.SetTargetTierName(std::move(tier));
     features.SetForcedMove();
-    return tasks.AddPortion(portion, std::move(features), TDuration::Zero());
+    return context.AddPortion(portion, std::move(features), TDuration::Zero());
 }
 
 }   // anonymous namespace
 
 std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TMoveDataActualizer::BuildTasks(
-    TTieringProcessContext& tasks, const std::vector<TPortionInfo::TConstPtr>& batch, const TVersionedIndex& index) {
+    TTieringProcessContext& context, const std::vector<TPortionInfo::TConstPtr>& batch, const TVersionedIndex& index) {
     std::vector<std::shared_ptr<TTTLColumnEngineChanges>> result;
     for (const auto& portion : batch) {
-        const auto status = AddPortionToMove(tasks, portion, index);
+        const auto status = AddPortionToMove(context, portion, index);
         if (status == TTieringProcessContext::EAddPortionResult::TASK_LIMIT_EXCEEDED) {
             break;
         }
     }
-    for (const auto& [_, group] : tasks.GetTasks()) {
+    for (const auto& [_, group] : context.GetTasks()) {
         for (const auto& task : group) {
             result.push_back(task.GetTask());
         }

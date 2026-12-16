@@ -66,9 +66,9 @@ struct TRewriteFixture {
 
     std::vector<ui64> ExtractPortionIds() {
         auto batch = Queue.NextBatch(Portions.size());
-        NOlap::NActualizer::TTieringProcessContext tasks(
+        NOlap::NActualizer::TTieringProcessContext context(
             512_MB, NOlap::TSaverContext(NOlap::TTestStoragesManager::GetInstance()), Locks, Schema.Index, Counters, Controller);
-        auto result = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, batch, Schema.Index);
+        auto result = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(context, batch, Schema.Index);
         std::vector<ui64> ids;
         for (const auto& change : result) {
             for (const auto& portion : change->GetPortionsToAccess()) {

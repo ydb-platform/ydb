@@ -200,6 +200,7 @@ public:
     TTabletsByBlob GetBlobsToDeleteAll() const {
         auto result = BlobsToDelete;
         result.Add(BlobsToDeleteDelayed);
+        result.Add(BlobsAwaitingDeleteCompletion);
         return result;
     }
 

@@ -32,7 +32,6 @@ private:
         ProcessingPortions,
         WaitingForGC,
         WaitingForLocalDbVacuum,
-        Finished,
     };
 
     struct TRequestState {
@@ -42,8 +41,6 @@ private:
         TPortionQueue Portions;
         THashSet<TString> InFlightRewrites;
         TActorId ScanActor;
-        // A portion stays in the count while the scan retries its missing accessor.
-        size_t UnfinishedScanPortionsCount = 0;
         bool LocalDbVacuumCompleted = false;
     };
 
@@ -55,14 +52,14 @@ private:
     void TryStartNextRequest(const TActorContext& ctx);
     void StartScan(const TActorContext& ctx);
 
-    void CheckPendingBlobDeletes(const TActorContext& ctx);
+    void TransitToWaitingForGC(const TActorContext& ctx);
     void CollectPendingBlobDeletes();
     void ReportProgress();
     void ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx);
     void UnsubscribeFromChanges();
     void OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx);
     void TryTransitFromProcessingPortions(const TActorContext& ctx);
-    void WaitForLocalDbVacuum(const TActorContext& ctx);
+    void TransitToWaitingForLocalDbVacuum(const TActorContext& ctx);
     void TryStartPortionRewrites();
     bool FinishIfYellowStop(const TActorContext& ctx);
 

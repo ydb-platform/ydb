@@ -57,15 +57,15 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
 
 void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext& ctx) {
     YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
-    if (State->UnfinishedScanPortionsCount || !State->InFlightRewrites.empty() || !State->Portions.Empty()) {
+    if (State->ScanActor || !State->InFlightRewrites.empty() || !State->Portions.Empty()) {
         ReportProgress();
         return;
     }
     UnsubscribeFromChanges();
-    CheckPendingBlobDeletes(ctx);
+    TransitToWaitingForGC(ctx);
 }
 
-void TMoveDataCoordinator::CheckPendingBlobDeletes(const TActorContext& ctx) {
+void TMoveDataCoordinator::TransitToWaitingForGC(const TActorContext& ctx) {
     if (!State->Request.Groups.empty()) {
         CollectPendingBlobDeletes();
         // A running task has already extracted its deletes from the manager.
@@ -75,7 +75,7 @@ void TMoveDataCoordinator::CheckPendingBlobDeletes(const TActorContext& ctx) {
             return;
         }
     }
-    WaitForLocalDbVacuum(ctx);
+    TransitToWaitingForLocalDbVacuum(ctx);
 }
 
 void TMoveDataCoordinator::CollectPendingBlobDeletes() {
@@ -98,7 +98,7 @@ void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
         });
     }
     if (State->PendingBlobDeletes.empty()) {
-        WaitForLocalDbVacuum(ctx);
+        TransitToWaitingForLocalDbVacuum(ctx);
     }
 }
 
@@ -120,7 +120,7 @@ void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     Self->Counters.GetCSCounters().OnMoveDataStarted();
     Self->Executor()->StartMoveDataVacuumFromOwner();
     if (State->Request.Groups.empty() || !Self->HasIndex()) {
-        CheckPendingBlobDeletes(ctx);
+        TransitToWaitingForGC(ctx);
         return;
     }
     State->Phase = EPhase::ProcessingPortions;
@@ -155,6 +155,8 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
     index.SetOnChangesFinished([this](const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
         OnChangesFinished(changes, ctx);
     });
+
+    // A prepared write enters the main index on commit or abort.
     index.SetOnPortionAdded([this](ui64 portionId) {
         if (!FinishIfYellowStop(Self->ActorContext())) {
             State->Portions.OnPortionAdded(portionId);
@@ -165,7 +167,7 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
         for (const auto& [_, portion] : source) {
             const auto schema = portion->GetSchema(index.GetVersionedIndex());
             if (portion->HasBlobsInBlobStorage(schema->GetIndexInfo())) {
-                portions.push_back({ portion->GetPathId(), portion->GetPortionId(), portion->PredictAccessorsMemory(schema), portion });
+                portions.push_back({ portion->GetPathId(), portion->GetPortionId(), portion->PredictAccessorsMemory(schema) });
             }
         }
     };
@@ -173,8 +175,7 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
         append(granule->GetPortions());
         append(granule->GetInsertedPortions());
     }
-    State->UnfinishedScanPortionsCount = portions.size();
-    if (State->UnfinishedScanPortionsCount) {
+    if (!portions.empty()) {
         State->ScanActor = ctx.Register(CreateMoveDataScan(Self->SelfId(), std::move(portions), State->Request.Groups,
                                             NYDBTest::TControllers::GetColumnShardController()->GetMetadataRequestSoftMemoryLimit()),
             TMailboxType::HTSwap, AppDataVerified().BatchPoolId);
@@ -186,35 +187,17 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
         return;
     }
     const auto& batch = *ev->Get();
-    auto next = std::make_unique<TEvMoveData::TEvContinue>();
-    auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
-    const auto visit = [&](const TMoveDataScanPortion& item, bool missing) {
+    const auto& index = Self->GetIndexAs<NOlap::TColumnEngineForLogs>();
+    for (const auto& item : batch.Matches) {
         const auto granule = index.GetGranuleOptional(item.PathId);
         const auto portion = granule ? granule->GetPortionOptional(item.PortionId, false) : nullptr;
-        if (!portion) {
-            return;
+        if (portion) {
+            State->Portions.Add(portion, granule->HasInsertedPortion(item.PortionId));
         }
-        if (missing) {
-            next->Retry.push_back(item);
-            return;
-        }
-
-        const bool inserted = granule->HasInsertedPortion(item.PortionId);
-        State->Portions.Add(portion, inserted);
-    };
-    for (const auto& item : batch.Matches) {
-        visit(item, false);
     }
-    for (const auto& item : batch.Missing) {
-        visit(item, true);
-    }
-    const size_t finishedWithoutAccessor = batch.Missing.size() - next->Retry.size();
-    const size_t finishedInBatch = batch.Expired + batch.Matches.size() + batch.Rejected + finishedWithoutAccessor;
-    YDB_LOG_VERIFY(State->UnfinishedScanPortionsCount >= finishedInBatch);
-    State->UnfinishedScanPortionsCount -= finishedInBatch;
-    Self->Counters.GetCSCounters().OnMoveDataPortionsRejected(batch.Rejected);
-    ctx.Send(State->ScanActor, next.release());
-    if (!State->UnfinishedScanPortionsCount) {
+    Self->Counters.GetCSCounters().OnMoveDataPortionsWithoutMatchingGroups(batch.NoMatchedGroups);
+    ctx.Send(State->ScanActor, new TEvMoveData::TEvContinue());
+    if (batch.Finished) {
         State->ScanActor = {};
     }
     TryStartPortionRewrites();
@@ -231,16 +214,21 @@ void TMoveDataCoordinator::OnShardWakeup() {
 }
 
 void TMoveDataCoordinator::OnLocalDbVacuumCompleted(const TActorContext& ctx) {
+    // Yellow-stop can release the request before the executor finishes its vacuum.
+    if (!State) {
+        return;
+    }
     State->LocalDbVacuumCompleted = true;
-    if (State->Phase == EPhase::WaitingForLocalDbVacuum || State->Phase == EPhase::Finished) {
+    if (State->Phase == EPhase::WaitingForLocalDbVacuum) {
         // The executor clears its vacuum flag after this callback returns.
         ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
     }
 }
 
-void TMoveDataCoordinator::WaitForLocalDbVacuum(const TActorContext& ctx) {
+void TMoveDataCoordinator::TransitToWaitingForLocalDbVacuum(const TActorContext& ctx) {
     State->Phase = EPhase::WaitingForLocalDbVacuum;
     if (State->LocalDbVacuumCompleted) {
+        // The GC action marks itself finished after this callback returns.
         ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckLocalDbVacuumCompletion());
     } else {
         ReportProgress();
@@ -249,22 +237,16 @@ void TMoveDataCoordinator::WaitForLocalDbVacuum(const TActorContext& ctx) {
 
 void TMoveDataCoordinator::OnCheckLocalDbVacuumCompletion(const TActorContext& ctx) {
     YDB_LOG_ENSURE(State && State->LocalDbVacuumCompleted);
-    if (State->Phase == EPhase::Finished) {
-        State.reset();
-        TryStartNextRequest(ctx);
-        return;
-    }
     YDB_LOG_ENSURE(State->Phase == EPhase::WaitingForLocalDbVacuum);
-    Self->Counters.GetCSCounters().OnMoveDataGateChecked();
+    Self->Counters.GetCSCounters().OnMoveDataCompletionChecked();
     YDB_LOG_INFO("MoveData gate passed", {"tabletId", Self->TabletID()});
     ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::Success, ctx);
 }
 
 void TMoveDataCoordinator::ReportProgress() {
-    Self->Counters.GetCSCounters().OnMoveDataGateChecked();
+    Self->Counters.GetCSCounters().OnMoveDataCompletionChecked();
     switch (State->Phase) {
         case EPhase::Started:
-        case EPhase::Finished:
             YDB_LOG_VERIFY(false);
             break;
         case EPhase::WaitingForGC:
@@ -292,14 +274,10 @@ bool TMoveDataCoordinator::FinishIfYellowStop(const TActorContext& ctx) {
 }
 
 void TMoveDataCoordinator::ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx) {
-    State->Phase = EPhase::Finished;
     ctx.Send(State->Request.Sender, new TEvTablet::TEvMoveDataResponse(Self->TabletID(), status));
     Self->Counters.GetCSCounters().OnMoveDataFinished();
-    // An early error can precede the executor callback for this request.
-    if (State->LocalDbVacuumCompleted) {
-        State.reset();
-        TryStartNextRequest(ctx);
-    }
+    State.reset();
+    TryStartNextRequest(ctx);
 }
 
 void TMoveDataCoordinator::TryStartPortionRewrites() {
@@ -312,8 +290,9 @@ void TMoveDataCoordinator::TryStartPortionRewrites() {
     if (portions.empty()) {
         return;
     }
-    auto tasks = index.CreateActualizationContext(Self->DataLocksManager, AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit());
-    auto rewrites = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, portions, index.GetVersionedIndex());
+    const ui64 memoryUsageLimit = AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit();
+    auto context = index.CreateActualizationContext(Self->DataLocksManager, memoryUsageLimit);
+    auto rewrites = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(context, portions, index.GetVersionedIndex());
     if (rewrites.empty()) {
         return;
     }

@@ -14,8 +14,11 @@ using TCache = NGeneralCache::TServiceOperator<TCachePolicy>;
 struct TEvAccessorsReady: NActors::TEventLocal<TEvAccessorsReady, EventSpaceBegin(TEvents::ES_PRIVATE) + 1> {
     THashMap<TAddress, TCachePolicy::TObject> Accessors;
 
-    TEvAccessorsReady(THashMap<TAddress, TCachePolicy::TObject>&& accessors)
+    THashSet<TAddress> Removed;
+
+    TEvAccessorsReady(THashMap<TAddress, TCachePolicy::TObject>&& accessors, THashSet<TAddress>&& removed)
         : Accessors(std::move(accessors))
+        , Removed(std::move(removed))
     {
     }
 };
@@ -28,9 +31,9 @@ class TMetadataCallback: public TCache::ICallback {
         return Aborted->Val();
     }
 
-    void DoOnResultReady(THashMap<TCachePolicy::TAddress, TCachePolicy::TObject>&& accessors, THashSet<TCachePolicy::TAddress>&&,
+    void DoOnResultReady(THashMap<TCachePolicy::TAddress, TCachePolicy::TObject>&& accessors, THashSet<TCachePolicy::TAddress>&& removed,
         NGeneralCache::NPublic::TErrorAddresses<TCachePolicy>&&) override {
-        TActivationContext::Send(Owner, std::make_unique<TEvAccessorsReady>(std::move(accessors)));
+        TActivationContext::Send(Owner, std::make_unique<TEvAccessorsReady>(std::move(accessors), std::move(removed)));
     }
 
 public:
@@ -42,7 +45,7 @@ public:
 };
 
 class TMoveDataScan: public TActorBootstrapped<TMoveDataScan> {
-    static constexpr TDuration MissingAccessorRetryDelay = TDuration::Seconds(5);
+    static constexpr TDuration CacheErrorRetryDelay = TDuration::Seconds(5);
 
     const TActorId Owner;
     std::vector<TMoveDataScanPortion> Portions;
@@ -52,60 +55,45 @@ class TMoveDataScan: public TActorBootstrapped<TMoveDataScan> {
     std::vector<TMoveDataScanPortion> Retry;
     const std::shared_ptr<TAtomicCounter> Aborted = std::make_shared<TAtomicCounter>(0);
 
-    size_t Expired = 0;
-
     void RequestBatch() {
         THashSet<TAddress> addresses;
         ui64 memory = 0;
-        while (!Portions.empty() && Batch.size() + Expired < MaxMoveDataPortionsPerBatch && (Batch.empty() || memory < MemoryLimit)) {
+        while (!Portions.empty() && Batch.size() < MaxMoveDataPortionsPerBatch && (Batch.empty() || memory < MemoryLimit)) {
             const auto portion = Portions.back();
             Portions.pop_back();
-            if (portion.Portion.expired()) {
-                ++Expired;
-                continue;
-            }
             addresses.emplace(Owner, NOlap::TPortionAddress(portion.PathId, portion.PortionId));
             Batch.push_back(portion);
             memory += portion.AccessorMemory;
-        }
-        if (addresses.empty()) {
-            auto result = std::make_unique<TEvMoveData::TEvBatch>();
-            result->Expired = std::exchange(Expired, 0);
-            Send(Owner, result.release());
-            return;
         }
         TCache::AskObjects(TCachePolicy::EConsumer::MOVE_DATA, std::move(addresses), std::make_shared<TMetadataCallback>(SelfId(), Aborted));
     }
 
     void Handle(TEvAccessorsReady::TPtr& ev) {
         auto result = std::make_unique<TEvMoveData::TEvBatch>();
-        result->Expired = std::exchange(Expired, 0);
         for (const auto& portion : Batch) {
-            if (portion.Portion.expired()) {
-                ++result->Expired;
-                continue;
-            }
             const TAddress key(Owner, NOlap::TPortionAddress(portion.PathId, portion.PortionId));
             const auto* accessor = ev->Get()->Accessors.FindPtr(key);
             if (!accessor) {
-                result->Missing.push_back(portion);
+                if (!ev->Get()->Removed.contains(key)) {
+                    Retry.push_back(portion);
+                }
             } else if (HasBlobInGroups((*accessor)->GetBlobIds(), Groups)) {
                 result->Matches.push_back(portion);
             } else {
-                ++result->Rejected;
+                ++result->NoMatchedGroups;
             }
         }
         Batch.clear();
+        result->Finished = Portions.empty() && Retry.empty();
         Send(Owner, result.release());
     }
 
-    void Handle(TEvMoveData::TEvContinue::TPtr& ev) {
-        Retry.insert(Retry.end(), ev->Get()->Retry.begin(), ev->Get()->Retry.end());
+    void Handle(TEvMoveData::TEvContinue::TPtr&) {
         if (!Portions.empty()) {
             RequestBatch();
         } else if (!Retry.empty()) {
             Portions.swap(Retry);
-            Schedule(MissingAccessorRetryDelay, new TEvents::TEvWakeup());
+            Schedule(CacheErrorRetryDelay, new TEvents::TEvWakeup());
         } else {
             PassAway();
         }

@@ -50,6 +50,7 @@ ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedo
 ydb/tests/functional/bridge/chaos test_bridge_chaos.py.TestBridgeChaos.test_bridge_chaos
 ydb/tests/functional/config test_distconf_self_heal.py.TestKiKiMRDistConfSelfHealParallelCall2.test
 ydb/tests/functional/config test_distconf_sentinel_node_status.py.TestKiKiMRDistConfSelfHealReplicasSpecificVolume.test_state_storage
+ydb/tests/functional/nbs/F2_fault_injection F2_09_kill_mid_flush.py.TestF2_09KillMidFlush.test_kill_mid_flush
 ydb/tests/functional/query_cache/warmup test_warmup.py.TestWarmupRestart.test_warmup_basic
 ydb/tests/functional/tenants test_system_views.py.TestQueryMetricsOneHourRestart.test_case
 ydb/tests/stress/oltp_workload/tests py3test.sole chunk

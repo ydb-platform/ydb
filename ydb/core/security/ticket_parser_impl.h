@@ -1,6 +1,8 @@
 #pragma once
 #include "ticket_parser_settings.h"
 
+#include <ydb/core/audit/audit_config/audit_config.h>
+#include <ydb/core/audit/audit_log.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/counters.h>
@@ -1787,16 +1789,40 @@ private:
         return sizeBefore - userTokens.size();
     }
 
+    void AuditLogClearCachedErrors(const NMon::TEvHttpInfo& ev, size_t removed, const TString& reason = {}) const {
+        using TLogClassConfig = NKikimrConfig::TAuditConfig::TLogClassConfig;
+        NACLibProto::TUserToken token;
+        const bool hasSubject = token.ParseFromString(ev.UserToken) && !token.GetUserSID().empty();
+        const auto subjectType = hasSubject ? token.GetSubjectType() : NACLibProto::SUBJECT_TYPE_ANONYMOUS;
+        if (!AppData()->AuditConfig.EnableLogging(TLogClassConfig::ClusterAdmin, TLogClassConfig::Completed, subjectType)) {
+            return;
+        }
+
+        const auto remoteAddress = ev.Request.GetRemoteAddr();
+        AUDIT_LOG(
+            AUDIT_PART("component", "ticket-parser")
+            AUDIT_PART("operation", "CLEAR CACHED TICKET ERRORS")
+            AUDIT_PART("subject", hasSubject ? token.GetUserSID() : "{none}")
+            AUDIT_PART("remote_address", remoteAddress.empty() ? "{none}" : remoteAddress)
+            AUDIT_PART("node_id", ToString(this->SelfId().NodeId()))
+            AUDIT_PART("status", reason.empty() ? "SUCCESS" : "ERROR")
+            AUDIT_PART("reason", reason)
+            AUDIT_PART("removed", ToString(removed))
+        );
+    }
+
     void Handle(NMon::TEvHttpInfo::TPtr& ev) {
         const auto& request = ev->Get()->Request;
         const bool canClearTicketCache = CanClearTicketCache(ev->Get()->UserToken);
         if (request.GetMethod() == HTTP_METHOD_POST && request.GetPostParams().Get("action") == "clear_cache") {
             if (!canClearTicketCache) {
+                AuditLogClearCachedErrors(*ev->Get(), 0, "Access denied");
                 Send(ev->Sender, new NMon::TEvHttpInfoRes(NMonitoring::HTTPFORBIDDEN, 0, NMon::TEvHttpInfoRes::Custom));
                 return;
             }
 
             const size_t removed = ClearCachedErrors();
+            AuditLogClearCachedErrors(*ev->Get(), removed);
             YDB_LOG_INFO_COMP(NKikimrServices::TICKET_PARSER, "Ticket cache clear requested",
                 {"remoteAddress", request.GetRemoteAddr()},
                 {"removed", removed});

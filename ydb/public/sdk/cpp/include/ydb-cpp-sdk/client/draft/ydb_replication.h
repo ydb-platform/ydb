@@ -199,12 +199,12 @@ public:
         uint64_t ObjectCount = 0;
         // Tracked objects that are not active, and active ones kept at DONE with not replicated indexes or an issue.
         std::vector<TSchemaSyncObject> Objects;
-        struct TNotReplicatedPath {
+        struct TNotReplicatedObject {
             std::string Path;
             std::string Reason;
         };
-        // Source paths in scope that are not replicated, with reasons.
-        std::vector<TNotReplicatedPath> NotReplicatedDetails;
+        // Objects in scope that are not replicated, identified by path, with reasons.
+        std::vector<TNotReplicatedObject> NotReplicatedObjects;
     };
 
     struct TItem {

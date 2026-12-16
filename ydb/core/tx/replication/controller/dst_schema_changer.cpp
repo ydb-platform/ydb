@@ -830,7 +830,7 @@ private:
     bool WaitingRecoveredTx = false;
     bool RecoveredTxWaited = false;
     ui64 ReplacedTxId = 0;
-    TVector<TNotReplicated> NotReplicatedIndexes;
+    TVector<TNotReplicatedObject> NotReplicatedIndexes;
     THashSet<TString> DeferredSyncIndexes; // left out of this alter, also on its re-describes
     TActorId PipeCache;
     NKikimrSchemeOp::TModifyScheme Alter;

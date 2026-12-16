@@ -168,7 +168,7 @@ struct TEvPrivate {
     struct TEvCreateDstResult: public TGenericSchemeResult<TEvCreateDstResult, EvCreateDstResult> {
         const TPathId DstPathId;
         const bool WaitingImport = false;
-        TVector<TNotReplicated> NotReplicatedIndexes; // source indexes left out of the destination
+        TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes left out of the destination
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
@@ -278,7 +278,7 @@ struct TEvPrivate {
     {
         const ui64 DstAlterTxId;
         bool StoppedBeforeTableChange = false;
-        TVector<TNotReplicated> NotReplicatedIndexes; // source indexes of kinds that are not followed
+        TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes of kinds that are not followed
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
@@ -427,7 +427,7 @@ struct TEvPrivate {
         TVector<TSeenObject> Objects;
         THashSet<TString> ListedDirs;
         TVector<TGoneCheck> Absent;
-        TVector<TNotReplicated> NotReplicated;
+        TVector<TNotReplicatedObject> NotReplicated;
         std::optional<ui64> Version;
         bool Walked = true;
         bool RootNotDirectory = false;

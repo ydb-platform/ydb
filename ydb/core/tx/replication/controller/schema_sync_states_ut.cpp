@@ -349,12 +349,12 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
             "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));"});
         auto checkIndex = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
             const auto sync = desc.GetSchemaSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(sync.NotReplicatedDetailsSize(), 1, desc.ShortDebugString());
-            UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedDetails(0).GetPath(), "/Root/src/t/by_async");
-            UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedDetails(0).GetReason(), "Async index replication is not enabled");
+            UNIT_ASSERT_VALUES_EQUAL_C(sync.NotReplicatedObjectsSize(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetPath(), "/Root/src/t/by_async");
+            UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetReason(), "Async index replication is not enabled");
         };
         env.WaitFor([&] {
-            return env.Describe().GetSchemaSync().NotReplicatedDetailsSize() == 1 && env.ScanConfirmedTargets() == 1;
+            return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 1 && env.ScanConfirmedTargets() == 1;
         }, "index listed, scan confirmed");
         checkIndex(env.Describe());
 
@@ -385,7 +385,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         flags.SetEnableAsyncIndexReplication(false);
         TSchemaSyncEnv env(true, flags, {
             "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));"});
-        env.WaitFor([&] { return env.Describe().GetSchemaSync().NotReplicatedDetailsSize() == 1; }, "index listed");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 1; }, "index listed");
         SetState(env, "STATE = 'PAUSED'");
         env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
 
@@ -401,9 +401,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.RebootController();
 
         const auto sync = env.Describe().GetSchemaSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(sync.NotReplicatedDetailsSize(), 1, sync.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedDetails(0).GetPath(), "/Root/src/t/by_async");
-        UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedDetails(0).GetReason(), "Reason not recorded by an earlier version");
+        UNIT_ASSERT_VALUES_EQUAL_C(sync.NotReplicatedObjectsSize(), 1, sync.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetPath(), "/Root/src/t/by_async");
+        UNIT_ASSERT_VALUES_EQUAL(sync.GetNotReplicatedObjects(0).GetReason(), "Reason not recorded by an earlier version");
     }
 
     // DONE keeps the last walk's topic that is not followed as a row with the reason; the walk's list survives a reboot.
@@ -414,7 +414,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.CreateTopic(env.Source, "/Root/src/topic");
         auto listed = [&] {
             const auto desc = env.Describe();
-            return AnyOf(desc.GetSchemaSync().GetNotReplicatedDetails(), [](const auto& entry) {
+            return AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [](const auto& entry) {
                 return entry.GetPath() == "/Root/src/topic" && entry.GetReason() == "Topics are not followed";
             });
         };
@@ -458,7 +458,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
             "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));"});
         env.CreateTopic(env.Source, "/Root/src/topic");
         env.WaitFor([&] {
-            return env.Describe().GetSchemaSync().NotReplicatedDetailsSize() == 2 && env.ScanConfirmedTargets() == 1;
+            return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 2 && env.ScanConfirmedTargets() == 1;
         }, "index and topic listed, scan confirmed");
         SetState(env, "STATE = 'PAUSED'");
         env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");

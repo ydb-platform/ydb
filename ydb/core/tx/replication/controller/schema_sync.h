@@ -31,13 +31,13 @@ enum class ESchemaObjectState: ui8 {
     Dropping = 4,
 };
 
-// A source path left out of the destination, with the reason.
-struct TNotReplicated {
+// A source object left out of the destination, identified by path, with the reason.
+struct TNotReplicatedObject {
     TString Path; // an index: its name
     TString Reason;
     bool Topic = false;
 
-    bool operator==(const TNotReplicated&) const = default;
+    bool operator==(const TNotReplicatedObject&) const = default;
 };
 
 struct TSchemaObject {
@@ -49,7 +49,7 @@ struct TSchemaObject {
     ui64 TargetId = 0;
     ui32 MissingCount = 0;
     TString Issue;
-    TVector<TNotReplicated> NotReplicatedIndexes; // source indexes left out of the destination
+    TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes left out of the destination
     TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
     ui32 PartitionCount = 0; // topics: the last source partition count acted on
     // A blocked join is retried with a growing delay.
@@ -69,7 +69,7 @@ struct TSchemaSyncState {
     TString RoundIssue;
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
-    TVector<TNotReplicated> NotReplicated; // the last walk's; kept as topic rows at DONE
+    TVector<TNotReplicatedObject> NotReplicated; // the last walk's; kept as topic rows at DONE
     ui64 NotReplicatedCount = 0; // size of NotReplicated at the last walk, persisted
     THashSet<ui64> Unadoptable; // unlinked targets the last walk did not defer: not persisted, so a boot waits for a walk
     THashSet<ui64> Identified; // linked targets with a known source identity: rebuilt by each walk and at boot
@@ -99,20 +99,20 @@ bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked
 // Listed only by its public name, not marked: a federated source after the marker was cleared, or an unrelated consumer.
 bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer);
 
-TVector<TString> NotReplicatedPaths(const TVector<TNotReplicated>& entries);
-bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicated>>& indexes); // nullopt: unknown, keep
-bool SetNotReplicated(TSchemaSyncState& state, TVector<TNotReplicated> walked); // sorted; false: unchanged
+TVector<TString> NotReplicatedPaths(const TVector<TNotReplicatedObject>& entries);
+bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicatedObject>>& indexes); // nullopt: unknown, keep
+bool SetNotReplicated(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked); // sorted; false: unchanged
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);
 void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state); // the SchemaSync row only
-void PersistNotReplicated(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicated>& entries);
-TVector<TNotReplicated> ParseNotReplicated(const TString& data);
+void PersistNotReplicated(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicatedObject>& entries);
+TVector<TNotReplicatedObject> ParseNotReplicated(const TString& data);
 void EraseSchemaSync(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state); // the row and every object row
 
 }
 
 }
 
-Y_DECLARE_OUT_SPEC(inline, NKikimr::NReplication::NController::TNotReplicated, out, value) {
+Y_DECLARE_OUT_SPEC(inline, NKikimr::NReplication::NController::TNotReplicatedObject, out, value) {
     out << value.Path << " (" << value.Reason << ")";
 }

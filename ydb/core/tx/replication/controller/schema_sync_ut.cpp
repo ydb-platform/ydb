@@ -142,8 +142,8 @@ ui64 ReadSchemaObjectId(TSchemaSyncEnv& env, ui64 rid) {
 void WaitForNotReplicatedIndex(TSchemaSyncEnv& env) {
     env.WaitFor([&] {
         const auto record = env.Describe();
-        return record.GetSchemaSync().NotReplicatedDetailsSize() == 1
-            && record.GetSchemaSync().GetNotReplicatedDetails(0).GetPath() == "/Root/src/table/by_async";
+        return record.GetSchemaSync().NotReplicatedObjectsSize() == 1
+            && record.GetSchemaSync().GetNotReplicatedObjects(0).GetPath() == "/Root/src/table/by_async";
     }, "the index in not_replicated");
 }
 
@@ -187,9 +187,9 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT_VALUES_EQUAL(out.GetObjects(0).GetIssue(), "occupied");
         UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(0).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC));
         UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(1).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE));
-        UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedDetailsSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedDetails(0).GetPath(), "/Root/src/topic");
-        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedDetails(0).GetReason(), "Topics are not followed");
+        UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedObjectsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(0).GetPath(), "/Root/src/topic");
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(0).GetReason(), "Topics are not followed");
     }
 
     Y_UNIT_TEST(TopicConsumerPublicNames) {
@@ -216,26 +216,26 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         object.Id = 1;
         object.SrcPath = "/Root/src/t";
         object.State = ESchemaObjectState::Active;
-        const TVector<TNotReplicated> indexes{{"a", "ra"}, {"b", "rb"}};
+        const TVector<TNotReplicatedObject> indexes{{"a", "ra"}, {"b", "rb"}};
         UNIT_ASSERT(SetNotReplicatedIndexes(object, indexes));
         UNIT_ASSERT(!SetNotReplicatedIndexes(object, std::nullopt));
         UNIT_ASSERT(!SetNotReplicatedIndexes(object, indexes));
-        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TNotReplicated>{{"a", "ra"}, {"b", "other"}}));
+        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TNotReplicatedObject>{{"a", "ra"}, {"b", "other"}}));
         UNIT_ASSERT(SetNotReplicatedIndexes(object, indexes));
         NKikimrReplication::TSchemaSyncState out;
         state.Serialize(out);
-        UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedDetailsSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedDetails(0).GetPath(), "/Root/src/t/a");
-        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedDetails(1).GetPath(), "/Root/src/t/b");
-        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedDetails(1).GetReason(), "rb");
+        UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedObjectsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(0).GetPath(), "/Root/src/t/a");
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(1).GetPath(), "/Root/src/t/b");
+        UNIT_ASSERT_VALUES_EQUAL(out.GetNotReplicatedObjects(1).GetReason(), "rb");
 
-        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TNotReplicated>{}));
+        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TNotReplicatedObject>{}));
         UNIT_ASSERT(object.NotReplicatedIndexes.empty());
     }
 
     Y_UNIT_TEST(NotReplicatedOrderIsCanonical) {
         TSchemaSyncState state;
-        const TVector<TNotReplicated> sorted = {{"/Root/src/a", "ra", true}, {"/Root/src/b", "rb", false}};
+        const TVector<TNotReplicatedObject> sorted = {{"/Root/src/a", "ra", true}, {"/Root/src/b", "rb", false}};
         UNIT_ASSERT(SetNotReplicated(state, {sorted[1], sorted[0]}));
         UNIT_ASSERT_VALUES_EQUAL(state.NotReplicated, sorted);
         UNIT_ASSERT(!SetNotReplicated(state, sorted));
@@ -257,7 +257,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             database.Commit(stamp, true);
         };
         auto load = [&] {
-            TVector<TNotReplicated> entries;
+            TVector<TNotReplicatedObject> entries;
             run([&] {
                 auto row = db.Table<Schema::SchemaSync>().Key(7).Select();
                 UNIT_ASSERT(row.IsReady() && row.IsValid());
@@ -267,7 +267,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         };
 
         run([&] { db.Materialize<Schema>(); });
-        const TVector<TNotReplicated> entries = {{"/Root/src/topic", "Topics are not followed", true}, {"/Root/src/db", "", false}};
+        const TVector<TNotReplicatedObject> entries = {{"/Root/src/topic", "Topics are not followed", true}, {"/Root/src/db", "", false}};
         run([&] { PersistNotReplicated(db, 7, entries); });
         UNIT_ASSERT_VALUES_EQUAL(load(), entries);
         run([&] { PersistNotReplicated(db, 7, {}); });
@@ -502,7 +502,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(sync->Objects[0].State == EObjectState::Blocked);
         UNIT_ASSERT_VALUES_EQUAL(sync->Objects[0].Issues.Size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync->Objects[0].Issues.begin()->GetMessage(), "occupied");
-        UNIT_ASSERT(sync->NotReplicatedDetails.empty());
+        UNIT_ASSERT(sync->NotReplicatedObjects.empty());
     }
 
     Y_UNIT_TEST(PublicDescribeWithoutMode) {
@@ -537,7 +537,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             const auto items = desc.GetItems();
             return items.size() == 1 && items[0].SrcChangefeedName;
         });
-        UNIT_ASSERT(PublicDescribe(env).GetReplicationDescription().GetSchemaSync()->NotReplicatedDetails.empty());
+        UNIT_ASSERT(PublicDescribe(env).GetReplicationDescription().GetSchemaSync()->NotReplicatedObjects.empty());
 
         NYdb::NTable::TTableClient client(env.Source.GetDriver());
         auto session = env.Source.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
@@ -553,7 +553,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             Sleep(TDuration::MilliSeconds(100));
         }
         waitFor("the index in not_replicated", [&](const auto& desc) {
-            const auto& notReplicated = desc.GetSchemaSync()->NotReplicatedDetails;
+            const auto& notReplicated = desc.GetSchemaSync()->NotReplicatedObjects;
             return notReplicated.size() == 1 && notReplicated[0].Path == "/Root/src/table/by_async";
         });
         const auto dst = env.Destination.GetDescription("/Root/dst/table");
@@ -564,7 +564,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         env.RebootController();
         const auto isListed = [&] {
             const auto result = PublicDescribe(env);
-            const auto notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicatedDetails;
+            const auto notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicatedObjects;
             return notReplicated.size() == 1 && notReplicated[0].Path == "/Root/src/table/by_async";
         };
         UNIT_ASSERT_C(isListed(), env.Describe().ShortDebugString());
@@ -584,7 +584,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             const auto& desc = result.GetReplicationDescription();
             UNIT_ASSERT_C(desc.GetState() != NYdb::NReplication::TReplicationDescription::EState::Error,
                 desc.GetErrorState().GetIssues().ToString());
-            const auto& notReplicated = desc.GetSchemaSync()->NotReplicatedDetails;
+            const auto& notReplicated = desc.GetSchemaSync()->NotReplicatedObjects;
             if (notReplicated.size() == 1 && notReplicated[0].Path == "/Root/src/table/by_async") {
                 break;
             }
@@ -598,9 +598,9 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         env.RebootController();
         const auto rebooted = PublicDescribe(env);
         const auto& sync = rebooted.GetReplicationDescription().GetSchemaSync();
-        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedDetails.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedDetails[0].Path, "/Root/src/table/by_async");
-        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedDetails[0].Reason, "Async index replication is not enabled");
+        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects[0].Path, "/Root/src/table/by_async");
+        UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects[0].Reason, "Async index replication is not enabled");
     }
 
     Y_UNIT_TEST(ShouldWarnFromSchemaObjectWhenTargetHasNoNotReplicatedIndexes) {

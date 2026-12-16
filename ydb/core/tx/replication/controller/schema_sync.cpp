@@ -130,7 +130,7 @@ bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& mark
     return !IsIn(listed, consumer) && publicName != marked && IsIn(listed, publicName);
 }
 
-TVector<TString> NotReplicatedPaths(const TVector<TNotReplicated>& entries) {
+TVector<TString> NotReplicatedPaths(const TVector<TNotReplicatedObject>& entries) {
     TVector<TString> paths(Reserve(entries.size()));
     for (const auto& entry : entries) {
         paths.push_back(entry.Path);
@@ -138,7 +138,7 @@ TVector<TString> NotReplicatedPaths(const TVector<TNotReplicated>& entries) {
     return paths;
 }
 
-bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicated>>& indexes) {
+bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicatedObject>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;
     }
@@ -146,9 +146,9 @@ bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<
     return true;
 }
 
-bool SetNotReplicated(TSchemaSyncState& state, TVector<TNotReplicated> walked) {
+bool SetNotReplicated(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked) {
     // Replies arrive in any order: keep the list sorted so an unchanged walk compares equal.
-    Sort(walked, [](const TNotReplicated& a, const TNotReplicated& b) {
+    Sort(walked, [](const TNotReplicatedObject& a, const TNotReplicatedObject& b) {
         return std::tie(a.Path, a.Topic, a.Reason) < std::tie(b.Path, b.Topic, b.Reason);
     });
     if (state.NotReplicated == walked) {
@@ -190,9 +190,9 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
         }
     }
     auto add = [&](const TString& path, const TString& reason) {
-        auto& details = *out.AddNotReplicatedDetails();
-        details.SetPath(path);
-        details.SetReason(reason);
+        auto& skipped = *out.AddNotReplicatedObjects();
+        skipped.SetPath(path);
+        skipped.SetReason(reason);
     };
     for (const auto& entry : NotReplicated) {
         add(entry.Path, entry.Reason);
@@ -252,7 +252,7 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
     }
 }
 
-void PersistNotReplicated(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicated>& entries) {
+void PersistNotReplicated(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicatedObject>& entries) {
     using Schema = TControllerSchema;
     auto row = db.Table<Schema::SchemaSync>().Key(rid);
     if (entries.empty()) {
@@ -261,7 +261,7 @@ void PersistNotReplicated(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotRepli
     }
     NKikimrReplication::TSchemaSyncState proto;
     for (const auto& entry : entries) {
-        auto& item = *proto.AddNotReplicatedDetails();
+        auto& item = *proto.AddNotReplicatedObjects();
         item.SetPath(entry.Path);
         item.SetReason(entry.Reason);
         item.SetTopic(entry.Topic);
@@ -269,13 +269,13 @@ void PersistNotReplicated(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotRepli
     row.Update(NIceDb::TUpdate<Schema::SchemaSync::NotReplicated>(proto.SerializeAsString()));
 }
 
-TVector<TNotReplicated> ParseNotReplicated(const TString& data) {
+TVector<TNotReplicatedObject> ParseNotReplicated(const TString& data) {
     NKikimrReplication::TSchemaSyncState proto;
-    TVector<TNotReplicated> entries;
+    TVector<TNotReplicatedObject> entries;
     if (!proto.ParseFromString(data)) {
         return entries; // informational: the next walk lists them again
     }
-    for (const auto& item : proto.GetNotReplicatedDetails()) {
+    for (const auto& item : proto.GetNotReplicatedObjects()) {
         entries.push_back({item.GetPath(), item.GetReason(), item.GetTopic()});
     }
     return entries;

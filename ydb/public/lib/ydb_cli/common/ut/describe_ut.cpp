@@ -177,7 +177,7 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         kept.set_source_path("/src_db/app/b");
         kept.set_state(TObject::STATE_ACTIVE);
         kept.set_kind(TObject::KIND_TABLE);
-        sync.add_not_replicated_details()->set_path("/src_db/app/b/by_vector");
+        sync.add_not_replicated_objects()->set_path("/src_db/app/b/by_vector");
 
         const auto out = PrintPretty(std::move(proto));
         UNIT_ASSERT_C(out.Contains("Schema sync:"), out);
@@ -196,19 +196,19 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         UNIT_ASSERT_C(out.Contains("Topic"), out);
         UNIT_ASSERT_C(out.Contains("Table"), out);
         UNIT_ASSERT_C(out.Contains("Pending"), out);
-        UNIT_ASSERT_C(out.Contains("Not replicated:\n  app/b/by_vector"), out);
+        UNIT_ASSERT_C(out.Contains("Not replicated objects:\n  app/b/by_vector"), out);
     }
 
     Y_UNIT_TEST(SchemaSyncNotReplicatedReasons) {
         Ydb::Replication::DescribeReplicationResult proto;
         auto& sync = *proto.mutable_schema_sync();
         for (const auto& [path, reason] : {std::pair{"/src_db/app/b/by_vector", "unsupported"}, {"/src_db/app/topic", ""}}) {
-            auto& details = *sync.add_not_replicated_details();
-            details.set_path(path);
-            details.set_reason(reason);
+            auto& skipped = *sync.add_not_replicated_objects();
+            skipped.set_path(path);
+            skipped.set_reason(reason);
         }
 
         const auto out = PrintPretty(std::move(proto));
-        UNIT_ASSERT_C(out.Contains("Not replicated:\n  app/b/by_vector — unsupported\n  app/topic\n"), out);
+        UNIT_ASSERT_C(out.Contains("Not replicated objects:\n  app/b/by_vector — unsupported\n  app/topic\n"), out);
     }
 }

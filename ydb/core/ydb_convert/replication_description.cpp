@@ -237,10 +237,10 @@ void ConvertSchemaSync(
             AddIssue(object.GetIssue(), *item.mutable_issues());
         }
     }
-    for (const auto& details : from.GetNotReplicatedDetails()) {
-        auto& item = *to.add_not_replicated_details();
-        item.set_path(details.GetPath());
-        item.set_reason(details.GetReason());
+    for (const auto& skipped : from.GetNotReplicatedObjects()) {
+        auto& item = *to.add_not_replicated_objects();
+        item.set_path(skipped.GetPath());
+        item.set_reason(skipped.GetReason());
     }
 }
 

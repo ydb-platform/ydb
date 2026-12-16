@@ -299,7 +299,7 @@ const TResult::TSeenObject* FindSeen(const TResult& result, const TString& path)
     return it == result.Objects.end() ? nullptr : &*it;
 }
 
-TVector<TString> Paths(const TVector<TNotReplicated>& entries) {
+TVector<TString> Paths(const TVector<TNotReplicatedObject>& entries) {
     TVector<TString> paths;
     for (const auto& entry : entries) {
         paths.push_back(entry.Path);
@@ -1245,7 +1245,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             request.TopicMirrorError = "cannot mirror";
             auto result = f.Run(std::move(request));
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TNotReplicated>{{"/Root/app/topic", "cannot mirror", true}}));
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", true}}));
             UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);

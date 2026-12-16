@@ -1151,6 +1151,63 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         AssertVerdict(s.Evaluate(), "a", EPileVerdict::Healthy);
     }
 
+    Y_UNIT_TEST(ReplayedHostFallbackDoesNotMoveWarmupCutoff) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(40);
+
+        s.Now = TMonotonic::Seconds(102);
+        s.AddSelfCheck("a", Classify("fallback_grey"));
+        s.Replies.Endpoints.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().Endpoint = "a2:2135";
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        const auto cleanSentAt = TMonotonic::Seconds(130);
+        s.Replies.SelfChecks.front().SentAt = cleanSentAt;
+        s.Now = TMonotonic::Seconds(131);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        UNIT_ASSERT(!s.State.CleanSince.contains("b"));
+
+        s.Replies.Endpoints.back().Current = false;
+        s.Now = TMonotonic::Seconds(132);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        UNIT_ASSERT(s.State.CleanSince.contains("b"));
+        UNIT_ASSERT_VALUES_EQUAL(s.State.CleanSince.at("b").Since, cleanSentAt);
+
+        s.Now = TMonotonic::Seconds(161);
+        s.Replies.SelfChecks.front().SentAt = TMonotonic::Seconds(160);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
+    Y_UNIT_TEST(GenerationLagPreservesWarmupWhileOldCleanEvidenceCannotProveHealth) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(60);
+
+        s.Now = TMonotonic::Seconds(101);
+        TSelfCheckClassification red;
+        red.Parts["b"] = EPart::RedPart;
+        s.AddSelfCheck("b", std::move(red));
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        s.Now = TMonotonic::Seconds(102);
+        s.Replies.SelfChecks.back().SentAt = s.Now;
+        s.Replies.SelfChecks.back().Classification = {};
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        s.Now = TMonotonic::Seconds(132);
+        s.Replies.SelfChecks.back().SentAt = s.Now;
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+
+        s.Now = TMonotonic::Seconds(133);
+        ++s.Cluster.Generation;
+        s.Replies.Endpoints.back().Current = false;
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        s.Now = TMonotonic::Seconds(134);
+        s.Replies.Endpoints.back().Current = true;
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
     // S10 (B7): a BSC RED part for a NOT_SYNCHRONIZED pile implies stage-2 participation.
     Y_UNIT_TEST(BscRedPartForStageTwoPileImpliesParticipation) {
         TScenario s;

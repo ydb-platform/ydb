@@ -3056,7 +3056,7 @@
           "query": "label_values(vdisks_VDiskCount, job)",
           "refId": "StandardVariableQuery"
         },
-        "refresh": 1,
+        "refresh": 2,
         "regex": "",
         "type": "query"
       },
@@ -3066,17 +3066,17 @@
           "type": "prometheus",
           "uid": "${ds}"
         },
-        "definition": "label_values({job=\"$vdiskJob\"}, storagePool)",
+        "definition": "label_values(vdisks_VDiskCount{job=\"$vdiskJob\"}, storagePool)",
         "description": "storagePool",
         "includeAll": false,
         "label": "storagePool",
         "name": "storagePool",
         "options": [],
         "query": {
-          "query": "label_values({job=\"$vdiskJob\"}, storagePool)",
+          "query": "label_values(vdisks_VDiskCount{job=\"$vdiskJob\"}, storagePool)",
           "refId": "StandardVariableQuery"
         },
-        "refresh": 1,
+        "refresh": 2,
         "regex": "",
         "type": "query"
       }

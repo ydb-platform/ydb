@@ -4,7 +4,12 @@ ENV(YDB_TEST_PATH="ydb/tests/stress/s3_backups/s3_backups")
 
 TEST_SRCS(
     test_workload.py
-    test_table_checksums.py
+    test_table_checksums_s3.py
+    test_table_checksums_fs.py
+)
+
+PY_SRCS(
+    table_checksums.py
 )
 
 REQUIREMENTS(ram:32 cpu:1)
@@ -12,6 +17,8 @@ REQUIREMENTS(ram:32 cpu:1)
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/tools/s3_recipe/recipe.inc)
 
 SIZE(MEDIUM)
+
+FORK_TEST_FILES()
 
 DEPENDS(
     ydb/tests/stress/s3_backups

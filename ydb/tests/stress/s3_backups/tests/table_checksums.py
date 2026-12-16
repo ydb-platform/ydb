@@ -15,7 +15,7 @@ from ydb.tests.library.stress.fixtures import StressFixture
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
-class TestTableChecksums(StressFixture):
+class TableChecksumStress(StressFixture):
     @pytest.fixture(autouse=True)
     def setup(self):
         yield from self.setup_cluster(
@@ -31,8 +31,7 @@ class TestTableChecksums(StressFixture):
             },
         )
 
-    @pytest.mark.parametrize("storage", ["s3", "fs"])
-    def test_concurrent_exports_imports(self, storage):
+    def run_concurrent_exports_imports(self, storage):
         source = f"{self.database}/checksum_source"
         stop = Event()
         write_during_export = Event()

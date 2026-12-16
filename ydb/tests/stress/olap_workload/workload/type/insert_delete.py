@@ -44,17 +44,19 @@ class WorkloadInsertDelete(WorkloadBase):
                 False,
             )
 
-            self.client.idempotent_query(
+            self.client.query(
                 f"""
                 DELETE FROM `{table_path}`
                 WHERE i64Val % 2 == 1
             """,
+                False,
             )
 
-            actual = self.client.idempotent_query(
+            actual = self.client.query(
                 f"""
                 SELECT COUNT(*) as cnt, SUM(i64Val) as vals, SUM(id) as ids FROM `{table_path}`
             """,
+                False,
             )[0].rows[0]
             expected = {"cnt": i, "vals": i * (i + 1) * 5, "ids": i * (i + 1)}
             if actual != expected:

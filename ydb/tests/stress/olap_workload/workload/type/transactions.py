@@ -51,9 +51,9 @@ class WorkloadTransactions(WorkloadBase):
                 )
             except ydb.Undetermined:
                 # A second MAX(id) + 1 insert could commit a duplicate logical write.
-                result = self.client.idempotent_query(
+                result = self.client.query(
                     f"DECLARE $value AS Utf8; SELECT id FROM `{self.table_path}` WHERE str = $value LIMIT 1;",
-                    parameters=parameters,
+                    False, parameters=parameters,
                 )
                 if not result[0].rows:
                     raise

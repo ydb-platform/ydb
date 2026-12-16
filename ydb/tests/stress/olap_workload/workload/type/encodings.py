@@ -66,31 +66,35 @@ class WorkloadEncodings(WorkloadBase):
 
             total_rows += len(expected_values) + 1
 
-            self.client.idempotent_query(
+            self.client.query(
                 f"""
                     DELETE FROM `{table_path}`
                     WHERE i64Val % 2 == 1
                 """,
+                False,
             )
 
-            distinct_no_optimization = self.client.idempotent_query(
+            distinct_no_optimization = self.client.query(
                 f"""
                     PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "false";
                     SELECT SOME(i64Val) AS res FROM `{table_path}` GROUP BY i64Val;
                 """,
+                False,
             )
 
-            distinct_with_optimization = self.client.idempotent_query(
+            distinct_with_optimization = self.client.query(
                 f"""
                     PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";
                     SELECT SOME(i64Val) AS res FROM `{table_path}` GROUP BY i64Val;
                 """,
+                False,
             )
 
-            total_rows_actual = self.client.idempotent_query(
+            total_rows_actual = self.client.query(
                 f"""
                     SELECT count(*) AS res FROM `{table_path}`;
                 """,
+                False,
             )[0].rows[0]['res']
 
             if total_rows != total_rows_actual:

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import argparse
-
-from ydb.tests.stress.olap_workload.workload import OlapClient, WorkloadRunner
+from ydb.tests.stress.common.instrumented_client import InstrumentedYdbClient
+from ydb.tests.stress.olap_workload.workload import WorkloadRunner
 
 
 if __name__ == "__main__":
@@ -15,7 +15,7 @@ if __name__ == "__main__":
     parser.add_argument("--allow-nullables-in-pk", default=False, help="Allow nullable types for columns in a Primary Key.")
     parser.add_argument("--enable-create-drop", action="store_true", help="Continuously create and drop wide column tables")
     args = parser.parse_args()
-    client = OlapClient(args.endpoint, args.database)
+    client = InstrumentedYdbClient(args.endpoint, args.database, True)
     client.wait_connection()
     try:
         with WorkloadRunner(client, args.path, args.duration, args.allow_nullables_in_pk, args.enable_create_drop) as runner:

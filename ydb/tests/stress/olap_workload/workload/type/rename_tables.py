@@ -68,9 +68,9 @@ class WorkloadRenameTables(WorkloadBase):
         names = [entry.name for entry in directory.children if entry.is_column_table() or entry.is_table()]
         for name in sorted(names, key=lambda name: name != table):
             try:
-                result = self.client.idempotent_query(
+                result = self.client.query(
                     f"DECLARE $value AS String; SELECT id FROM `{self.get_table_path(name)}` WHERE str = $value LIMIT 1;",
-                    parameters=parameters, log_error=False,
+                    False, parameters=parameters, log_error=False,
                 )
             except ydb.SchemeError:
                 # A concurrent rename can invalidate the directory listing.

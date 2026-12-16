@@ -7,7 +7,7 @@ The `Ip`  module supports both the IPv4 and IPv6 addresses. By default, they are
 * `Ip::FromString(String{Flags:AutoMap}) -> String?` - From a human-readable representation to a binary representation.
 * `Ip::SubnetFromString(String{Flags:AutoMap}) -> String?` - From a human-readable representation of subnet to a binary representation.
 * `Ip::ToString(String{Flags:AutoMap}) -> String?` - From a binary representation to a human-readable representation.
-* `Ip::SubnetToString(String{Flags:AutoMap}) -> String?` - From a binary representation of subnet to a human-readable representation.
+* `Ip::SubnetToString(String{Flags:AutoMap}) -> String` - From a binary representation of subnet to a human-readable representation.
 * `Ip::IsIPv4(String?) -> Bool`
 * `Ip::IsIPv6(String?) -> Bool`
 * `Ip::IsEmbeddedIPv4(String?) -> Bool`

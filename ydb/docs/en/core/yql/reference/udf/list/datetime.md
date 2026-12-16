@@ -119,6 +119,8 @@ SELECT
 
 Updating one or more components in the [internal representation](#resource). Returns either an updated copy or `NULL`, if an update produces an invalid date or other inconsistencies.
 
+`Timezone` can only be passed as a named argument.
+
 ### List of functions
 
 ```yql
@@ -331,7 +333,14 @@ Get a string representation of a time using an arbitrary formatting string.
 
 ### List of functions
 
-* `DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+The signature depends on the MiniKQL runtime version selected at build time. For `MKQL_RUNTIME_VERSION >= 51`, the optional `AlwaysWriteFractionalSeconds` argument is available:
+
+* `DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?]) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+
+For `MKQL_RUNTIME_VERSION < 51`, the signature does not include that argument:
+
+* `DateTime::Format(String) -> (Resource<TM>{Flags:AutoMap}) -> String`
+
 
 A set of specifiers is implemented for the formatting string:
 
@@ -341,7 +350,7 @@ A set of specifiers is implemented for the formatting string:
 * `%d`: 2-digit day
 * `%H`: 2-digit hour
 * `%M`: 2-digit minutes
-* `%S`: 2-digit seconds or `XX.XXXXXX` in the case of non-empty microseconds (only if `alwaysWriteFractionalSeconds` is not set to `True`)
+* `%S`: 2-digit seconds. Non-zero microseconds add a fractional part of up to 6 digits. When `AlwaysWriteFractionalSeconds` is `True`, the fractional part always contains exactly 6 digits, including `.000000` for whole seconds.
 * `%z`: `+hhmm` or `-hhmm`
 * `%Z`: IANA name of the timezone
 * `%b`: A short three-letter English name of the month (Jan)
@@ -367,6 +376,7 @@ Parse a string into an internal representation using an arbitrary formatting str
 
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`
+
 
 Implemented specifiers:
 

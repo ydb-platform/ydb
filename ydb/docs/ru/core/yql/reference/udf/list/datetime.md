@@ -119,6 +119,8 @@ SELECT
 
 Обновление одной или нескольких компонент во [внутреннем представлении](#resource). Возвращает либо обновлённую копию, либо `NULL`, если после обновления получается некорректная дата или возникают другие противоречия.
 
+`Timezone` можно передать только как именованный аргумент.
+
 ### Список функций
 
 ```yql
@@ -162,6 +164,7 @@ SELECT
 ### Список функций
 
 * `DateTime::ToSeconds(Date/Datetime/Timestamp/TzDate/TzDatetime/TzTimestamp{Flags:AutoMap}) -> Uint32`;
+
 * `DateTime::ToSeconds(Date32/Datetime64/Timestamp64/TzDate32/TzDatetime64/TzTimestamp64{Flags:AutoMap}) -> Int64`;
 * `DateTime::ToMilliseconds(Date/Datetime/Timestamp/TzDate/TzDatetime/TzTimestamp{Flags:AutoMap}) -> Uint64`;
 * `DateTime::ToMilliseconds(Date32/Datetime64/Timestamp64/TzDate32/TzDatetime64/TzTimestamp64{Flags:AutoMap}) -> Int64`;
@@ -336,7 +339,14 @@ SELECT
 
 ### Список функций
 
-* `DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+Сигнатура зависит от версии MiniKQL, выбранной при сборке. При `MKQL_RUNTIME_VERSION >= 51` доступен необязательный аргумент `AlwaysWriteFractionalSeconds`:
+
+* `DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?]) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+
+При `MKQL_RUNTIME_VERSION < 51` используется сигнатура без этого аргумента:
+
+* `DateTime::Format(String) -> (Resource<TM>{Flags:AutoMap}) -> String`
+
 
 Поддерживается множество спецификаторов для строки форматирования:
 
@@ -346,7 +356,7 @@ SELECT
 * `%d` — день, 2 цифры;
 * `%H` - час 2 цифры;
 * `%M` - минуты 2 цифры;
-* `%S` — секунды, 2 цифры или `XX.XXXXXX`, если есть микросекунды (и только если флаг `alwaysWriteFractionalSeconds` не установлен в `True`);
+* `%S`: секунды, 2 цифры. При ненулевых микросекундах добавляется дробная часть до 6 цифр. Если `AlwaysWriteFractionalSeconds` равен `True`, дробная часть всегда содержит ровно 6 цифр, включая `.000000` для целых секунд;
 * `%z` — `+hhmm` или `-hhmm`;
 * `%Z` - IANA имя таймзоны;
 * `%b` - короткое трехбуквенное английское название месяца (Jan);
@@ -372,6 +382,7 @@ SELECT
 
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`;
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`.
+
 
 Реализованные спецификаторы:
 

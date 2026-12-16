@@ -8,6 +8,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/charset/utf8.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 
 namespace NKikimr::NReplication::NController {
@@ -262,6 +263,47 @@ Y_UNIT_TEST_SUITE(Replication) {
         s.Replication->SetLagChangedCallback({});
         s.Target->InvalidateLag(1);
         UNIT_ASSERT_VALUES_EQUAL(changes.size(), expected.size());
+    }
+
+    Y_UNIT_TEST(IndexTargetsAreGroupedByTable) {
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
+            NKikimrReplication::TReplicationConfig(), "/Root/db");
+        const auto addTable = [&](const TString& path) {
+            return replication->AddTarget(TReplication::ETargetKind::Table,
+                std::make_shared<TTargetTable::TTableConfig>(path, path + "_replica"));
+        };
+        const auto addIndex = [&](const TString& src, bool srcIsImpl) {
+            return replication->AddTarget(TReplication::ETargetKind::IndexTable,
+                std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, src + "_replica", srcIsImpl));
+        };
+        const auto ids = [&](const TString& table) {
+            TVector<ui64> result;
+            for (const auto* target : replication->GetIndexTargets(table)) {
+                result.push_back(target->GetId());
+            }
+            Sort(result);
+            return result;
+        };
+
+        addTable("/Root/a");
+        addTable("/Root/b");
+        const auto byValue = addIndex("/Root/a/by_value", false);
+        const auto level = addIndex("/Root/a/idx/indexImplLevelTable", true);
+        const auto posting = addIndex("/Root/a/idx/indexImplPostingTable", true);
+        const auto other = addIndex("/Root/b/by_value", false);
+
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/a"), (TVector<ui64>{byValue, level, posting}));
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/a/"), (TVector<ui64>{byValue, level, posting}));
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/b"), (TVector<ui64>{other}));
+        UNIT_ASSERT(ids("/Root/c").empty());
+
+        replication->RemoveTarget(level);
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/a"), (TVector<ui64>{byValue, posting}));
+        replication->RemoveTarget(other);
+        UNIT_ASSERT(ids("/Root/b").empty());
+        replication->AddTarget(level, TReplication::ETargetKind::IndexTable,
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/a/idx/indexImplLevelTable", "/x", true));
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/a"), (TVector<ui64>{byValue, level, posting}));
     }
 
     Y_UNIT_TEST(InvalidWorkerLagCannotBeMasked) {

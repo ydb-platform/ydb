@@ -24,6 +24,18 @@ Create a `YDBVectorStore` from `llama_index.vector_stores.ydb` and pass it to th
 | `perform_setup` | `True` | Create the table on initialization if it is missing. With `False`, use an existing table with the store schema. |
 | `batch_size` | `100` | Maximum number of document fragments in one write batch. |
 
+### Requirements for index-backed modes {#index-prerequisites}
+
+The store uses an `Utf8` primary key. For full-text search and indexed metadata filters, enable the server flag `enable_fulltext_index_row_id`. Indexed metadata filters also require `enable_json_index` and `enable_json_index_auto_select`. Ordinary vector search without an index does not require these flags.
+
+{% include [llamaindex-enable-fulltext-index-row-id-experimental-warning](../../_includes/llamaindex-enable-fulltext-index-row-id-experimental-warning.md) %}
+
+{% include [llamaindex-enable-json-index-experimental-warning](../../_includes/llamaindex-enable-json-index-experimental-warning.md) %}
+
+{% include [llamaindex-enable-json-index-auto-select-experimental-warning](../../_includes/llamaindex-enable-json-index-auto-select-experimental-warning.md) %}
+
+In this release, also enable `table_service_config.enable_hybrid_search` on the server for hybrid search.
+
 ## Search {#search}
 
 The following snippets use an initialized `VectorStoreIndex` named `index`. Select a search mode with `vector_store_query_mode` in `index.as_retriever()`. Call `retrieve()` with the query text to get the matching fragments.
@@ -46,7 +58,7 @@ results = retriever.retrieve("What search modes does YDB support?")
 | `index_config_clusters` | `128` | Number of k-means clusters at the first level and within each parent cluster at deeper levels. |
 | `index_tree_search_top_size` | `None` | Number of nearest clusters to search at each level. With `None`, the server default applies. A higher value can improve recall and increases the amount of data read. |
 
-The first query that needs a vector index creates it if it is missing and waits until it is ready. Index build settings apply to new or rebuilt indexes. Use `store.rebuild_vector_index()` to [rebuild an index](../../dev/vector-indexes.md#rebuild) with new settings.
+The first query that needs a vector index creates it if it is missing and waits until it is ready. Index build settings apply to new indexes.
 
 ### Full-text search with BM25 {#fulltext-search}
 
@@ -61,7 +73,7 @@ results = retriever.retrieve("vector search")
 
 ### Hybrid search {#hybrid-search}
 
-Set `index_enabled=True`, `fulltext_index_enabled=True`, and `hybrid_search_enabled=True` in `YDBVectorStore`. The last setting defaults to `False`. Use `hybrid` mode to search by text and embedding in the same query. {{ ydb-short-name }} combines their rankings with [`HybridRank`](../../dev/hybrid-search.md).
+Set `index_enabled=True`, `fulltext_index_enabled=True`, and `hybrid_search_enabled=True` in `YDBVectorStore`. The last setting defaults to `False`. Use `hybrid` mode to search by text and embedding in the same query. {{ ydb-short-name }} combines their rankings with [`HybridRank`](../../yql/reference/syntax/select/hybrid_search.md).
 
 ```python
 retriever = index.as_retriever(

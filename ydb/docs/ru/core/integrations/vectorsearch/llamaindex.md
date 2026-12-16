@@ -24,6 +24,18 @@ pip install llama-index-ydb
 | `perform_setup` | `True` | Создать таблицу при инициализации, если её ещё нет. При `False` используйте существующую таблицу со схемой хранилища. |
 | `batch_size` | `100` | Максимальное число фрагментов документов в одном пакете записи. |
 
+### Требования к режимам с индексами {#index-prerequisites}
+
+Хранилище использует первичный ключ `Utf8`. Для полнотекстового поиска и индексов метаданных включите на сервере флаг `enable_fulltext_index_row_id`. Для индексов метаданных также включите `enable_json_index` и `enable_json_index_auto_select`. Обычный векторный поиск без индекса не требует этих флагов.
+
+{% include [llamaindex-enable-fulltext-index-row-id-experimental-warning](../../_includes/llamaindex-enable-fulltext-index-row-id-experimental-warning.md) %}
+
+{% include [llamaindex-enable-json-index-experimental-warning](../../_includes/llamaindex-enable-json-index-experimental-warning.md) %}
+
+{% include [llamaindex-enable-json-index-auto-select-experimental-warning](../../_includes/llamaindex-enable-json-index-auto-select-experimental-warning.md) %}
+
+В этой версии для гибридного поиска также включите на сервере `table_service_config.enable_hybrid_search`.
+
 ## Поиск {#search}
 
 В следующих фрагментах кода `index` обозначает инициализированный `VectorStoreIndex`. Режим поиска задаётся параметром `vector_store_query_mode` метода `index.as_retriever()`. Чтобы получить найденные фрагменты, передайте текст запроса в метод `retrieve()`.
@@ -46,7 +58,7 @@ results = retriever.retrieve("What search modes does YDB support?")
 | `index_config_clusters` | `128` | Число кластеров k-means на первом уровне и внутри каждого родительского кластера на следующих уровнях. |
 | `index_tree_search_top_size` | `None` | Число ближайших кластеров, просматриваемых на каждом уровне. При `None` действует значение по умолчанию на сервере. Увеличение значения может повысить полноту поиска и увеличивает объём читаемых данных. |
 
-Первый запрос, которому нужен векторный индекс, создаёт его при отсутствии и ждёт готовности. Параметры построения применяются к новым или перестраиваемым индексам. Чтобы [перестроить индекс](../../dev/vector-indexes.md#rebuild) с новыми настройками, вызовите `store.rebuild_vector_index()`.
+Первый запрос, которому нужен векторный индекс, создаёт его при отсутствии и ждёт готовности. Параметры построения применяются к новым индексам.
 
 ### Полнотекстовый поиск BM25 {#fulltext-search}
 
@@ -61,7 +73,7 @@ results = retriever.retrieve("vector search")
 
 ### Гибридный поиск {#hybrid-search}
 
-Установите `index_enabled=True`, `fulltext_index_enabled=True` и `hybrid_search_enabled=True` в `YDBVectorStore`. По умолчанию последний параметр равен `False`. В режиме `hybrid` поиск по тексту и эмбеддингам выполняется в одном запросе. {{ ydb-short-name }} объединяет ранжирование с помощью [`HybridRank`](../../dev/hybrid-search.md).
+Установите `index_enabled=True`, `fulltext_index_enabled=True` и `hybrid_search_enabled=True` в `YDBVectorStore`. По умолчанию последний параметр равен `False`. В режиме `hybrid` поиск по тексту и эмбеддингам выполняется в одном запросе. {{ ydb-short-name }} объединяет ранжирование с помощью [`HybridRank`](../../yql/reference/syntax/select/hybrid_search.md).
 
 ```python
 retriever = index.as_retriever(

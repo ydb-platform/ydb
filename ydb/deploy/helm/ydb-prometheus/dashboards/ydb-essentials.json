@@ -377,7 +377,7 @@
             "uid": "${ds}"
           },
           "editorMode": "code",
-          "expr": "sum(vdisks_count)",
+          "expr": "sum(vdisks_VDiskCount)",
           "hide": false,
           "instant": false,
           "legendFormat": "VDisks count",

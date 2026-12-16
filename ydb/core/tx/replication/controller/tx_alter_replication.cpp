@@ -84,6 +84,7 @@ class TController::TTxAlterReplication: public TTxBase {
     bool ResetFailedSchemaBarriers = false;
     bool ChecksumsAborted = false;
     TVector<std::pair<ui64, ui64>> AlterersToStop;
+    TVector<std::pair<ui64, ui64>> FailedTargets;
     THashSet<TWorkerId> BarrierWorkersToRestart;
 
     static bool ShouldCancelBarrier(const TSchemaBarrier& barrier, bool targetUnavailable) {
@@ -216,7 +217,35 @@ class TController::TTxAlterReplication: public TTxBase {
             auto* target = Replication->FindTarget(targetId);
             target->SetDstState(TReplication::EDstState::Ready);
             db.Table<Schema::Targets>().Key(Replication->GetId(), targetId).Update(
+<<<<<<< HEAD
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+=======
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+        }
+    }
+
+    // Rounds stop once DONE is requested, so no round would ever confirm or release a hold.
+    void FailHeldTargets(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        const auto rid = Replication->GetId();
+        for (auto* target : Replication->GetTargets()) {
+            auto error = Replication->ReleaseHeldTarget(target->GetId());
+            if (!error) {
+                continue;
+            }
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).UpdateToNull<Schema::Targets::HeldError>();
+            if (target->GetDstState() == TReplication::EDstState::Removing) {
+                continue;
+            }
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(*error);
+            Self->SetReplicationError(*Replication, *target);
+            FailedTargets.emplace_back(rid, target->GetId());
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            YDB_LOG_ERROR_CTX(ctx, "Held worker error failed by DONE", {"rid", rid}, {"tid", target->GetId()}, {"error", *error});
+>>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
         }
     }
 
@@ -279,6 +308,9 @@ public:
         if (alter && Replication->GetState() == TReplication::EState::Error) {
             Replication->SetState(TReplication::EState::Ready);
             ResetFailedSchemaBarriers = true;
+            EraseNodesIf(Self->TargetsWithStoppedIndexedTable, [rid = Replication->GetId()](const auto& key) {
+                return key.first == rid;
+            });
             if (desiredState == TReplication::EState::Error) {
                 desiredState = TReplication::EState::Ready;
             }
@@ -422,6 +454,10 @@ public:
 
         for (const auto& key : AlterersToStop) {
             Self->StopSchemaChangeDstAlter(key, ctx);
+        }
+
+        for (const auto& key : FailedTargets) {
+            Self->StopIndexedTableWorkers(key);
         }
 
         if (Result) {

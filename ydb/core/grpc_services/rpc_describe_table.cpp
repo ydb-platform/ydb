@@ -185,10 +185,10 @@ private:
                     return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
                 }
                 // Neither the dump schema nor replication's public schema can represent expressions.
-                if (requestType == "dump" || requestType == "replication") {
+                const bool replication = requestType == "replication";
+                if (requestType == "dump" || replication) {
                     for (const auto& column : tableDescription.GetColumns()) {
                         if (column.HasDefaultFromExpression()) {
-                            const bool replication = requestType == "replication";
                             Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
                                 << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
                                 << ": " << (replication ? "replicating" : "exporting") << " tables with "
@@ -233,7 +233,11 @@ private:
                 }
 
                 try {
-                    FillIndexDescription(describeTableResult, tableDescription);
+                    auto bloomMode = EBloomIndexDescription::Default;
+                    if ((requestType == "dump" || replication) && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
+                        bloomMode = replication ? EBloomIndexDescription::PhysicalReplication : EBloomIndexDescription::PhysicalOnly;
+                    }
+                    FillIndexDescription(describeTableResult, tableDescription, bloomMode);
                 } catch (const std::exception& ex) {
                     return ReplyOnException(ex, "Unable to fill index description");
                 }

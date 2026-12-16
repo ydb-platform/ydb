@@ -7627,7 +7627,8 @@ state: STATE_ENABLED
         )");
     }
 
-    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port, bool encrypted, bool syncIndex) {
+    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port,
+            bool encrypted, bool syncIndex, bool legacyBloom = false) {
         ui64 txId = 100;
         runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
         const TString syncIndexDesc = syncIndex ? R"(
@@ -7637,7 +7638,16 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobal
             }
         )" : "";
-        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        const TString legacyBloomDesc = legacyBloom ? R"(
+            IndexDescription {
+              Name: "idx_bloom_1"
+              KeyColumnNames: ["key"]
+              Type: EIndexTypeLocalBloomFilter
+              State: EIndexStateReady
+              BloomFilterDescription { FalsePositiveProbability: 0.05 }
+            }
+        )" : "";
+        const auto schema = Sprintf(R"(
             TableDescription {
               Name: "Table"
               Columns { Name: "key" Type: "Uint64" }
@@ -7650,7 +7660,15 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobalAsync
             }
             %s
-        )", syncIndexDesc.c_str()));
+            %s
+        )", legacyBloomDesc.c_str(), syncIndexDesc.c_str());
+        if (legacyBloom) {
+            runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(CreateIndexedTableRequest(++txId, "/MyRoot", schema)));
+            TestModificationResult(runtime, txId);
+        } else {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", schema);
+        }
         env.TestWaitNotification(runtime, txId);
 
         const TString encryptionSettings = encrypted ? R"(
@@ -7743,6 +7761,12 @@ state: STATE_ENABLED
     Y_UNIT_TEST(IndexMaterializationMixedEncrypted) {
         EnvOptions().EnableIndexMaterialization(true);
         AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, true);
+    }
+
+    Y_UNIT_TEST_TWIN(IndexMaterializationWithLegacyBloom, Encrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(),
+            Encrypted, true /* syncIndex */, true /* legacyBloom */);
     }
 
     Y_UNIT_TEST(IndexMaterializationGlobalVectorKmeansTree) {

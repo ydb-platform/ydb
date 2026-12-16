@@ -3,6 +3,8 @@
 #include <ydb/core/protos/replication.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/charset/utf8.h>
+#include <util/generic/size_literals.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -252,8 +254,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         StartBarrierOnT(env);
         // Only the hold requests a round now, and its recheck comes 5s later.
+        const auto since = TInstant::Now();
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
-        env.WaitRound();
+        env.WaitRound(since);
 
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
@@ -266,8 +269,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
     Y_UNIT_TEST(DoneFailsHeldTarget) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        const auto since = TInstant::Now();
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
-        env.WaitRound();
+        env.WaitRound(since);
 
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
@@ -282,8 +286,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
     Y_UNIT_TEST(DoneFailsHeldTargetAcrossReboot) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        const auto since = TInstant::Now();
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
-        env.WaitRound();
+        env.WaitRound(since);
 
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
@@ -292,6 +297,53 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.RebootController();
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         WaitTargetError(env);
+    }
+
+    // A held worker error is shown on its target as a warning, also after a reboot reloads it.
+    Y_UNIT_TEST(DescribeShowsHeldWorkerError) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        const auto since = TInstant::Now();
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
+        env.WaitRound(since);
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
+        env.WaitFor([&] { return MissingCount(env) == 1; }, "worker error held and one round without t");
+        SetState(env, "STATE = 'PAUSED'"); // no round decides the hold meanwhile
+
+        const auto check = [&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+            const auto& target = desc.GetTargets(0);
+            UNIT_ASSERT_VALUES_EQUAL(target.GetSrcPath(), "/Root/src/t");
+            UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(target.GetIssues(0).severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+            UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "Worker stopped, waiting for a schema sync round: ");
+            UNIT_ASSERT_GT(target.GetIssues(0).message().size(), TStringBuf("Worker stopped, waiting for a schema sync round: ").size());
+        };
+        check();
+        env.RebootController();
+        check();
+
+        // The warning is capped like any target issue, without splitting a multibyte character.
+        const TStringBuf prefix = "Worker stopped, waiting for a schema sync round: ";
+        const TString held = TString(2_KB - 4 - prefix.size(), 'x') + "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC";
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '1))))
+            (return (AsList (UpdateRow 'Targets key '('('HeldError (Utf8 '"%s"))))))
+        ))", env.GetReplicationId(), held.c_str()));
+        env.RebootController();
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetTargets(0).IssuesSize(), 1);
+        const TString message = desc.GetTargets(0).GetIssues(0).message();
+        UNIT_ASSERT_LE(message.size(), 2_KB);
+        UNIT_ASSERT_GT(message.size(), 2_KB - 4);
+        UNIT_ASSERT_C(IsUtf(message), message);
+        UNIT_ASSERT(message.StartsWith("Worker stopped, waiting for a schema sync round: x"));
+        UNIT_ASSERT(message.EndsWith("x..."));
     }
 
     // A worker error while DONE waits for another table's barrier is not overwritten when the barrier completes.

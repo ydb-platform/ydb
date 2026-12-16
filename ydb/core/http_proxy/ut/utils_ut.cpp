@@ -581,6 +581,13 @@ Y_UNIT_TEST_SUITE(DatabasePathFromRequestUrl) {
         UNIT_ASSERT(QueueUrlPathFromRequestTarget(doubleEncoded).empty());
     }
 
+    Y_UNIT_TEST(PercentEncodedAbsoluteTopicSlash) {
+        // GetQueueUrl of the absolute topic name /Root/q. The SDK escapes both "//".
+        constexpr TStringBuf wire = "/v1/5/%2FRoot/7/%2FRoot/q/16/ydb-sqs-consumer?Action=SendMessage";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(wire), "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(wire), "/v1/5//Root/7//Root/q/16/ydb-sqs-consumer");
+    }
+
     Y_UNIT_TEST(LiteralPercentInFieldIsNotDecoded) {
         // Four literal bytes. Decoding first would turn them into "c1".
         constexpr TStringBuf path = "/v1/5//Root/1/q/4/c%31";

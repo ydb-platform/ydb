@@ -377,7 +377,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         auto appConfig = CreateExplainPlanTestAppConfig();
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
-        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        // FIXME: Remove these zero-statistics overrides once missing table statistics are handled properly.
+        NKikimrKqp::TKqpSetting statistics;
+        statistics.SetName("OptOverrideStatistics");
+        statistics.SetValue(R"({
+            "/Root/t1": {"n_rows": 0, "byte_size": 0},
+            "/Root/t2": {"n_rows": 0, "byte_size": 0}
+        })");
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false).SetKqpSettings({statistics}));
         CreateExplainPlanTestTables(kikimr);
         BulkUpsertExplainPlanTestRows(kikimr);
         auto session = CreateQuerySession(kikimr);

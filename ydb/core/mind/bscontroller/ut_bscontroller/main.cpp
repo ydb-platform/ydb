@@ -30,6 +30,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/set.h>
 #include <util/random/random.h>
+#include <util/string/split.h>
 
 #include <google/protobuf/text_format.h>
 
@@ -120,6 +121,19 @@ struct TEnvironmentSetup {
         Runtime->SendToPipe(TabletId, self, ev.Release(), NodeId, GetPipeConfigWithRetries());
         auto response = Runtime->GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerConfigResponse>(self);
         return response->Get()->Record.GetResponse();
+    }
+
+    TString RenderMonPage(const TString& query) {
+        TActorId edge = Runtime->AllocateEdgeActor();
+        Runtime->SendToPipe(TabletId, edge, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?TabletID=" << TabletId << "&" << query),
+            NodeId, GetPipeConfigWithRetries());
+        NMon::TEvRemoteHttpInfoRes::TPtr result = Runtime->GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(edge);
+        return result->Get()->Html;
+    }
+
+    TString RenderInternalTables(const TString& query) {
+        return RenderMonPage("page=InternalTables&" + query);
     }
 
     void RegisterNode() {
@@ -652,6 +666,119 @@ namespace {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(BsControllerConfig) {
+    Y_UNIT_TEST(InternalTablesPagination) {
+        TEnvironmentSetup env(2, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+        TVector<TEnvironmentSetup::TNodeRecord> nodes = env.GetNodes();
+        NKikimrBlobStorage::TConfigRequest request;
+        env.DefineBox(1, "first-box", {{"/dev/first", NKikimrBlobStorage::ROT, false, false, 0}}, {nodes[0]}, request);
+        env.DefineBox(2, "empty-box", {{"/dev/second", NKikimrBlobStorage::ROT, false, false, 0}}, {nodes[1]}, request);
+        env.DefineStoragePool(1, 1, "first-pool", 0, NKikimrBlobStorage::ROT, false, request, "none");
+        env.DefineStoragePool(1, 2, "second-pool", 0, NKikimrBlobStorage::ROT, false, request, "none");
+        NKikimrBlobStorage::TConfigResponse response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+        TString all = env.RenderInternalTables("");
+        UNIT_ASSERT_STRING_CONTAINS(all, "/dev/first");
+        UNIT_ASSERT_STRING_CONTAINS(all, "/dev/second");
+        UNIT_ASSERT(!all.Contains(">Next</a>"));
+        TString first = env.RenderInternalTables("RowsCount=1");
+        UNIT_ASSERT(first.Contains("/dev/first") != first.Contains("/dev/second"));
+        UNIT_ASSERT_STRING_CONTAINS(first, "table=pdisks&RowsCount=1&RowsOffset=1");
+        TString last = env.RenderInternalTables("table=pdisks&RowsCount=1&RowsOffset=1");
+        UNIT_ASSERT(last.Contains("/dev/first") != first.Contains("/dev/first"));
+        UNIT_ASSERT(last.Contains("/dev/second") != first.Contains("/dev/second"));
+        UNIT_ASSERT(!last.Contains(">Next</a>"));
+        UNIT_ASSERT_STRING_CONTAINS(last, "table=pdisks&RowsCount=1&RowsOffset=0");
+        TString pastEnd = env.RenderInternalTables("RowsOffset=18446744073709551615&RowsCount=999999");
+        UNIT_ASSERT(!pastEnd.Contains("/dev/"));
+        UNIT_ASSERT_STRING_CONTAINS(pastEnd, "table=pdisks&RowsCount=1000&RowsOffset=0");
+
+        // The page boundary can split a box. A box without pools still contributes one row.
+        TString middle = env.RenderInternalTables("table=boxes&RowsCount=1&RowsOffset=1");
+        UNIT_ASSERT_STRING_CONTAINS(middle, "second-pool");
+        UNIT_ASSERT(!middle.Contains("first-pool"));
+        UNIT_ASSERT(!middle.Contains("empty-box"));
+        UNIT_ASSERT_STRING_CONTAINS(middle, "table=boxes&RowsCount=1&RowsOffset=2");
+        TString empty = env.RenderInternalTables("table=boxes&RowsCount=1&RowsOffset=2");
+        UNIT_ASSERT_STRING_CONTAINS(empty, "No storage pools");
+        UNIT_ASSERT(!empty.Contains("first-box"));
+        UNIT_ASSERT(!empty.Contains(">Next</a>"));
+    }
+
+    Y_UNIT_TEST(InternalTablesDonorLinksAcrossPages) {
+        TEnvironmentSetup env(2, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+        NKikimrBlobStorage::TConfigRequest request;
+        env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, env.GetNodes(), request);
+        env.DefineStoragePool(1, 1, "pool", 1, NKikimrBlobStorage::ROT, {}, request, "none");
+        NKikimrBlobStorage::TConfigResponse response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        EnableDonorMode(&env);
+
+        TBaseConfig before = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(before.GroupSize(), 1);
+        TVSlot source = FindVSlot(before, before.GetGroup(0).GetVSlotId(0));
+        request = MakePopulateRequest(source, FindSparePDisk(before, source.GetGroupId()));
+        request.SetIgnoreGroupFailModelChecks(true); // The test environment does not run VDisks.
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        TVSlot acceptor = FindActiveVSlot(FetchBaseConfig(&env), source);
+        UNIT_ASSERT_VALUES_EQUAL(acceptor.DonorsSize(), 1);
+
+        TVDiskID donorId = VDiskIDFromVDiskID(acceptor.GetDonors(0).GetVDiskId());
+        TVDiskID acceptorId(acceptor.GetGroupId(), acceptor.GetGroupGeneration(), acceptor.GetFailRealmIdx(),
+            acceptor.GetFailDomainIdx(), acceptor.GetVDiskIdx());
+        TString groupQuery = TStringBuilder() << "page=GroupDetail&GroupId=" << source.GetGroupId();
+        TString href = TStringBuilder() << "href='?TabletID=" << env.TabletId << "&" << groupQuery << "#";
+        TString donorPage = env.RenderInternalTables("table=vdisks&RowsCount=1");
+        TString acceptorPage = env.RenderInternalTables("table=vdisks&RowsCount=1&RowsOffset=1");
+        TString donorRow = "id=\"" + donorId.ToString() + "\"";
+        TString acceptorRow = "id=\"" + acceptorId.ToString() + "\"";
+        if (!donorPage.Contains(donorRow)) {
+            donorPage.swap(acceptorPage);
+        }
+        UNIT_ASSERT_STRING_CONTAINS(donorPage, donorRow);
+        UNIT_ASSERT(!donorPage.Contains(acceptorRow));
+        UNIT_ASSERT_STRING_CONTAINS(donorPage, href + acceptorId.ToString() + "'");
+        UNIT_ASSERT_STRING_CONTAINS(acceptorPage, acceptorRow);
+        UNIT_ASSERT(!acceptorPage.Contains(donorRow));
+        UNIT_ASSERT_STRING_CONTAINS(acceptorPage, href + donorId.ToString() + "'");
+        TString group = env.RenderMonPage(groupQuery);
+        UNIT_ASSERT_STRING_CONTAINS(group, donorRow);
+        UNIT_ASSERT_STRING_CONTAINS(group, acceptorRow);
+    }
+
+    Y_UNIT_TEST(InternalTablesLargePDiskList) {
+        TEnvironmentSetup env(1, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+        TVector<TEnvironmentSetup::TPDiskDefinition> disks;
+        for (ui32 i = 0; i < 1001; ++i) {
+            disks.emplace_back(TStringBuilder() << "/dev/paged-" << i, NKikimrBlobStorage::ROT, false, false, 0);
+        }
+        NKikimrBlobStorage::TConfigRequest request;
+        env.DefineBox(1, "box", disks, env.GetNodes(), request);
+        NKikimrBlobStorage::TConfigResponse response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+        auto diskCount = [](const TString& html) {
+            return StringSplitter(html).SplitByString("/dev/paged-").Count() - 1;
+        };
+        TString first = env.RenderInternalTables("");
+        UNIT_ASSERT_VALUES_EQUAL(diskCount(first), 1000);
+        UNIT_ASSERT_STRING_CONTAINS(first, "table=pdisks&RowsCount=1000&RowsOffset=1000");
+        UNIT_ASSERT_VALUES_EQUAL(diskCount(env.RenderInternalTables("RowsCount=999999")), 1000);
+        TString last = env.RenderInternalTables("RowsOffset=1000");
+        UNIT_ASSERT_VALUES_EQUAL(diskCount(last), 1);
+        UNIT_ASSERT(!last.Contains(">Next</a>"));
+    }
+
     Y_UNIT_TEST(QueryBaseConfigReportsStaticDonors) {
         TEnvironmentSetup env(1, 1);
         TFinalizer finalizer(env);

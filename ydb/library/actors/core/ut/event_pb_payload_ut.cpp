@@ -337,6 +337,36 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
         UNIT_ASSERT_VALUES_EQUAL(record.GetPayloadId(1), msg.GetPayloadId(1));
     }
 
+    Y_UNIT_TEST(PreSerializedRopeMatchesStream) {
+        TMessageWithPayload prefix;
+        prefix.SetMeta("pre-serialized metadata");
+        prefix.AddSomeData("first");
+        TString preSerializedData;
+        UNIT_ASSERT(prefix.SerializeToString(&preSerializedData));
+
+        for (bool withPayload : {false, true}) {
+            TEvMessageWithPayloadPreSerialized event;
+            auto* record = event.MutableRecord();
+            record->AddSomeData("second");
+            if (withPayload) {
+                record->AddPayloadId(event.AddPayload(TRope(TString("payload"))));
+            }
+            for (const auto& serialized : {preSerializedData, TString()}) {
+                event.PreSerializedData = serialized;
+
+                auto serializer = MakeHolder<TAllocChunkSerializer>();
+                UNIT_ASSERT(event.SerializeToArcadiaStream(serializer.Get()));
+                auto stream = serializer->Release(event.CreateSerializationInfo(false));
+
+                auto rope = event.SerializeToRope(GetDefaultRcBufAllocator());
+                UNIT_ASSERT(rope.has_value());
+                UNIT_ASSERT_VALUES_EQUAL(rope->GetSize(), event.CalculateSerializedSize());
+                UNIT_ASSERT_VALUES_EQUAL(rope->ConvertToString(), stream->GetString());
+                UNIT_ASSERT_VALUES_EQUAL(event.PreSerializedData, serialized);
+            }
+        }
+    }
+
     Y_UNIT_TEST(MalformedEventType) {
         // First, verify the happy path
         {

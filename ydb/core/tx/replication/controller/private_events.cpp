@@ -138,6 +138,34 @@ TString TEvPrivate::TEvResolveSecretResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }
 
+TEvPrivate::TEvResolveSecretsResult::TEvResolveSecretsResult(ui64 rid, TVector<TString>&& values)
+    : ReplicationId(rid)
+    , Values(std::move(values))
+    , Success(true)
+{
+}
+
+TEvPrivate::TEvResolveSecretsResult::TEvResolveSecretsResult(ui64 rid, bool success, const TString& error)
+    : ReplicationId(rid)
+    , Success(success)
+    , Error(error)
+{
+    Y_ABORT_UNLESS(!success);
+}
+
+bool TEvPrivate::TEvResolveSecretsResult::IsSuccess() const {
+    return Success;
+}
+
+TString TEvPrivate::TEvResolveSecretsResult::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " Secrets: " << Values.size()
+        << " Success: " << Success
+        << " Error: " << Error
+    << " }";
+}
+
 TString TEvPrivate::TEvResolveResourceIdResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }

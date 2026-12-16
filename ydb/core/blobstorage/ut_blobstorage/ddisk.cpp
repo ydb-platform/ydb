@@ -2109,6 +2109,43 @@ Y_UNIT_TEST_SUITE(DDisk) {
             "At least one chunk that held persistent-buffer data must have been released back to PDisk");
     }
 
+    Y_UNIT_TEST(ReassignDDiskIntoEmptySlotPersists) {
+        TDDiskTestContext f;
+        const auto group = f.DefineDirectBlockGroup(/*directBlockGroupId=*/1, /*numDDisks=*/4,
+            /*numChunksPerDDisk=*/1, /*numPersistentBuffers=*/1);
+        UNIT_ASSERT_VALUES_EQUAL(group.DDiskIdSize(), 4);
+
+        // Keep slot 3 occupied so neither clearing slot 1 nor moving slot 2 trims the list.
+        const auto cleared = f.SendDirectBlockGroupOperation(1, [](auto *op) {
+            auto *cmd = op->AddDefineDirectBlockGroupDisks();
+            cmd->SetDDiskIndex(1);
+            cmd->SetNumChunksPerDDisk(0);
+        });
+        UNIT_ASSERT_VALUES_EQUAL_C(cleared.GetStatus(), NKikimrProto::OK, cleared.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(cleared.DirectBlockGroupsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cleared.GetDirectBlockGroups(0).DDiskIdSize(), 4);
+        UNIT_ASSERT(TDDiskId(cleared.GetDirectBlockGroups(0).GetDDiskId(1)) == TDDiskId());
+
+        const auto checkLayout = [&](const auto& rr) {
+            UNIT_ASSERT_VALUES_EQUAL_C(rr.GetStatus(), NKikimrProto::OK, rr.GetErrorReason());
+            UNIT_ASSERT_VALUES_EQUAL(rr.DirectBlockGroupsSize(), 1);
+            const auto& updated = rr.GetDirectBlockGroups(0);
+            UNIT_ASSERT_VALUES_EQUAL(updated.DDiskIdSize(), 4);
+            UNIT_ASSERT(TDDiskId(updated.GetDDiskId(0)) == TDDiskId(group.GetDDiskId(0)));
+            UNIT_ASSERT(TDDiskId(updated.GetDDiskId(1)) == TDDiskId(group.GetDDiskId(2)));
+            UNIT_ASSERT(TDDiskId(updated.GetDDiskId(2)) == TDDiskId());
+            UNIT_ASSERT(TDDiskId(updated.GetDDiskId(3)) == TDDiskId(group.GetDDiskId(3)));
+        };
+        checkLayout(f.SendDirectBlockGroupOperation(1, [](auto *op) {
+            auto *cmd = op->AddReassignDirectBlockGroupDisks();
+            cmd->SetDDiskIndexFrom(2);
+            cmd->SetDDiskIndexTo(1);
+        }));
+
+        f.Env.RebootTablet(f.Env.TabletId);
+        checkLayout(f.SendDirectBlockGroupOperation(1, [](auto*) {}));
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Tests for TDirectBlockGroupOperation::DeletePersistentBuffers and
     // TDirectBlockGroupOperation::DeleteDDisks (ddisk.cpp handling of

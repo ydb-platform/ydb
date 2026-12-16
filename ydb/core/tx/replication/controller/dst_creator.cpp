@@ -2,6 +2,7 @@
 #include "dst_creator.h"
 #include "logging.h"
 #include "private_events.h"
+#include "target_discoverer.h"
 #include "util.h"
 #include "topic_mirror.h"
 
@@ -293,6 +294,13 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         Ydb::Table::CreateTableRequest scheme;
         const auto description = result.GetTableDescription();
+        if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !Switchover) {
+            if (const auto index = FindBuildingIndex(description)) {
+                // A destination index created now would be ready but empty; a later round retries the join.
+                return Error(NKikimrScheme::StatusNotAvailable, TStringBuilder()
+                    << "Source index is being built: " << index);
+            }
+        }
         description.SerializeTo(scheme);
 
         // SDK table descriptions do not retain literal defaults when serialized.
@@ -683,22 +691,16 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return false;
         }
 
-        const auto& sourcePartitions = source.GetPartitions();
-        const auto& destinationPartitions = destination.GetPartitions();
-        if (sourcePartitions.size() != destinationPartitions.size()) {
-            error = "Topic switchover partition graph mismatch: different partition counts";
-            return false;
-        }
-
         THashMap<ui64, const NYdb::NTopic::TPartitionInfo*> sourceById;
-        for (const auto& partition : sourcePartitions) {
+        for (const auto& partition : source.GetPartitions()) {
             if (!sourceById.emplace(partition.GetPartitionId(), &partition).second) {
                 error = "Topic switchover partition graph mismatch: duplicate source partition ID";
                 return false;
             }
         }
 
-        for (const auto& partition : destinationPartitions) {
+        // The mirror can replay missing splits if existing partitions have the same parents.
+        for (const auto& partition : destination.GetPartitions()) {
             const auto it = sourceById.find(partition.GetPartitionId());
             if (it == sourceById.end()) {
                 error = TStringBuilder() << "Topic switchover partition graph mismatch: unexpected destination partition "
@@ -706,17 +708,21 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
             const auto& expected = *it->second;
-            if (partition.GetActive() != expected.GetActive()
-                || !std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())
-                || !std::ranges::is_permutation(partition.GetChildPartitionIds(), expected.GetChildPartitionIds())
-                || partition.GetFromBound() != expected.GetFromBound()
-                || partition.GetToBound() != expected.GetToBound())
-            {
+            if (!std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())) {
                 error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
                     << partition.GetPartitionId();
                 return false;
             }
             sourceById.erase(it);
+        }
+
+        // Split replay can create missing children, but never a missing root.
+        for (const auto& [id, partition] : sourceById) {
+            if (partition->GetParentPartitionIds().empty()) {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch: destination is missing root partition "
+                    << id;
+                return false;
+            }
         }
 
         return true;

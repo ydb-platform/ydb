@@ -324,8 +324,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
-        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath,
-            result.GetTableDescription());
+        const auto& description = result.GetTableDescription();
+        if (const auto index = FindBuildingIndex(description)) {
+            // Joined now, the destination index would be ready before its data: the join waits for a later round.
+            YDB_LOG_INFO("Table join deferred, source index is building",
+                {"path", req->SrcPath},
+                {"index", index});
+            Result->Objects[req->ObjectIdx].Issue = TStringBuilder() << "Waiting for source index build: " << index;
+            return MaybeDone();
+        }
+        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
         MaybeDone();
     }
 

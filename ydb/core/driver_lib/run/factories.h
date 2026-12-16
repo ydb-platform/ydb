@@ -71,6 +71,7 @@ struct TModuleFactories {
 
     // Initializers are created after the runner configuration is available.
     // An empty list temporarily selects the legacy defaults for existing entry points.
+    TVector<TAppDataInitializersFactory> AppDataInitializerFactories;
     TVector<TServiceInitializersFactory> ServiceInitializerFactories;
 
     // Factory for grpc services

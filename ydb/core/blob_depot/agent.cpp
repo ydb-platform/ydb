@@ -123,6 +123,7 @@ namespace NKikimr::NBlobDepot {
         record->SetApproximateFreeSpaceShare(agent.LastPushedApproximateFreeSpaceShare);
         if (IsHotWriteAdmissionEnabled()) {
             record->SetHotWriteCreditEpoch(agent.LastConnectionSequence);
+            record->SetSupportsHotWriteCreditRefill(true);
         }
 
         for (const auto& [k, v] : ChannelKinds) {

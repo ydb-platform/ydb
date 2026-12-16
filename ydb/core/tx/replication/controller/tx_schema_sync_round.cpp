@@ -243,6 +243,7 @@ private:
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(*error);
             Self->SetReplicationError(*Replication, *target);
+            FailedTargets.emplace_back(rid, target->GetId());
             db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));

@@ -852,11 +852,54 @@ Y_UNIT_TEST_SUITE(ExportTest) {
 
         const TString root = HasTrailingSlash ? "backup/" : "backup";
         Service<TExportImpl>()
-            .ExpectCommonSourcePrefix(root)
+            .ExpectCommonSourcePrefix("backup")
             .ExpectCommonDstPrefix("/dst")
             .ExpectItem("backup/nested/table", /* dstPrefix */ "");
 
         RunCli(ExportArgs({"--root-path", root, "--exclude", "^table$"}, /* database */ "", /* nfs */ true));
+    }
+
+    Y_UNIT_TEST_F(ApplyAnchoredExcludeWithTwoTrailingSlashesInRootPath, TExportFixture) {
+        const TString root = GetDatabase() + "/backup";
+        const TString nested = root + "/nested";
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root)
+            .ExpectChild(root, "table", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(root, "nested", Ydb::Scheme::Entry::DIRECTORY)
+            .ExpectListDirectory(nested)
+            .ExpectChild(nested, "table", Ydb::Scheme::Entry::TABLE);
+
+        Service<TExportImpl>()
+            .ExpectCommonSourcePrefix(root)
+            .ExpectCommonDstPrefix("/dst")
+            .ExpectItem(nested + "/table", /* dstPrefix */ "");
+
+        RunCli(ExportArgs({"--root-path", root + "//", "--exclude", "^table$"}, /* database */ "", /* nfs */ true));
+    }
+
+    Y_UNIT_TEST_TWIN_F(ExportWithTwoLeadingSlashesInRootPath, WithExclude, TExportFixture) {
+        const TString root = GetDatabase() + "/backup";
+        const TString keep = root + "/keep";
+        Service<TSchemeImpl>().ExpectListDirectory(keep, Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>()
+            .ExpectBucket(TEST_BUCKET)
+            .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key")
+            .ExpectS3SecretKey("test-access-key")
+            .ExpectCommonSourcePrefix(root)
+            .ExpectItem(keep, "keep");
+
+        TList<TString> args = {
+            "-e", GetEndpoint(), "-d", GetDatabase(), "export", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+            "--access-key", "test-key", "--secret-key", "test-access-key",
+            "--root-path", "/" + root, "--item", "src=keep,dst=keep",
+        };
+        if constexpr (WithExclude) {
+            Service<TSchemeImpl>().ExpectListDirectory(root + "/table", Ydb::Scheme::Entry::TABLE);
+            args.insert(args.end(), {"--item", "src=table,dst=table", "--exclude", "^table$"});
+        }
+        RunCli(std::move(args));
     }
 
     Y_UNIT_TEST_F(ExcludeTableAtExportRootWithEmptyRelativePath, TExportFixture) {

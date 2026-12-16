@@ -369,10 +369,15 @@ void TCommandExportBase::Parse(TConfig& config) {
 void TCommandExportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
 
+    const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
+    // With a relative database name, the server resolves the supplied root and applies exclusions.
+    if (CommonSourcePath && !relativeDatabase) {
+        CommonSourcePath = NormalizePath(CommonSourcePath);
+    }
+
     for (auto& item : Items) {
         if (CommonSourcePath && item.Source && item.Source[0] != '/'
-            && (config.Database.empty() || config.Database.StartsWith('/')
-                || !CommonDestinationPrefix || !ExclusionPatterns.empty())) {
+            && (!relativeDatabase || !CommonDestinationPrefix || !ExclusionPatterns.empty())) {
             item.Source = CommonSourcePath + "/" + item.Source;
         }
         NConsoleClient::AdjustPath(item.Source, config);
@@ -454,11 +459,12 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     // So if we use it, then we can suppose that YDB already supports expanding of items.
     const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
+    const TString sourceRoot = CommonSourcePath ? CommonSourcePath
+        : (relativeDatabase ? TString(".") : NormalizePath(config.Database));
     const bool useDefaultSource = expandItems && settings.Item_.empty();
     if (useDefaultSource) {
         constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
-        const TString rootPath = relativeDatabase ? TString(".") : config.Database;
-        settings.AppendItem(typename TSettings::TItem{.Src = CommonSourcePath ? CommonSourcePath : rootPath, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
+        settings.AppendItem(typename TSettings::TItem{.Src = sourceRoot, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
     }
 
     const auto driver = CreateDriver(config);
@@ -473,26 +479,21 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
 
     if (expandItems) {
         TString relativeRoot;
-        if (!relativeDatabase) {
-            relativeRoot = CommonSourcePath ? CommonSourcePath : config.Database;
-            if (useDefaultSource && !relativeRoot.StartsWith('/')) {
-                // Expansion keeps the implicit source relative and strips its trailing slash.
-                if (relativeRoot.EndsWith('/')) {
-                    relativeRoot.pop_back();
-                }
-            } else {
+        if (!relativeDatabase && !ExclusionPatterns.empty()) {
+            relativeRoot = sourceRoot;
+            if (!useDefaultSource && !relativeRoot.StartsWith('/')) {
                 NConsoleClient::AdjustPath(relativeRoot, config);
             }
         }
         ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns,
             FilterAllSupportedSchemeObjects, relativeRoot);
         if (relativeDatabase) {
-            TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
-            while (sourceRoot.ChopSuffix("/")) {
+            TStringBuf sourcePrefix(sourceRoot);
+            while (sourcePrefix.ChopSuffix("/")) {
             }
             for (auto& item : settings.Item_) {
                 TStringBuf source(item.Src);
-                if (source.SkipPrefix(sourceRoot) && (source.empty() || source.StartsWith('/'))) {
+                if (source.SkipPrefix(sourcePrefix) && (source.empty() || source.StartsWith('/'))) {
                     while (source.SkipPrefix("/")) {
                     }
                     item.Src = source.empty() ? TString(".") : TString(source);

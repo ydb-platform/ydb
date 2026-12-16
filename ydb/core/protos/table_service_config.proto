@@ -685,6 +685,7 @@ message TTableServiceConfig {
         optional uint32 MaxColumns = 2 [default = 16384]; // 16,384 columns per request.
         optional uint64 MaxQueuedBytes = 3 [default = 33554432]; // 32 MiB decoded across queued requests.
         optional uint32 MaxActiveRequests = 4 [default = 1]; // Active validations per node.
+        optional uint32 MaxQueuedRequests = 5 [default = 1000]; // Waiting validations per node.
     }
     optional TColumnExpressionValidationConfig ColumnExpressionValidationConfig = 164;
 };

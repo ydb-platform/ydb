@@ -385,6 +385,7 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheEvicted;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueueSize;
     ::NMonitoring::THistogramPtr CompileQueueWaitTime;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationQueueSize;
     ::NMonitoring::THistogramPtr ColumnExpressionValidationQueueWaitTime;
     ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationRejected;
     ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationTimeout;

@@ -783,6 +783,7 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
         "Compilation/QueueWaitTimeMs", NMonitoring::ExponentialHistogram(20, 2, 1));
 
     CompileQueueSize = KqpGroup->GetCounter("Compilation/QueueSize", false);
+    ColumnExpressionValidationQueueSize = KqpGroup->GetCounter("ColumnExpressionValidation/QueueSize", false);
     ColumnExpressionValidationQueueWaitTime = KqpGroup->GetHistogram(
         "ColumnExpressionValidation/QueueWaitTimeMs", NMonitoring::ExponentialHistogram(20, 2, 1));
     ColumnExpressionValidationRejected = KqpGroup->GetCounter("ColumnExpressionValidation/Requests/Rejected", true);

@@ -592,7 +592,11 @@ class TCompileAdmissionTest {
         auto config = DefaultExprAppConfig();
         config.MutableTableServiceConfig()->SetCompileMaxActiveRequests(maxActive);
         config.MutableTableServiceConfig()->SetCompileRequestQueueSize(queueSize);
-        *config.MutableTableServiceConfig()->MutableColumnExpressionValidationConfig() = validationLimits;
+        auto* validationConfig = config.MutableTableServiceConfig()->MutableColumnExpressionValidationConfig();
+        *validationConfig = validationLimits;
+        if (!validationConfig->HasMaxQueuedRequests()) {
+            validationConfig->SetMaxQueuedRequests(queueSize);
+        }
         config.MutableTableServiceConfig()->SetCompileTimeoutMs(compileTimeoutMs);
         config.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
         config.MutableTableServiceConfig()->SetEnableDataShardCreateTableAs(true);
@@ -1404,45 +1408,46 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
-    Y_UNIT_TEST(ColumnExpressionValidationSharesCompileQueue) {
-        TCompileAdmissionTest test;
+    Y_UNIT_TEST(ColumnExpressionValidationQueueDoesNotBlockCompileQueue) {
+        NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig limits;
+        limits.SetMaxQueuedRequests(2);
+        TCompileAdmissionTest test(4, 1, limits);
         const auto counters = test.Runtime.GetAppData().Counters->GetSubgroup("counters", "kqp");
-        const auto compileRejected = counters->FindCounter("Compilation/Requests/Rejected");
-        const auto validationRejected = counters->FindCounter("ColumnExpressionValidation/Requests/Rejected");
-        UNIT_ASSERT(compileRejected && validationRejected);
-        const auto rejectedCompilesBefore = compileRejected->Val();
-        const auto rejectedValidationsBefore = validationRejected->Val();
+        const auto compileQueue = counters->FindCounter("Compilation/QueueSize");
+        const auto validationQueue = counters->FindCounter("ColumnExpressionValidation/QueueSize");
+        UNIT_ASSERT(compileQueue && validationQueue);
+        NActors::TBlockEvents<TEvColumnExpressionValidationDone> completions(test.Runtime);
+        Y_DEFER { completions.Stop().Unblock(); };
 
-        auto bootstraps = test.BlockWorkerBootstraps();
-        Y_DEFER { bootstraps.Stop().Unblock(); };
-
-        test.SendQuery();
-        test.SendValidation(1);
-        test.Runtime.WaitFor("admitted compilation and validation", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
-        const auto queued = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(2, queued);
+        const TVector<TActorId> senders = {test.Edge, test.Runtime.AllocateEdgeActor(), test.Runtime.AllocateEdgeActor()};
+        test.SendValidation(1, senders[0]);
+        test.Runtime.WaitFor("first validation completed", [&] { return !completions.empty(); }, TDuration::Seconds(30));
+        test.SendValidation(2, senders[1]);
+        test.SendValidation(3, senders[2]);
         const auto probe = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(3, probe);
+        test.SendValidation(4, probe);
         const auto busy = test.ReceiveValidation(probe);
-        UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 3u);
         UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(compileRejected->Val(), rejectedCompilesBefore);
-        UNIT_ASSERT_VALUES_EQUAL(validationRejected->Val(), rejectedValidationsBefore + 1);
+        UNIT_ASSERT_STRING_CONTAINS(busy->Get()->Record.DebugString(), "column expression validation queue");
 
-        test.SendQuery(false, 43);
-        const auto rejectedQuery = test.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(test.Edge, TDuration::Seconds(30));
-        UNIT_ASSERT(rejectedQuery && rejectedQuery->Get()->CompileResult);
-        UNIT_ASSERT_VALUES_EQUAL(rejectedQuery->Get()->CompileResult->Status, Ydb::StatusIds::OVERLOADED);
-        UNIT_ASSERT_VALUES_EQUAL(compileRejected->Val(), rejectedCompilesBefore + 1);
-        UNIT_ASSERT_VALUES_EQUAL(validationRejected->Val(), rejectedValidationsBefore + 1);
-        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 2u);
+        for (ui32 i = 0; i < senders.size(); ++i) {
+            test.Runtime.WaitFor("next validation completed", [&] { return !completions.empty(); }, TDuration::Seconds(30));
+            const auto waiting = senders.size() - i - 1;
+            UNIT_ASSERT_VALUES_EQUAL(completions.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(completions.front()->Get()->RequestSender, senders[i]);
+            UNIT_ASSERT_VALUES_EQUAL(validationQueue->Val(), waiting);
 
-        bootstraps.Stop().Unblock();
-        test.CheckQuerySucceeded();
-        const auto validated = test.ReceiveValidation();
-        UNIT_ASSERT_VALUES_EQUAL(validated->Cookie, 1u);
-        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+            test.SendQuery(false, 42 + i);
+            test.CheckQuerySucceeded();
+            UNIT_ASSERT_VALUES_EQUAL(compileQueue->Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(validationQueue->Val(), waiting);
+            UNIT_ASSERT_VALUES_EQUAL(completions.size(), 1u);
+
+            completions.Unblock(1);
+            const auto validated = test.ReceiveValidation(senders[i]);
+            UNIT_ASSERT_VALUES_EQUAL(validated->Cookie, i + 1);
+            UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
+        }
     }
 
     Y_UNIT_TEST(ExpiredColumnExpressionValidationIsNotDispatched) {
@@ -1468,16 +1473,17 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT(bootstraps.empty());
     }
 
-    Y_UNIT_TEST_TWIN(ExpiredQueuedValidationReleasesCapacityBeforeWorkerDone, RetryValidation) {
-        TCompileAdmissionTest test;
+    Y_UNIT_TEST_TWIN(ExpiredQueuedValidationReleasesCapacityWithoutNewRequests, ValidationPaused) {
+        NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig limits;
+        limits.SetMaxActiveRequests(ValidationPaused ? 0 : 1);
+        TCompileAdmissionTest test(1, 1, limits);
+        test.Runtime.EnableScheduleForActor(test.CompileServiceActor);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
         const auto active = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(1, active);
-        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-        if constexpr (!RetryValidation) {
-            test.SendQuery(false, 43);
-            test.Runtime.WaitFor("admitted query compilation", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
+        if constexpr (!ValidationPaused) {
+            test.SendValidation(1, active);
+            test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
         }
         bootstraps.Stop();
 
@@ -1486,43 +1492,24 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto probe = test.Runtime.AllocateEdgeActor();
         test.SendValidation(3, probe);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
-        const auto queueDelay = TDuration::Seconds(2);
-        test.Runtime.SimulateSleep(queueDelay);
-
-        if constexpr (RetryValidation) {
-            test.SendValidation(4, sender);
-        } else {
-            test.SendQuery();
-        }
-        // Observe expiry and admission while the active workers are still blocked.
+        test.Runtime.SimulateSleep(TDuration::Seconds(2));
         const auto timedOut = test.ReceiveValidation(sender);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 2u);
         UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
-        const auto counters = test.Runtime.GetAppData().Counters->GetSubgroup("counters", "kqp");
-        const auto waitTime = counters->FindHistogram("ColumnExpressionValidation/QueueWaitTimeMs");
-        UNIT_ASSERT(waitTime);
-        const auto snapshot = waitTime->Snapshot();
-        ui64 longWaitCount = 0;
-        for (ui32 bucket = 0; bucket < snapshot->Count(); ++bucket) {
-            if (snapshot->UpperBound(bucket) >= queueDelay.MilliSeconds()) {
-                longWaitCount += snapshot->Value(bucket);
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(longWaitCount, 1u);
 
+        test.SendValidation(4, sender);
         test.SendValidation(5, probe);
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
 
-        bootstraps.Unblock();
-        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
-        if constexpr (RetryValidation) {
-            const auto response = test.ReceiveValidation(sender);
-            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
-            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        if constexpr (ValidationPaused) {
+            test.UpdateValidationLimit(1);
         } else {
-            test.CheckQuerySucceeded();
-            test.CheckQuerySucceeded();
+            bootstraps.Unblock();
+            UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         }
+        const auto response = test.ReceiveValidation(sender);
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 4u);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationRejectsMissingDeadline) {
@@ -1830,31 +1817,46 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
 
-    Y_UNIT_TEST_TWIN(FullCompileQueueKeepsIdleSlotsUsable, ValidationQueued) {
+    Y_UNIT_TEST(FullCompileQueueStillAdmitsQueuedValidation) {
         TCompileAdmissionTest test;
+        const auto counters = test.Runtime.GetAppData().Counters->GetSubgroup("counters", "kqp");
+        const auto compileQueue = counters->FindCounter("Compilation/QueueSize");
+        const auto validationQueue = counters->FindCounter("ColumnExpressionValidation/QueueSize");
+        UNIT_ASSERT(compileQueue && validationQueue);
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
 
-        const auto queued = test.Runtime.AllocateEdgeActor();
-        if constexpr (ValidationQueued) {
-            test.SendValidation(1);
-            test.SendValidation(2, queued);
-            test.SendQuery();
-        } else {
-            test.SendQuery();
-            test.SendQuery(false, 43);
-            test.SendValidation(1);
-        }
-        test.Runtime.WaitFor("both types hold their own slot", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
+        test.SendQuery();
+        test.Runtime.WaitFor("first compilation admitted", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+        test.SendQuery(false, 43);
+        test.SendQuery(false, 44);
+        const auto rejected = test.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(test.Edge, TDuration::Seconds(30));
+        UNIT_ASSERT(rejected && rejected->Get()->CompileResult);
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->CompileResult->Status, Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(compileQueue->Val(), 1);
 
-        bootstraps.Stop().Unblock();
-        test.CheckQuerySucceeded();
+        NActors::TBlockEvents<TEvColumnExpressionValidationDone> completions(test.Runtime);
+        Y_DEFER { completions.Stop().Unblock(); };
+        test.SendValidation(1);
+        test.Runtime.WaitFor("validation completed while SQL was blocked", [&] { return !completions.empty(); }, TDuration::Seconds(30));
+        const auto queued = test.Runtime.AllocateEdgeActor();
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(2, queued);
+        test.SendValidation(3, probe);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(validationQueue->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(compileQueue->Val(), 1);
+
+        completions.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
-        if constexpr (ValidationQueued) {
-            UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
-        } else {
-            test.CheckQuerySucceeded();
-        }
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(queued)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(compileQueue->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 1u);
+
+        bootstraps.Unblock();
+        test.CheckQuerySucceeded();
+        test.CheckQuerySucceeded();
     }
 
     Y_UNIT_TEST(QueryBehindSplitStartsBeforeValidationCompletes) {
@@ -1867,10 +1869,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.Runtime.WaitFor("admitted column validation", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
 
         test.SendQuery();
-        const auto probe = test.Runtime.AllocateEdgeActor();
-        test.SendValidation(0, probe);
-        const auto busy = test.ReceiveValidation(probe);
-        UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.DebugString());
+        const auto counters = test.Runtime.GetAppData().Counters->GetSubgroup("counters", "kqp");
+        const auto compileQueue = counters->FindCounter("Compilation/QueueSize");
+        UNIT_ASSERT(compileQueue);
+        test.Runtime.WaitFor("query queued behind split", [&] { return compileQueue->Val() == 1; }, TDuration::Seconds(30));
 
         bootstraps.Stop().Unblock(1);
         UNIT_ASSERT(test.Runtime.GrabEdgeEvent<TEvKqp::TEvSplitResponse>(test.Edge, TDuration::Seconds(30)));

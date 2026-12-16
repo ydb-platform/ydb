@@ -213,6 +213,7 @@ void TController::Reset() {
     LagExpiryQueue.Clear();
     LagExpiryScheduled = false;
     StoppingWorkers.clear();
+    TargetsWithStoppedIndexedTable.clear();
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();

@@ -597,6 +597,40 @@ THashSet<TWorkerId> GrabReleasedWorkers(TTestEnv& env, ui32 count) {
     return released;
 }
 
+template <typename TEvent>
+typename TEvent::TPtr GrabEdgeEventWithin(TTestEnv& env, TDuration timeout) {
+    auto& runtime = env.GetRuntime();
+    const auto deadline = runtime.AllocateEdgeActor();
+    runtime.GetActorSystem(0)->Schedule(timeout, new IEventHandle(deadline, deadline, new TEvents::TEvWakeup()));
+    for (;;) {
+        TAutoPtr<IEventHandle> handle;
+        runtime.GrabEdgeEvents<TEvent, TEvents::TEvWakeup>(handle);
+        if (handle->GetTypeRewrite() == TEvent::EventType) {
+            return IEventHandle::Downcast<TEvent>(std::move(handle));
+        }
+        if (handle->Recipient == deadline) {
+            return nullptr;
+        }
+    }
+}
+
+std::pair<TWorkerId, TWorkerId> GrabStartedBaseAndIndexWorkers(TTestEnv& env) {
+    std::optional<TWorkerId> base;
+    std::optional<TWorkerId> index;
+    for (ui32 i = 0; i < 2; ++i) {
+        const auto run = GrabEdgeEventWithin<TEvService::TEvRunWorker>(env, TDuration::Seconds(30));
+        UNIT_ASSERT_C(run, "Only " << i << " of 2 workers of the table were started");
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+            index = worker;
+        } else {
+            base = worker;
+        }
+    }
+    UNIT_ASSERT(base && index);
+    return {*base, *index};
+}
+
 std::pair<TWorkerId, TWorkerId> AttachBaseAndIndexWorkers(TTestEnv& env, const TReplicationTestInfo& info) {
     auto& runtime = env.GetRuntime();
     const auto first = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
@@ -4900,6 +4934,195 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
     Y_UNIT_TEST(SourceDropIndexWithSchemaChangesEnabledAfterCreationReportsError) {
         CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobal, true, false, true);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldStopIndexedTableWorkersWhenOneOfItsTargetsFailsWithRowConsistency, IndexFails) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        std::optional<TWorkerId> base;
+        std::optional<TWorkerId> index;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto run = GrabEdgeEventWithin<TEvService::TEvRunWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(run, "Only " << i << " of 2 workers of the table were started");
+            const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+                index = worker;
+            } else {
+                base = worker;
+            }
+        }
+        UNIT_ASSERT(base && index);
+        const auto failed = IndexFails ? *index : *base;
+        const auto other = IndexFails ? *base : *index;
+        const auto failedSibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, failed);
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(failed,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        THashSet<TWorkerId> stopped;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "Only " << stopped.size() << " workers of the table were stopped");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        UNIT_ASSERT(stopped.contains(other));
+        UNIT_ASSERT(stopped.contains(failedSibling));
+        const auto extra = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!extra, "Unexpected stop of worker " << TWorkerId::Parse(extra->Get()->Record.GetWorker()));
+    }
+
+    Y_UNIT_TEST(ShouldStopOnlyFailedDestinationWhenIndexedSourceHasTwoDestinationsWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true, NKikimrSchemeOp::EIndexTypeGlobal,
+            true, Nothing(), {}, Nothing(), TDuration::Seconds(10), true);
+        THashMap<ui64, TWorkerId> runs;
+        for (ui32 i = 0; i < 4; ++i) {
+            const auto run = GrabEdgeEventWithin<TEvService::TEvRunWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(run, "Only " << i << " of 4 workers of the destinations were started");
+            const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            runs.emplace(worker.TargetId(), worker);
+        }
+        const auto description = DescribeReplication(env, info);
+        THashMap<TString, TWorkerId> workers;
+        for (const auto& target : description->Get()->Record.GetTargets()) {
+            const auto run = runs.find(target.GetId());
+            UNIT_ASSERT_C(run != runs.end(), "No worker was started for " << target.GetDstPath());
+            workers.emplace(target.GetDstPath(), run->second);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(workers.size(), 4);
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(
+            workers.at("/Root/replica1/by_value/indexImplTable"),
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "The base table worker of the failed destination was not stopped");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), workers.at("/Root/replica1"));
+        const auto extra = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!extra, "Unexpected stop of worker " << TWorkerId::Parse(extra->Get()->Record.GetWorker()));
+    }
+
+    Y_UNIT_TEST(ShouldNotStopIndexedTableWorkersAgainWhenFailedTargetFailsAgainWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        std::optional<TWorkerId> index;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto run = GrabEdgeEventWithin<TEvService::TEvRunWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(run, "Only " << i << " of 2 workers of the table were started");
+            if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+                index = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            }
+        }
+        UNIT_ASSERT(index);
+        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, *index);
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(*index,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT_C(GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30)),
+                "Only " << i << " of 2 workers of the table were stopped after the first error");
+        }
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(sibling,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!stop, "Worker " << TWorkerId::Parse(stop->Get()->Record.GetWorker()) << " was stopped again");
+    }
+
+    Y_UNIT_TEST(ShouldStopIndexedTableWorkersWhenSchemaChangeFailsWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        const auto [base, index] = GrabStartedBaseAndIndexWorkers(env);
+        AttachWorkers(env, info.ControllerId, {base, index});
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, MakeFamilySchemaChange("unavailable_pool_kind")));
+
+        // then
+        THashSet<TWorkerId> stopped;
+        while (!stopped.contains(index)) {
+            const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "The index worker was not stopped after the schema change error");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+    }
+
+    Y_UNIT_TEST(ShouldStopIndexedTableWorkersWhenSchemaChangeReportsConflictWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        const auto [base, index] = GrabStartedBaseAndIndexWorkers(env);
+        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, MakeSchemaChange()));
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(sibling, MakeSchemaChange(50, 5, 1)));
+
+        // then
+        THashSet<TWorkerId> stopped;
+        while (!stopped.contains(index)) {
+            const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "The index worker was not stopped after the conflicting schema reports");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+    }
+
+    Y_UNIT_TEST(ShouldNotStopIndexedTableWorkersAgainWhenBaseTableFailsAfterSchemaChangeErrorWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        const auto [base, index] = GrabStartedBaseAndIndexWorkers(env);
+        AttachWorkers(env, info.ControllerId, {base, index});
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, MakeFamilySchemaChange("unavailable_pool_kind")));
+        THashSet<TWorkerId> stopped;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "Only " << stopped.size() << " workers of the table were stopped after the schema change error");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        UNIT_ASSERT(stopped.contains(base));
+        UNIT_ASSERT(stopped.contains(index));
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(base,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!stop, "Worker " << TWorkerId::Parse(stop->Get()->Record.GetWorker()) << " was stopped again");
     }
 
     Y_UNIT_TEST(IndexRetryPolicySurvivesControllerRestartAndFlagChange) {

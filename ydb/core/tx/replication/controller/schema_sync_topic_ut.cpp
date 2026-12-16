@@ -481,7 +481,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WriteTopic(env.Source, SrcTopic, {"child"}, 1);
         env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 1) == 1u; }, "child partition mirrored");
 
-        const auto checkChildren = [&](TEnv& cluster, const TString& path) {
+        const auto checkChildren = [&](TSchemaSyncEnv::TEnv& cluster, const TString& path) {
             const auto response = cluster.GetDescription(path);
             const auto& partitions = response.GetPathDescription().GetPersQueueGroup().GetPartitions();
             const auto left = FindIf(partitions, [](const auto& p) { return p.GetPartitionId() == 1; });

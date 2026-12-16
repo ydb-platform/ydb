@@ -126,6 +126,7 @@ ydb/core/tx/schemeshard/ut_serverless unittest.[*/*] chunk
 ydb/core/tx/schemeshard/ut_topic_cloud_events unittest.[*/*] chunk
 ydb/core/tx/schemeshard/ut_truncate_table_simple unittest.[*/*] chunk
 ydb/core/tx/schemeshard/ut_ttl TSchemeShardColumnTableTTL.AlterColumnTable_Negative
+ydb/core/tx/schemeshard/ut_ttl TSchemeShardTTLTests.ConditionalEraseRemovesRowWithNullEmbedding
 ydb/core/tx/sequenceshard/ut unittest.sole chunk
 ydb/core/viewer/tests test.py.TestViewer.test_transfer_describe
 ydb/core/viewer/tests test.py.TestViewer.test_viewer_acl_write
@@ -200,3 +201,27 @@ ydb/tests/stress/vector_workload/tests py3test.sole chunk
 ydb/tests/stress/vector_workload/tests test_workload.py.TestYdbVectorWorkload.test
 ydb/tests/tools/kqprun/tests py3test.sole chunk
 ydb/tools/mnc/viewer/ut py3test.sole chunk
+ydb/tools/query_replay/ut test_query_replay_basic.py.TestQueryReplayBasic.test_compile_error_is_reported[local]
+ydb/tools/query_replay/ut test_query_replay_basic.py.TestQueryReplayBasic.test_compile_error_is_reported[yt]
+ydb/tools/query_replay/ut test_query_replay_basic.py.TestQueryReplayBasic.test_happy_path[local]
+ydb/tools/query_replay/ut test_query_replay_basic.py.TestQueryReplayBasic.test_happy_path[yt]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-datetime-local]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-datetime-yt]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-insert-returning-local]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-insert-returning-yt]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-replace-into-local]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-replace-into-yt]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-update-local]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-update-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_deliberate_plan_mismatch_is_detected[local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_deliberate_plan_mismatch_is_detected[yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-delete-erase-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-delete-erase-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-fullscan-encoded-proto-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-fullscan-encoded-proto-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-fullscan-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-fullscan-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-lookup-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-lookup-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-upsert-write-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-upsert-write-yt]

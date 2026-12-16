@@ -45,13 +45,13 @@ groups:
           summary: "Skipper cannot establish a participating pile's verdict"
           description: "Check evidence age, endpoint identity, BSC fallback and warm-up. Unknown is not Healthy."
       - alert: SkipperBlocked
-        expr: skipper_blocked{job="bridge_skipper"} == 1
+        expr: skipper_decision{job="bridge_skipper", kind="BLOCKED"} == 1
         for: 1m
         labels:
           severity: warning
         annotations:
           summary: "Skipper decision is blocked"
-          description: "Read the reason label and /api/state; follow the runbook for pending records or stale history."
+          description: "Check the active reason in skipper_blocked or /api/state; follow the runbook for pending records or stale history."
       - alert: SkipperPendingMutation
         expr: skipper_pending_mutation{job="bridge_skipper"} == 1
         for: 2m

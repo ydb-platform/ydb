@@ -57,7 +57,7 @@ retriever = index.as_retriever(vector_store_query_mode="text_search", similarity
 results = retriever.retrieve("vector search")
 ```
 
-По умолчанию `fulltext_index_enabled` равен `False`. Имя [полнотекстового индекса с ранжированием](../../dev/fulltext-indexes.md) задаёт параметр `fulltext_index_name`. Его значение по умолчанию `llamaindex_fulltext_index`. При первом полнотекстовом запросе интеграция создаёт индекс на текстовой колонке, если его ещё нет, и ждёт готовности.
+По умолчанию `fulltext_index_enabled` равен `False`. Имя полнотекстового индекса с ранжированием задаёт параметр `fulltext_index_name`. Его значение по умолчанию `llamaindex_fulltext_index`. При первом полнотекстовом запросе интеграция создаёт индекс на текстовой колонке, если его ещё нет, и ждёт готовности.
 
 ### Фильтры по метаданным {#metadata-filters}
 

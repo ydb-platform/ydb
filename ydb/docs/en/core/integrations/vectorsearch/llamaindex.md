@@ -57,7 +57,7 @@ retriever = index.as_retriever(vector_store_query_mode="text_search", similarity
 results = retriever.retrieve("vector search")
 ```
 
-`fulltext_index_enabled` defaults to `False`. Use `fulltext_index_name` to customize the name of the [full-text relevance index](../../dev/fulltext-indexes.md). The default is `llamaindex_fulltext_index`. The first full-text query creates the index on the text column if it is missing and waits until it is ready.
+`fulltext_index_enabled` defaults to `False`. Use `fulltext_index_name` to customize the name of the full-text relevance index. The default is `llamaindex_fulltext_index`. The first full-text query creates the index on the text column if it is missing and waits until it is ready.
 
 ### Metadata filters {#metadata-filters}
 

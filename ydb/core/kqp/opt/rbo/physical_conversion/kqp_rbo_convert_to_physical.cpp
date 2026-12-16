@@ -139,7 +139,7 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 carrierColumn = table.Metadata->KeyColumnNames.front();
             }
             TPhysicalSourceBuilder builder(opRead, ctx, opRead.Pos, names, root->PlanProps.InfoUnitRegistry,
-                table.Metadata->Kind == NYql::EKikimrTableKind::SysView, std::move(carrierColumn));
+                table.Metadata->Kind == NYql::EKikimrTableKind::SysView, std::move(carrierColumn), config.MaxSequentialReadsInFlight.Get());
             if (olapAggregate) {
                 builder.WithOlapAggregate(*olapAggregate);
             } else if (const auto* olapDistinct = olapDistincts.FindPtr(&opRead)) {

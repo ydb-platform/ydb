@@ -28,13 +28,14 @@ namespace {
         TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
         TQueueActorMapPtr QueueActorMapPtr;
         NMonGroup::TBalancingGroup& MonGroup;
+        TIntrusivePtr<TVDiskContext> VCtx;
 
         TVector<TPartOnMain> Result;
         ui32 RequestsSent = 0;
         ui32 Responses = 0;
     public:
 
-        TPartsRequester(TActorId notifyId, TVector<TLogoBlobID>&& parts, TReplQuoter::TPtr quoter, NMonitoring::TDynamicCounters::TCounterPtr quoterThrottledCounter, TIntrusivePtr<TBlobStorageGroupInfo> gInfo, TQueueActorMapPtr queueActorMapPtr, NMonGroup::TBalancingGroup& monGroup)
+        TPartsRequester(TActorId notifyId, TVector<TLogoBlobID>&& parts, TReplQuoter::TPtr quoter, NMonitoring::TDynamicCounters::TCounterPtr quoterThrottledCounter, TIntrusivePtr<TBlobStorageGroupInfo> gInfo, TQueueActorMapPtr queueActorMapPtr, NMonGroup::TBalancingGroup& monGroup, TIntrusivePtr<TVDiskContext> vCtx)
             : NotifyId(notifyId)
             , Parts(std::move(parts))
             , Quoter(quoter)
@@ -42,6 +43,7 @@ namespace {
             , GInfo(gInfo)
             , QueueActorMapPtr(queueActorMapPtr)
             , MonGroup(monGroup)
+            , VCtx(std::move(vCtx))
             , Result(Parts.size())
         {
         }
@@ -91,8 +93,18 @@ namespace {
             }
 
             for (const auto& res: msg.GetResult()) {
-                auto i = res.GetCookie();
-                Y_DEBUG_ABORT_UNLESS(i < Result.size());
+                const ui64 i = res.GetCookie();
+                const TLogoBlobID id = LogoBlobIDFromLogoBlobID(res.GetBlobID());
+                if (i >= Result.size() || id != Result[i].Key.FullID()) {
+                    // only an item answering the query sent with its cookie may confirm a part; otherwise the part
+                    // stays on this handoff
+                    YDB_LOG_ERROR(VDISKP(VCtx, "Ignoring unexpected result item from main replica"),
+                        {"marker", "BSVB34"},
+                        {"cookie", i},
+                        {"logoBlobID", id},
+                        {"parts", Result.size()});
+                    continue;
+                }
                 for (ui32 partId: res.GetParts()) {
                     if (partId == Result[i].Key.PartId()) {
                         Result[i].HasOnMain = true;
@@ -160,7 +172,7 @@ namespace {
             ++Responses;
             ++Ctx->MonGroup.MarkedReadyToDeleteResponse();
             Ctx->MonGroup.MarkedReadyToDeleteWithResponseBytes() += GInfo->GetTopology().GType.PartSize(ev->Get()->Id);
-            YDB_LOG_INFO(VDISKP(Ctx->VCtx, "Deleted local"),
+            YDB_LOG_INFO(VDISKP(Ctx->VCtx, "Received handoff deletion response"),
                 {"marker", "BSVB21"},
                 {"logoBlobID", ev->Get()->Id});
         }
@@ -257,7 +269,7 @@ namespace {
         void DeleteLocalParts() {
             Become(&TThis::DeleteState);
 
-            if (CheckPartsOnMain() == 0) {
+            if (CheckPartsOnMain() == 0 || !GInfo->IsInNormalState()) {
                 YDB_LOG_DEBUG(VDISKP(Ctx->VCtx, "Nothing to delete. PassAway"),
                     {"marker", "BSVB25"});
                 PassAway();
@@ -322,7 +334,7 @@ namespace {
             : NotifyId(notifyId)
             , Ctx(ctx)
             , GInfo(ctx->GInfo)
-            , PartsRequester(SelfId(), std::move(parts), Ctx->VCtx->ReplNodeRequestQuoter, Ctx->ReplMonGroup.ReplNodeRequestThrottledMicrosecondsPtr(), GInfo, queueActorMapPtr, Ctx->MonGroup)
+            , PartsRequester(SelfId(), std::move(parts), Ctx->VCtx->ReplNodeRequestQuoter, Ctx->ReplMonGroup.ReplNodeRequestThrottledMicrosecondsPtr(), GInfo, queueActorMapPtr, Ctx->MonGroup, Ctx->VCtx)
             , PartsDeleter(ctx, GInfo)
         {
         }

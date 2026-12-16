@@ -163,14 +163,14 @@ SELECT Url::PunycodeToHostName("xn--80aniges7g.xn--j1aef"); -- "экзампл.�
 
 ```yql
 Url::QueryStringToList(String{Flag:AutoMap}, [
-  KeepBlankValues:Bool?,  -- пустые значения в percent-encoded запросах интерпретируются как пустыe строки; по умолчанию false
-  Strict:Bool?,           -- если false - ошибки парсинга игнорируются, ошибочные поля пропускаются; по умолчанию true
+  KeepBlankValues:Bool?,  -- пустые значения в percent-encoded запросах интерпретируются как пустые строки; по умолчанию false
+  Strict:Bool?,           -- поля без '=' вызывают ошибку при true; при false обрабатываются по KeepBlankValues; по умолчанию true
   MaxFields:Uint32?,      -- максимальное количество полей, при превышении кидается исключение; по умолчанию Max<Uint32>
   Separator:String?       -- разделитель пар ключ-значение; по умолчанию '&'
 ]) -> List<Tuple<String, String>>
 Url::QueryStringToDict(String{Flag:AutoMap}, [
-  KeepBlankValues:Bool?,  -- пустые значения в percent-encoded запросах интерпретируются как пустыe строки; по умолчанию false
-  Strict:Bool?,           -- если false - ошибки парсинга игнорируются, ошибочные поля пропускаются; по умолчанию true
+  KeepBlankValues:Bool?,  -- пустые значения в percent-encoded запросах интерпретируются как пустые строки; по умолчанию false
+  Strict:Bool?,           -- поля без '=' вызывают ошибку при true; при false обрабатываются по KeepBlankValues; по умолчанию true
   MaxFields:Uint32?,      -- максимальное количество полей, при превышении кидается исключение; по умолчанию Max<Uint32>
   Separator:String?       -- разделитель пар ключ-значение; по умолчанию '&'
 ]) -> Dict<String, List<String>>

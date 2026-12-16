@@ -113,7 +113,7 @@ protected:
             {"useSrcIdMetaMappingInFirstClass", pqConfig.GetUseSrcIdMetaMappingInFirstClass()}
         );
         if (MigrationEnabled) {
-            StartKqpSession(ctx);
+            SetLocalTablePermissions(ctx);
         } else if (SourceId && pqConfig.GetTopicsAreFirstClassCitizen() && pqConfig.GetUseSrcIdMetaMappingInFirstClass()) {
             TableHelper.SendInitTableRequest(ctx);
         } else {
@@ -146,11 +146,18 @@ protected:
             return ReplyError(ErrorCode::INITIALIZING,
                 TStringBuilder() << "Cannot initialize local SourceIdMeta2: " << ev->Get()->Record.DebugString(), ctx);
         }
+        SetLocalTablePermissions(ctx);
+    }
+
+    void SetLocalTablePermissions(const TActorContext& ctx) {
         TThis::Become(&TThis::StateSetLocalTablePermissions);
         SetLocalSourceIdMetaPermissions(LocalDatabase, ctx);
     }
 
     void HandleLocalTablePermissionsSet(TEvPartitionChooser::TEvLocalTablePermissionsSet::TPtr& ev, const TActorContext& ctx) {
+        if (!LocalTableCreationAttempted && ev->Get()->Status == Ydb::StatusIds::SCHEME_ERROR) {
+            return CreateLocalTable(ctx);
+        }
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             return ReplyError(ErrorCode::INITIALIZING,
                 TStringBuilder() << "Cannot set local SourceIdMeta2 permissions: " << ev->Get()->Error, ctx);

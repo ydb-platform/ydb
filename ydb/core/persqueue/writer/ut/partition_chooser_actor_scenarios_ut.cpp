@@ -500,6 +500,7 @@ public:
 
     bool Hold = false;
     bool Deny = false;
+    bool MissingOnce = false;
     TActorId PendingSender;
     TVector<NKikimrTxUserProxy::TEvProposeTransaction> Requests;
 
@@ -507,7 +508,12 @@ private:
     void Handle(TEvTxUserProxy::TEvProposeTransaction::TPtr& ev, const TActorContext& ctx) {
         Requests.push_back(ev->Get()->Record);
         PendingSender = ev->Sender;
-        if (!Hold) {
+        if (MissingOnce) {
+            MissingOnce = false;
+            auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(TEvTxUserProxy::TResultStatus::ExecError);
+            response->Record.SetSchemeShardStatus(NKikimrScheme::StatusPathDoesNotExist);
+            ctx.Send(ev->Sender, response.Release());
+        } else if (!Hold) {
             auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(
                 Deny ? TEvTxUserProxy::TResultStatus::AccessDenied : TEvTxUserProxy::TResultStatus::ExecComplete);
             response->Record.SetSchemeShardStatus(NKikimrScheme::StatusSuccess);
@@ -560,11 +566,12 @@ struct TEnv {
         Runtime.EnableScheduleForActor(metaId);
         Runtime.RegisterService(NMetadata::NProvider::MakeServiceId(Runtime.GetNodeId(0)), metaId);
 
+        Acl = new TAclMock();
+        Acl->MissingOnce = kqpSettings.LocalTableMissing;
         Kqp = new TKqpMock(std::move(kqpSettings));
         KqpId = Runtime.Register(Kqp);
         Runtime.EnableScheduleForActor(KqpId);
         Runtime.RegisterService(NKqp::MakeKqpProxyID(Runtime.GetNodeId(0)), KqpId);
-        Acl = new TAclMock();
         Runtime.RegisterService(MakeTxProxyID(), Runtime.Register(Acl));
     }
 
@@ -1181,7 +1188,7 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitUpdatesAccessTimeAndRefreshesBoth) {
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 3);
     UNIT_ASSERT(queries[0].Query.Contains("`.metadata/SourceIdMeta2`"));
     UNIT_ASSERT(queries[0].Query.Contains("DECLARE $Hash AS Uint32"));
-    UNIT_ASSERT(env.Acl->Requests.empty());
+    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
     UNIT_ASSERT(queries[1].Query.Contains("AND Partition = $Partition RETURNING Partition;"));
     UNIT_ASSERT(!queries[2].Query.Contains("RETURNING"));
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Database, "/Root/shared");
@@ -1308,6 +1315,54 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitRejectsUnrelatedSharedBinding) {
     UNIT_ASSERT(!queries[2].Commit);
 }
 
+Y_UNIT_TEST(MigrationPhase1_ExistingLocalTableWaitsForAclBeforeSelect) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SelectPartition = 1;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    env.Acl->Hold = true;
+    env.StartOld("source");
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&]() { return env.Acl->Requests.size() == 1; };
+    env.Runtime.DispatchEvents(options, TDuration::Seconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->CreateSessionRequests, 0);
+    UNIT_ASSERT(env.Kqp->Queries.empty());
+
+    auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(TEvTxUserProxy::TResultStatus::ExecComplete);
+    response->Record.SetSchemeShardStatus(NKikimrScheme::StatusSuccess);
+    env.Runtime.Send(new IEventHandle(env.Acl->PendingSender, env.Edge, response.Release()));
+    UNIT_ASSERT(env.WaitResult());
+    UNIT_ASSERT(!env.Kqp->Queries.empty());
+    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
+}
+
+Y_UNIT_TEST(MigrationPhase1_AclFailurePreventsSelectAndNextChooserRetries) {
+    for (bool missing : {false, true}) {
+        TKqpSettings settings;
+        settings.Migration = true;
+        settings.LocalTableMissing = missing;
+        settings.SelectPartition = 1;
+        TEnv env(false, true, settings);
+        SetupMigration(env);
+        env.Acl->Deny = true;
+        env.StartOld("source");
+        auto error = env.WaitError();
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_EQUAL(error->Code, ErrorCode::INITIALIZING);
+        UNIT_ASSERT_VALUES_EQUAL(env.Kqp->CreateSessionRequests, 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), missing ? 1 : 0);
+        const auto aclAttempts = env.Acl->Requests.size();
+        UNIT_ASSERT_VALUES_EQUAL(aclAttempts, missing ? 2 : 1);
+
+        env.Acl->Deny = false;
+        env.StartOld("source");
+        UNIT_ASSERT(env.WaitResult());
+        UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), aclAttempts + 1);
+    }
+}
+
 Y_UNIT_TEST(MigrationPhase1_MissingLocalTableWaitsForAclAndRetries) {
     TKqpSettings settings;
     settings.Migration = true;
@@ -1320,14 +1375,14 @@ Y_UNIT_TEST(MigrationPhase1_MissingLocalTableWaitsForAclAndRetries) {
         env.Edge, env.Config, env.Chooser, env.Graph, env.Converter, "source", std::nullopt, {}));
     env.Runtime.EnableScheduleForActor(actor);
     TDispatchOptions options;
-    options.CustomFinalCondition = [&]() { return !env.Acl->Requests.empty(); };
+    options.CustomFinalCondition = [&]() { return env.Acl->Requests.size() == 2; };
     env.Runtime.DispatchEvents(options, TDuration::Seconds(1));
-    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 2); // Failed SELECT, CREATE.
-    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->CreateSessionRequests, 1);
-    UNIT_ASSERT(env.Kqp->Queries[1].Query.Contains("CREATE TABLE IF NOT EXISTS"));
-    UNIT_ASSERT(env.Kqp->Queries[1].Query.Contains("Hash Uint32"));
-    UNIT_ASSERT(env.Kqp->Queries[1].Query.Contains("PRIMARY KEY (Hash, SourceId, Topic)"));
+    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 1); // CREATE, no SELECT before ACL.
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->CreateSessionRequests, 0);
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("CREATE TABLE IF NOT EXISTS"));
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("Hash Uint32"));
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("PRIMARY KEY (Hash, SourceId, Topic)"));
     const auto& request = env.Acl->Requests.front();
     UNIT_ASSERT_VALUES_EQUAL(request.GetDatabaseName(), "/Root/local");
     UNIT_ASSERT_VALUES_EQUAL(request.GetUserToken(), NACLib::TSystemUsers::Metadata().SerializeAsString());
@@ -1352,15 +1407,16 @@ Y_UNIT_TEST(MigrationPhase1_MissingLocalTableWaitsForAclAndRetries) {
     auto result = env.WaitResult();
     UNIT_ASSERT(result);
     UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
-    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 6);
-    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[2].Database, "/Root/local");
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries[1].Database, "/Root/local");
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.back().Database, "/Root/local");
 
-    // Another chooser reads the existing table without creating it or resetting ACL.
+    // Every new chooser sets ACL even when the table already exists.
+    env.Acl->Hold = false;
     env.StartOld("another-source");
     UNIT_ASSERT(env.WaitResult());
-    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 9);
 }
 
 Y_UNIT_TEST(MigrationPhase1_LocalDatabaseWithBacktickUsesRelativeSqlPaths) {
@@ -1391,9 +1447,9 @@ Y_UNIT_TEST(MigrationPhase1_LocalDatabaseWithBacktickUsesRelativeSqlPaths) {
             UNIT_ASSERT(!query.Query.Contains(database));
         }
     }
-    // Initial SELECT, CREATE, repeated SELECT, UPSERT, refresh UPDATE.
-    UNIT_ASSERT_VALUES_EQUAL(localQueries, 5);
-    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
+    // CREATE, SELECT, UPSERT, refresh UPDATE.
+    UNIT_ASSERT_VALUES_EQUAL(localQueries, 4);
+    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 2);
     const auto& acl = env.Acl->Requests.front();
     UNIT_ASSERT_VALUES_EQUAL(acl.GetDatabaseName(), database);
     UNIT_ASSERT_VALUES_EQUAL(acl.GetTransaction().GetModifyScheme().GetWorkingDir(), database + "/.metadata");

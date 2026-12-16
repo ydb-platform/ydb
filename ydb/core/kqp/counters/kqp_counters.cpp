@@ -779,6 +779,12 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
     CompileQueryCacheSize = YdbGroup->GetNamedCounter("name", "table.query.compilation.cached_query_count", false);
     CompileQueryCacheBytes = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_size_bytes", false);
     CompileQueryCacheEvicted = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_evictions", true);
+    PeepholeCache.Hits = KqpGroup->GetCounter("Compilation/PeepholeCache/Hits", true);
+    PeepholeCache.Misses = KqpGroup->GetCounter("Compilation/PeepholeCache/Misses", true);
+    PeepholeCache.Bytes = KqpGroup->GetCounter("Compilation/PeepholeCache/Bytes");
+    PeepholeCache.Entries = KqpGroup->GetCounter("Compilation/PeepholeCache/Entries");
+    PeepholeCache.Evictions = KqpGroup->GetCounter("Compilation/PeepholeCache/Evictions", true);
+    PeepholeCache.RejectedTooLarge = KqpGroup->GetCounter("Compilation/PeepholeCache/RejectedTooLarge", true);
     CompileQueueWaitTime = KqpGroup->GetHistogram(
         "Compilation/QueueWaitTimeMs", NMonitoring::ExponentialHistogram(20, 2, 1));
 

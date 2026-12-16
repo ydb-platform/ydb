@@ -205,7 +205,10 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
         settings.AppConfig.MutableFeatureFlags()->SetEnableKqpPeepholeCache(true);
         TPreCboFixture f(settings);
         auto setEnabled = [&](bool enabled) {
-            f.Runtime.GetAppData().FeatureFlags.SetEnableKqpPeepholeCache(enabled);
+            auto& appData = f.Runtime.GetAppData();
+            NKikimrConfig::TFeatureFlags flags = appData.FeatureFlags;
+            flags.SetEnableKqpPeepholeCache(enabled);
+            appData.UpdateRuntimeFlags(flags);
             f.Runtime.Send(f.ServiceActor, f.Edge, new TEvFeatureFlags::TEvChanged());
         };
         auto sendOneOff = [&] {

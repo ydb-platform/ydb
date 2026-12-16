@@ -1,5 +1,6 @@
 #include "kqp_compile_service.h"
 #include "kqp_column_expression_validation.h"
+#include "peephole_cache.h"
 #include "helpers/kqp_compile_service_helpers.h"
 
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
@@ -15,7 +16,6 @@
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/common/kqp_lwtrace_probes.h>
-#include <ydb/core/kqp/common/compile_cache/peephole_cache.h>
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/aclib/aclib.h>
@@ -863,13 +863,12 @@ private:
         if (enabled == bool(PeepholeCache) && !invalidate) {
             return;
         }
-        // In-flight optimizers keep a read-only handle to the retired, empty cache.
+        // In-flight optimizers can still look up fragments in the cleared cache and count misses.
         if (PeepholeCache) {
             PeepholeCache->Clear();
         }
         constexpr size_t Budget = 64_MB;
-        PeepholeCache = enabled ? std::make_shared<TKqpPeepholeCache>(Budget,
-            Counters->GetKqpCounters()->GetSubgroup("subsystem", "peephole_cache")) : nullptr;
+        PeepholeCache = enabled ? std::make_shared<TKqpPeepholeCache>(Budget, Counters->PeepholeCache) : nullptr;
     }
 
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev, const TActorContext& ctx) {

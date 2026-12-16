@@ -1,6 +1,7 @@
 #include <ydb/core/formats/arrow/accessor/composite/accessor.h>
 #include <ydb/core/formats/arrow/accessor/dictionary/accessor.h>
 #include <ydb/core/formats/arrow/accessor/dictionary/constructor.h>
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/tx/columnshard/counters/indexation.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction/abstract/merger.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/snapshot_scheme.h>
@@ -284,6 +285,14 @@ Y_UNIT_TEST_SUITE(DictionaryCompaction) {
         auto first = Utf8Chunk({ "trunk" }, { 0 });
         auto second = Utf8Chunk({ "releases/b" }, { 0, std::nullopt });
         CheckChunks({ first, second }, { "trunk", "releases/b", std::nullopt });
+    }
+
+    Y_UNIT_TEST(MultiChunkPlainUtf8ToDictionary) {
+        auto first = std::make_shared<TTrivialArray>(std::make_shared<arrow::StringScalar>("alpha value from first chunk"));
+        auto second = std::make_shared<TTrivialArray>(std::make_shared<arrow::StringScalar>("bravo value from second chunk"));
+        auto third = std::make_shared<TTrivialArray>(std::make_shared<arrow::StringScalar>("charlie value from third chunk"));
+        CheckChunks(
+            { first, second, third }, { "alpha value from first chunk", "bravo value from second chunk", "charlie value from third chunk" });
     }
 }
 

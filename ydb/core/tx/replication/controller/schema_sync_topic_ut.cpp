@@ -658,8 +658,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         NKikimrReplication::TEvDescribeReplicationResult desc;
         env.WaitFor([&] {
             desc = env.Describe();
-            for (const auto& path : desc.GetSchemaSync().GetNotReplicated()) {
-                if (path.EndsWith("/topic")) {
+            for (const auto& entry : desc.GetSchemaSync().GetNotReplicatedDetails()) {
+                if (entry.GetPath().EndsWith("/topic")) {
                     return true;
                 }
             }

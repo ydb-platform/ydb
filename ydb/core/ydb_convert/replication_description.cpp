@@ -237,9 +237,6 @@ void ConvertSchemaSync(
             AddIssue(object.GetIssue(), *item.mutable_issues());
         }
     }
-    for (const auto& path : from.GetNotReplicated()) {
-        to.add_not_replicated(path);
-    }
     for (const auto& details : from.GetNotReplicatedDetails()) {
         auto& item = *to.add_not_replicated_details();
         item.set_path(details.GetPath());

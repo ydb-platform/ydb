@@ -177,7 +177,7 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         kept.set_source_path("/src_db/app/b");
         kept.set_state(TObject::STATE_ACTIVE);
         kept.set_kind(TObject::KIND_TABLE);
-        sync.add_not_replicated("/src_db/app/b/by_vector");
+        sync.add_not_replicated_details()->set_path("/src_db/app/b/by_vector");
 
         const auto out = PrintPretty(std::move(proto));
         UNIT_ASSERT_C(out.Contains("Schema sync:"), out);
@@ -203,7 +203,6 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         Ydb::Replication::DescribeReplicationResult proto;
         auto& sync = *proto.mutable_schema_sync();
         for (const auto& [path, reason] : {std::pair{"/src_db/app/b/by_vector", "unsupported"}, {"/src_db/app/topic", ""}}) {
-            sync.add_not_replicated(path);
             auto& details = *sync.add_not_replicated_details();
             details.set_path(path);
             details.set_reason(reason);

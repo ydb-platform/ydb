@@ -52,6 +52,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
         bool Recheck = false; // the identity check after the walk
         ui64 ListedStep = 0; // the plan step the listing gave the object a describe checks
+        bool Disputed = false; // a describe disagreed with the listed creation; kept across retries
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -457,6 +458,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 {"path", req->SrcPath},
                 {"listed", TStringBuilder() << req->ListedStep << ':' << Result->Objects[req->ObjectIdx].Identity},
                 {"described", TStringBuilder() << created.PlanStep << ':' << created.TxId});
+            req->Disputed = true;
             if (req->Backoff.HasMore()) {
                 const ui64 id = NextId++;
                 Schedule(req->Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
@@ -464,9 +466,6 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
             if (const auto& topic = Result->Objects[req->ObjectIdx]; Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                if (!Result->DisputedCreation) {
-                    Result->DisputedCreation = topic.SrcPath;
-                }
                 KeepUndescribed(*req);
                 return MaybeDone();
             }
@@ -811,6 +810,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     void KeepUndescribed(const TRequest& req) {
         Result->Objects[req.ObjectIdx].Targets.clear();
         Undescribed = true;
+        if (req.Disputed && !Result->DisputedCreation) {
+            Result->DisputedCreation = req.SrcPath;
+        }
     }
 
     void Vanished(const TRequest& req) {

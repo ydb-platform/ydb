@@ -241,6 +241,9 @@ class TMockProxy: public TActor<TMockProxy> {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
         State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
         auto status = State->Inject("topic:" + path);
+        if (status == NYdb::EStatus::SUCCESS) {
+            status.reset(); // a queued SUCCESS answers with the description
+        }
         if (!status && !State->Topics.contains(path)) {
             status = NYdb::EStatus::SCHEME_ERROR;
         }
@@ -1911,6 +1914,24 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/topic").Issue, "merges");
         UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
+    }
+
+    // A describe error on a retry does not erase the creation dispute an earlier describe found.
+    Y_UNIT_TEST(DisputedCreationSurvivesDescribeErrorsOnRetry) {
+        TFixture f;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 99);
+        f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::SUCCESS};
+        f.State->Errors["topic:/Root/app/topic"].insert(f.State->Errors["topic:/Root/app/topic"].end(), 40, NYdb::EStatus::SCHEME_ERROR);
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        UNIT_ASSERT_C(!result->Objects[0].Issue && result->Objects[0].Targets.empty(), "the topic is not decided on this round");
+        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/topic");
+        UNIT_ASSERT(f.Calls("topic:/Root/app/topic") > 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
     }
 
     Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {

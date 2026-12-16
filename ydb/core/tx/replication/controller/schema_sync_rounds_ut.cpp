@@ -488,10 +488,11 @@ void AssertReplicaKept(TSchemaSyncEnv& env, const TString& ids, TStringBuf issue
 // Serves navigates of one path with a later creation step: DescribeTopic disagrees with the listing, as another database would.
 class TCreationStepGate: public TActor<TCreationStepGate> {
 public:
-    TCreationStepGate(const TActorId& schemeCache, const TString& path)
+    TCreationStepGate(const TActorId& schemeCache, const TString& path, bool denyEveryOther = false)
         : TActor(&TThis::StateWork)
         , SchemeCache(schemeCache)
         , Path(path)
+        , DenyEveryOther(denyEveryOther)
     {
     }
 
@@ -523,7 +524,10 @@ private:
         Requesters.erase(it);
         auto result = ev->Release();
         for (auto& entry : result->Request->ResultSet) {
-            if (entry.Self) {
+            // Every other DescribeTopic fails with SCHEME_ERROR: each round's last retry is an error.
+            if (DenyEveryOther && entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpList && ++Described % 2 == 0) {
+                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied;
+            } else if (entry.Self) {
                 auto self = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo>(*entry.Self);
                 self->Info.SetCreateStep(self->Info.GetCreateStep() + 1);
                 entry.Self = self;
@@ -534,6 +538,8 @@ private:
 
     const TActorId SchemeCache;
     const TString Path;
+    const bool DenyEveryOther;
+    ui64 Described = 0;
     ui64 LastId = 0;
     THashMap<ui64, std::pair<TActorId, ui64>> Requesters;
 };
@@ -981,7 +987,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
     }
 
     // TxIds repeat across clusters: a followed topic whose creation step is disputed proves no source.
-    Y_UNIT_TEST(UpgradedCatalogWaitsOutDisputedTopicCreation) {
+    void CheckDisputedTopicCreation(bool denyEveryOther) {
         const TString topic = "/Root/src/topic";
         TSchemaSyncEnv env(true, TSchemaSyncEnv::TopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
         env.WaitFor([&] {
@@ -1001,7 +1007,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
         auto& runtime = env.Source.GetRuntime();
         const auto schemeCache = runtime.GetLocalServiceId(MakeSchemeCacheID());
-        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TCreationStepGate(schemeCache, topic)));
+        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TCreationStepGate(schemeCache, topic, denyEveryOther)));
         NKikimrSchemeOp::TReplicationDescription resume;
         resume.MutableState()->MutableStandBy();
         UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
@@ -1022,6 +1028,15 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
         env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
         UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    Y_UNIT_TEST(UpgradedCatalogWaitsOutDisputedTopicCreation) {
+        CheckDisputedTopicCreation(false);
+    }
+
+    // A describe error on a later retry does not hide the dispute an earlier describe found.
+    Y_UNIT_TEST(UpgradedCatalogWaitsOutDisputeFollowedByDescribeErrors) {
+        CheckDisputedTopicCreation(true);
     }
 
     // A paused catalog without identities has nothing to verify: the waiting create needs a walk that checks the source.

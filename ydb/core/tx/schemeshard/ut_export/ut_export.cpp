@@ -15,6 +15,7 @@
 #include <ydb/core/grpc_services/rpc_export_base.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/metering/metering.h>
+#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -37,6 +38,7 @@
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/library/table_digest/aggregate.h>
 #include <ydb/public/lib/value/value.h>
+#include <ydb/services/lib/sharding/sharding.h>
 #include <util/string/hex.h>
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
@@ -6128,9 +6130,24 @@ state: STATE_ENABLED
         UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions().size(), 15);
         const auto& config = topic.GetPQTabletConfig();
         UNIT_ASSERT(!config.HasPartitionStrategy());
-        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).GetTypeId(), NScheme::NTypeIds::String);
         for (const auto& partition : topic.GetPartitions()) {
-            UNIT_ASSERT(!partition.HasKeyRange());
+            const ui32 id = partition.GetPartitionId();
+            const auto range = NPQ::TPartitionKeyRange::Parse(partition.GetKeyRange());
+            if (id + 1 == topic.GetTotalGroupCount()) {
+                UNIT_ASSERT(!range.ToBound);
+                continue;
+            }
+
+            UNIT_ASSERT(range.ToBound);
+            const auto cells = range.ToBound->GetCells();
+            UNIT_ASSERT_VALUES_EQUAL(cells.size(), 1);
+            const auto& cell = cells.front();
+            UNIT_ASSERT_VALUES_EQUAL(cell.Size(), 16);
+            const auto bound = NPQ::AsInt<NYql::NDecimal::TUint128>(TString(cell.Data(), cell.Size()));
+            UNIT_ASSERT_VALUES_EQUAL(NDataStreams::V1::ShardFromDecimal(bound - 1, topic.GetTotalGroupCount()), id);
+            UNIT_ASSERT_VALUES_EQUAL(NDataStreams::V1::ShardFromDecimal(bound, topic.GetTotalGroupCount()), id + 1);
         }
 
         bool delivered = false;

@@ -7,6 +7,7 @@
 
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
+#include <ydb/core/change_exchange/util.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
@@ -607,7 +608,7 @@ class TCdcChangeSenderMain
         }
 
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
-        if (TopicVersion && *TopicVersion == topicVersion) {
+        if (TopicVersion && TopicVersion == topicVersion) {
             // PQ may have retired a partition before SchemeCache received the new layout.
             // Recreate the writer now and space out lookups if it fails again.
             EarliestLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
@@ -615,45 +616,43 @@ class TCdcChangeSenderMain
             return Become(&TThis::StateMain);
         }
 
+        TopicVersion = topicVersion;
+
         const auto& pqDesc = entry.PQGroupInfo->Description;
         const auto& pqConfig = pqDesc.GetPQTabletConfig();
-        const auto& schema = entry.PQGroupInfo->Schema;
-        const bool topicAutoPartitioning = IsTopicAutoPartitioningEnabled(pqConfig.GetPartitionStrategy().GetPartitionStrategyType());
-        const bool keyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, schema);
-        const bool useTableKey = keyRangePartitioning || (!topicAutoPartitioning && Stream.Format == NKikimrSchemeOp::ECdcStreamFormatProto);
-        if (useTableKey && !schema) {
-            return LogWarnAndRetry("Empty key schema for CDC partition routing");
-        }
 
-        TVector<ui64> partitionIds;
         PartitionToShard.clear();
         for (const auto& partition : pqDesc.GetPartitions()) {
             if (NKikimrPQ::ETopicPartitionStatus::Active == partition.GetStatus()) {
                 PartitionToShard.emplace(partition.GetPartitionId(), partition.GetTabletId());
-                if (!keyRangePartitioning) {
-                    partitionIds.push_back(partition.GetPartitionId());
-                }
             }
         }
 
-        if (useTableKey) {
-            KeyDesc = NKikimr::TKeyDesc::CreateMiniKeyDesc(schema);
-            Y_ENSURE(entry.PQGroupInfo->Partitioning);
-            KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
-            SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc));
-            if (keyRangePartitioning) {
-                partitionIds = MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, schema);
-            }
+        const bool topicAutoPartitioning = IsTopicAutoPartitioningEnabled(pqConfig.GetPartitionStrategy().GetPartitionStrategyType());
+        if (!topicAutoPartitioning && !entry.PQGroupInfo->Schema) {
+            return LogWarnAndRetry("Empty schema and disabled auto-partitioning");
+        }
+
+        KeyDesc = NKikimr::TKeyDesc::CreateMiniKeyDesc(entry.PQGroupInfo->Schema);
+        Y_ENSURE(entry.PQGroupInfo->Partitioning);
+        KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
+
+        const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
+        if (shouldUseKeyRangePartitioning) {
+            SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
             SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser));
+        } else if (NKikimrSchemeOp::ECdcStreamFormatProto == Stream.Format) {
+            SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else {
-            SetPartitionResolver(new TMd5PartitionResolver(partitionIds.size()));
+            SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        TopicVersion = topicVersion;
         EarliestLayoutRefresh = TMonotonic::Zero();
-        CreateSenders(partitionIds);
+        CreateSenders(shouldUseKeyRangePartitioning
+            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
         Become(&TThis::StateMain);
     }
 
@@ -677,7 +676,7 @@ class TCdcChangeSenderMain
     }
 
     bool IsResolved() const override {
-        return TopicVersion.Defined();
+        return KeyDesc && KeyDesc->Partitioning;
     }
 
     IActor* CreateSender(ui64 partitionId) const override {
@@ -754,6 +753,7 @@ public:
         , StreamPathId(streamPathId)
         , DataShard(dataShard)
         , ShardKeyRange(shardKeyRange)
+        , TopicVersion(0)
     {
     }
 
@@ -798,7 +798,7 @@ private:
 
     TUserTable::TCdcStream Stream;
     TPathId TopicPathId;
-    TMaybe<ui64> TopicVersion;
+    ui64 TopicVersion;
     TMonotonic EarliestLayoutRefresh;
     THolder<NKikimr::TKeyDesc> KeyDesc;
     THashMap<ui32, ui64> PartitionToShard;

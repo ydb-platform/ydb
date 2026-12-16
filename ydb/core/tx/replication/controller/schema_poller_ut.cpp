@@ -478,6 +478,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         f.State->Paths["/Root"] = EType::Directory;
         f.State->Versions["/Root"] = 43;
         auto request = f.Request();
+        request.SourceDatabaseIdentity = "1:1"; // stored by an earlier walk
         request.KnownVersion = 42;
         request.WalkDue = false;
         request.VersionWalkAllowed = false;

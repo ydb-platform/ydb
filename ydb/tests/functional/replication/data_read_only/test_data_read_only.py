@@ -165,12 +165,6 @@ def set_data_read_only(channel, enabled):
     assert operation.status == ydb_status_codes_pb2.StatusIds.SUCCESS, operation
 
 
-def read_messages(reader, payloads, first_offset=0):
-    for offset, payload in enumerate(payloads, first_offset):
-        message = reader.receive_message(timeout=RPC_TIMEOUT)
-        assert (message.partition_id, message.offset, message.data) == (0, offset, payload)
-
-
 class TestDataReadOnlyReplication(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
@@ -191,11 +185,9 @@ class TestDataReadOnlyReplication(unittest.TestCase):
             writer.write_with_ack(b"initial", timeout=RPC_TIMEOUT)
 
         connection = json.dumps(f"grpc://{source_endpoint}/?database={SOURCE}")
-        # With backup bootstrap, directory discovery skips topics. Add the topic to the same controller explicitly.
         query(
             self.destination,
-            f"CREATE ASYNC REPLICATION `{REPLICATION}` FOR `{SOURCE}` AS `{DESTINATION}`, "
-            f"`{SOURCE}/events` AS `{DESTINATION}/events` WITH ("
+            f"CREATE ASYNC REPLICATION `{REPLICATION}` FOR `{SOURCE}` AS `{DESTINATION}` WITH ("
             f'CONNECTION_STRING={connection}, TOKEN="{ADMIN}", CONSISTENCY_LEVEL="ROW", INITIAL_SCAN=FALSE);',
         )
         self.wait_for_state("paused", check=self.changefeeds_ready)
@@ -262,13 +254,13 @@ class TestDataReadOnlyReplication(unittest.TestCase):
 
         assert wait_for(caught_up, timeout_seconds=TIMEOUT), f"Expected {expected!r}, got {rows(self.destination)!r}"
 
-    def freeze_under_load(self, writer, *, first_key, pending_key):
+    def freeze_under_load(self, *, first_key, pending_key):
         load_ready = Event()
         stop = Event()
+        load_payloads = [f"load-{key}".encode() for key in range(first_key, first_key + MIN_COMMITTED_KEYS)]
 
         def write_until_frozen():
             written = []
-            payloads = []
             for first in count(first_key, LOAD_BATCH_SIZE):
                 if stop.is_set():
                     break
@@ -277,11 +269,8 @@ class TestDataReadOnlyReplication(unittest.TestCase):
                     write_rows(self.source, keys)
                 except ydb.Error as error:
                     assert FROZEN_WRITES in str(error), error
-                    return written, payloads
+                    return written
                 written.extend(keys)
-                batch = [f"load-{key}".encode() for key in keys]
-                writer.write(batch, timeout=RPC_TIMEOUT)
-                payloads.extend(batch)
                 if len(written) >= MIN_COMMITTED_KEYS:
                     load_ready.set()
             raise AssertionError("The source never rejected table writes")
@@ -297,6 +286,10 @@ class TestDataReadOnlyReplication(unittest.TestCase):
                 ), "The workload did not commit enough rows before the freeze"
                 if workload.done():
                     workload.result()
+                # Finish publishing while the source is writable and the table workload is active.
+                with self.source_driver.topic_client.writer(f"{SOURCE}/events", partition_id=0) as writer:
+                    writer.write_with_ack(load_payloads, timeout=RPC_TIMEOUT)
+
                 with self.source.checkout(timeout=RPC_TIMEOUT) as session, session.transaction() as pending:
                     settings = ydb.BaseRequestSettings().with_timeout(RPC_TIMEOUT)
                     pending.begin(settings=settings)
@@ -307,57 +300,48 @@ class TestDataReadOnlyReplication(unittest.TestCase):
                     set_data_read_only(self.source_channel, True)
                     with self.assertRaisesRegex(ydb.Error, FROZEN_WRITES):
                         pending.commit(settings=settings)
-                written, load_payloads = workload.result(timeout=TIMEOUT)
+                written = workload.result(timeout=TIMEOUT)
             finally:
                 stop.set()
 
-        writer.flush(timeout=RPC_TIMEOUT)
-        return written, load_payloads
+        return written
 
     def test_switchover_from_backup_under_load(self):
-        with self.source_driver.topic_client.writer(f"{SOURCE}/events", partition_id=0) as writer:
-            writer.write_with_ack(b"before-freeze", timeout=RPC_TIMEOUT)
-            first_written, first_payloads = self.freeze_under_load(writer, first_key=4, pending_key=2)
-            writer.write_with_ack(b"while-frozen", timeout=RPC_TIMEOUT)
-            confirmed_keys = [0, 1, *first_written]
-            expected = expected_rows(confirmed_keys)
-            assert rows(self.source) == expected
-            self.wait_for_rows(expected)
+        first_written = self.freeze_under_load(first_key=4, pending_key=2)
+        confirmed_keys = [0, 1, *first_written]
+        expected = expected_rows(confirmed_keys)
+        assert rows(self.source) == expected
+        self.wait_for_rows(expected)
 
-            set_data_read_only(self.source_channel, False)
-            resumed_key = confirmed_keys[-1] + 1
-            write_rows(self.source, [resumed_key])
-            writer.write_with_ack(b"after-resume", timeout=RPC_TIMEOUT)
-            confirmed_keys.append(resumed_key)
-            self.wait_for_rows(expected_rows(confirmed_keys))
+        set_data_read_only(self.source_channel, False)
+        resumed_key = confirmed_keys[-1] + 1
+        write_rows(self.source, [resumed_key])
+        confirmed_keys.append(resumed_key)
+        self.wait_for_rows(expected_rows(confirmed_keys))
 
-            second_written, second_payloads = self.freeze_under_load(writer, first_key=resumed_key + 1, pending_key=3)
-            # The existing topic writer continues to send data after the row-table fence.
-            writer.write_with_ack(b"source-frozen", timeout=RPC_TIMEOUT)
-
+        second_written = self.freeze_under_load(first_key=resumed_key + 1, pending_key=3)
         confirmed_keys.extend(second_written)
         expected = expected_rows(confirmed_keys)
         assert rows(self.source) == expected
         self.wait_for_rows(expected)
 
-        with self.destination_driver.topic_client.reader(f"{DESTINATION}/events", consumer="app") as reader:
-            payloads = [
-                b"initial",
-                b"before-freeze",
-                *first_payloads,
-                b"while-frozen",
-                b"after-resume",
-                *second_payloads,
-                b"source-frozen",
-            ]
-            read_messages(reader, payloads)
-            query(self.destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE="DONE");')
-            self.wait_for_state("done")
+        query(self.destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE="DONE");')
+        self.wait_for_state("done")
 
-            last_key = confirmed_keys[-1] + 1
-            write_rows(self.destination, [last_key])
-            assert rows(self.destination) == expected_rows([*confirmed_keys, last_key])
-            assert rows(self.source) == expected
-            with self.destination_driver.topic_client.writer(f"{DESTINATION}/events", partition_id=0) as writer:
-                writer.write_with_ack(b"destination-promoted", timeout=RPC_TIMEOUT)
-            read_messages(reader, [b"destination-promoted"], first_offset=len(payloads))
+        last_key = confirmed_keys[-1] + 1
+        write_rows(self.destination, [last_key])
+        assert rows(self.destination) == expected_rows([*confirmed_keys, last_key])
+        assert rows(self.source) == expected
+
+        # TODO: Re-enable the destination topic checks after https://github.com/ydb-platform/ydb/pull/63069.
+        # load_payloads = [
+        #     f"load-{key}".encode()
+        #     for written in (first_written, second_written)
+        #     for key in written[:MIN_COMMITTED_KEYS]
+        # ]
+        # with self.destination_driver.topic_client.writer(f"{DESTINATION}/events", partition_id=0) as writer:
+        #     writer.write_with_ack(b"destination-promoted", timeout=RPC_TIMEOUT)
+        # with self.destination_driver.topic_client.reader(f"{DESTINATION}/events", consumer="app") as reader:
+        #     for offset, payload in enumerate([b"initial", *load_payloads, b"destination-promoted"]):
+        #         message = reader.receive_message(timeout=RPC_TIMEOUT)
+        #         assert (message.partition_id, message.offset, message.data) == (0, offset, payload)

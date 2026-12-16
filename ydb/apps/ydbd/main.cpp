@@ -1,6 +1,5 @@
 #include "export/export.h"
 #include <ydb/core/driver_lib/columnshard/init/initializers.h>
-#include <ydb/core/driver_lib/conveyor/init/initializers.h>
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/http_proxy/init/initializers.h>
@@ -56,7 +55,6 @@ int main(int argc, char **argv) {
         NKikimr::CreateHttpProxyServiceInitializer,
         NKikimr::CreateLongTxServiceInitializer,
         NKikimr::CreateColumnShardServiceInitializer,
-        NKikimr::CreateConveyorServiceInitializer,
     };
 
     return ParameterizedMain(argc, argv, std::move(factories));

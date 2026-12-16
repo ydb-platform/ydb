@@ -5,7 +5,6 @@
 #include "kikimr_services_initializers.h"
 
 #include <ydb/core/driver_lib/columnshard/init/initializers.h>
-#include <ydb/core/driver_lib/conveyor/init/initializers.h>
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/http_proxy/init/initializers.h>
@@ -2359,7 +2358,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
             CreateHttpProxyServiceInitializer,
             CreateLongTxServiceInitializer,
             CreateColumnShardServiceInitializer,
-            CreateConveyorServiceInitializer,
         };
     }
 

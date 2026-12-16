@@ -15,6 +15,7 @@ PEERDIR(
     ydb/core/tx/columnshard/data_accessor/cache_policy
     ydb/core/tx/columnshard/flow_control_manager
     ydb/core/tx/columnshard/overload_manager
+    ydb/core/tx/conveyor_composite/usage
     ydb/core/tx/general_cache/usage
     ydb/library/actors/core
     yql/essentials/public/udf/service/exception_policy

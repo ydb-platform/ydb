@@ -3,7 +3,6 @@ RECURSE(
     cli_config_base
     cli_utils
     columnshard
-    conveyor
     federated_query
     http_proxy
     kqp

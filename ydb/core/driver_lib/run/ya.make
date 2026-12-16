@@ -59,7 +59,6 @@ PEERDIR(
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
     ydb/core/driver_lib/columnshard/init
-    ydb/core/driver_lib/conveyor/init
     ydb/core/driver_lib/federated_query
     ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/federated_query/init

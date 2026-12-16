@@ -7,6 +7,7 @@
 #include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 #include <ydb/core/tx/columnshard/flow_control_manager/flow_control_manager_service.h>
 #include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
+#include <ydb/core/tx/conveyor_composite/usage/service.h>
 #include <ydb/core/tx/general_cache/usage/service.h>
 
 #include <ydb/library/actors/core/actorsystem.h>
@@ -53,7 +54,7 @@ Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
     Y_UNIT_TEST(ServiceFlagsSelectServicesIndependently) {
         using TMetadataPolicy = NOlap::NGeneralCache::TPortionsMetadataCachePolicy;
         using TColumnDataPolicy = NOlap::NGeneralCache::TColumnDataCachePolicy;
-        for (ui32 flags = 0; flags < 32; ++flags) {
+        for (ui32 flags = 0; flags < 256; ++flags) {
             TFixture fixture;
             auto& mask = fixture.ServicesMask;
             mask.EnableBlobCache = flags & 1;
@@ -61,6 +62,9 @@ Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
             mask.EnableGeneralCacheColumnData = flags & 4;
             mask.EnableOverloadManager = flags & 8;
             mask.EnableCsFlowControlManager = flags & 16;
+            mask.EnableCompConveyor = flags & 32;
+            mask.EnableInsertConveyor = flags & 64;
+            mask.EnableScanConveyor = flags & 128;
             THashSet<NActors::TActorId> expectedIds;
             if (mask.EnableBlobCache) {
                 expectedIds.insert(NBlobCache::MakeBlobCacheServiceId());
@@ -78,18 +82,40 @@ Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
                 expectedIds.insert(NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::MakeServiceId(TFixture::NodeId));
             }
 
+            if (mask.EnableCompConveyor || mask.EnableInsertConveyor || mask.EnableScanConveyor) {
+                expectedIds.insert(NConveyorComposite::TServiceOperator::MakeServiceId(TFixture::NodeId, false));
+                expectedIds.insert(NConveyorComposite::TServiceOperator::MakeServiceId(TFixture::NodeId, true));
+            }
+
             NActors::TActorSystemSetup setup;
             fixture.CreateInitializer()->InitializeServices(&setup, &fixture.AppData);
             UNIT_ASSERT_VALUES_EQUAL(setup.LocalServices.size(), expectedIds.size());
             for (const auto& [id, command] : setup.LocalServices) {
                 UNIT_ASSERT(command.Actor);
                 UNIT_ASSERT_VALUES_EQUAL(expectedIds.erase(id), 1);
-                UNIT_ASSERT_VALUES_EQUAL(command.PoolId, fixture.AppData.UserPoolId);
+                UNIT_ASSERT_VALUES_EQUAL(command.PoolId, id == NConveyorComposite::TServiceOperator::MakeServiceId(TFixture::NodeId, true)
+                                                             ? fixture.AppData.BatchPoolId
+                                                             : fixture.AppData.UserPoolId);
                 UNIT_ASSERT_VALUES_EQUAL(command.MailboxType,
                     id == NBlobCache::MakeBlobCacheServiceId() ? NActors::TMailboxType::ReadAsFilled : NActors::TMailboxType::HTSwap);
             }
             UNIT_ASSERT(expectedIds.empty());
         }
+    }
+
+    Y_UNIT_TEST(DisabledCompositeConfigDoesNotDisableFlowControl) {
+        TFixture fixture;
+        fixture.ServicesMask.EnableCompConveyor = true;
+        fixture.ServicesMask.EnableCsFlowControlManager = true;
+        fixture.Config.MutableCompositeConveyorConfig()->SetEnabled(false);
+        NActors::TActorSystemSetup setup;
+        fixture.CreateInitializer()->InitializeServices(&setup, &fixture.AppData);
+        UNIT_ASSERT_VALUES_EQUAL(setup.LocalServices.size(), 1);
+        const auto& [id, command] = setup.LocalServices.front();
+        UNIT_ASSERT_VALUES_EQUAL(id, NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::MakeServiceId(TFixture::NodeId));
+        UNIT_ASSERT(command.Actor);
+        UNIT_ASSERT_VALUES_EQUAL(command.PoolId, fixture.AppData.UserPoolId);
+        UNIT_ASSERT_VALUES_EQUAL(command.MailboxType, NActors::TMailboxType::HTSwap);
     }
 }   // Y_UNIT_TEST_SUITE(TColumnShardInitializerTest)
 

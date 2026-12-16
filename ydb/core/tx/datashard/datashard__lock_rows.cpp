@@ -4,6 +4,8 @@
 
 #include <ydb/library/actors/async/continuation.h>
 
+#include <util/generic/size_literals.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr::NDataShard {
@@ -677,18 +679,28 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                         return ETxLockRows::CommitAsync;
                     }
 
-                    // Precharge the remaining keys together before the executor restarts this transaction.
+                    // Match the default KQP read quotas. A cold index may report zero
+                    // precharged bytes, so bound the number of probes independently.
+                    constexpr size_t MaxPrechargeKeys = 32767;
+                    constexpr ui64 MaxPrechargeBytes = 5_MB;
+                    const size_t prechargeEnd = Min<size_t>(matrix.GetRowCount(), processedKeys + MaxPrechargeKeys);
+                    ui64 bytesLeft = MaxPrechargeBytes;
                     TVector<TRawTypeValue> minKey;
-                    for (size_t i = processedKeys; i < matrix.GetRowCount(); ++i) {
+                    for (size_t i = processedKeys; i < prechargeEnd; ++i) {
                         fillTypedKey(GetUniqueIndexKey(matrix.GetRow(i), uniqueColumnCount));
-                        if (typedKey.size() == columnIds.size()) {
-                            txc.DB.Precharge(localTid, typedKey, typedKey, {}, 0, Max<ui64>(), Max<ui64>());
-                        } else {
+                        NTable::TRawVals from = typedKey;
+                        if (typedKey.size() < columnIds.size()) {
                             // A unique prefix covers all PK suffixes, from NULL to +inf.
                             minKey = typedKey;
                             minKey.resize(columnIds.size());
-                            txc.DB.Precharge(localTid, minKey, typedKey, {}, 0, Max<ui64>(), Max<ui64>());
+                            from = minKey;
                         }
+                        const auto result = txc.DB.Precharge(localTid, from, typedKey, {}, 0, Max<ui64>(), bytesLeft);
+                        // Precharge works in whole pages and may exceed the remaining budget.
+                        if (result.BytesPrecharged >= bytesLeft) {
+                            break;
+                        }
+                        bytesLeft -= result.BytesPrecharged;
                     }
                     return ETxLockRows::Restart;
                 }

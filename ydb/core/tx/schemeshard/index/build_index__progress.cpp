@@ -3736,6 +3736,18 @@ public:
             Y_ENSURE(false, "Unreachable");
 
         case TIndexBuildInfo::EState::Locking:
+            if (buildInfo.IsBuildGeneratedColumn() && !buildInfo.CreateSender && buildInfo.LockTxId != InvalidTxId &&
+                Self->Tables.contains(buildInfo.TablePathId))
+            {
+                const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
+                if (owner && *owner == buildInfo.LockTxId && buildInfo.LockTxStatus != NKikimrScheme::StatusAccepted) {
+                    // The durable long lock proves acceptance, even after the operation completed.
+                    // Restored builds have no creation sender; live builds still reply through TTxReply.
+                    buildInfo.LockTxStatus = NKikimrScheme::StatusAccepted;
+                    NIceDb::TNiceDb db(txc.DB);
+                    Self->PersistBuildIndexLockTx(db, buildInfo);
+                }
+            }
             if (buildInfo.LockTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
             } else if (buildInfo.LockTxStatus == NKikimrScheme::StatusSuccess) {
@@ -5499,7 +5511,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         auto replyOnCreation = [&] {
-            auto statusCode = TranslateStatusCode(record.GetStatus());
+            auto statusCode = TranslateStatusCode(buildInfo.LockTxStatus);
 
             if (statusCode != Ydb::StatusIds::SUCCESS) {
                 Self->PersistBuildIndexAddIssue(db, buildInfo, TStringBuilder()
@@ -5694,6 +5706,15 @@ public:
             Y_ENSURE(txId == buildInfo.LockTxId);
 
             buildInfo.LockTxStatus = record.GetStatus();
+            if (buildInfo.IsBuildGeneratedColumn() && buildInfo.LockTxId != InvalidTxId &&
+                Self->Tables.contains(buildInfo.TablePathId))
+            {
+                const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
+                if (owner && *owner == buildInfo.LockTxId) {
+                    // A retry refused at admission cannot revoke this original accepted lock.
+                    buildInfo.LockTxStatus = NKikimrScheme::StatusAccepted;
+                }
+            }
             Self->PersistBuildIndexLockTx(db, buildInfo);
 
             if (!replyOnCreation()) {

@@ -344,6 +344,156 @@ ui64 WaitForGeneratedRowsCheckpoint(TTestActorRuntime& runtime) {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
+    Y_UNIT_TEST_TWIN(GeneratedLockAcceptanceSurvivesRestart, Active) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto source = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto shard = source.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        SeedGeneratedInt32Rows(runtime, shard);
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        NKikimrScheme::TEvModifySchemeTransaction original;
+        auto observe = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& event) {
+            if (event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock) {
+                if (original.GetTxId()) {
+                    UNIT_ASSERT_VALUES_EQUAL(original.GetTxId(), event->Get()->Record.GetTxId());
+                }
+                original.CopyFrom(event->Get()->Record);
+            }
+        });
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& event) {
+            return Active && original.GetTxId() && event->Get()->Record.GetTransaction().GetTxId() == original.GetTxId();
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& event) {
+            return original.GetTxId() && event->Get()->Record.GetTxId() == original.GetTxId();
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> alters(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
+        });
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId).release());
+        runtime.WaitFor("original lock accepted", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        const auto lockId = original.GetTxId();
+        UNIT_ASSERT_VALUES_UNEQUAL(lockId, 0u);
+        if (Active) {
+            runtime.WaitFor("original lock before plan", [&] { return !plans.empty(); }, TDuration::Seconds(30));
+            plans.clear();
+        } else {
+            env.TestWaitNotification(runtime, lockId);
+        }
+        replies.clear(); // Drop only the genuine Accepted, after the operation is durable.
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> completion(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == lockId && event->Sender == event->Recipient;
+        });
+        SetSchemeshardReadOnlyMode(runtime, true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.WaitFor("original lock recovery", [&] { return !completion.empty() || !replies.empty(); }, TDuration::Seconds(30));
+        auto getBuild = [&] {
+            const auto reader = runtime.AllocateEdgeActor();
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, reader, GetBuildIndexRequest("/MyRoot", buildId));
+            return runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(reader)->Get()->Record;
+        };
+        if (completion.empty()) {
+            UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusReadOnly);
+            replies.Unblock();
+            runtime.WaitFor("accepted lock recovered or build lost", [&] {
+                return !completion.empty() || getBuild().GetStatus() != Ydb::StatusIds::SUCCESS;
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(getBuild().GetStatus(), Ydb::StatusIds::SUCCESS, "Accepted lock lost its durable build");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(completion.front()->Get()->Record.GetTxId(), lockId);
+        const auto actor = completion.front()->Sender;
+        completion.clear();
+        auto replay = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(lockId, TTestTxConfig::SchemeShard);
+        replay->Record.CopyFrom(original);
+        runtime.Send(new IEventHandle(actor, actor, replay.Release()));
+        runtime.WaitFor("real read-only lock refusal", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusReadOnly);
+        replies.Stop().Unblock();
+        runtime.WaitFor("original lock still awaited", [&] { return !completion.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(getBuild().GetStatus(), Ydb::StatusIds::SUCCESS);
+        SetSchemeshardReadOnlyMode(runtime, false);
+        completion.clear();
+        if (Active) {
+            plans.clear();
+        }
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.WaitFor("original lock resumed completion", [&] { return !completion.empty(); }, TDuration::Seconds(30));
+        if (Active) {
+            runtime.WaitFor("original lock resumed plan", [&] { return !plans.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.GetTransaction().GetTxId(), lockId);
+            plans.Stop().Unblock();
+            env.TestWaitNotification(runtime, lockId);
+        }
+        completion.Stop().Unblock();
+        runtime.WaitFor("generated ALTER after original lock", [&] { return !alters.empty(); }, TDuration::Seconds(30));
+        alters.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        CheckGeneratedInt32Values(runtime, shard, 42);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
+    }
+    Y_UNIT_TEST_TWIN(GeneratedUnacceptedLockIsNotRecovered, ForeignOwner) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> locks(runtime, [](const auto& event) {
+            return event->Sender == event->Recipient &&
+                event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId).release());
+        runtime.WaitFor("unaccepted generated lock", [&] { return !locks.empty(); }, TDuration::Seconds(30));
+        const auto lockId = locks.front()->Get()->Record.GetTxId();
+        const auto foreignId = ++txId;
+        if (ForeignOwner) {
+            TestLock(runtime, foreignId, "/MyRoot", "Table");
+            env.TestWaitNotification(runtime, foreignId);
+            UNIT_ASSERT_VALUES_UNEQUAL(foreignId, lockId);
+            locks.Stop().Unblock();
+            const auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        } else {
+            SetSchemeshardReadOnlyMode(runtime, true);
+            locks.clear();
+            locks.Stop();
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> refusal(runtime, [&](const auto& event) {
+                return event->Get()->Record.GetTxId() == lockId;
+            });
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+            runtime.WaitFor("unaccepted lock read-only refusal", [&] { return !refusal.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(refusal.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusReadOnly);
+            refusal.Stop().Unblock();
+        }
+        runtime.WaitFor("unaccepted build forgotten", [&] {
+            const auto reader = runtime.AllocateEdgeActor();
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, reader, GetBuildIndexRequest("/MyRoot", buildId));
+            const auto missing = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(reader);
+            return missing->Get()->Record.GetStatus() != Ydb::StatusIds::SUCCESS;
+        }, TDuration::Seconds(30));
+        SetSchemeshardReadOnlyMode(runtime, false);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        if (ForeignOwner) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "blocked" Type: "Uint32" })",
+                {{NKikimrScheme::StatusMultipleModifications, TStringBuilder() << "has been locked by tx: " << foreignId}});
+            TestUnlock(runtime, ++txId, foreignId, "/MyRoot", "Table");
+            env.TestWaitNotification(runtime, txId);
+        }
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
+    }
     Y_UNIT_TEST_TWIN(GeneratedAlterAcceptanceSurvivesRestart, Active) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));

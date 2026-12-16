@@ -463,6 +463,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 Waiting.emplace(id, std::move(*req));
                 return;
             }
+            if (const auto& topic = Result->Objects[req->ObjectIdx]; Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+                KeepUndescribed(*req);
+                return MaybeDone();
+            }
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
@@ -789,10 +793,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 Waiting.emplace(id, std::move(retry));
                 return;
             }
-            // Left out of this round; the round is not a full walk, so the next poll walks again.
-            VanishedObjects.insert(failed.ObjectIdx);
-            SeenObjects.erase(failed.SrcPath);
-            return;
+            return KeepUndescribed(failed);
         }
         if (KnownKinds.contains(topic.SrcPath)) {
             // Both listings agree on a replacement of a known object: the known one is gone.
@@ -801,6 +802,12 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
         Result->NotReplicated.push_back(failed.SrcPath);
+    }
+
+    // Still listed by the verified source, so not gone; its partitions stay undecided and the next poll walks again.
+    void KeepUndescribed(const TRequest& req) {
+        Result->Objects[req.ObjectIdx].Targets.clear();
+        Undescribed = true;
     }
 
     void Vanished(const TRequest& req) {
@@ -945,7 +952,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // After the source walk: a stream Ready by now was Ready before its describe.
             return DescribeLegacyDestinations();
         }
-        if (VanishedObjects) {
+        if (VanishedObjects || Undescribed) {
             // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
             Result->Version.reset();
             Result->VersionCoversScope = false;
@@ -1108,6 +1115,7 @@ private:
     THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed topic describes by directory, not yet listed again
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
+    bool Undescribed = false; // a followed topic kept without its description
     bool Rechecked = false;
     bool RootNotDirectory = false;
     static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1

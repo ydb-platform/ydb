@@ -461,8 +461,9 @@ function refresh() {
             if (requestedUrl !== summaryUrl()) { pending = true; return; }
             var doc = new DOMParser().parseFromString(html, 'text/html');
             var fresh = doc.getElementById('pb-mon-content');
+            var freshSettings = doc.getElementById('pb-mon-settings');
             var cur = document.getElementById('pb-mon-content');
-            if (!fresh || !cur) return;
+            if (!fresh || !freshSettings || !cur) return;
             // Keep existing buffer containers and their expanded lists attached to the live DOM.
             var existing = new Map();
             cur.querySelectorAll('.pb-mon-buffer').forEach(function(buffer) { existing.set(buffer.dataset.pb, buffer); });
@@ -476,8 +477,9 @@ function refresh() {
                     cur.appendChild(buffer);
                 }
             });
+            // A timed-out buffer remains listed in the response settings, even without a fresh summary.
             var selectedPBs = new Set();
-            document.querySelectorAll('.pb-mon-pb').forEach(function(c) { if (c.checked) selectedPBs.add(c.value); });
+            freshSettings.querySelectorAll('.pb-mon-pb:checked').forEach(function(c) { selectedPBs.add(c.value); });
             existing.forEach(function(buffer, pb) {
                 if (!selectedPBs.has(pb)) {
                     var panel = buffer.querySelector('.pb-mon-tablets');

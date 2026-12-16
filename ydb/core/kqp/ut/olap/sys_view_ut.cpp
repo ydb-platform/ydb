@@ -156,6 +156,7 @@ Y_UNIT_TEST_SUITE(KqpOlapSysView) {
         }
         UNIT_ASSERT(hasIndex);
         UNIT_ASSERT(hasExtraColumn);
+        UNIT_ASSERT(hasWrittenUid);
     }
 
 

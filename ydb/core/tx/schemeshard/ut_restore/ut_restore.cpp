@@ -6655,7 +6655,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         Run(runtime, env, ConvertTestData(data), request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, userSID);
     }
 
-    Y_UNIT_TEST_QUAD(CheckItemProgress, EnableDataShardDirectPartImport, DisableChecksumOnReboot) {
+    Y_UNIT_TEST_FLAGS(CheckItemProgress, EnableDataShardDirectPartImport, DisableChecksumOnReboot) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(EnableDataShardDirectPartImport);

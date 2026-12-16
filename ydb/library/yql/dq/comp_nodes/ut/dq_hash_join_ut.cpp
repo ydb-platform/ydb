@@ -40,12 +40,13 @@ struct TJoinTestData {
     }
 
     auto MakeHardLimitIncreaseMemCallback(ui64 hardLimit) {
-        return [hardLimit, &alloc = Setup->Alloc](ui64 limit, ui64 required) {
+        return [hardLimit, this](ui64 limit, ui64 required) {
             auto newLimit = std::min(std::max(limit, required), hardLimit);
             Cout << std::format("hard limit: {}, limit: {}, required: {}, alloc limit {} -> {}, TotalAllocated_: {}",
-                                hardLimit, limit, required, alloc.GetLimit(), newLimit, alloc.GetAllocated())
+                                hardLimit, limit, required, Setup->Alloc.GetLimit(), newLimit,
+                                Setup->Alloc.GetAllocated())
                  << Endl;
-            alloc.SetLimit(newLimit);
+            Setup->Alloc.SetLimit(std::min(std::max(limit, required), hardLimit));
         };
     }
 

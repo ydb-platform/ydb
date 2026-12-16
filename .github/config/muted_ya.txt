@@ -92,6 +92,8 @@ ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedI
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageFromNonZeroOffsetReportsDataLoss
 ydb/core/tx/schemeshard/ut_subdomain TSchemeShardSubDomainTest.Redefine
 ydb/library/actors/http/ut Http2Integration.Http2UpgradeFrom101
+ydb/library/actors/interconnect/rdma/ut TRdmaLow/TCqMode.ReadInOneProcessWithQpInterruption/EVENT
+ydb/library/actors/interconnect/rdma/ut gtest.sole chunk
 ydb/library/actors/interconnect/ut DynamicProxy.RaceCheck10
 ydb/library/actors/interconnect/ut InterconnectSessionV2Compression.TlsSessionWithBlockedWriteMigratesAndTimesOut
 ydb/library/query_actor/ut QueryActorTest.StreamQuery

@@ -305,7 +305,8 @@ class TController::TTxIndexBuild: public TTxBase {
                 Self->SaveIndexBuild(db, key, build);
             }
 
-            if (IsCancelledIndexBuild(build)) {
+            if (IsCancelledIndexBuild(build) || build.GetPhase() == TBuild::READY) {
+                // Nothing left to do: skip before scanning all worker progress below.
                 continue;
             }
 

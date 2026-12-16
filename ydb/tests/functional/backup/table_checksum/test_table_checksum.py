@@ -162,6 +162,13 @@ def test_table_checksum_export_import(storage, ydb_cluster, ydb_endpoint, ydb_ro
         assert rows(restored) == expected_rows
         assert table_checksum(pool, restored) == checksum
 
+        backup.write("data_00.csv.sha256", f"{'0' * 64} data_00.csv".encode())
+        backup.restore(f"{ydb_root}/checksum_bad_file", expected=CANCELLED, issue=": checksum mismatch")
+
+        skipped = f"{ydb_root}/checksum_bad_file_skipped"
+        backup.restore(skipped, skip=True)
+        assert rows(skipped) == expected_rows
+
         originals = {f"data_{shard:02d}.csv": backup.read(f"data_{shard:02d}.csv") for shard in range(3)}
         for change in ("value", "missing", "extra"):
             for name, original in originals.items():
@@ -192,13 +199,6 @@ def test_table_checksum_export_import(storage, ydb_cluster, ydb_endpoint, ydb_ro
             skipped = f"{ydb_root}/checksum_skipped_{change}"
             backup.restore(skipped, skip=True)
             assert rows(skipped) == changed_rows
-
-        backup.write("data_00.csv.sha256", f"{'0' * 64} data_00.csv".encode())
-        backup.restore(f"{ydb_root}/checksum_bad_file", expected=CANCELLED, issue=": checksum mismatch")
-
-        skipped = f"{ydb_root}/checksum_bad_file_skipped"
-        backup.restore(skipped, skip=True)
-        assert rows(skipped) == changed_rows
 
 
 def execute(pool, sql):

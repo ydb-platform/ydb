@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 import copy
 import os
 import random
@@ -246,6 +247,7 @@ class YdbQueue(object):
         self.copies_dir = os.path.join(self.working_dir, 'copies')
         self.table_name = table_name if table_name is not None else self.table_name_with_timestamp()
         self.queries = {}
+        self.write_scheme_error = False
         self.pool = pool
         self.driver = driver
         self.stats = stats
@@ -281,7 +283,7 @@ class YdbQueue(object):
         deadline = time.time() + 60
         while True:
             try:
-                self.driver.scheme_client.make_directory(path)
+                self.driver.scheme_client.make_directory(path, settings=self.ops)
                 return
             except ydb.issues.Overloaded:
                 if time.time() > deadline:
@@ -310,8 +312,9 @@ class YdbQueue(object):
             self.update_stats(event_kind)
             return result_list
         except ydb.Error as e:
-            # print(f'{event_kind}: produced an error {e}')
             self.stats.save_event(event_kind, e.status)
+            if event_kind == EventKind.WRITE and isinstance(e, ydb.SchemeError):
+                self.write_scheme_error = True
             return None
         except Exception as e:
             # print(f'{event_kind}: produced an unxpected error {e}')
@@ -337,16 +340,17 @@ class YdbQueue(object):
         self.drop_queue.extend(candidates)
 
     def list_copies_dir(self):
-        response = self.driver.scheme_client.list_directory(self.copies_dir)
+        response = self.driver.scheme_client.list_directory(self.copies_dir, settings=self.ops)
         self.process_dir_content(
             self.copies_dir, response, switch=False
         )
 
     def list_working_dir(self):
-        response = self.driver.scheme_client.list_directory(self.working_dir)
+        response = self.driver.scheme_client.list_directory(self.working_dir, settings=self.ops)
         self.process_dir_content(
             self.working_dir, response, switch=True,
         )
+        self.write_scheme_error = False
 
     def generate_alter_column_id(self):
         val = random.randint(1, 100000)
@@ -493,7 +497,7 @@ class YdbQueue(object):
         query = "ALTER TABLE `{}` COMPACT WITH (CASCADE = true)".format(self.table_name)
         self.send_query(query, parameters=None, event_kind=EventKind.COMPACT)
 
-    def drop_table(self):
+    def pending_table_drops(self):
         duplicates = set()
         while len(self.drop_queue) > 0:
             candidate = self.drop_queue.popleft()
@@ -501,7 +505,7 @@ class YdbQueue(object):
                 continue
 
             duplicates.add(candidate)
-            self.send_query("DROP TABLE `{}`".format(candidate), None, EventKind.DROP_TABLE)
+            yield partial(self.send_query, "DROP TABLE `{}`".format(candidate), None, EventKind.DROP_TABLE)
 
     def batch_update(self):
         blob = next(self.blobs_iter)
@@ -538,11 +542,10 @@ class WorkloadWorker:
         return set([random.randint(0, self.round_size) for _ in range(size)])
 
     def loop(self):
-        started_at = time.time()
         round_id_it = itertools.count(start=1)
         queue_it = itertools.cycle(self.ydb_queues)
 
-        while not self.stop_event.is_set() and time.time() - started_at < self.duration:
+        while True:
 
             for ydb_queue in self.ydb_queues:
                 yield ydb_queue.list_working_dir
@@ -572,15 +575,15 @@ class WorkloadWorker:
             print("Round schedule %s" % schedule)
             for step_id in range(self.round_size):
 
-                if self.stop_event.is_set() or time.time() - started_at > self.duration:
-                    break
-
                 ydb_queue = next(queue_it)
 
                 if step_id % 100 == 0:
                     print("step_id %d" % step_id)
 
                 yield ydb_queue.write
+                if ydb_queue.write_scheme_error:
+                    # Another worker may have dropped the table. Start a new round to rescan the queues.
+                    break
                 yield ydb_queue.find_outdated
                 yield ydb_queue.remove_outdated
 
@@ -590,11 +593,15 @@ class WorkloadWorker:
                         break
 
                     schedule.popleft()
-                    yield getattr(ydb_queue, op)
+                    if op == EventKind.DROP_TABLE:
+                        yield from ydb_queue.pending_table_drops()
+                    else:
+                        yield getattr(ydb_queue, op)
 
     def start(self):
+        deadline = time.monotonic() + self.duration
         for operation in self.loop():
-            if self.stop_event.is_set():
+            if self.stop_event.is_set() or time.monotonic() >= deadline:
                 break
             operation()
 

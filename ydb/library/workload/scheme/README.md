@@ -80,7 +80,9 @@ Different partition counts per type, `initial_count` and ALTER batch sizes are c
 ## Objects and lifecycle
 
 `path` is relative to the database. Either object group can be omitted.
-`count` and `partitions` are required positive integers in YAML. Batch sizes default to 1.
+`count` and `partitions` are required positive integers in YAML.
+`alter_batch_size` ranges from 1 to 4096 for both tables and topics and defaults to 1.
+This limit bounds client memory per ALTER. The server may allow fewer columns or consumers.
 `initial_count` ranges from 0 to `count` and defaults to `count`; zero initial counts prepare only the directory.
 The combined table and topic target count cannot exceed 1,000,000 to bound client-side scheduling memory.
 `count` includes existing objects; `run` discovers the actual set independently of `initial_count`.

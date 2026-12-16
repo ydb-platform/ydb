@@ -15,6 +15,8 @@
 namespace NYdbWorkload::NScheme {
 namespace {
 
+constexpr ui32 MAX_ALTER_BATCH_SIZE = 4096;
+
 void CheckKeys(const YAML::Node& node, std::initializer_list<TString> allowed, const TString& context) {
     Y_ENSURE(node.IsMap(), context << " must be a mapping");
     THashSet<TString> keys;
@@ -27,14 +29,15 @@ void CheckKeys(const YAML::Node& node, std::initializer_list<TString> allowed, c
     }
 }
 
-ui32 Integer(const YAML::Node& node, const TString& name, ui32 minimum = 1) {
+ui32 Integer(const YAML::Node& node, const TString& name, ui32 minimum = 1,
+        ui32 maximum = std::numeric_limits<ui32>::max()) {
     Y_ENSURE(node.IsScalar(), name << " must be an integer");
     const TString value(node.Scalar());
     Y_ENSURE(!value.empty() && std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; }),
         name << " must be an integer");
     ui32 result = 0;
-    Y_ENSURE(TryFromString(value, result) && result >= minimum,
-        name << " must be in [" << minimum << ", " << std::numeric_limits<ui32>::max() << "]");
+    Y_ENSURE(TryFromString(value, result) && result >= minimum && result <= maximum,
+        name << " must be in [" << minimum << ", " << maximum << "]");
     return result;
 }
 
@@ -47,7 +50,7 @@ TGroupConfig ParseGroup(const YAML::Node& node, const TString& name,
     Y_ENSURE(result.InitialCount <= result.Count, name << ".initial_count must not exceed count");
     result.Partitions = Integer(partitions ? YAML::Node(std::string(*partitions)) : node["partitions"], name + ".partitions");
     if (node["alter_batch_size"]) {
-        result.AlterBatchSize = Integer(node["alter_batch_size"], name + ".alter_batch_size");
+        result.AlterBatchSize = Integer(node["alter_batch_size"], name + ".alter_batch_size", 1, MAX_ALTER_BATCH_SIZE);
     }
     return result;
 }

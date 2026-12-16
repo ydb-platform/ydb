@@ -319,9 +319,17 @@ The following system view contains detailed information about current sessions a
 
 The `DurationUs`, `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns contain values only for a running query. While the session is waiting for a new query or the query is waiting in the Workload Manager queue, the values are `NULL`.
 
-The `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns are filled from query execution statistics snapshots. Collection of these statistics is controlled by the [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md) flag, which is enabled by default. If the flag is disabled, these three columns are `NULL` even for a running query. The flag does not affect `DurationUs`. To check the flag value on your cluster, follow [these instructions](../reference/configuration/feature_flags.md#check-availability).
+The `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns are filled from query execution statistics snapshots. Collection of these statistics is controlled by the [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md) flag. If the flag is disabled, these three columns are `NULL` even for a running query. The flag does not affect `DurationUs`.
 
-The values of these columns come from the latest published statistics snapshot. The first snapshot is published within about 30 seconds after the query starts executing. If part of the query runs on other cluster nodes, the first snapshot is usually published within a few seconds. Until the first snapshot, these columns are `NULL`. Subsequent snapshots are published every 30 seconds, so the values may lag behind the current state of the query.
+{% if feature_flags.enable_kqp_runtime_stats == false %}
+{% note warning "Experimental feature" %}
+
+This feature is under development and is disabled by default by the [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters. [Learn more](../reference/configuration/feature_flags.md#experimental).
+
+{% endnote %}
+{% endif %}
+
+The values of these columns come from the latest published statistics snapshot. Until the first snapshot, these columns are `NULL`. Subsequent snapshots are published every 30 seconds, so the values may lag behind the current state of the query.
 
 In the first snapshot, `ReadIngressBytesRate` is `NULL` because calculating a rate requires two measurements. In later snapshots, the value is also `NULL` if no fresh query execution statistics report has arrived since the previous publication. A value of `0` means that a fresh report was received, but the read bytes counter did not increase.
 

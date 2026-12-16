@@ -289,10 +289,16 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
 
     switch (GetStreamState()) {
     case EStreamState::Creating:
-        if (GetStreamName().empty() && !NameAssignmentInProcess) {
-            ctx.Send(ctx.SelfID, new TEvPrivate::TEvAssignStreamName(replication->GetId(), GetId()));
-            NameAssignmentInProcess = true;
-        } else if (!StreamCreator && !replication->GetYdbProxy() && IsSchemaSync(replication->GetConfig())
+        if (GetStreamName().empty()) {
+            if (!NameAssignmentInProcess) {
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvAssignStreamName(replication->GetId(), GetId()));
+                NameAssignmentInProcess = true;
+            }
+            // TTxAssignStreamName progresses again once the name is set.
+            return;
+        }
+
+        if (!StreamCreator && !replication->GetYdbProxy() && IsSchemaSync(replication->GetConfig())
             && replication->GetDesiredState() == TReplication::EState::Done
             && replication->GetState() != TReplication::EState::Removing)
         {

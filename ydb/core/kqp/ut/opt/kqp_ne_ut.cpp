@@ -4604,8 +4604,11 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(SequentialReadsPragma, Enabled) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(SequentialReadsPragma, Enabled, NewRbo) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

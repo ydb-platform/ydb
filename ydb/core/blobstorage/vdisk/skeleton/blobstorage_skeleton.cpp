@@ -1292,6 +1292,12 @@ namespace NKikimr {
         void Handle(TEvDelLogoBlobDataSyncLog::TPtr &ev, const TActorContext &ctx) {
             TInstant now = TAppData::TimeProvider->Now();
             auto msg = ev->Get();
+            auto result = std::make_unique<TEvDelLogoBlobDataSyncLogResult>(msg->Id, msg->OrderId, now, nullptr, nullptr);
+            // A generation change can reach the skeleton before a pending handoff deletion.
+            if (!GInfo->IsInNormalState()) {
+                SendVDiskResponse(ctx, ev->Sender, result.release(), ev->Cookie, VCtx, {});
+                return;
+            }
 
             TLsnSeg seg = Db->LsnMngr->AllocLsnForHullAndSyncLog();
             TString serializedLogRecord;
@@ -1302,8 +1308,6 @@ namespace NKikimr {
 
             std::unique_ptr<NSyncLog::TEvSyncLogPut> syncLogMsg(
                     new NSyncLog::TEvSyncLogPut(Db->GType, seg.Point(), msg->Id, msg->Ingress));
-            std::unique_ptr<TEvDelLogoBlobDataSyncLogResult> result(new TEvDelLogoBlobDataSyncLogResult(msg->Id, msg->OrderId, now,
-                    nullptr, nullptr));
 
             bool confirmSyncLogAlso = static_cast<bool>(syncLogMsg);
             THullDbInsert insert{.Id=msg->Id, .Ingress=msg->Ingress};

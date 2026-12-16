@@ -298,14 +298,8 @@ TReadSessionEvent::TDataReceivedEvent MakeDataEvent(
 }
 
 TReadSessionEvent::TDataReceivedEvent MakeReplicationDataEvent(
-    const TIntrusivePtr<TMockPartitionSession>& partition, ui64 consumerOffset,
-    const NKikimrPQ::TPQTabletConfig* config = nullptr)
+    const TIntrusivePtr<TMockPartitionSession>& partition, const NKikimrPQ::TReplicationDataPayload& payload)
 {
-    NKikimrPQ::TReplicationDataPayload payload;
-    (*payload.MutableOffsetsByConsumers())["consumer"] = consumerOffset;
-    if (config) {
-        *payload.MutableConfig() = *config;
-    }
     auto message = MakeCompressed(partition, 0, payload.SerializeAsString());
     message.GetMessageMeta()->Fields.emplace_back("_ydb_service_replication_message", "true");
     std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> messages;
@@ -637,10 +631,18 @@ struct TMirrorerEnv {
         Dispatch();
     }
 
-    void PushReplicationData(ui64 consumerOffset = 0, const NKikimrPQ::TPQTabletConfig* config = nullptr) {
-        Factory.Session(0).PushEvent(MakeReplicationDataEvent(
-            Factory.Session(0).Partition, consumerOffset, config));
+    void PushReplicationData(const NKikimrPQ::TReplicationDataPayload& payload) {
+        Factory.Session(0).PushEvent(MakeReplicationDataEvent(Factory.Session(0).Partition, payload));
         Dispatch();
+    }
+
+    void PushReplicationData(ui64 consumerOffset = 0, const NKikimrPQ::TPQTabletConfig* config = nullptr) {
+        NKikimrPQ::TReplicationDataPayload payload;
+        (*payload.MutableOffsetsByConsumers())["consumer"] = consumerOffset;
+        if (config) {
+            *payload.MutableConfig() = *config;
+        }
+        PushReplicationData(payload);
     }
 
     void SendPersistDone(ui64 endOffset) {
@@ -916,6 +918,7 @@ Y_UNIT_TEST(ReplicationConfigIsSentOncePerVersion) {
         env.StartSession(0, 10, 10);
 
         NKikimrPQ::TPQTabletConfig config;
+        config.AddConsumers()->SetName("consumer");
         config.SetVersion(version);
         env.PushReplicationData(5, &config);
         UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
@@ -956,6 +959,7 @@ Y_UNIT_TEST(EnablingSchemaReplicationSendsRetainedConfig) {
         env.StartSession(0, 10, 10);
 
         NKikimrPQ::TPQTabletConfig config;
+        config.AddConsumers()->SetName("consumer");
         config.SetVersion(version);
         env.PushReplicationData(5, &config);
         // Offsets keep flowing while schema replication is disabled.
@@ -986,6 +990,7 @@ Y_UNIT_TEST(ReenablingSchemaReplicationResendsOnlyUnappliedConfig) {
     env.StartSession(0, 10, 10);
 
     NKikimrPQ::TPQTabletConfig config;
+    config.AddConsumers()->SetName("consumer");
     config.SetVersion(10);
     env.PushReplicationData(5, &config);
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
@@ -1026,6 +1031,7 @@ Y_UNIT_TEST(ReadBalancerChangedResendsLatestConfig) {
     UNIT_ASSERT(env.CapturedReplicationData.empty());
 
     NKikimrPQ::TPQTabletConfig config;
+    config.AddConsumers()->SetName("consumer");
     config.SetVersion(10);
     env.PushReplicationData(5, &config);
     config.SetVersion(15);
@@ -1051,6 +1057,7 @@ Y_UNIT_TEST(ConfigChangeClearsOnlyAppliedReplicationConfig) {
         env.StartSession(0, 10, 10);
 
         NKikimrPQ::TPQTabletConfig config;
+        config.AddConsumers()->SetName("consumer");
         config.SetVersion(15);
         env.PushReplicationData(5, &config);
         UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
@@ -1079,6 +1086,7 @@ Y_UNIT_TEST(InitialConfigIsRetainedUntilVersionZeroIsApplied) {
     env.StartSession(0, 10, 10);
 
     NKikimrPQ::TPQTabletConfig config;
+    config.AddConsumers()->SetName("consumer");
     config.SetVersion(0);
     env.PushReplicationData(5, &config);
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
@@ -1101,6 +1109,53 @@ Y_UNIT_TEST(InitialConfigIsRetainedUntilVersionZeroIsApplied) {
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 4u);
     UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 5u);
+}
+
+Y_UNIT_TEST(DroppedConsumersDoNotReplayOffsetsAfterRecreation) {
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+
+    NKikimrPQ::TReplicationDataPayload payload;
+    (*payload.MutableOffsetsByConsumers())["reader"] = 3;
+    (*payload.MutableOffsetsByConsumers())["pending"] = 11;
+    (*payload.MutableOffsetsByConsumers())["retained"] = 5;
+    env.PushReplicationData(payload);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("reader"), 3u);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("pending"), 10u);
+
+    // The DROP snapshot may still carry an offset for the removed reader.
+    payload.MutableConfig()->SetVersion(10);
+    payload.MutableConfig()->AddConsumers()->SetName("retained");
+    payload.MutableOffsetsByConsumers()->erase("pending");
+    const auto applyConfig = [&] {
+        env.CapturedReplicationData.clear();
+        env.PushReplicationData(payload);
+        env.SendChangeConfig(mirrorFrom, payload.GetConfig().GetVersion());
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+        UNIT_ASSERT(env.CapturedReplicationData.front()->TabletConfig);
+        UNIT_ASSERT(env.CapturedReplicationData.front()->OffsetsByConsumers.empty());
+        const auto& replayed = env.CapturedReplicationData.back()->OffsetsByConsumers;
+        UNIT_ASSERT_VALUES_EQUAL(replayed.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(replayed.at("retained"), 5u);
+    };
+    applyConfig();
+
+    payload.MutableConfig()->SetVersion(11);
+    payload.MutableConfig()->AddConsumers()->SetName("reader");
+    payload.MutableConfig()->AddConsumers()->SetName("pending");
+    payload.MutableOffsetsByConsumers()->clear();
+    applyConfig();
+    env.SendPersistDone(11);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+
+    payload.ClearConfig();
+    (*payload.MutableOffsetsByConsumers())["reader"] = 1;
+    env.PushReplicationData(payload);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("reader"), 1u);
 }
 
 Y_UNIT_TEST(ReplicationDataSendsConsumerOffsetsWithoutAck) {
@@ -1173,13 +1228,7 @@ Y_UNIT_TEST(ReplicationDataClampsConsumerOffsetsToEndOffset) {
     NKikimrPQ::TReplicationDataPayload payload;
     (*payload.MutableOffsetsByConsumers())["available-consumer"] = 10;
     (*payload.MutableOffsetsByConsumers())["future-consumer"] = 11;
-    auto message = MakeCompressed(env.Factory.Session(0).Partition, 0, payload.SerializeAsString());
-    message.GetMessageMeta()->Fields.emplace_back("_ydb_service_replication_message", "true");
-    std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> messages;
-    messages.push_back(std::move(message));
-    env.Factory.Session(0).PushEvent(TReadSessionEvent::TDataReceivedEvent(
-        {}, std::move(messages), env.Factory.Session(0).Partition));
-    env.Dispatch();
+    env.PushReplicationData(payload);
 
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
     const auto& offsets = env.CapturedReplicationData.back()->OffsetsByConsumers;

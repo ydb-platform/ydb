@@ -153,8 +153,9 @@ bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& reco
         return false;
     }
 
-    if (config.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT) {
-        error = "CDC destination table is waiting for import";
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    if (EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING)) {
+        error = "CDC destination table import is not complete";
         return false;
     }
 

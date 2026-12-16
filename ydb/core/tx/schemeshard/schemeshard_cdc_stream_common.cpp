@@ -171,7 +171,7 @@ void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
     const TPath& path,
     TTxId op,
-    bool internal)
+    const NKikimrSchemeOp::TModifyScheme& tx)
 {
     checks
         .NotEmpty()
@@ -180,13 +180,10 @@ void CheckSrcDirOnPropose(
         .IsResolved()
         .NotDeleted()
         .IsTable()
-        .NotUnderDeleting();
+        .NotUnderDeleting()
+        .CanCreateCdcStream(tx);
 
     if (checks) {
-        if (!internal || !path.IsImportingReplica()) {
-            checks.NotAsyncReplicaTable();
-        }
-
         if (!path.IsInsideTableIndexPath(false)) {
             checks.IsCommonSensePath();
         }

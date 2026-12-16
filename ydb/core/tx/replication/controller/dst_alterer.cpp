@@ -116,23 +116,21 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Error(NKikimrScheme::StatusPreconditionFailed, "CDC handoff identities or states changed");
         }
 
+        if (EqualToOneOf(replication.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "CDC parent import is not complete");
+        }
+
         if (CdcOperation == ECdcOperation::CompleteSetup) {
             if (detached) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, "CDC setup parent is no longer a replica");
             }
-            if (EqualToOneOf(replication.GetImportState(),
-                    NKikimrSchemeOp::TTableReplicationConfig::IMPORT_STATE_NONE,
-                    NKikimrSchemeOp::TTableReplicationConfig::IMPORTED)) {
-                return Success();
-            }
-            if (replication.GetImportState() != NKikimrSchemeOp::TTableReplicationConfig::IMPORTING) {
-                return Error(NKikimrScheme::StatusPreconditionFailed, "CDC setup parent state changed");
-            }
-        } else if (detached) {
+            return Success();
+        }
+        if (detached) {
             return Success();
         }
 
-        AlterCdcTable(replication, self.GetPathVersion());
+        AlterCdcTable(self.GetPathVersion());
     }
 
     bool CheckCdcStreams(const NKikimrSchemeOp::TTableDescription& table, bool detached) const {
@@ -152,27 +150,20 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         return true;
     }
 
-    void AlterCdcTable(const NKikimrSchemeOp::TTableReplicationConfig& replication, ui64 pathVersion) {
+    void AlterCdcTable(ui64 pathVersion) {
         NKikimrSchemeOp::TModifyScheme tx;
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
         auto& alter = *tx.MutableAlterTable();
         DstPathId.ToProto(alter.MutablePathId());
 
-        ClearingCdcSetup = replication.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTING;
-        if (ClearingCdcSetup) {
-            auto& config = *alter.MutableReplicationConfig();
-            config = replication;
-            config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORT_STATE_NONE);
-        } else {
-            for (const auto& stream : CdcStreams) {
-                if (stream.Activate) {
-                    stream.PathId.ToProto(alter.AddActivateCdcStreams());
-                }
+        for (const auto& stream : CdcStreams) {
+            if (stream.Activate) {
+                stream.PathId.ToProto(alter.AddActivateCdcStreams());
             }
-            // Older SchemeShards must see an empty ALTER if activation is required.
-            if (!alter.ActivateCdcStreamsSize()) {
-                alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
-            }
+        }
+        // Older SchemeShards must see an empty ALTER if activation is required.
+        if (!alter.ActivateCdcStreamsSize()) {
+            alter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
         }
 
         if (pathVersion) {
@@ -407,7 +398,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Retry();
         case NKikimrScheme::StatusSuccess:
             // SchemeShard completed the conditional cleanup without changes.
-            return CompleteAlter();
+            return Success();
         case NKikimrScheme::StatusPathDoesNotExist:
             return DestinationMissing();
         case NKikimrScheme::StatusNameConflict:
@@ -427,22 +418,13 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return;
         }
 
-        CompleteAlter();
+        Success();
     }
 
     void SubscribeTx(ui64 txId) {
         YDB_LOG_DEBUG("Subscribe tx",
             {"txId", txId});
         Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
-    }
-
-    void CompleteAlter() {
-        if (ClearingCdcSetup) {
-            ClearingCdcSetup = false;
-            AllocateTxId();
-        } else {
-            Success();
-        }
     }
 
     void CheckDst() {
@@ -650,7 +632,6 @@ private:
 
     ui64 TxId = 0;
     ECdcOperation CdcOperation = ECdcOperation::None;
-    bool ClearingCdcSetup = false;
     bool WaitingForCompletion = false;
     ui64 DescribeCookie = 0;
     bool CheckingTopicOwnership = false;

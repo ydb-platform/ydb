@@ -1,4 +1,5 @@
 #include "change_collector_cdc_stream.h"
+#include "cdc_schema_change.h"
 #include "datashard_impl.h"
 #include "datashard_user_db.h"
 
@@ -126,7 +127,9 @@ bool TCdcStreamChangeCollector::NeedToReadKeys() const {
     bool value = false;
     for (const auto& [_, tableInfo] : Self->GetUserTables()) {
         for (const auto& [pathId, streamInfo] : tableInfo->CdcStreams) {
-            if (streamInfo.State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
+            if (streamInfo.State == NKikimrSchemeOp::ECdcStreamStateDisabled
+                || (Streams == ECdcStreamSelection::SchemaAwareOnly && !streamInfo.SchemaChanges))
+            {
                 continue;
             }
 
@@ -164,7 +167,9 @@ bool TCdcStreamChangeCollector::NeedHistoricalPrecharge(const TTableId& tableId,
     // Only initial CDC snapshot reads beyond the persisted scan progress
     // need historical precharge.
     for (const auto& [pathId, stream] : userTable.CdcStreams) {
-        if (stream.State != NKikimrSchemeOp::ECdcStreamStateScan) {
+        if (stream.State != NKikimrSchemeOp::ECdcStreamStateScan
+            || (Streams == ECdcStreamSelection::SchemaAwareOnly && !stream.SchemaChanges))
+        {
             continue;
         }
         if (const auto* info = Self->GetCdcStreamScanManager().Get(pathId)) {
@@ -211,6 +216,9 @@ bool TCdcStreamChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
     }
 
     for (const auto& [pathId, stream] : userTable->CdcStreams) {
+        if (Streams == ECdcStreamSelection::SchemaAwareOnly && !stream.SchemaChanges) {
+            continue;
+        }
         TMaybe<TRowState> initialState;
         TMaybe<TRowVersion> snapshotVersion;
 
@@ -386,8 +394,9 @@ void TCdcStreamChangeCollector::Persist(const TTableId& tableId, const TPathId& 
     const auto table = Self->GetUserTables().at(tableId.PathId.LocalPathId);
 
     if (!updates.empty() && GetValueSchema(table).HasBuildInProgressColumns) {
+        const bool schemaChanges = table->CdcStreams.at(pathId).SchemaChanges;
         SerializeUpdates(body, rop, key, keyTags, updates, [&](TTag tag) {
-            return !table->Columns.at(tag).IsBuildInProgress;
+            return IsCdcSchemaColumnVisible(table->Columns.at(tag), schemaChanges);
         });
     } else {
         SerializeUpdates(body, rop, key, keyTags, updates);

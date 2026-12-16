@@ -199,7 +199,8 @@ IDataShardChangeCollector* CreateChangeCollector(
         IDataShardChangeGroupProvider& groupProvider,
         NTable::TDatabase& db,
         const TUserTable& table,
-        EAsyncIndexKeySizePolicy indexKeySizePolicy)
+        EAsyncIndexKeySizePolicy indexKeySizePolicy,
+        ECdcStreamSelection cdcStreams)
 {
     const bool hasAsyncIndexes = table.HasAsyncIndexes();
     const bool hasCdcStreams = table.HasCdcStreams();
@@ -215,7 +216,7 @@ IDataShardChangeCollector* CreateChangeCollector(
     }
 
     if (hasCdcStreams) {
-        proxy->AddUnderlying(MakeHolder<TCdcStreamChangeCollector>(&dataShard, userDb, *proxy));
+        proxy->AddUnderlying(MakeHolder<TCdcStreamChangeCollector>(&dataShard, userDb, *proxy, cdcStreams));
     }
 
     return proxy.Release();

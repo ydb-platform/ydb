@@ -1,9 +1,49 @@
 #include "target_table.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/replication.pb.h>
 
+#include <util/string/builder.h>
+
 namespace NKikimr::NReplication::NController {
+
+TVector<TReplication::ITarget::IConfig::TPtr> GetReplicatedIndexTargets(const NYdb::NTable::TIndexDescription& index,
+        const TString& srcTable, const TString& dstTable, bool compactFulltext)
+{
+    TVector<TReplication::ITarget::IConfig::TPtr> targets;
+    const auto type = NTableIndex::TryConvertIndexType(index.GetIndexType(), compactFulltext);
+    if (!type || !NTableIndex::HasReplicatedImplTables(*type)) {
+        return targets;
+    }
+
+    const auto indexName = TString(index.GetIndexName());
+    const auto srcIndex = CanonizePath(ChildPath(SplitPath(srcTable), indexName));
+    const auto dstIndex = CanonizePath(ChildPath(SplitPath(dstTable), indexName));
+    const auto& indexColumns = index.GetIndexColumns();
+    if (*type == NKikimrSchemeOp::EIndexTypeGlobal || *type == NKikimrSchemeOp::EIndexTypeGlobalUnique) {
+        // Secondary indexes use the index path as the source.
+        const bool rowIdIndex = *type == NKikimrSchemeOp::EIndexTypeGlobalUnique
+            && indexColumns.size() == 1 && indexColumns.front() == NTableIndex::NFulltext::RowIdColumn;
+        targets.emplace_back(std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+            srcIndex, CanonizePath(TStringBuilder() << dstIndex << '/' << NTableIndex::ImplTable),
+            /*srcIsImpl=*/false, rowIdIndex));
+        return targets;
+    }
+
+    TVector<TString> columns;
+    for (const auto& column : indexColumns) {
+        columns.emplace_back(column.data(), column.size());
+    }
+    const bool fulltextOrJsonIndex = NTableIndex::IsFulltextOrJsonIndex(*type);
+    for (const auto implTable : NTableIndex::GetImplTables(*type, columns)) {
+        targets.emplace_back(std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+            CanonizePath(TStringBuilder() << srcIndex << '/' << implTable),
+            CanonizePath(TStringBuilder() << dstIndex << '/' << implTable),
+            /*srcIsImpl=*/true, /*rowIdIndex=*/false, fulltextOrJsonIndex));
+    }
+    return targets;
+}
 
 TTargetTable::TTargetTable(TReplication* replication, ui64 id, const IConfig::TPtr& config)
     : TTargetWithStream(replication, ETargetKind::Table, id, config)
@@ -21,8 +61,6 @@ TTargetIndexTable::TTargetIndexTable(TReplication* replication, ui64 id, const I
 }
 
 TString TTargetIndexTable::GetSrcIndexPath() const {
-    const auto srcParts = SplitPath(GetSrcPath());
-    const auto dstParts = SplitPath(GetDstPath());
     if (SrcIsImpl) {
         return CanonizePath(TString(ExtractParent(GetSrcPath())));
     }

@@ -1,8 +1,17 @@
 #include "cdc_schema_change.h"
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/library/aclib/user_context.h>
 
 namespace NKikimr::NDataShard {
+
+bool IsCdcSchemaColumnVisible(const TUserTable::TUserColumn& column, bool exposeBuildingRowId) {
+    return !column.IsBuildInProgress
+        || (exposeBuildingRowId
+            && column.Name == NTableIndex::NFulltext::RowIdColumn
+            && column.Type.GetTypeId() == NScheme::NTypeIds::Uint64
+            && column.DefaultFromSequence == NTableIndex::NFulltext::RowIdSequenceName);
+}
 
 void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransactionContext& txc,
     TOperation::TPtr op, const TPathId& tableId, const TUserTable& table)

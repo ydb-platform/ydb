@@ -1,3 +1,4 @@
+#include "cdc_schema_change.h"
 #include "change_collector.h"
 #include "datashard_common_upload.h"
 #include "datashard_user_db.h"
@@ -172,7 +173,14 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     TDataShardChangeGroupProvider groupProvider(*self, txc.DB);
 
     if (CollectChanges) {
-        ChangeCollector.Reset(CreateChangeCollector(*self, userDb, groupProvider, txc.DB, tableInfo));
+        const auto& rowScheme = record.GetRowScheme();
+        const auto* column = upsertIfExists && rowScheme.ValueColumnIdsSize() == 1
+            ? tableInfo.Columns.FindPtr(rowScheme.GetValueColumnIds(0)) : nullptr;
+        const bool rowIdBackfill = column && column->IsBuildInProgress
+            && IsCdcSchemaColumnVisible(*column, /*exposeBuildingRowId=*/true);
+        ChangeCollector.Reset(CreateChangeCollector(*self, userDb, groupProvider, txc.DB, tableInfo,
+            EAsyncIndexKeySizePolicy::Reject,
+            rowIdBackfill ? ECdcStreamSelection::SchemaAwareOnly : ECdcStreamSelection::All));
     }
 
     // Prepare (id, Type) vector for value columns

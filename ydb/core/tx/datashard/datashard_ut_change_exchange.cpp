@@ -12,6 +12,7 @@
 
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
@@ -8455,6 +8456,146 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT(table["columns"].Has("extra"));
         UNIT_ASSERT(table.Has("indexes"));
         UNIT_ASSERT_VALUES_EQUAL(table["indexes"].GetMap().size(), 0);
+    }
+
+    Y_UNIT_TEST_TWIN(RowIdBackfillSkipsOrdinaryChangefeed, SchemaAwareStream) {
+        TPortManager ports;
+        NKikimrConfig::TFeatureFlags flags;
+        flags.SetEnableChangeFeedDrivenIndexBuilds(true);
+        flags.SetEnableCompactFulltextIndex(true);
+        flags.SetEnableFulltextIndexRowId(true);
+        TServer::TPtr server = new TServer(TServerSettings(ports.GetPort(), {}, DefaultPQConfig())
+            .SetUseRealThreads(false).SetDomainName("Root").SetFeatureFlags(flags));
+        auto& runtime = *server->GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        InitRoot(server, edge);
+        CreateShardedTable(server, edge, "/Root", "Table", SimpleTable().Columns({
+            {"key", "Utf8", true, true},
+            {"value", "Utf8", false, false},
+        }));
+        ExecSQL(server, edge, "UPSERT INTO `/Root/Table` (key, value) VALUES ('doc'u, 'cats'u);");
+        WaitTxNotification(server, edge, AsyncAlterAddStream(server, "/Root", "Table",
+            Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+        if (SchemaAwareStream) {
+            WaitTxNotification(server, edge, AsyncAlterAddStream(server, "/Root", "Table",
+                WithSchemaChanges(Updates(NKikimrSchemeOp::ECdcStreamFormatJson, "ReplicationStream"))));
+        }
+
+        auto request = MakeSQLRequest(
+            "ALTER TABLE `/Root/Table` ADD INDEX by_value GLOBAL USING fulltext_plain ON (value) WITH (tokenizer=standard);",
+            false);
+        request->Record.MutableRequest()->SetDatabase("/Root");
+        const auto result = ExecRequest(runtime, edge, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record);
+
+        ExecSQL(server, edge, "DELETE FROM `/Root/Table` WHERE key = 'doc'u;");
+        WaitForContent(server, edge, "/Root/Table/Stream", {
+            R"({"erase":{},"key":["doc"]})",
+        });
+        if (SchemaAwareStream) {
+            bool sawBackfill = false;
+            bool sawDelete = false;
+            for (ui32 attempt = 0; attempt < 30 && !sawDelete; ++attempt) {
+                for (const auto& [_, body] : GetRecords(runtime, edge, "/Root/Table/ReplicationStream", 0)) {
+                    NJson::TJsonValue record;
+                    UNIT_ASSERT(NJson::ReadJsonTree(body, &record));
+                    if (record.Has("update") && record["update"].Has(NTableIndex::NFulltext::RowIdColumn)) {
+                        sawBackfill = true;
+                    }
+                    sawDelete |= record.Has("erase");
+                }
+                if (!sawDelete) {
+                    SimulateSleep(server, TDuration::Seconds(1));
+                }
+            }
+            UNIT_ASSERT(sawDelete);
+            UNIT_ASSERT(sawBackfill);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(SourceFulltextSchemaFinalization, Compact) {
+        for (const TString kind : {"plain", "relevance", "json"}) {
+            for (ui32 outcome = 0; outcome != 3; ++outcome) {
+                TPortManager ports;
+                NKikimrConfig::TFeatureFlags flags;
+                flags.SetEnableChangeFeedDrivenIndexBuilds(true);
+                flags.SetEnableCompactFulltextIndex(Compact);
+                TServer::TPtr server = new TServer(TServerSettings(ports.GetPort(), {}, DefaultPQConfig())
+                    .SetUseRealThreads(false).SetDomainName("Root").SetFeatureFlags(flags));
+                auto& runtime = *server->GetRuntime();
+                const auto edge = runtime.AllocateEdgeActor();
+                InitRoot(server, edge);
+                CreateShardedTable(server, edge, "/Root", "Table", SimpleTable().Columns({
+                    {"key", "Uint64", true, true},
+                    {"value", kind == "json" ? "Json" : "Utf8", false, false},
+                }));
+                ExecSQL(server, edge, kind == "json"
+                    ? "UPSERT INTO `/Root/Table` (key,value) VALUES (1,CAST(@@{\"tag\":\"cats\"}@@ AS Json));"
+                    : "UPSERT INTO `/Root/Table` (key,value) VALUES (1,'cats'u);");
+                WaitTxNotification(server, edge, AsyncAlterAddStream(server, "/Root", "Table",
+                    WithSchemaChanges(Updates(NKikimrSchemeOp::ECdcStreamFormatJson))));
+
+                Ydb::Table::TableIndex index;
+                index.set_name("by_value");
+                index.add_index_columns("value");
+                if (kind == "json") {
+                    index.mutable_global_json_index();
+                } else {
+                    auto* settings = kind == "plain"
+                        ? index.mutable_global_fulltext_plain_index()->mutable_fulltext_settings()
+                        : index.mutable_global_fulltext_relevance_index()->mutable_fulltext_settings();
+                    auto* column = settings->add_columns();
+                    column->set_column("value");
+                    column->mutable_analyzers()->set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+                }
+                runtime.Send(new IEventHandle(MakeTxProxyID(), edge, new TEvTxUserProxy::TEvAllocateTxId));
+                const auto allocated = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvAllocateTxIdResult>(edge);
+                const auto buildId = allocated->Get()->TxId;
+                TBlockEvents<TEvDataShard::TEvBuildFulltextIndexRequest> blocked(runtime);
+                AsyncBuildIndex(runtime, buildId, ChangeStateStorage(SchemeRoot, server->GetSettings().Domain),
+                    "/Root", "/Root/Table", index);
+                runtime.WaitFor("Fulltext scan", [&] { return blocked.size(); });
+                if (outcome == 1) {
+                    CancelAddIndex(server, "/Root", buildId);
+                    blocked.Stop();
+                } else {
+                    if (outcome == 2) {
+                        for (auto& event : blocked) {
+                            event->Get()->Record.SetIndexName("");
+                        }
+                    }
+                    blocked.Unblock().Stop();
+                }
+                WaitTxNotification(server, edge, buildId);
+                WaitTxNotification(server, edge, AsyncAlterAddExtraColumn(server, "/Root", "Table"));
+                const auto records = outcome == 0
+                    ? WaitForContent(server, edge, "/Root/Table/Stream", {
+                        R"({"tableChanges":"***","ts":"***"})",
+                        R"({"tableChanges":"***","ts":"***"})"})
+                    : WaitForContent(server, edge, "/Root/Table/Stream", {
+                        R"({"tableChanges":"***","ts":"***"})"});
+                const auto& table = records.back()["tableChanges"][0]["table"];
+                UNIT_ASSERT(table["columns"].Has("extra"));
+                UNIT_ASSERT_VALUES_EQUAL(table["indexes"].GetMap().size(), outcome == 0 ? 1 : 0);
+                if (outcome == 0) {
+                    const auto& added = records[0]["tableChanges"][0]["table"]["indexes"]["by_value"];
+                    UNIT_ASSERT(added.IsMap());
+                    UNIT_ASSERT(!added.Has("useRowIdAsDocId"));
+                    if (Compact) {
+                        const auto& settings = added["fulltextSettings"];
+                        UNIT_ASSERT(settings.IsMap());
+                        if (kind != "json") {
+                            UNIT_ASSERT_VALUES_EQUAL(settings["columns"].GetArray().size(), 1);
+                            UNIT_ASSERT_VALUES_EQUAL(settings["columns"][0]["column"].GetString(), "value");
+                            UNIT_ASSERT_VALUES_EQUAL(
+                                settings["columns"][0]["analyzers"]["tokenizer"].GetString(), "WHITESPACE");
+                        }
+                    } else {
+                        UNIT_ASSERT(!added.Has("fulltextSettings"));
+                    }
+                }
+            }
+        }
     }
 
     Y_UNIT_TEST(UnnamedColumnFamilyAlter) {

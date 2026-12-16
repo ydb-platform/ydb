@@ -552,6 +552,11 @@ class TLocalTableWriter
                 continue;
             }
 
+            if (IndexBuild && Mode == EWriteMode::Simple && !BuildProgress.HasSwitchOffset()) {
+                const auto version = TRowVersion(record->GetStep(), record->GetTxId());
+                Max(version, TRowVersion::FromProto(BuildProgress.GetMaxVersion())).ToProto(BuildProgress.MutableMaxVersion());
+            }
+
             if (Mode == EWriteMode::Consistent) {
                 const auto version = TRowVersion(record->GetStep(), record->GetTxId());
 

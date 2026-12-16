@@ -6,6 +6,7 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/library/table_digest/aggregate.h>
@@ -13,6 +14,8 @@
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
+
+#include <google/protobuf/json/json.h>
 
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/rapidjson_helpers.h>
@@ -31,6 +34,27 @@ bool IsSupportedSetting(TStringBuf setting) {
         || setting == "compression"
         || setting == "compressionLevel"
         || setting == "cacheMode";
+}
+
+bool TryParseFulltextSettings(const NJson::TJsonValue& value, Ydb::Table::FulltextIndexSettings& settings) {
+    try {
+        if (value.IsString()) {
+            // Existing CDC records may still contain Base64-encoded settings.
+            return settings.ParseFromString(Base64StrictDecode(value.GetString()));
+        }
+        if (!value.IsMap()) {
+            return false;
+        }
+        if (value.Has("columns")) {
+            const auto& columns = value["columns"];
+            if (!columns.IsArray() || !AllOf(columns.GetArray(), [](const auto& column) { return column.IsMap(); })) {
+                return false;
+            }
+        }
+        return google::protobuf::json::JsonStringToMessage(NJson::WriteJson(value, false), &settings).ok();
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 class TChangeRecordParser: public NJson::TParserCallbacks {
@@ -683,6 +707,12 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
             auto* index = indexes->AddItems();
             index->SetName(name);
             index->SetType(definition["type"].GetString());
+            if (definition.Has("fulltextSettings")
+                && !TryParseFulltextSettings(definition["fulltextSettings"], *index->MutableFulltextSettings()))
+            {
+                error = TStringBuilder() << "schema record index '" << name << "' has invalid fulltext settings";
+                return false;
+            }
             for (const auto& column : definition["indexColumns"].GetArray()) {
                 index->AddIndexColumns(column.GetString());
             }

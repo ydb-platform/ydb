@@ -54,8 +54,8 @@ class VhostIo:
     thread: threading.Thread
     writes: list
     errors: list
-    # Block index -> data of its last acked write. A block with a write that
-    # got no reply is left out: that write may land at any time.
+    # Block index -> data of its last acked write. A block whose content is
+    # undefined is left out.
     acked: dict = field(default_factory=dict)
     # Read-after-write mismatches. They are in ``errors`` too.
     mismatches: list = field(default_factory=list)
@@ -317,8 +317,9 @@ class NbsCase(NbsTestBase):
         writes = [0]
         errors = []
         acked = {}
-        # Blocks with a write that got no reply. They are never checked.
-        unanswered = set()
+        # Blocks whose content is undefined: a write to the block got no
+        # reply, so it may land at any time, before or after a later write.
+        undefined = set()
         mismatches = []
 
         def _run():
@@ -342,7 +343,9 @@ class NbsCase(NbsTestBase):
                                         (index - start_index + 1) % range_blocks
                                     )
                                     continue
-                                if index not in unanswered:
+                                # A write with no reply may still land over this one:
+                                # the block may hold either data and is not checked.
+                                if index not in undefined:
                                     acked[index] = data
                                 if verify:
                                     read_status, got = client.read(
@@ -358,7 +361,7 @@ class NbsCase(NbsTestBase):
                                     (index - start_index + 1) % range_blocks
                                 )
                             except Exception as e:
-                                unanswered.add(index)
+                                undefined.add(index)
                                 acked.pop(index, None)
                                 errors.append(e)
                                 break

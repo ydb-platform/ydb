@@ -5,6 +5,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/random/random.h>
 
+#include <limits>
+
 Y_UNIT_TEST_SUITE(TRcBuf) {
     Y_UNIT_TEST(TypeSize) {
         UNIT_ASSERT_EQUAL(sizeof(TRcBuf), 4 * sizeof(uintptr_t));
@@ -18,6 +20,23 @@ Y_UNIT_TEST_SUITE(TRcBuf) {
         UNIT_ASSERT_VALUES_EQUAL(TString(data.Slice(1, 3)), TString("ell"));
         UNIT_ASSERT_VALUES_EQUAL(TString(data.Slice(1, 100)), TString("ello"));
         UNIT_ASSERT_VALUES_EQUAL(TString(data.Slice(0, 4)), TString("Hell"));
+    }
+
+    Y_UNIT_TEST(CompareLargeSpanLengths) {
+        const TContiguousSpan empty;
+        auto checkLength = [&](size_t length) {
+            // Only compare against an empty span: the common prefix has no bytes to read.
+            const TContiguousSpan large("", length);
+            UNIT_ASSERT(large != empty);
+            UNIT_ASSERT(empty != large);
+            UNIT_ASSERT(large > empty);
+            UNIT_ASSERT(empty < large);
+        };
+        checkLength(size_t(std::numeric_limits<int>::max()) + 1);
+        if constexpr (std::numeric_limits<size_t>::digits > std::numeric_limits<unsigned int>::digits) {
+            checkLength(size_t(std::numeric_limits<unsigned int>::max()) + 1);
+        }
+        UNIT_ASSERT(empty == TContiguousSpan());
     }
 
     Y_UNIT_TEST(CrossCompare) {

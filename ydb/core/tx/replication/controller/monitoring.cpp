@@ -19,6 +19,19 @@ namespace {
 constexpr size_t MaxRows = 100;
 constexpr size_t MaxCellSize = 4096;
 
+TString MakeTargetIssue(const TReplication::ITarget& target, const TSchemaObject* object) {
+    const auto& issue = target.GetIssue();
+    if (!object || object->Kind != TReplication::ETargetKind::Topic || object->State != ESchemaObjectState::Active
+        || !object->Issue || object->Issue == issue)
+    {
+        return issue;
+    }
+    if (!issue) {
+        return object->Issue;
+    }
+    return TStringBuilder() << issue << "; " << object->Issue;
+}
+
 TString Text(const TString& value) {
     if (value.size() > MaxCellSize) {
         return EncodeHtmlPcdata(TStringBuf(value).Head(MaxCellSize)) + " [truncated]";
@@ -387,7 +400,8 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
             if (!matches(rid)) {
                 continue;
             }
-            auto targets = Replications.at(rid)->GetTargets();
+            auto& replication = *Replications.at(rid);
+            auto targets = replication.GetTargets();
             Sort(targets, [](const auto* a, const auto* b) { return a->GetId() < b->GetId(); });
             for (const auto* target : targets) {
                 const auto schemaChanges = target->GetStreamSchemaChanges();
@@ -395,7 +409,8 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
                     target->GetDstState(), target->GetDstPathId(), target->GetStreamName(),
                     target->GetStreamState(), target->GetStreamConsumerName(),
                     schemaChanges ? (*schemaChanges ? "enabled" : "disabled") : "unknown", Lag(target->GetLag()),
-                    target->GetWorkers().size(), CompleteWorkerSets.contains(std::make_pair(rid, target->GetId())), target->GetIssue());
+                    target->GetWorkers().size(), CompleteWorkerSets.contains(std::make_pair(rid, target->GetId())),
+                    MakeTargetIssue(*target, FindSchemaObject(replication, *target)));
             }
         }
     }

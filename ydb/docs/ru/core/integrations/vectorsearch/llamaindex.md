@@ -48,9 +48,20 @@ results = retriever.retrieve("What search modes does YDB support?")
 
 Первый запрос, которому нужен векторный индекс, создаёт его при отсутствии и ждёт готовности. Параметры построения применяются к новым индексам.
 
+### Полнотекстовый поиск BM25 {#fulltext-search}
+
+Установите `fulltext_index_enabled=True` в `YDBVectorStore` и выберите режим `text_search` (также доступен как `sparse`). Интеграция ищет термины из текста запроса и ранжирует фрагменты по BM25. Число результатов ограничивает параметр `sparse_top_k`. По умолчанию он равен `similarity_top_k`.
+
+```python
+retriever = index.as_retriever(vector_store_query_mode="text_search", similarity_top_k=5)
+results = retriever.retrieve("vector search")
+```
+
+По умолчанию `fulltext_index_enabled` равен `False`. Имя [полнотекстового индекса с ранжированием](../../dev/fulltext-indexes.md) задаёт параметр `fulltext_index_name`. Его значение по умолчанию `llamaindex_fulltext_index`. При первом полнотекстовом запросе интеграция создаёт индекс на текстовой колонке, если его ещё нет, и ждёт готовности.
+
 ### Фильтры по метаданным {#metadata-filters}
 
-Передайте объект LlamaIndex `MetadataFilters` параметром `filters` метода `index.as_retriever()`. Фильтры доступны для векторного поиска. Например, чтобы искать только среди фрагментов с `source="guide"` в метаданных, используйте фильтр на равенство.
+Передайте объект LlamaIndex `MetadataFilters` параметром `filters` метода `index.as_retriever()`. Фильтры доступны для векторного и полнотекстового поиска. Например, чтобы искать только среди фрагментов с `source="guide"` в метаданных, используйте фильтр на равенство.
 
 ```python
 from llama_index.core.vector_stores.types import MetadataFilter, MetadataFilters

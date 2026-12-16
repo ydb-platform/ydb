@@ -48,9 +48,20 @@ results = retriever.retrieve("What search modes does YDB support?")
 
 The first query that needs a vector index creates it if it is missing and waits until it is ready. Index build settings apply to new indexes.
 
+### Full-text search with BM25 {#fulltext-search}
+
+Set `fulltext_index_enabled=True` in `YDBVectorStore` and use `text_search` mode (also available as `sparse`). The integration uses the query text to find matching terms and ranks fragments by BM25. Set `sparse_top_k` to limit the number of results. Its default is the value of `similarity_top_k`.
+
+```python
+retriever = index.as_retriever(vector_store_query_mode="text_search", similarity_top_k=5)
+results = retriever.retrieve("vector search")
+```
+
+`fulltext_index_enabled` defaults to `False`. Use `fulltext_index_name` to customize the name of the [full-text relevance index](../../dev/fulltext-indexes.md). The default is `llamaindex_fulltext_index`. The first full-text query creates the index on the text column if it is missing and waits until it is ready.
+
 ### Metadata filters {#metadata-filters}
 
-Pass LlamaIndex `MetadataFilters` as `filters` to `index.as_retriever()` for vector search. For example, to search only fragments whose metadata contains `source="guide"`, use an equality filter.
+Pass LlamaIndex `MetadataFilters` as `filters` to `index.as_retriever()` for vector and full-text search. For example, to search only fragments whose metadata contains `source="guide"`, use an equality filter.
 
 ```python
 from llama_index.core.vector_stores.types import MetadataFilter, MetadataFilters

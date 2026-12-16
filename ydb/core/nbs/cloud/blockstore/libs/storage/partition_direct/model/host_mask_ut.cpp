@@ -164,16 +164,18 @@ Y_UNIT_TEST_SUITE(THostMaskTest)
         const auto h0 = THostMask::MakeOne(THostIndex{0});
         const auto h1 = THostMask::MakeOne(THostIndex{1});
         const auto h2 = THostMask::MakeOne(THostIndex{2});
+        const auto h3 = THostMask::MakeOne(THostIndex{3});
+        // Every mask has a host inside the filter and a host outside.
         const TWriteHostsState state{
-            .Requested = h0.Union(h1).Union(h2),
-            .WithCopy = h0.Union(h1),
-            .Confirmed = h0,
-            .Uncertain = h1};
+            .Requested = h0.Union(h1).Union(h2).Union(h3),
+            .WithCopy = h0.Union(h1).Union(h2),
+            .Confirmed = h0.Union(h2),
+            .Uncertain = h1.Union(h3)};
 
         const auto filtered = state.Filter(h1.Union(h2));
         UNIT_ASSERT_EQUAL(h1.Union(h2), filtered.Requested);
-        UNIT_ASSERT_EQUAL(h1, filtered.WithCopy);
-        UNIT_ASSERT(filtered.Confirmed.Empty());
+        UNIT_ASSERT_EQUAL(h1.Union(h2), filtered.WithCopy);
+        UNIT_ASSERT_EQUAL(h2, filtered.Confirmed);
         UNIT_ASSERT_EQUAL(h1, filtered.Uncertain);
     }
 }

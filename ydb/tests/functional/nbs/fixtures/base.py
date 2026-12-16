@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pytest
 
@@ -54,6 +54,9 @@ class VhostIo:
     thread: threading.Thread
     writes: list
     errors: list
+    # Last acked data by block index. A block whose write got no reply is
+    # left out: that write may land at any time.
+    payloads: dict = field(default_factory=dict)
 
     def stop_and_join(self, timeout=10):
         """Signal the writer and wait for the thread to exit."""
@@ -311,6 +314,8 @@ class NbsCase(NbsTestBase):
         stop = threading.Event()
         writes = [0]
         errors = []
+        payloads = {}
+        unknown = set()
 
         def _run():
             # Keep issuing requests across reconnects so TOracle::Think can
@@ -322,6 +327,8 @@ class NbsCase(NbsTestBase):
                         while not stop.is_set():
                             data = self.as_bytes(self.generate_random_data(disk.block_size))
                             try:
+                                # Until the write is acked, the block content is unknown.
+                                payloads.pop(index, None)
                                 status = client.write(
                                     disk.byte_offset(index), data, timeout=5.0
                                 )
@@ -330,6 +337,8 @@ class NbsCase(NbsTestBase):
                                         (index - start_index + 1) % range_blocks
                                     )
                                     continue
+                                if index not in unknown:
+                                    payloads[index] = data
                                 if verify:
                                     read_status, got = client.read(
                                         disk.byte_offset(index), disk.block_size, timeout=5.0
@@ -344,6 +353,8 @@ class NbsCase(NbsTestBase):
                                     (index - start_index + 1) % range_blocks
                                 )
                             except Exception as e:
+                                unknown.add(index)
+                                payloads.pop(index, None)
                                 errors.append(e)
                                 break
                 except Exception as e:
@@ -353,7 +364,7 @@ class NbsCase(NbsTestBase):
 
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
-        return VhostIo(stop=stop, thread=thread, writes=writes, errors=errors)
+        return VhostIo(stop=stop, thread=thread, writes=writes, errors=errors, payloads=payloads)
 
     @staticmethod
     def vhost_socket_identity(disk):

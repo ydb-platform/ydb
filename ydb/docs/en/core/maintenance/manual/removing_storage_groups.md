@@ -15,7 +15,7 @@ This procedure differs from [{#T}](virtual_storage_groups_decommit.md). Decommis
 Storage groups are allocated to a database in *storage units*: one storage unit of a given kind corresponds to one storage group in the database's storage pool of that kind (for example, `/Root/db1:ssd` for the `ssd` kind). To remove storage groups, you decrease the number of storage units of the database with the `admin database storage-units remove` command in the {{ ydb-short-name }} CLI. The cluster then carries out the following steps in the background.
 
 1. **Changing the required number of groups.** [Console](../../concepts/glossary.md#console) saves the new required number of storage units and replies to the request right away. The database switches to the `REMOVING_STORAGE_UNITS` state.
-1. **Selecting groups to remove.** Console asks [Hive](../../concepts/glossary.md#hive) to shrink the storage pool to the new size. Hive selects the groups that currently store the least amount of data and marks them as inactive. New data is no longer placed into inactive groups. If the database has its own Hive, the root Hive forwards the request to it, and both of them take part in the process.
+1. **Selecting groups to remove.** Console asks [Hive](../../concepts/glossary.md#hive) to shrink the storage pool to the new size. Hive automatically selects the groups to remove and marks them as inactive. New data is no longer placed into inactive groups. If the database has its own Hive, the root Hive forwards the request to it, and both of them take part in the process.
 1. **Moving tablet channels.** Every [tablet](../../concepts/glossary.md#tablet) [channel](../../concepts/glossary.md#channel) that currently writes to an inactive group is reassigned to one of the remaining groups of the pool. From this moment on, tablets write new data only to the remaining groups. Reassigning a channel restarts the tablet, which usually takes fractions of a second.
 1. **Moving the data.** Old data written before the channels were reassigned is still stored in the inactive groups. Hive asks every tablet that has such data to rewrite it: the tablet [compacts](../../concepts/glossary.md#compaction) all its data into the new groups and deletes the old copies. Tablets are processed one at a time. After a tablet finishes, Hive restarts it, and the tablet stops referencing the inactive groups.
 1. **Deleting the groups.** When no tablet references the inactive groups, Hive reports this to Console. Console deletes the groups in the [distributed storage](../../concepts/glossary.md#distributed-storage), which frees their VDisks and PDisk slots. The number of allocated storage units decreases, and the database returns to the `RUNNING` state.
@@ -32,7 +32,7 @@ The duration of the process depends mostly on the amount of data stored in the r
 
 * At least one storage unit of each kind must remain in the database. A request that removes all storage units of a kind is rejected.
 * Storage units can only be removed from dedicated databases. Shared and serverless databases don't support this operation.
-* You can't choose which groups are removed: Hive selects them automatically, preferring the groups with the least amount of data.
+* You specify how many groups to remove. The system selects the groups automatically.
 * The remaining groups of the pool must have enough free space and throughput to accommodate the data moved from the removed groups.
 
 ## Removing storage units
@@ -47,7 +47,11 @@ Check the database state and the number of requested and allocated storage units
 {{ ydb-cli }} -p prod-root admin database status --database-path /Root/db1 --format json
 ```
 
-For example, suppose the database is `RUNNING` and both `required_resources.storage_units` and `allocated_resources.storage_units` show eight groups of kind `ssd`. Before removing three groups, check that the five remaining groups can serve the workload and hold the data.
+For example, suppose the database is `RUNNING` and both `required_resources.storage_units` and `allocated_resources.storage_units` show eight groups of kind `ssd`.
+
+**Estimate disk usage.** On the database page in {{ ydb-short-name }} UI, open **Info → Storage** and check **VDisk Raw Usage** and **Capacity Alert** for the groups in `/Root/db1:ssd`. For eight equally sized groups with evenly distributed data, reducing the count to five multiplies average usage by `8 / 5`. For example, 40% becomes about 64%. Individual VDisks can fill unevenly. Check the fullest VDisks and leave headroom for compaction and new writes. The [storage capacity planning guide](../../devops/concepts/capacity-planning.md#hardware-estimation) uses 85% VDisk Raw Usage for sizing.
+
+**Estimate peak disk load.** In Grafana, open **Distributed Storage Performance Metrics** and select all groups in the target pool. For a representative busy period, compare **Total Cost** with **DiskTimeAvailable** at the same point in time. For example, if the pool used 45% of its available disk time at peak, the same workload on five equally capable groups would use about 72% on average (`45% × 8 / 5`). Check individual groups for peaks that the pool average hides and allow for extra I/O while tablets rewrite data.
 
 ### Start the removal
 
@@ -68,6 +72,8 @@ Run the same `admin database status` command periodically. For the example above
 | Before removal | `RUNNING` | 8 | 8 |
 | Removal in progress | `REMOVING_STORAGE_UNITS` | 5 | 8 |
 | Removal complete | `RUNNING` | 5 | 5 |
+
+To see which tablets still reference groups being removed, see [Shrink Pool in the Hive web-viewer](../../reference/ydb-ui/hive.md#shrink-pool).
 
 If removal stalls, check the issues reported by `admin database status`.
 

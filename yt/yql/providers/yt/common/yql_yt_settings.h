@@ -370,6 +370,7 @@ public:
     NCommon::TConfSetting<ui16, Static> WideFlowLimit;
     NCommon::TConfSetting<bool, Static> UseSystemColumns;
     NCommon::TConfSetting<bool, Static> HybridDqExecution;
+    NCommon::TConfSetting<bool, Static> EnableHybridSortWithAuxColumns;
     NCommon::TConfSetting<TDuration, Static> HybridDqTimeSpentLimit;
     NCommon::TConfSetting<NSize::TSize, Static> HybridDqDataSizeLimitForOrdered;
     NCommon::TConfSetting<NSize::TSize, Static> HybridDqDataSizeLimitForUnordered;

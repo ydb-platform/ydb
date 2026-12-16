@@ -508,6 +508,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, QueryCacheChunkLimit);
     REGISTER_SETTING(*this, IgnoreTypeV3);
     REGISTER_SETTING(*this, HybridDqExecution);
+    REGISTER_SETTING(*this, EnableHybridSortWithAuxColumns);
     REGISTER_SETTING(*this, HybridDqDataSizeLimitForOrdered);
     REGISTER_SETTING(*this, HybridDqDataSizeLimitForUnordered);
     REGISTER_SETTING(*this, HybridDqExecutionFallback);

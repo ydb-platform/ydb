@@ -2643,6 +2643,21 @@ ui64 GetNativeYtTypeCompatibility(const TString& cluster, const TYtSettings& con
     return useNativeYtTypes ? nativeTypeCompatibility : NTCF_NONE;
 }
 
+NYT::TNode MakeYtDqWriteOutputSpec(const TYqlRowSpecInfo& rowSpec, ui64 nativeTypeCompatibility) {
+    NYT::TNode spec;
+    auto& codecSpec = spec[YqlRowSpecAttribute];
+    rowSpec.FillCodecNode(codecSpec);
+    // RowSpecToYTSchema uses cluster compatibility for auxiliary sort columns.
+    // The DQ writer must use the same encoding for these physical fields.
+    ui64 auxColumnsNativeTypeFlags = 0;
+    for (const auto& [_, type] : rowSpec.GetAuxColumns()) {
+        auxColumnsNativeTypeFlags |= GetItemNativeYtTypeFlags(*type);
+    }
+    codecSpec[RowSpecAttrNativeYtTypeFlags] = codecSpec[RowSpecAttrNativeYtTypeFlags].AsUint64()
+        | (auxColumnsNativeTypeFlags & nativeTypeCompatibility);
+    return NYT::TNode::CreateMap()(TString{YqlIOSpecTables}, NYT::TNode::CreateList().Add(spec));
+}
+
 void ReportNonWritableBareYsonError(const TPosition& pos, const TStructExprType& rowType, TExprContext& ctx) {
     TStringBuilder columns;
     for (auto item: rowType.GetItems()) {

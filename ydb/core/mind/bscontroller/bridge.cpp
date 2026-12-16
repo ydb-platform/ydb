@@ -1026,18 +1026,32 @@ public:
     }
 
 private:
-    // the group of bridged pool stops relying on the single part when it has its synced part in every pile, and every
-    // such pile is synchronized
+    // Parts outside the data quorum catch up on rejoin. The authority pile itself must be synchronized
+    // because TTxCheckUnsynced skips its part while the group relies on it.
     void UpdateBridgedGroup(const TGroupInfo& group) {
         const auto& state = group.BridgeGroupInfo->GetBridgeGroupState();
+        const auto authorityPileId = NBridge::GetAuthorityPileId(state);
+        size_t numParts = 0, numSynced = 0;
         for (const auto& pile : State->BridgeInfo->Piles) {
             if (pile.State == NKikimrBridge::TClusterState::INACTIVE) {
                 continue;
-            } else if (const auto *part = NBridge::GetGroupPile(state, pile.BridgePileId); !part ||
-                    part->GetStage() != NKikimrBridge::TGroupState::SYNCED ||
-                    pile.State != NKikimrBridge::TClusterState::SYNCHRONIZED) {
+            }
+            const auto *part = NBridge::GetGroupPile(state, pile.BridgePileId);
+            if (!part) {
                 return;
             }
+            ++numParts;
+            if (pile.BridgePileId != authorityPileId && !NBridge::PileStateTraits(pile.State).RequiresDataQuorum) {
+                continue;
+            }
+            if (pile.State != NKikimrBridge::TClusterState::SYNCHRONIZED ||
+                    part->GetStage() != NKikimrBridge::TGroupState::SYNCED) {
+                return;
+            }
+            ++numSynced;
+        }
+        if (numParts > 1 && numSynced < 2) {
+            return; // the original part is still the only complete copy
         }
         State->Groups.FindForUpdate(group.ID)->BridgeGroupInfo->MutableBridgeGroupState()->ClearAuthorityPileId();
         State->GroupContentChanged.insert(group.ID);

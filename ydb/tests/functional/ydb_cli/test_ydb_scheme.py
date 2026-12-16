@@ -7,7 +7,7 @@ from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin, set_ydb_cli_te
 from ydb.tests.library.common.wait_for import retry_assertions, wait_for
 
 CLUSTER_CONFIG = dict(
-    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_data_shard_detailed_metrics"],
+    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_data_shard_detailed_metrics", "enable_cdc_key_range_partitioning"],
     extra_grpc_services=["view", "secret", "replication"],
     query_service_config=dict(available_external_data_sources=["ObjectStorage"]),
 )

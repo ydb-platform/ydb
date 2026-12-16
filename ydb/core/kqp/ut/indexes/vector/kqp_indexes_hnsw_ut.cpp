@@ -1957,9 +1957,11 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             CREATE TABLE `/Root/HnswBuildWait` (pk Int64 NOT NULL, emb String, PRIMARY KEY(pk));
         )").ExtractValueSync(); });
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        // Each embedding has a larger inner product with itself than with either other embedding.
+        // This keeps both posting clusters populated regardless of the initial centroid sample.
         const auto write = kikimr.RunCall([&] { return ExecuteDataQuery(session, R"(
             UPSERT INTO `/Root/HnswBuildWait` (pk, emb) VALUES
-                (1, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector")),
+                (1, Untag(Knn::ToBinaryStringFloat([-1.0f, 0.0f]), "FloatVector")),
                 (2, Untag(Knn::ToBinaryStringFloat([2.0f, 5.0f]), "FloatVector")),
                 (3, Untag(Knn::ToBinaryStringFloat([3.0f, 0.0f]), "FloatVector"));
         )"); });

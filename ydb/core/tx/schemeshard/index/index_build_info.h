@@ -2,6 +2,7 @@
 
 #include "index_utils.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX

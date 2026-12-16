@@ -2,6 +2,7 @@
 
 #include "../datashard_user_table.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>

@@ -1,3 +1,4 @@
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/engine/mkql_keys.h>

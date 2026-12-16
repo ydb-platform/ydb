@@ -1,4 +1,5 @@
 #include <google/protobuf/util/message_differencer.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include "datashard_ut_common_kqp.h"
 #include "datashard_active_transaction.h"

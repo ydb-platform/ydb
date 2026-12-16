@@ -232,7 +232,9 @@ private:
         TVector<ui32> keyColumnIds;
         THashMap<TString, ui32> columnByName;
         for (const auto& ci : entry.Columns) {
-            columnByName[ci.second.Name] = ci.second.Id;
+            if (!ci.second.IsBuildInProgress) {
+                columnByName[ci.second.Name] = ci.second.Id;
+            }
             i32 keyOrder = ci.second.KeyOrder;
             if (keyOrder != -1) {
                 if (disablePgCompatibility && ci.second.PType.GetTypeId() == NScheme::NTypeIds::Pg) {

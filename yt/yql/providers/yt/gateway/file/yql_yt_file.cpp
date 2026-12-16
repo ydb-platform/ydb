@@ -750,7 +750,7 @@ public:
 
             auto content = Services_->GetTableContent(tableInfo.Name);
             TScopedAlloc alloc(__LOCATION__);
-            TMemoryUsageInfo memInfo("Stat");
+            TMemoryUsageHolder memInfo("Stat");
             TTypeEnvironment env(alloc);
             NKikimr::NMiniKQL::TTypeBuilder typeBuilder(env);
             THolderFactory holderFactory(alloc.Ref(), memInfo, Services_->GetFunctionRegistry());

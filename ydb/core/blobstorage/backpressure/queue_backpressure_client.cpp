@@ -46,6 +46,7 @@ class TVDiskBackpressureClientActor : public TActorBootstrapped<TVDiskBackpressu
     NKikimrBlobStorage::EVDiskQueueId QueueId;
     const TDuration QueueWatchdogTimeout;
     ui64 CheckReadinessCookie = 1;
+    TMonotonic CheckReadinessSentAt;
     TIntrusivePtr<NBackpressure::TFlowRecord> FlowRecord;
     const ui32 InterconnectChannel;
     TActorId SessionId;
@@ -264,7 +265,7 @@ private:
             UpdateRequestTrackingStats(ctx);
         } else {
             auto reply = std::make_unique<R>();
-            reply->MakeError(NKikimrProto::NOTREADY, "BS_QUEUE is not ready", record);
+            MakeQueueError(*reply, record, NKikimrProto::NOTREADY, "BS_QUEUE is not ready", &VDiskId);
             ctx.Send(ev->Sender, reply.release(), 0, ev->Cookie);
         }
     }
@@ -353,7 +354,7 @@ private:
         struct TExFatal : yexception {};
 
         try {
-            auto getField = [&](const auto& base, auto hasfn, auto getfn, const char *baseName, const char *fieldName) {
+            auto getField = [&](const auto& base, auto hasfn, auto getfn, const char *baseName, const char *fieldName) -> decltype(auto) {
                 if (!(base.*hasfn)()) {
                     throw TExFatal() << "missing " << fieldName << " in " << baseName << " T# " << TypeName<TEv>();
                 }
@@ -369,7 +370,8 @@ private:
             msgId = F(qosMsgId, MsgId);
             sequenceId = F(qosMsgId, SequenceId);
 
-            if (!Queue.Expecting(msgId, sequenceId)) {
+            TMonotonic requestedAt;
+            if (!Queue.Expecting(msgId, sequenceId, requestedAt)) {
                 // this is none of expected responses, so we drop it without processing -- this may happen when interconnect
                 // fails and after reconnecting we receive reply from the old query, but this query was already replied
                 // to sender with ERROR status code upon disconnecting
@@ -385,7 +387,12 @@ private:
 
             // update cost model if received
             if (qos.HasCostSettings()) {
-                Queue.UpdateCostModel(ctx.Now(), qos.GetCostSettings(), GType);
+                const auto& settings = qos.GetCostSettings();
+                const bool changed = Queue.UpdateCostModel(ctx.Now(), TCostModel(settings, GType));
+                if (requestedAt && UsesPerPoolHugeBlobSize(settings) && (changed ||
+                        FlowRecord->ProxyMinHugeBlobInBytes.load(std::memory_order_relaxed) != settings.GetMinHugeBlobInBytes())) {
+                    SendConnectedQueueState(ctx, requestedAt, true);
+                }
             }
             if (qos.HasWindow()) {
                 HandleWindow(ctx, qos.GetWindow());
@@ -589,7 +596,7 @@ private:
             {"func", __func__},
             {"windowChange", ev->Get()->ToString()},
             {"marker", "BSQ09"});
-        auto record = ev->Get()->Record;
+        const auto& record = ev->Get()->Record;
         if (record.GetDropConnection()) {
             ResetConnection(ctx, NKikimrProto::VDISK_ERROR_STATE, "VDisk disconnected due to error", TDuration::Seconds(10));
         } else if (record.HasWindow()) {
@@ -638,7 +645,7 @@ private:
     }
 
     void Drain(const TActorContext& ctx, NKikimrProto::EReplyStatus status, const TString& errorReason) {
-        Queue.DrainQueue(status, TStringBuilder() << "BS_QUEUE: " << errorReason, ctx);
+        Queue.DrainQueue(status, TStringBuilder() << "BS_QUEUE: " << errorReason, VDiskId, ctx);
         DrainStatus(status, ctx);
         DrainAssimilate(status, errorReason, ctx);
     }
@@ -715,6 +722,7 @@ private:
         auto *qos = record.MutableQoS();
         qos->SetExtQueueId(QueueId);
         Queue.GetClientId().Serialize(qos);
+        CheckReadinessSentAt = ctx.Monotonic();
         ctx.Send(RemoteVDisk, checkEv.release(), flags, CheckReadinessCookie);
         State = EState::CHECK_READINESS_SENT;
 
@@ -727,6 +735,18 @@ private:
     void ConnectionResetReqeuested(const TActorContext& ctx) {
         ResetConnection(ctx, NKikimrProto::ERROR, "connection reset requested",
                 ReconnectTimeoutManager.GetTimeoutForNewRequest());
+    }
+
+    bool UsesPerPoolHugeBlobSize(const NKikimrBlobStorage::TVDiskCostSettings& settings) const {
+        return Queue.GetClientId().GetType() == NBackpressure::EQueueClientType::DSProxy &&
+            (settings.GetUsesPerPoolHugeBlobSize() || (RecentGroup && RecentGroup->GetMinHugeBlobSizeInBytes()) ||
+                AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize() ||
+                FlowRecord->ProxyMinHugeBlobInBytes.load(std::memory_order_relaxed));
+    }
+
+    void SendConnectedQueueState(const TActorContext& ctx, TMonotonic requestedAt, bool usesPerPoolHugeBlobSize) {
+        ctx.Send(BlobStorageProxy, new TEvProxyQueueState(VDiskId, QueueId, true, ExtraBlockChecksSupport,
+            Checksumming, Queue.GetCostModel(), requestedAt, usesPerPoolHugeBlobSize));
     }
 
     void HandleCheckReadiness(TEvBlobStorage::TEvVCheckReadinessResult::TPtr& ev, const TActorContext& ctx) {
@@ -753,10 +773,10 @@ private:
                 Queue.SetMessageId(NBackpressure::TMessageId(record.GetExpectedMsgId()));
             }
             if (record.HasCostSettings()) {
-                Queue.UpdateCostModel(ctx.Now(), record.GetCostSettings(), GType);
+                Queue.UpdateCostModel(ctx.Now(), TCostModel::FromReadiness(record.GetCostSettings(), GType));
             }
-            ctx.Send(BlobStorageProxy, new TEvProxyQueueState(VDiskId, QueueId, true, ExtraBlockChecksSupport,
-                Checksumming, Queue.GetCostModel()));
+            SendConnectedQueueState(ctx, record.HasCostSettings() ? CheckReadinessSentAt : TMonotonic::Zero(),
+                UsesPerPoolHugeBlobSize(record.GetCostSettings()));
             Queue.OnConnect();
             State = EState::READY;
         } else {
@@ -807,6 +827,7 @@ private:
     ////////////////////////////////////////////////////////////////////////
 
     struct TStatusRequestItem {
+        TVDiskID Target;
         TActorId Sender;
         ui64 Cookie;
     };
@@ -816,14 +837,15 @@ private:
     ui64 NextStatusRequestCookie = 1;
 
     void Handle(TEvBlobStorage::TEvVStatus::TPtr& ev, const TActorContext& ctx) {
+        TStatusRequestItem request{GetQueueRequestVDiskId(ev->Get()->Record), ev->Sender, ev->Cookie};
         if (IsReady()) {
             if (!StatusRequests) {
                 StatusRequestCookie = NextStatusRequestCookie++;
                 SendStatusRequest(StatusRequestCookie, ctx);
             }
-            StatusRequests.emplace_back(TStatusRequestItem{ev->Sender, ev->Cookie});
+            StatusRequests.push_back(request);
         } else {
-            SendStatusErrorResponse(ev->Sender, ev->Cookie, NKikimrProto::NOTREADY, ctx);
+            SendStatusErrorResponse(request, NKikimrProto::NOTREADY, ctx);
         }
     }
 
@@ -840,7 +862,7 @@ private:
 
     void DrainStatus(NKikimrProto::EReplyStatus status, const TActorContext& ctx) {
         for (auto& request : std::exchange(StatusRequests, {})) {
-            SendStatusErrorResponse(request.Sender, request.Cookie, status, ctx);
+            SendStatusErrorResponse(request, status, ctx);
         }
         StatusRequestCookie = 0;
     }
@@ -864,20 +886,24 @@ private:
         Pump(ctx);
     }
 
-    void SendStatusErrorResponse(const TActorId& sender, ui64 cookie, NKikimrProto::EReplyStatus status,
+    void SendStatusErrorResponse(const TStatusRequestItem& request, NKikimrProto::EReplyStatus status,
             const TActorContext& ctx) {
+        if (IsStaleQueueRequest(request.Target, VDiskId)) {
+            status = NKikimrProto::RACE;
+        }
         YDB_LOG_DEBUG_CTX(ctx, "Dump logPrefix, func, status, VDiskId, cookie, marker",
             {"logPrefix", LogPrefix},
             {"func", __func__},
             {"status", status},
             {"VDiskId", VDiskId},
-            {"cookie", cookie},
+            {"cookie", request.Cookie},
             {"marker", "BSQ34"});
         auto response = std::make_unique<TEvBlobStorage::TEvVStatusResult>(status, VDiskId, false, false, false, 0);
-        ctx.Send(sender, response.release(), 0, cookie);
+        ctx.Send(request.Sender, response.release(), 0, request.Cookie);
     }
 
     struct TAssimilateRequest {
+        TVDiskID Target;
         TActorId Sender;
         ui64 Cookie;
         TInstant Deadline;
@@ -888,21 +914,30 @@ private:
     ui64 NextAssimilateRequestCookie = 1;
 
     void Handle(TEvBlobStorage::TEvVAssimilate::TPtr& ev, const TActorContext& ctx) {
+        TAssimilateRequest request{GetQueueRequestVDiskId(ev->Get()->Record), ev->Sender, ev->Cookie,
+            ctx.Now() + QueueWatchdogTimeout};
         if (IsReady()) {
             const ui64 id = NextAssimilateRequestCookie++;
             SendToVDisk(ctx, std::unique_ptr<IEventBase>(ev->Release().Release()), id, std::move(ev->TraceId));
-            AssimilateRequests.emplace(id, TAssimilateRequest{ev->Sender, ev->Cookie, ctx.Now() + QueueWatchdogTimeout});
+            AssimilateRequests.emplace(id, request);
         } else {
-            ctx.Send(ev->Sender, new TEvBlobStorage::TEvVAssimilateResult(NKikimrProto::NOTREADY, "no connection",
-                VDiskId), 0, ev->Cookie);
+            SendAssimilateErrorResponse(request, NKikimrProto::NOTREADY, "no connection", ctx);
         }
     }
 
-    void DrainAssimilate(NKikimrProto::EReplyStatus status, TString errorReason, const TActorContext& ctx) {
+    void DrainAssimilate(NKikimrProto::EReplyStatus status, const TString& errorReason, const TActorContext& ctx) {
         for (const auto& [id, request] : std::exchange(AssimilateRequests, {})) {
-            ctx.Send(request.Sender, new TEvBlobStorage::TEvVAssimilateResult(status, errorReason, VDiskId), 0,
-                request.Cookie);
+            SendAssimilateErrorResponse(request, status, errorReason, ctx);
         }
+    }
+
+    void SendAssimilateErrorResponse(const TAssimilateRequest& request, NKikimrProto::EReplyStatus status,
+            const TString& errorReason, const TActorContext& ctx) {
+        if (IsStaleQueueRequest(request.Target, VDiskId)) {
+            status = NKikimrProto::RACE;
+        }
+        ctx.Send(request.Sender, new TEvBlobStorage::TEvVAssimilateResult(status, errorReason, VDiskId), 0,
+            request.Cookie);
     }
 
     void ExpireAssimilateRequests(TInstant now, const TActorContext& ctx) {
@@ -911,8 +946,7 @@ private:
         while (!AssimilateRequests.empty() && AssimilateRequests.begin()->second.Deadline <= now) {
             const auto node = AssimilateRequests.extract(AssimilateRequests.begin());
             const TAssimilateRequest& request = node.mapped();
-            ctx.Send(request.Sender, new TEvBlobStorage::TEvVAssimilateResult(NKikimrProto::ERROR,
-                "assimilation request timed out", VDiskId), 0, request.Cookie);
+            SendAssimilateErrorResponse(request, NKikimrProto::ERROR, "assimilation request timed out", ctx);
         }
     }
 

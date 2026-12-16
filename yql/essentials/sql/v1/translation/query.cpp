@@ -399,6 +399,12 @@ INode::TPtr CreateChangefeedDesc(const TChangefeedDescription& desc, const INode
     if (desc.Settings.Format) {
         settings = node.L(settings, node.Q(node.Y(node.Q("format"), desc.Settings.Format)));
     }
+    if (desc.Settings.Compression) {
+        settings = node.L(settings, node.Q(node.Y(node.Q("compression"), desc.Settings.Compression)));
+    }
+    if (desc.Settings.CompressionLevel) {
+        settings = node.L(settings, node.Q(node.Y(node.Q("compression_level"), desc.Settings.CompressionLevel)));
+    }
     if (desc.Settings.InitialScan) {
         settings = node.L(settings, node.Q(node.Y(node.Q("initial_scan"), desc.Settings.InitialScan)));
     }
@@ -2998,7 +3004,7 @@ public:
             for (const auto& value : Values_) {
                 Node_ = L(Node_, value.Build());
             }
-        } else if (Name_ == TStringBuf("AddFileByUrl") || Name_ == TStringBuf("SetFileOption") || Name_ == TStringBuf("AddFolderByUrl") || Name_ == TStringBuf("ImportUdfs") || Name_ == TStringBuf("SetPackageVersion") || Name_ == TStringBuf("Layer")) {
+        } else if (Name_ == TStringBuf("AddFileByUrl") || Name_ == TStringBuf("SetFileOption") || Name_ == TStringBuf("AddFolderByUrl") || Name_ == TStringBuf("ImportUdfs") || Name_ == TStringBuf("SetPackageVersion") || Name_ == TStringBuf("Layer") || Name_ == TStringBuf("DynamicLibrary")) {
             Node_ = L(Node_, BuildQuotedAtom(Pos_, Name_));
             for (const auto& value : Values_) {
                 Node_ = L(Node_, value.Build());

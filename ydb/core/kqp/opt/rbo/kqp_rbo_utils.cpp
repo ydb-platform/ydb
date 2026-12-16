@@ -6,8 +6,27 @@ namespace NKqp {
 
 using namespace NYql;
 
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props) {
+    root.PlanProps = std::move(props);
+    for (const auto& item : IterateSubtreeWithSubplans(&root, root.PlanProps)) {
+        item.Current->BindExpressionPlanProps(&root.PlanProps);
+    }
+    root.RecomputeOutputIUsSubtree();
+    root.ComputeParents();
+}
+
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props) {
     return expr.GetRawInputIUs().HasAny(props.Subplans.Bindings());
+}
+
+bool IsCostBasedIndexSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx) {
+    const auto& config = *kqpCtx.Config;
+    return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 3;
+}
+
+bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx) {
+    const auto& config = *kqpCtx.Config;
+    return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 4;
 }
 
 bool JoinOutputsLeft(const TString& joinKind) {
@@ -15,7 +34,7 @@ bool JoinOutputsLeft(const TString& joinKind) {
 }
 
 bool JoinOutputsRight(const TString& joinKind) {
-    return joinKind != "LeftOnly" && joinKind != "LeftSemi";
+    return joinKind != "LeftOnly" && joinKind != "LeftSemi" && joinKind != "LeftMark";
 }
 
 TString GetValidJoinKind(const TString& joinKind) {

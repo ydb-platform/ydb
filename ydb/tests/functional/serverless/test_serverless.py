@@ -13,6 +13,8 @@ import datetime
 import random
 import string
 
+import grpc
+
 from ydb.retries import (
     RetrySettings,
 )
@@ -21,6 +23,8 @@ from hamcrest import assert_that, contains_inanyorder, not_none, not_, only_cont
 from tornado import gen
 from tornado.ioloop import IOLoop
 
+from ydb.public.api.grpc.ydb_cms_v1_pb2_grpc import CmsServiceStub
+from ydb.public.api.protos import ydb_cms_pb2, ydb_status_codes_pb2
 from ydb.tests.oss.ydb_sdk_import import ydb
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.harness.util import LogLevels
@@ -258,21 +262,37 @@ def test_create_table_with_quotas(ydb_hostel_db, ydb_quoted_serverless_db, ydb_c
             assert "exceeded a limit" in str(excinfo.value)
 
 
-def test_create_table_with_alter_quotas(ydb_hostel_db, ydb_serverless_db, ydb_cluster, ydb_client):
-    logger.debug(
-        "test for serverless db %s over hostel db %s", ydb_serverless_db, ydb_hostel_db
-    )
+@pytest.mark.parametrize("alter_api", ["console", "cms"])
+def test_create_table_with_alter_quotas(
+    ydb_hostel_db, ydb_serverless_db, ydb_cluster, ydb_client, ydb_endpoint, alter_api
+):
+    logger.debug("test for serverless db %s over hostel db %s", ydb_serverless_db, ydb_hostel_db)
 
     database = ydb_serverless_db
 
     status = ydb_cluster.get_database_status(database)
     assert len(status.schema_operation_quotas.leaky_bucket_quotas) == 0
 
-    logger.debug("adding schema quotas to db %s", database)
-    ydb_cluster.alter_serverless_database(database, schema_quotas=((2, 60), (4, 600)))
+    schema_quotas = ((2, 60), (4, 600))
+    logger.debug("adding schema quotas to db %s via %s", database, alter_api)
+    if alter_api == "cms":
+        request = ydb_cms_pb2.AlterDatabaseRequest(path=database)
+        for bucket_size, bucket_seconds in schema_quotas:
+            request.schema_operation_quotas.leaky_bucket_quotas.add(
+                bucket_size=bucket_size, bucket_seconds=bucket_seconds
+            )
+        with grpc.insecure_channel(ydb_endpoint) as channel:
+            response = CmsServiceStub(channel).AlterDatabase(request, timeout=120)
+        assert response.operation.ready, response
+        assert response.operation.status == ydb_status_codes_pb2.StatusIds.SUCCESS, response
+        ydb_cluster.wait_tenant_up(database)
+    else:
+        ydb_cluster.alter_serverless_database(database, schema_quotas=schema_quotas)
 
     status = ydb_cluster.get_database_status(database)
-    assert len(status.schema_operation_quotas.leaky_bucket_quotas) == 2
+    assert [
+        (quota.bucket_size, quota.bucket_seconds) for quota in status.schema_operation_quotas.leaky_bucket_quotas
+    ] == list(schema_quotas)
 
     logger.info(" database is %s", database)
 
@@ -289,7 +309,7 @@ def test_create_table_with_alter_quotas(ydb_hostel_db, ydb_serverless_db, ydb_cl
             .with_column(ydb.Column('id', ydb.OptionalType(ydb.DataType.Uint64)))
             .with_column(ydb.Column('value_string', ydb.OptionalType(ydb.DataType.Utf8)))
             .with_column(ydb.Column('value_num', ydb.OptionalType(ydb.DataType.Uint64)))
-            .with_primary_key('id')
+            .with_primary_key('id'),
         )
 
     with ydb.SessionPool(driver) as pool:

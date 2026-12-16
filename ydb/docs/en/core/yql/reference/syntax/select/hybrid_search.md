@@ -20,7 +20,7 @@ LIMIT 10;
 
 A hybrid query reads through the base table and does **not** use `VIEW IndexName`: each branch's index is resolved from the corresponding `HybridRank` argument.
 
-Each `FullTextScore` branch requires a ready [fulltext_relevance](../../../../dev/fulltext-indexes.md#relevance) index. Each `Knn` branch requires a ready [vector_kmeans_tree](../../../../dev/vector-indexes.md) index with a compatible metric. Both index types can have prefixes; see [index selection and filters](#indexes-and-filters). The recall of the vector branch is controlled by [KMeansTreeSearchTopSize](vector_index.md#KMeansTreeSearchTopSize).
+Each `FullTextScore` branch requires a ready [fulltext_relevance](../../../../dev/fulltext-indexes.md#relevance) index. Each `Knn` branch requires a ready [vector_kmeans_tree](../../../../dev/vector-indexes.md) index with a compatible metric. Both index types can have prefixes; see [index selection and filters](#indexes-and-filters). The recall of the vector branch is controlled by [KMeansTreeSearchTopSize](vector_index.md#kmeanstreesearchtopsize).
 
 {% endnote %}
 
@@ -136,7 +136,7 @@ Prefix predicates restrict the corresponding index branch. Other `WHERE` predica
 
 ### Candidate pools and pagination {#candidate-pools}
 
-Set `PRAGMA ydb.HybridSearchFactor = "20";` to retrieve up to twenty times the final limit from each branch, or use `AS Limits` to set each pool explicitly. These settings control how many candidates are fused; [KMeansTreeSearchTopSize](vector_index.md#KMeansTreeSearchTopSize) separately controls exploration of the vector index.
+Set `PRAGMA ydb.HybridSearchFactor = "20";` to retrieve up to twenty times the final limit from each branch, or use `AS Limits` to set each pool explicitly. These settings control how many candidates are fused; [KMeansTreeSearchTopSize](vector_index.md#kmeanstreesearchtopsize) separately controls exploration of the vector index.
 
 Changing the final `LIMIT` also changes the default candidate pools and can change the ranking. For pagination, use fixed explicit pools large enough for the requested page. `OFFSET` is applied to the fused ranking. Vector search is approximate, and tied scores have no guaranteed order, so a stable total order across separate queries is not guaranteed.
 

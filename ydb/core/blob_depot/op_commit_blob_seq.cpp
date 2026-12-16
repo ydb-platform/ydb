@@ -14,6 +14,7 @@ namespace NKikimr::NBlobDepot {
             const ui64 AgentInstanceId;
             std::unique_ptr<TEvBlobDepot::TEvCommitBlobSeq::THandle> Request;
             std::unique_ptr<IEventHandle> Response;
+            ui64 RefillBytes = 0;
             std::vector<TBlobSeqId> BlobSeqIds;
             std::set<TBlobSeqId> FailedBlobSeqIds;
             std::set<TBlobSeqId> CanBeCollectedBlobSeqIds;
@@ -123,6 +124,11 @@ namespace NKikimr::NBlobDepot {
                         hotWriteCharge = dataBytes + footerBytes;
                     }
 
+                    if (!Self->CheckBridgeGeneration(Request->Get()->Record.GetBridgeGroupGeneration())) {
+                        responseRecord->SetBridgeGroupGeneration(Self->Config.GetBridgeGroupGeneration());
+                        finishWithError(NKikimrProto::RACE, "bridge group generation changed");
+                        continue;
+                    }
                     if (!TData::TValue::Validate(item)) {
                         finishWithError(NKikimrProto::ERROR, "TEvCommitBlobSeq item protobuf is not valid");
                         continue;
@@ -188,7 +194,7 @@ namespace NKikimr::NBlobDepot {
                         continue;
                     }
 
-                    if (auto error = Self->Data->CheckKeyAgainstBarrier(key)) {
+                    if (auto error = Self->Data->CheckKeyAgainstBarrier(key, item.GetIssueKeepFlag())) {
                         finishWithError(NKikimrProto::ERROR, TStringBuilder() << "BlobId# " << key.ToString()
                             << " is being put beyond the barrier: " << *error);
                         continue;
@@ -234,6 +240,9 @@ namespace NKikimr::NBlobDepot {
                             Self->S3Manager->OnS3WriteInFlightRemoved(/*success=*/true);
                         }
                         Self->Data->UpdateKey(key, item, txc, this);
+                        if (Request->Get()->Record.GetRefillHotWriteCredit()) {
+                            RefillBytes = Max(RefillBytes, hotWriteCharge);
+                        }
                     }
                 }
 
@@ -254,6 +263,12 @@ namespace NKikimr::NBlobDepot {
                     Self->Data->EndCommittingBlobSeqId(agent, blobSeqId);
                 }
                 Self->Data->CommitTrash(this);
+                // Charge the grant only when sending it, on the same connection that committed the PUT.
+                if (RefillBytes && agent.Connection && agent.Connection->PipeServerId == Request->Recipient) {
+                    if (const ui64 granted = Self->RefillHotWriteCredits(agent, RefillBytes)) {
+                        Response->Get<TEvBlobDepot::TEvCommitBlobSeqResult>()->Record.SetGrantedHotWriteBytes(granted);
+                    }
+                }
                 TActivationContext::Send(Response.release());
             }
         };

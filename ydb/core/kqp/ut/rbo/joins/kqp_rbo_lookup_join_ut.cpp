@@ -1,4 +1,6 @@
+#include <ydb/core/kqp/ut/common/kqp_stream_lookup_ut_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_plan_helpers.h>
 #include <ydb/public/lib/ydb_cli/common/format.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -223,6 +225,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     Y_UNIT_TEST_TWIN(LookupJoinByIndexWithConstPrefix, AllPointPrefixes) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
         appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
@@ -231,7 +234,16 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(AllPointPrefixes);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
-        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        // FIXME: Remove these zero-statistics overrides once missing table statistics are handled properly.
+        NKikimrKqp::TKqpSetting statistics;
+        statistics.SetName("OptOverrideStatistics");
+        statistics.SetValue(R"({
+            "/Root/t1": {"n_rows": 0, "byte_size": 0},
+            "/Root/t2/idx_c_b/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/t3/idx_c/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/t4/idx_c_d/indexImplTable": {"n_rows": 0, "byte_size": 0}
+        })");
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false).SetKqpSettings({statistics}));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -449,6 +461,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     Y_UNIT_TEST_QUAD(LookupJoinByNonCoveringIndexWithConstPrefix, AllPointPrefixes, CoveringPredicateIndex) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
         appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
@@ -584,6 +597,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     Y_UNIT_TEST_TWIN(LookupJoinBackToMainTable, AllPointPrefixes) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
         appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
@@ -669,22 +683,33 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
         const auto ast = TString{*explained.GetStats()->GetAst()};
 
+        // The cost-based target choice also considers the main table, with or without point prefixes.
         const auto mainLookups = StreamLookupsInto(ast, "/Root/t1");
         if (!AllPointPrefixes) {
-            // The read stays on the index chosen for the predicate, which cannot be probed by the join key.
-            UNIT_ASSERT_C(ast.Contains("/Root/t1/idx_c_x/indexImplTable"), "expected the read redirected to idx_c_x, ast:\n" << ast);
-            UNIT_ASSERT_C(mainLookups.empty(), "expected no lookup into t1, ast:\n" << ast);
+            // idx_c_x, chosen for the predicate, cannot be probed by the join key, but the main table is a target without
+            // point prefixes too: the 2 rows of t2 probe t1 by its primary key instead of reading idx_c_x.
+            UNIT_ASSERT_C(!ast.Contains("/Root/t1/idx_c_x/indexImplTable"), "expected no read of idx_c_x, ast:\n" << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(mainLookups.size(), 1, "expected a lookup join into t1, ast:\n" << ast);
             return;
         }
 
         UNIT_ASSERT_VALUES_EQUAL_C(mainLookups.size(), 1, ast);
         UNIT_ASSERT_C(mainLookups[0].Contains(R"('('"Strategy" '"LookupJoinRows"))"), "expected a lookup join into t1, ast:\n" << ast);
         UNIT_ASSERT_C(!ast.Contains("/Root/t1/idx_c_x/indexImplTable"), "expected no read of idx_c_x, ast:\n" << ast);
+
+        // The lookup join has statistics of its own, not those of its left input, and costs the lookups of both left
+        // rows, at least a probe each.
+        const auto plan = NYqlTests::GetSimplifiedPlan(TString{*explained.GetStats()->GetPlan()});
+        const auto* lookupJoin = NYqlTests::FindOperatorByStringField(plan, "JoinAlgo", "Lookup");
+        UNIT_ASSERT_C(lookupJoin, plan);
+        UNIT_ASSERT_C(lookupJoin->GetMapSafe().contains("E-Rows"), plan);
+        UNIT_ASSERT_C(lookupJoin->GetMapSafe().at("E-Cost").GetDoubleSafe() >= 2 * 1000.0, plan); // the default probe cost
     }
 
     Y_UNIT_TEST(LookupJoinByNonCoveringIndexNullablePk) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
         appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
@@ -801,6 +826,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     Y_UNIT_TEST(ReviewLookupJoinIndexVsPrimaryKey) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
         appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
@@ -890,9 +916,470 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         Cerr << "REVIEW-CHECK ast:\n" << ast << Endl;
     }
 
+    Y_UNIT_TEST_TWIN(ReverseSemiJoinTableSource, StreamLookup) {
+        TKikimrRunner kikimr(StreamLookupSettings(StreamLookup));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+
+        auto params = TParamsBuilder().AddParam("$in").BeginList()
+            .AddListItem().BeginStruct().AddMember("k").Uint32(1).EndStruct()
+            .AddListItem().BeginStruct().AddMember("k").Uint32(1).EndStruct()
+            .AddListItem().BeginStruct().AddMember("k").Uint32(5).EndStruct()
+            .EndList().Build().Build();
+        auto result = ExecQueryAndTestResult(session, R"(
+            DECLARE $in AS List<Struct<k: Uint32>>;
+            SELECT Value1 FROM `/Root/TwoShard` WHERE Key IN (SELECT k FROM AS_TABLE($in));
+        )", params, R"([[["One"]]])");
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(FindPlanNodeByKv(plan, "Name", "TableLookup").IsDefined(), StreamLookup, result.GetQueryPlan());
+        if (StreamLookup) {
+            AssertTableReads(result, "/Root/TwoShard", 1);
+        }
+    }
+
+    Y_UNIT_TEST(ReverseSemiJoinMultipleResults) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE EightShard (Key Uint64, Text String, Data Int32, PRIMARY KEY (Key))
+                WITH (PARTITION_AT_KEYS = (100, 200, 300, 400, 500, 600, 700));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO EightShard (Key, Text) VALUES
+                (1ul, "First"), (2ul, "Second"), (101ul, "Value1"), (801ul, "Value2");
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        // One transaction materializes two independent key lists and a parameterized range.
+        auto params = TParamsBuilder().AddParam("$keys").BeginList().AddListItem().Uint64(1).EndList().Build().Build();
+        auto result = session.ExecuteDataQuery(R"(
+            DECLARE $keys AS List<Uint64>;
+            SELECT Key FROM `/Root/TwoShard` WHERE Key IN (SELECT Key FROM `/Root/KeyValue`) ORDER BY Key;
+            SELECT Text FROM `/Root/EightShard` WHERE Key IN $keys;
+            SELECT Value FROM `/Root/KeyValue` WHERE Key IN (SELECT Key FROM `/Root/EightShard`) ORDER BY Key;
+        )", TTxControl::BeginTx().CommitTx(), params, TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 3);
+        CompareYson("[[[1u]];[[2u]]]", FormatResultSetYson(result.GetResultSet(0)));
+        CompareYson(R"([[["First"]]])", FormatResultSetYson(result.GetResultSet(1)));
+        CompareYson(R"([[["One"]];[["Two"]]])", FormatResultSetYson(result.GetResultSet(2)));
+        AssertTableReads(result, "/Root/TwoShard", 2);
+    }
+
+    Y_UNIT_TEST_QUAD(ReverseSemiJoinDistinctKeys, StreamLookup, PhysicalStagePeephole) {
+        auto settings = StreamLookupSettings(StreamLookup);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (id Uint32, a Uint64, b Uint32, PRIMARY KEY (id)) WITH (PARTITION_AT_KEYS = (100));
+            CREATE TABLE empty_keys (id Uint32, a Uint64, PRIMARY KEY (id));
+            CREATE TABLE dst (k Uint32, v Uint32, PRIMARY KEY (k));
+            CREATE TABLE pairs (a Uint64, b Uint32, v Uint32, PRIMARY KEY (a, b));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        // (1, 2) occurs on both shards. An overflowing cast of 2^32 + 3 must find neither key 3 nor NULL.
+        auto data = session.ExecuteDataQuery(R"(
+            REPLACE INTO src (id, a, b) VALUES
+                (1u, 1ul, 2u), (2u, 1ul, 3u), (3u, NULL, 2u),
+                (101u, 1ul, 2u), (102u, 2ul, 3u), (103u, 4294967299ul, 2u), (104u, 2ul, NULL);
+            REPLACE INTO dst (k, v) VALUES (NULL, 0u), (1u, 10u), (2u, 20u), (3u, 30u);
+            REPLACE INTO pairs (a, b, v) VALUES
+                (1ul, 2u, 1u), (1ul, 3u, 2u), (2ul, 3u, 3u), (2ul, 2u, 4u), (2ul, NULL, 5u), (NULL, 2u, 6u);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(data.IsSuccess(), data.GetIssues().ToString());
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto check = [&](const TString& query, const TString& expected, const TString& table = {}, ui64 reads = 0) {
+            auto result = querySession.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            if (!table.empty()) {
+                AssertTableStats(result, table, {.ExpectedReads = reads});
+            }
+        };
+        check("SELECT v FROM dst WHERE k IN (SELECT a FROM src) ORDER BY v",
+              "[[[10u]];[[20u]]]", "/Root/dst", 2);
+        check("SELECT v FROM dst WHERE k IN (SELECT a FROM src WHERE b = 2u)", "[[[10u]]]", "/Root/dst", 1);
+        check("SELECT v FROM dst WHERE k IN (SELECT a FROM empty_keys)", "[]", "/Root/dst", 0);
+        check("SELECT p.v FROM pairs AS p WHERE EXISTS (SELECT 1 FROM src AS s WHERE p.b = s.b AND p.a = s.a) ORDER BY p.v",
+              "[[[1u]];[[2u]];[[3u]]]", "/Root/pairs", 3);
+        // A primary key lookup alone cannot enforce the extra equality on v.
+        check("SELECT p.v FROM pairs AS p WHERE EXISTS (SELECT 1 FROM src AS s "
+              "WHERE p.a = s.a AND p.b = s.b AND p.v = s.b) ORDER BY p.v", "[[[3u]]]");
+        check("SELECT p.v FROM pairs AS p WHERE NOT EXISTS (SELECT 1 FROM src AS s WHERE p.a = s.a AND p.b = s.b) ORDER BY p.v",
+              "[[[4u]];[[5u]];[[6u]]]");
+        // Streaming probes src by id. With streaming disabled, materialize the ids and probe dst.
+        check("SELECT v FROM dst WHERE k IN (SELECT id FROM src) ORDER BY v",
+              "[[[10u]];[[20u]];[[30u]]]", StreamLookup ? "/Root/src" : "/Root/dst", 3);
+    }
+
+    // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an
+    // integer to another integer, Utf8 to String. A value out of the range of the column must find no row, as a hash join
+    // finds none. A lookup join over other types falls back to a map join: a shuffle join would partition each side by
+    // its own key type and lose the matches of 4.0 and 4. Below level 4 nothing is cast, so every lookup join over keys
+    // of different types falls back to a map join, as before.
+    Y_UNIT_TEST_TWIN(LookupJoinKeyTypes, CostBased) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(CostBased ? 4 : 3);
+        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto schemeResult = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (
+                id  Int64 NOT NULL,
+                k32 Int32,
+                k64 Int64,
+                kd  Double,
+                ks  Utf8,
+                PRIMARY KEY (id)
+            );
+
+            CREATE TABLE `/Root/r64` (
+                id Int64 NOT NULL,
+                v  Int64,
+                PRIMARY KEY (id)
+            );
+
+            CREATE TABLE `/Root/r32` (
+                id Int32 NOT NULL,
+                v  Int64,
+                PRIMARY KEY (id)
+            );
+
+            CREATE TABLE `/Root/rs` (
+                id String NOT NULL,
+                v  Int64,
+                PRIMARY KEY (id)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        // k64 of the last row is 2^32 + 2: a cast which wraps it around to Int32 would find the row 2 of r32
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 10; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int64(id)
+                    .AddMember("k32").OptionalInt32(id * 2)
+                    .AddMember("k64").OptionalInt64(id == 9 ? (i64(1) << 32) + 2 : id * 2)
+                    .AddMember("kd").OptionalDouble(id == 1 ? 2.5 : id * 2.0)
+                    .AddMember("ks").OptionalUtf8(ToString(id * 2))
+                    .EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/l", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        for (const TString table : {"r64", "r32", "rs"}) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 10; ++id) {
+                auto& row = rows.AddListItem().BeginStruct();
+                if (table == "r64") {
+                    row.AddMember("id").Int64(id);
+                } else if (table == "r32") {
+                    row.AddMember("id").Int32(id);
+                } else {
+                    row.AddMember("id").String(ToString(id));
+                }
+                row.AddMember("v").OptionalInt64(id + 100).EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/" + table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        struct TCase {
+            TString Name;
+            TString LeftKey;
+            TString RightTable;
+            TString JoinKind;
+            bool Lookup;
+            TString Expected;
+        };
+        const TString matched = R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]]])";
+        const TVector<TCase> cases = {
+            {"same type", "k64", "r64", "JOIN", true, matched},
+            {"Int32 to Int64", "k32", "r64", "JOIN", true, matched},
+            {"Int64 to Int32, 2^32 + 2 out of range", "k64", "r32", "JOIN", true, matched},
+            {"Int64 to Int32, left join", "k64", "r32", "LEFT JOIN", true,
+             R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
+            {"Utf8 to String", "ks", "rs", "JOIN", true, matched},
+            {"Double to Int64, not cast, map join", "kd", "r64", "JOIN", false, R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+        };
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto& c : cases) {
+            // Over 5000 left rows, so only the cost decides, and a right side too large for a map join
+            const TString query = TStringBuilder() << R"(
+                PRAGMA ydb.OptimizerHints = 'Rows(l # 100000) Bytes(l # 2400000) Rows(r # 100000000) Bytes(r # 1600000000)';
+                SELECT l.id, r.v
+                FROM `/Root/l` AS l
+                )" << c.JoinKind << " `/Root/" << c.RightTable << R"(` AS r
+                  ON l.)" << c.LeftKey << R"( = r.id
+                ORDER BY l.id;
+            )";
+
+            auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                    NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess(), c.Name << ": " << explained.GetIssues().ToString());
+            const auto ast = TString{*explained.GetStats()->GetAst()};
+
+            auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), c.Name << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), c.Expected, c.Name);
+
+            const bool sameType = c.LeftKey == "k64" && c.RightTable == "r64";
+            if (!CostBased) {
+                // Level 3 forces the lookup join, and the rewrite falls back to a map join over keys of different types
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpIndexLookupJoin"), sameType, c.Name << "\n" << ast);
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("DqCnBroadcast"), !sameType, c.Name << "\n" << ast);
+                continue;
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpIndexLookupJoin"), c.Lookup, c.Name << "\n" << ast);
+            if (!c.Lookup) {
+                // The fallback of the rewrite is a map join, which broadcasts the right side
+                UNIT_ASSERT_C(ast.Contains("DqCnBroadcast"), c.Name << "\n" << ast);
+            } else if (!sameType) {
+                UNIT_ASSERT_C(ast.Contains("SafeCast"), c.Name << "\n" << ast);
+            }
+        }
+    }
+
+    // From level 4 on the CBO chooses a lookup join only where the rewrite rule builds one. A lookup join the rewrite rule
+    // gives up on runs as a shuffle join, which the CBO did not cost: a right side filter the lookup can not apply, a join
+    // kind without lookup joins, IS NOT DISTINCT FROM keys, stream lookup joins off. Two join keys on one right column are
+    // rewritten instead. Below level 4 the CBO chooses as before, so the levels can be compared.
+    Y_UNIT_TEST_QUAD(LookupJoinChosenOnlyWhereRewritten, CostBased, StreamLookup) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(CostBased ? 4 : 3);
+        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
+        appConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(StreamLookup);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto schemeResult = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (
+                id Int64 NOT NULL,
+                k  Int64,
+                a  Int64,
+                PRIMARY KEY (id)
+            );
+
+            CREATE TABLE `/Root/r` (
+                id Int64 NOT NULL,
+                v  Int64,
+                PRIMARY KEY (id)
+            );
+
+            CREATE TABLE `/Root/t` (
+                x Int64 NOT NULL,
+                PRIMARY KEY (x)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        // a equals k on the even rows only
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 10; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int64(id)
+                    .AddMember("k").OptionalInt64(id * 2)
+                    .AddMember("a").OptionalInt64(id % 2 ? id * 2 + 1 : id * 2)
+                    .EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/l", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 10; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int64(id)
+                    .AddMember("v").OptionalInt64(id + 100)
+                    .EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/r", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            rows.AddListItem().BeginStruct().AddMember("x").Int64(103).EndStruct();
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/t", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        struct TCase {
+            TString Name;
+            TString Query;
+            TString Expected;
+            // The rewrite rule builds a lookup join for the case
+            bool Rewritable;
+        };
+        const TVector<TCase> cases = {
+            // The subquery is computed before the join, so the filter applies to the fetched rows
+            {"filter with a subquery on the right side, control",
+             "SELECT l.id, r.v FROM `/Root/l` AS l JOIN `/Root/r` AS r ON l.k = r.id WHERE r.v > (SELECT MIN(x) FROM `/Root/t`) ORDER BY l.id;",
+             R"([[2;[104]];[3;[106]];[4;[108]]])", true},
+            {"full join",
+             "SELECT COUNT(*), COUNT(l.id), COUNT(r.id) FROM `/Root/l` AS l FULL JOIN `/Root/r` AS r ON l.k = r.id;",
+             R"([[15u;10u;10u]])", false},
+            {"two join keys on one right column",
+             "SELECT l.id, r.v FROM `/Root/l` AS l JOIN `/Root/r` AS r ON l.k = r.id AND l.a = r.id ORDER BY l.id;",
+             R"([[0;[100]];[2;[104]];[4;[108]]])", true},
+            {"same column once, control",
+             "SELECT l.id, r.v FROM `/Root/l` AS l JOIN `/Root/r` AS r ON l.k = r.id ORDER BY l.id;",
+             R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]]])", true},
+        };
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto& c : cases) {
+            // Few left rows and a large right side, so a lookup join is the cheapest where it is possible
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.OptimizerHints = 'Rows(l # 10) Bytes(l # 240) Rows(r # 100000000) Bytes(r # 1600000000)';\n"
+                << c.Query;
+
+            auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), c.Name << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), c.Expected, c.Name);
+
+            auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                    NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess(), c.Name << ": " << explained.GetIssues().ToString());
+            const auto ast = TString{*explained.GetStats()->GetAst()};
+            const auto plan = TString{*explained.GetStats()->GetPlan()};
+
+            // A join the CBO chose as a lookup join is named (Lookup) in the plan even when the rewrite rule gave up on it
+            const bool chosen = plan.Contains("Join (Lookup)");
+            const bool rewritten = ast.Contains("KqpIndexLookupJoin");
+            Cerr << "[" << c.Name << "] level " << (CostBased ? 4 : 3) << ", stream lookup " << StreamLookup
+                 << ": chosen " << chosen << ", rewritten " << rewritten << Endl;
+            if (CostBased) {
+                UNIT_ASSERT_VALUES_EQUAL_C(chosen, rewritten, c.Name << "\n" << plan << "\n" << ast);
+                UNIT_ASSERT_VALUES_EQUAL_C(rewritten, c.Rewritable && StreamLookup, c.Name << "\n" << plan << "\n" << ast);
+            }
+        }
+    }
+
+    // The prefix of the primary key is predicted to one point, a = 2, but the extractor counts one per branch of the Or, two,
+    // which is over the limit of a left join. The chooser has to take the next target, the prefix c = 1 of the index, instead
+    // of giving up the lookup join.
+    Y_UNIT_TEST(LookupJoinPrefixFallback) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(3);
+        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
+        appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
+        appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto schemeResult = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (
+                k Int64 NOT NULL,
+                PRIMARY KEY (k)
+            );
+
+            CREATE TABLE `/Root/r` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                c Int64,
+                v Int64,
+                PRIMARY KEY (a, b)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 k : {1, 2, 3}) {
+                rows.AddListItem().BeginStruct().AddMember("k").Int64(k).EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/l", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (const auto& [a, b, c, v] : TVector<std::tuple<i64, i64, i64, i64>>{{2, 1, 1, 10}, {2, 2, 1, 20}, {1, 1, 1, 30}, {2, 3, 0, 40}}) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("a").Int64(a)
+                    .AddMember("b").Int64(b)
+                    .AddMember("c").OptionalInt64(c)
+                    .AddMember("v").OptionalInt64(v)
+                    .EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/r", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        // Added after the rows, since BulkUpsert does not write to a table with a synchronous index
+        schemeResult = session.ExecuteSchemeQuery("ALTER TABLE `/Root/r` ADD INDEX ix_cb GLOBAL ON (c, b) COVER (v);").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        const TString query = R"(
+            SELECT l.k, r.v
+            FROM `/Root/l` AS l
+            LEFT JOIN (SELECT b, v FROM `/Root/r` WHERE (a = 1 OR a = 2) AND a >= 2 AND c = 1) AS r
+              ON l.k = r.b
+            ORDER BY l.k;
+        )";
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), R"([[1;[10]];[2;[20]];[3;#]])");
+
+        auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        const auto ast = TString{*explained.GetStats()->GetAst()};
+
+        UNIT_ASSERT_C(ast.Contains("KqpIndexLookupJoin"), ast);
+        UNIT_ASSERT_C(!StreamLookupsInto(ast, "/Root/r/ix_cb/indexImplTable").empty(), ast);
+    }
+
     Y_UNIT_TEST(LookupJoins_newRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
         appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
@@ -901,7 +1388,18 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
-        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        // FIXME: Remove these zero-statistics overrides once missing table statistics are handled properly.
+        NKikimrKqp::TKqpSetting statistics;
+        statistics.SetName("OptOverrideStatistics");
+        statistics.SetValue(R"({
+            "/Root/Table": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table/Index1_12/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table/Index1_212/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table2": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table2/Index2_21/indexImplTable": {"n_rows": 0, "byte_size": 0},
+            "/Root/Table2/Index2_212/indexImplTable": {"n_rows": 0, "byte_size": 0}
+        })");
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false).SetKqpSettings({statistics}));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -1146,9 +1644,11 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             const char* ExpectedYson = nullptr;
         };
 
+        // Wide rows (10 KB) make probing 100 rows by key cheaper than hashing the probed table
+        // So the cost-based lookup join target keeps the lookups this test checks.
         const TVector<TCase> cases = {
             {"two lookups by primary key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t2.b AS t2b, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t2` AS t2 ON t1.b = t2.a
@@ -1157,7 +1657,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 2},
 
             {"lookup probed by a column of a previous lookup", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c, t4.b AS t4b
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t3` AS t3 ON t1.c = t3.a AND t1.d = t3.b
@@ -1166,7 +1666,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 2},
 
             {"three lookups, a filter and an aggregation", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t4.b AS t4b, COUNT(*) AS cnt, SUM(t1.e * t3.d) AS total
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t2` AS t2 ON t1.b = t2.a
@@ -1178,7 +1678,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 3},
 
             {"left join chain keeps unmatched rows", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t2.b AS t2b, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     LEFT JOIN `/Root/t2` AS t2 ON t1.b = t2.a
@@ -1187,14 +1687,14 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 2},
 
             {"aggregation over an unmatched left join", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT COUNT(*) AS total, COUNT(t2.b) AS matched, SUM(t1.e) AS e
                 FROM `/Root/t1` AS t1
                     LEFT JOIN `/Root/t2` AS t2 ON t1.b = t2.a;
             )", 1},
 
             {"key prefix lookup with several matches per key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, COUNT(*) AS cnt, SUM(t3.d) AS total
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t3` AS t3 ON t1.c = t3.a
@@ -1203,7 +1703,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"predicate on the probed side", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t3` AS t3 ON t1.c = t3.a
@@ -1212,7 +1712,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"self join by primary key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT x.a AS a, y.e AS e
                 FROM `/Root/t1` AS x
                     INNER JOIN `/Root/t1` AS y ON x.b = y.a
@@ -1220,7 +1720,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"point predicate ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t3` AS t3 ON t1.d = t3.b
@@ -1238,7 +1738,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
 
             // Point predicate is ok with 2 points for inner join.
             {"several point predicates ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t3` AS t3 ON t1.d = t3.b
@@ -1247,7 +1747,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"null point predicate ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t3` AS t3 ON t1.d = t3.b
@@ -1256,7 +1756,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"point predicate on a join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t3` AS t3 ON t1.c = t3.a AND t1.d = t3.b
@@ -1265,7 +1765,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"left join with a point predicate ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     LEFT JOIN (SELECT * FROM `/Root/t3` WHERE a = 2) AS t3 ON t1.d = t3.b
@@ -1274,7 +1774,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
 
             // Here is a bug for old optimizer, we cannot use stream lookup join for point predicates > 1 with left joins.
             {"left join with several point predicates ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     LEFT JOIN (SELECT * FROM `/Root/t3` WHERE a IN (1, 2)) AS t3 ON t1.d = t3.b
@@ -1284,7 +1784,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
              R"([[4];["p2a"]];[[5];["p1a"]];[[5];["p2a"]];[[6];["p1a"]];[[6];["p2a"]];[[7];["p1a"]];[[7];["p2a"]]])"},
 
             {"semi join from an in subplan", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a
                 FROM `/Root/t1` AS t1
                 WHERE t1.c IN (SELECT a FROM `/Root/t3`)
@@ -1292,7 +1792,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"left only join from subselect", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a
                 FROM `/Root/t1` AS t1
                 WHERE t1.a NOT IN (SELECT a FROM `/Root/t2`)
@@ -1301,7 +1801,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
 
             // No optional keys.
             {"left only join on not null columns", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t6 # 100) Bytes(t6 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t6 # 100) Bytes(t6 # 1000000)';
                 SELECT t6.a AS a
                 FROM `/Root/t6` AS t6
                 WHERE t6.a NOT IN (SELECT a FROM `/Root/t6` WHERE b = 2)
@@ -1309,7 +1809,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"semi join with a filtered probed side", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a
                 FROM `/Root/t1` AS t1
                 WHERE t1.c IN (SELECT a FROM `/Root/t3` WHERE d >= 30)
@@ -1317,7 +1817,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"left only join with a filtered probed side", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a
                 FROM `/Root/t1` AS t1
                 WHERE t1.a NOT IN (SELECT a FROM `/Root/t3` WHERE d >= 30 AND d <= 50)
@@ -1325,7 +1825,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 0},
 
             {"semi join with a point predicate ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a
                 FROM `/Root/t1` AS t1
                 WHERE t1.d IN (SELECT b FROM `/Root/t3` WHERE a = 2)
@@ -1333,7 +1833,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"left only join with a point predicate ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a
                 FROM `/Root/t1` AS t1
                 WHERE t1.d NOT IN (SELECT b FROM `/Root/t3` WHERE a = 2)
@@ -1341,7 +1841,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 0},
 
             {"semi join with several point predicates ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a
                 FROM `/Root/t1` AS t1
                 WHERE t1.d IN (SELECT b FROM `/Root/t3` WHERE a IN (1, 2))
@@ -1350,7 +1850,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
              R"([[[1]];[[2]];[[3]];[[4]];[[5]];[[6]];[[7]]])"},
 
             {"left only join with several point predicates ahead of the join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a
                 FROM `/Root/t1` AS t1
                 WHERE t1.d NOT IN (SELECT b FROM `/Root/t3` WHERE a IN (1, 2))
@@ -1359,24 +1859,24 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
              R"([])"},
 
             {"join key is not a key prefix", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t3` AS t3 ON t1.d = t3.b
                 ORDER BY a, t3c;
             )", 0},
 
-            // Need support for cast.
+            // The key is cast to the type of the key column.
             {"join key types differ", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t2.b AS t2b
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t2` AS t2 ON t1.f = t2.a
                 ORDER BY a;
-            )", 0},
+            )", 1},
 
             {"inner join with a residual non-key join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t5.d AS t5d
                 FROM `/Root/t1` AS t1
                     INNER JOIN `/Root/t5` AS t5 ON t1.b = t5.a AND t1.c = t5.b
@@ -1384,7 +1884,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             )", 1},
 
             {"left join with a residual non-key join key", R"(
-                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t5.d AS t5d
                 FROM `/Root/t1` AS t1
                     LEFT JOIN `/Root/t5` AS t5 ON t1.b = t5.a AND t1.c = t5.b
@@ -1401,6 +1901,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         auto runQueries = [&](bool newRbo) {
             NKikimrConfig::TAppConfig appConfig;
             appConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
+            appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             if (!PhysicalStagePeephole) {
                 appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(false);
             }

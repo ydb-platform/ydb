@@ -68,11 +68,7 @@ void CheckWriteMode(const TModeCase& mode) {
     setup->Write(topic, "msg-2", 0);
     Sleep(TDuration::Seconds(2));
 
-    SetWriteMode(setup, topic, mode.Mode);
     auto& runtime = setup->GetRuntime();
-    AssertWriteRejected(runtime, topic, mode);
-
-    // Consumer operations do not write to the topic and stay allowed, as on the tablet.
     CreateReaderActor(runtime, {
         .DatabasePath = "/Root",
         .TopicName = topic,
@@ -87,6 +83,10 @@ void CheckWriteMode(const TModeCase& mode) {
     const auto first = read->Messages[0].MessageId;
     const auto second = read->Messages[1].MessageId;
 
+    SetWriteMode(setup, topic, mode.Mode);
+    AssertWriteRejected(runtime, topic, mode);
+
+    // Operations on messages received before the mode change stay allowed.
     CreateMessageDeadlineChangerActor(runtime, {
         .DatabasePath = "/Root",
         .TopicName = topic,
@@ -103,6 +103,18 @@ void CheckWriteMode(const TModeCase& mode) {
         .Messages = {second},
     });
     AssertChangeSucceeded(runtime);
+
+    // The unlocked message must stay hidden while the topic is unavailable/prohibited.
+    CreateReaderActor(runtime, {
+        .DatabasePath = "/Root",
+        .TopicName = topic,
+        .Consumer = Consumer,
+        .WaitTime = TDuration::Seconds(1),
+    });
+    read = GetReadResponse(runtime);
+    UNIT_ASSERT_VALUES_EQUAL_C(read->Status, Ydb::StatusIds::SUCCESS, read->ErrorDescription);
+    UNIT_ASSERT(read->ErrorDescription.empty());
+    UNIT_ASSERT(read->Messages.empty());
 
     CreateCommitterActor(runtime, {
         .DatabasePath = "/Root",
@@ -131,6 +143,16 @@ void CheckWriteMode(const TModeCase& mode) {
         UNIT_ASSERT_C(TInstant::Now() < deadline, "Writes were not allowed after the write mode change");
         Sleep(TDuration::MilliSeconds(100));
     }
+
+    CreateReaderActor(runtime, {
+        .DatabasePath = "/Root",
+        .TopicName = topic,
+        .Consumer = Consumer,
+        .WaitTime = TDuration::Seconds(1),
+    });
+    read = GetReadResponse(runtime);
+    UNIT_ASSERT_VALUES_EQUAL_C(read->Status, Ydb::StatusIds::SUCCESS, read->ErrorDescription);
+    UNIT_ASSERT_VALUES_EQUAL(read->Messages.size(), 1);
 }
 
 } // namespace

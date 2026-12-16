@@ -544,12 +544,19 @@ void FillLocalBloomFilterSetting(TIndexDescription::TLocalBloomFilterDescription
 void FillLocalBloomNgramFilterSetting(TIndexDescription::TLocalBloomNgramFilterDescription& desc,
     const TString& name, const TString& value, TString& error);
 
-struct TColumnFamily {
+struct TDataPlacementSettings {
     TString Name;
     TMaybe<TString> Data;
     TMaybe<TString> Compression;
     TMaybe<i32> CompressionLevel;
     TMaybe<TString> CacheMode;
+};
+
+struct TColumnFamily : TDataPlacementSettings {};
+
+struct TTier : TDataPlacementSettings {
+    TMaybe<bool> KeyIndexInDescriptor;
+    TMaybe<bool> GroupIndexesInDescriptor;
 };
 
 struct TTtlSettings {
@@ -661,10 +668,17 @@ struct TColumnEncoding {
 using TColumnEncodingsList = TVector<TColumnEncoding>;
 
 struct TDefaultExpressionColumnInfo {
+    static constexpr ui32 CurrentExprTextVersion = 1;
+
     TString ExprText;
-    NYql::TExprNode::TPtr Expr; // Compiled ExprText
+    ui32 ExprTextVersion = CurrentExprTextVersion;
     TVector<TString> Dependencies;
     bool Stored = false;
+    bool Writable = false;
+
+    bool IsGenerated() const {
+        return !Writable;
+    }
 };
 
 struct TKikimrColumnMetadata {
@@ -755,7 +769,9 @@ struct TKikimrColumnMetadata {
             const auto& defaultExpression = message->GetDefaultFromExpression();
             DefaultExpression = TDefaultExpressionColumnInfo{};
             DefaultExpression->ExprText = defaultExpression.GetExprText();
+            DefaultExpression->ExprTextVersion = defaultExpression.GetExprTextVersion();
             DefaultExpression->Stored = defaultExpression.GetStored();
+            DefaultExpression->Writable = defaultExpression.GetWritable();
             DefaultExpression->Dependencies.assign(defaultExpression.GetDependencies().begin(), defaultExpression.GetDependencies().end());
         }
     }
@@ -805,7 +821,9 @@ struct TKikimrColumnMetadata {
         if (DefaultExpression) {
             auto& defaultExpression = *message->MutableDefaultFromExpression();
             defaultExpression.SetExprText(DefaultExpression->ExprText);
+            defaultExpression.SetExprTextVersion(DefaultExpression->ExprTextVersion);
             defaultExpression.SetStored(DefaultExpression->Stored);
+            defaultExpression.SetWritable(DefaultExpression->Writable);
             for (const auto& dep : DefaultExpression->Dependencies) {
                 defaultExpression.AddDependencies(dep);
             }
@@ -1092,6 +1110,7 @@ struct TKikimrTableMetadata : public TThrRefBase {
     TVector<TMultiColumnStatisticsDescription> MultiColumnStatistics;
 
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
     TTableSettings TableSettings;
 
     std::variant<std::monostate, TExternalTable, TExternalDataSource> ExternalSource;
@@ -1374,6 +1393,7 @@ struct TCreateTableStoreSettings {
     TVector<TString> ColumnOrder;
     TVector<TIndexDescription> Indexes;
     TVector<TColumnFamily> ColumnFamilies;
+    TVector<TTier> Tiers;
 };
 
 struct TAlterTableStoreSettings {
@@ -1757,6 +1777,7 @@ public:
         TString QueryPlan;
         TIntrusivePtr<NActors::TProtoArenaHolder> ProtobufArenaPtr;
         TMaybe<ui16> SqlVersion;
+        std::optional<TString> PreCboSnapshot;
         google::protobuf::RepeatedPtrField<NKqpProto::TResultSetMeta> ResultSetsMeta;
         bool NeedToSplit = false;
         bool AllowCache = true;

@@ -32,10 +32,9 @@ ENDIF()
 
 SRCS(
     abstract.cpp
-    stream_logic.cpp
+    short_circuit_logic.cpp
     visitor.cpp
     index.cpp
-    header.cpp
     execution.cpp
     graph_optimization.cpp
     graph_execute.cpp
@@ -45,7 +44,7 @@ SRCS(
     aggr_keys.cpp
     aggr_common.cpp
     filter.cpp
-    distinct_marker.cpp
+    deduplication.cpp
     projection.cpp
     assign_const.cpp
     assign_internal.cpp

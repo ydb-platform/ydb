@@ -186,7 +186,7 @@ void TWriteSessionActor::CheckACL(const TActorContext& ctx) {
         ACLCheckInProgress = false;
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
         }
     } else {
         TString errorReason = Sprintf("access to topic '%s' denied for '%s' due to 'no WriteTopic rights', Marker# PQ1125",
@@ -430,7 +430,7 @@ void TWriteSessionActor::Handle(TEvDescribeTopicsResponse::TPtr& ev, const TActo
         SessionsWithoutAuth.Inc();
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
             return;
         }
     }
@@ -489,6 +489,40 @@ void TWriteSessionActor::Handle(TEvTicketParser::TEvAuthorizeTicketResult::TPtr&
     CheckACL(ctx);
 }
 
+
+void TWriteSessionActor::CheckAccountWriteAccess(const TActorContext& ctx) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            || !AppData(ctx)->FeatureFlags.GetEnablePQWriteSessionClusterTrackerCheck()) {
+        DiscoverPartition(ctx);
+        return;
+    }
+    ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
+        new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList);
+}
+
+void TWriteSessionActor::Handle(
+        NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const TActorContext& ctx) {
+    const auto& list = ev->Get()->ClustersList;
+    if (!ev->Get()->Success || !list || !list->LocalCluster) {
+        CloseSession("cluster information unavailable", NPersQueue::NErrorCode::INITIALIZING, ctx);
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    bool enabled = list->LocalCluster->IsEnabled;
+    const auto it = list->Accounts.find(account);
+    if (it != list->Accounts.end()) {
+        const auto writeOverride = it->second.ClusterClientWriteOverrides.find(list->LocalCluster->Name);
+        if (writeOverride != it->second.ClusterClientWriteOverrides.end()) {
+            enabled = writeOverride->second;
+        }
+    }
+    if (!enabled) {
+        CloseSession("account disabled", NPersQueue::NErrorCode::CLUSTER_DISABLED, ctx);
+        return;
+    }
+    DiscoverPartition(ctx);
+}
 
 void TWriteSessionActor::DiscoverPartition(const NActors::TActorContext& ctx) {
     if (const auto error = GetWriteModeError(Config.GetPQTabletConfig())) {
@@ -918,7 +952,36 @@ void TWriteSessionActor::Handle(TEvPQProxy::TEvWrite::TPtr& ev, const TActorCont
 
 
 void TWriteSessionActor::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->ErrorCode == NPersQueue::NErrorCode::CLUSTER_DISABLED
+            && ev->Get()->ClustersList) {
+        // Check the account at init once the topic schema is resolved.
+        if (!FullConverter) {
+            return;
+        }
+        TString account = FullConverter->GetAccount();
+        account.to_lower();
+        const auto& accounts = ev->Get()->ClustersList->Accounts;
+        const auto it = accounts.find(account);
+        if (it != accounts.end()) {
+            const auto& overrides = it->second.ClusterClientWriteOverrides;
+            const auto writeOverride = overrides.find(LocalDC);
+            if (writeOverride != overrides.end() && writeOverride->second) {
+                return;
+            }
+        }
+    }
     CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+}
+
+void TWriteSessionActor::Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const TActorContext& ctx) {
+    if (!FullConverter) {
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    if (ev->Get()->Account == account) {
+        CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+    }
 }
 
 

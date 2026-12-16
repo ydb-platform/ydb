@@ -3206,7 +3206,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                 (SELECT 101 AS id) AS xx
             LEFT JOIN
                 (SELECT * FROM `/Root/Join2` AS a1 FULL JOIN (SELECT 101 AS id) AS yy ON (a1.Key1 = yy.id)) AS yy
-            ON (xx.id = Coalesce(yy.id));
+            ON (xx.id = Coalesce(yy.id))
+            ORDER BY Key2;
         )"), TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
@@ -4603,8 +4604,11 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(SequentialReadsPragma, Enabled) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(SequentialReadsPragma, Enabled, NewRbo) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

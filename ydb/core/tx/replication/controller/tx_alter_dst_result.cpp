@@ -70,11 +70,19 @@ public:
             }
             target->UpdateConfig(Replication->GetConfig());
 
+            // A destination success says nothing about the source: while the stream is failed,
+            // its issue is still the live one and PAUSE never resets it.
+            if (target->GetStreamState() != TReplication::EStreamState::Error) {
+                target->SetIssue({});
+            }
+
             YDB_LOG_NOTICE_CTX(ctx, "Target dst altered",
                 {"rid", rid},
                 {"tid", tid});
 
-            if (!removing && Replication->CheckAlterDone()) {
+            // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
+            const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
+            if (!removing && !deferred && Replication->CheckAlterDone()) {
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});
@@ -96,6 +104,7 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        Self->EraseSchemaSyncOnDone(db, *Replication);
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())

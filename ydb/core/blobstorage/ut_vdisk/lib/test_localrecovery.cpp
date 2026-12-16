@@ -131,8 +131,8 @@ public:
 
 
 void TManyMultiPutsTest::operator ()(TConfiguration *conf) {
-    conf->ActorSystem1->Register(new TManyMultiPutsActor(conf, WaitForCompaction, MsgNum, BatchSize,
-                                                         MsgSize, HandleClass, BadSteps));
+    conf->ActorSystem1->Register(new TManyMultiPutsActor(conf, WaitForCompaction, MsgNum, MsgSize,
+                                                         BatchSize, HandleClass, BadSteps));
 }
 
 ///////////////////////////////////////////////////////////////////////////

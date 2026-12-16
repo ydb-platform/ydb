@@ -50,9 +50,15 @@ The later recovery listing still supplies the records to the dirty map.
 
 `DoListPBuffers` snapshots all non-removed DBG slots, including appended hosts,
 and passes that host mask to [TRestoreRequestExecutor](../restore_request.cpp).
-The executor lists every selected host and reports success only after all have
-responded. Temporarily unavailable hosts remain in the mask and a listing error
-is returned as an error. The DBG aggregates PB metadata by vChunk through
+The executor lists every selected host once and replies after all have
+responded, naming the hosts whose list failed. Temporarily unavailable hosts
+remain in the mask. The DBG keeps the collected records and lists the failed
+hosts again with an exponential backoff from 100 ms to 10 s and no attempt
+limit, so a listing error never publishes a partial list. A host cannot be
+removed until the list is published: before that the drain check sees no
+records. The retry stops when the DBG is destroyed or its tablet generation is
+blocked. A vChunk stop wakes the IO waiting for the restore with an error. The
+DBG aggregates PB metadata by vChunk through
 `RestoreDBGPBuffers`. `TVChunk::UpdateDirtyMap` inserts each recovered record's
 original `(Generation, Lsn)`, range and host into the dirty map. Reads and
 writes wait for the vChunk's dirty-map readiness future.
@@ -76,7 +82,7 @@ The per-record progression is:
 PendingWrite -- write quorum --> Written --> Flushing --> Flushed
 IncompleteWrite -- restored quorum --^                     |
                                                           v
-                                                       Erasing --> Erased
+                                                        Erased
 ```
 
 [TVChunk::DoFlush](../vchunk.cpp) obtains dirty-map hints and creates one
@@ -108,11 +114,16 @@ persistence. The cleanup timer retries small tails when no writes or flushes
 are in flight. Its forced pass still honors read locks, host availability and
 the persist-before-erase condition.
 
-Explicit erase batches target the PB positions where writes were requested,
-including handoffs. They are separate requests to each PB. Failed erases are
-eligible for retry. A disabled host does not answer erases, so a flushed
-record whose only unerased copies are on disabled hosts cannot be finished by
-an explicit erase. The restore barrier of the vChunk finishes such records:
+Explicit erase batches erase by lsn. They target the PB positions, handoffs
+included, where every write got a response and none of them failed. They are
+separate requests to each PB. Failed erases are eligible for retry. An erase of
+a missing key responds `OK`, so it cannot prove that a write which failed or
+never responded will not land later. A disabled host does not respond to
+erases. A host that has a copy and a write still in flight is waited for: a
+success is erased by lsn, a failure is left to the barrier. The restore barrier
+of the vChunk finishes a flushed record whose only unerased copies are on
+disabled hosts, on hosts where a write failed, or on hosts where no copy was
+observed:
 
 1. The dirty map takes the largest key among such records that no read holds
    as the barrier target. The target stays below every record that is not
@@ -122,7 +133,7 @@ an explicit erase. The restore barrier of the vChunk finishes such records:
 3. Once that state is committed, the records at or below the barrier count as
    erased and leave the dirty map.
 4. On restart, recovery skips PB copies at or below the persisted barrier. The
-   copies left on disabled hosts are removed by PB barrier cleanup, which is a
+   copies left on these hosts are removed by PB barrier cleanup, which is a
    separate mechanism; see
    [Barrier cleanup and deletion](#barrier-cleanup-and-deletion).
 

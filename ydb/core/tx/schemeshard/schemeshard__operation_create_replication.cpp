@@ -22,8 +22,24 @@ namespace {
 struct IStrategy {
     virtual TPathElement::EPathType GetPathType() const = 0;
     virtual bool Validate(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc, const TOperationContext& context) const = 0;
+    virtual bool ValidateNewPath(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc) const = 0;
     virtual void Proccess(NKikimrReplication::TReplicationConfig& config, const TString& owner) const = 0;
 };
+
+// Root kinds are not checked here: the source is another cluster, the controller checks them.
+bool QualifiesForSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
+    using TConfig = NKikimrReplication::TReplicationConfig;
+    const auto& flags = AppData()->FeatureFlags;
+    const auto bootstrap = config.GetBootstrap();
+    return flags.GetEnableAsyncReplicationSchemaSync()
+        && flags.GetEnableAsyncReplicationSchemaChanges()
+        && config.GetConsistencySettings().HasRow()
+        && config.GetInitialScan()
+        && (bootstrap == TConfig::BOOTSTRAP_MODE_UNSPECIFIED || bootstrap == TConfig::BOOTSTRAP_MODE_SCAN)
+        && !config.GetSrcConnectionParams().GetEndpoint().empty()
+        && config.HasSpecific()
+        && config.GetSpecific().TargetsSize() > 0;
+}
 
 struct TReplicationStrategy : public IStrategy {
     TPathElement::EPathType GetPathType() const override {
@@ -66,6 +82,15 @@ struct TReplicationStrategy : public IStrategy {
                 result.SetError(NKikimrScheme::StatusInvalidParameter, "Availability period is not set");
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    bool ValidateNewPath(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc) const override {
+        if (desc.GetConfig().GetConsistencySettings().HasGlobal() && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
+            result.SetError(NKikimrScheme::StatusPreconditionFailed, "Asynchronous replication with GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)");
+            return true;
         }
 
         return false;
@@ -138,6 +163,10 @@ struct TTransferStrategy : public IStrategy {
             return true;
         }
 
+        return false;
+    }
+
+    bool ValidateNewPath(TProposeResponse&, const NKikimrSchemeOp::TReplicationDescription&) const override {
         return false;
     }
 
@@ -472,6 +501,10 @@ public:
             }
         }
 
+        if (Strategy->ValidateNewPath(*result, desc)) {
+            return result;
+        }
+
         TString errStr;
         if (!context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
@@ -546,6 +579,17 @@ public:
             desc.MutableConfig()->ClearInitialScan();
         } else if (!desc.GetConfig().HasInitialScan()) {
             desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
+        }
+        if (QualifiesForSchemaSync(desc.GetConfig())) {
+            auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
+            schemaSync.SetEnabled(true);
+            if (AppData()->FeatureFlags.GetEnableTopicReplication()) {
+                schemaSync.SetFollowTopics(true);
+            } else {
+                schemaSync.ClearFollowTopics();
+            }
+        } else {
+            desc.MutableConfig()->ClearSchemaSync();
         }
         // A switchover has nothing to wait for: its destination tables already hold the data.
         const bool startsWorking = desc.GetConfig().GetInitialScan()

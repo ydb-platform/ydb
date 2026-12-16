@@ -37,3 +37,17 @@ def test_dump_test_preserves_explicit_build_folder_path():
     data = ytest.dump_test(Unit(), dart)
     assert 'BUILD-FOLDER-PATH: project/explicit\n' in data
     assert data.count('BUILD-FOLDER-PATH:') == 1
+
+
+@pytest.mark.parametrize('env', ['"VAR=first\nsecond"', b'"VAR=first\nsecond"'])
+def test_dump_test_rejects_multiline_fields(monkeypatch, env):
+    errors = []
+    monkeypatch.setattr(ytest.ymake, 'report_configure_error', errors.append, raising=False)
+    dart = {
+        'SCRIPT-REL-PATH': 'py3test.bin',
+        'SOURCE-FOLDER-PATH': 'project/module',
+        'TEST-NAME': 'test',
+        'TEST-ENV': env,
+    }
+    assert ytest.dump_test(Unit(), dart) is None
+    assert errors == ['Test metadata field [[alt1]]TEST-ENV[[rst]] must be a single line']

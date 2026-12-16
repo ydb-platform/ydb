@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_statistics.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/utils/log/log.h>
 
 #include <numeric>
@@ -38,9 +39,62 @@ bool IsBetterCandidate(const TReadCandidate& candidate, const TReadCandidate& ot
     return candidate.IndexName < other.IndexName;
 }
 
+// The members a predicate reads. A leaf which keeps no expression reads columns it does not tell, so it is opaque.
+void CollectMembers(const TTreeNode& node, THashSet<TString>& members, bool& opaque) {
+    for (const auto& child : node.Children) {
+        CollectMembers(*child, members, opaque);
+    }
+    for (const auto& leaf : node.MergedLeaves) {
+        CollectMembers(*leaf, members, opaque);
+    }
+    if (node.Operator != ELogicalOperator::Leaf || node.Kind == EPredicateKind::MergedRanges) {
+        return;
+    }
+
+    if (!node.Left && !node.Right) {
+        opaque = node.Kind != EPredicateKind::BoolLiteral;
+        return;
+    }
+    for (const auto* expr : {node.Left.Get(), node.Right.Get()}) {
+        if (!expr) {
+            continue;
+        }
+        VisitExpr(expr->Ptr(), [&](const TExprNode::TPtr& exprNode) {
+            if (auto member = TMaybeNode<TCoMember>(exprNode)) {
+                members.insert(TString(member.Cast().Name().Value()));
+            }
+            return true;
+        });
+    }
+}
+
+// The selectivity of the conjuncts which run on a non-covering index before the lookup: as in the split of the residual,
+// those which read columns and only columns of the index.
+double ComputeIndexSelectivity(const std::shared_ptr<TTreeNode>& predicate, const THashSet<TString>& indexColumns,
+                               TPredicateSelectivityComputer& computer) {
+    const auto conjuncts = predicate->Operator == ELogicalOperator::And ? predicate->Children : TVector<std::shared_ptr<TTreeNode>>{predicate};
+
+    auto onIndex = std::make_shared<TTreeNode>();
+    onIndex->Operator = ELogicalOperator::And;
+    for (const auto& conjunct : conjuncts) {
+        THashSet<TString> members;
+        bool opaque = false;
+        CollectMembers(*conjunct, members, opaque);
+        if (!opaque && !members.empty()
+            && std::all_of(members.begin(), members.end(), [&](const TString& member) { return indexColumns.contains(member); })) {
+            onIndex->Children.push_back(conjunct);
+        }
+    }
+
+    if (onIndex->Children.empty()) {
+        return 1.0;
+    }
+    return computer.ComputeSelectivity(onIndex->Children.size() == 1 ? onIndex->Children.front() : onIndex);
+}
+
 } // anonymous namespace
 
-TIndexScore ScoreKeyOrder(const TKeyMatch& result, size_t keyLen, const TVector<TString>& sortColumns,
+TIndexScore ScoreKeyOrder(const TKeyRangeMatch& result, size_t keyLen, const TVector<TString>& sortColumns,
                           const TVector<TString>& keyColumns, bool covering) {
     TIndexScore score;
     score.PointCoversKey = keyLen != 0 && result.PointPrefixLen == keyLen;
@@ -77,9 +131,12 @@ double EstimateAccessPathCost(const TReadCandidate& candidate, double mainRows) 
     const double rowBytes = candidate.TableRows > 0 ? candidate.TableBytes / candidate.TableRows : 0.0;
     const double probes = candidate.Match.ExpectedMaxRanges ? static_cast<double>(*candidate.Match.ExpectedMaxRanges) : 1.0;
 
-    const double mainLookups = candidate.Covering ? 0.0 : mainRows * candidate.SelTotal;
+    // A non-covering index looks up every row its own conjuncts pass, the others filter the fetched rows
+    const double mainLookups = candidate.Covering ? 0.0 : mainRows * candidate.SelIndex;
     const double residualRows = candidate.Match.HasResidual ? rowsRead : 0.0;
-    return 5000.0 * probes + 1.0 * rowsRead * rowBytes + 10000.0 * mainLookups + 5.0 * residualRows;
+
+    const double traceCost = 5000.0 * probes + 1.0 * rowsRead * rowBytes + 10000.0 * mainLookups + 5.0 * residualRows;
+    return traceCost;
 }
 
 bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, const std::shared_ptr<TTreeNode>& predicate,
@@ -112,6 +169,17 @@ bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, 
         const auto& consumed = candidate.Match.Consumed;
         candidate.SelTotal = selTotal;
         candidate.SelRange = consumed ? computer.ComputeSelectivity(consumed) : 1.0;
+        candidate.SelIndex = selTotal;
+        if (!candidate.Covering && candidate.IndexMeta) {
+            // The predicate names the columns of the read by their IDs
+            THashSet<TString> indexColumns;
+            for (const auto id : read.GetColumns()) {
+                if (candidate.IndexMeta->Columns.contains(props.InfoUnitRegistry.Get(id).GetColumnName())) {
+                    indexColumns.insert(TString(rboCtx.ExprCtx.GetIndexAsString(id)));
+                }
+            }
+            candidate.SelIndex = ComputeIndexSelectivity(predicate, indexColumns, computer);
+        }
         candidate.Cost = EstimateAccessPathCost(candidate, mainRows);
     }
 
@@ -128,10 +196,11 @@ void LogCandidates(const TVector<TReadCandidate>& candidates, const TVector<size
              << ": score (Sort+NoRes " << score.SortMatchesAndNoResidual << ", PCover " << score.PointCoversKey << ", PPrefix " << score.PointPrefixLen
              << ", UCover " << score.UsedCoversKey << ", UPrefix " << score.UsedPrefixLen << ", SortMatches " << score.SortMatches << ")"
              << ", covering " << candidate.Covering << ", points " << match.PointPrefixLen << ", used " << match.UsedPrefixLen
-             << ", ranges " << (match.ExpectedMaxRanges ? ToString(*match.ExpectedMaxRanges) : "?") << ", residual " << match.HasResidual;
+             << ", ranges " << (match.ExpectedMaxRanges ? ToString(*match.ExpectedMaxRanges) : "?") << ", residual " << match.HasResidual
+             << ", key ranges " << RangesToString(match);
         if (costBased) {
             line << ", rows " << candidate.TableRows << ", bytes " << candidate.TableBytes
-                 << ", sel range " << candidate.SelRange << ", sel total " << candidate.SelTotal << ", cost " << candidate.Cost;
+                 << ", sel range " << candidate.SelRange << ", sel total " << candidate.SelTotal << ", sel index " << candidate.SelIndex << ", cost " << candidate.Cost;
         }
         YQL_CLOG(TRACE, ProviderKqp) << line;
     }

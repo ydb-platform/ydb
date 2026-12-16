@@ -11,6 +11,8 @@
 #include "antlr_token.h"
 #include "secret_settings.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 #include <yql/essentials/sql/settings/partitioning.h>
 #include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/utils/yql_paths.h>
@@ -78,6 +80,15 @@ TNodePtr BuildViewSelect(const TRule_select_stmt& selectStatement, TContext& con
 namespace NSQLTranslationV1 {
 
 using namespace NSQLv1Generated;
+
+TPosition GetPos(const TToken& token) {
+    return TPosition(token.GetColumn(), token.GetLine());
+}
+
+TString Id(const TRule_identifier& node, TTranslation& ctx) {
+    // identifier: ID_PLAIN | ID_QUOTED;
+    return ctx.Identifier(node.GetToken1());
+}
 
 TIdentifier GetKeywordId(TTranslation& ctx, const TRule_keyword& node) {
     // keyword:

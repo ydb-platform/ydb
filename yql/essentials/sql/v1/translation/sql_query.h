@@ -9,6 +9,8 @@ namespace NSQLTranslationV1 {
 
 using namespace NSQLv1Generated;
 
+bool NeedUseForAllStatements(const NSQLv1Generated::TRule_sql_stmt_core::AltCase& subquery);
+
 NYql::TProjectSettings FilterScopedProjectSettings(const NYql::TProjectSettings& settings);
 
 class TSqlQuery: public TSqlTranslation {

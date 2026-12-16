@@ -475,8 +475,7 @@ void TVChunk::OnWriteBlocksResponse(
         BlocksDirtyMap->WriteFinished(
             response.PBufferKey,
             bundle->GetVChunkRange(),
-            response.RequestedWrites,
-            response.CompletedWrites);
+            response.Hosts);
     }
 
     bool ok = !HasError(response.Error);
@@ -491,7 +490,7 @@ void TVChunk::OnWriteBlocksResponse(
 
 void TVChunk::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask completedWrites)
+    TWriteHostsState hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -502,10 +501,9 @@ void TVChunk::OnBelatedWriteBlocksResponse(
         LogTitle.GetWithTime().c_str(),
         bundle->GetVChunkRange().Print().c_str());
 
-    BlocksDirtyMap->UpdateBelatedEraseQueue(
-        completedWrites,
-        bundle->GetPBufferKey());
+    BlocksDirtyMap->OnBelatedWrite(bundle->GetPBufferKey(), hosts);
 
+    DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     DoErase(false, TBlocksDirtyMap::EEraseType::Belated);
     MaybeStartPersist();
     ScheduleCleaningUp();
@@ -616,6 +614,7 @@ void TVChunk::DoStop()
     }
 
     Stopped = true;
+    StopRequested.SetValue();
 
     if (Copiers.empty()) {
         OnStopped();
@@ -666,6 +665,11 @@ void TVChunk::DoReadBlocksLocal(
     }
 
     WaitForDirtyMapReady();
+    if (Stopped) {
+        promise.SetValue(
+            TReadBlocksLocalResponse{.Error = MakeVChunkStoppedError()});
+        return;
+    }
 
     TReadHint readHint;
     {
@@ -771,6 +775,11 @@ void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
     }
 
     WaitForDirtyMapReady();
+    if (Stopped) {
+        bundle->SendFinalReply(
+            TWriteBlocksLocalResponse{.Error = MakeVChunkStoppedError()});
+        return;
+    }
 
     // Mint the record id and register the write as inflight on the same
     // executor thread, so the cleanup watermark covers it from the moment of
@@ -1583,8 +1592,9 @@ THostMask TVChunk::GetUnnecessaryDDisksForDemote() const
 void TVChunk::WaitForDirtyMapReady()
 {
     if (!DirtyMapReady.HasValue()) {
-        const auto dirtyMapReadyFuture = DirtyMapReady.GetFuture();
-        Executor->WaitFor(dirtyMapReadyFuture);
+        const auto readyOrStopped =
+            WaitAny(DirtyMapReady.GetFuture(), StopRequested.GetFuture());
+        Executor->WaitFor(readyOrStopped);
     }
 }
 

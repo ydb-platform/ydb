@@ -8,8 +8,8 @@ namespace {
 // As in the old optimizer, an unsorted datashard read takes the limit right over it. The read actor of each task stops
 // at the limit, and the read runs one shard at a time, so it stops reading shards once it has the rows.
 bool CanPushLimitToRowRead(const TOpLimit& limit, const TOpRead& read, TRBOContext& ctx) {
-    // The limit of a datashard read is a literal or a parameter, and a parameter is not pushed yet.
-    if (read.SortDir != ESortDir::None || read.Parents.size() != 1 || !TCoUint64::Match(limit.GetLimitCond().GetExpressionBody().Get())) {
+    const auto count = limit.GetLimitCond().GetExpressionBody();
+    if (read.SortDir != ESortDir::None || read.Parents.size() != 1 || (!TCoUint64::Match(count.Get()) && !TCoParameter::Match(count.Get()))) {
         return false;
     }
     const auto& kqpCtx = ctx.KqpCtx;

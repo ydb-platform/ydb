@@ -476,6 +476,7 @@ public:
 
     mutable NKikimrKqp::TEvQueryRequest Record;
     std::optional<bool> DisablePgCompatibility;
+    bool ParentReportsSysViewStats = false; // Local subquery whose execution stats are included in its parent's report.
 
 private:
     void PrepareRemote() const;

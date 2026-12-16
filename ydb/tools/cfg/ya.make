@@ -1,5 +1,6 @@
 RECURSE(
     bin
+    config_yaml
 )
 
 RECURSE_FOR_TESTS(

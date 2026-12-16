@@ -15,55 +15,63 @@ namespace NTable {
 class TColdPartStore : public TColdPart {
 public:
     TColdPartStore(
-            TVector<NPageCollection::TLargeGlobId> largeGlobIds,
+            TVector<NPageCollection::TPageCollectionId> pageCollections,
             TString legacy,
             TString opaque,
             TEpoch epoch)
-        : TColdPart(ExtractLabel(largeGlobIds), epoch)
-        , LargeGlobIds(std::move(largeGlobIds))
+        : TColdPart(ExtractLabel(pageCollections), epoch)
+        , PageCollections(std::move(pageCollections))
         , Legacy(std::move(legacy))
         , Opaque(std::move(opaque))
     { }
 
 private:
-    static TLogoBlobID ExtractLabel(const TVector<NPageCollection::TLargeGlobId>& largeGlobIds) {
-        Y_ENSURE(!largeGlobIds.empty());
-        return largeGlobIds[0].Lead;
+    static TLogoBlobID ExtractLabel(const TVector<NPageCollection::TPageCollectionId>& pageCollections) {
+        Y_ENSURE(!pageCollections.empty());
+        return pageCollections[0].Label();
     }
 
 public:
-    TVector<NPageCollection::TLargeGlobId> LargeGlobIds;
+    TVector<NPageCollection::TPageCollectionId> PageCollections;
     TString Legacy;
     TString Opaque;
 };
 
 class TPartStore : public TPart, public IBundle {
 protected:
+    static bool IsExternalPageRef(ELargeObj lob, ui64 ref) {
+        if ((lob != ELargeObj::Extern && lob != ELargeObj::Outer) || (ref >> 32)) {
+            Y_TABLET_ERROR("Invalid ref ELargeObj{" << int(lob) << ", " << ref << "}");
+        }
+        return lob == ELargeObj::Extern;
+    }
+
+    static ui8 GetExternalPageChannel(const NPageCollection::IPageCollection& collection, ui64 ref) {
+        auto bounds = collection.Bounds(ref);
+        auto glob = collection.Glob(bounds.Lo.Blob);
+        return glob.Logo.Channel();
+    }
+
     TPartStore(const TPartStore& src, TEpoch epoch)
         : TPart(src, epoch)
-        , PageCollections(src.PageCollections)
-        , Pseudo(src.Pseudo)
-    { }
+    {}
 
 public:
-    using TPageCollection = NTabletFlatExecutor::TPrivatePageCache::TPageCollection;
-
     TPartStore(const TLogoBlobID &label, TPart::TParams egg, TStat stat)
         : TPart(label, egg, stat)
     {
 
     }
 
-    const TLogoBlobID& BundleId() const noexcept override
-    {
-        return PageCollections[0]->PageCollection->Label();
+    const TLogoBlobID& BundleId() const noexcept override {
+        return GetPageCollection(0)->Label();
     }
 
     ui64 BackingSize() const noexcept override
     {
         ui64 size = 0;
-        for (const auto &cache : PageCollections) {
-            size += cache->PageCollection->BackingSize();
+        for (ui32 slot : xrange(GetPageCollectionCount())) {
+            size += GetPageCollection(slot)->BackingSize();
         }
         return size;
     }
@@ -73,73 +81,26 @@ public:
         return BackingSize() - IndexesRawSize;
     }
 
-    using TPart::GetPageSize;
+    virtual ui32 GetPageCollectionCount() const noexcept = 0;
+    virtual const TIntrusiveConstPtr<NPageCollection::IPageCollection>& GetPageCollectionRef(ui32 slot) const = 0;
+    virtual const TIntrusiveConstPtr<NPageCollection::IPageCollection>& GetPseudoPageCollectionRef() const noexcept = 0;
 
-    ui64 GetPageSize(ELargeObj lob, ui64 ref) const override
-    {
-        auto* cache = Locate(lob, ref);
-
-        return cache->PageCollection->Page(ref).Size;
+    const NPageCollection::IPageCollection* GetPageCollection(ui32 slot) const override {
+        return GetPageCollectionRef(slot).Get();
     }
 
-    const NPageCollection::IPageCollection* GetPageCollection(ui32 slot) const override
-    {
-        Y_ENSURE(slot < PageCollections.size());
-        return PageCollections[slot]->PageCollection.Get();
+    const NPageCollection::IPageCollection* GetPageCollection(ELargeObj lob, ui64 ref) const {
+        return IsExternalPageRef(lob, ref) ? GetPseudoPageCollection() : GetPageCollection(OuterSlot());
     }
 
-    ui64 GetSlotPageSize(ui32 slot, NPage::TPageId pageId) const override
-    {
-        Y_ENSURE(slot < PageCollections.size());
-        return PageCollections[slot]->GetPageSize(pageId);
+    const NPageCollection::IPageCollection* GetPseudoPageCollection() const noexcept {
+        return GetPseudoPageCollectionRef().Get();
     }
 
-    NPage::EPage GetSlotPageType(ui32 slot, NPage::TPageId pageId) const override
-    {
-        Y_ENSURE(slot < PageCollections.size());
-        return PageCollections[slot]->GetPageType(pageId);
-    }
-
-    ui8 GetSlotChannel(ui32 slot) const override
-    {
-        Y_ENSURE(slot < PageCollections.size());
-        return PageCollections[slot]->Id.Channel();
-    }
-
-    ui8 GetPageChannel(ELargeObj lob, ui64 ref) const override
-    {
-        if ((lob != ELargeObj::Extern && lob != ELargeObj::Outer) || (ref >> 32)) {
-            Y_TABLET_ERROR("Invalid ref ELargeObj{" << int(lob) << ", " << ref << "}");
-        }
-
-        if (lob == ELargeObj::Extern) {
-            auto bounds = Pseudo.Get()->PageCollection->Bounds(ref);
-            auto glob = Pseudo.Get()->PageCollection->Glob(bounds.Lo.Blob);
-            return glob.Logo.Channel();
-        } else {
-            return PageCollections.at(OuterSlot()).Get()->Id.Channel();
-        }
-    }
-
-    TIntrusiveConstPtr<TPart> CloneWithEpoch(TEpoch epoch) const override
-    {
-        return new TPartStore(*this, epoch);
-    }
-
-    const NPageCollection::TPageCollection* Packet(ui32 room) const noexcept override
-    {
-        auto *pageCollection = room < PageCollections.size() ? PageCollections[room]->PageCollection.Get() : nullptr;
+    const NPageCollection::TPageCollection* Packet(ui32 room) const noexcept override {
+        auto* pageCollection = room < GetPageCollectionCount() ? GetPageCollection(room) : nullptr;
 
         return dynamic_cast<const NPageCollection::TPageCollection*>(pageCollection);
-    }
-
-    TPageCollection* Locate(ELargeObj lob, ui64 ref) const
-    {
-        if ((lob != ELargeObj::Extern && lob != ELargeObj::Outer) || (ref >> 32)) {
-            Y_TABLET_ERROR("Invalid ref ELargeObj{" << int(lob) << ", " << ref << "}");
-        }
-
-        return (lob == ELargeObj::Extern ? Pseudo : PageCollections.at(OuterSlot())).Get();
     }
 
     /**
@@ -148,9 +109,9 @@ public:
      */
     TVector<TPageLocation> GetPages(ui32 slot, NPage::TGroupId groupId) const
     {
-        Y_ENSURE(slot < PageCollections.size());
+        Y_ENSURE(slot < GetPageCollectionCount());
 
-        auto& pageCollection = *PageCollections[slot]->PageCollection;
+        auto& pageCollection = *GetPageCollection(slot);
         const auto& metas = groupId.IsHistoric() ? IndexPages.BTreeHistoric : IndexPages.BTreeGroups;
         auto meta = groupId.Index < metas.size() ? &IndexPages.GetBTree(groupId) : nullptr;
         bool supersededByV2Tree = meta && meta->HasRootV2();
@@ -168,10 +129,97 @@ public:
 
         return pages;
     }
+};
+
+class TPrivatePartStore : public TPartStore {
+protected:
+    TPrivatePartStore(const TPrivatePartStore& src, TEpoch epoch)
+        : TPartStore(src, epoch)
+        , PageCollections(src.PageCollections)
+        , Pseudo(src.Pseudo)
+    {}
+
+public:
+    using TPageCollection = NTabletFlatExecutor::TPrivatePageCache::TPageCollection;
+
+    using TPartStore::TPartStore;
+
+    using TPart::GetPageSize;
+
+    ui64 GetPageSize(ELargeObj lob, ui64 ref) const override
+    {
+        auto* cache = Locate(lob, ref);
+
+        return cache->PageCollection->Page(ref).Size;
+    }
+
+    ui32 GetPageCollectionCount() const noexcept override {
+        return PageCollections.size();
+    }
+
+    const TIntrusiveConstPtr<NPageCollection::IPageCollection>& GetPageCollectionRef(ui32 slot) const override {
+        return PageCollections.at(slot)->PageCollection;
+    }
+
+    const TIntrusiveConstPtr<NPageCollection::IPageCollection>& GetPseudoPageCollectionRef() const noexcept override {
+        static const TIntrusiveConstPtr<NPageCollection::IPageCollection> empty;
+        return Pseudo ? Pseudo->PageCollection : empty;
+    }
+
+    const NPageCollection::IPageCollection* GetPseudoPageCollection() const noexcept {
+        return Pseudo ? Pseudo->PageCollection.Get() : nullptr;
+    }
+
+    using TPartStore::GetPageCollection;
+
+    const NPageCollection::IPageCollection* GetPageCollection(ui32 slot) const override
+    {
+        Y_ENSURE(slot < PageCollections.size());
+        const auto& collection = PageCollections[slot];
+        return collection ? collection->PageCollection.Get() : nullptr;
+    }
+
+    ui64 GetSlotPageSize(ui32 slot, NPage::TPageId pageId) const override
+    {
+        Y_ENSURE(slot < PageCollections.size());
+        return PageCollections[slot]->GetPageSize(pageId);
+    }
+
+    NPage::EPage GetSlotPageType(ui32 slot, NPage::TPageId pageId) const override
+    {
+        Y_ENSURE(slot < PageCollections.size());
+        return PageCollections[slot]->GetPageType(pageId);
+    }
+
+    ui8 GetSlotChannel(ui32 slot) const override
+    {
+        const auto& collection = *GetPageCollection(slot);
+        // All payload blobs in a slot share a channel. Its page table may live on a different one.
+        return collection.BackingSize() ? collection.Glob(0).Logo.Channel() : collection.Label().Channel();
+    }
+
+    ui8 GetPageChannel(ELargeObj lob, ui64 ref) const override
+    {
+        if (IsExternalPageRef(lob, ref)) {
+            return GetExternalPageChannel(*Pseudo->PageCollection, ref);
+        } else {
+            return GetSlotChannel(OuterSlot());
+        }
+    }
+
+    TIntrusiveConstPtr<TPart> CloneWithEpoch(TEpoch epoch) const override
+    {
+        return new TPrivatePartStore(*this, epoch);
+    }
+
+    TPageCollection* Locate(ELargeObj lob, ui64 ref) const
+    {
+        return (IsExternalPageRef(lob, ref) ? Pseudo : PageCollections.at(OuterSlot())).Get();
+    }
 
     static TArrayRef<const TIntrusivePtr<TPageCollection>> Storages(const TPartView &partView)
     {
-        auto *part = partView.As<TPartStore>();
+        auto *part = partView.As<TPrivatePartStore>();
 
         Y_ENSURE(!partView || part, "Got an unexpected type of TPart part");
 

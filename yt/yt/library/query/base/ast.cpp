@@ -123,6 +123,16 @@ bool operator==(const TIdentifierList& lhs, const TIdentifierList& rhs)
     return ExpressionListEqual(lhs, rhs);
 }
 
+namespace {
+
+bool IsNanLiteral(const TLiteralValue& value)
+{
+    const auto* number = std::get_if<double>(&value);
+    return number && std::isnan(*number);
+}
+
+} // namespace
+
 bool operator==(const TExpression& lhs, const TExpression& rhs)
 {
     if (const auto* typedLhs = lhs.As<TLiteralExpression>()) {
@@ -130,7 +140,8 @@ bool operator==(const TExpression& lhs, const TExpression& rhs)
         if (!typedRhs) {
             return false;
         }
-        return typedLhs->Value == typedRhs->Value;
+        return typedLhs->Value == typedRhs->Value ||
+            (IsNanLiteral(typedLhs->Value) && IsNanLiteral(typedRhs->Value));
     } else if (const auto* typedLhs = lhs.As<TReferenceExpression>()) {
         const auto* typedRhs = rhs.As<TReferenceExpression>();
         if (!typedRhs) {
@@ -642,7 +653,11 @@ void FormatExpression(TStringBuilderBase* builder, const TExpression& expr, int 
     };
 
     if (auto* typedExpr = expr.As<TLiteralExpression>()) {
-        FormatLiteralValue(builder, typedExpr->Value, options);
+        if (IsNanLiteral(typedExpr->Value)) {
+            builder->AppendString("parse_double('%nan')");
+        } else {
+            FormatLiteralValue(builder, typedExpr->Value, options);
+        }
     } else if (auto* typedExpr = expr.As<TReferenceExpression>()) {
         FormatReference(builder, typedExpr->Reference, depth + 1, options);
     } else if (auto* typedExpr = expr.As<TAliasExpression>()) {

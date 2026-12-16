@@ -503,6 +503,20 @@
             "uri": "https://{canondata_backend}/1936947/428a515e6005d3e7872b2eaede45355a5e091aea/resource.tar.gz#test.test_expr-callable-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[expr-core_func_test_bit-pragma_legacy_2026_02-Debug]": [
+        {
+            "checksum": "bbc56b765ccba7eb5f71d8b60475c8b5",
+            "size": 1894,
+            "uri": "https://{canondata_backend}/1903280/dee51623befbdc8c7b499cb3dae6fc8857b77598/resource.tar.gz#test.test_expr-core_func_test_bit-pragma_legacy_2026_02-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-core_func_test_bit-pragma_legacy_2026_02-Results]": [
+        {
+            "checksum": "eea09f514f8f52b5a0b988bb2f70d9fc",
+            "size": 5118,
+            "uri": "https://{canondata_backend}/1903280/dee51623befbdc8c7b499cb3dae6fc8857b77598/resource.tar.gz#test.test_expr-core_func_test_bit-pragma_legacy_2026_02-Results_/results.txt"
+        }
+    ],
     "test.test[expr-empty_list_ops1-default.txt-Debug]": [
         {
             "checksum": "7f697ec44bc3f6d26e0bc166ec21270e",
@@ -1218,6 +1232,20 @@
             "checksum": "41e09f45349781f560b068224ba08d4e",
             "size": 691,
             "uri": "https://{canondata_backend}/1936947/428a515e6005d3e7872b2eaede45355a5e091aea/resource.tar.gz#test.test_union-union_distinct_2025_02--Results_/results.txt"
+        }
+    ],
+    "test.test[window-forward_list_shared_joins--Debug]": [
+        {
+            "checksum": "5b9e3e470d1bef8d2326d90b423065c6",
+            "size": 1361,
+            "uri": "https://{canondata_backend}/1880306/4d5e67521eb77c903b8778b4b2cdd30d39aef603/resource.tar.gz#test.test_window-forward_list_shared_joins--Debug_/opt.yql"
+        }
+    ],
+    "test.test[window-forward_list_shared_joins--Results]": [
+        {
+            "checksum": "085c0a59db613a5a7debcaf6e0127f1e",
+            "size": 902,
+            "uri": "https://{canondata_backend}/1903885/cb5c498514908fd3b67420be168a4acf8c4ced38/resource.tar.gz#test.test_window-forward_list_shared_joins--Results_/results.txt"
         }
     ],
     "test.test[window-fuse_filter_field_subset-default.txt-Debug]": [

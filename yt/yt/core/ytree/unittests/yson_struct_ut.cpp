@@ -17,10 +17,12 @@
 #include <yt/yt/core/ytree/unittests/proto/test.pb.h>
 
 #include <util/stream/buffer.h>
+#include <util/stream/zerocopy.h>
 
 #include <util/ysaveload.h>
 
 #include <array>
+#include <iterator>
 
 namespace NYT::NYTree {
 
@@ -1774,6 +1776,170 @@ TEST(TYsonStructTest, Aliases5)
 
     EXPECT_THROW(config->Load(configNode->AsMap()), std::exception);
     EXPECT_FALSE(config->IsSet("key"));
+}
+
+class TReusedByteInput
+    : public IZeroCopyInput
+{
+public:
+    explicit TReusedByteInput(TStringBuf input)
+        : Input_(input)
+    { }
+
+private:
+    const TStringBuf Input_;
+
+    i64 Offset_ = 0;
+    char Byte_ = 0;
+
+    size_t DoNext(const void** ptr, size_t length) override
+    {
+        if (length == 0 || Offset_ == std::ssize(Input_)) {
+            return 0;
+        }
+
+        Byte_ = Input_[Offset_++];
+        *ptr = &Byte_;
+        return 1;
+    }
+};
+
+void LoadFromReusedBytes(
+    TYsonStructBase* config,
+    TStringBuf yson,
+    const TYsonStructLoadOptions& options = {})
+{
+    TReusedByteInput input(yson);
+    TYsonPullParser parser(&input, EYsonType::Node);
+    TYsonPullParserCursor cursor(&parser);
+    config->Load(&cursor, options);
+    EXPECT_TRUE(cursor->IsEndOfStream());
+}
+
+TEST(TYsonStructTest, PullMalformedKeysAndValuesSurviveInputRefill)
+{
+    const std::pair<TStringBuf, const char*> cases[] = {
+        {"{1=2;}", "Cannot parse key of map"},
+        {"{[1;]=2;}", "Error occurred while parsing YSON"},
+        {"{\"unterminated", "Error occurred while parsing YSON"},
+        {"{int_value 7;}", "Error occurred while parsing YSON"},
+        {"{int_value=}", "Error occurred while parsing YSON"},
+        {"{int_value=%broken;}", "Error occurred while parsing YSON"},
+        {"{\x02\x02=1;}", "Cannot parse key of map"},
+        {"{\x01\x01", "Negative binary string literal length"},
+        {"{\x01\x80", "Error occurred while parsing YSON"},
+        {"{\x01\x12"
+         "int_",
+            "Error occurred while parsing YSON"},
+        {"{\x01\x12"
+         "int_value=}",
+            "Error occurred while parsing YSON"},
+        {"{\x01\x12"
+         "int_value=\x02\x80",
+            "Error occurred while parsing YSON"},
+        {"{\x01\x12"
+         "int_value=\x01\x14"
+         "not_an_int;}",
+            "Error reading parameter /int_value"},
+    };
+    for (const auto& [yson, error] : cases) {
+        SCOPED_TRACE(yson);
+        auto config = New<TSimpleYsonStruct>();
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), yson), error);
+    }
+}
+
+TEST(TYsonStructTest, PullMalformedSkippedAndKeptValuesSurviveInputRefill)
+{
+    for (TStringBuf yson : {
+            "{int_value=7;unknown_key={nested=[1;2};};}",
+            "{\x01\x12"
+            "int_value=\x02\x0e;\x01\x16"
+            "unknown_key={\x01\x0c"
+            "nested=[\x02\x02;\x02\x04};};}",
+         }) {
+        for (auto strategy : {EUnrecognizedStrategy::Drop, EUnrecognizedStrategy::Keep}) {
+            for (bool externallyConsumed : {false, true}) {
+                SCOPED_TRACE(yson);
+                SCOPED_TRACE(static_cast<int>(strategy));
+                SCOPED_TRACE(externallyConsumed);
+                auto config = New<TSimpleYsonStruct>();
+                config->SetUnrecognizedStrategy(strategy);
+                TYsonStructLoadOptions options;
+                if (externallyConsumed) {
+                    options.ExternallyConsumedKey = "unknown_key";
+                }
+
+                EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), yson, options), "Unexpected \"}\"");
+                EXPECT_EQ(7, config->IntValue);
+            }
+        }
+    }
+}
+
+TEST(TYsonStructTest, PullKeysOutOfOrderAndRepeated)
+{
+    auto config = New<TTestSubconfig>();
+    LoadFromReusedBytes(
+        config.Get(),
+        "{my_uint=80;ignored={nested=[1;2;];};my_int=103;my_int=104;my_bool=%true;}",
+        {.ExternallyConsumedKey = "my_bool"});
+    EXPECT_EQ(104, config->MyInt);
+    EXPECT_EQ(80u, config->MyUint);
+    EXPECT_FALSE(config->MyBool);
+    EXPECT_TRUE(config->IsSet("my_int"));
+    EXPECT_TRUE(config->IsSet("my_uint"));
+    EXPECT_FALSE(config->IsSet("my_bool"));
+}
+
+TEST(TYsonStructTest, PullKeysSurviveInputRefill)
+{
+    auto config = New<TTestConfigWithAliases>();
+    config->SetUnrecognizedStrategy(EUnrecognizedStrategy::Keep);
+    LoadFromReusedBytes(
+        config.Get(),
+        R"({alias1="long value overwriting the key buffer";key="long value overwriting the key buffer";"unknown\x5fkey"={nested=[1;2;];};unknown_key="last value overwriting the key buffer";outside=[1;2;3;];})",
+        {.ExternallyConsumedKey = "outside"});
+    EXPECT_EQ("long value overwriting the key buffer", config->Value);
+    EXPECT_TRUE(config->IsSet("key"));
+    EXPECT_TRUE(config->IsSet("alias1"));
+    auto unrecognized = config->GetLocalUnrecognized();
+    ASSERT_TRUE(unrecognized);
+    EXPECT_EQ(1, unrecognized->GetChildCount());
+    EXPECT_EQ("last value overwriting the key buffer", unrecognized->GetChildValueOrThrow<std::string>("unknown_key"));
+}
+
+TEST(TYsonStructTest, PullKeyErrorPathsSurviveInputRefill)
+{
+    for (const auto& key : {"key", "alias1", "alias2"}) {
+        auto config = New<TTestConfigWithAliases>();
+        auto yson = std::string("{") + key + "={nested=\"long value overwriting the key buffer\";};}";
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), yson), std::string("Error reading parameter /") + key);
+    }
+
+    {
+        auto config = New<TTestSubconfig>();
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), R"({my_int="long value overwriting the key buffer";})"), "Error reading parameter /my_int");
+    }
+
+    {
+        auto config = New<TTestConfigWithAliases>();
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), R"({alias1="long value overwriting the key buffer";"alias\x32"="different value overwriting the key buffer";})"), "Different values for aliased parameters \"key\" and \"alias2\"");
+    }
+}
+
+TEST(TYsonStructTest, PullUnrecognizedThrowSurvivesInputRefill)
+{
+    auto config = New<TSimpleYsonStruct>();
+    config->SetUnrecognizedStrategy(EUnrecognizedStrategy::Throw);
+    for (TStringBuf yson : {
+            R"({"unknown\x5fkey"="long value overwriting the key buffer";})",
+            "{\x01\x16"
+            "unknown_key=\x01\x30"
+            "value overwriting buffer;}",
+         }) {
+        EXPECT_THROW_WITH_SUBSTRING(LoadFromReusedBytes(config.Get(), yson), "Unrecognized field \"/unknown_key\" has been encountered");
+    }
 }
 
 struct TTestConfigWithContainers

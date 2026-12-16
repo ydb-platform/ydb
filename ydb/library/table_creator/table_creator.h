@@ -7,11 +7,10 @@
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/services/services.pb.h>
-#include <yql/essentials/public/issue/yql_issue.h>
-
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
 
 #include <util/generic/ptr.h>
+#include <yql/essentials/public/issue/yql_issue.h>
 
 namespace NKikimr {
 
@@ -21,11 +20,12 @@ struct TEvTableCreator {
         EvCreateTableResponse,
     };
 
-    struct TEvCreateTableResponse : public TEventLocal<TEvCreateTableResponse, EvCreateTableResponse> {
+    struct TEvCreateTableResponse: public TEventLocal<TEvCreateTableResponse, EvCreateTableResponse> {
         explicit TEvCreateTableResponse(bool success, NYql::TIssues issues = {})
             : Success(success)
             , Issues(std::move(issues))
-        {}
+        {
+        }
 
         const bool Success;
         const NYql::TIssues Issues;
@@ -34,7 +34,7 @@ struct TEvTableCreator {
 
 namespace NTableCreator {
 
-class TMultiTableCreator : public NActors::TActorBootstrapped<TMultiTableCreator> {
+class TMultiTableCreator: public NActors::TActorBootstrapped<TMultiTableCreator> {
     using TBase = NActors::TActorBootstrapped<TMultiTableCreator>;
 
 public:
@@ -70,22 +70,17 @@ private:
     NYql::TIssues Issues;
 };
 
-THolder<NSchemeCache::TSchemeCacheNavigate> BuildSchemeCacheNavigateRequest(const TVector<TVector<TString>>& pathsComponents, const TString& database, TIntrusiveConstPtr<NACLib::TUserToken> userToken);
-THolder<NSchemeCache::TSchemeCacheNavigate> BuildSchemeCacheNavigateRequest(const TVector<TVector<TString>>& pathsComponents, const TString& database = {});
+THolder<NSchemeCache::TSchemeCacheNavigate> BuildSchemeCacheNavigateRequest(
+    const TVector<TVector<TString>>& pathsComponents, const TString& database, TIntrusiveConstPtr<NACLib::TUserToken> userToken);
+THolder<NSchemeCache::TSchemeCacheNavigate> BuildSchemeCacheNavigateRequest(
+    const TVector<TVector<TString>>& pathsComponents, const TString& database = {});
 
-} // namespace NTableCreator
+}   // namespace NTableCreator
 
-NActors::IActor* CreateTableCreator(
-    TVector<TString> pathComponents,
-    TVector<NKikimrSchemeOp::TColumnDescription> columns,
-    TVector<TString> keyColumns,
-    NKikimrServices::EServiceKikimr logService,
-    TMaybe<NKikimrSchemeOp::TTTLSettings> ttlSettings = Nothing(),
-    const TString& database = {},
-    bool isSystemUser = false,
-    TMaybe<NKikimrSchemeOp::TPartitioningPolicy> partitioningPolicy = Nothing(),
-    TMaybe<NACLib::TDiffACL> tableAclDiff = Nothing(),
-    TVector<NKikimrSchemeOp::TIndexDescription> tableIndexes = {},
+NActors::IActor* CreateTableCreator(TVector<TString> pathComponents, TVector<NKikimrSchemeOp::TColumnDescription> columns,
+    TVector<TString> keyColumns, NKikimrServices::EServiceKikimr logService, TMaybe<NKikimrSchemeOp::TTTLSettings> ttlSettings = Nothing(),
+    const TString& database = {}, bool isSystemUser = false, TMaybe<NKikimrSchemeOp::TPartitioningPolicy> partitioningPolicy = Nothing(),
+    TMaybe<NACLib::TDiffACL> tableAclDiff = Nothing(), TVector<NKikimrSchemeOp::TIndexDescription> tableIndexes = {},
     TVector<NKikimrSchemeOp::TSequenceDescription> tableSequences = {});
 
-} // namespace NKikimr
+}   // namespace NKikimr

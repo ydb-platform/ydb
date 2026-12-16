@@ -12,8 +12,14 @@ namespace NKqp {
 using namespace NYql;
 
 class IOperator;
+class TOpRoot;
 class TOpAggregate;
 class TExpression;
+
+// Transfer properties to a newly constructed root, rebind expressions in both
+// the operator graph and scalar subplans, then refresh outputs and parent links.
+// Expressions must not retain pointers to the previous owner after this call.
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props);
 
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props);
 // Ordered keys for a new aggregation shuffle, expressed in input/output column IDs.
@@ -31,6 +37,9 @@ bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TStr
 // Whether a sort orders all its keys in one direction, as a datashard read in the key order (true) or in the reverse
 // order (false) returns rows; nothing if the sort has no keys or mixes the directions.
 std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements);
+
+bool IsCostBasedIndexSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx);
+bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx);
 
 }
 }

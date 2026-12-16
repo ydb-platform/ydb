@@ -82,7 +82,7 @@ namespace NKikimr {
             const TIngress &ingress,
             TRope &&buffer,
             std::optional<ui64> checksum,
-            std::unique_ptr<TEvVMultiPutItemResult> result,
+            TReply result,
             const TActorId &recipient,
             ui64 recipientCookie,
             NWilson::TTraceId traceId,
@@ -113,14 +113,17 @@ namespace NKikimr {
         TLogoBlobID genId(Id, 0);
         hull.AddLogoBlob(ctx, genId, Id.PartId(), Ingress, Buffer, Checksum, Seg.Point());
 
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_PUT, "TEvVMultiPut: item reply;",
-            {"VDiskLogPrefix", hull.GetHullCtx()->VCtx->VDiskLogPrefix},
-            {"id", Id},
-            {"msg", Result->ToString()},
-            {"marker", "BSVSLR02"});
-
         Span.EndOk();
-        ctx.Send(Recipient, Result.release(), 0, RecipientCookie);
+        if (Result.Batch) {
+            Result.Batch->Send(ctx, hull.GetHullCtx()->VCtx);
+        } else if (Result.Item) {
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_PUT, "TEvVMultiPut: item reply;",
+                {"VDiskLogPrefix", hull.GetHullCtx()->VCtx->VDiskLogPrefix},
+                {"id", Id},
+                {"msg", Result.Item->ToString()},
+                {"marker", "BSVSLR02"});
+            ctx.Send(Recipient, Result.Item.release(), 0, RecipientCookie);
+        }
     }
 
     NWilson::TTraceId TLoggedRecVMultiPutItem::GetTraceId() const {

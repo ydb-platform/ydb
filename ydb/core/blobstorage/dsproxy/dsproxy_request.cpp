@@ -39,6 +39,8 @@ namespace NKikimr {
 
         if (Mon) {
             Mon->CountDormancyTransition(IsDormant);
+            // Reset before the first Put of the new active period can record bytes.
+            Mon->ResetThroughput();
         }
         if (MonActor) {
             Send(MonActor, new TEvSetProxyDormant(IsDormant));
@@ -260,7 +262,7 @@ namespace NKikimr {
         }
         BatchedPutRequestCount++;
 
-        Send(MonActor, new TEvThroughputAddRequest(ev->Get()->HandleClass, bytes));
+        Mon->CountThroughput(ev->Get()->HandleClass, bytes);
         EnableWilsonTracing(ev, Mon->PutSamplePPM);
 
         Y_DEBUG_ABORT_UNLESS(MinHugeBlobInBytes);
@@ -269,7 +271,12 @@ namespace NKikimr {
         TInstant now = TActivationContext::Now();
 
         if (Controls.EnablePutBatching.Update(now) && partSize < MinHugeBlobInBytes && partSize <= MaxBatchedPutSize &&
-                !BatchedPutIds.contains(ev->Get()->Id)) {
+                !BatchedPutIds.contains(ev->Get()->Id) &&
+                // A restarted cancellable put needs its own watcher when it sends requests to BSQueue.
+                !(ev->Get()->RestartCounter && ev->Get()->ExternalRelevanceWatcher)) {
+            if (AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                Sessions->EnablePerPoolHugeBlobSize();
+            }
             NKikimrBlobStorage::EPutHandleClass handleClass = ev->Get()->HandleClass;
             TEvBlobStorage::TEvPut::ETactic tactic = ev->Get()->Tactic;
             const bool reduceInterpileTraffic = ev->Get()->ReduceInterpileTraffic;
@@ -605,6 +612,9 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::Handle(TEvDeathNote::TPtr ev) {
+        if (const auto& latency = ev->Get()->Latency; latency.Count) {
+            latency.ApplyTo(Stat, TActivationContext::Now());
+        }
         const bool wasEmpty = ResponsivenessTracker.IsEmpty();
         for (const auto &item : ev->Get()->Responsiveness) {
             ResponsivenessTracker.Register(item.first, TActivationContext::Now(), item.second);
@@ -859,8 +869,13 @@ namespace NKikimr {
         if (vdiskId.GroupGeneration < Info->GroupGeneration) { // vdisk is older than our group
             RacingDomains |= {&Info->GetTopology(), vdiskId};
             if (RacingDomains.GetNumSetItems() <= 1) {
-                setRaceToError = true;
-                return false;
+                // In mirror-3-dc SOLO even one stale domain may require a restart.
+                const bool canTreatAsDiskError = Info->IsInNormalState()
+                    || Info->CheckFailureModelForGroup({&Info->GetTopology(), vdiskId});
+                if (canTreatAsDiskError) {
+                    setRaceToError = true;
+                    return false;
+                }
             }
         } else if (Info->GroupGeneration < vdiskId.GroupGeneration) { // our config is older that vdisk's one
             if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {
@@ -881,6 +896,9 @@ namespace NKikimr {
                 << " Type# " << type);
             return done(NKikimrProto::RACE, "forced group generation mismatch");
         } else {
+            if (CancelIfIrrelevant()) {
+                return true;
+            }
             Y_DEBUG_ABORT_UNLESS(RestartCounter < 100);
             auto q = RestartQuery(RestartCounter + 1);
             if (q->Type() != TEvBlobStorage::EvBunchOfEvents) {
@@ -1017,6 +1035,13 @@ namespace NKikimr {
         SendResponseAndDie(std::move(ev), timeStats, Source, Cookie);
     }
 
+    void TBlobStorageGroupRequestActor::SendLatencyReport() {
+        if (Latency.Count) {
+            SendToProxy(std::make_unique<TEvLatencyReport>(Latency));
+            Latency.Count = 0;
+        }
+    }
+
     void TBlobStorageGroupRequestActor::PassAway() {
         // ensure we didn't keep execution relay on occasion
         Y_VERIFY_DEBUG_S(!ExecutionRelay, LogCtx.RequestPrefix << " actor died without properly sending response");
@@ -1025,7 +1050,9 @@ namespace NKikimr {
         Y_ABORT_UNLESS(!std::exchange(Dead, true));
         GetActiveCounter()->Dec();
         if (DoSendDeathNote) {
-            SendToProxy(std::make_unique<TEvDeathNote>(Responsiveness));
+            SendToProxy(std::make_unique<TEvDeathNote>(Responsiveness, Latency));
+        } else {
+            SendLatencyReport();
         }
         for (auto& [nodeId, sessionId] : NodeSubscriptions) {
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
@@ -1086,9 +1113,8 @@ namespace NKikimr {
             SendToProxy(std::make_unique<TEvTimeStats>(std::move(*timeStats)));
         }
 
-        if (LatencyQueueKind) {
-            SendToProxy(std::make_unique<TEvLatencyReport>(*LatencyQueueKind,
-                    TActivationContext::Monotonic() - RequestStartTime));
+        if (Latency.Kind) {
+            Latency.Add(TActivationContext::Monotonic() - RequestStartTime);
         }
 
         // KIKIMR-6737

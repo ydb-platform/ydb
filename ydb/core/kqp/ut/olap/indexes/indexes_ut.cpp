@@ -2,6 +2,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/formats/arrow/serializer/native.h>
+#include <ydb/core/kqp/ut/common/columnshard.h>
 #include <ydb/core/kqp/ut/common/olap_indexes_enums.h>
 #include <ydb/core/kqp/ut/olap/combinatory/variator.h>
 #include <ydb/core/kqp/ut/olap/helpers/local.h>
@@ -791,7 +792,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             FROM AS_TABLE($data2);
         )");
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/olap_indexes_applied_test");
 
         struct TQueryResult {
             ui64 CountResult;
@@ -965,7 +966,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             Unwrap(DateTime::FromSeconds(CAST(item AS Uint32))) as `value_ts`
             FROM AS_TABLE($data1);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/minmax_test_appropriate_storage_location");
 
 
         using TQueryResult = TVector<TString>;
@@ -1089,7 +1090,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             UPSERT INTO `/Root/minmax_nulls` (`key`, `null_value`)
             SELECT CAST(item AS Int32) AS `key`, CAST(Null AS String?) AS `null_value` FROM AS_TABLE($data2);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/minmax_nulls");
 
         auto init_approved = csController->GetIndexesApprovedOnSelect().Val();
 
@@ -1272,7 +1273,7 @@ Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
             UPSERT INTO `/Root/olapStringNgram` (`key`, `value`)
             SELECT CAST(item AS Int32) AS `key`, "value_" || CAST(item AS String) AS `value` FROM AS_TABLE($rows);
         )");
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/olapStringNgram");
 
         // Correctness: the LIKE select returns the expected row.
         CompareYson(R"([["value_1234567"]])",
@@ -3352,7 +3353,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/indexTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/indexTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3458,7 +3459,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/bloomEqualTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomEqualTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");
@@ -3568,7 +3569,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        csController->WaitCompactions(TDuration::Seconds(5));
+        CompactColumnTable(kikimr, "/Root/bloomEqualTypesTable");
         ExecQuery(kikimr, UseQueryService, R"(
             ALTER OBJECT `/Root/bloomEqualTypesTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
         )");

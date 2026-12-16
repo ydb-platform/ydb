@@ -142,17 +142,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery() {
     for (size_t i=0; i<Roots.size(); i++) {
         auto phyStages = traced("Build stage graph", [&] { return BuildPhysicalStageGraph(i); });
         SubmitPhysicalStagesTrace(RBOCtx, "After physical stage graph build", phyStages);
-        const bool fullPeephole = RBOCtx.KqpCtx.Config->GetEnableNewRBOPhysicalStagePeephole();
-        phyStages = traced("Prepare physical stages", [&] { return PreparePhysicalStages(std::move(phyStages), fullPeephole); });
-        SubmitPhysicalStagesTrace(RBOCtx, "After physical stage preparation", phyStages);
-        if (!fullPeephole) {
-            phyStages = traced("Lower incompatible callables", [&] { return LowerPhysicalStageCompatibility(std::move(phyStages)); });
-            SubmitPhysicalStagesTrace(RBOCtx, "After compatibility lowering", phyStages);
-        } else {
-            phyStages = traced("Peephole physical stages", [&] { return PeepHoleOptimizePhysicalStages(std::move(phyStages)); });
-            SubmitPhysicalStagesTrace(RBOCtx, "After physical peephole", phyStages);
-        }
-        allPhyStages.push_back(std::move(phyStages));
+        allPhyStages.push_back(OptimizePhysicalStages(std::move(phyStages)));
     }
     auto physicalQuery = traced("Build physical query", [&] { return BuildPhysicalQuery(std::move(allPhyStages)); });
     TypeAnnotate(physicalQuery);
@@ -161,6 +151,24 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery() {
     Y_ENSURE(UpdateCompletness(physicalQuery, physicalQuery, RBOCtx.ExprCtx) == IGraphTransformer::TStatus::Ok);
     SubmitPhysicalExprTrace(RBOCtx, "Final physical query", physicalQuery);
     return physicalQuery;
+}
+
+TVector<TExprNode::TPtr> TPhysicalQueryBuilder::OptimizePhysicalStages(TVector<TExprNode::TPtr>&& phyStages) {
+    const auto traced = [&](const char* name, auto&& func) {
+        TCompileTraceScope traceScope(RBOCtx.GetCompileTrace(), TCompileTraceLevels::Step, name);
+        return func();
+    };
+    const bool fullPeephole = RBOCtx.KqpCtx.Config->GetEnableNewRBOPhysicalStagePeephole();
+    phyStages = traced("Prepare physical stages", [&] { return PreparePhysicalStages(std::move(phyStages), fullPeephole); });
+    SubmitPhysicalStagesTrace(RBOCtx, "After physical stage preparation", phyStages);
+    if (!fullPeephole) {
+        phyStages = traced("Lower incompatible callables", [&] { return LowerPhysicalStageCompatibility(std::move(phyStages)); });
+        SubmitPhysicalStagesTrace(RBOCtx, "After compatibility lowering", phyStages);
+    } else {
+        phyStages = traced("Peephole physical stages", [&] { return PeepHoleOptimizePhysicalStages(std::move(phyStages)); });
+        SubmitPhysicalStagesTrace(RBOCtx, "After physical peephole", phyStages);
+    }
+    return std::move(phyStages);
 }
 
 TVector<TExprNode::TPtr> TPhysicalQueryBuilder::LowerPhysicalStageCompatibility(TVector<TExprNode::TPtr>&& physicalStages) {
@@ -172,17 +180,27 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::LowerPhysicalStageCompatibility(
 
     TOptimizeExprSettings settings(&RBOCtx.TypeCtx);
     settings.CustomInstantTypeTransformer = RBOCtx.TypeCtx.CustomInstantTypeTransformer.Get();
+    // Revisit newly built nodes on later passes, while keeping unchanged,
+    // already typed subgraphs out of the rewrite traversal.
+    TProcessedNodesSet processedNodes;
+    if (RBOCtx.KqpCtx.Config->GetEnableCompilerOptimizations()) {
+        settings.ProcessedNodes = &processedNodes;
+    }
     constexpr size_t MaxPasses = 64;
     for (size_t pass = 0; pass < MaxPasses && NeedsRboCompatibilityLowering(root); ++pass) {
         TExprNode::TPtr output;
-        const auto status = OptimizeExpr(
-            root,
-            output,
-            [&](const TExprNode::TPtr& node, TExprContext& ctx) {
-                return RewriteRboCompatibilityNode(node, ctx, RBOCtx.TypeCtx);
-            },
-            RBOCtx.ExprCtx,
-            settings);
+        const auto status = [&] {
+            TCompileTraceScope scope(RBOCtx.GetCompileTrace(), TCompileTraceLevels::Step,
+                "Rewrite incompatible callables");
+            return OptimizeExpr(
+                root,
+                output,
+                [&](const TExprNode::TPtr& node, TExprContext& ctx) {
+                    return RewriteRboCompatibilityNode(node, ctx, RBOCtx.TypeCtx);
+                },
+                RBOCtx.ExprCtx,
+                settings);
+        }();
         YQL_ENSURE(status != IGraphTransformer::TStatus::Error,
             "Failed to lower execution-incompatible callables in new RBO physical stages");
         if (status == IGraphTransformer::TStatus::Ok) {
@@ -207,6 +225,7 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
     const auto stages = graph.TopologicalOrder();
     auto& ctx = RBOCtx.ExprCtx;
 
+    bool hasMaterializedKeys = false;
     THashMap<ui32, TExprNode::TPtr> finalizedStages;
     for (const auto* graphStage : stages) {
         const auto id = graphStage->Id();
@@ -216,8 +235,13 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
         for (const auto* edge : graph.IncomingEdges(*graphStage)) {
             const auto inputStageId = edge->Producer().Id();
             const auto& connection = edge->Connection();
-            auto dqConnection = connection.BuildConnection(finalizedStages.at(inputStageId),
-                StagePos[rootIdx].at(inputStageId), ctx, Names[rootIdx]);
+            auto inputStage = finalizedStages.at(inputStageId);
+            if (const auto* lookup = dynamic_cast<const TStreamLookupConnection*>(&connection); lookup && lookup->MaterializeKeys) {
+                Y_ENSURE(edge->OutputIndex() == 0);
+                inputStage = BuildLookupKeySource(rootIdx, inputStage);
+                hasMaterializedKeys = true;
+            }
+            auto dqConnection = connection.BuildConnection(inputStage, StagePos[rootIdx].at(inputStageId), ctx, Names[rootIdx]);
             inputConnections.push_back(dqConnection);
         }
 
@@ -347,6 +371,12 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
         phyStages.back() = finalResultStage;
     }
 
+    // Splitting off the key producer replaced its stages with a parameter reader.
+    // Prepare only stages reachable from this transaction's result.
+    if (hasMaterializedKeys) {
+        phyStages.clear();
+        TopologicalSort(TDqPhyStage(finalResultStage), phyStages);
+    }
     return phyStages;
 }
 
@@ -381,15 +411,38 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildMaterialize(int rootIdx, TExprNode::
     .Done().Ptr();
     // clang-format on
 
+    return BindMaterializedResult(rootIdx, std::move(result));
+}
+
+TExprNode::TPtr TPhysicalQueryBuilder::BuildLookupKeySource(int rootIdx, const TExprNode::TPtr& keyStage) {
+    auto& ctx = RBOCtx.ExprCtx;
+    const auto pos = keyStage->Pos();
+
+    // Gather the final distinct keys as one list. The lookup transaction reads that list once,
+    // even when the producer had multiple partitions.
+    TVector<TExprNode::TPtr> stages;
+    TopologicalSort(TDqPhyStage(GetFinalStage(keyStage)), stages);
+    stages = OptimizePhysicalStages(std::move(stages));
+    auto result = Build<TDqCnResult>(ctx, pos)
+        .Output().Stage(stages.back()).Index().Build("0").Build()
+        .ColumnHints().Build().Done().Ptr();
+    auto keys = BindMaterializedResult(rootIdx, std::move(result));
+    auto program = Build<TCoIterator>(ctx, pos).List(keys).Done().Ptr();
+    auto settings = NYql::NDq::TDqStageSettings().New().SetPartitionMode(NYql::NDq::TDqStageSettings::EPartitionMode::Single);
+    return BuildDqPhyStage({}, {}, program, settings.BuildNode(ctx, pos), ctx, pos);
+}
+
+TExprNode::TPtr TPhysicalQueryBuilder::BindMaterializedResult(int rootIdx, TExprNode::TPtr result) {
+    auto& ctx = RBOCtx.ExprCtx;
     TypeAnnotate(result);
     Y_ENSURE(result->GetTypeAnn());
 
     // clang-format off
-    auto param = Build<TCoParameter>(ctx, node->Pos())
+    auto param = Build<TCoParameter>(ctx, result->Pos())
         .Name<TCoAtom>()
             .Value(ParamBindingName + ToString(UniqueParamsId++))
         .Build()
-        .Type(ExpandType(node->Pos(), *result->GetTypeAnn(), ctx))
+        .Type(ExpandType(result->Pos(), *result->GetTypeAnn(), ctx))
     .Done().Ptr();
     // clang-format on
 
@@ -533,6 +586,8 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
         TVector<TExprNode::TPtr> materializeResults;
         TVector<TKqpParamBinding> materializeParams;
         THashSet<TString> materializeParamNames;
+        THashSet<const TExprNode*> materializeVisited;
+        bool hasLookupKeys = false;
         for (size_t i = begin; i < end; ++i) {
             for (const auto& parameter : CollectParamBindings(i, physicalStages[i].back())) {
                 if (paramNames.insert(parameter.Name().StringValue()).second) {
@@ -541,7 +596,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
             }
             for (const auto& [paramNode, resultNode] : Materialize[i]) {
                 const auto param = TCoParameter(paramNode);
-                const auto result = TDqCnValue(resultNode);
+                const auto result = TDqConnection(resultNode);
                 auto binding = Build<TKqpTxResultBinding>(ctx, pos)
                     .Type(ExpandType(pos, *resultNode->GetTypeAnn(), ctx))
                     .TxIndex().Build(ToString(transactions.size()))
@@ -554,13 +609,19 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
                         materializeParams.push_back(parameter);
                     }
                 }
-                materializeStages.push_back(result.Output().Stage().Ptr());
+                if (result.Maybe<TDqCnResult>()) {
+                    auto stage = result.Output().Stage().Cast<TDqPhyStage>();
+                    TopologicalSort(stage, materializeStages, materializeVisited);
+                    hasLookupKeys = true;
+                } else {
+                    materializeStages.push_back(result.Output().Stage().Ptr());
+                }
                 materializeResults.push_back(resultNode);
             }
         }
         if (!materializeResults.empty()) {
             TKqpPhyTxSettings settings;
-            settings.Type = EPhysicalTxType::Compute;
+            settings.Type = hasLookupKeys ? GetPhysicalTxSettings(begin).Type : EPhysicalTxType::Compute;
             transactions.push_back(Build<TKqpPhysicalTx>(ctx, pos)
                 .Stages().Add(materializeStages).Build()
                 .Results().Add(materializeResults).Build()
@@ -776,6 +837,14 @@ void TPhysicalQueryBuilder::KeepTypeAnnotationForStageAndFirstLevelChilds(TDqPhy
 TVector<TExprNode::TPtr> TPhysicalQueryBuilder::PreparePhysicalStages(TVector<TExprNode::TPtr>&& physicalStages, bool enableWideChannels) {
     Y_ENSURE(physicalStages.size());
     auto root = physicalStages.back();
+    if (RBOCtx.KqpCtx.Config->GetEnableCompilerOptimizations() && !enableWideChannels) {
+        // The graph already connects the finalized stages. Only widening
+        // changes those connections and requires rebuilding the consumers.
+        TypeAnnotate(root);
+        TVector<TExprNode::TPtr> stagesTopSorted;
+        TopologicalSort(TDqPhyStage(root), stagesTopSorted);
+        return stagesTopSorted;
+    }
     if (!root->GetTypeAnn() && enableWideChannels) {
         TypeAnnotate(root);
     }
@@ -1002,7 +1071,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::PeepHoleOptimize(TExprNode::TPtr input, c
 }
 
 void TPhysicalQueryBuilder::TypeAnnotate(TExprNode::TPtr& input) {
-    TCompileTraceScope traceScope(RBOCtx.GetCompileTrace(), TCompileTraceLevels::Detail,
+    TCompileTraceScope traceScope(RBOCtx.GetCompileTrace(), TCompileTraceLevels::Step,
         "Annotate physical stage");
     RBOCtx.TypeAnnTransformer.Rewind();
     TExprNode::TPtr output;

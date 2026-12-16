@@ -274,6 +274,7 @@ struct TFreshProjectionOosEnv {
         for (ui32 nodeId : Env.Runtime->GetNodes()) {
             auto* appData = Env.Runtime->GetNode(nodeId)->AppData.get();
             WalkLevelCounters(GetServiceCounters(appData->Counters, "vdisks"), false, res);
+            WalkLevelCounters(GetServiceCounters(appData->Counters, "vdisks_extended"), false, res);
         }
         return res;
     }

@@ -3,6 +3,8 @@
 #include "graph_optimization.h"
 #include "visitor.h"
 
+#include <limits>
+
 #include <yql/essentials/minikql/mkql_terminator.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SSA_GRAPH_EXECUTION
@@ -80,7 +82,7 @@ TCompiledGraph::TCompiledGraph(const NOptimization::TGraph& original, const ICol
                         hasWeight = false;
                         break;
                     }
-                    sumWeight += test->GetWeight();
+                    sumWeight += std::min(test->GetWeight(), std::numeric_limits<ui64>::max() - sumWeight);
                 }
                 if (hasWeight) {
                     weightByNode[neighbor->GetIdentifier()] = sumWeight;
@@ -105,8 +107,7 @@ TCompiledGraph::TCompiledGraph(const NOptimization::TGraph& original, const ICol
         for (auto&& i : Nodes) {
             i.second->SortInputs();
             if (!i.second->GetOutputEdges().size()) {
-                if (i.second->GetProcessor()->GetProcessorType() == EProcessorType::Filter ||
-                    i.second->GetProcessor()->GetProcessorType() == EProcessorType::DistinctMarker) {
+                if (i.second->GetProcessor()->GetProcessorType() == EProcessorType::Filter) {
                     YDB_LOG_VERIFY(!IsFilterRoot(i.second->GetIdentifier()));
                     FilterRoot.emplace_back(i.second);
                 } else if (i.second->GetProcessor()->GetProcessorType() == EProcessorType::Projection) {
@@ -490,7 +491,9 @@ TConclusion<TCompiledGraph::IVisitor::EVisitStatus> TCompiledGraph::IVisitor::On
 }
 
 void TCompiledGraph::TNode::CalcWeight(const IColumnResolver& /*resolver*/, const ui64 sumChildren) {
-    Weight = Processor->GetWeight() + sumChildren;
+    // A maximally expensive predicate must stay last even when its consumers
+    // add their own weight or have other inputs.
+    Weight = sumChildren + std::min(Processor->GetWeight(), std::numeric_limits<ui64>::max() - sumChildren);
 }
 
 }   // namespace NKikimr::NArrow::NSSA::NGraph::NExecution

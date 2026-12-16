@@ -475,6 +475,11 @@
     "minLangVer": "2025.04"
   },
   {
+    "name": "DynamicImport",
+    "kind": "Normal",
+    "minLangVer": "2026.03"
+  },
+  {
     "name": "DynamicLinearType",
     "kind": "Normal",
     "argCount": 1,

@@ -17,10 +17,10 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/log.h>
 
-#include <ydb/core/util/stlog.h>
 
 #include <util/generic/queue.h>
 #include <util/generic/hash_set.h>
+#include <util/string/cast.h>
 #include <util/string/split.h>
 #include <util/system/types.h>
 #include <util/system/mutex.h>
@@ -461,8 +461,9 @@ function refresh() {
             if (requestedUrl !== summaryUrl()) { pending = true; return; }
             var doc = new DOMParser().parseFromString(html, 'text/html');
             var fresh = doc.getElementById('pb-mon-content');
+            var freshSettings = doc.getElementById('pb-mon-settings');
             var cur = document.getElementById('pb-mon-content');
-            if (!fresh || !cur) return;
+            if (!fresh || !freshSettings || !cur) return;
             // Keep existing buffer containers and their expanded lists attached to the live DOM.
             var existing = new Map();
             cur.querySelectorAll('.pb-mon-buffer').forEach(function(buffer) { existing.set(buffer.dataset.pb, buffer); });
@@ -476,8 +477,9 @@ function refresh() {
                     cur.appendChild(buffer);
                 }
             });
+            // A timed-out buffer remains listed in the response settings, even without a fresh summary.
             var selectedPBs = new Set();
-            document.querySelectorAll('.pb-mon-pb').forEach(function(c) { if (c.checked) selectedPBs.add(c.value); });
+            freshSettings.querySelectorAll('.pb-mon-pb:checked').forEach(function(c) { selectedPBs.add(c.value); });
             existing.forEach(function(buffer, pb) {
                 if (!selectedPBs.has(pb)) {
                     var panel = buffer.querySelector('.pb-mon-tablets');
@@ -595,6 +597,13 @@ reschedule();
                         str << "<br> Disk operations inflight: " << b->DiskOperationsInflight;
 
                         if (!b->OpStats.empty()) {
+                            const auto formatLatency = [](const NDDisk::TEvPersistentBufferInfo::TLatency& latency) {
+                                if (latency.IsLowerBound) {
+                                    // Preserve the cutoff for fractional open bucket boundaries.
+                                    return "&gt; " + FloatToString(latency.Milliseconds);
+                                }
+                                return Sprintf("%.3f", latency.Milliseconds);
+                            };
                             str << "<h3>Operation latency &amp; IOPS (last 15 sec)</h3>";
                             TABLE_CLASS ("table") {
                                 TABLEHEAD() {
@@ -616,9 +625,9 @@ reschedule();
                                             TABLED() {str << op.Name;}
                                             TABLED() {str << op.RequestsInFlight;}
                                             TABLED() {str << iops;}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyP50Ms);}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyP99Ms);}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyMaxMs);}
+                                            TABLED() {str << formatLatency(op.LatencyP50);}
+                                            TABLED() {str << formatLatency(op.LatencyP99);}
+                                            TABLED() {str << formatLatency(op.LatencyMax);}
                                         }
                                     }
                                 }

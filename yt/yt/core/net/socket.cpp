@@ -164,9 +164,7 @@ SOCKET CreateUnixServerSocket()
             .With(TError::FromSystem());
     }
 
-#ifdef _win_
-    SetNonBlock(serverSocket);
-#endif
+    ConfigureSocket(serverSocket);
 
     return serverSocket;
 }

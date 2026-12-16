@@ -21,6 +21,10 @@ TRowVersion IntervalEnd(const TRowVersion& version, ui64 interval) {
     return TRowVersion((version.Step / interval + 1) * interval, 0);
 }
 
+TRowVersion IntervalBegin(const TRowVersion& version, ui64 interval) {
+    return TRowVersion(version.Step / interval * interval, 0);
+}
+
 bool IsValidCheckpoint(const NKikimrReplication::TIndexBuildProgress& progress,
         const NKikimrReplication::TIndexBuildProgress& previous)
 {
@@ -128,16 +132,6 @@ class TController::TTxIndexBuild: public TTxBase {
     TVector<std::pair<ui64, THolder<TEvService::TEvTxIdResult>>> Assignments;
     TVector<std::pair<ui64, TVector<TString>>> Commits;
 
-    ui64 Allocate(const TRowVersion& end, NIceDb::TNiceDb& db) {
-        const ui64 txId = Self->AllocatedTxIds.front();
-        Self->AllocatedTxIds.pop_front();
-        db.Table<Schema::TxIds>().Key(end.Step, end.TxId).Update(
-            NIceDb::TUpdate<Schema::TxIds::WriteTxId>(txId)
-        );
-        Self->AssignedTxIds.emplace(end, txId);
-        return txId;
-    }
-
     void Checkpoint(NIceDb::TNiceDb& db) {
         while (!Self->PendingIndexBuildProgress.empty()) {
             auto ev = std::move(Self->PendingIndexBuildProgress.front());
@@ -171,16 +165,6 @@ class TController::TTxIndexBuild: public TTxBase {
         }
     }
 
-    bool CanReuseLastGlobalAssignment(const TRowVersion& join) const {
-        if (Self->AssignedTxIds.size() < MaxOpenTxIds) {
-            return false;
-        }
-
-        const auto& last = *Self->AssignedTxIds.rbegin();
-        return last.first > join
-            && last.second != Self->CommittingTxId;
-    }
-
     void Assign(NIceDb::TNiceDb& db) {
         for (auto it = Self->PendingIndexTxIds.begin(); it != Self->PendingIndexTxIds.end();) {
             const auto id = TWorkerId::Parse((*it)->Get()->Record.GetWorker());
@@ -209,21 +193,10 @@ class TController::TTxIndexBuild: public TTxBase {
                 const bool global = build.GetPhase() != TBuild::FILLING && version >= join;
                 ui64 txId = 0;
                 if (global) {
-                    auto assigned = Self->AssignedTxIds.lower_bound(end);
-                    if (assigned != Self->AssignedTxIds.end()) {
-                        end = assigned->first;
-                        txId = assigned->second;
-                    } else if (CanReuseLastGlobalAssignment(join)) {
-                        auto node = Self->AssignedTxIds.extract(Self->AssignedTxIds.rbegin()->first);
-                        db.Table<Schema::TxIds>().Key(node.key().Step, node.key().TxId).Delete();
-                        node.key() = end;
-                        txId = node.mapped();
-                        db.Table<Schema::TxIds>().Key(end.Step, end.TxId).Update(
-                            NIceDb::TUpdate<Schema::TxIds::WriteTxId>(txId)
-                        );
-                        Self->AssignedTxIds.insert(std::move(node));
-                    } else if (!Self->AllocatedTxIds.empty() && Self->AssignedTxIds.size() < MaxOpenTxIds + 1) {
-                        txId = Allocate(end, db);
+                    const auto writeTx = Self->GlobalWriteTxs.AssignIndexWriteTx(end, join, Self->CommittingTxId);
+                    Self->SaveGlobalWriteTxs(db);
+                    if (writeTx) {
+                        txId = writeTx->WriteTxId;
                     }
                 } else {
                     if (build.GetPhase() != TBuild::FILLING) {
@@ -233,7 +206,6 @@ class TController::TTxIndexBuild: public TTxBase {
                     for (const auto& assigned : build.GetAssignments()) {
                         if (TRowVersion::FromProto(assigned.GetVersion()) >= end) {
                             txId = assigned.GetWriteTxId();
-                            end = TRowVersion::FromProto(assigned.GetVersion());
                             break;
                         }
                     }
@@ -251,9 +223,8 @@ class TController::TTxIndexBuild: public TTxBase {
                         }
                     }
 
-                    if (!txId && !Self->AllocatedTxIds.empty() && build.AssignmentsSize() < MaxOpenTxIds) {
-                        txId = Self->AllocatedTxIds.front();
-                        Self->AllocatedTxIds.pop_front();
+                    if (!txId && Self->AllocatedTxIds->Count() > 0 && build.AssignmentsSize() < MaxOpenTxIds) {
+                        txId = *Self->AllocatedTxIds->Extract();
                         auto& assigned = *build.AddAssignments();
                         end.ToProto(assigned.MutableVersion());
                         assigned.SetWriteTxId(txId);
@@ -273,7 +244,8 @@ class TController::TTxIndexBuild: public TTxBase {
                 auto& assigned = *reply->Record.AddVersionTxIds();
                 end.ToProto(assigned.MutableVersion());
                 assigned.SetTxId(txId);
-                (global ? join : TRowVersion::Min()).ToProto(assigned.MutableBegin());
+                const auto begin = IntervalBegin(version, interval);
+                (global ? Max(begin, join) : begin).ToProto(assigned.MutableBegin());
             }
 
             if (reply->Record.VersionTxIdsSize()) {
@@ -289,6 +261,17 @@ class TController::TTxIndexBuild: public TTxBase {
     }
 
     void Progress(NIceDb::TNiceDb& db) {
+        // Without a GLOBAL replication nothing commits the write txs of a join left by an older controller.
+        const bool hasGlobal = AnyOf(Self->Replications, [](const auto& item) {
+            return item.second->GetConfig().GetConsistencySettings().HasGlobal();
+        });
+        const auto dropAbandonedJoin = [&](const auto& build) {
+            if (build.GetPhase() == TBuild::JOINING && !hasGlobal) {
+                Self->GlobalWriteTxs.DropIndexJoin(TRowVersion::FromProto(build.GetJoinVersion()), Self->CommittingTxId);
+                Self->SaveGlobalWriteTxs(db);
+            }
+        };
+
         for (auto& [key, build] : Self->IndexBuilds) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -303,6 +286,7 @@ class TController::TTxIndexBuild: public TTxBase {
             if (unfinished && finishing && !Self->HasActiveSchemaBarrier(key.first)) {
                 // Stop every writer before dropping its table. Persist this
                 // phase and its paused destination before starting cancellation.
+                dropAbandonedJoin(build);
                 build.SetPhase(TBuild::CANCELLING);
                 target->SetDstState(TReplication::EDstState::Paused);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
@@ -311,7 +295,8 @@ class TController::TTxIndexBuild: public TTxBase {
                 Self->SaveIndexBuild(db, key, build);
             }
 
-            if (IsCancelledIndexBuild(build)) {
+            if (IsCancelledIndexBuild(build) || build.GetPhase() == TBuild::READY) {
+                // Nothing left to do: skip before scanning all worker progress below.
                 continue;
             }
 
@@ -359,24 +344,39 @@ class TController::TTxIndexBuild: public TTxBase {
                 continue;
             }
 
-            if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion && !Self->AllocatedTxIds.empty()) {
+            if (!replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+                // ROW: every partition is past its first heartbeat, so the scan is applied.
+                // JOINING here was left by a controller that predates ROW index builds.
+                if (build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING) {
+                    dropAbandonedJoin(build);
+                    build.ClearJoinVersion();
+                    build.ClearAssignments();
+                    build.SetPhase(TBuild::MAKING_READY);
+                    Self->SaveIndexBuild(db, key, build);
+                }
+                continue;
+            }
+
+            if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion && Self->AllocatedTxIds->Count() > 0) {
                 const auto interval = GetCommitInterval(*replication);
                 // Every already issued interval ends before or at C. Taking
                 // the next boundary after the last global interval also
                 // excludes an already proposed commit, including after reboot.
                 auto join = Max(IntervalEnd(heartbeat, interval),
                     IntervalEnd(Self->CommittedVersions[key.first], interval));
-                if (!Self->AssignedTxIds.empty()) {
-                    join = Max(join, IntervalEnd(Self->AssignedTxIds.rbegin()->first, interval));
+                if (const auto& assignedTxIds = Self->GlobalWriteTxs.GetAssignedTxIds(); !assignedTxIds.empty()) {
+                    join = Max(join, IntervalEnd(assignedTxIds.rbegin()->first.To, interval));
                 }
 
                 for (const auto& assigned : build.GetAssignments()) {
                     join = Max(join, TRowVersion::FromProto(assigned.GetVersion()));
                 }
-                join.ToProto(build.MutableJoinVersion());
-                build.SetPhase(TBuild::JOINING);
-                Allocate(join, db); // Force the first joint commit even with no further data.
-                Self->SaveIndexBuild(db, key, build);
+                if (Self->GlobalWriteTxs.StartIndexJoin(join)) { // Force the first joint commit even with no further data.
+                    join.ToProto(build.MutableJoinVersion());
+                    build.SetPhase(TBuild::JOINING);
+                    Self->SaveGlobalWriteTxs(db);
+                    Self->SaveIndexBuild(db, key, build);
+                }
             }
 
             if (build.AssignmentsSize()) {

@@ -47,8 +47,8 @@ SRCS(
     build_index/recompute_kmeans.cpp
     build_index/reshuffle_kmeans.cpp
     build_index/secondary_index.cpp
-    cdc_aggregated_heartbeats.cpp
     cdc_stream_heartbeat.cpp
+    cdc_stream_key_range.cpp
     cdc_stream_scan.cpp
     change_collector_cdc_stream.cpp
     change_record_cdc_serializer.cpp
@@ -132,6 +132,7 @@ JOIN_SRCS(
     create_cdc_stream_unit.cpp
     create_persistent_snapshot_unit.cpp
     create_table_unit.cpp
+    publish_checksum_result.cpp
     create_volatile_snapshot_unit.cpp
 )
 
@@ -248,6 +249,7 @@ JOIN_SRCS(
 JOIN_SRCS(
     all_datashard_rest_3_m1.cpp
     datashard_locks_db.cpp
+    datashard_locks_schema.cpp
     datashard__migrate_schemeshard.cpp
     datashard__mon_reset_schema_version.cpp
     datashard__monitoring.cpp
@@ -456,6 +458,7 @@ RESOURCE(
 )
 
 PEERDIR(
+    ydb/core/tx/datashard/hnsw/cache
     contrib/libs/zstd
     library/cpp/containers/absl
     library/cpp/containers/stack_vector
@@ -482,19 +485,22 @@ PEERDIR(
     ydb/core/kqp/common/events
     ydb/core/kqp/common/simple
     ydb/core/kqp/runtime/scheduler
+    ydb/core/persqueue/public/partition_key_range
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/scheme/table_digest
+    ydb/library/yql/providers/pq/common
     ydb/core/split
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/tablet_flat/base
-    ydb/core/tx/cdc_aggregator/public
     ydb/core/tx/datashard/hnsw_index
     ydb/core/tx/datashard/snapshot_retention
     ydb/core/tx/locks
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/sequenceproxy/public
+    ydb/core/tx/time_cast
     ydb/core/util
     ydb/core/wrappers
     ydb/core/ydb_convert
@@ -506,11 +512,11 @@ PEERDIR(
     ydb/library/chunks_limiter
     ydb/library/json_index
     ydb/library/protobuf_printer
-    ydb/library/yql/dq/actors/compute
+    ydb/library/table_digest
+    ydb/library/yql/dq/actors
     ydb/public/api/protos
     ydb/services/lib/sharding
     yql/essentials/core/minsketch
-    yql/essentials/parser/pg_wrapper/interface
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
@@ -536,7 +542,6 @@ ELSE()
     PEERDIR(
         contrib/libs/apache/arrow
         ydb/core/formats/arrow
-        ydb/library/table_digest
     )
 ENDIF()
 

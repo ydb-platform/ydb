@@ -39,6 +39,7 @@ class TVectorResolveActor : public NActors::TActorBootstrapped<TVectorResolveAct
         TVector<TString> Vectors;
         TVector<TSerializedCellVec> Prefixes;
         TVector<TVector<TClusterId>> Result;
+        bool NoNewPrefixes = false;
 
         // Prefix lookup state.
         TVector<TClusterId> Roots;
@@ -148,6 +149,7 @@ private:
         state.Sender = ev->Sender;
         state.Vectors = std::move(request->Vectors);
         state.Prefixes = std::move(request->Prefixes);
+        state.NoNewPrefixes = request->NoNewPrefixes;
         Queue.push_back(std::move(state));
 
         StartNextRequest();
@@ -307,7 +309,7 @@ private:
             }
         }
 
-        if (missing.empty()) {
+        if (missing.empty() || request.NoNewPrefixes) {
             StartDescent();
             return;
         }
@@ -368,9 +370,14 @@ private:
 
         if (IsPrefixed) {
             for (ui32 index = 0; index < request.DistinctPrefixes.size(); ++index) {
-                if (!request.PrefixRoots[index]) {
+                if (!request.PrefixRoots[index] && !request.NoNewPrefixes) {
                     FailCurrent("Prefix was not resolved to a cluster");
                     return;
+                }
+                if (!request.PrefixRoots[index]) {
+                    // NoNewPrefixes: leave Roots[row] empty so that
+                    // BuildLevelClusters skips these rows.
+                    continue;
                 }
                 for (ui32 row : request.RowsByPrefix[index]) {
                     request.Roots[row] = *request.PrefixRoots[index];
@@ -507,6 +514,10 @@ private:
                 }
                 if (IsPrefixed) {
                     const TClusterId root = request.Roots[row];
+                    if (!root && request.NoNewPrefixes) {
+                        // Prefix is absent and we don't want to create it (NoNewPrefixes)
+                        continue;
+                    }
                     if (NTableIndex::NKMeans::HasPostingParentFlag(root)) {
                         // The prefix has a single cluster, it is the posting parent directly.
                         request.NextClusters[row].push_back(std::make_pair(root, 0.0));

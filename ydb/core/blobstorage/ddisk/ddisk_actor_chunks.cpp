@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <util/generic/scope.h>
 #include <ydb/core/protos/blobstorage_ddisk_internal.pb.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/actors/core/interconnect.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_DDISK
@@ -669,11 +668,17 @@ namespace NKikimr::NDDisk {
             co_return;
         }
 
+        // A successful deletion also drops the tablet's connections, except those of a newer generation.
+        const auto replyDeleted = [&] {
+            DropTabletConnections(tabletId, creds.Generation, EConnectionTokenInvalidationReason::TabletChunksDeleted);
+            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+        };
+
         const auto tabletIt = Tablets.find(tabletId);
 
         if (tabletIt == Tablets.end()) {
             // tablet has no chunks
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+            replyDeleted();
             co_return;
         }
 
@@ -699,7 +704,7 @@ namespace NKikimr::NDDisk {
         if (chunksToDelete.empty()) {
             tabletIt->second.ChunkRefs.clear();
             CountTabletChunks(tabletId, 0);
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+            replyDeleted();
             co_return;
         }
 
@@ -750,8 +755,7 @@ namespace NKikimr::NDDisk {
         // Broken/Stopping consumes the registry and sends the terminal reply.
         if (TabletChunkDeletionReplies.erase(tabletId)) {
             // Session replacement cannot undo this already durable deletion.
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(
-                NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+            replyDeleted();
         }
     }
 

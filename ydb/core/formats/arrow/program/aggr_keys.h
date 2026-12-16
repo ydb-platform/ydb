@@ -174,7 +174,9 @@ private:
         , Aggregations(std::move(aggregations)) {
     }
     virtual bool IsAggregation() const override {
-        return true;
+        // The reader uses this to select execution that can change the number of rows.
+        // Key-only aggregation currently passes its input through unchanged.
+        return !Aggregations.empty();
     }
     virtual NJson::TJsonValue DoDebugJson() const override {
         NJson::TJsonValue result = NJson::JSON_MAP;

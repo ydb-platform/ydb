@@ -497,9 +497,9 @@ namespace NKikimr {
             ApplySyncDataByRecord(ctx, record.Lsn);
 #endif
 
-            if (LocRecCtx->SyncerData.Get()) {
-                // recovery is done in single thread
-                LocRecCtx->SyncerData->PutFromRecoveryLog(LocalSyncDataMsg.VDiskID, LocalSyncDataMsg.SyncState);
+            if (LocRecCtx->SyncerData) {
+                LocRecCtx->SyncerData->PutFromRecoveryLog(LocalSyncDataMsg.VDiskID, LocalSyncDataMsg.SyncState,
+                        record.Lsn > LocRecCtx->SyncerEntryPointLsn);
             }
 
             LocRecCtx->RecovInfo->SetRecoveredLocalSyncDataLsn(record.Lsn);
@@ -853,8 +853,8 @@ namespace NKikimr {
                 } merger{this};
 
                 TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator blobIter(iter.Get().SstPtr.Get());
-                for (blobIter.SeekToFirst(); blobIter.Valid(); blobIter.Next()) {
-                    blobIter.PutToMerger(&merger);
+                for (blobIter.SeekToFirst(); blobIter.Valid();) {
+                    blobIter.PutToMergerAndAdvance(&merger);
                 }
             }
         }

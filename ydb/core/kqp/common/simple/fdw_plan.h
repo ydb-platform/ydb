@@ -6,33 +6,42 @@
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <memory>
 
 namespace NKikimr::NKqp {
 
+// The query cache also holds short UIDs. Keep its key small and share the immutable
+// signature between the plan, the LRU and the in-flight compilation.
 class TFdwGenericPlanKey {
+    struct TData {
+        size_t Hash;
+        ui64 ConfigGeneration;
+        TString QueryContext;
+        bool DisablePgCompatibility;
+        TString NormalizedPlan;
+
+        bool operator==(const TData&) const = default;
+    };
+
 public:
     TFdwGenericPlanKey(const TString& queryContext, bool disablePgCompatibility, ui64 configGeneration, TString normalizedPlan)
-        : Hash_(MultiHash(queryContext, disablePgCompatibility, configGeneration, normalizedPlan))
-        , ConfigGeneration_(configGeneration)
-        , QueryContext_(queryContext)
-        , DisablePgCompatibility_(disablePgCompatibility)
-        , NormalizedPlan_(std::move(normalizedPlan))
+        : Data_(std::make_shared<const TData>(TData{
+            MultiHash(queryContext, disablePgCompatibility, configGeneration, normalizedPlan),
+            configGeneration, queryContext, disablePgCompatibility, std::move(normalizedPlan)}))
     {}
 
-    bool operator==(const TFdwGenericPlanKey&) const = default;
-    size_t ByteSize() const { return QueryContext_.size() + NormalizedPlan_.size(); }
+    bool operator==(const TFdwGenericPlanKey& other) const {
+        return Data_ == other.Data_ || *Data_ == *other.Data_;
+    }
 
-    size_t GetHash() const noexcept { return Hash_; }
+    size_t ByteSize() const { return Data_->QueryContext.size() + Data_->NormalizedPlan.size(); }
+    size_t GetHash() const noexcept { return Data_->Hash; }
 
 private:
-    size_t Hash_;
-    ui64 ConfigGeneration_;
-    TString QueryContext_;
-    bool DisablePgCompatibility_;
-    TString NormalizedPlan_;
+    std::shared_ptr<const TData> Data_;
 };
 
 struct TFdwTableSize {
@@ -40,6 +49,10 @@ struct TFdwTableSize {
     ui64 Bytes;
     ui64 Shards = 0;
     TVector<double> ColumnEstimates = {};
+
+    static bool Compatible(const TVector<TFdwTableSize>& a, const TVector<TFdwTableSize>& b) {
+        return std::ranges::equal(a, b, &TFdwTableSize::Fits);
+    }
 
     // Called after schema and statistic kinds match. CBO levels 0-2 skip this check.
     // At higher levels, row count, byte size, shard count and each corresponding column

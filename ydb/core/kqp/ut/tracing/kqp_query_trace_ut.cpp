@@ -925,13 +925,14 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(FdwHitSkipsStageProgramBuild, NewRbo) {
+    Y_UNIT_TEST_QUAD(FdwHitSkipsStageProgramBuild, NewRbo, CompileCacheV2) {
         auto settings = ExternalTracingSettings();
         settings.SetUseRealThreads(false);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(NewRbo);
         NKqp::DisableRowTableDmlFallbacks(*config);
         config->SetCompileMaxActiveRequests(2);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
         NKqp::TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();

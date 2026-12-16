@@ -68,6 +68,11 @@ ui64 PlanBytes(const TKqpCompileResult::TConstPtr& result) {
     return result->PreparedQuery->ByteSize();
 }
 
+TFdwPlanPtr MakeFdwPlan(const TString& text, TVector<TFdwTableSize> sizes = {}, ui64 generation = 0) {
+    return std::make_shared<TFdwGenericPlan>(TFdwGenericPlan{
+        TFdwGenericPlanKey("context", false, generation, text), {}, std::move(sizes), {}, {}});
+}
+
 TVector<TString> ListedUids(const TKqpQueryCache& cache) {
     TVector<TString> uids;
     for (const auto& entry : cache.ListEntries()) {
@@ -250,6 +255,104 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), PlanBytes(moved));
     }
 
+    Y_UNIT_TEST_TWIN(FdwPlansShareQueryLru, V2) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(V2, 2, TDuration::Minutes(1));
+        const auto first = MakeResult("a", "SELECT 1");
+        const auto second = MakeResult("b", "SELECT 2");
+        const auto plan = MakeFdwPlan("a", {{4, 100}});
+        UNIT_ASSERT(!cache->PublishFdwPlan(plan));
+        cache->Publish(first, {.OnMiss = ECacheMissPolicy::Insert});
+        const TString replay = "replay";
+        cache->AttachReplayMessage("a", replay);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(first) + replay.size() + plan->ByteSize());
+        UNIT_ASSERT_EQUAL(ListedUids(*cache), TVector<TString>{"a"});
+
+        // A hit on the generic plan makes the UID the victim, including its replay and text index.
+        TFdwPlanBuild build;
+        UNIT_ASSERT_EQUAL(cache->FindOrStartFdwBuild(plan->Key, {{6, 150}}, build).GetValue(), plan);
+        UNIT_ASSERT(cache->Publish(second, {.OnMiss = ECacheMissPolicy::Insert}).Evicted);
+        UNIT_ASSERT(!cache->LookupByUid("a", false));
+        UNIT_ASSERT(!cache->LookupByQuery(*first->Query, false));
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(second) + plan->ByteSize());
+
+        // An incompatible lookup must leave the generic plan at the eviction end.
+        UNIT_ASSERT(!cache->FindOrStartFdwBuild(plan->Key, {{64, 1600}}, build).Initialized());
+        UNIT_ASSERT(cache->Publish(first, {.OnMiss = ECacheMissPolicy::Insert}).Evicted);
+        UNIT_ASSERT(!cache->FindOrStartFdwBuild(plan->Key, plan->Sizes, build).Initialized());
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(first) + PlanBytes(second));
+        UNIT_ASSERT(cache->PublishFdwPlan(plan));
+        UNIT_ASSERT(!cache->LookupByQuery(*second->Query, false));
+        UNIT_ASSERT_EQUAL(ListedUids(*cache), TVector<TString>{"a"});
+    }
+
+    Y_UNIT_TEST_TWIN(FdwReplacementExpiryAndClear, V2) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(V2, 2, TDuration::Seconds(10));
+        const auto old = MakeFdwPlan("SELECT 1");
+        const auto plan = MakeFdwPlan("SELECT 1", {{4, 100}});
+        cache->PublishFdwPlan(old);
+        UNIT_ASSERT(!cache->PublishFdwPlan(plan));
+        cache->EraseIfCurrent(*old);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), plan->ByteSize());
+        TFdwPlanBuild build;
+        clock.Clock->Advance(TDuration::Seconds(5));
+        UNIT_ASSERT_EQUAL(cache->FindOrStartFdwBuild(plan->Key, plan->Sizes, build).GetValue(), plan);
+        clock.Clock->Advance(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(cache->EraseExpiredQueries(), 0);
+        clock.Clock->Advance(TDuration::Seconds(5));
+        if (V2) {
+            UNIT_ASSERT(!cache->FindOrStartFdwBuild(plan->Key, plan->Sizes, build).Initialized());
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(cache->EraseExpiredQueries(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0);
+
+        cache->PublishFdwPlan(plan);
+        cache->EraseIfCurrent(*plan);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);
+        cache->PublishFdwPlan(plan);
+        cache->Clear();
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0);
+        UNIT_ASSERT(!cache->FindOrStartFdwBuild(plan->Key, plan->Sizes, build).Initialized());
+    }
+
+    Y_UNIT_TEST_TWIN(FdwWaitersShareCompatibleBuild, V2) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(V2, 2, TDuration::Minutes(1));
+        const auto plan = MakeFdwPlan("SELECT 1", {{4, 100}});
+        TFdwPlanBuild owner, waiter, other;
+        UNIT_ASSERT(!cache->FindOrStartFdwBuild(plan->Key, plan->Sizes, owner).Initialized());
+        const auto waiting = cache->FindOrStartFdwBuild(plan->Key, {{6, 150}}, waiter);
+        UNIT_ASSERT(waiting.Initialized() && !waiting.HasValue());
+        const TVector<TFdwTableSize> large{{64, 1600}};
+        UNIT_ASSERT(!cache->FindOrStartFdwBuild(plan->Key, large, other).Initialized());
+        const auto failed = cache->FindOrStartFdwBuild(plan->Key, large, waiter);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);
+        cache->PublishFdwPlan(plan);
+        owner.Finish(plan);
+        UNIT_ASSERT(waiting.HasValue() && waiting.GetValue() == plan);
+
+        // A config change isolates the next generation while the previous build still has waiters.
+        cache->Clear();
+        const auto next = MakeFdwPlan("SELECT 1", large, 1);
+        UNIT_ASSERT(!cache->FindOrStartFdwBuild(next->Key, large, owner).Initialized());
+        other.Finish({});
+        UNIT_ASSERT(failed.HasValue() && !failed.GetValue());
+    }
+
+    Y_UNIT_TEST_TWIN(FdwDoesNotEvictPrepareAtZeroCapacity, V2) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(V2, 0, TDuration::Minutes(1));
+        const auto prepared = MakeResult("a", "SELECT 1");
+        cache->Publish(prepared, {.OnMiss = ECacheMissPolicy::InsertPrepared});
+        UNIT_ASSERT(!cache->PublishFdwPlan(MakeFdwPlan("SELECT 1")));
+        UNIT_ASSERT_EQUAL(cache->FindByUid("a", false), prepared);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(prepared));
+    }
+
     Y_UNIT_TEST_TWIN(ZeroSize, V2) {
         TClockFixture clock;
         auto cacheHolder = CreateKqpQueryCache(V2, /*size=*/0, TDuration::Zero());
@@ -384,6 +487,22 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
 }
 
 Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
+
+    Y_UNIT_TEST(FdwAndPreCboShareCapacity) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(true, 1, TDuration::Zero());
+        const auto result = MakeResult("a", "SELECT 1");
+        const auto plan = MakeFdwPlan("SELECT 1");
+        const TQueryCacheWrite write{.PreCboGraph = MakePreCboGraph(100), .OnMiss = ECacheMissPolicy::Insert};
+        cache->Publish(result, write);
+        UNIT_ASSERT(cache->PublishFdwPlan(plan));
+        UNIT_ASSERT(!cache->LookupByQuery(*result->Query, false));
+        UNIT_ASSERT(cache->ListEntries().empty());
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), plan->ByteSize());
+        UNIT_ASSERT(cache->Publish(result, write).Evicted);
+        UNIT_ASSERT(cache->LookupByUid("a", false).GetPreCboEntry());
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 100);
+    }
 
     // A graph record keeps the query and the sys view fields, never a plan; plan lookups skip it.
     Y_UNIT_TEST(SnapshotRecord) {

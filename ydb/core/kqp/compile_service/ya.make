@@ -3,7 +3,6 @@ LIBRARY()
 SRCS(
     kqp_compile_actor.cpp
     kqp_compile_service.cpp
-    kqp_fdw_plan_cache.cpp
     kqp_query_cache.cpp
     kqp_compile_computation_pattern_service.cpp
     kqp_warmup_compile_actor.cpp

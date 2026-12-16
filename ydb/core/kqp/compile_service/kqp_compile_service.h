@@ -3,16 +3,18 @@
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/common/simple/fdw_plan.h>
-
-#include <variant>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
+#include <library/cpp/threading/future/future.h>
+
 #include <util/generic/function_ref.h>
+#include <util/generic/variant.h>
 #include <util/system/spinlock.h>
 
 #include <optional>
+#include <utility>
 
 namespace NKikimr {
 namespace NPathAliasing {
@@ -194,6 +196,31 @@ private:
     THashMap<TString, ui32> Index_;
 };
 
+// A compilation owns its reservation until it publishes a plan or leaves without one.
+class TFdwPlanBuild {
+public:
+    TFdwPlanBuild() = default;
+    TFdwPlanBuild(const TFdwPlanBuild&) = delete;
+    TFdwPlanBuild& operator=(const TFdwPlanBuild&) = delete;
+
+    ~TFdwPlanBuild() {
+        Finish({});
+    }
+
+    void Finish(TFdwPlanPtr plan) {
+        if (auto notify = std::exchange(OnFinish, {})) {
+            notify(std::move(plan));
+        }
+    }
+
+private:
+    friend class TKqpQueryCache;
+    std::function<void(TFdwPlanPtr)> OnFinish;
+};
+
+// Only UID entries participate in text lookup, replay and the compile cache view.
+using TQueryCacheKey = std::variant<TString, TFdwGenericPlanKey>;
+
 // Node-wide cache of compiled queries, shared by the session actors, the compile service and the
 // KQP proxy. Thread-safe. Two implementations live behind this interface, selected once at node
 // start by the EnableCompileCacheV2 feature flag: TKqpQueryCacheV1 below and the one built on
@@ -211,6 +238,11 @@ public:
     virtual bool CountsAccesses() const { return false; }
 
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
+
+    // A compatible plan or a future of the current build. An empty future elects the caller to build.
+    virtual TFdwPlanFuture FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build) = 0;
+    virtual bool PublishFdwPlan(const TFdwPlanPtr& plan) = 0; // true on capacity eviction
+    virtual void EraseIfCurrent(const TFdwGenericPlan& candidate) = 0;
 
     virtual void CountSourceAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
 
@@ -242,6 +274,19 @@ public:
     virtual size_t EraseExpiredQueries() = 0;
 
     virtual void Clear() = 0;
+
+protected:
+    // Called on a miss under the same lock as the lookup, so publication cannot pass a new waiter.
+    TFdwPlanFuture JoinOrStartFdwBuildLocked(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes,
+        TFdwPlanBuild& build, TAdaptiveLock& lock);
+
+private:
+    struct TPendingFdwBuild {
+        TVector<TFdwTableSize> Sizes;
+        NThreading::TPromise<TFdwPlanPtr> Result;
+    };
+    // Config generation belongs to the key. Clear retires resident plans, owners finish their own waiters.
+    THashMap<TFdwGenericPlanKey, TVector<std::shared_ptr<TPendingFdwBuild>>> PendingFdwBuilds;
 };
 
 // Cache is shared between query sessions, compile service and kqp proxy.
@@ -255,6 +300,10 @@ public:
         , Ttl(ttl) {}
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override;
+
+    TFdwPlanFuture FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build) override;
+    bool PublishFdwPlan(const TFdwPlanPtr& plan) override;
+    void EraseIfCurrent(const TFdwGenericPlan& candidate) override;
 
     // Idempotent; no-op once the window is closed.
     void MarkWarmupInsert(const TString& uid) override;
@@ -315,7 +364,6 @@ private:
     }
 
     void EraseQueryIndex(const TKqpCompileResult& compileResult);
-    bool InsertLocked(const TKqpCompileResult::TConstPtr& compileResult);
     void InsertQuery(const TKqpCompileResult::TConstPtr& compileResult);
 
     void DecBytes(ui64 bytes) {
@@ -332,20 +380,22 @@ private:
 
 private:
     struct TCacheEntry {
-        TKqpCompileResult::TConstPtr CompileResult;
+        std::variant<TKqpCompileResult::TConstPtr, TFdwPlanPtr> Body;
         TInstant ExpiredAt;
         TString ReplayMessage = "";
         TInstant LastReplayTime = TInstant::Zero();
     };
 
-    using TList = TLRUList<TString, TCacheEntry>;
+    using TList = TLRUList<TQueryCacheKey, TCacheEntry>;
     using TItem = TList::TItem;
 
+    bool InsertLocked(const TQueryCacheKey& key, TCacheEntry entry);
+    void ForgetLocked(const TItem& unlinked);
     void ReplaceLocked(TItem& item, const TKqpCompileResult::TConstPtr& compileResult);
 
 private:
     TList List;
-    THashSet<TItem, TItem::THash> Index;
+    THashSet<TItem, TItem::THash, TItem::TEqualTo> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
     ui64 ByteSize = 0;
     TDuration Ttl;

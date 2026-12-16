@@ -75,17 +75,98 @@ ui32 OutputIndex(const IOperator& input, TStageGraph& graph) {
     return graph.AllocateOutput(graph.GetStage(*input.Props.StageId));
 }
 
-void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
+bool AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props);
+
+// Preserve the requested hash order. A column can participate in comparisons
+// at different types, so rebind each pair before TJoinIUs sorts the new IDs.
+void RebindShuffleKeys(TOpJoin& join, const TJoinIUs::TPairs& converted) {
+    auto& left = join.Props.LeftShuffleBy;
+    auto& right = join.Props.RightShuffleBy;
+    if (!left || !right) {
+        return;
+    }
+    const auto& original = join.JoinKeys.Items();
+    const auto& lhs = left->Items();
+    const auto& rhs = right->Items();
+    for (size_t i = 0; i < Max(lhs.size(), rhs.size()); ++i) {
+        const auto it = std::ranges::find_if(original, [&](const TJoinKey& key) {
+            return (lhs.empty() || (i < lhs.size() && lhs[i] == key.first)) &&
+                   (rhs.empty() || (i < rhs.size() && rhs[i] == key.second));
+        });
+        if (it == original.end()) {
+            // The request no longer names a join predicate. Use all key pairs.
+            left.reset();
+            right.reset();
+            return;
+        }
+        const auto& key = converted[it - original.begin()];
+        if (!lhs.empty()) {
+            left->ReplaceAt(i, key.first);
+        }
+        if (!rhs.empty()) {
+            right->ReplaceAt(i, key.second);
+        }
+    }
+}
+
+bool MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props) {
+    // Only the comparison gets a new ID. Projections and later joins can
+    // still reference the original value and its original distribution.
+    auto& exprCtx = ctx.ExprCtx;
+    auto castKey = [&](TMapIUs& casts, TInfoUnitId id, const TTypeAnnotationNode* type, const TTypeAnnotationNode* target) {
+        if (IsSameAnnotation(RemoveOptionality(*type), RemoveOptionality(*target))) {
+            return id;
+        }
+        const auto value = MakeColumnAccess(id, join.Pos, &exprCtx, &props);
+        auto cast = exprCtx.NewCallable(join.Pos, "StrictCast", {value.GetExpressionBody(), ExpandType(join.Pos, *target, exprCtx)});
+        const auto result = props.InfoUnitRegistry.AddGenerated("join_key_cast");
+        casts.Add(result, TExpression(cast, &exprCtx, &props));
+        return result;
+    };
+
+    TMapIUs leftCasts, rightCasts;
+    auto keys = join.JoinKeys.Items();
+    for (auto& key : keys) {
+        const auto [left, right, common] = GetJoinKeyTypes(join, key, exprCtx, ctx.TypeCtx);
+        // Unlike the legacy optimizer, New RBO cannot lower a join without
+        // a common key type. Let optimizer fallback retry the original query.
+        Y_ENSURE(common, "No common types for join keys.");
+        key.first = castKey(leftCasts, key.first, left, common);
+        key.second = castKey(rightCasts, key.second, right, common);
+    }
+    if (leftCasts.Keys().Empty() && rightCasts.Keys().Empty()) {
+        return false;
+    }
+
+    auto makeMap = [&](TIntrusivePtr<IOperator> producer, TMapIUs casts) {
+        auto map = MakeIntrusive<TOpMap>(std::move(producer), join.Pos, std::move(casts));
+        map->ComputeMetadata(ctx, props);
+        AssignStage(map.Get(), ctx, props);
+        return map;
+    };
+    if (!leftCasts.Keys().Empty()) {
+        join.SetLeftInput(makeMap(join.GetLeftInput(), std::move(leftCasts)));
+    }
+    if (!rightCasts.Keys().Empty()) {
+        join.SetRightInput(makeMap(join.GetRightInput(), std::move(rightCasts)));
+    }
+    RebindShuffleKeys(join, keys);
+    join.JoinKeys = TJoinIUs(std::move(keys));
+    return true;
+}
+
+bool AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
     YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << input->ToString(ctx.ExprCtx, props.InfoUnitRegistry);
 
     if (input->Props.StageId.has_value()) {
         YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << input->ToString(ctx.ExprCtx, props.InfoUnitRegistry) << " stage assigned already";
-        return;
+        return false;
     }
 
     for (const auto& child : input->GetChildren()) {
         Y_ENSURE(child->Props.StageId, "Stage assignment requires postorder traversal");
     }
+    bool rewritten = false;
 
     if (input->Kind == EOperator::EmptySource || input->Kind == EOperator::Source) {
         TString readName;
@@ -120,64 +201,42 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         }
     } else if (input->Kind == EOperator::Join) {
         const auto join = CastOperator<TOpJoin>(input);
+        FinalizeJoinPhysicalProps(*join, ctx);
+        if (join->Props.JoinAlgo != EJoinAlgoType::MapJoin) {
+            rewritten = MaterializeJoinKeyCasts(*join, ctx, props);
+        }
+        if (rewritten) {
+            // The connections below immediately consume the converted keys'
+            // shuffle decision. Later assignments use normal property recomputation.
+            join->Props.OutputIUs.reset();
+            join->ComputeMetadata(ctx, props);
+        }
         const auto leftOutput = OutputIndex(*join->GetLeftInput(), props.StageGraph);
         const auto rightOutput = OutputIndex(*join->GetRightInput(), props.StageGraph);
 
         const auto& newStage = props.StageGraph.AddStage();
         join->Props.StageId = newStage.Id();
 
-        FinalizeJoinPhysicalProps(*join, ctx);
-
         // For cross-join or map join we build a stage with map and broadcast connections
         // FIXME: We assume that right side is small one, map join also can work with hash shuffle connections.
         if (join->JoinKind == "Cross" || join->Props.JoinAlgo == EJoinAlgoType::MapJoin) {
             props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TMapConnection>(leftOutput)));
             props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TBroadcastConnection>(rightOutput)));
-        }
-        else {
-            TOrderedIUs<> leftShuffleKeys;
-            TOrderedIUs<> rightShuffleKeys;
-            for (const auto& [left, right, equalNulls] : join->JoinKeys.Items()) {
-                leftShuffleKeys.Append(left);
-                rightShuffleKeys.Append(right);
-            }
-            const auto& effectiveLeftShuffleKeys =
-                join->Props.LeftShuffleBy ? *join->Props.LeftShuffleBy : leftShuffleKeys;
-            const auto& effectiveRightShuffleKeys =
-                join->Props.RightShuffleBy ? *join->Props.RightShuffleBy : rightShuffleKeys;
-            const bool leftShuffleEliminated = join->Props.LeftShuffleBy && join->Props.LeftShuffleBy->Items().empty();
-            const bool rightShuffleEliminated = join->Props.RightShuffleBy && join->Props.RightShuffleBy->Items().empty();
-
-            // Channel spilling (UseSpilling) is opt-in: without a specific need, backpressure
-            // is preferred. There are two exceptions to this:
-            //
-            // 1. GraceJoins. Because of the way GraceJoin algorithm is implemented, it tries to
-            //    align left and right inputs. This may lead to a deadlock if two separate tasks
-            //    wait for two different inputs. We explicitly set UseSpilling = true for those
-            //
-            // 2. MultiOutput. This is handled in tasks graph.
-            //
-            // All other things set UseSpilling = false instead (the default in TShuffleConnection)
-
-            if (leftShuffleEliminated) {
-                props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TMapConnection>(leftOutput)));
-            } else {
-                auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
-                    effectiveLeftShuffleKeys, leftOutput,
-                    /*useSpilling=*/true
-                );
-                props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, std::move(shuffleConnection)));
-            }
-
-            if (rightShuffleEliminated) {
-                props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TMapConnection>(rightOutput)));
-            } else {
-                auto shuffleConnection = MakeIntrusive<TShuffleConnection>(
-                    effectiveRightShuffleKeys, rightOutput,
-                    /*useSpilling=*/true
-                );
-                props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, std::move(shuffleConnection)));
-            }
+        } else {
+            // GraceJoin aligns its inputs. Allow spilling to avoid deadlocks
+            // when two tasks are waiting for different inputs.
+            auto connect = [&](ui32 index, const IOperator& producer, ui32 output) {
+                auto keys = join->GetInputShuffle(index);
+                TIntrusivePtr<TConnection> connection;
+                if (keys.Items().empty()) {
+                    connection = MakeIntrusive<TMapConnection>(output);
+                } else {
+                    connection = MakeIntrusive<TShuffleConnection>(std::move(keys), output, /*useSpilling=*/true);
+                }
+                props.BindStageInput(*input, index, props.StageGraph.Connect(props.GetStage(producer), newStage, std::move(connection)));
+            };
+            connect(0, *join->GetLeftInput(), leftOutput);
+            connect(1, *join->GetRightInput(), rightOutput);
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages join";
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
@@ -342,14 +401,18 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
     else {
         Y_ENSURE(false, TStringBuilder() << "Unknown operator encountered: " << input->GetExplainName());
     }
-
+    return rewritten;
 }
 
 } // anonymous namespace
 
 void TAssignStagesStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
+    bool recomputeProps = false;
     for (const auto& item : root) {
-        AssignStage(item.Current, ctx, root.PlanProps);
+        if (recomputeProps) {
+            ComputeRequiredProps(root, Props, ctx, StageName);
+        }
+        recomputeProps = AssignStage(item.Current, ctx, root.PlanProps);
     }
     Y_ENSURE(root.PlanProps.StageGraph.IsConnected(), "Stage graph must be connected");
     Y_DEBUG_ABORT_UNLESS(!root.PlanProps.StageGraph.ContainsCycles(), "Stage graph must be acyclic");

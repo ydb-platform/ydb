@@ -1145,6 +1145,9 @@ public:
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
 
+    // Effective keys for a physical input. An empty list means no shuffle.
+    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
+
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
 
@@ -1175,6 +1178,8 @@ protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
     void ComputeOutputIUs() override;
 private:
+    // Recomputed with metadata. Keep the requested order intact across rewrites.
+    bool UseCboShuffle = false;
     mutable TUnorderedIUs RawInputIUs;
 
 };

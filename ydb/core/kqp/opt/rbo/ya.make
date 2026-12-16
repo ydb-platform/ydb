@@ -42,6 +42,7 @@ SRCS(
 PEERDIR(
     library/cpp/containers/absl
     library/cpp/containers/stack_vector
+    library/cpp/disjoint_sets
     ydb/core/kqp/common
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver

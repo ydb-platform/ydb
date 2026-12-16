@@ -13,6 +13,8 @@ using namespace NYql;
 
 class IOperator;
 class TOpRoot;
+class TOpJoin;
+struct TJoinKey;
 class TOpAggregate;
 class TExpression;
 
@@ -32,6 +34,16 @@ bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOConte
 bool JoinOutputsLeft(const TString& joinKind);
 bool JoinOutputsRight(const TString& joinKind);
 TString GetValidJoinKind(const TString& joinKind);
+
+struct TJoinKeyTypes {
+    const TTypeAnnotationNode* Left;
+    const TTypeAnnotationNode* Right;
+    // Null when New RBO must fall back rather than lower the join.
+    const TTypeAnnotationNode* Common;
+};
+
+// Partitioning and comparison must use the same conversion for each key pair.
+TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx);
 
 bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);
 // Whether a sort orders all its keys in one direction, as a datashard read in the key order (true) or in the reverse

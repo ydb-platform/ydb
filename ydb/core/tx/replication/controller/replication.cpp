@@ -33,6 +33,10 @@ namespace NKikimr::NReplication::NController {
 class TReplication::TImpl: public TLagProvider {
     friend class TReplication;
 
+    static TString BaseTablePath(const ITarget& indexTarget) {
+        return CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
+    }
+
     struct TTarget: public TItemWithLag {
         THolder<ITarget> Ptr;
 
@@ -264,6 +268,9 @@ public:
         const auto previousLag = GetLag();
         const auto res = Targets.emplace(id, CreateTarget(self, id, kind, std::forward<Args>(args)...));
         Y_VERIFY_S(res.second, "Duplicate target: " << id);
+        if (kind == ETargetKind::IndexTable) {
+            IndexTargetsByTable[BaseTablePath(*res.first->second.Ptr)].insert(id);
+        }
         if (auto* child = TTargetCdcTopic::Cast(res.first->second.Ptr.Get())) {
             CdcChildren[child->GetCdc().GetParentTargetId()].push_back(child);
         }
@@ -293,6 +300,13 @@ public:
             return;
         }
 
+        if (it->second->GetKind() == ETargetKind::IndexTable) {
+            const auto table = IndexTargetsByTable.find(BaseTablePath(*it->second.Ptr));
+            if (table != IndexTargetsByTable.end() && table->second.erase(id) && table->second.empty()) {
+                IndexTargetsByTable.erase(table);
+            }
+        }
+
         const auto previousLag = GetLag();
         if (auto* cdc = TTargetCdcTopic::Cast(it->second.Ptr.Get())) {
             const auto parent = CdcChildren.find(cdc->GetCdc().GetParentTargetId());
@@ -315,6 +329,17 @@ public:
         result.reserve(Targets.size());
         for (const auto& [_, target] : Targets) {
             result.push_back(target.Ptr.Get());
+        }
+        return result;
+    }
+
+    TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const {
+        TVector<ITarget*> result;
+        if (const auto* ids = IndexTargetsByTable.FindPtr(CanonizePath(tableSrcPath))) {
+            result.reserve(ids->size());
+            for (const auto id : *ids) {
+                result.push_back(Targets.at(id).Ptr.Get());
+            }
         }
         return result;
     }
@@ -564,6 +589,7 @@ private:
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashMap<ui64, TVector<TTargetCdcTopic*>> CdcChildren;
+    THashMap<TString, THashSet<ui64>> IndexTargetsByTable; // canonical base table src path
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
     std::optional<bool> VersionCoversScope; // known after a walk
@@ -663,6 +689,10 @@ TConstArrayRef<TTargetCdcTopic*> TReplication::GetCdcChildren(ui64 parentId) con
         return *children;
     }
     return {};
+}
+
+TVector<TReplication::ITarget*> TReplication::GetIndexTargets(const TString& tableSrcPath) const {
+    return Impl->GetIndexTargets(tableSrcPath);
 }
 
 TVector<TString> TReplication::GetTargetTablePaths() const {
@@ -928,6 +958,11 @@ bool TReplication::CanConfirmHold(ui64 id, ui64 roundId) const {
 
 bool TReplication::IsTargetHeld(ui64 id) const {
     return Impl->HeldTargets.contains(id);
+}
+
+const TString* TReplication::GetHeldError(ui64 id) const {
+    const auto* hold = Impl->HeldTargets.FindPtr(id);
+    return hold ? &hold->Error : nullptr;
 }
 
 bool TReplication::HasHeldTargets() const {

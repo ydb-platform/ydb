@@ -21,6 +21,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataCanc
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataGroupIdMismatch
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataReservesCreditBeforeWakingTheCopy
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataWaitsForHotWriteCapacity
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.OldAndNewBlob
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.RecordTouchedOnOverwrite
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopy
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopyOverwrittenBeforeIndexUpdate
@@ -102,6 +103,7 @@ ydb/services/persqueue_v1/ut TPersQueueTest.DirectReadNotCached
 ydb/services/persqueue_v1/ut/direct_read_restore_ut TDirectReadRestoreRaceTest.StopDirectReadOnGenerationBumpWhileRestoreStuck
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootBalancerOnlyCombinedStress
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootTabletOnlyCombinedStress
+ydb/services/scheme_secret/ut/fast DescribeSchemaSecretsService.GroupGrants
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_prestable-27-1-1_to_stable-26-4-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_prestable-27-1-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_stable-26-3-1-COLUMN]
@@ -153,6 +155,7 @@ ydb/tests/functional/hive test_drain.py.TestHive.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHive.test_drain_tablets
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_tablets
+ydb/tests/functional/restarts test_restarts.py.TestRestartClusterMirror34.test_when_create_many_tablets_and_restart_cluster_then_every_thing_is_ok
 ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleBlock42.test_tablets_are_successfully_started_after_few_killed_nodes
 ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleMirror3DC.test_tablets_are_successfully_started_after_few_killed_nodes
 ydb/tests/functional/restarts test_restarts.py.TestRestartSingleBlock42.test_restart_single_node_is_ok

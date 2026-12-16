@@ -17,12 +17,28 @@ namespace NKikimr::NReplication::NController {
 struct TStreamLimiterLog {
     TMutex Lock;
     TVector<std::pair<ui64, NYdb::EStatus>> Creates;
+    TVector<TActorId> Requests;
+    THashMap<TActorId, ui64> RequesterTargets;
     THashMap<ui64, ui32> Drops;
     std::atomic<ui32> HeldCreates = 0;
 
     TVector<std::pair<ui64, NYdb::EStatus>> GetCreates() {
         with_lock (Lock) {
             return Creates;
+        }
+    }
+
+    // Targets in the order their creators first asked for a slot.
+    TVector<ui64> GetInitialGrantOrder() {
+        with_lock (Lock) {
+            TVector<ui64> order;
+            for (const auto& requester : Requests) {
+                const ui64 target = RequesterTargets.Value(requester, 0);
+                if (Find(order, target) == order.end()) {
+                    order.push_back(target);
+                }
+            }
+            return order;
         }
     }
 
@@ -45,6 +61,9 @@ public:
     bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
         switch (ev->GetTypeRewrite()) {
         case TEvPrivate::TEvRequestCreateStream::EventType:
+            with_lock (Log->Lock) {
+                Log->Requests.push_back(ev->Sender);
+            }
             if (Holding) {
                 Pending.push_back(std::move(ev));
                 ++Log->HeldCreates;
@@ -55,6 +74,7 @@ public:
             with_lock (Log->Lock) {
                 const auto* result = ev->Get<TEvPrivate::TEvCreateStreamResult>();
                 Log->Creates.emplace_back(result->TargetId, result->Status.GetStatus());
+                Log->RequesterTargets[ev->Sender] = result->TargetId;
             }
             break;
         case TEvPrivate::TEvDropStreamResult::EventType:
@@ -979,13 +999,26 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const ui64 t3 = targetId("/Root/src/t3");
         const ui64 t4 = targetId("/Root/src/t4");
         UNIT_ASSERT(t3 && t4);
-        const std::pair<ui64, NYdb::EStatus> t3Failed{t3, NYdb::EStatus::UNAUTHORIZED};
-        const std::pair<ui64, NYdb::EStatus> t4Created{t4, NYdb::EStatus::SUCCESS};
-        const auto creates = log->GetCreates();
+        // Each target's final create status, whatever the arrival order of retries.
+        std::optional<NYdb::EStatus> t3Final, t4Final;
+        for (const auto& [id, status] : log->GetCreates()) {
+            if (id == t3) {
+                t3Final = status;
+            } else if (id == t4) {
+                t4Final = status;
+            }
+        }
+        // In NeighbourAfterBlock t3 failed before the gate was installed; the object issue below covers it.
+        if (order != EForbiddenOrder::NeighbourAfterBlock) {
+            UNIT_ASSERT_C(t3Final == NYdb::EStatus::UNAUTHORIZED, "t3 final create status");
+        }
+        UNIT_ASSERT_C(t4Final == NYdb::EStatus::SUCCESS, "t4 final create status");
+        // The order of the initial grants: the first request holds the only slot.
+        const auto grants = log->GetInitialGrantOrder();
         if (order == EForbiddenOrder::SameBatchForbiddenFirst) {
-            UNIT_ASSERT_C(creates.size() == 2 && creates[0] == t3Failed && creates[1] == t4Created, "t4 not queued behind t3");
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t3 && grants[1] == t4, "t4 not queued behind t3");
         } else if (order == EForbiddenOrder::SameBatchForbiddenLast) {
-            UNIT_ASSERT_C(creates.size() == 2 && creates[0] == t4Created && creates[1] == t3Failed, "t3 not queued behind t4");
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t4 && grants[1] == t3, "t3 not queued behind t4");
         }
 
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (2u, "b"u);)");

@@ -130,12 +130,12 @@ namespace NTabletFlatExecutor {
     }
 
     THolder<NTable::IPartLoaderEnv> TPrivatePageCacheBackend::MakeLoaderEnvironment(
-        TConstArrayRef<NPageCollection::TLargeGlobId> collections, const IPageCacheRestartState* restartState) const {
+        TConstArrayRef<NPageCollection::TPageCollectionId> collections, const IPageCacheRestartState* restartState) const {
         TVector<TIntrusivePtr<TPrivatePageCache::TPageCollection>> prebuilt(collections.size());
         if (restartState) {
             const auto& saved = CheckedCast<const TPrivatePageCacheRestartState*>(restartState)->PageCollections;
             for (size_t slot : xrange(collections.size())) {
-                if (const auto* collection = saved.FindPtr(collections[slot].Lead)) {
+                if (const auto* collection = saved.FindPtr(collections[slot].Label())) {
                     prebuilt[slot] = *collection;
                 }
             }

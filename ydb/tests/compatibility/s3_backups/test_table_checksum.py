@@ -228,6 +228,12 @@ class TableChecksumCompatibilityBase(MixedClusterFixture, RollingUpgradeAndDowng
 
 class TestOldBinaryTableChecksumMetadata(TableChecksumCompatibilityBase):
     def test_old_binary_ignores_table_checksum(self):
+        assert json.loads(self.current_metadata)["table_checksum_enabled"] is True
+        key = "current/table_checksum.json"
+        self.s3.delete_object(Bucket=self.bucket, Key=key)
+        with pytest.raises(self.s3.exceptions.NoSuchKey):
+            self.s3.get_object(Bucket=self.bucket, Key=key)
+
         self._check_current_backup_import()
 
 

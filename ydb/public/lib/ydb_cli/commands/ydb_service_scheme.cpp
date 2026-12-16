@@ -150,7 +150,8 @@ TCommandRemoveSchemeObject::TCommandRemoveSchemeObject(bool directoryOnly)
 
 void TCommandRemoveSchemeObject::Config(TConfig& config) {
     TYdbOperationCommand::Config(config);
-    config.Opts->AddLongOption('r', "recursive", "Remove a directory and its contents recursively. Prompt once by default")
+    config.Opts->AddLongOption('r', "recursive",
+        "Remove a directory tree or a backup collection with all its snapshots. Prompt once by default")
         .StoreTrue(&Recursive);
     config.Opts->AddLongOption('f', "force", "Never prompt")
         .NoArgument().StoreValue(&Prompt, ERecursiveRemovePrompt::Never);
@@ -219,6 +220,9 @@ int TCommandRemoveSchemeObject::Run(TConfig& config) {
         auto entry = result.GetEntry();
         if (entry.Type == NScheme::ESchemeEntryType::Directory) {
             throw TMisuseException() << "Use scheme rm --recursive to remove a directory tree or scheme rmdir to remove an empty directory";
+        }
+        if (entry.Type == NScheme::ESchemeEntryType::BackupCollection) {
+            throw TMisuseException() << "Use scheme rm --recursive to remove backup collection '" << Path << "' and all its snapshots";
         }
         entry.Name = Path;
         NStatusHelpers::ThrowOnErrorOrPrintIssues(RemoveSchemeObject(driver, entry, settings));

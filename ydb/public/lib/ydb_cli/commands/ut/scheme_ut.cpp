@@ -91,6 +91,17 @@ private:
         Ydb::Scheme::ListDirectoryResult result;
         if (request->path() == "/Root") {
             result.mutable_self()->set_type(ParentType);
+        } else if (request->path() == "/Root/replaced") {
+            result.mutable_self()->set_type(Entry::DIRECTORY);
+            auto* child = result.add_children();
+            child->set_name("nested");
+            child->set_type(Entry::DIRECTORY);
+        } else if (request->path() == "/Root/replaced/nested") {
+            ++SubdomainReads;
+            result.mutable_self()->set_type(Entry::DATABASE);
+            auto* table = result.add_children();
+            table->set_name("orders");
+            table->set_type(Entry::TABLE);
         } else if (request->path() == "/Root/.metadata") {
             result.mutable_self()->set_type(Entry::DIRECTORY);
             for (const auto* name : {"secrets", "ordinary"}) {
@@ -271,6 +282,15 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
         table.ListedSourceType = Entry::COLUMN_TABLE;
         UNIT_ASSERT_VALUES_EQUAL(table.Run({"permissions", "chown", "-R", "src", "user"}), EXIT_SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(table.OwnerChanges.load(), 1);
+    }
+
+    Y_UNIT_TEST(RemovalRejectsDirectoryReplacedByDatabase) {
+        TServer server;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run({"rm", "-rf", "replaced"}), yexception,
+            "Database '/Root/replaced/nested'");
+        UNIT_ASSERT_VALUES_EQUAL(server.SubdomainReads.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(server.SessionAttempts.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
     }
 
     Y_UNIT_TEST(RemovalSkipsLegacySecretsButVisitsOtherDirectories) {

@@ -184,11 +184,18 @@ class TestRecursiveRemove:
             snapshot_path = f"{collections}/test_collection/{snapshots[0].name}"
             assert [child.name for child in driver.scheme_client.list_directory(snapshot_path).children] == ["source"]
 
+            node = ydb_cluster.nodes[1]
+            command = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database, "scheme", "rm"]
+            refused = yatest.common.execute(
+                [ydb_bin(), *command, "-f", f"{collections}/test_collection"], check_exit_code=False,
+            )
+            assert refused.exit_code != 0
+            assert b"--recursive" in refused.std_err
+            assert [child.name for child in driver.scheme_client.list_directory(snapshot_path).children] == ["source"]
+
             # Declining a table must protect its ancestors, even if a subsequent
             # confirmation would have allowed DROP BACKUP COLLECTION to cascade.
-            node = ydb_cluster.nodes[1]
-            args = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database,
-                    "scheme", "rm", "-ri", f"{collections}/test_collection"]
+            args = [*command, "-ri", f"{collections}/test_collection"]
             with pexpect.spawn(ydb_bin(), args, encoding="utf-8", timeout=15, env={**os.environ, "TERM": "xterm"}) as child:
                 child.expect_exact("[y/N]")
                 child.send("n\rn\ry\r")

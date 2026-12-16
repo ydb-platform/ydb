@@ -646,6 +646,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
             Result->Version.reset();
             Result->VersionCoversScope = false;
+            for (const auto idx : VanishedObjects) {
+                Result->Indeterminate.insert(Result->Objects[idx].SrcPath);
+            }
         }
         if (VanishedObjects || Ineligible) {
             TVector<TResult::TSeenObject> objects;

@@ -830,6 +830,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Walked);
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        UNIT_ASSERT(result->Indeterminate == THashSet<TString>{"/Root/app/t"});
         UNIT_ASSERT(!result->Version);
         UNIT_ASSERT(!result->VersionCoversScope);
 

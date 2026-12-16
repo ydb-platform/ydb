@@ -429,6 +429,7 @@ struct TEvPrivate {
         // Whether the source database's version moves for every change in the walked scope.
         bool VersionCoversScope = false;
         THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
+        THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

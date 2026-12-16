@@ -167,6 +167,42 @@ TGate GateDestinationDescribe(TSchemaSyncEnv& env, const TString& path) {
     return gate;
 }
 
+// Fails the source's table describes of one path with an unresolved path while closed, as a lagging scheme cache.
+class TSourceDescribeGate: public TActor<TSourceDescribeGate> {
+public:
+    TSourceDescribeGate(const TActorId& cache, const TString& path, std::shared_ptr<std::atomic<bool>> closed,
+            std::shared_ptr<std::atomic<ui32>> failed)
+        : TActor(&TThis::StateWork)
+        , Cache(cache)
+        , Path(path)
+        , Closed(std::move(closed))
+        , Failed(std::move(failed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySet && Closed->load()) {
+            auto& request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
+            if (request->ResultSet.size() == 1 && request->ResultSet[0].Operation == NSchemeCache::TSchemeCacheNavigate::OpList
+                && CanonizePath(request->ResultSet[0].Path) == Path)
+            {
+                ++*Failed;
+                request->ResultSet[0].Status = NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown;
+                request->ErrorCount = 1;
+                Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
+                return;
+            }
+        }
+        TActivationContext::Forward(ev, Cache);
+    }
+
+private:
+    const TActorId Cache;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> Failed;
+};
+
 std::optional<TString> HeldError(TSchemaSyncEnv& env, ui64 tid) {
     const auto rid = env.GetReplicationId();
     const auto row = env.LocalQuery(Sprintf(R"((
@@ -408,6 +444,30 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         AlterSourceEndpoint(env);
     }
 
+    // A legacy worker error held before the first walk: the fallback leaves no round to decide it.
+    Y_UNIT_TEST(FallbackFailsHeldWorkerError) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1}, "/Root/src/t1");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst"); }, "legacy target");
+        const auto tid = *TargetIds(env.Describe()).begin();
+        env.LocalQuery(Sprintf(R"((
+            (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets t '('('HeldError (Utf8 '"held worker error"))))))
+        ))", env.GetReplicationId(), tid));
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+
+        env.WaitFor([&] { return !env.Describe().HasSchemaSync(); }, "fallback to the plain mode");
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(desc.ShortDebugString(), "held worker error");
+        UNIT_ASSERT(!HeldError(env, tid));
+        const auto state = env.LocalQuery(Sprintf(R"((
+            (let r '('('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'Replications r '('State)))))
+        ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0).GetOptional().GetUint32();
+        UNIT_ASSERT_VALUES_EQUAL(state, static_cast<ui32>(TReplication::EState::Error)); // durable for the next boot
+    }
+
     // A controller without the catalog made the targets (rolling upgrade): unmarked destinations, no catalog rows.
     Y_UNIT_TEST(LegacyTargetsAreAdopted) {
         TSchemaSyncEnv env(false, LegacyFlags(), {
@@ -493,6 +553,46 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(gate.Fail->load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
         UNIT_ASSERT(!HasOwnerMark(env, "/Root/dst/t1"));
+    }
+
+    // The first walks list the re-created source but cannot describe it yet: they must not release the stream probe.
+    Y_UNIT_TEST(LegacyTargetWaitsForUndescribedSource) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+
+        UpgradeWhilePaused(env, *legacy.begin(), [&] {
+            env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+            env.Exec(env.Source, CreateT1);
+        }, "(UpdateRow 'SrcStreams s '('('SchemaChanges (Null))))");
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto failed = std::make_shared<std::atomic<ui32>>(0);
+        auto& source = env.Source.GetRuntime();
+        source.RegisterService(MakeSchemeCacheID(), source.Register(new TSourceDescribeGate(
+            source.GetLocalServiceId(MakeSchemeCacheID()), "/Root/src/t1", closed, failed)));
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || desc.GetSchemaSync().GetInitialRoundDone();
+        }, "first walk");
+        for (int i = 0; i < 2 && !desc.GetState().HasError(); ++i) {
+            desc = env.WaitRound();
+        }
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_GT(failed->load(), 0);
+
+        closed->store(false);
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || !AnyOf(desc.GetTargets(), [&](const auto& t) { return legacy.contains(t.GetId()); });
+        }, "the stale target detached");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
     }
 
     // A running table worker fails on the feed of a re-created source before the catalog has classified its target.

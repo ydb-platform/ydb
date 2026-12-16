@@ -69,6 +69,7 @@ public:
                 // A root that is not a directory cannot be followed: fall back to the fixed set of today.
                 Replication->DisableSchemaSync();
                 FellBack = true;
+                FailAllHeldTargets(db, ctx);
                 EraseSchemaSync(db, rid, state);
                 state = {};
                 db.Table<Schema::Replications>().Key(rid).Update(
@@ -207,6 +208,32 @@ private:
         }
     }
 
+    // No round will decide a hold any more: each held worker error fails as it would without schema sync.
+    void FailAllHeldTargets(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        const auto rid = Replication->GetId();
+        for (auto* target : Replication->GetTargets()) {
+            auto error = Replication->ReleaseHeldTarget(target->GetId());
+            if (!error) {
+                continue;
+            }
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).UpdateToNull<Schema::Targets::HeldError>();
+            if (target->GetDstState() == TReplication::EDstState::Removing) {
+                continue;
+            }
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(*error);
+            Self->SetReplicationError(*Replication, *target);
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            db.Table<Schema::Replications>().Key(rid).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            YDB_LOG_ERROR_CTX(ctx, "Held worker error failed by the fallback", {"rid", rid}, {"tid", target->GetId()},
+                {"error", *error});
+        }
+    }
+
     void UpdateTopicIssue(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
         TString issue;
         if (reason) {
@@ -259,7 +286,7 @@ private:
 
     // Unlinked targets this walk did not defer cannot be adopted: their probe and held worker errors go on.
     void ClassifyUnlinked(NIceDb::TNiceDb& db, TSchemaSyncState& state, const THashMap<TString, const TSeenObject*>& seenByPath,
-            ui64 roundId, const TActorContext& ctx)
+            const THashSet<TString>& indeterminate, ui64 roundId, const TActorContext& ctx)
     {
         THashSet<ui64> linked;
         for (const auto& [_, object] : state.Objects) {
@@ -272,8 +299,9 @@ private:
             {
                 continue;
             }
-            const auto* seen = seenByPath.Value(CanonizePath(target->GetSrcPath()), nullptr);
-            if (seen && !seen->Finished) {
+            const auto srcPath = CanonizePath(target->GetSrcPath());
+            const auto* seen = seenByPath.Value(srcPath, nullptr);
+            if ((seen && !seen->Finished) || indeterminate.contains(srcPath)) {
                 continue;
             }
             state.Unadoptable.insert(target->GetId());
@@ -501,7 +529,7 @@ private:
             PersistSchemaObject(db, rid, row);
         }
 
-        ClassifyUnlinked(db, state, seenByPath, result.RoundId, ctx);
+        ClassifyUnlinked(db, state, seenByPath, result.Indeterminate, result.RoundId, ctx);
     }
 
 }; // TTxSchemaSyncRoundResult

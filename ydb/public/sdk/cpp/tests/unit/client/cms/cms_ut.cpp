@@ -152,6 +152,73 @@ Y_UNIT_TEST_SUITE(CmsDatabase) {
         UNIT_ASSERT_VALUES_EQUAL(result.database_quotas().data_size_hard_quota(), 1000);
     }
 
+    Y_UNIT_TEST(CreateResourcesPreservesExistingSettings) {
+        Ydb::Cms::CreateDatabaseRequest request;
+        request.mutable_serverless_resources()->set_shared_database_path("/Root/shared");
+        request.mutable_options()->set_coordinators(3);
+        (*request.mutable_attributes())["project"] = "orders";
+        request.set_idempotency_key("new-db");
+        request.mutable_database_quotas()->set_data_size_hard_quota(100);
+        request.mutable_schema_operation_quotas()->add_leaky_bucket_quotas()->set_bucket_size(10);
+        request.mutable_scale_recommender_policies()->add_policies()->mutable_target_tracking_policy()
+            ->set_average_cpu_utilization_percent(60);
+
+        auto expected = request;
+        auto* storage = expected.mutable_resources()->add_storage_units();
+        storage->set_unit_kind("ssd");
+        storage->set_count(2);
+        TCreateDatabaseSettings settings;
+        settings.ResourcesKind(TResources(expected.resources()));
+        settings.SerializeTo(request);
+        settings.SerializeTo(request);
+        UNIT_ASSERT_VALUES_EQUAL(request.SerializeAsString(), expected.SerializeAsString());
+    }
+
+    Y_UNIT_TEST(CreateOverridesOnlySpecifiedSettings) {
+        Ydb::Cms::CreateDatabaseRequest request;
+        request.mutable_shared_resources()->add_storage_units()->set_count(3);
+        (*request.mutable_attributes())["owner"] = "alice";
+        (*request.mutable_attributes())["project"] = "old";
+        request.set_idempotency_key("new-db");
+        request.mutable_database_quotas()->set_data_size_hard_quota(100);
+
+        TCreateDatabaseSettings()
+            .Attributes({{"project", "orders"}})
+            .DatabaseQuotas({})
+            .IdempotencyKey("")
+            .SerializeTo(request);
+        UNIT_ASSERT(request.has_shared_resources());
+        UNIT_ASSERT_VALUES_EQUAL(request.shared_resources().storage_units(0).count(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(request.attributes().at("owner"), "alice");
+        UNIT_ASSERT_VALUES_EQUAL(request.attributes().at("project"), "orders");
+        UNIT_ASSERT(request.has_database_quotas());
+        UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().data_size_hard_quota(), 0);
+        UNIT_ASSERT(request.idempotency_key().empty());
+    }
+
+    Y_UNIT_TEST(CreateFromRequestReplacesSettingsButKeepsTargetAndOperationParams) {
+        Ydb::Cms::CreateDatabaseRequest input;
+        input.set_path("/Root/source");
+        input.mutable_operation_params()->mutable_operation_timeout()->set_seconds(10);
+        Ydb::Cms::CreateDatabaseRequest result;
+        result.set_path("/Root/target");
+        result.mutable_operation_params()->mutable_operation_timeout()->set_seconds(3);
+        result.mutable_options()->set_coordinators(3);
+        (*result.mutable_attributes())["obsolete"] = "value";
+        result.set_idempotency_key("stale");
+        result.mutable_schema_operation_quotas()->add_leaky_bucket_quotas();
+        result.mutable_scale_recommender_policies()->add_policies();
+
+        TCreateDatabaseSettings(input).SerializeTo(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.path(), "/Root/target");
+        UNIT_ASSERT_VALUES_EQUAL(result.operation_params().operation_timeout().seconds(), 3);
+        UNIT_ASSERT(!result.has_options());
+        UNIT_ASSERT(result.attributes().empty());
+        UNIT_ASSERT(result.idempotency_key().empty());
+        UNIT_ASSERT(!result.has_schema_operation_quotas());
+        UNIT_ASSERT(!result.has_scale_recommender_policies());
+    }
+
     Y_UNIT_TEST(CreateDistinguishesOmittedAndExplicitZeroQuotas) {
         Ydb::Cms::CreateDatabaseRequest input;
         input.mutable_serverless_resources()->set_shared_database_path("/Root/shared");

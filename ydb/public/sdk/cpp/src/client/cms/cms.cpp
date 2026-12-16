@@ -61,6 +61,7 @@ namespace {
         const TSchemaOperationQuotas& schemaQuotas,
         const TDatabaseQuotas* dbQuotas,
         const TScaleRecommenderPolicies& scaleRecommenderPolicies,
+        bool replace,
         Ydb::Cms::CreateDatabaseRequest& out)
     {
         if (std::holds_alternative<NCms::TResources>(resourcesKind)) {
@@ -70,11 +71,13 @@ namespace {
         } else if (std::holds_alternative<NCms::TServerlessResources>(resourcesKind)) {
             const auto& resources = std::get<NCms::TServerlessResources>(resourcesKind);
             out.mutable_serverless_resources()->set_shared_database_path(resources.SharedDatabasePath);
-        } else if (std::holds_alternative<std::monostate>(resourcesKind)) {
+        } else if (replace) {
             out.clear_resources_kind();
         }
 
-        out.clear_schema_operation_quotas();
+        if (replace || !schemaQuotas.LeakyBucketQuotas.empty()) {
+            out.clear_schema_operation_quotas();
+        }
         for (const auto& quota : schemaQuotas.LeakyBucketQuotas) {
             auto protoQuota = out.mutable_schema_operation_quotas()->add_leaky_bucket_quotas();
             protoQuota->set_bucket_seconds(quota.BucketSeconds);
@@ -83,11 +86,13 @@ namespace {
 
         if (dbQuotas) {
             dbQuotas->SerializeTo(*out.mutable_database_quotas());
-        } else {
+        } else if (replace) {
             out.clear_database_quotas();
         }
 
-        out.clear_scale_recommender_policies();
+        if (replace || !scaleRecommenderPolicies.Policies.empty()) {
+            out.clear_scale_recommender_policies();
+        }
         for (const auto& policy : scaleRecommenderPolicies.Policies) {
             auto* protoPolicy = out.mutable_scale_recommender_policies()->add_policies();
             if (std::holds_alternative<NCms::TTargetTrackingPolicy>(policy.Policy)) {
@@ -321,7 +326,7 @@ void TGetDatabaseStatusResult::SerializeTo(Ydb::Cms::CreateDatabaseRequest& requ
     request.set_path(Path_);
     *request.mutable_attributes() = Proto_->attributes();
     SerializeToImpl(ResourcesKind_, SchemaOperationQuotas_, Proto_->has_database_quotas() ? &DatabaseQuotas_ : nullptr,
-        ScaleRecommenderPolicies_, request);
+        ScaleRecommenderPolicies_, /*replace=*/true, request);
 }
 
 void TGetDatabaseStatusResult::SerializeTo(Ydb::Cms::GetDatabaseStatusResult& response) const {
@@ -393,6 +398,7 @@ TCreateDatabaseSettings::TCreateDatabaseSettings(const Ydb::Cms::CreateDatabaseR
     , Attributes_(request.attributes().begin(), request.attributes().end())
     , IdempotencyKey_(request.idempotency_key())
     , HasDatabaseQuotas_(request.has_database_quotas())
+    , FromRequest_(true)
 {
     if (request.has_options()) {
         Options_.emplace(request.options());
@@ -414,17 +420,22 @@ TCreateDatabaseSettings& TCreateDatabaseSettings::DatabaseQuotas(const TDatabase
 
 void TCreateDatabaseSettings::SerializeTo(Ydb::Cms::CreateDatabaseRequest& request) const {
     const bool hasQuotas = HasDatabaseQuotas_ || DatabaseQuotas_.HasValues();
-    SerializeToImpl(ResourcesKind_, SchemaOperationQuotas_, hasQuotas ? &DatabaseQuotas_ : nullptr, ScaleRecommenderPolicies_, request);
+    SerializeToImpl(ResourcesKind_, SchemaOperationQuotas_, hasQuotas ? &DatabaseQuotas_ : nullptr,
+        ScaleRecommenderPolicies_, FromRequest_, request);
     if (Options_) {
         Options_->SerializeTo(*request.mutable_options());
-    } else {
+    } else if (FromRequest_) {
         request.clear_options();
     }
-    request.clear_attributes();
+    if (FromRequest_) {
+        request.clear_attributes();
+    }
     for (const auto& [name, value] : Attributes_) {
         (*request.mutable_attributes())[name] = value;
     }
-    request.set_idempotency_key(IdempotencyKey_);
+    if (IdempotencyKey_) {
+        request.set_idempotency_key(*IdempotencyKey_);
+    }
 }
 
 TDescribeDatabaseOptionsResult::TDescribeDatabaseOptionsResult(TStatus&& status, Ydb::Cms::DescribeDatabaseOptionsResult&& proto)

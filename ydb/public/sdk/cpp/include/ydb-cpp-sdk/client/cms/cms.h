@@ -237,7 +237,8 @@ struct TCreateDatabaseSettings : public TOperationRequestSettings<TCreateDatabas
     TCreateDatabaseSettings() = default;
     explicit TCreateDatabaseSettings(const Ydb::Cms::CreateDatabaseRequest& request);
 
-    // Fills CreateDatabaseRequest proto from this settings
+    // Default-constructed settings update only supplied fields and individual attribute keys.
+    // Settings constructed from a request replace the configuration, keeping the destination path and operation parameters.
     void SerializeTo(Ydb::Cms::CreateDatabaseRequest& request) const;
 
     FLUENT_SETTING(TResourcesKind, ResourcesKind);
@@ -248,10 +249,11 @@ struct TCreateDatabaseSettings : public TOperationRequestSettings<TCreateDatabas
     FLUENT_SETTING(TScaleRecommenderPolicies, ScaleRecommenderPolicies);
     FLUENT_SETTING_OPTIONAL(TDatabaseOptions, Options);
     FLUENT_SETTING(TAttributes, Attributes);
-    FLUENT_SETTING(std::string, IdempotencyKey);
+    FLUENT_SETTING_OPTIONAL(std::string, IdempotencyKey);
 
 private:
     bool HasDatabaseQuotas_ = false;
+    bool FromRequest_ = false;
 };
 
 struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseSettings> {

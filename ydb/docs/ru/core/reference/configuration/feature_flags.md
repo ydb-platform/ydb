@@ -24,8 +24,12 @@ feature_flags:
 | `enable_checksum_table` | Вычисление контрольных сумм с помощью [`CHECKSUM TABLE`](../../yql/reference/syntax/checksum-table.md) и [`DigestAggregate`](../../yql/reference/udf/list/digest-aggregate.md). |
 | `enable_column_statistics` | Сбор [статистики столбцов](../../yql/reference/syntax/analyze.md) командой `ANALYZE` и её использование [стоимостным оптимизатором](../../concepts/query_execution/optimizer.md#statistics) при выборе плана запроса |
 | `enable_analyze_sampling` | [Сбор статистики по выборке](../../yql/reference/syntax/analyze.md#sampling) командой `ANALYZE ... SAMPLE` |
+<<<<<<< HEAD
 | `enable_backup_table_checksum` | [Контрольные суммы таблиц](../ydb-cli/export-import/file-structure.md#table-checksums) при серверном экспорте и импорте строковых таблиц через S3 и файловую систему. По умолчанию выключен. |
 >>>>>>> 3d20b808ce0 (KIKIMR-27634 Document backup table checksums)
+=======
+| `enable_backup_table_checksum` | Вычисление контрольных сумм строковых таблиц на исходном кластере при серверном экспорте в S3 или файловую систему и проверка сумм на кластере назначения при импорте. Для операций через файловую систему также требуется `enable_fs_backups`. |
+>>>>>>> 15845149276 (KIKIMR-27634 Align backup checksum docs with feature flag defaults)
 | `enable_view_export`                                     | Поддержка представлений (`VIEW`) в операциях резервного копирования и восстановления |
 | `enable_export_auto_dropping`                            | Автоудаление временных директорий и таблиц при экспорте в S3 |
 | `enable_followers_stats`                                 | Системные представления с информацией об [истории перегруженных партиций](../../dev/system-views#top-overload-partitions) |

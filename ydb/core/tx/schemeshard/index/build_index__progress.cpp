@@ -4606,6 +4606,7 @@ public:
         }
 
         auto& buildInfo = *buildInfoPtr->get();
+        buildInfo.TxIdAllocationRequested = false;
         LOG_I("TTxReply : TEvAllocateResult, id# " << BuildId
             << ", txId# " << txId);
         LOG_D("TTxReply : TEvAllocateResult"

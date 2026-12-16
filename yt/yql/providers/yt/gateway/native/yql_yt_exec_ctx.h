@@ -340,8 +340,6 @@ protected:
 
 private:
     void ExecPrepareSecureTmpFolder() {
-        YQL_ENSURE(!Session_->OperationOptions_.ProjectSlug, "Secure tmp for projects is not supported yet");
-
         auto secureTmpPath = NYT::AddPathPrefix(
             GetTablesTmpFolder(*Options_.Config(), Cluster_, Session_->UseSecureTmp_, Session_->OperationOptions_),
             NYT::TConfig::Get()->Prefix
@@ -389,12 +387,14 @@ private:
                     SetNodeExecProgress("Waiting for secure temporary folder");
                 }
 
+                const auto accessPeriod = Options_.Config()->_SecureTmpAccessPeriod.Get().GetOrElse(DEFAULT_SECURE_TMP_ACCESS_PERIOD);
                 TVector<NThreading::TFuture<void>> requests;
                 if (!actualUserHasReadWrite) {
-                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, *Session_->OperationOptions_.AuthenticatedUser));
+                    // For a project's secure tmp, permanent access is never granted, even to the query owner
+                    const auto ownerAccessPeriod = Session_->OperationOptions_.ProjectSlug ? MakeMaybe(accessPeriod) : Nothing();
+                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, *Session_->OperationOptions_.AuthenticatedUser, ownerAccessPeriod));
                 }
                 if (!effectiveUserHasReadWrite) {
-                    auto accessPeriod = Options_.Config()->_SecureTmpTokenUsersAccessPeriod.Get().GetOrElse(DEFAULT_SECURE_TMP_TOKEN_USERS_ACCESS_PERIOD);
                     requests.push_back(RequestSecureTmpAccess(secureTmpPath, entry->EffectiveUser, accessPeriod));
                 }
 

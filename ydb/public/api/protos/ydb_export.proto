@@ -173,7 +173,7 @@ message ExportToS3Settings {
     }
 
     // Exclude schema secrets from the backup and skip their export checks.
-    bool no_secrets = 20;
+    bool exclude_secrets = 20;
 }
 
 message ExportToS3Result {
@@ -274,7 +274,7 @@ message ExportToFsSettings {
     bool include_index_data = 9;
 
     // Exclude secrets from export operation and skip their export checks.
-    bool no_secrets = 10;
+    bool exclude_secrets = 10;
 }
 
 message ExportToFsResult {

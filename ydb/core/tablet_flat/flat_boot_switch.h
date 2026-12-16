@@ -13,7 +13,7 @@ namespace NBoot {
     struct TSwitch {
 
         struct TBundle {
-            TVector<NPageCollection::TLargeGlobId> LargeGlobIds;
+            TVector<NPageCollection::TPageCollectionId> PageCollections;
             TString Legacy;
             TString Opaque;
             TVector<TString> Deltas;
@@ -26,9 +26,11 @@ namespace NBoot {
             {
                 /* replaced by TLargeGlobId, required for (Evolution < 2) */
 
-                for (auto &largeGlobId : LargeGlobIds) {
+                for (auto &collection : PageCollections) {
+                    auto& largeGlobId = collection.LargeGlobId;
                     if (largeGlobId.Group == NPageCollection::TLargeGlobId::InvalidGroup) {
                         largeGlobId.Group = lookup(largeGlobId.Lead);
+                        collection.DataGroup = largeGlobId.Group;
                     }
                 }
             }
@@ -142,19 +144,17 @@ namespace NBoot {
                     auto &one = Bundles.emplace_back();
                     one.Level = bundle.HasCompactionLevel() ? bundle.GetCompactionLevel() : Level;
 
-                    one.LargeGlobIds.reserve(bundle.PageCollectionsSize());
+                    one.PageCollections.reserve(bundle.PageCollectionsSize());
 
                     for (auto &pageCollection: bundle.GetPageCollections()) {
-                        if (pageCollection.HasLargeGlobId()) {
-                            auto largeGlobId = TLargeGlobIdProto::Get(pageCollection.GetLargeGlobId());
-
-                            one.LargeGlobIds.emplace_back(largeGlobId);
+                        if (pageCollection.HasLargeGlobId() || pageCollection.HasDataGroup()) {
+                            one.PageCollections.emplace_back(TPageCollectionProtoHelper::GetPageCollectionId(pageCollection));
                         } else {
                             AddLegacyLargeGlobId(one, pageCollection.GetMetaId());
                         }
                     }
 
-                    Y_ENSURE(one.LargeGlobIds.size(), "Part bundle has no page collections");
+                    Y_ENSURE(one.PageCollections.size(), "Part bundle has no page collections");
 
                     if (bundle.HasLegacy())
                         one.Legacy = bundle.GetLegacy();
@@ -175,8 +175,8 @@ namespace NBoot {
                 levels.erase(label);
             }
             for (const auto& bundle : Bundles) {
-                Y_ENSURE(!bundle.LargeGlobIds.empty(), "Part bundle has no page collections");
-                levels[bundle.LargeGlobIds.front().Lead] = bundle.Level;
+                Y_ENSURE(!bundle.PageCollections.empty(), "Part bundle has no page collections");
+                levels[bundle.PageCollections.front().Label()] = bundle.Level;
             }
         }
 
@@ -258,7 +258,7 @@ namespace NBoot {
                 return NPageCollection::TLargeGlobId::InvalidGroup; /* Don't know now group id */
             };
 
-            bundle.LargeGlobIds.emplace_back(TLargeGlobIdProto::Get(rep, lookup));
+            bundle.PageCollections.emplace_back(TLargeGlobIdProto::Get(rep, lookup));
         }
 
         void InitTable(ui32 table) {

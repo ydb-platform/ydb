@@ -334,7 +334,17 @@ private:
                 {"orderedcolumns", "OrderedColumns"}, {"disableorderedcolumns", "DisableOrderedColumns"},
                 {"useblocks", "UseBlocks"}, {"disableuseblocks", "DisableUseBlocks"}};
             if (const auto* flag = flags.FindPtr(name)) {
-                if (pragma.ValueForm != EPragmaValueForm::None) { Error(pragma.Name.Range, "Expected no pragma arguments"); }
+                // Like the legacy translator, OrderedColumns and its Disable form
+                // are flags even when a value is supplied (e.g. OrderedColumns='true').
+                if (name != "orderedcolumns" && name != "disableorderedcolumns"
+                    && pragma.ValueForm != EPragmaValueForm::None) {
+                    Error(pragma.Name.Range, "Expected no pragma arguments");
+                }
+                for (const auto& argument : pragma.Values) {
+                    if (std::holds_alternative<TParameter>(argument.Value)) {
+                        Unsupported(argument.Range, "dynamic flag pragma values");
+                    }
+                }
                 Result.ProviderPragmas.emplace(&pragma, TProviderPragma{"config", "flags", {*flag}, false});
                 return;
             }
@@ -577,6 +587,7 @@ private:
                 for (const auto& branch : value.Branches) { visit(branch.When); visit(branch.Then); }
             } else if constexpr (std::is_same_v<T, TCast>) {
                 visit(value.Value);
+                VisitTypeExpressions(value.Type, visit);
             } else if constexpr (std::is_same_v<T, TSubquery> || std::is_same_v<T, TExists>) {
                 if (LambdaDepth) { Unsupported(expression.Range, "relational queries inside scalar lambdas"); }
                 Query(*value.Query, &scope, ctes);
@@ -606,6 +617,7 @@ private:
                 visit(value.Input);
                 for (const auto& variable : value.Variables) { visit(variable.Expression); }
                 for (const auto& handler : value.Handlers) { visit(handler.Value); }
+                if (value.Returning) { VisitTypeExpressions(*value.Returning, visit); }
             } else if constexpr (std::is_same_v<T, TStar>) {
                 Unsupported(expression.Range, "stars outside projections");
             } else if constexpr (std::is_same_v<T, TLiteral>) {

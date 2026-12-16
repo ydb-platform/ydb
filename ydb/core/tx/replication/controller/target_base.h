@@ -75,6 +75,8 @@ public:
 
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
+    const TReplication::TFinalScanProgress* GetFinalScanProgress(ui64 revision) const override;
+    void SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) override;
 
     Ydb::Table::ChangefeedFormat_Format GetStreamFormat() const override;
     void SetStreamFormat(Ydb::Table::ChangefeedFormat_Format format) override;
@@ -117,6 +119,7 @@ private:
     TString StreamName;
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
+    std::optional<std::pair<ui64, TReplication::TFinalScanProgress>> FinalScanProgress;
     Ydb::Table::ChangefeedFormat_Format StreamFormat;
     std::optional<bool> StreamSchemaChanges;
     TString Issue;

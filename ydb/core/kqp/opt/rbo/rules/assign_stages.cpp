@@ -297,7 +297,9 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         }
         auto settingsNode = settings.BuildNode(exprCtx, lookup->Pos).Ptr();
 
-        props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TStreamLookupConnection>(output, lookup->Table, columnsNode, inputTypeNode, settingsNode)));
+        auto connection = MakeIntrusive<TStreamLookupConnection>(output, lookup->Table, columnsNode, inputTypeNode, settingsNode);
+        connection->MaterializeKeys = lookup->Strategy == ELookupStrategy::LookupRowsWithMaterializedKeys;
+        props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*lookup->GetInput()), newStage, std::move(connection)));
         YQL_CLOG(TRACE, CoreDq) << "Assign stages table lookup";
     } else if (input->Kind == EOperator::IndexLookupJoin) {
         // The lookup join shares the stage of its table lookup: the joined pairs only exist inside

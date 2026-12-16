@@ -23,6 +23,9 @@ public:
 
 private:
     TVector<NYql::TExprNode::TPtr> BuildPhysicalStageGraph(int rootIdx);
+    TVector<NYql::TExprNode::TPtr> OptimizePhysicalStages(TVector<NYql::TExprNode::TPtr>&& physicalStages);
+    NYql::TExprNode::TPtr BuildLookupKeySource(int rootIdx, const NYql::TExprNode::TPtr& keyStage);
+    NYql::TExprNode::TPtr BindMaterializedResult(int rootIdx, NYql::TExprNode::TPtr result);
     TVector<NYql::TExprNode::TPtr> LowerPhysicalStageCompatibility(TVector<NYql::TExprNode::TPtr>&& physicalStages);
     TVector<NYql::TExprNode::TPtr> PeepHoleOptimizePhysicalStages(TVector<NYql::TExprNode::TPtr>&& physicalStages);
     TVector<NYql::TExprNode::TPtr> PreparePhysicalStages(TVector<NYql::TExprNode::TPtr>&& physicalStages, bool enableWideChannels);
@@ -63,7 +66,7 @@ private:
     TVector<THashMap<ui32, NYql::TPositionHandle>> StagePos;
     TVector<TPhysicalNames> Names;
     ui32 UniqueParamsId{0};
-    // Param and PhysicalTx
+    // Parameter and the connection producing its value (scalar or list of key rows).
     TVector<TVector<std::pair<NYql::TExprNode::TPtr, NYql::TExprNode::TPtr>>> Materialize;
     TRBOContext& RBOCtx;
     static constexpr TStringBuf ParamBindingName = "%kqp_physical_tx_param_binding_";

@@ -214,6 +214,7 @@ void TController::Reset() {
     LagExpiryQueue.Clear();
     LagExpiryScheduled = false;
     StoppingWorkers.clear();
+    TargetsWithStoppedIndexedTable.clear();
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
@@ -532,7 +533,7 @@ void TController::CloseSession(ui32 nodeId, const TActorContext& ctx) {
     }
 }
 
-static bool CanReadStream(const TSessionInfo& session, const TReplication::ITarget& target) {
+bool TController::CanReadStream(const TSessionInfo& session, const TReplication::ITarget& target) {
     // Older services ignore the stream format in the worker command and always decode JSON.
     return target.GetStreamFormat() != Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
         || session.SupportsInteroperableJson;
@@ -550,6 +551,7 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+    session.SupportsRowIndexHeartbeats = ev->Get()->Record.GetSupportsRowIndexHeartbeats();
     session.SupportsInteroperableJson = ev->Get()->Record.GetSupportsInteroperableJson();
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
@@ -557,7 +559,8 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
         // Storage rollback requires restarting destination processes.
         if (!IsValidWorker(id)
             || !CanReadStream(session, *FindTarget(id))
-            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
+            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets)
+            || (NeedsRowIndexHeartbeats(id) && !session.SupportsRowIndexHeartbeats))
         {
             StopQueue.emplace(id, nodeId);
             continue;
@@ -917,22 +920,26 @@ void TController::Handle(TEvPrivate::TEvProcessQueues::TPtr&, const TActorContex
 }
 
 void TController::ProcessBootQueue(const TActorContext&) {
+    EraseNodesIf(BootSkipReasons, [&](const auto& item) { return !BootQueue.contains(item.first); });
     ui32 i = 0;
     for (auto iter = BootQueue.begin(); iter != BootQueue.end() && i < ProcessBatchLimit;) {
         const auto id = *iter;
         if (!IsValidWorker(id)) {
+            BootSkipReasons.erase(id);
             BootQueue.erase(iter++);
             continue;
         }
 
         auto it = Workers.find(id);
         if (it == Workers.end()) {
+            BootSkipReasons.erase(id);
             BootQueue.erase(iter++);
             continue;
         }
 
         auto& worker = it->second;
         if (worker.HasSession()) {
+            BootSkipReasons.erase(id);
             BootQueue.erase(iter++);
             continue;
         }
@@ -941,6 +948,7 @@ void TController::ProcessBootQueue(const TActorContext&) {
         Y_ABORT_UNLESS(replication);
 
         if (!replication->IsCredentialsReady()) {
+            BootSkipReasons[id] = "skipped: waiting for credentials";
             ++iter;
             continue;
         }
@@ -952,24 +960,38 @@ void TController::ProcessBootQueue(const TActorContext&) {
         if (awaitingBaseStream || awaitingBaseCapabilities) {
             // Wait for the persisted base-stream capability before starting
             // an index reader, which may encounter a concurrent source DROP.
+            BootSkipReasons[id] = "skipped: waiting for base stream";
             ++iter;
             continue;
         }
 
         const auto& tenant = replication->GetDatabase();
         if (!tenant || !NodesManager.HasTenant(tenant) || !NodesManager.HasNodes(tenant)) {
+            BootSkipReasons[id] = "skipped: waiting for tenant nodes";
             ++iter;
             continue;
         }
 
         const auto nodeId = NodesManager.GetRandomNode(tenant);
         const auto* session = Sessions.FindPtr(nodeId);
-        if (!session || !session->IsReady() || !CanReadStream(*session, *target)) {
+        if (!session || !session->IsReady()) {
+            BootSkipReasons[id] = "skipped: waiting for ready session";
             ++iter;
             continue;
         }
 
+        if (!CanReadStream(*session, *target)) {
+            BootSkipReasons[id] = "skipped: waiting for INTEROPERABLE_JSON support";
+            ++iter;
+            continue;
+        }
         if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !session->SupportsSourceOffsets) {
+            BootSkipReasons[id] = "skipped: waiting for source-offset support";
+            ++iter;
+            continue;
+        }
+        if (NeedsRowIndexHeartbeats(id) && !session->SupportsRowIndexHeartbeats) {
+            BootSkipReasons[id] = "skipped: waiting for ROW index heartbeat support";
             ++iter;
             continue;
         }
@@ -981,6 +1003,7 @@ void TController::ProcessBootQueue(const TActorContext&) {
         StoppingWorkers.erase(id);
         worker.AttachSession(nodeId);
 
+        BootSkipReasons.erase(id);
         BootQueue.erase(iter++);
         ++i;
     }

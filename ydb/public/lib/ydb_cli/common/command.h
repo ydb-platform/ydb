@@ -201,7 +201,7 @@ public:
         std::shared_ptr<ICredentialsProviderFactory> GetSingletonCredentialsProviderFactory();
 
         bool HasHelpCommand() const {
-            return HasArgs({ "--help" }) || HasArgs({ "-h" }) || HasArgs({ "-?" }) || HasArgs({ "--help-ex" });
+            return HasArgs({ "--help" }) || HasArgs({ "-h" }) || HasArgs({ "-hh" }) || HasArgs({ "-?" }) || HasArgs({ "--help-ex" });
         }
 
         static size_t ParseHelpCommandVerbosity(int argc, char** argv);

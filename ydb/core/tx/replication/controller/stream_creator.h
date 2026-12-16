@@ -31,6 +31,8 @@ struct TStreamCreatorSettings {
     bool InteroperableJson = false;
 };
 
+// Topic autopartitioning is used only for streams without resolved timestamps.
+std::optional<TDuration> GetStreamResolvedTimestamps(const TReplication& replication, const TReplication::ITarget& target);
 IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool describeOnly = false);
 IActor* CreateStreamCreator(TStreamCreatorSettings settings);
 

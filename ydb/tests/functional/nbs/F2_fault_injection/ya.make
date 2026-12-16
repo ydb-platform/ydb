@@ -17,6 +17,7 @@ TEST_SRCS(
     F2_11_kill_mid_restore.py
     F2_14_combined_faults.py
     F2_15_tablet_restart_with_host_down.py
+    F2_16_one_dbg_host_down_under_load.py
 )
 
 END()

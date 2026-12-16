@@ -1,4 +1,5 @@
 #include "phantom_flags.h"
+#include "phantom_flag_read.h"
 #include "phantom_flag_thresholds.h"
 #include "phantom_flag_storage_builder.h"
 #include "phantom_flag_storage_processor.h"
@@ -224,7 +225,10 @@ private:
         YDB_LOG_DEBUG(VDISKP(Ctx.SyncLogCtx->VCtx, "Handle TEvChunkReadResult"),
             {"marker", "BSPFP07"},
             {"ev", ev->Get()->ToString()});
-        CHECK_PDISK_RESPONSE(Ctx.SyncLogCtx->VCtx, ev, TActivationContext::AsActorContext());
+        if (!CheckPhantomFlagRead(Ctx.SyncLogCtx->VCtx, *ev->Get())) {
+            Become(&TThis::TerminateStateFunc);
+            return;
+        }
         Y_ABORT_UNLESS(ActiveSnapshotRequest);
         ui32 chunkIdx = ev->Get()->ChunkIdx;
         Y_ABORT_UNLESS(ActiveSnapshotRequest->ReadingChunkIdx == chunkIdx);
@@ -460,9 +464,6 @@ private:
 
     void DecodeChunk(class TBufferWithGaps& bufferWithGaps, ui32 chunkIdx,
             TPhantomFlags& flags, TPhantomFlagThresholds& thresholds) const {
-        if (!bufferWithGaps.IsReadable()) {
-            return;
-        }
         TRcBuf buffer = bufferWithGaps.ToString();
         const ui64 dataSize = Data.Chunks.at(chunkIdx).DataSize;
         ui64 offset = 0;

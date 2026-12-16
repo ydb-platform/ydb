@@ -15,10 +15,12 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/future.h>
 
+#include <util/datetime/cputimer.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
+#include <util/system/datetime.h>
 
 #include <array>
 #include <atomic>
@@ -789,6 +791,36 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         }
     }
 
+    // A successful main write can follow a blocked XDC write. Only a completion on the same socket ends its poll.
+    static bool HasBlockedTlsWrite(const std::vector<TIoRecord>& records, ui64 session, ui64 cutoff) {
+        std::array<bool, 2> blocked{};
+        for (const auto& r : records) {
+            if (r.Session != session) {
+                continue;
+            }
+            if (r.Operation == "tls-poll-submit" && r.Size == POLLOUT) {
+                blocked[r.Xdc] = r.Cycles <= cutoff;
+            } else if (r.Operation == "tls-write-complete") {
+                blocked[r.Xdc] = false;
+            }
+        }
+        return blocked[0] || blocked[1];
+    }
+
+    Y_UNIT_TEST(TlsWritePollIsTrackedPerSocket) {
+        for (bool xdc : {false, true}) {
+            std::vector<TIoRecord> records{
+                {.Cycles = 1, .Session = 1, .Operation = "tls-poll-submit", .Xdc = xdc, .Size = POLLOUT},
+                {.Cycles = 2, .Session = 1, .Operation = "tls-write-complete", .Xdc = !xdc},
+            };
+            UNIT_ASSERT(HasBlockedTlsWrite(records, 1, 2));
+            records.push_back({.Cycles = 3, .Session = 1, .Operation = "tls-write-complete", .Xdc = xdc, .Size = POLLOUT});
+            UNIT_ASSERT(!HasBlockedTlsWrite(records, 1, 2));
+            records.push_back({.Cycles = 4, .Session = 1, .Operation = "tls-poll-submit", .Xdc = xdc, .Size = POLLOUT});
+            UNIT_ASSERT(!HasBlockedTlsWrite(records, 1, 2));
+        }
+    }
+
     Y_UNIT_TEST(TlsSessionWithBlockedWriteMigratesAndTimesOut) {
         SKIP_WITHOUT_URING();
         NTesting::TScopedEnvironment shards("YDB_IC_V2_SHARDS", "2");
@@ -829,7 +861,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         NLWTrace::TManager trace(*Singleton<NLWTrace::TProbeRegistry>(), true);
         NLWTrace::TQuery query;
         query.SetPerThreadLogSize(8192);
-        for (const char *operation : {"tls-poll-submit", "tls-retry-submit", "migrate-start", "migrate-complete"}) {
+        for (const char *operation : {"tls-poll-submit", "tls-write-complete", "migrate-start", "migrate-complete"}) {
             auto *block = query.AddBlocks();
             block->MutableProbeDesc()->SetProvider("INTERCONNECT_V2_PROVIDER");
             block->MutableProbeDesc()->SetName("IO");
@@ -843,7 +875,6 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
                 events->SetType(NLWTrace::OT_EQ);
                 events->AddArgument()->SetParam("resultOrSize");
                 events->AddArgument()->SetValue(ToString(POLLOUT));
-                block->AddAction()->MutableSleepAction()->SetNanoSeconds(50'000'000);
             }
         }
         trace.New("tls-migration", query);
@@ -853,50 +884,20 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
             .RopeSize = 16 * 1024 * 1024,
             .Kind = EPayloadKind::Incompressible,
         };
-        for (auto& peer : peers[source]) {
-            peer.Load = StartLoad(*cluster, me, peer.Node, shape, 1, 1, 1);
-        }
         for (ui32 node = 1; node <= 4; ++node) {
             cluster->StartBlackhole(node);
         }
         for (auto& peer : peers[source]) {
             peer.DisconnectsBefore = peer.Monitor->Disconnects();
+            peer.Load = StartLoad(*cluster, me, peer.Node, shape, 1, 1, 1);
         }
 
         WaitFor(TDuration::Seconds(30), [&] {
+            const ui64 cutoff = GetCycleCount() - DurationToCycles(TDuration::MilliSeconds(100));
             const auto records = TLoadTrace::ReadIo(trace, "tls-migration");
             return AllOf(peers[source], [&](const TPeer& peer) {
-                return AnyOf(records, [&](const TIoRecord& r) {
-                    return r.Session == peer.Handle && r.Operation == "tls-poll-submit" && r.Size == POLLOUT;
-                });
+                return HasBlockedTlsWrite(records, peer.Handle, cutoff);
             });
-        }, "TLS writes are waiting for socket readiness");
-
-        // Wait until no successful write follows either readiness poll; after that a silent peer cannot unblock them.
-        std::array<TInstant, 5> pollSince{};
-        WaitFor(TDuration::Seconds(30), [&] {
-            const auto records = TLoadTrace::ReadIo(trace, "tls-migration");
-            for (const auto& peer : peers[source]) {
-                std::optional<TIoRecord> last;
-                for (const auto& r : records) {
-                    if (r.Session == peer.Handle && (r.Operation == "tls-retry-submit"
-                            || (r.Operation == "tls-poll-submit" && r.Size == POLLOUT))) {
-                        last = r;
-                    }
-                }
-                auto& since = pollSince[peer.Node];
-                if (!last || last->Operation != "tls-poll-submit") {
-                    since = {};
-                    return false;
-                }
-                if (!since.GetValue()) {
-                    since = TInstant::Now();
-                }
-                if (TInstant::Now() - since < TDuration::MilliSeconds(100)) {
-                    return false;
-                }
-            }
-            return true;
         }, "TLS readiness polls remain pending");
 
         // Delayed monitoring commands keep only the source shard busy until the balancer selects a session.

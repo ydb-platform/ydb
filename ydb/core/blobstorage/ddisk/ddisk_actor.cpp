@@ -526,6 +526,11 @@ namespace {
             HandleSyncSourceUndelivered(ev->Cookie, sourceType == TEv::EvReadPersistentBuffer);
             return;
         }
+        if (sourceType == TEvents::TSystem::Subscribe && SubscribedInterconnectSessions.contains(ev->Sender)) {
+            // the client's interconnect session is already gone
+            HandleInterconnectSessionLost(ev->Sender);
+            return;
+        }
     }
 
     STFUNC(TDDiskActor::StateFuncDDisk) {
@@ -547,6 +552,8 @@ namespace {
 
             hFunc(TEvents::TEvUndelivered, Handle)
             hFunc(TEvents::TEvGone, HandleGone)
+            hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
+            IgnoreFunc(TEvInterconnect::TEvNodeConnected)
 
             hFunc(TEvReadResult, Handle)
 
@@ -616,6 +623,8 @@ namespace {
             hFunc(TEvPrivate::TEvWritePersistentBufferPart, Handle)
 
             hFunc(TEvents::TEvUndelivered, Handle)
+            hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
+            IgnoreFunc(TEvInterconnect::TEvNodeConnected)
 
             hFunc(TEvPrivate::TEvHandlePersistentBufferEventForChunk, Handle)
             hFunc(TEvPrivate::TEvDeallocatePersistentBufferChunkResult, Handle)
@@ -851,6 +860,11 @@ namespace {
         SpaceMetric.Close();
         OperationMetric.Close();
         PersistentBufferRegistrationTokens.clear();
+        // Do not leave subscriber entries behind in the clients' interconnect sessions.
+        for (const TActorId& sessionId : SubscribedInterconnectSessions) {
+            Send(sessionId, new TEvents::TEvUnsubscribe);
+        }
+        SubscribedInterconnectSessions.clear();
         Become(&TThis::StateFuncStopping);
         YDB_LOG_NOTICE("DDisk stopping", {"DDiskId", DDiskId}, {"reason", reason});
         if (IsPersistentBufferActor) {

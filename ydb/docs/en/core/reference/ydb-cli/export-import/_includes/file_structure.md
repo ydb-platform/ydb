@@ -133,7 +133,7 @@ After the first table checksum error, {{ ydb-short-name }} stops starting restor
 
 Use `--skip-checksum-validation` in the CLI or `skip_checksum_validation` in the API to skip validation of table checksums and file checksums for individual objects. When the root `metadata.json` advertises checksums, an import that uses a shared object mapping still validates that file and the metadata and mapping files in `SchemaMapping`. The option is off by default.
 
-If the backup includes `table_checksum.json`, you can verify the restored data manually with [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md) using the algorithm recorded in that file. This SQL command requires the separate `enable_checksum_table` flag. For the result to reflect the restored data, the table must remain unchanged from the end of import until the query finishes.
+{{ ydb-short-name }} calculates table checksums as it reads rows during export and writes them during import. If the backup includes `table_checksum.json`, you can verify the restored data manually after import. Run [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md) with the algorithm recorded in that file and compare the result with the stored checksum. This SQL command requires the separate `enable_checksum_table` flag. For the result to reflect the restored data, the table must remain unchanged from the end of import until the query finishes.
 
 {% endif %}
 

@@ -1770,9 +1770,8 @@ void TPartitionActor::Handle(TEvPersQueue::TEvHasDataInfoResponse::TPtr& ev, con
 =======
             auto finished = MakeHolder<TEvPQProxy::TEvReadingFinished>(Topic->GetInternalName(), Partition.Partition,
                 Partition.AssignId, FirstRead, std::move(adjacentPartitionIds), std::move(childPartitionIds), EndOffset);
-            if (record.HasSplitBoundary()) {
-                finished->SplitBoundary = record.GetSplitBoundary();
-            }
+            const auto& ranges = record.GetChildPartitionKeyRanges();
+            finished->ChildPartitionKeyRanges.assign(ranges.begin(), ranges.end());
             ctx.Send(ParentId, finished.Release());
 >>>>>>> ee8f03552be (add replication of split boundary)
         } else if (FirstRead) {

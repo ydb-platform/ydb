@@ -91,8 +91,7 @@ TBaseOtelLogSink::TOtelSettings::TOtelSettings() {
 }
 
 TBaseOtelLogSink::TBaseOtelLogSink(TOtelSettings settings)
-    : Settings(std::move(settings))
-    , LogSettings(TlsActivationContext ? TlsActivationContext->LoggerSettings() : nullptr) {
+    : Settings(std::move(settings)) {
     Channel.SetAtomic(grpc::CreateCustomChannel(
         Settings.CollectorUri.c_str(),
         grpc::InsecureChannelCredentials(),
@@ -168,7 +167,7 @@ std::optional<TDuration> TBaseOtelLogSink::TryExtractRetryDelay(const grpc::Stat
             }
             const i64 millis = retryDelay.seconds() * 1000
                 + (retryDelay.nanos() + nanosPerMillisecond - 1) / nanosPerMillisecond;
-            return TDuration::MilliSeconds(std::min<i64>(std::max<i64>(1, millis), Settings.LastRetryBackoff.MilliSeconds()));
+            return TDuration::MilliSeconds(std::max<i64>(1, millis));
         }
     }
 
@@ -226,6 +225,10 @@ void TBaseOtelLogSink::ScheduleFlush(bool immediate) {
     }
 
     // Create alarm
+    std::shared_lock lock(self->StopLock);
+    if (!IsAlive()) {
+        return ;
+    }
     auto flushAlarm = std::make_shared<grpc::Alarm>();
     FlushAlarm.SetAtomic(flushAlarm);
     const auto t = std::chrono::system_clock::now() +
@@ -321,6 +324,10 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
     if (!IsAlive()) {
         return;
     }
+    if (LogSettings == nullptr) {
+        LogSettings = TlsActivationContext ? TlsActivationContext->LoggerSettings() : nullptr;
+    }
+
     bool shouldFlush = false;
     {
         TGuard<TAdaptiveLock> lock(MessagesLock);

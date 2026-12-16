@@ -1,5 +1,7 @@
 UNITTEST_FOR(ydb/core/tx/schemeshard)
 
+SIZE(MEDIUM)
+
 PEERDIR(
     library/cpp/getopt
     library/cpp/regex/pcre

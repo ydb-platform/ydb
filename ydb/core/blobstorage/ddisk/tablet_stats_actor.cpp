@@ -93,6 +93,13 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
             TotalIops += iops;
             TotalBytesPerSecond += bytes;
         }
+        // Subtracting fractional rates can leave a residual when all tablets go idle.
+        if (ByIops.empty() || ByIops.rbegin()->first == 0) {
+            TotalIops = 0;
+        }
+        if (ByThroughput.empty() || ByThroughput.rbegin()->first == 0) {
+            TotalBytesPerSecond = 0;
+        }
         if (const auto deadline = ev->Get()->NextDeadline) {
             const auto now = NActors::TActivationContext::Monotonic();
             if (*deadline <= now) {

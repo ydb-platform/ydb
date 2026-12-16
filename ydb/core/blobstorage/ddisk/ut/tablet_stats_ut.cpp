@@ -286,6 +286,47 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         runtime.Stop();
     }
 
+    Y_UNIT_TEST(AggregateRatesReturnToZeroWhenTabletsGoIdle) {
+        TTestActorSystem runtime(1);
+        runtime.Start();
+        const auto owner = runtime.AllocateEdgeActor(1);
+        const auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
+        const auto publish = [&](bool idle) {
+            auto batch = std::make_unique<TEvTabletStatsBatch>();
+            for (ui64 id = 1; id <= 2; ++id) {
+                TTabletStatsSample sample;
+                sample.TabletId = id;
+                sample.Elapsed = TDuration::MilliSeconds(1250);
+                sample.Current[0] = {id, id * 4096};
+                if (idle) {
+                    sample.Previous = sample.Current;
+                }
+                batch->Samples.push_back(sample);
+            }
+            runtime.Send(new IEventHandle(actor, owner, new TEvTabletStatsChanged()), 1);
+            runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
+            runtime.Send(new IEventHandle(actor, owner, batch.release()), 1);
+            runtime.Send(new IEventHandle(actor, owner, new TEvGetTabletStats()), 1);
+            return runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
+        };
+
+        // 0.8 and 1.6 IOPS do not cancel exactly when subtracted from their sum.
+        auto active = publish(false);
+        UNIT_ASSERT_DOUBLES_EQUAL(active->Get()->TotalIops, 2.4, 1e-12);
+        UNIT_ASSERT_DOUBLES_EQUAL(active->Get()->TotalBytesPerSecond, 2.4 * 4096, 1e-9);
+        auto idle = publish(true);
+        UNIT_ASSERT(idle->Get()->TotalIops == 0);
+        UNIT_ASSERT(idle->Get()->TotalBytesPerSecond == 0);
+
+        runtime.Send(new IEventHandle(actor, owner, new TEvGetTabletStatsSnapshot()), 1);
+        auto snapshot = runtime.WaitForEdgeActorEvent<TEvTabletStatsSnapshot>(owner, false);
+        const auto& info = snapshot->Get()->Info;
+        UNIT_ASSERT_VALUES_EQUAL(info.StatsTablets, 2u);
+        UNIT_ASSERT(info.StatsIops == 0);
+        UNIT_ASSERT(info.StatsBytesPerSecond == 0);
+        runtime.Stop();
+    }
+
     Y_UNIT_TEST(ResourceSnapshotIsBoundedAndSearchable) {
         TTestActorSystem runtime(1);
         runtime.Start();

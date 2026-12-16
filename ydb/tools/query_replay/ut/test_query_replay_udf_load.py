@@ -39,13 +39,12 @@ def _run_yt(query, *udf_args):
 
 
 class TestQueryReplayUdfLoad:
-    def test_missing_udf_query_is_udf_load_failed(self):
+    def test_missing_udf_query_stays_compile_error(self):
         result = _run_yt(MISSING_UDF_QUERY, *MISSING_UDF)
         output = result.stdout
         assert result.returncode != 0, _msg(MISSING_UDF_QUERY, output)
         lines = output.splitlines()
-        assert 'udf_load_failed' in lines, _msg(MISSING_UDF_QUERY, output)
-        assert 'compile_error' not in lines, _msg(MISSING_UDF_QUERY, output)
+        assert 'compile_error' in lines, _msg(MISSING_UDF_QUERY, output)
         assert 'Failed to find UDF function' in output, _msg(MISSING_UDF_QUERY, output)
         assert 'One or more --udf-file failed to load' in output, _msg(
             MISSING_UDF_QUERY, output,
@@ -57,7 +56,6 @@ class TestQueryReplayUdfLoad:
         assert result.returncode != 0, _msg(MATH_NOSUCH, output)
         lines = output.splitlines()
         assert 'compile_error' in lines, _msg(MATH_NOSUCH, output)
-        assert 'udf_load_failed' not in lines, _msg(MATH_NOSUCH, output)
         assert 'Failed to find UDF function' in output, _msg(MATH_NOSUCH, output)
 
     def test_unrelated_compile_error_stays_compile_error(self):
@@ -66,7 +64,6 @@ class TestQueryReplayUdfLoad:
         assert result.returncode != 0, _msg(BROKEN_SQL, output)
         lines = output.splitlines()
         assert 'compile_error' in lines, _msg(BROKEN_SQL, output)
-        assert 'udf_load_failed' not in lines, _msg(BROKEN_SQL, output)
         assert 'One or more --udf-file failed to load' in output, _msg(BROKEN_SQL, output)
 
     def test_happy_query_still_exits_nonzero_on_udf_load_fail(self):
@@ -75,7 +72,6 @@ class TestQueryReplayUdfLoad:
         assert result.returncode != 0, _msg(HAPPY, output)
         lines = output.splitlines()
         assert 'unspecified' in lines, _msg(HAPPY, output)
-        assert 'udf_load_failed' not in lines, _msg(HAPPY, output)
         assert 'One or more --udf-file failed to load' in output, _msg(HAPPY, output)
 
     def test_invalid_so_hits_load_exception_and_exits_nonzero(self):

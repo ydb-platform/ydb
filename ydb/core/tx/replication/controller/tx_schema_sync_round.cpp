@@ -382,7 +382,7 @@ private:
             return true; // not described: wait for a round that does
         }
         const bool streamSeen = target->GetKind() == TReplication::ETargetKind::Topic
-            ? IsTopicConsumerListed(seen.Streams, target->GetStreamConsumerName())
+            ? IsTopicConsumerListed(seen.Streams, seen.ReplicationConsumer, target->GetStreamConsumerName())
             : IsIn(seen.Streams, target->GetStreamName());
         const bool streamReady = target->GetStreamState() == TReplication::EStreamState::Ready;
         if (streamReady && !streamSeen && !Ev->Get()->LegacyReadyStreams.contains(target->GetId())) {

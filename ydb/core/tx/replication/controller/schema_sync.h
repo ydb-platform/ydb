@@ -84,8 +84,8 @@ bool IsFailedTargetRemoval(const TReplication::ITarget& target);
 
 ui64 CountFailedTargets(const TReplication& replication); // destination or source stream in error, not while dropping the stream
 
-// A federated source lists a topic consumer by its public name, e.g. shared/<name>.
-bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& consumer);
+// A federated source lists a topic consumer by its public name, e.g. shared/<name>; that form counts only when marked as replication's.
+bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked, const TString& consumer);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

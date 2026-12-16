@@ -437,6 +437,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         for (const auto& consumer : description.GetConsumers()) {
             topic.Streams.emplace_back(consumer.GetConsumerName());
         }
+        const auto& attrs = description.GetAttributes();
+        const auto marked = attrs.find("_ydb_replication_consumer");
+        topic.ReplicationConsumer = marked != attrs.end() ? TString(marked->second) : TString();
         topic.Targets.clear();
         topic.Targets.emplace_back(TReplication::ETargetKind::Topic,
             std::make_shared<TTargetTopic::TTopicConfig>(req->SrcPath, req->DstPath));

@@ -114,9 +114,9 @@ ui64 CountFailedTargets(const TReplication& replication) {
     return count;
 }
 
-bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& consumer) {
+bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked, const TString& consumer) {
     const TString publicName(NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(consumer)));
-    return IsIn(listed, consumer) || IsIn(listed, publicName);
+    return IsIn(listed, consumer) || (publicName == marked && IsIn(listed, publicName));
 }
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {

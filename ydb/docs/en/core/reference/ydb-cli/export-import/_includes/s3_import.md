@@ -10,7 +10,11 @@ The `import s3` command starts, on the server side, the process of importing dat
 
 As opposed to the [`tools restore` command](../tools-restore.md), the `import s3` command always creates objects in entirety, so none of the imported objects (directories or tables) should already exist.
 
+<<<<<<< HEAD
 If you need to import some more data to your existing S3 tables (for example, using [S3cmd](https://s3tools.org/s3cmd)), you can copy the S3 contents to the file system and use the [`tools restore`](../tools-restore.md) command.
+=======
+If you need to load additional data into existing tables from S3, you can copy the S3 contents to the file system (for example, using [S3cmd](https://s3tools.org/s3cmd)) and use the [`tools restore`](../tools-restore.md) command.
+>>>>>>> 470736931e9 (dump/restore limitations have been removed for column tables (#59405))
 
 ## Command line parameters {#pars}
 

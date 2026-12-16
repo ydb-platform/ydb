@@ -584,6 +584,31 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT(!lz4Stats.HasOutputBytes());
     }
 
+    Y_UNIT_TEST(FinalResultWaitIsRecordedOnceWithoutCursorResume) {
+        using namespace NColumnShard;
+        const auto index = MakeProbeIndex();
+        NActors::TTestActorRuntimeBase runtime(1, false);
+        runtime.Initialize();
+        const auto readContext = MakeReadContext(runtime, runtime.AllocateEdgeActor(), index);
+        const auto& counters = readContext->GetCounters();
+        runtime.RunCall([&]() {
+            auto source = MakeProbeSource(readContext, 1, 8);
+            auto builder = NCommon::TFetchingScriptBuilder::MakeForTests(index->GetLastSchema());
+            builder.AddStep(std::make_shared<NTrivial::TBuildResultStep>(0, ProbeRows, BUILD_RESULT));
+            NCommon::TFetchingScriptCursor cursor(std::move(builder).Build(), 0);
+            cursor.StartStepWait();
+            source->SetCursor(std::move(cursor));
+            WaitForMonotonicTick();
+            source->ClearResult();
+            const auto wait = FindStep(RequireStepStats(counters), BUILD_RESULT, "BUILD_RESULT").GetWaitTimeUs();
+            UNIT_ASSERT(wait > 0);
+            source->ClearResult();
+            UNIT_ASSERT_VALUES_EQUAL(FindStep(RequireStepStats(counters), BUILD_RESULT, "BUILD_RESULT").GetWaitTimeUs(), wait);
+            UNIT_ASSERT_VALUES_EQUAL(counters.ReadStepsCounters().at("BUILD_RESULT").WaitDuration.MicroSeconds(), wait);
+            return true;
+        });
+    }
+
     Y_UNIT_TEST(PrepareAndBuildResultCollectSeparateCounters) {
         using namespace NKikimr::NColumnShard;
         const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr, EReaderClass::Simple);

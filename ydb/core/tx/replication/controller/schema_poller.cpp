@@ -55,6 +55,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         ui64 TargetId = 0;
         TString StreamName;
         bool Recheck = false; // the identity check after the walk
+        ui64 ListedStep = 0; // the plan step the listing gave the object a describe checks
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -377,7 +378,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 const auto& topic = AddSeen(TReplication::ETargetKind::Topic, src, dst, child);
                 if (topic.Finished) {
                     SendRequest(TRequest{.Kind = EKind::DescribeTopic, .SrcPath = src, .DstPath = dst,
-                        .ObjectIdx = Result->Objects.size() - 1, .ObjectKind = TReplication::ETargetKind::Topic});
+                        .ObjectIdx = Result->Objects.size() - 1, .ObjectKind = TReplication::ETargetKind::Topic,
+                        .ListedStep = child.CreatedAt.PlanStep});
                 }
                 break;
             }
@@ -474,14 +476,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& description = result.GetTopicDescription();
-        // The listing and the describe disagree on which topic is at the path: either may be the stale one.
-        if (const auto& created = description.GetCreationTimestamp();
-            created.TxId && ToString(created.TxId) != Result->Objects[req->ObjectIdx].Identity)
+        // Listing and describe disagree on the topic (a stale side, or another database: TxIds repeat there, steps differ).
+        if (const auto& created = description.GetCreationTimestamp(); created.TxId
+            && (ToString(created.TxId) != Result->Objects[req->ObjectIdx].Identity || created.PlanStep != req->ListedStep))
         {
             YDB_LOG_INFO("Topic identity differs between listing and describe",
                 {"path", req->SrcPath},
-                {"listed", Result->Objects[req->ObjectIdx].Identity},
-                {"described", created.TxId});
+                {"listed", TStringBuilder() << req->ListedStep << ':' << Result->Objects[req->ObjectIdx].Identity},
+                {"described", TStringBuilder() << created.PlanStep << ':' << created.TxId});
             if (req->Backoff.HasMore()) {
                 const ui64 id = NextId++;
                 Schedule(req->Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
@@ -693,8 +695,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (MaybeRetry(req, result)) {
                 return;
             }
-            return Fail(TStringBuilder() << "Cannot list " << req.SrcPath << " to check source root "
-                << AncestorWaiters[req.SrcPath].front() << ": " << StatusString(result));
+            TStringBuilder error;
+            error << "Cannot list " << req.SrcPath << " to check source root " << AncestorWaiters[req.SrcPath].front()
+                << ": " << StatusString(result);
+            // No other answer ties the root to the database without opening the check to another one.
+            if (result.GetStatus() == NYdb::EStatus::UNAUTHORIZED || result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+                error << ". Source root check needs DescribeSchema on " << req.SrcPath;
+            }
+            return Fail(error);
         }
         if (!CheckListing(req.SrcPath, result)) {
             return;

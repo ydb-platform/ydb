@@ -306,12 +306,14 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
             return;
         }
 
-        if (!StreamCreator && !replication->GetYdbProxy() && IsSchemaSync(replication->GetConfig())
+        if (!StreamCreator && (!replication->GetYdbProxy() || !replication->IsSourceVerified())
+            && IsSchemaSync(replication->GetConfig())
             && replication->GetDesiredState() == TReplication::EState::Done
             && replication->GetState() != TReplication::EState::Removing)
         {
+            // DONE runs no rounds, so a create no round has verified on this connection is cancelled.
             if (!CreateCanceller) {
-                YDB_LOG_WARN_CTX(ctx, "Source stream create cancelled: DONE has no source connection",
+                YDB_LOG_WARN_CTX(ctx, "Source stream create cancelled: DONE has no verified source connection",
                     {"rid", replication->GetId()},
                     {"tid", GetId()},
                     {"srcPath", GetSrcPath()},

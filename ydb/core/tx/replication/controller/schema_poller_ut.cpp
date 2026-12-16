@@ -61,6 +61,17 @@ Ydb::Topic::DescribeTopicResult TopicProto(ui32 partitions,
     return desc;
 }
 
+Ydb::Topic::DescribeTopicResult MergedTopicProto() {
+    auto desc = TopicProto(3);
+    for (ui32 i : {0, 1}) {
+        desc.mutable_partitions(i)->set_active(false);
+        desc.mutable_partitions(i)->add_child_partition_ids(2);
+    }
+    desc.mutable_partitions(2)->add_parent_partition_ids(0);
+    desc.mutable_partitions(2)->add_parent_partition_ids(1);
+    return desc;
+}
+
 Ydb::Topic::DescribeTopicResult SplitTopicProto() {
     auto desc = TopicProto(3, Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
     desc.mutable_partitions(0)->set_active(false);
@@ -1064,6 +1075,27 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         }
     }
 
+    // Only listings tie a nested root to the database: an unlistable ancestor fails the round and names the grant.
+    Y_UNIT_TEST(AncestorListingNeedsDescribeSchema) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->CreatedAt["/Root"] = {100, 1};
+        f.State->Dirs["/Root"] = {Entry("team", EType::Directory, 100, 5)};
+        f.State->Paths["/Root/team/src"] = EType::Directory;
+        f.State->CreatedAt["/Root/team/src"] = {100, 7};
+        f.State->Dirs["/Root/team/src"] = {};
+        f.State->Errors["list:/Root/team"] = TDeque<NYdb::EStatus>(10, NYdb::EStatus::UNAUTHORIZED);
+
+        auto request = f.Request();
+        request.Roots = {{"/Root/team/src", "/Dst/src"}};
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT(!result->Success);
+        UNIT_ASSERT(!result->SourceMismatch);
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot list /Root/team to check source root /Root/team/src");
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "Source root check needs DescribeSchema on /Root/team");
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/team/src"), 0);
+    }
+
     // A answers the database describe and its recheck; B, a tenant, the root describe and listing at the same path.
     Y_UNIT_TEST(DatabaseScopeRootWithoutStepIsMismatch) {
         TFixture f;
@@ -2046,8 +2078,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }));
     }
 
-    static Ydb::Topic::DescribeTopicResult CreatedAt(Ydb::Topic::DescribeTopicResult desc, ui64 txId) {
-        desc.mutable_self()->mutable_created_at()->set_plan_step(10);
+    static Ydb::Topic::DescribeTopicResult CreatedAt(Ydb::Topic::DescribeTopicResult desc, ui64 txId, ui64 step = 10) {
+        desc.mutable_self()->mutable_created_at()->set_plan_step(step);
         desc.mutable_self()->mutable_created_at()->set_tx_id(txId);
         return desc;
     }
@@ -2098,19 +2130,32 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         CheckIdentityMismatch("40", "20");
     }
 
+    // A describe served by another database with the same cluster-local TxId: its merge is not the listed topic's.
+    Y_UNIT_TEST(DescribeFromAnotherDatabaseWithSameTxIdIsNotTrusted) {
+        TFixture f;
+        f.Runtime.GetAppData().FeatureFlags.SetEnableTopicSchemaReplication(true);
+        f.Runtime.GetAppData().FeatureFlags.SetEnableMirroredTopicSplitMerge(true);
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 99);
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_C(result->Objects.empty(), "the topic is not decided on this round");
+        UNIT_ASSERT(f.Calls("topic:/Root/app/topic") > 1);
+        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/topic").Gone);
+
+        f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 10);
+        result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/topic").Issue, "merges");
+    }
+
     Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {
         TFixture f;
         f.Runtime.GetAppData().FeatureFlags.SetEnableTopicSchemaReplication(true);
         f.Runtime.GetAppData().FeatureFlags.SetEnableMirroredTopicSplitMerge(true);
         f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
-        auto merged = TopicProto(3);
-        for (ui32 i : {0, 1}) {
-            merged.mutable_partitions(i)->set_active(false);
-            merged.mutable_partitions(i)->add_child_partition_ids(2);
-        }
-        merged.mutable_partitions(2)->add_parent_partition_ids(0);
-        merged.mutable_partitions(2)->add_parent_partition_ids(1);
-        f.State->Topics["/Root/app/topic"] = merged;
+        f.State->Topics["/Root/app/topic"] = MergedTopicProto();
 
         auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);

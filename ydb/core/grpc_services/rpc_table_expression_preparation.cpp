@@ -81,13 +81,17 @@ public:
             return HandleTimeout();
         }
 
-        const auto& database = Proposal->Record.GetDatabaseName();
-        Database = NSchemeHelpers::CanonizePath(database.empty() ? AppData()->DomainsInfo->GetDomain()->Name : database);
+        if (const auto& database = Proposal->Record.GetDatabaseName(); !database.empty()) {
+            Database = NSchemeHelpers::CanonizePath(database);
+        }
         Become(&TThis::StateWork);
         Schedule(Deadline - now, new TEvents::TEvWakeup());
 
         if (IsAlterTable()) {
             return RequestAlterTableSchema();
+        }
+        if (Database.empty()) {
+            return RequestCreateDirectory();
         }
         StartValidation();
     }
@@ -105,6 +109,12 @@ private:
         BoardOnly,
     };
 
+    enum class ESchemaLookup : ui64 {
+        AlterTable,
+        CreateDirectory,
+        ValidationDatabase,
+    };
+
     struct TAlterChanges {
         THashMap<TStringBuf, const TColumnDescription*> Expressions;
         THashMap<TStringBuf, bool> NotNullOverrides;
@@ -113,7 +123,7 @@ private:
 
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleAlterTableSchema);
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleSchemaLookup);
             hFunc(TEvDiscovery::TEvDiscoveryData, HandleDiscoveryResult);
             hFunc(TEvDiscovery::TEvError, HandleDiscoveryError);
             hFunc(TEvValidateColumnExpressionsResponse, HandleValidationResponse);
@@ -135,9 +145,14 @@ private:
         return ModifyScheme().GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
     }
 
+    void SendSchemaLookup(THolder<TNavigate> navigate, ESchemaLookup purpose) {
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()),
+            IEventHandle::FlagTrackDelivery, static_cast<ui64>(purpose));
+    }
+
     void RequestAlterTableSchema() {
         auto navigate = MakeHolder<TNavigate>();
-        navigate->DatabaseName = Database;
+        navigate->DatabaseName = Proposal->Record.GetDatabaseName();
         navigate->UserToken = UserToken;
 
         auto& entry = navigate->ResultSet.emplace_back();
@@ -145,14 +160,83 @@ private:
         entry.Operation = TNavigate::OpTable;
         entry.SyncVersion = true;
         entry.Access = NACLib::AlterSchema;
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()), IEventHandle::FlagTrackDelivery);
+        SendSchemaLookup(std::move(navigate), ESchemaLookup::AlterTable);
     }
 
-    void HandleAlterTableSchema(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        const auto& entries = ev->Get()->Request->ResultSet;
-        Y_ENSURE(entries.size() == 1);
-        const auto& entry = entries.front();
+    void RequestCreateDirectory() {
+        const auto& scheme = ModifyScheme();
+        // Without a database header, the table name holds the full path relative to the scheme root.
+        const auto parts = NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
 
+        auto navigate = MakeHolder<TNavigate>();
+        TVector<TString> path;
+        for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            path.push_back(parts[i]);
+            auto& entry = navigate->ResultSet.emplace_back();
+            entry.Path = path;
+            entry.Operation = TNavigate::OpPath;
+            entry.RedirectRequired = false;
+            entry.SyncVersion = true;
+        }
+
+        SendSchemaLookup(std::move(navigate), ESchemaLookup::CreateDirectory);
+    }
+
+    void RequestValidationDatabase(const TNavigate::TEntry& source) {
+        if (!source.DomainInfo) {
+            return Finish(StatusIds::UNAVAILABLE, "Database information is unavailable for column expression validation");
+        }
+
+        auto navigate = MakeHolder<TNavigate>();
+        auto& entry = navigate->ResultSet.emplace_back();
+        entry.TableId = source.DomainInfo->DomainKey;
+        entry.RequestType = TNavigate::TEntry::ERequestType::ByTableId;
+        entry.Operation = TNavigate::OpPath;
+        entry.RedirectRequired = false;
+        SendSchemaLookup(std::move(navigate), ESchemaLookup::ValidationDatabase);
+    }
+
+    void HandleSchemaLookup(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto& entries = ev->Get()->Request->ResultSet;
+        const auto purpose = static_cast<ESchemaLookup>(ev->Cookie);
+        if (purpose == ESchemaLookup::CreateDirectory) {
+            return HandleCreateDirectory(entries);
+        }
+
+        Y_ENSURE(entries.size() == 1);
+        if (purpose == ESchemaLookup::AlterTable) {
+            return HandleAlterTableSchema(entries.front());
+        }
+        HandleValidationDatabase(entries.front());
+    }
+
+    void HandleCreateDirectory(const TVector<TNavigate::TEntry>& entries) {
+        // TxProxy can create missing directories along the requested table path.
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+            switch (it->Status) {
+                case TNavigate::EStatus::Ok:
+                    return RequestValidationDatabase(*it);
+                case TNavigate::EStatus::PathErrorUnknown:
+                    continue;
+                case TNavigate::EStatus::LookupError:
+                case TNavigate::EStatus::RedirectLookupError:
+                    return Finish(StatusIds::UNAVAILABLE, "Cannot load the table directory for validation");
+                default:
+                    return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
+            }
+        }
+        Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
+    }
+
+    void HandleValidationDatabase(const TNavigate::TEntry& entry) {
+        if (entry.Status != TNavigate::EStatus::Ok || entry.Path.empty()) {
+            return Finish(StatusIds::UNAVAILABLE, "Cannot resolve the database for column expression validation");
+        }
+        Database = NKikimr::CanonizePath(entry.Path);
+        StartValidation();
+    }
+
+    void HandleAlterTableSchema(const TNavigate::TEntry& entry) {
         switch (entry.Status) {
             case TNavigate::EStatus::Ok:
                 break;
@@ -177,6 +261,9 @@ private:
         }
 
         NSchemeHelpers::SetAlterTableVersionGuard(MutableModifyScheme(), tableId.PathId, tableId.SchemaVersion);
+        if (Database.empty()) {
+            return RequestValidationDatabase(entry);
+        }
         StartValidation();
     }
 

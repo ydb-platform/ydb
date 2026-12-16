@@ -27,6 +27,7 @@
 #include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
+#include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_backup.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -37,8 +38,13 @@
 #include <library/cpp/random_provider/random_provider.h>
 #include <util/generic/scope.h>
 
+#include <grpcpp/client_context.h>
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -6422,6 +6428,119 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
         CheckAlterVersionGuard(proposals.front());
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), DefaultExpr);
+    }
+
+    using TTableServiceStub = Ydb::Table::V1::TableService::Stub;
+
+    class TTenantTableRpcFixture {
+    public:
+        TTenantTableRpcFixture()
+            : Runner(Settings())
+            , Stub(Ydb::Table::V1::TableService::NewStub(grpc::CreateChannel(Runner.GetEndpoint(), grpc::InsecureChannelCredentials())))
+        {
+            Runner.CreateDatabase("Tenant", "hdd", {});
+            WaitForTenantCompute();
+
+            // Only the tenant can validate DEFAULT expressions.
+            Runner.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableDefaultFromExpression(false);
+        }
+
+        template <class TRequest, class TResponse>
+        Ydb::Operations::Operation Call(grpc::Status (TTableServiceStub::*method)(grpc::ClientContext*, const TRequest&, TResponse*),
+            const TRequest& request, TStringBuf database = {})
+        {
+            grpc::ClientContext context;
+            if (database) {
+                context.AddMetadata("x-ydb-database", std::string(database.data(), database.size()));
+            }
+            context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(TableRpcWait.Seconds()));
+            TResponse response;
+            const auto status = ((*Stub).*method)(&context, request, &response);
+            UNIT_ASSERT_C(status.ok(), status.error_message());
+            return std::move(*response.mutable_operation());
+        }
+
+        void CheckDefaultExpression(const TString& path, TStringBuf expression) {
+            Ydb::Table::DescribeTableRequest request;
+            request.set_path(path);
+            const auto operation = Call(&TTableServiceStub::DescribeTable, request, "/Root/Tenant");
+            CheckRpcStatus(operation, StatusIds::SUCCESS);
+
+            Ydb::Table::DescribeTableResult table;
+            UNIT_ASSERT(operation.result().UnpackTo(&table));
+            const auto* column = FindIfPtr(table.columns(), [](const auto& column) { return column.name() == "v"; });
+            UNIT_ASSERT(column);
+            UNIT_ASSERT(column->has_default_from_expression());
+            UNIT_ASSERT_VALUES_EQUAL(column->default_from_expression().expression(), expression);
+        }
+
+    private:
+        static TKikimrSettings Settings() {
+            auto config = DefaultExprAppConfig();
+            config.MutableFeatureFlags()->SetAllowYdbRequestsWithoutDatabase(true);
+            return TKikimrSettings(config)
+                .SetFeatureFlags(config.GetFeatureFlags())
+                .SetWithSampleTables(false)
+                .SetDynamicNodeCount(1)
+                .SetStoragePoolTypes({"hdd"});
+        }
+
+        void WaitForTenantCompute() {
+            auto& runtime = *Runner.GetTestServer().GetRuntime();
+            const auto rootCompiler = MakeKqpCompileServiceID(runtime.GetNodeId(0));
+            const auto tenantValidator = MakeKqpColumnExpressionValidationID(runtime.GetNodeId(1));
+            runtime.WaitFor("root and tenant column expression services", [&] {
+                return runtime.GetLocalServiceId(rootCompiler, 0) && runtime.GetLocalServiceId(tenantValidator, 1);
+            }, TableRpcWait);
+
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto lookup = runtime.Register(CreateBoardLookupActor(
+                MakeKqpResourceExchangeBoardPath("/Root/Tenant"), edge, EBoardLookupMode::Subscription));
+            Y_DEFER { runtime.Send(lookup, edge, new TEvents::TEvPoisonPill()); };
+
+            using TEvBoardInfo = TEvStateStorage::TEvBoardInfo;
+            const auto initial = runtime.GrabEdgeEvent<TEvBoardInfo>(edge, TableRpcWait);
+            UNIT_ASSERT(initial && initial->Get()->Status == TEvBoardInfo::EStatus::Ok);
+            if (initial->Get()->InfoEntries.empty()) {
+                const auto update = runtime.GrabEdgeEvent<TEvStateStorage::TEvBoardInfoUpdate>(edge, TableRpcWait);
+                UNIT_ASSERT(update && update->Get()->Status == TEvBoardInfo::EStatus::Ok && !update->Get()->Updates.empty());
+            }
+        }
+
+        TKikimrRunner Runner;
+        std::unique_ptr<TTableServiceStub> Stub;
+    };
+
+    Y_UNIT_TEST(TenantCreateTableWithExpressionWithoutDatabaseHeader) {
+        TTenantTableRpcFixture fixture;
+        auto root = MakeRpcCreateTable("RootExpressionTable");
+        AddRpcDefaultColumn(root, "v", DefaultExpr);
+        const auto rejected = fixture.Call(&TTableServiceStub::CreateTable, root);
+        CheckRpcStatus(rejected, StatusIds::BAD_REQUEST);
+        CheckTableRpcIssue(rejected, "DEFAULT expressions are disabled");
+
+        auto create = MakeRpcCreateTable("Tenant/NewDirectory/NewTable");
+        AddRpcDefaultColumn(create, "v", DefaultExpr);
+
+        const auto operation = fixture.Call(&TTableServiceStub::CreateTable, create);
+
+        CheckRpcStatus(operation, StatusIds::SUCCESS);
+        fixture.CheckDefaultExpression(create.path(), DefaultExpr);
+    }
+
+    Y_UNIT_TEST(TenantAlterTableWithExpressionWithoutDatabaseHeader) {
+        TTenantTableRpcFixture fixture;
+        auto create = MakeRpcCreateTable("Tenant/ExistingTable");
+        SetOptionalUint64Column(*create.add_columns(), "v");
+        CheckRpcStatus(fixture.Call(&TTableServiceStub::CreateTable, create), StatusIds::SUCCESS);
+
+        auto alter = MakeRpcAlterTable("Tenant/ExistingTable");
+        AddRpcAlterColumn(alter, "v").mutable_default_from_expression()->set_expression(DefaultExpr);
+
+        const auto operation = fixture.Call(&TTableServiceStub::AlterTable, alter);
+
+        CheckRpcStatus(operation, StatusIds::SUCCESS);
+        fixture.CheckDefaultExpression(alter.path(), DefaultExpr);
     }
 
     Y_UNIT_TEST(FullBackupCollectionRestoresExpressionDefault) {

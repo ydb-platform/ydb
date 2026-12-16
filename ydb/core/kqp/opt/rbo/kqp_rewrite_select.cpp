@@ -1200,27 +1200,23 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
             distinctAggregationTraitsPostAggregate.KeyColumns.push_back(TInfoUnit(resultColName));
         }
     } else if (distinctAll) {
-        // This case covers distinct all on just columns without aggregation functions.
-        auto groupRef = GetCallable(lambda.Body().Ptr(), "YqlGroupRef");
-        TInfoUnit originalColName;
-        if (groupRef) {
-            originalColName = TInfoUnit(GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap));
-            resultColName = originalColName.GetFullName();
-        } else {
-            auto body = lambda.Body().Ptr();
-            if (IsExpression(body)) {
-                originalColName = TInfoUnit(resultColName);
-                expressionsMapPreAgg.emplace_back(resultColName, lambda.Ptr(), false);
-            } else {
-                auto member = TCoMember(body);
-                originalColName = TInfoUnit(member.Name().StringValue());
-                expressionsMapPreAgg.emplace_back(originalColName.GetFullName(), lambda.Ptr(), false);
-            }
+        const auto body = lambda.Body().Ptr();
+        if (!groupByKeysExpressionsMap.empty() && GetCallable(body, "YqlGroupRef")) {
+            // ProcessAggregationsInResultItems adds each GROUP BY key once.
+            return;
         }
 
-        const auto distinctAggTraits = BuildAggregationTraits(originalColName.GetFullName(), "distinct", resultColName, ctx, pos);
+        const bool isExpression = IsExpression(body);
+        const TInfoUnit key(isExpression ? resultColName : TCoMember(body).Name().StringValue());
+        const auto keyName = key.GetFullName();
+        // Aliases of the same column share a Map field and DISTINCT key.
+        if (isExpression || aggregationUniqueColNames.insert(keyName).second) {
+            expressionsMapPreAgg.emplace_back(key, lambda.Ptr(), false);
+            distinctAggregationTraitsPostAggregate.KeyColumns.push_back(key);
+        }
+
+        const auto distinctAggTraits = BuildAggregationTraits(keyName, "distinct", resultColName, ctx, pos);
         distinctAggregationTraitsPostAggregate.AggTraitsList.push_back(distinctAggTraits);
-        distinctAggregationTraitsPostAggregate.KeyColumns.push_back(originalColName.GetFullName());
     }
 }
 

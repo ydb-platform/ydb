@@ -429,6 +429,7 @@ namespace NKikimr::NStorage {
         THashMap<TString, std::deque<TPersistQueueItem>> PersistQ;
         THashMap<TString, ui64> PendingAcceptParents;
         THashMap<TString, NKikimrBlobStorage::TPDiskMetadataRecord> MetadataByPath;
+        THashSet<TString> ForeignConfigPaths;
         THashSet<TString> PathsToRetry;
         bool PersistRetryScheduled = false;
         std::vector<TString> PrevDrivesToRead;

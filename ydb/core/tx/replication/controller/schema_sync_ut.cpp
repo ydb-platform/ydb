@@ -53,6 +53,21 @@ ui64 CountRows(TSchemaSyncEnv& env, const TString& table, const TString& keyColu
     return result.GetValue().GetStruct(0).GetOptional().GetStruct(0).ListSize();
 }
 
+ui64 ReadSchemaObjectId(TSchemaSyncEnv& env, ui64 rid) {
+    const auto objects = env.LocalQuery(Sprintf(R"((
+        (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+        (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+    ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+    UNIT_ASSERT_VALUES_EQUAL(objects.ListSize(), 1);
+    return objects.GetList(0).GetStruct(0).GetOptional().GetUint64();
+}
+
+void WaitForNotReplicatedIndex(TSchemaSyncEnv& env) {
+    env.WaitFor([&] {
+        return JoinSeq(",", env.Describe().GetSchemaSync().GetNotReplicated()) == "/Root/src/table/by_async";
+    }, "the index in not_replicated");
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSync) {
@@ -426,6 +441,57 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         const auto rebooted = PublicDescribe(env);
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", rebooted.GetReplicationDescription().GetSchemaSync()->NotReplicated),
             "/Root/src/table/by_async");
+    }
+
+    Y_UNIT_TEST(ShouldWarnFromSchemaObjectWhenTargetHasNoNotReplicatedIndexes) {
+        // given
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {R"(
+            CREATE TABLE `/Root/src/table` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));
+        )"});
+        WaitForNotReplicatedIndex(env);
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets key '('('NotReplicatedIndexes (Null))))))
+        ))", env.GetReplicationId(), env.Describe().GetTargets(0).GetId()));
+
+        // when
+        env.RebootController();
+
+        // then
+        const auto record = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(record.TargetsSize(), 1, record.ShortDebugString());
+        const auto& target = record.GetTargets(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, target.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(target.GetIssues(0).severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+        UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "by_async");
+    }
+
+    Y_UNIT_TEST(ShouldNotWarnWhenSchemaObjectNoLongerListsIndex) {
+        // given
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {R"(
+            CREATE TABLE `/Root/src/table` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));
+        )"});
+        WaitForNotReplicatedIndex(env);
+        const auto rid = env.GetReplicationId();
+        env.LocalQuery(Sprintf(R"((
+            (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (let target '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'SchemaObjects object '('('NotReplicatedIndexes (Utf8 '""))))
+                (UpdateRow 'Targets target '('('NotReplicatedIndexes (Utf8 '"by_async"))))))
+        ))", rid, ReadSchemaObjectId(env, rid), rid, env.Describe().GetTargets(0).GetId()));
+
+        // when
+        env.RebootController();
+
+        // then
+        const auto record = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(record.TargetsSize(), 1, record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetTargets(0).IssuesSize(), 0, record.ShortDebugString());
     }
 }
 

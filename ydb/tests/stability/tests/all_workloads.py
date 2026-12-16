@@ -7,6 +7,8 @@ from copy import deepcopy
 import logging
 import yatest.common
 
+from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
+
 _all_stress_utils = None
 
 
@@ -16,6 +18,7 @@ def _init_stress_utils():
     if _all_stress_utils is not None:
         return
 
+    is_bridge = yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None))
     _all_stress_utils = {
         'Cdc': {
             'pre_nemesis_args': [
@@ -134,8 +137,8 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "{node_host}:2135",
                 "--partitions-count", "10",
-                "--prefix", "streaming_stress/run_{global_run_id}"
-            ],
+                "--prefix", "streaming_stress/run_{test_run_uuid}_{iteration_num}_{uuid}"
+            ] + (['--row-only-joins'] if is_bridge else []),
             'local_path': 'ydb/tests/stress/streaming/streaming'
         },
         'TopicSqs': {

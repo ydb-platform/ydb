@@ -9,13 +9,18 @@ logger = logging.getLogger(__name__)
 
 
 class Workload:
-    def __init__(self, endpoint: str, database: str, duration: int, partitions_count: int, prefix: str):
+    def __init__(
+        self, endpoint: str, database: str, duration: int, partitions_count: int, prefix: str, *, row_only_joins=False
+    ):
+        self.drop_statements = []
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
         self.pool = InstrumentedQuerySessionPool(self.driver)
         self.duration = duration
         self.prefix = prefix
+        self.lookup_store = 'ROW' if row_only_joins else 'COLUMN'
+        self.lookup_table = f'{prefix}/second_row_table' if row_only_joins else f'{prefix}/join_column_table'
         self.input_topic = f'{prefix}/input_topic'
         self.output_topic = f'{prefix}/output_topic'
         self.query_name = f'{prefix}/query_name'
@@ -28,16 +33,12 @@ class Workload:
         logger.info("Workload::create_topics")
         self.pool.execute_with_retries(f"""
                 CREATE TOPIC `{self.input_topic}` WITH (min_active_partitions = {self.partitions_count}, retention_period = Interval('PT1H'));
+            """)
+        self.drop_statements.append(f"DROP TOPIC IF EXISTS `{self.input_topic}`;")
+        self.pool.execute_with_retries(f"""
                 CREATE TOPIC `{self.output_topic}` (CONSUMER {self.consumer_name}) WITH (retention_period = Interval('PT12H'));
             """)
-
-    def drop_topics(self):
-        logger.info("Workload::drop_topics")
-
-        self.pool.execute_with_retries(f"""
-                DROP TOPIC  `{self.input_topic}`;
-                DROP TOPIC  `{self.output_topic}`;
-            """)
+        self.drop_statements.append(f"DROP TOPIC IF EXISTS `{self.output_topic}`;")
 
     def create_external_data_source(self):
         logger.info("Workload::create_external_data_source")
@@ -49,6 +50,8 @@ class Workload:
                     AUTH_METHOD="NONE");
             """)
 
+        self.drop_statements.append(f"DROP EXTERNAL DATA SOURCE `{self.prefix}/source_name`;")
+
     def create_table(self):
         logger.info("Workload::create_table")
         self.pool.execute_with_retries(f"""
@@ -58,6 +61,7 @@ class Workload:
                     PRIMARY KEY (key)
                 );
             """)
+        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/table_name`;")
         self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/table_name` (key, value) VALUES ('key1', 'value1');
             """)
@@ -70,19 +74,23 @@ class Workload:
                     descr Utf8,
                     PRIMARY KEY (level)
                 );
-                CREATE TABLE `{self.prefix}/join_column_table` (
+            """)
+        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/join_row_table`;")
+        self.pool.execute_with_retries(f"""
+                CREATE TABLE `{self.lookup_table}` (
                     level Utf8 NOT NULL,
                     descr Utf8,
                     PRIMARY KEY (level)
                 ) WITH (
-                    STORE = COLUMN
+                    STORE = {self.lookup_store}
                 );
             """)
+        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.lookup_table}`;")
         self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/join_row_table` (level, descr) VALUES ('error', 'row-descr');
             """)
         self.pool.execute_with_retries(f"""
-                UPSERT INTO `{self.prefix}/join_column_table` (level, descr) VALUES ('error', 'col-descr');
+                UPSERT INTO `{self.lookup_table}` (level, descr) VALUES ('error', 'col-descr');
             """)
 
     def create_output_tables(self):
@@ -95,6 +103,8 @@ class Workload:
                         PRIMARY KEY (ts)
                     );
                 """)
+
+            self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/output_table_{suffix}`;")
 
     def create_streaming_query(self, external):
         logger.info("Workload::create_streaming_query")
@@ -119,7 +129,7 @@ class Workload:
                     SELECT f.time AS time, f.level AS level, jr.descr AS row_descr, jc.descr AS col_descr
                     FROM $filtered AS f
                     LEFT JOIN `{self.prefix}/join_row_table` AS jr ON f.level = jr.level
-                    LEFT JOIN `{self.prefix}/join_column_table` AS jc ON f.level = jc.level
+                    LEFT JOIN `{self.lookup_table}` AS jc ON f.level = jc.level
                 );
 
                 $number_errors = (
@@ -140,6 +150,9 @@ class Workload:
                 SELECT Unwrap(CAST(ts || "{'ext' if external else 'loc'}" AS Utf8)) AS ts, error_count FROM $number_errors;
                 END DO;
             """)
+
+        suffix = 'ext' if external else 'loc'
+        self.drop_statements.append(f"DROP STREAMING QUERY IF EXISTS `{self.prefix}/query_name_{suffix}`;")
 
     def check_status(self):
         result_sets = self.pool.execute_with_retries(
@@ -231,11 +244,24 @@ class Workload:
         self.write_to_input_topic()
         self.read_from_output_topic()
         self.check_output_tables()
-        self.drop_topics()
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.pool.stop()
-        self.driver.stop()
+        try:
+            first_error = None
+            for statement in reversed(self.drop_statements):
+                try:
+                    self.pool.execute_with_retries(statement)
+                except Exception as error:
+                    logger.exception("Cleanup failed for %s", statement)
+                    if first_error is None:
+                        first_error = error
+            if exc_type is None and first_error is not None:
+                raise first_error
+        finally:
+            try:
+                self.pool.stop()
+            finally:
+                self.driver.stop()

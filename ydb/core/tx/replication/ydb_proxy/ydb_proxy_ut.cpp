@@ -745,6 +745,43 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         }
     }
 
+    Y_UNIT_TEST(ExportAndOperations) {
+        TEnv env;
+        {
+            NYdb::NExport::TExportToS3Settings settings;
+            settings.Endpoint("localhost:1").Bucket("bucket").AccessKey("key").SecretKey("secret")
+                .AppendItem({.Src = "/Root/missing", .Dst = "prefix"});
+            auto ev = env.Send<TEvYdbProxy::TEvExportToS3Response>(
+                new TEvYdbProxy::TEvExportToS3Request(std::move(settings)));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::SCHEME_ERROR,
+                ev->Get()->Result.Status().GetIssues().ToOneLineString());
+        }
+
+        const NYdb::TOperation::TOperationId missing("ydb://export/6?id=281474976715999&kind=s3");
+        {
+            auto ev = env.Send<TEvYdbProxy::TEvGetExportOperationResponse>(
+                new TEvYdbProxy::TEvGetExportOperationRequest(missing));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::NOT_FOUND,
+                ev->Get()->Result.Status().GetIssues().ToOneLineString());
+        }
+        {
+            auto ev = env.Send<TEvYdbProxy::TEvCancelOperationResponse>(
+                new TEvYdbProxy::TEvCancelOperationRequest(missing));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.GetStatus(), NYdb::EStatus::NOT_FOUND,
+                ev->Get()->Result.GetIssues().ToOneLineString());
+        }
+        {
+            auto ev = env.Send<TEvYdbProxy::TEvForgetOperationResponse>(
+                new TEvYdbProxy::TEvForgetOperationRequest(missing));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.GetStatus(), NYdb::EStatus::NOT_FOUND,
+                ev->Get()->Result.GetIssues().ToOneLineString());
+        }
+    }
+
     template <typename Env>
     TActorId CreateTopicReader(Env& env, const TString& topicPath, const auto& proxy) {
         auto settings = TEvYdbProxy::TTopicReaderSettings()

@@ -151,7 +151,7 @@ void CheckDefaultIsPerRow(const TString& function, bool withTimezone) {
         const TString sql = AssembleDefaultQuery(expression);
         TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "kikimr", sql,
                                                 NSQLTranslation::EBindingsMode::ENABLED, {});
-        auto lambda = CompileDefaultExpr(sql, 1, name, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
+        auto lambda = CompileDefaultExpr(expression, 1, name, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
         UNIT_ASSERT_C(lambda, function << ": " << ctx.IssueManager.GetIssues().ToString());
         table.Metadata->Columns[name].SetDefaultFromExpression();
         table.DefaultExpressionLambdas.emplace(name, std::move(lambda));

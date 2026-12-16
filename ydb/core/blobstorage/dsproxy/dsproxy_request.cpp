@@ -868,12 +868,14 @@ namespace NKikimr {
         const TActorId& nodeWardenId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
         if (vdiskId.GroupGeneration < Info->GroupGeneration) { // vdisk is older than our group
             RacingDomains |= {&Info->GetTopology(), vdiskId};
-            // A single stale domain can already exceed the failure model in mirror-3-dc SOLO.
-            // In that case keep RACE on the restart path instead of reporting a disk error.
-            if (RacingDomains.GetNumSetItems() <= 1 &&
-                    (Info->IsInNormalState() || Info->CheckFailureModelForGroup({&Info->GetTopology(), vdiskId}))) {
-                setRaceToError = true;
-                return false;
+            if (RacingDomains.GetNumSetItems() <= 1) {
+                // In mirror-3-dc SOLO even one stale domain may require a restart.
+                const bool canTreatAsDiskError = Info->IsInNormalState()
+                    || Info->CheckFailureModelForGroup({&Info->GetTopology(), vdiskId});
+                if (canTreatAsDiskError) {
+                    setRaceToError = true;
+                    return false;
+                }
             }
         } else if (Info->GroupGeneration < vdiskId.GroupGeneration) { // our config is older that vdisk's one
             if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {

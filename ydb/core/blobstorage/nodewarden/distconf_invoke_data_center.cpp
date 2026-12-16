@@ -189,15 +189,10 @@ namespace NKikimr::NStorage {
             }
             Self->ConfigRecoveryRequired = false;
             if (!change.Changed) {
-                return StartDataCenterReconciliation(recovered);
+                return StartCommitConfirmation(&recovered);
             }
             if (!emergency) {
                 CheckDataCenterCapabilities(*collected, command, change.Next, change.ActiveDataCenters);
-            }
-            if (transition == EDataCenterTransition::Rejoin) {
-                ProposedStorageConfig = std::move(change.Next);
-                DataCenterPreflight = true;
-                return StartDataCenterReconciliation(recovered);
             }
             StartPropositionImpl(&change.Next, /*mindPrev=*/!emergency, nullptr, false);
         });

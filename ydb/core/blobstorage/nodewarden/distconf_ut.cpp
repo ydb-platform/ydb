@@ -6232,7 +6232,7 @@ selector_config: []
         UNIT_ASSERT(skip && skip->Contains("Only one data center"));
     }
 
-    Y_UNIT_TEST(DataCenterChangePreservesExplicitInclusionAndReconcilesOnRetry) {
+    Y_UNIT_TEST(DataCenterChangePreservesExplicitInclusionOnRetry) {
         using TRole = NKikimrBlobStorage::TDataCenterState;
         NKikimrBlobStorage::TDataCenterStates initial;
         auto *dc = initial.AddDataCenter();
@@ -6242,22 +6242,10 @@ selector_config: []
         StartDataCenterFixture(fixture, initial);
         auto& runtime = fixture.Runtime;
         const auto root = fixture.Root();
-        const auto controller = runtime.AllocateEdgeActor(root.NodeId());
-        runtime.RegisterService(MakeTabletResolverID(), runtime.Register(new TIgnoreActor, root.NodeId()));
         RegisterStaticTestVDisks(runtime, fixture.Config);
-        std::vector<NKikimrBlobStorage::TDataCenterStates> snapshots;
-        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        runtime.FilterFunction = [](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             SetMetadataDiskGuid(nodeId, *ev);
-            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->Type == TEvBlobStorage::TEvControllerConfigRequest::EventType) {
-                const auto& command = ev->Get<TEvBlobStorage::TEvControllerConfigRequest>()->Record.GetRequest().GetCommand(0);
-                UNIT_ASSERT(command.HasDefineDataCenterStates());
-                snapshots.emplace_back().MutableDataCenter()->CopyFrom(command.GetDefineDataCenterStates().GetDataCenter());
-                auto reply = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
-                reply->Record.MutableResponse()->SetSuccess(true);
-                *reply->Record.MutableResponse()->MutableAppliedDataCenterStates() = snapshots.back();
-                runtime.Send(new IEventHandle(ev->Sender, controller, reply.release()), nodeId);
-                return false;
-            }
+            UNIT_ASSERT(ev->Type != TEvBlobStorage::TEvControllerConfigRequest::EventType);
             return true;
         };
         Y_DEFER { runtime.FilterFunction = nullptr; };
@@ -6267,8 +6255,12 @@ selector_config: []
             auto *cmd = request->Record.MutableChangeDataCenterState();
             cmd->SetName(name);
             cmd->SetFailed(failed);
-            InvokeKeeper(runtime, root, std::move(request));
-            return QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+            const auto response = InvokeKeeper(runtime, root, std::move(request));
+            const auto config = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+            UNIT_ASSERT(response->Get()->Record.HasCommittedDataCenterStates());
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetCommittedDataCenterStates().SerializeAsString(),
+                config.GetDataCenterStates().SerializeAsString());
+            return config;
         };
         UNIT_ASSERT_VALUES_EQUAL(change("dc-2", false).GetFingerprint(), fixture.Config.GetFingerprint());
         const auto two = change("dc-3", true);
@@ -6280,11 +6272,7 @@ selector_config: []
         UNIT_ASSERT(!NStorage::HasExcludedDataCenters(restored));
         UNIT_ASSERT(NStorage::HasExcludedDataCenters(restored.GetPrevConfig()));
         UNIT_ASSERT_VALUES_EQUAL(restored.GetGeneration(), two.GetGeneration() + 1);
-        UNIT_ASSERT_VALUES_EQUAL(snapshots.size(), 6);
-        for (size_t i = 1; i < 5; ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(snapshots[i].SerializeAsString(), two.GetDataCenterStates().SerializeAsString());
-        }
-        UNIT_ASSERT_VALUES_EQUAL(snapshots.back().SerializeAsString(), snapshots.front().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetDataCenterStates().SerializeAsString(), initial.SerializeAsString());
     }
 
     Y_UNIT_TEST(DataCenterRecoveryRejoinRequiresPreviousQuorum) {
@@ -6381,7 +6369,6 @@ selector_config: []
         publish(fixture.Config);
         runtime.Start();
         auto keeper = RegisterKeeper(runtime, fixture.Config, 1, fixture.State);
-        runtime.RegisterService(MakeTabletResolverID(), runtime.Register(new TIgnoreActor, 1));
         UNIT_ASSERT(SimUntil(runtime, [&] {
             const auto it = fixture.State.NodeWardenConfigs.find(1);
             return it != fixture.State.NodeWardenConfigs.end() && it->second && it->second->GetGeneration() == 1;
@@ -6408,7 +6395,6 @@ selector_config: []
         auto edge = runtime.AllocateEdgeActor(1);
         std::optional<TResult> result;
         ui32 reads = 0;
-        ui32 snapshots = 0;
         const bool afterPublication = scenario == EDataCenterRecoveryTest::AfterPublication;
         bool interruptWriteAck = scenario == EDataCenterRecoveryTest::AfterProposal || partial;
         bool resumed = false;
@@ -6440,25 +6426,8 @@ selector_config: []
                 }
             }
             reads += ev->GetTypeRewrite() == TRead::EventType;
-            if (CaptureInvokeResult(*ev, edge, result)) {
-                return false;
-            }
-            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->Type == TEvBlobStorage::TEvControllerConfigRequest::EventType) {
-                const auto& request = ev->Get<TEvBlobStorage::TEvControllerConfigRequest>()->Record.GetRequest();
-                const auto& policy = request.GetCommand(0).GetDefineDataCenterStates();
-                UNIT_ASSERT_VALUES_EQUAL(policy.DataCenterSize(), 2);
-                ++snapshots;
-                if (afterPublication && snapshots == 1) {
-                    return false;
-                }
-                auto reply = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
-                auto *response = reply->Record.MutableResponse();
-                response->SetSuccess(true);
-                response->MutableAppliedDataCenterStates()->MutableDataCenter()->CopyFrom(policy.GetDataCenter());
-                runtime.Send(new IEventHandle(ev->Sender, edge, reply.release()), nodeId);
-                return false;
-            }
-            return true;
+            UNIT_ASSERT(ev->Type != TEvBlobStorage::TEvControllerConfigRequest::EventType);
+            return !CaptureInvokeResult(*ev, edge, result);
         };
         Y_DEFER { runtime.FilterFunction = nullptr; };
         const auto failSecondDc = [&] {
@@ -6473,7 +6442,7 @@ selector_config: []
             failSecondDc();
             if (afterPublication) {
                 UNIT_ASSERT(SimUntil(runtime, [&] {
-                    return snapshots && fixture.Metadata(1).GetCommittedStorageConfig().GetGeneration() > published.GetGeneration();
+                    return fixture.Metadata(1).GetCommittedStorageConfig().GetGeneration() > published.GetGeneration();
                 }));
                 pendingFingerprint = fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint();
             } else {
@@ -6492,7 +6461,6 @@ selector_config: []
             const auto restartFingerprint = fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint();
             runtime.StartNode(1);
             keeper = RegisterKeeper(runtime, fixture.Config, 1, fixture.State);
-            runtime.RegisterService(MakeTabletResolverID(), runtime.Register(new TIgnoreActor, 1));
             edge = runtime.AllocateEdgeActor(1);
             UNIT_ASSERT(SimUntil(runtime, [&] {
                 const auto it = fixture.State.NodeWardenConfigs.find(1);
@@ -6504,7 +6472,7 @@ selector_config: []
         UNIT_ASSERT(reads);
         if (scenario == EDataCenterRecoveryTest::AfterProposal && result->GetStatus() == TResult::RACE) {
             UNIT_ASSERT_STRING_CONTAINS(result->GetErrorReason(), "Configuration changed during data center recovery");
-            UNIT_ASSERT_VALUES_EQUAL(snapshots, 0);
+            UNIT_ASSERT(!result->HasCommittedDataCenterStates());
             failSecondDc();
             UNIT_ASSERT(SimUntil(runtime, [&] { return result.has_value(); }));
         }
@@ -6517,7 +6485,7 @@ selector_config: []
                 UNIT_ASSERT_STRING_CONTAINS(result->GetErrorReason(), "outstanding proposal does not match");
             }
             UNIT_ASSERT_VALUES_EQUAL(committed.GetFingerprint(), published.GetFingerprint());
-            UNIT_ASSERT_VALUES_EQUAL(snapshots, 0);
+            UNIT_ASSERT(!result->HasCommittedDataCenterStates());
             return;
         }
         UNIT_ASSERT_C(result->GetStatus() == TResult::OK, result->DebugString());
@@ -6530,13 +6498,14 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(committed.GetDataCenterStates().DataCenterSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(committed.GetPrevConfig().GetDataCenterStates().SerializeAsString(),
             published.GetDataCenterStates().SerializeAsString());
-        UNIT_ASSERT_VALUES_EQUAL(snapshots, afterPublication ? 2 : 1);
+        const auto snapshot = committed.GetDataCenterStates().SerializeAsString();
+        UNIT_ASSERT_VALUES_EQUAL(result->GetCommittedDataCenterStates().SerializeAsString(), snapshot);
         const auto fingerprint = committed.GetFingerprint();
         failSecondDc();
         UNIT_ASSERT(SimUntil(runtime, [&] { return result.has_value(); }));
         UNIT_ASSERT_C(result->GetStatus() == TResult::OK, result->DebugString());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint(), fingerprint);
-        UNIT_ASSERT_VALUES_EQUAL(snapshots, afterPublication ? 3 : 2);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetCommittedDataCenterStates().SerializeAsString(), snapshot);
     }
 
     Y_UNIT_TEST(DataCenterFailoverRecoversStaleKeeperAndRetries) {
@@ -6661,116 +6630,84 @@ selector_config: []
         UNIT_ASSERT(!SimUntil(runtime, [&] { return currentGeneration() != promoted.GetGeneration(); }, TDuration::Seconds(15)));
     }
 
-    Y_UNIT_TEST(StaticDataCenterOperationWaitsForBscSnapshotAck) {
+    Y_UNIT_TEST(StaticDataCenterOperationConfirmsQuorumWithoutBsc) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         TCommitConfirmationFixture fixture;
         StartDataCenterFixture(fixture);
         auto& runtime = fixture.Runtime;
         RegisterStaticTestVDisks(runtime, fixture.Config);
-        TActorId tablet = runtime.Register(new TIgnoreActor, 1);
-        runtime.RegisterService(MakeTabletResolverID(), runtime.Register(new TIgnoreActor, 1));
-        TActorId client = runtime.AllocateEdgeActor(1);
-        TActorId handler;
-        NKikimrBlobStorage::TDataCenterStates snapshot;
-        ui32 requests = 0;
+        const auto root = fixture.Root();
+        const auto client = runtime.AllocateEdgeActor(root.NodeId());
+        const auto retry = runtime.AllocateEdgeActor(root.NodeId());
+        std::optional<TResult> response;
+        std::optional<TResult> retryResponse;
         bool holdCommits = true;
+        bool holdConfirmation = false;
         std::vector<std::unique_ptr<IEventHandle>> heldWrites;
-        std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> response;
+        std::unique_ptr<IEventHandle> heldConfirmation;
         runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& event) {
             SetMetadataDiskGuid(node, *event);
-            if (holdCommits && node != 1 && event->GetTypeRewrite() == NStorage::TEvNodeWardenWriteMetadata::EventType
+            UNIT_ASSERT(event->Type != TEvBlobStorage::TEvControllerConfigRequest::EventType);
+            if (holdCommits && node != root.NodeId() && event->GetTypeRewrite() == NStorage::TEvNodeWardenWriteMetadata::EventType
                     && event->Get<NStorage::TEvNodeWardenWriteMetadata>()->Record.GetCommittedStorageConfig().GetGeneration()
                         == fixture.Config.GetGeneration() + 1) {
                 heldWrites.push_back(std::move(event));
                 return false;
             }
-            if (CaptureInvokeResult(*event, client, response)) {
+            if (holdConfirmation && event->Sender == root && event->GetTypeRewrite() == NStorage::TEvNodeConfigGather::EventType
+                    && event->Get<NStorage::TEvNodeConfigGather>()->Record.GetCollectConfigs().GetMetadataOnly()) {
+                heldConfirmation = std::move(event);
                 return false;
             }
-            if (event->GetTypeRewrite() == TEvTabletResolver::TEvForward::EventType
-                    && event->Get<TEvTabletResolver::TEvForward>()->TabletID == MakeBSControllerID()) {
-                runtime.Send(new IEventHandle(event->Sender, tablet,
-                    new TEvTabletResolver::TEvForwardResult(MakeBSControllerID(), tablet, tablet, 0)), node);
-                return false;
-            }
-            if (event->GetTypeRewrite() == TEvTabletPipe::TEvConnect::EventType && event->GetRecipientRewrite() == tablet) {
-                runtime.Send(new IEventHandle(event->Sender, tablet, new TEvTabletPipe::TEvConnectResult(
-                    NKikimrProto::OK, MakeBSControllerID(), event->Sender, tablet, true, 1, TString()), 0, event->Cookie), node);
-                return false;
-            }
-            if (event->GetTypeRewrite() == TEvTabletPipe::EvSend
-                    && event->Type == TEvBlobStorage::TEvControllerConfigRequest::EventType) {
-                const auto& command = event->Get<TEvBlobStorage::TEvControllerConfigRequest>()->Record.GetRequest().GetCommand(0);
-                UNIT_ASSERT(command.HasDefineDataCenterStates());
-                handler = event->Sender;
-                snapshot.MutableDataCenter()->CopyFrom(command.GetDefineDataCenterStates().GetDataCenter());
-                ++requests;
-                return false;
-            }
-            return true;
+            return !CaptureInvokeResult(*event, client, response) && !CaptureInvokeResult(*event, retry, retryResponse);
         };
-        auto acknowledge = [&](bool success) {
-            auto result = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
-            result->Record.MutableResponse()->SetSuccess(success);
-            *result->Record.MutableResponse()->MutableAppliedDataCenterStates() = snapshot;
-            runtime.Send(new IEventHandle(handler, tablet, result.release()), 1);
-        };
-        auto change = [&](bool failed) {
+        Y_DEFER { runtime.FilterFunction = nullptr; };
+        auto change = [&](TActorId sender, bool failed) {
             auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             auto *dc = request->Record.MutableChangeDataCenterState();
             dc->SetName("dc-3");
             dc->SetFailed(failed);
-            const auto root = fixture.Root();
-            runtime.Send(new IEventHandle(root, client, request.release()), root.NodeId());
+            runtime.Send(new IEventHandle(root, sender, request.release()), root.NodeId());
         };
-        change(true);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return requests == 1 || response; }));
-        UNIT_ASSERT_C(!response, response->DebugString());
-        UNIT_ASSERT(SimUntil(runtime, [&] {
-            return fixture.Metadata(1).GetCommittedStorageConfig().GetDataCenterStates().SerializeAsString() == snapshot.SerializeAsString();
-        }));
-        acknowledge(false);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return requests == 2; }));
-        UNIT_ASSERT(!response);
-        acknowledge(true);
+        change(client, true);
         UNIT_ASSERT(SimUntil(runtime, [&] { return !heldWrites.empty(); }));
-        UNIT_ASSERT(!SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Seconds(2)));
+        change(retry, true);
+        UNIT_ASSERT(!SimUntil(runtime, [&] { return response || retryResponse; }, TDuration::Seconds(2)));
         holdCommits = false;
         ReplayDelayedEvents(runtime, heldWrites);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
-        UNIT_ASSERT_VALUES_EQUAL(ui32(response->GetStatus()), ui32(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK));
-        UNIT_ASSERT_VALUES_EQUAL(response->GetAppliedDataCenterStates().SerializeAsString(), snapshot.SerializeAsString());
-        response.reset();
-        const TString previousSnapshot = snapshot.SerializeAsString();
-        change(false);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return requests == 3; }));
-        UNIT_ASSERT_VALUES_EQUAL(snapshot.SerializeAsString(), previousSnapshot); // first acknowledge the prior snapshot
-        UNIT_ASSERT(!SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Minutes(5)));
-        acknowledge(true);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return requests == 4; }));
-        UNIT_ASSERT(snapshot.SerializeAsString() != previousSnapshot);
-        // Cross the ten-minute preflight deadline while the committed snapshot still has time for its own acknowledgement.
-        UNIT_ASSERT(!SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Minutes(6)));
-        acknowledge(true);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
-        UNIT_ASSERT_VALUES_EQUAL(ui32(response->GetStatus()), ui32(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK));
-        UNIT_ASSERT(response->HasAppliedDataCenterStates());
-        UNIT_ASSERT_VALUES_EQUAL(response->GetAppliedDataCenterStates().DataCenterSize(), 0);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return response && retryResponse; }));
+        UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->DebugString());
+        UNIT_ASSERT_C(retryResponse->GetStatus() == TResult::OK, retryResponse->DebugString());
+        const auto& excluded = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig();
+        UNIT_ASSERT_VALUES_EQUAL(excluded.GetGeneration(), fixture.Config.GetGeneration() + 1);
+        UNIT_ASSERT(NStorage::HasExcludedDataCenters(excluded));
+        const auto snapshot = excluded.GetDataCenterStates().SerializeAsString();
+        UNIT_ASSERT_VALUES_EQUAL(response->GetCommittedDataCenterStates().SerializeAsString(), snapshot);
+        UNIT_ASSERT_VALUES_EQUAL(retryResponse->GetCommittedDataCenterStates().SerializeAsString(), snapshot);
 
-        const TActorId root = fixture.Root();
+        response.reset();
+        change(client, false);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
+        UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->DebugString());
+        UNIT_ASSERT(response->HasCommittedDataCenterStates());
+        UNIT_ASSERT_VALUES_EQUAL(response->GetCommittedDataCenterStates().DataCenterSize(), 0);
+
         const auto& committed = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig();
         const auto newer = MakeNextConfig(committed, committed.GetGeneration() + 1);
         response.reset();
-        change(false);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return requests == 5; }));
-        UNIT_ASSERT_VALUES_EQUAL(snapshot.DataCenterSize(), 0);
+        holdConfirmation = true;
+        change(client, false);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return heldConfirmation || response; }));
+        UNIT_ASSERT(heldConfirmation);
         UNIT_ASSERT(runtime.WrapInActorContext(root, [&](IActor *actor) {
             static_cast<NStorage::TDistributedConfigKeeper*>(actor)->ApplyCommittedStorageConfig(newer);
         }));
-        CheckDurableConfigConverges(fixture, newer);
-        acknowledge(true);
+        holdConfirmation = false;
+        runtime.Send(heldConfirmation.release(), root.NodeId());
         UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
-        UNIT_ASSERT_C(response->GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::RACE, response->DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(requests, 5u);
+        UNIT_ASSERT_C(response->GetStatus() == TResult::RACE, response->DebugString());
+        UNIT_ASSERT(!response->HasCommittedDataCenterStates());
+        CheckDurableConfigConverges(fixture, newer);
         UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(runtime, root).GetQueryConfig().GetConfig().GetFingerprint(), newer.GetFingerprint());
     }
 

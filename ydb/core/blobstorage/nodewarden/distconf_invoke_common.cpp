@@ -932,26 +932,20 @@ namespace NKikimr::NStorage {
                 return ResumeAfterBridgeRecovery();
             }
             RetrySelfHealConfirmationOrFinish(TResult::RACE, "Configuration was recovered; retry the original operation");
-        } else if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query)) {
-            if (op->Command.HasChangeDataCenterState()) {
-                StartDataCenterReconciliation(msg.ProposedConfig);
-            } else if (msg.BallotCommitted) {
-                FinishConfigChange();
-            } else {
-                StartCommitConfirmation(&msg.ProposedConfig);
-            }
+        } else if (std::holds_alternative<TInvokeExternalOperation>(Query) && !msg.BallotCommitted) {
+            StartCommitConfirmation(&msg.ProposedConfig);
         } else {
-            FinishConfigChange();
+            FinishConfigChange(msg.ProposedConfig);
         }
     }
 
-    void TInvokeRequestHandlerActor::FinishConfigChange() {
+    void TInvokeRequestHandlerActor::FinishConfigChange(const NKikimrBlobStorage::TStorageConfig& committed) {
         Finish(TResult::OK, std::nullopt, [&](TResult *record) {
             if (ReassignGroupDiskResult) {
                 record->MutableReassignGroupDisk()->CopyFrom(*ReassignGroupDiskResult);
             }
-            if (AppliedDataCenterStates) {
-                *record->MutableAppliedDataCenterStates() = std::move(*AppliedDataCenterStates);
+            if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query); op && op->Command.HasChangeDataCenterState()) {
+                record->MutableCommittedDataCenterStates()->CopyFrom(committed.GetDataCenterStates());
             }
         });
     }

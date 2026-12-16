@@ -583,7 +583,7 @@ message TEvNodeConfigInvokeOnRootResult {
         TValidateTargetedProposition ValidateTargetedProposition = 14;
         TPileConnectivity PileConnectivity = 15;
         TBridgeRollbackStatus BridgeRollbackStatus = 16;
-        TDataCenterStates AppliedDataCenterStates = 17; // DC policy acknowledged by BSC
+        TDataCenterStates CommittedDataCenterStates = 17;
     }
 }
 

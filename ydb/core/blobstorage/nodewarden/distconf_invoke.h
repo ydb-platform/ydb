@@ -184,12 +184,6 @@ namespace NKikimr::NStorage {
         bool StartWithFullCommitRead = false;
         static constexpr ui64 ConfigValidationTimeoutCookie = 1;
         static constexpr ui64 VStatusTimeoutCookie = 2;
-        static constexpr ui64 DataCenterRetryCookie = 3;
-        static constexpr ui64 DataCenterTimeoutCookie = 4;
-        TMonotonic DataCenterReconciliationDeadline;
-        std::optional<TStorageConfigMeta> DataCenterConfigToConfirm;
-        std::optional<NKikimrBlobStorage::TDataCenterStates> AppliedDataCenterStates;
-        bool DataCenterPreflight = false;
         bool WaitingForConfigValidation = false;
 
         TActorId ControllerPipeId;
@@ -224,7 +218,7 @@ namespace NKikimr::NStorage {
         void ReplaceStorageConfigExecute();
         void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
         void RetrySelfHealConfirmationOrFinish(TResult::EStatus status, TStringBuf reason);
-        void FinishConfigChange();
+        void FinishConfigChange(const NKikimrBlobStorage::TStorageConfig& committed);
         void CollectCommittedConfig();
         void TryEnableDistconf();
         void HandleFailoverQueued() const;
@@ -281,9 +275,6 @@ namespace NKikimr::NStorage {
         // Configuration proposition
 
         void AdvanceGeneration();
-        void StartDataCenterReconciliation(TStorageConfigMeta config);
-        void SendDataCenterSnapshot();
-        void ScheduleDataCenterRetry();
         void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
         void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,
             const NKikimrBlobStorage::TStorageConfig& next, const THashSet<TString>& activeDataCenters) const;

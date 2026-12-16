@@ -18,16 +18,9 @@
 
 Команда `admin database dump` выгружает в клиентскую файловую систему данные и метаданные базы данных, в описанном в статье [{#T}](../file-structure.md) формате:
 
-<<<<<<< HEAD
-=======
-{% include [limitation](./limitation-dump-secrets.md) %}
-
->>>>>>> 470736931e9 (dump/restore limitations have been removed for column tables (#59405))
 ```bash
 {{ ydb-cli }} [connection options] admin database dump [options]
 ```
-
-{% include [limitation](./limitation-dump-column-tables.md) %}
 
 {% include [conn_options_ref.md](../../commands/_includes/conn_options_ref.md) %}
 
@@ -39,16 +32,9 @@
 
 Команда `tools dump` выгружает в клиентскую файловую систему данные и информацию об объектах схемы данных, в описанном в статье [{#T}](../file-structure.md) формате:
 
-<<<<<<< HEAD
-=======
-{% include [limitation](./limitation-dump-secrets.md) %}
-
->>>>>>> 470736931e9 (dump/restore limitations have been removed for column tables (#59405))
 ```bash
 {{ ydb-cli }} [connection options] tools dump [options]
 ```
-
-{% include [limitation](./limitation-dump-column-tables.md) %}
 
 {% include [conn_options_ref.md](../../commands/_includes/conn_options_ref.md) %}
 

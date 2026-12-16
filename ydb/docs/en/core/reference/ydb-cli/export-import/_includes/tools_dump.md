@@ -18,11 +18,6 @@ A [cluster configuration](../../../../devops/configuration-management/configurat
 
 The `admin database dump` command dumps the database' data and metadata to the client file system in the format described in [{#T}](../file-structure.md):
 
-<<<<<<< HEAD
-=======
-{% include [limitation](./limitation-dump-secrets.md) %}
-
->>>>>>> 470736931e9 (dump/restore limitations have been removed for column tables (#59405))
 ```bash
 {{ ydb-cli }} [connection options] admin database dump [options]
 ```
@@ -37,11 +32,6 @@ A [database configuration](../../../../devops/configuration-management/configura
 
 The `tools dump` command dumps the schema objects to the client file system in the format described in [{#T}](../file-structure.md):
 
-<<<<<<< HEAD
-=======
-{% include [limitation](./limitation-dump-secrets.md) %}
-
->>>>>>> 470736931e9 (dump/restore limitations have been removed for column tables (#59405))
 ```bash
 {{ ydb-cli }} [connection options] tools dump [options]
 ```

@@ -36,6 +36,7 @@
 #include <util/generic/set.h>
 #include <util/stream/fwd.h>
 
+#include <memory>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
@@ -319,7 +320,14 @@ private:
     void RunTxAlterReplication(TEvController::TEvAlterReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDropReplication(TEvController::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDropReplication(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
-    void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx);
+    struct TDescribeStatsCarry {
+        TInstant Deadline;
+        // The caller's own stats from earlier rounds of this source revision, newest first.
+        ui64 Revision = 0;
+        TVector<std::shared_ptr<const TEvPrivate::TEvDescribeTargetsResult::TResult>> Stats;
+    };
+    void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx,
+        std::optional<TDescribeStatsCarry> carry = std::nullopt);
     void RunTxDescribeReplication(TEvPrivate::TEvDescribeTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDiscoveryTargetsResult(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
@@ -408,8 +416,11 @@ private:
         return replication;
     }
 
+public:
     TReplication::TPtr Find(ui64 id) const;
     TReplication::TPtr Find(const TPathId& pathId) const;
+
+private:
     TReplication::TPtr GetSingle() const;
     void Remove(ui64 id);
 
@@ -421,6 +432,17 @@ private:
     TSysParams SysParams;
     THashMap<ui64, TReplication::TPtr> Replications;
     THashMap<TPathId, TReplication::TPtr> ReplicationsByPathId;
+    struct TTargetDescriberInfo {
+        ui64 Revision = 0;
+        THashSet<ui64> Targets;
+        // The describer's own sender's earlier stats.
+        TDescribeStatsCarry Carry;
+        // Stats requesters attached to the describer, besides its own sender, with their earlier stats.
+        TVector<std::pair<TActorId, TDescribeStatsCarry>> Waiters;
+        // Stats requests replayed when the describer finishes, with their callers' deadlines.
+        TVector<std::pair<TEvController::TEvDescribeReplication::TPtr, TDescribeStatsCarry>> Queued;
+    };
+    THashMap<TActorId, TTargetDescriberInfo> TargetDescriberInfos;
 
     TActorId DiscoveryCache;
     TNodesManager NodesManager;

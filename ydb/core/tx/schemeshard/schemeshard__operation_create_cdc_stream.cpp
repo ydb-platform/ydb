@@ -1023,6 +1023,11 @@ bool FillSavedTopicBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TC
             return false;
         }
 
+        // The table key may have gained columns since the static topic was created.
+        if (key.size() < keyTypes.size()) {
+            key.resize(keyTypes.size());
+        }
+
         if (!NValidation::IsValidTableKey(key, keyTypes)) {
             errStr = TStringBuilder() << "Invalid CDC topic partition boundary at position " << boundaries.size();
             return false;

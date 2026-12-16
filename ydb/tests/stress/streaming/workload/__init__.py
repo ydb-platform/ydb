@@ -5,11 +5,22 @@ import time
 import random
 import logging
 
+from .streamlookup import StreamLookupWorkload
+
 logger = logging.getLogger(__name__)
 
 
 class Workload:
-    def __init__(self, endpoint: str, database: str, duration: int, partitions_count: int, prefix: str):
+    def __init__(
+        self,
+        endpoint: str,
+        database: str,
+        duration: int,
+        partitions_count: int,
+        prefix: str,
+        monitoring_endpoints=(),
+        seed=0,
+    ):
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
@@ -22,6 +33,7 @@ class Workload:
         self.consumer_name = 'consumer_name'
         self.partitions_count = partitions_count
         self.receive_message_timeout_sec = 1
+        self.slj = StreamLookupWorkload(self, monitoring_endpoints, seed)
         logger.info("Workload::init")
 
     def create_topics(self):
@@ -160,8 +172,17 @@ class Workload:
         for i in range(self.partitions_count):
             writers.append(self.driver.topic_client.writer(self.input_topic, partition_id=i))
 
-        finished_at = time.time() + self.duration
-        while time.time() < finished_at:
+        finished_at = time.monotonic() + self.duration
+        mutate_at = time.monotonic() + self.duration / 2
+        mutated = False
+        last_probe = 0
+        while time.monotonic() < finished_at:
+            if time.monotonic() - last_probe >= 1:
+                self.slj.probe()
+                last_probe = time.monotonic()
+            if not mutated and time.monotonic() >= mutate_at:
+                self.slj.mutate()
+                mutated = True
             for writer in writers:
                 messages = []
                 for i in range(100):
@@ -228,7 +249,11 @@ class Workload:
         self.create_streaming_query(external=True)
         self.create_streaming_query(external=False)
         self.check_status()
+        self.slj.setup()
         self.write_to_input_topic()
+        self.slj.check_lookup_error()
+        self.slj.check_windows()
+        self.slj.check_sensors()
         self.read_from_output_topic()
         self.check_output_tables()
         self.drop_topics()
@@ -237,5 +262,6 @@ class Workload:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        self.slj.close()
         self.pool.stop()
         self.driver.stop()

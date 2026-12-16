@@ -1663,16 +1663,23 @@ void TBlobStorageController::RenderVSlotRow(IOutputStream& out, const TVSlotInfo
                 out << time;
             }
             TABLED() {
+                // GroupDetail contains both rows even when the VDisk list is paginated.
+                auto renderVDiskLink = [&](const TVDiskID& id, const auto& label) {
+                    out << "<a href='?TabletID=" << TabletID() << "&page=GroupDetail&GroupId=" << id.GroupID.GetRawId()
+                        << "#" << id << "'>" << label << "</a>";
+                };
                 if (vslot.Mood == TMood::Donor) {
-                    const auto *x = FindAcceptor(vslot);
-                    out << "<strong>donor for <a href='#" << x->GetVDiskId() << "'>" << x->VSlotId << "</a></strong>";
+                    const TVSlotInfo* acceptor = FindAcceptor(vslot);
+                    out << "<strong>donor for ";
+                    renderVDiskLink(acceptor->GetVDiskId(), acceptor->VSlotId);
+                    out << "</strong>";
                 } else {
                     bool first = true;
                     for (const TVSlotId& donorVSlotId : vslot.Donors) {
                         out << (std::exchange(first, false) ? "" : "<br/>");
-                        const TVSlotInfo *donor = FindVSlot(donorVSlotId);
-                        const TVDiskID vdiskId = donor->GetVDiskId();
-                        out << "<a href='#" << vdiskId.ToString() << "'>" << vdiskId << "</a> at " << donorVSlotId;
+                        TVDiskID donorId = FindVSlot(donorVSlotId)->GetVDiskId();
+                        renderVDiskLink(donorId, donorId);
+                        out << " at " << donorVSlotId;
                     }
                 }
             }

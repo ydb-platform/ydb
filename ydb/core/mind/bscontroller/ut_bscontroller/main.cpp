@@ -123,13 +123,17 @@ struct TEnvironmentSetup {
         return response->Get()->Record.GetResponse();
     }
 
-    TString RenderInternalTables(const TString& query) {
+    TString RenderMonPage(const TString& query) {
         TActorId edge = Runtime->AllocateEdgeActor();
         Runtime->SendToPipe(TabletId, edge, new NMon::TEvRemoteHttpInfo(
-            TStringBuilder() << "/app?TabletID=" << TabletId << "&page=InternalTables&" << query),
+            TStringBuilder() << "/app?TabletID=" << TabletId << "&" << query),
             NodeId, GetPipeConfigWithRetries());
         NMon::TEvRemoteHttpInfoRes::TPtr result = Runtime->GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(edge);
         return result->Get()->Html;
+    }
+
+    TString RenderInternalTables(const TString& query) {
+        return RenderMonPage("page=InternalTables&" + query);
     }
 
     void RegisterNode() {
@@ -702,6 +706,51 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         UNIT_ASSERT_STRING_CONTAINS(empty, "No storage pools");
         UNIT_ASSERT(!empty.Contains("first-box"));
         UNIT_ASSERT(!empty.Contains(">Next</a>"));
+    }
+
+    Y_UNIT_TEST(InternalTablesDonorLinksAcrossPages) {
+        TEnvironmentSetup env(2, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+        NKikimrBlobStorage::TConfigRequest request;
+        env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, env.GetNodes(), request);
+        env.DefineStoragePool(1, 1, "pool", 1, NKikimrBlobStorage::ROT, {}, request, "none");
+        NKikimrBlobStorage::TConfigResponse response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        EnableDonorMode(&env);
+
+        TBaseConfig before = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(before.GroupSize(), 1);
+        TVSlot source = FindVSlot(before, before.GetGroup(0).GetVSlotId(0));
+        request = MakePopulateRequest(source, FindSparePDisk(before, source.GetGroupId()));
+        request.SetIgnoreGroupFailModelChecks(true); // The test environment does not run VDisks.
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        TVSlot acceptor = FindActiveVSlot(FetchBaseConfig(&env), source);
+        UNIT_ASSERT_VALUES_EQUAL(acceptor.DonorsSize(), 1);
+
+        TVDiskID donorId = VDiskIDFromVDiskID(acceptor.GetDonors(0).GetVDiskId());
+        TVDiskID acceptorId(acceptor.GetGroupId(), acceptor.GetGroupGeneration(), acceptor.GetFailRealmIdx(),
+            acceptor.GetFailDomainIdx(), acceptor.GetVDiskIdx());
+        TString groupQuery = TStringBuilder() << "page=GroupDetail&GroupId=" << source.GetGroupId();
+        TString href = TStringBuilder() << "href='?TabletID=" << env.TabletId << "&" << groupQuery << "#";
+        TString donorPage = env.RenderInternalTables("table=vdisks&RowsCount=1");
+        TString acceptorPage = env.RenderInternalTables("table=vdisks&RowsCount=1&RowsOffset=1");
+        TString donorRow = "id=\"" + donorId.ToString() + "\"";
+        TString acceptorRow = "id=\"" + acceptorId.ToString() + "\"";
+        if (!donorPage.Contains(donorRow)) {
+            donorPage.swap(acceptorPage);
+        }
+        UNIT_ASSERT_STRING_CONTAINS(donorPage, donorRow);
+        UNIT_ASSERT(!donorPage.Contains(acceptorRow));
+        UNIT_ASSERT_STRING_CONTAINS(donorPage, href + acceptorId.ToString() + "'");
+        UNIT_ASSERT_STRING_CONTAINS(acceptorPage, acceptorRow);
+        UNIT_ASSERT(!acceptorPage.Contains(donorRow));
+        UNIT_ASSERT_STRING_CONTAINS(acceptorPage, href + donorId.ToString() + "'");
+        TString group = env.RenderMonPage(groupQuery);
+        UNIT_ASSERT_STRING_CONTAINS(group, donorRow);
+        UNIT_ASSERT_STRING_CONTAINS(group, acceptorRow);
     }
 
     Y_UNIT_TEST(InternalTablesLargePDiskList) {

@@ -23,7 +23,6 @@
 #include <util/string/printf.h>
 #include <util/string/strip.h>
 #include <util/string/builder.h>
-#include <util/string/printf.h>
 
 namespace NYql {
 
@@ -215,9 +214,9 @@ Y_UNIT_TEST(LMapEmptyInput) {
                     (return (Commit! world sink))
                 ))", empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1) (Int32 '2))", callable, handler);
                 const auto data = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
-                UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 2u);
+                UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 2U);
                 for (const auto& result : data.AsList()) {
-                    UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0u : 1u, query << NYT::NodeToYsonString(data));
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0U : 1U, query << NYT::NodeToYsonString(data));
                     if (!empty) {
                         UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "2");
                     }
@@ -253,7 +252,7 @@ Y_UNIT_TEST(LMapDoesNotDrainInputAfterHandlerFinishes) {
         (return (Commit! world sink))
     ))";
     const auto data = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
-    UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 1U);
     UNIT_ASSERT_VALUES_EQUAL(data[0].AsString(), "1");
 }
 
@@ -647,7 +646,7 @@ Y_UNIT_TEST(PartitionByKeyEmptyInput) {
                 ))", empty ? 2 : 0, input, handlerResult);
                 const auto result = Run(query, {.SExpr = true});
                 const auto rows = NYT::NodeFromYsonString(result)[0]["Write"][0]["Data"].AsList();
-                UNIT_ASSERT_VALUES_EQUAL_C(rows.size(), empty ? 0u : 1u, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(rows.size(), empty ? 0U : 1U, query);
                 if (!empty) {
                     UNIT_ASSERT_VALUES_EQUAL(rows.front().AsString(), "42");
                 }

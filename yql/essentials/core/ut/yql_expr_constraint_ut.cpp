@@ -4041,11 +4041,11 @@ Y_UNIT_TEST(StreamingEventTimeThroughIf) {
         TStringBuf Constraint;
     };
     for (const auto& [body, constraint] : std::vector<TTestCase>{
-             {"(If predicate item (EmptyFrom item))", "Streaming(time)"},
-             {"(If predicate (EmptyFrom item) item)", "Streaming(time)"},
-             {"(If predicate item (Nothing (TypeOf item)))", "Streaming(time)"},
-             {"(If predicate item item)", "Streaming(time)"},
-             {"(If predicate item (Just (AsStruct '('actor (Member row 'actor)) '('time (String 'other)) '('username name))))", "Streaming"},
+             {.Body = "(If predicate item (EmptyFrom item))", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate (EmptyFrom item) item)", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item (Nothing (TypeOf item)))", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item item)", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item (Just (AsStruct '('actor (Member row 'actor)) '('time (String 'other)) '('username name))))", .Constraint = "Streaming"},
          }) {
         const TString program = TStringBuilder() << R"((
             (let data (AsList (AsStruct

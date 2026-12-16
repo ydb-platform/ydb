@@ -370,7 +370,7 @@ void TCreateQueueSchemaActorV2::OnReadQueueParams(TSqsEvents::TEvExecuted::TPtr&
     } else {
         resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
         resp->Error = "Failed to read queue params.";
-        RLOG_SQS_ERROR("Failed to read queue",
+        RLOG_SQS_ERROR("Failed to read queue params",
             {"params", record});
     }
 
@@ -396,8 +396,8 @@ void TCreateQueueSchemaActorV2::OnCreateQueueQuota(TEvQuota::TEvClearance::TPtr&
         switch (ev->Get()->Result) {
         case TEvQuota::TEvClearance::EResult::GenericError:
         case TEvQuota::TEvClearance::EResult::UnknownResource: {
-            RLOG_SQS_ERROR("Failed to get quota for queue",
-                {"creation", ev->Get()->Result});
+            RLOG_SQS_ERROR("Failed to get quota for queue creation",
+                {"evResult", ev->Get()->Result});
             Send(Sender_, MakeErrorResponse(NErrors::INTERNAL_FAILURE));
             PassAway();
             break;

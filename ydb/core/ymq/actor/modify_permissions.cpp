@@ -132,10 +132,10 @@ private:
         if (success) {
             RLOG_SQS_WARN(user << " modified ACL for " << Resource_ << " with request " << copy);
         } else {
-            RLOG_SQS_ERROR("Failed to modify ACL for with request",
+            RLOG_SQS_ERROR("Failed to modify ACL",
                 {"user", user},
                 {"resource", Resource_},
-                {"copy", copy});
+                {"request", copy});
         }
     }
 

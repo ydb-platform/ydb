@@ -196,8 +196,8 @@ private:
         auto* result = Response_.MutableGetQueueAttributes();
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            RLOG_SQS_ERROR("Get runtime queue attributes",
-                {"failed", ev->Get()->ErrorDescription});
+            RLOG_SQS_ERROR("Get runtime queue attributes failed",
+                {"error", ev->Get()->ErrorDescription});
             if (ev->Get()->Status == Ydb::StatusIds::SCHEME_ERROR) {
                 // The topic (and therefore the queue) no longer exists: the queue is being
                 // deleted. Report it as a non-existent queue instead of an internal failure.
@@ -279,8 +279,8 @@ private:
             }
         }
 
-        RLOG_SQS_ERROR("Get queue attributes query failed, queue",
-            {"exists", queueExists},
+        RLOG_SQS_ERROR("Get queue attributes query failed, queue exists",
+            {"queue", queueExists},
             {"answer", record});
         MakeError(result, queueExists ? NErrors::INTERNAL_FAILURE : NErrors::NON_EXISTENT_QUEUE);
         SendReplyAndDie();

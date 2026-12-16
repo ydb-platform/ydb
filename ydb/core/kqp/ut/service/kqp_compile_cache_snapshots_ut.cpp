@@ -1556,6 +1556,51 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_EQUAL(lastInput, graph);
         UNIT_ASSERT_VALUES_EQUAL(f.UidByText(Query), uid);
     }
+
+    // Review ydb-platform/ydb#63057, P2. A PREPARE recompile whose uncacheable result discards the plan
+    // the session rejected must not answer with that erased UID: it compiles the text again and returns
+    // the new, live handle.
+    Y_UNIT_TEST(UncacheablePrepareRecompileReturnsLiveUid) {
+        TPreCboFixture f(true);
+        f.Send();
+        const auto plan = f.Receive(false);
+        f.SendRecompile(plan->Uid, "root@builtin", plan, /*prepare=*/true);
+        f.Hold();
+        f.ReleaseUncacheable();
+        const auto prepared = f.Receive(false);
+        UNIT_ASSERT_VALUES_UNEQUAL(prepared->Uid, plan->Uid);
+        f.SendByUid(prepared->Uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+        f.SendByUid(plan->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+    }
+
+    // Review ydb-platform/ydb#63057. A PREPARE republished under a new UID after its graph was evicted
+    // replays that UID, not the evicted one the compile actor serialized.
+    Y_UNIT_TEST(RepublishedPrepareReplaysItsUid) {
+        auto collected = std::make_shared<TVector<TString>>();
+        TPreCboFixture f(true, true, 1, std::make_shared<NTest::TTestQueryReplayBackendFactory>(collected));
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        auto original = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        const auto oldUid = original->Get()->CompileResult->Uid;
+
+        f.Output.reset();
+        f.SendRecompile(oldUid, "root@builtin", original->Get()->PublishedEntry, /*prepare=*/true);
+        f.Hold();
+        f.Send("root@builtin", nullptr, "SELECT 43 AS evict_graph;");
+        f.Receive(false);
+        f.Release();
+        const auto prepared = f.Receive(false);
+        UNIT_ASSERT_UNEQUAL(prepared->Uid, oldUid);
+
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        f.SendByUid(prepared->Uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+        NJson::TJsonValue replay;
+        UNIT_ASSERT(NJson::ReadJsonTree(collected->back(), &replay));
+        UNIT_ASSERT_VALUES_EQUAL(replay["query_id"].GetString(), prepared->Uid);
+    }
 }
 
 } // namespace NKikimr::NKqp

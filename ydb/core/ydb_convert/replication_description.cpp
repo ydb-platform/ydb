@@ -239,7 +239,7 @@ void ConvertSchemaSync(
     }
     for (const auto& skipped : from.GetNotReplicatedObjects()) {
         auto& item = *to.add_not_replicated_objects();
-        item.set_path(skipped.GetPath());
+        item.set_source_path(skipped.GetSrcPath());
         item.set_reason(skipped.GetReason());
     }
 }

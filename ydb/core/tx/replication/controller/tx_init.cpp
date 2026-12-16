@@ -122,7 +122,7 @@ class TController::TTxInit: public TTxBase {
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
             state.NotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
-            state.NotReplicated = ParseNotReplicated(rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicated>(TString()));
+            state.NotReplicatedObjects = ParseNotReplicatedObjects(rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicated>(TString()));
 
             if (!rowset.Next()) {
                 return false;
@@ -282,7 +282,7 @@ class TController::TTxInit: public TTxBase {
             for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
                 auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
                 if (target && target->GetKind() == TReplication::ETargetKind::Table) {
-                    target->SetNotReplicatedIndexes(NotReplicatedPaths(object.NotReplicatedIndexes));
+                    target->SetNotReplicatedIndexes(SrcPaths(object.NotReplicatedIndexes));
                 }
             }
         }

@@ -383,7 +383,7 @@ message TSchemaSyncState {
     }
 
     message TNotReplicatedObject {
-        optional string Path = 1;
+        optional string SrcPath = 1;
         optional string Reason = 2;
         optional bool Topic = 3; // the controller's local db only
     }
@@ -399,7 +399,7 @@ message TSchemaSyncState {
     repeated TObject Objects = 8;
     reserved 9;
     reserved "NotReplicated";
-    // Objects in scope that are not replicated, identified by path, with reasons: other kinds, nested databases, indexes of kinds not followed.
+    // Objects in scope that are not replicated, identified by source path, with reasons: other kinds, nested databases, indexes of kinds not followed.
     repeated TNotReplicatedObject NotReplicatedObjects = 10;
 }
 

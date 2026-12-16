@@ -297,14 +297,6 @@ const TResult::TSeenObject* FindSeen(const TResult& result, const TString& path)
     return it == result.Objects.end() ? nullptr : &*it;
 }
 
-TVector<TString> Paths(const TVector<TNotReplicatedObject>& entries) {
-    TVector<TString> paths;
-    for (const auto& entry : entries) {
-        paths.push_back(entry.Path);
-    }
-    return paths;
-}
-
 TVector<TString> Sorted(TVector<TString> paths) {
     Sort(paths);
     return paths;
@@ -385,7 +377,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(result->ListedDirs.contains("/Root/app/sub"));
         UNIT_ASSERT(result->ListedDirs.contains("/Root/app/sub/deeper"));
 
-        auto notReplicated = Paths(result->NotReplicated);
+        auto notReplicated = SrcPaths(result->NotReplicatedObjects);
         Sort(notReplicated);
         UNIT_ASSERT_VALUES_EQUAL(notReplicated, (TVector<TString>{"/Root/app/db2", "/Root/app/topic"}));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app/db2"), 0);
@@ -907,7 +899,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(result->NotReplicated.empty());
+        UNIT_ASSERT(result->NotReplicatedObjects.empty());
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 4);
 
         const auto& topic = FindTable(*result, "/Root/app/topic");
@@ -967,8 +959,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Objects.empty());
-        UNIT_ASSERT_VALUES_EQUAL(Sorted(Paths(result->NotReplicated)), (TVector<TString>{"/Root/app/pq", "/Root/app/topic"}));
-        UNIT_ASSERT(AllOf(result->NotReplicated, [](const auto& e) { return e.Topic && e.Reason == "Topics are not followed"; }));
+        UNIT_ASSERT_VALUES_EQUAL(Sorted(SrcPaths(result->NotReplicatedObjects)), (TVector<TString>{"/Root/app/pq", "/Root/app/topic"}));
+        UNIT_ASSERT(AllOf(result->NotReplicatedObjects, [](const auto& e) { return e.Topic && e.Reason == "Topics are not followed"; }));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
     }
 
@@ -994,7 +986,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/split").PartitionCount, 1);
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/ok").PartitionCount, 1);
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/auto").PartitionCount, 2);
-        UNIT_ASSERT_VALUES_EQUAL(Paths(result->NotReplicated), (TVector<TString>{"/Root/app/gap"}));
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/gap"}));
         UNIT_ASSERT(result->Absent.empty());
 
         auto global = f.TopicRequest();
@@ -1002,7 +994,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto refused = f.Run(std::move(global));
         UNIT_ASSERT_C(refused->Success, refused->Error);
         UNIT_ASSERT(refused->Objects.empty());
-        UNIT_ASSERT_VALUES_EQUAL(refused->NotReplicated.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(refused->NotReplicatedObjects.size(), 4);
     }
 
     // Connections a topic mirror cannot use; the round gets the reason from the replication.
@@ -1039,7 +1031,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             request.TopicMirrorError = "cannot mirror";
             auto result = f.Run(std::move(request));
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", true}}));
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", true}}));
             UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
@@ -1050,7 +1042,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         f.State->Topics["/Root/app/topic"] = TopicProto(1);
         auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(result->NotReplicated.empty());
+        UNIT_ASSERT(result->NotReplicatedObjects.empty());
         UNIT_ASSERT(FindSeen(*result, "/Root/app/topic"));
     }
 
@@ -1067,7 +1059,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(FindSeen(*result, "/Root/app/known"));
         UNIT_ASSERT(!FindSeen(*result, "/Root/app/fresh"));
-        UNIT_ASSERT_VALUES_EQUAL(Paths(result->NotReplicated), (TVector<TString>{"/Root/app/fresh"}));
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/fresh"}));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/fresh"), 0);
     }
 
@@ -1083,7 +1075,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(!FindSeen(*result, "/Root/app/topic"));
-        UNIT_ASSERT_VALUES_EQUAL(Paths(result->NotReplicated), (TVector<TString>{"/Root/app/topic"}));
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/topic"}));
         UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
     }
@@ -1192,7 +1184,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(topic.SrcPath, "/Root/app/topic");
         UNIT_ASSERT(topic.Targets.empty());
         UNIT_ASSERT_STRING_CONTAINS(topic.Issue, "split replay is disabled");
-        UNIT_ASSERT(!IsIn(Paths(result->NotReplicated), "/Root/app/topic"));
+        UNIT_ASSERT(!IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
         UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }));
     }
 
@@ -1213,7 +1205,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Objects.empty());
-        UNIT_ASSERT(IsIn(Paths(result->NotReplicated), "/Root/app/topic"));
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
         UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
     }
@@ -1287,7 +1279,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/known").Issue, "Cannot describe topic");
-        UNIT_ASSERT(IsIn(Paths(result->NotReplicated), "/Root/app/fresh"));
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/fresh"));
         UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
     }
 
@@ -1315,7 +1307,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Objects.empty());
-        UNIT_ASSERT(IsIn(Paths(result->NotReplicated), "/Root/app/topic"));
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
         UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
     }
@@ -1331,7 +1323,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 2);
     }
 

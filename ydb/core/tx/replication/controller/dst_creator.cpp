@@ -1219,7 +1219,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, DstPathId, CreatePlaceholder);
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
-        SortBy(result->NotReplicatedIndexes, [](const auto& index) { return index.Path; });
+        SortBy(result->NotReplicatedIndexes, [](const auto& index) { return index.SrcPath; });
         Send(Parent, result.Release());
         PassAway();
     }

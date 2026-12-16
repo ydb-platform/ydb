@@ -226,7 +226,7 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
             });
         }
         for (const auto& skipped : from.not_replicated_objects()) {
-            schemaSync.NotReplicatedObjects.push_back({skipped.path(), skipped.reason()});
+            schemaSync.NotReplicatedObjects.push_back({skipped.source_path(), skipped.reason()});
         }
     }
 

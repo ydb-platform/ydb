@@ -29,7 +29,22 @@ public:
         ++ImportCalls;
         CheckS3Params(request);
         CheckItems(request);
-        return FillImportResponse(response);
+        return FillImportResponse<Ydb::Import::ImportFromS3Result>(response, "s3");
+    }
+
+    grpc::Status ImportFromFs(
+        grpc::ServerContext* context,
+        const Ydb::Import::ImportFromFsRequest* request,
+        Ydb::Import::ImportFromFsResponse* response) override
+    {
+        Y_UNUSED(context);
+        ++ImportCalls;
+        const bool skipChecksumValidation = request->settings().skip_checksum_validation();
+        CHECK_EXP(
+            skipChecksumValidation == SkipChecksumValidation,
+            "Incorrect skip checksum validation: " << skipChecksumValidation
+                << " instead of " << SkipChecksumValidation);
+        return FillImportResponse<Ydb::Import::ImportFromFsResult>(response, "fs");
     }
 
     grpc::Status ListObjectsInS3Export(grpc::ServerContext* context, const Ydb::Import::ListObjectsInS3ExportRequest* request, Ydb::Import::ListObjectsInS3ExportResponse* response) override {
@@ -40,12 +55,14 @@ public:
         return FillListResponse(response);
     }
 
-    grpc::Status FillImportResponse(Ydb::Import::ImportFromS3Response* response) {
-        Ydb::Import::ImportFromS3Result res;
+    template <typename TResult, typename TResponse>
+    grpc::Status FillImportResponse(TResponse* response, TStringBuf kind) {
+        TResult res;
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
         operation->set_status(Ydb::StatusIds::SUCCESS);
-        operation->set_id("ydb://import/6?id=1&kind=s3");
+        const TString id = TStringBuilder() << "ydb://import/8?id=1&kind=" << kind;
+        operation->set_id(id);
         operation->mutable_result()->PackFrom(res);
         return grpc::Status();
     }
@@ -138,7 +155,9 @@ public:
     }
 
     void CheckExpectations() override {
-        CHECK_EXP(ImportCalls == ExpectedImportCalls, "Incorrect ImportFromS3 calls count: " << ImportCalls << " instead of " << ExpectedImportCalls);
+        CHECK_EXP(
+            ImportCalls == ExpectedImportCalls,
+            "Incorrect import calls count: " << ImportCalls << " instead of " << ExpectedImportCalls);
         CHECK_EXP(ListCalls == ExpectedListCalls, "Incorrect ListObjectsInS3Export calls count: " << ListCalls << " instead of " << ExpectedListCalls);
         TChecker::CheckExpectations();
     }
@@ -382,6 +401,25 @@ Y_UNIT_TEST_SUITE(ImportTest) {
                 "--exclude", "^tmp/",
             }
         );
+    }
+
+    Y_UNIT_TEST_F(PassNfsSkipChecksumValidation, TImportFixture) {
+        Service<TImportImpl>().ExpectSkipChecksumValidation(true);
+
+        RunCli(
+            {
+                "-e",
+                GetEndpoint(),
+                "-d",
+                GetDatabase(),
+                "import",
+                "nfs",
+                "--fs-path",
+                "/mnt/backup",
+                "--item",
+                "source=table,destination=/test_database/restored",
+                "--skip-checksum-validation",
+            });
     }
 
     Y_UNIT_TEST_F(PassIncludeItems, TImportFixture) {

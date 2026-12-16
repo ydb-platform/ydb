@@ -18,6 +18,7 @@
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
@@ -5460,6 +5461,35 @@ partitioning_settings {
             UNIT_ASSERT_STRING_CONTAINS(line, "start_time=");
             UNIT_ASSERT_STRING_CONTAINS(line, "end_time=");
         }
+    }
+
+    Y_UNIT_TEST(ExportDefaultBloomFilterProbability) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        Run(Runtime(), Env(), TVector<TString>{R"(
+            Name: "Table"
+            Columns { Name: "k1" Type: "Uint32" }
+            Columns { Name: "k2" Type: "Uint32" }
+            KeyColumnNames: ["k1", "k2"]
+            PartitionConfig {
+                ByKeyFilterPrefixes { PrefixLength: 1 }
+            }
+        )"}, Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "" }
+            }
+        )", S3Port()));
+
+        const auto* scheme = S3Mock().GetData().FindPtr("/scheme.pb");
+        UNIT_ASSERT(scheme);
+        Ydb::Table::CreateTableRequest exported;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(*scheme, &exported));
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
+        const auto& bloom = exported.indexes(0).local_bloom_filter_index();
+        UNIT_ASSERT(bloom.has_false_positive_probability());
+        UNIT_ASSERT_VALUES_EQUAL(bloom.false_positive_probability(), NKikimr::NTable::DefaultBloomFilterFpp);
     }
 
     Y_UNIT_TEST(ExportPartitioningSettings) {

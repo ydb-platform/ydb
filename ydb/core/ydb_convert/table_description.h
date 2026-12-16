@@ -165,20 +165,14 @@ void FillTableBoundary(Ydb::Table::DescribeTableResult& out,
 void FillTableBoundary(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in, const NKikimrMiniKQL::TType& splitKeyType);
 
-enum class EBloomIndexDescription {
-    Default,
-    PhysicalOnly,
-    PhysicalReplication,
-};
-
 // out
 // DescribeTableIndex may omit impl tables while an index is being rebuilt.
 bool HasCompleteIndexImplTableDescriptions(const NKikimrSchemeOp::TIndexDescription& index, TString* error = nullptr);
 
 void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
-    const NKikimrSchemeOp::TTableDescription& in, EBloomIndexDescription bloomMode = EBloomIndexDescription::Default);
+    const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
-    const NKikimrSchemeOp::TTableDescription& in, EBloomIndexDescription bloomMode = EBloomIndexDescription::Default);
+    const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
 // in
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,

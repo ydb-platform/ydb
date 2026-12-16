@@ -709,7 +709,7 @@ class TestAsyncReplicationLocalIndex(TestAsyncReplicationBase):
 
 
 class TestLocalBloomFilterPrefix(TestAsyncReplicationBase):
-    false_positive_probability = 0.05
+    source_fpp = 0.05
 
     @classmethod
     def build_cluster(cls):
@@ -730,15 +730,15 @@ class TestLocalBloomFilterPrefix(TestAsyncReplicationBase):
         self.table_path = f"{self.get_database()}/{self.table_name}"
         self.source = Query.create(self.get_database(), self.get_endpoint(self.clusters[0]))
         self.destination = Query.create(self.get_database(), self.get_endpoint(self.clusters[1]))
-        self.create_table(self.source)
+        self.create_table(self.source, self.source_fpp)
 
-    def create_table(self, db):
+    def create_table(self, db, fpp):
         db.query(f"""
             CREATE TABLE `{self.table_path}` (
                 k1 Uint64, k2 Uint64, k3 Uint64,
                 PRIMARY KEY (k1, k2, k3),
                 INDEX bloom_idx LOCAL USING bloom_filter ON (k1, k2)
-                    WITH (false_positive_probability = {self.false_positive_probability})
+                    WITH (false_positive_probability = {fpp})
             ) WITH (KEY_BLOOM_FILTER = DISABLED)
         """)
         db.query(f"INSERT INTO `{self.table_path}` (k1, k2, k3) VALUES (1, 2, 1)")
@@ -748,12 +748,12 @@ class TestLocalBloomFilterPrefix(TestAsyncReplicationBase):
             db.pool.stop()
             db.driver.stop()
 
-    def assert_destination_bloom_filter(self):
+    def assert_destination_bloom_filter(self, expected_fpp):
         description = self.describe(self.clusters[1], self.table_path)
         assert [
             (index["name"], index["index_columns"], index["local_bloom_filter_index"].get("false_positive_probability"))
             for index in description.get("indexes", []) if "local_bloom_filter_index" in index
-        ] == [("idx_bloom_2", ["k1", "k2"], self.false_positive_probability)], description
+        ] == [("idx_bloom_2", ["k1", "k2"], expected_fpp)], description
         assert description.get("key_bloom_filter") == "DISABLED", description
 
     def destination_keys(self):
@@ -761,13 +761,15 @@ class TestLocalBloomFilterPrefix(TestAsyncReplicationBase):
 
     def test_backup_restore_with_disabled_key_bloom_filter(self):
         self.backup_restore_table(self.table_name, self.table_path)
-        self.assert_destination_bloom_filter()
+        self.assert_destination_bloom_filter(self.source_fpp)
         assert self.destination_keys() == [1]
 
     @pytest.mark.parametrize("bootstrap", ["initial_scan", "backup_restore", "switchover"])
     def test_async_replication(self, bootstrap):
+        expected_fpp = self.source_fpp
         if bootstrap == "switchover":
-            self.create_table(self.destination)
+            expected_fpp = 0.01
+            self.create_table(self.destination, expected_fpp)
         setting = {
             "initial_scan": "INITIAL_SCAN = TRUE",
             "backup_restore": "INITIAL_SCAN = FALSE",
@@ -800,9 +802,9 @@ class TestLocalBloomFilterPrefix(TestAsyncReplicationBase):
             assert wait_for(lambda: destination_dml.table_exists(self.table_name), timeout_seconds=100), \
                 "Destination table was not created"
 
-        self.assert_destination_bloom_filter()
         self.source.query(f"INSERT INTO `{self.table_path}` (k1, k2, k3) VALUES (1, 2, 2)")
         assert wait_for(lambda: self.destination_keys() == [1, 2], timeout_seconds=100), "Data was not replicated"
+        self.assert_destination_bloom_filter(expected_fpp)
 
 
 class TestPgAsyncReplication(TestPgBase, TestAsyncReplicationBase):

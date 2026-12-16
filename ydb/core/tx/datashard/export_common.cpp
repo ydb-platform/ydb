@@ -53,9 +53,8 @@ static TMaybe<Ydb::Table::CreateTableRequest> GenRowTableScheme(
 
     try {
         FillTableBoundary(scheme, tableDesc, mkqlKeyType);
-        const auto bloomMode = HasAppData() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()
-            ? EBloomIndexDescription::PhysicalOnly : EBloomIndexDescription::Default;
-        FillIndexDescription(scheme, tableDesc, bloomMode);
+        const bool physicalBloomOnly = HasAppData() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+        FillIndexDescription(scheme, tableDesc, physicalBloomOnly);
     } catch (const yexception&) {
         return Nothing();
     }

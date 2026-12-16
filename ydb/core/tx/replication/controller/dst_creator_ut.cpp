@@ -927,7 +927,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
         TEnv env(flags);
-        // DescribeTable omits the default FPP, leaving local_bloom_filter_index empty.
         const double fpp = UseDefaultFpp ? NTable::DefaultBloomFilterFpp : 0.05;
         CreateTableWithBloomPrefix(env, "Source", fpp);
 
@@ -977,7 +976,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId));
     }
 
-    Y_UNIT_TEST_TWIN(ReplicationDescribeOnlyReturnsPhysicalBloom, Named) {
+    Y_UNIT_TEST_TWIN(DumpAndReplicationDescribeOnlyReturnPhysicalBloom, Named) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
         TEnv env(flags);
@@ -995,10 +994,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             CreateTableWithBloomPrefix(env, "Source", NTable::DefaultBloomFilterFpp);
         }
 
-        for (bool replication : {false, true}) {
+        for (const char* requestType : {"", "dump", "replication"}) {
+            const bool snapshot = requestType[0] != 0;
             NYdb::NTable::TDescribeTableSettings settings;
-            if (replication) {
-                settings.RequestType("replication");
+            if (snapshot) {
+                settings.RequestType(requestType);
             }
             const auto response = env.Send<TEvYdbProxy::TEvDescribeTableResponse>(env.GetYdbProxy(),
                 new TEvYdbProxy::TEvDescribeTableRequest("/Root/Source", std::move(settings)));
@@ -1006,15 +1006,15 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             const auto description = result.GetTableDescription();
             const auto& proto = NYdb::TProtoAccessor::GetProto(description);
-            if (Named && replication) {
+            if (Named && snapshot) {
                 UNIT_ASSERT_VALUES_EQUAL(proto.indexes_size(), 0);
                 continue;
             }
             UNIT_ASSERT_VALUES_EQUAL(proto.indexes_size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(proto.indexes(0).name(), Named ? "by_key" : "idx_bloom_2");
             const auto& bloom = proto.indexes(0).local_bloom_filter_index();
-            UNIT_ASSERT_VALUES_EQUAL(bloom.has_false_positive_probability(), replication);
-            if (replication) {
+            UNIT_ASSERT_VALUES_EQUAL(bloom.has_false_positive_probability(), snapshot);
+            if (snapshot) {
                 UNIT_ASSERT_VALUES_EQUAL(bloom.false_positive_probability(), NTable::DefaultBloomFilterFpp);
             }
         }

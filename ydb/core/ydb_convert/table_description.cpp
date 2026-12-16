@@ -2556,11 +2556,11 @@ void FillGlobalIndexSettings(Ydb::Table::GlobalIndexSettings& settings,
 }
 
 void FillLocalBloomFilterIndexSettings(Ydb::Table::LocalBloomFilterIndex& settings,
-    const auto& description, EBloomIndexDescription bloomMode
+    const auto& description, bool physicalBloomOnly
 ) {
-    // Older controllers create named indexes and cannot persist an empty Bloom description.
+    // Persist the effective FPP in snapshots even if the destination has a different default.
     const double fpp = NTable::GetBloomFilterFpp(description);
-    if (fpp != NTable::DefaultBloomFilterFpp || bloomMode == EBloomIndexDescription::PhysicalReplication) {
+    if (fpp != NTable::DefaultBloomFilterFpp || physicalBloomOnly) {
         settings.set_false_positive_probability(fpp);
     }
 }
@@ -2625,9 +2625,9 @@ static bool IsGeneratedBloomIndexName(TStringBuf name, ui32 prefixLength) {
 }
 
 template <typename TYdbProto>
-void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescription& in, EBloomIndexDescription bloomMode) {
+void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
     for (const auto& tableIndex : in.GetTableIndexes()) {
-        if (bloomMode != EBloomIndexDescription::Default && tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+        if (physicalBloomOnly && tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
             continue;
         }
         auto index = out.add_indexes();
@@ -2731,7 +2731,7 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
             fillSingleTableSettings(index->mutable_global_json_index());
             break;
         case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
-            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), tableIndex.GetBloomFilterDescription(), bloomMode);
+            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), tableIndex.GetBloomFilterDescription(), physicalBloomOnly);
             break;
         case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
             FillLocalBloomNgramFilterIndexSettings(*index->mutable_local_bloom_ngram_filter_index(), tableIndex);
@@ -2793,7 +2793,7 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
                 index->add_index_columns(pkCols[i]);
             }
 
-            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), filterPrefix, bloomMode);
+            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), filterPrefix, physicalBloomOnly);
 
             if constexpr (std::is_same<TYdbProto, Ydb::Table::DescribeTableResult>::value) {
                 index->set_status(Ydb::Table::TableIndexDescription::STATUS_READY);
@@ -2803,13 +2803,13 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
 }
 
 void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
-        const NKikimrSchemeOp::TTableDescription& in, EBloomIndexDescription bloomMode) {
-    FillIndexDescriptionImpl(out, in, bloomMode);
+        const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
+    FillIndexDescriptionImpl(out, in, physicalBloomOnly);
 }
 
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
-        const NKikimrSchemeOp::TTableDescription& in, EBloomIndexDescription bloomMode) {
-    FillIndexDescriptionImpl(out, in, bloomMode);
+        const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
+    FillIndexDescriptionImpl(out, in, physicalBloomOnly);
 }
 
 template <typename TYdbProto>

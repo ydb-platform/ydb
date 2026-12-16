@@ -233,11 +233,9 @@ private:
                 }
 
                 try {
-                    auto bloomMode = EBloomIndexDescription::Default;
-                    if ((requestType == "dump" || replication) && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
-                        bloomMode = replication ? EBloomIndexDescription::PhysicalReplication : EBloomIndexDescription::PhysicalOnly;
-                    }
-                    FillIndexDescription(describeTableResult, tableDescription, bloomMode);
+                    const bool physicalBloomOnly = (requestType == "dump" || replication)
+                        && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+                    FillIndexDescription(describeTableResult, tableDescription, physicalBloomOnly);
                 } catch (const std::exception& ex) {
                     return ReplyOnException(ex, "Unable to fill index description");
                 }

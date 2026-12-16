@@ -1258,7 +1258,7 @@ column_families {
 )");
     }
 
-    using TFillIndexDescFn = void(*)(Ydb::Table::DescribeTableResult&, const NKikimrSchemeOp::TTableDescription&, EBloomIndexDescription);
+    using TFillIndexDescFn = void(*)(Ydb::Table::DescribeTableResult&, const NKikimrSchemeOp::TTableDescription&, bool);
 
     Y_UNIT_TEST(IndexDescriptionPreservesLogicalSchemaWithMissingImplTables) {
         using namespace NKikimrSchemeOp;
@@ -1481,7 +1481,7 @@ column_families {
         UNIT_ASSERT_VALUES_EQUAL(described.indexes(0).name(), "by_key");
 
         Ydb::Table::CreateTableRequest exported;
-        FillIndexDescription(exported, table, EBloomIndexDescription::PhysicalOnly);
+        FillIndexDescription(exported, table, true /* physicalBloomOnly */);
         UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(exported.indexes(0).name(), "idx_bloom_1");
         UNIT_ASSERT_VALUES_EQUAL(exported.indexes(0).local_bloom_filter_index().false_positive_probability(), 0.05);
@@ -1500,7 +1500,7 @@ column_families {
         config->AddByKeyFilterPrefixes()->SetPrefixLength(1);
 
         Ydb::Table::CreateTableRequest exported;
-        FillIndexDescription(exported, table, EBloomIndexDescription::PhysicalOnly);
+        FillIndexDescription(exported, table, true /* physicalBloomOnly */);
         TMap<int, TString> names;
         for (const auto& index : exported.indexes()) {
             names[index.index_columns_size()] = index.name();
@@ -1537,7 +1537,7 @@ indexes {
   local_bloom_filter_index {
     false_positive_probability: 0.05
   }
-})", EBloomIndexDescription::Default);
+})", false /* physicalBloomOnly */);
     }
 
     Y_UNIT_TEST(IndexDescriptionLocalBloomNgramFilter) {
@@ -1564,7 +1564,7 @@ indexes {
     ngram_size: 3
     case_sensitive: true
   }
-})", EBloomIndexDescription::Default);
+})", false /* physicalBloomOnly */);
     }
 
     Y_UNIT_TEST(BloomFilterAlterTableReportsInvalidPath) {

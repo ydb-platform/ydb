@@ -699,7 +699,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             }
         }
 
-        // The mirror can replay missing splits if existing partitions have the same parents.
+        // Split replay can add children, but cannot change the ranges of existing partitions.
         for (const auto& partition : destination.GetPartitions()) {
             const auto it = sourceById.find(partition.GetPartitionId());
             if (it == sourceById.end()) {
@@ -710,6 +710,11 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             const auto& expected = *it->second;
             if (!std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())) {
                 error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
+                    << partition.GetPartitionId();
+                return false;
+            }
+            if (partition.GetFromBound() != expected.GetFromBound() || partition.GetToBound() != expected.GetToBound()) {
+                error = TStringBuilder() << "Topic switchover key range mismatch at partition "
                     << partition.GetPartitionId();
                 return false;
             }

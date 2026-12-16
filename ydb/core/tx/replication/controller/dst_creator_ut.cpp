@@ -251,7 +251,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             {"different split boundary", [&](auto& source) {
                 partition(source, 2)->mutable_key_range()->set_to_bound("different");
                 partition(source, 3)->mutable_key_range()->set_from_bound("different");
-            }, {}},
+            }, "key range mismatch"},
             {"duplicate", [&](auto& source) { partition(source, 1)->set_partition_id(0); }, "duplicate source partition ID"},
         };
         for (const auto& test : cases) {

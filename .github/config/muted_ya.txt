@@ -84,6 +84,7 @@ ydb/core/persqueue/public/schema/ut DlqAcl.CreateTopicWithMlpConsumerSucceedsWit
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.PQv0WriteOverrideOnDisabledCluster+removeOverride
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.PQv1WriteOverrideOnDisabledCluster+removeOverride
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.TopicWriteOverrideOnDisabledCluster+removeOverride
+ydb/core/statistics/database/ut StatisticsSaveLoad.OlderTraversalCannotOverwriteOrDeleteNewStatistics
 ydb/core/sys_view/ut AuthSystemView.AuthGroupMembers_Access
 ydb/core/sys_view/ut AuthSystemView.AuthGroups_Access
 ydb/core/transfer/ut/functional Transfer.RetentionGapDoesNotFailTransfer

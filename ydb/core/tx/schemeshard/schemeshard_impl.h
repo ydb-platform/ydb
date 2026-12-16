@@ -835,7 +835,8 @@ public:
     void MarkAsMigrated(TPathElement::TPtr node, const TActorContext& ctx);
 
     void DropNode(TPathElement::TPtr node, TStepId step, TTxId txId, NIceDb::TNiceDb& db, const TActorContext& ctx);
-    void DropPaths(const THashSet<TPathId>& paths, TStepId step, TTxId txId, NIceDb::TNiceDb& db, const TActorContext& ctx);
+    // Returns the paths outside the subtree whose description changed, to be published by the caller.
+    THashSet<TPathId> DropPaths(const THashSet<TPathId>& paths, TStepId step, TTxId txId, NIceDb::TNiceDb& db, const TActorContext& ctx);
 
     void DoShardsDeletion(const THashSet<TShardIdx>& shardIdx, const TActorContext& ctx);
     void DoDeleteSystemShards(const THashSet<TShardIdx>& shards, const TActorContext& ctx);
@@ -1081,6 +1082,10 @@ public:
     void RemoveExternalDataSourceReference(TPathId pathId, TPathId referrer);
     void PersistExternalDataSourceReference(NIceDb::TNiceDb &db, TPathId pathId, const TPath& referrer);
     void PersistRemoveExternalDataSourceReference(NIceDb::TNiceDb &db, TPathId pathId, TPathId referrer);
+    // Advance the data source version, so SchemeBoard replaces its cached reference list.
+    void PersistReplicationStorageReference(NIceDb::TNiceDb& db, TPathId storagePathId, const TPath& replication);
+    // Returns the data source released, if any.
+    TPathId PersistRemoveReplicationStorageReference(NIceDb::TNiceDb& db, TPathId replicationPathId);
 
     void PersistView(NIceDb::TNiceDb &db, TPathId pathId);
     void PersistRemoveView(NIceDb::TNiceDb& db, TPathId pathId);

@@ -2158,6 +2158,10 @@ void TSchemeShard::DescribeReplication(const TPathId& pathId, const TString& nam
 
     desc = info->Description;
     ClearSensitiveFields(&desc);
+    // Only the controller needs the path id.
+    if (desc.GetConfig().GetBootstrapStorage().HasExternalDataSource()) {
+        desc.MutableConfig()->MutableBootstrapStorage()->MutableExternalDataSource()->ClearPathId();
+    }
 
     desc.SetName(name);
     pathId.ToProto(desc.MutablePathId());

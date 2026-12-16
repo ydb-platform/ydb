@@ -9,12 +9,20 @@ Re2::Capture(pattern:String, options:Struct<...>?) -> (string:String?) -> Struct
 Re2::FindAndConsume(pattern:String, options:Struct<...>?) -> (string:String?) -> List<String>
 Re2::Replace(pattern:String, options:Struct<...>?) -> (string:String?, replacement:String) -> String?
 Re2::Count(pattern:String, options:Struct<...>?) -> (string:String?) -> Uint32
+Re2::IsValidRegexp(pattern:String?, options:Struct<...>?) -> Bool
 Re2::Options([CaseSensitive:Bool?,DotNl:Bool?,Literal:Bool?,LogErrors:Bool?,LongestMatch:Bool?,MaxMem:Uint64?,NeverCapture:Bool?,NeverNl:Bool?,OneLine:Bool?,PerlClasses:Bool?,PosixSyntax:Bool?,Utf8:Bool?,WordBoundary:Bool?]) -> Struct<CaseSensitive:Bool,DotNl:Bool,Literal:Bool,LogErrors:Bool,LongestMatch:Bool,MaxMem:Uint64,NeverCapture:Bool,NeverNl:Bool,OneLine:Bool,PerlClasses:Bool,PosixSyntax:Bool,Utf8:Bool,WordBoundary:Bool>
 ```
 
 Модуль Re2 реализует поддержку регулярных выражений на основе [google::RE2](https://github.com/google/re2), где предоставляется широкий ассортимент возможностей ([см. официальную документацию](https://github.com/google/re2/wiki/Syntax)).
 
 По умолчанию UTF-8 режим включается автоматически, если регулярное выражение является валидной строкой в кодировке UTF-8, но не является валидной ASCII-строкой. Вручную настройками библиотеки re2 можно управлять с помощью передачи результата функции `Re2::Options` вторым аргументом другим функциям модуля, рядом с регулярным выражением.
+
+{% note info "Примечание" %}
+
+Все регулярные выражения, переданные в функции, кроме `Re2::IsValidRegexp`, должны быть валидными. Иначе ваш запрос может упасть.
+Начиная с версии [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.03.md#изменения-в-модуле-re2-re2-module) такой запрос гарантированно завершится с ошибкой.
+
+{% endnote %}
 
 {% note warning %}
 
@@ -64,6 +72,10 @@ SELECT
 
 Подробнее про работу со структурами в YQL см. в [разделе про контейнеры](../../types/containers.md).
 
+При компиляции запроса `Re2::Capture` разбирает шаблон с настройками по умолчанию, чтобы определить поля результата. Переданные `options` применяются при исполнении и не отменяют эту предварительную проверку. Например, `Re2::IsValidRegexp("[", Re2::Options(true AS Literal))` возвращает `true`, но `Re2::Capture("[", Re2::Options(true AS Literal))("[")` завершается ошибкой компиляции.
+
+Настройки могут также изменить число групп во время исполнения, сохранив поля структуры, определённые при компиляции. Например, `Re2::Capture("(a)", Re2::Options(true AS Literal))("(a)")` возвращает `_0 = "(a)"` и `_1 = NULL`: поле `_1` создано по шаблону с настройками по умолчанию, но при буквальном сопоставлении группа отсутствует.
+
 ## Re2::FindAndConsume {#findandconsume}
 
 Ищет все вхождения регулярного выражения в переданный текст и возвращает список значений, соответствующих обрамленной в круглые скобки части регулярного выражения для каждого вхождения.
@@ -78,6 +90,10 @@ SELECT
 ## Re2::Count {#count}
 
 Возвращает количество совпавших с регулярным выражением непересекающихся подстрок во входной строке.
+
+## Re2::IsValidRegexp {#isvalidregexp}
+
+Проверяет, является ли переданная строка корректным шаблоном регулярного выражения согласно синтаксису Re2. Опциональный параметр `options` задаёт настройки парсинга при проверке. Успешная проверка с этими настройками не гарантирует, что шаблон пройдёт предварительную проверку с настройками по умолчанию в [`Re2::Capture`](#capture).
 
 ## Re2::Options {#options}
 
@@ -99,7 +115,7 @@ interpret string as literal, not regexp
     ||
 || LogErrors:Bool? |
 true |
-log syntax and execution errors to ERROR
+this option is ignored
     ||
 || LongestMatch:Bool? |
 false |

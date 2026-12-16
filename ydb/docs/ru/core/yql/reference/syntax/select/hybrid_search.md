@@ -20,7 +20,7 @@ LIMIT 10;
 
 Гибридный запрос читает данные из основной таблицы и **не** использует `VIEW IndexName`: индекс каждой ветви определяется по соответствующему аргументу `HybridRank`.
 
-Запросу требуются оба индекса: [fulltext_relevance](../../../../dev/fulltext-indexes.md#relevance) по колонке из `FullTextScore` и непрефиксный [vector_kmeans_tree](../../../../dev/vector-indexes.md) по колонке из `Knn`. Полнота векторной ветви управляется параметром [KMeansTreeSearchTopSize](vector_index.md#KMeansTreeSearchTopSize).
+Запросу требуются оба индекса: [fulltext_relevance](../../../../dev/fulltext-indexes.md#relevance) по колонке из `FullTextScore` и непрефиксный [vector_kmeans_tree](../../../../dev/vector-indexes.md) по колонке из `Knn`. Полнота векторной ветви управляется параметром [KMeansTreeSearchTopSize](vector_index.md#kmeanstreesearchtopsize).
 
 {% endnote %}
 

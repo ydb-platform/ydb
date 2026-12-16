@@ -173,7 +173,7 @@ auth_config:
 
 ```yaml
 auth_config:
-  ...
+  #...
   ldap_authentication:
     hosts:
       - "ldap-hostname-01.example.net"
@@ -197,7 +197,7 @@ auth_config:
       key_file: "/path/to/client-key.pem"
   ldap_authentication_domain: "ldap"
   refresh_time: "1h"
-  ...
+  #...
 ```
 
 #|
@@ -301,8 +301,125 @@ auth_config:
 | Суффикс имени пользователя, позволяющий отличать пользователей, аутентифицированных по клиентскому сертификату, от пользователей, аутентифицируемых другими способами.
 
 Значение по умолчанию: `cert` (то есть суффикс SID по умолчанию — `@cert`).
-||
+    ||
 |#
+
+## Конфигурация аутентификации с использованием внешнего IdP {#external-idp-auth-config}
+
+{{ ydb-short-name }} поддерживает [аутентификацию по JWT-токенам внешнего провайдера идентификации с использованием OpenID Connect](../../security/authentication.md#external-idp). Для включения аутентификации необходимо добавить секцию `external_idp_config` в `auth_config`.
+
+Пример конфигурации:
+
+```yaml
+auth_config:
+  #...
+  external_idp_config:
+    issuer: "https://idp.example.com"
+    audience: "ydb-cluster"
+    allowed_clock_skew: "30s"
+    subject_claim_name: "username"
+    groups_claim_name: "groups"
+    discovery_periodic_settings:
+      success_refresh_period: "1h"
+      min_error_refresh_period: "1s"
+      max_error_refresh_period: "5m"
+      request_timeout: "15s"
+    jwks_periodic_settings:
+      success_refresh_period: "30m"
+      min_error_refresh_period: "1s"
+      max_error_refresh_period: "10s"
+      request_timeout: "15s"
+    jwks_cache_settings:
+      timeout: "2h"
+  external_idp_authentication_domain: "sso"
+  use_access_service: false
+  #...
+```
+
+#|
+|| Параметр | Описание ||
+|| external_idp_config.issuer
+| Ожидаемое значение поля `iss` (issuer), которое идентифицирует издателя JWT-токена, и базовый URL для OIDC Discovery. Обязательный параметр; должен начинаться с `https://` и не должен заканчиваться символом `/`. Значения `issuer` в Discovery-документе и `iss` в JWT должны в точности совпадать с указанным значением.
+
+Значение по умолчанию: пустая строка
+    ||
+|| external_idp_config.audience
+| Ожидаемое значение поля `aud` (audience), которое идентифицирует получателя JWT-токена. Если параметр не задан, получатель токена не проверяется.
+
+Значение по умолчанию: пустая строка
+    ||
+|| external_idp_config.allowed_clock_skew
+| Допустимое расхождение часов при проверке полей JWT, связанных со временем: `exp` задаёт время истечения срока действия токена, `nbf` — время начала его действия, `iat` — время выпуска.
+
+Значение по умолчанию: `30s`
+    ||
+|| external_idp_config.subject_claim_name
+| Имя строкового поля JWT, из которого формируется SID пользователя. Если поле отсутствует или имеет другой тип, используется поле `sub`.
+
+Значение по умолчанию: `sub`
+    ||
+|| external_idp_config.groups_claim_name
+| Имя поля JWT с массивом групп пользователя. Из массива извлекаются только строковые элементы.
+
+Значение по умолчанию: `groups`
+    ||
+|| external_idp_config.discovery_periodic_settings.success_refresh_period
+| Период обновления Discovery-документа после успешного запроса.
+
+Значение по умолчанию: `1h`
+    ||
+|| external_idp_config.discovery_periodic_settings.min_error_refresh_period
+| Минимальный интервал перед повторным запросом Discovery-документа после ошибки.
+
+Значение по умолчанию: `1s`
+    ||
+|| external_idp_config.discovery_periodic_settings.max_error_refresh_period
+| Максимальный интервал перед повторным запросом Discovery-документа после ошибки.
+
+Значение по умолчанию: `5m`
+    ||
+|| external_idp_config.discovery_periodic_settings.request_timeout
+| Тайм-аут запроса Discovery-документа.
+
+Значение по умолчанию: `15s`
+    ||
+|| external_idp_config.jwks_periodic_settings.success_refresh_period
+| Период обновления JWKS после успешного запроса.
+
+Значение по умолчанию: `1h`
+    ||
+|| external_idp_config.jwks_periodic_settings.min_error_refresh_period
+| Минимальный интервал перед повторным запросом JWKS после ошибки.
+
+Значение по умолчанию: `1s`
+    ||
+|| external_idp_config.jwks_periodic_settings.max_error_refresh_period
+| Максимальный интервал перед повторным запросом JWKS после ошибки.
+
+Значение по умолчанию: `5m`
+    ||
+|| external_idp_config.jwks_periodic_settings.request_timeout
+| Тайм-аут запроса JWKS.
+
+Значение по умолчанию: `15s`
+    ||
+|| external_idp_config.jwks_cache_settings.timeout
+| Максимальный возраст кеша JWKS. Если обновить JWKS не удалось, после истечения этого периода ключи удаляются.
+
+Значение по умолчанию: `2h`
+    ||
+|| external_idp_authentication_domain
+| Суффикс имени пользователя, позволяющий отличать пользователей внешнего IdP от пользователей, аутентифицируемых с помощью других провайдеров. Такой же суффикс добавляется к именам групп, полученным из JWT-токена.
+
+Значение по умолчанию: `sso`
+    ||
+|#
+
+{% note warning %}
+
+Сторонний IAM-провайдер и внешний IdP по протоколу OIDC используют токены типа `Bearer`. Если параметр `use_access_service` включён, IAM-провайдер имеет приоритет и перехватывает все такие токены. Поэтому одновременное использование аутентификации через IAM-провайдер и внешний IdP по протоколу OIDC не поддерживается.
+
+{% endnote %}
 
 ## Конфигурация аутентификации с использованием стороннего IAM-провайдера {#iam-auth-config}
 
@@ -452,14 +569,14 @@ auth_config:
 - Пустая строка (`""`) — используется режим аутентификации узлов через сертификаты TLS. В этом случае узлы должны использовать сертификаты для аутентификации при регистрации в кластере. Подробнее о настройке аутентификации узлов через сертификаты см. в разделе [Аутентификация и авторизация узлов баз данных](../../devops/configuration-management/configuration-v1/node-authorization.md).
 - "root@builtin" — режим аутентификации через особый отладочный токен. Данный режим планируется к исключению в будущих релизах и не рекомендуется к использованию: для обеспечения безопасности кластера рекомендуется использовать режим аутентификации узлов через сертификаты TLS, установив пустое значение параметра.
 
-||
+    ||
 |#
 
 Пример секции `auth_config` с настройкой регистрации узлов по сертификату:
 
 ```yaml
 auth_config:
-  ...
+  #...
   node_registration_token: ""
-  ...
+  #...
 ```

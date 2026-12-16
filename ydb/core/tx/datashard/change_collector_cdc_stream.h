@@ -37,7 +37,11 @@ class TCdcStreamChangeCollector: public TBaseChangeCollector {
         TIntrusivePtr<NACLib::TUserContext> userCtx);
 
 public:
-    using TBaseChangeCollector::TBaseChangeCollector;
+    explicit TCdcStreamChangeCollector(TDataShard* self, IDataShardUserDb& userDb, IBaseChangeCollectorSink& sink,
+            ECdcStreamSelection streams = ECdcStreamSelection::All)
+        : TBaseChangeCollector(self, userDb, sink)
+        , Streams(streams)
+    {}
 
     void OnRestart() override;
     bool NeedToReadKeys() const override;
@@ -48,6 +52,7 @@ public:
         TIntrusivePtr<NACLib::TUserContext> userCtx) override;
 
 private:
+    const ECdcStreamSelection Streams;
     mutable TMaybe<bool> CachedNeedToReadKeys;
     TMaybe<TValueSchema> CachedValueSchema;
 

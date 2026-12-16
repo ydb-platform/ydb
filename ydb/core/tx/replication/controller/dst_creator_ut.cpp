@@ -475,6 +475,49 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         return {.Name = name, .CreateStep = self.GetCreateStep(), .CreateTxId = self.GetCreateTxId()};
     }
 
+    Y_UNIT_TEST(UndiscoveredIndexLayoutMismatch) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
+        flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
+        TEnv env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto sessionResult = env.RunCall([&] { return client.GetSession().GetValueSync(); });
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        const auto create = env.RunCall([&] {
+            return session.ExecuteSchemeQuery(R"(
+                CREATE TABLE `/Root/Source` (key Uint64 NOT NULL, value Utf8, PRIMARY KEY(key),
+                    INDEX idx GLOBAL USING fulltext_relevance ON (value) WITH (tokenizer=standard));
+            )").GetValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        AddFeed(env, "/Root/Source", "stream-x");
+
+        // The source already has a compact index. The destination expects a dictionary backing table.
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(false);
+        runtime.Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Source",
+            .DstPath = "/Root/Replica",
+            .StreamName = "stream-x",
+            .StreamPath = "/Root/Source/stream-x",
+            .DiscoveredIndexes = THashSet<TString>{},
+        }));
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender(), TDuration::Minutes(1));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "/Root/Source/idx/indexImplDictTable");
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "index layouts may differ");
+    }
+
     void StampProvenance(TEnv<>& env, const TString& path, const TMaybe<TVector<TFeed>>& feeds) {
         const auto schemeShardId = env.GetSchemeshardId(path);
         static std::atomic<ui64> nextTxId{200500};

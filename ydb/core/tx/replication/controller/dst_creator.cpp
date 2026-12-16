@@ -131,6 +131,12 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     struct TUndiscoveredIndex {
         TString Name;
         TVector<TReplication::ITarget::IConfig::TPtr> Targets;
+
+        TString GetBackingTablePath() const {
+            const auto& target = *Targets.front();
+            return target.GetSrcIsImpl() ? target.GetSrcPath()
+                : CanonizePath(ChildPath(SplitPath(target.GetSrcPath()), TString(NTableIndex::ImplTable)));
+        }
     };
 
     bool IsStandby() const {
@@ -402,10 +408,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return BuildDestinationTable(description);
         }
 
-        const auto& target = *UndiscoveredIndexes.back().Targets.front();
-        const auto path = target.GetSrcIsImpl() ? target.GetSrcPath()
-            : CanonizePath(ChildPath(SplitPath(target.GetSrcPath()), TString(NTableIndex::ImplTable)));
-        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(path,
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(UndiscoveredIndexes.back().GetBackingTablePath(),
             NYdb::NTable::TDescribeTableSettings().RequestType("replication")), 0, RetryGeneration);
         Become(&TThis::StateDescribeUndiscoveredIndex);
     }
@@ -427,14 +430,28 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         auto& index = UndiscoveredIndexes.back();
         const auto& result = ev->Get()->Result;
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result) || result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
-                // Refresh the base table description if the index disappeared.
+            if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+                auto path = index.GetBackingTablePath();
+                if (path == MissingIndexBackingTable) {
+                    return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Source index " << index.Name << " still exists, but its expected backing table " << path
+                        << " could not be described. The source and destination index layouts may differ: "
+                        << result.GetIssues().ToOneLineString());
+                }
+                // Refresh the base table description to account for a concurrent index drop.
+                MissingIndexBackingTable = std::move(path);
+                return Retry();
+            }
+            if (IsRetryableError(result)) {
                 return Retry();
             }
             return Error(ConvertStatus(result.GetStatus()), TStringBuilder()
                 << "Cannot describe source backing table for index " << index.Name << ": " << result.GetIssues().ToOneLineString());
         }
 
+        if (MissingIndexBackingTable && index.GetBackingTablePath() == MissingIndexBackingTable) {
+            MissingIndexBackingTable.clear();
+        }
         const auto description = result.GetTableDescription();
         const auto& createdAt = NYdb::TProtoAccessor::GetProto(description).self().created_at();
         if (!createdAt.plan_step()) {
@@ -1483,6 +1500,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         YdbProxy = ev->Get()->YdbProxy;
+        MissingIndexBackingTable.clear();
         // The old proxy discards its outstanding requests on shutdown.
         // Ignore late replies/retries and validate using the new credentials.
         if (CurrentStateFunc() == &TThis::StateDescribeSrcPath || CurrentStateFunc() == &TThis::StateDescribeUndiscoveredIndex) {
@@ -1678,6 +1696,7 @@ private:
     const bool CanDeferIndexCreation;
     std::optional<NYdb::NTable::TTableDescription> SourceTableForReconciliation;
     TVector<TUndiscoveredIndex> UndiscoveredIndexes;
+    TString MissingIndexBackingTable;
     TVector<TReplication::ITarget::IConfig::TPtr> BootstrapIndexTargets;
     THashSet<TString> DeferredIndexes;
     const bool Switchover;

@@ -12,6 +12,7 @@
 
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
@@ -8457,7 +8458,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT_VALUES_EQUAL(table["indexes"].GetMap().size(), 0);
     }
 
-    Y_UNIT_TEST(RowIdBackfillSkipsOrdinaryChangefeed) {
+    Y_UNIT_TEST_TWIN(RowIdBackfillSkipsOrdinaryChangefeed, SchemaAwareStream) {
         TPortManager ports;
         NKikimrConfig::TFeatureFlags flags;
         flags.SetEnableChangeFeedDrivenIndexBuilds(true);
@@ -8475,6 +8476,10 @@ Y_UNIT_TEST_SUITE(Cdc) {
         ExecSQL(server, edge, "UPSERT INTO `/Root/Table` (key, value) VALUES ('doc'u, 'cats'u);");
         WaitTxNotification(server, edge, AsyncAlterAddStream(server, "/Root", "Table",
             Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+        if (SchemaAwareStream) {
+            WaitTxNotification(server, edge, AsyncAlterAddStream(server, "/Root", "Table",
+                WithSchemaChanges(Updates(NKikimrSchemeOp::ECdcStreamFormatJson, "ReplicationStream"))));
+        }
 
         auto request = MakeSQLRequest(
             "ALTER TABLE `/Root/Table` ADD INDEX by_value GLOBAL USING fulltext_plain ON (value) WITH (tokenizer=standard);",
@@ -8487,6 +8492,25 @@ Y_UNIT_TEST_SUITE(Cdc) {
         WaitForContent(server, edge, "/Root/Table/Stream", {
             R"({"erase":{},"key":["doc"]})",
         });
+        if (SchemaAwareStream) {
+            bool sawBackfill = false;
+            bool sawDelete = false;
+            for (ui32 attempt = 0; attempt < 30 && !sawDelete; ++attempt) {
+                for (const auto& [_, body] : GetRecords(runtime, edge, "/Root/Table/ReplicationStream", 0)) {
+                    NJson::TJsonValue record;
+                    UNIT_ASSERT(NJson::ReadJsonTree(body, &record));
+                    if (record.Has("update") && record["update"].Has(NTableIndex::NFulltext::RowIdColumn)) {
+                        sawBackfill = true;
+                    }
+                    sawDelete |= record.Has("erase");
+                }
+                if (!sawDelete) {
+                    SimulateSleep(server, TDuration::Seconds(1));
+                }
+            }
+            UNIT_ASSERT(sawDelete);
+            UNIT_ASSERT(sawBackfill);
+        }
     }
 
     Y_UNIT_TEST_TWIN(SourceFulltextSchemaFinalization, Compact) {

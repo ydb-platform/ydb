@@ -119,6 +119,8 @@ ui64 TController::PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replicatio
         NIceDb::TUpdate<Schema::Targets::SrcPath>(target.Config->GetSrcPath()),
         NIceDb::TUpdate<Schema::Targets::SrcIsImpl>(target.Config->GetSrcIsImpl()),
         NIceDb::TUpdate<Schema::Targets::DstPath>(target.Config->GetDstPath()),
+        NIceDb::TUpdate<Schema::Targets::RowIdIndex>(target.Config->IsRowIdIndex()),
+        NIceDb::TUpdate<Schema::Targets::FulltextOrJsonIndex>(target.Config->IsFulltextOrJsonIndex()),
         NIceDb::TUpdate<Schema::Targets::TransformLambda>(transformLambda),
         NIceDb::TUpdate<Schema::Targets::RunAsUser>(runAsUser),
         NIceDb::TUpdate<Schema::Targets::DirectoryPath>(directoryPath)

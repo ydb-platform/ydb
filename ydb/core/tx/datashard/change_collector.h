@@ -83,13 +83,19 @@ enum class EAsyncIndexKeySizePolicy {
     SkipOversizedIntermediateKeys,
 };
 
+enum class ECdcStreamSelection {
+    All,
+    SchemaAwareOnly,
+};
+
 IDataShardChangeCollector* CreateChangeCollector(
         TDataShard& dataShard,
         IDataShardUserDb& userDb,
         IDataShardChangeGroupProvider& groupProvider,
         NTable::TDatabase& db,
         const TUserTable& table,
-        EAsyncIndexKeySizePolicy indexKeySizePolicy = EAsyncIndexKeySizePolicy::Reject);
+        EAsyncIndexKeySizePolicy indexKeySizePolicy = EAsyncIndexKeySizePolicy::Reject,
+        ECdcStreamSelection cdcStreams = ECdcStreamSelection::All);
 IDataShardChangeCollector* CreateChangeCollector(
         TDataShard& dataShard,
         IDataShardUserDb& userDb,

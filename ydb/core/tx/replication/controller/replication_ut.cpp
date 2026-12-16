@@ -70,6 +70,32 @@ Y_UNIT_TEST_SUITE(Replication) {
             "/Root/table/search/indexImplDocsTable/changes");
     }
 
+    Y_UNIT_TEST(DiscoveredSpecializedIndexTargetFlags) {
+        using NYdb::NTable::EIndexType;
+        using NYdb::NTable::TIndexDescription;
+        const auto rowId = GetReplicatedIndexTargets(TIndexDescription("row_id", EIndexType::GlobalUnique,
+            {NTableIndex::NFulltext::RowIdColumn}), "/Root/table", "/Root/replica", true);
+        UNIT_ASSERT_VALUES_EQUAL(rowId.size(), 1);
+        UNIT_ASSERT(rowId.front()->IsRowIdIndex());
+        UNIT_ASSERT(!rowId.front()->IsFulltextOrJsonIndex());
+
+        const auto ordinary = GetReplicatedIndexTargets(TIndexDescription("unique_value", EIndexType::GlobalUnique,
+            {"value"}), "/Root/table", "/Root/replica", true);
+        UNIT_ASSERT_VALUES_EQUAL(ordinary.size(), 1);
+        UNIT_ASSERT(!ordinary.front()->IsRowIdIndex());
+        UNIT_ASSERT(!ordinary.front()->IsFulltextOrJsonIndex());
+
+        for (const auto type : {EIndexType::GlobalFulltextRelevance, EIndexType::GlobalJson}) {
+            const auto targets = GetReplicatedIndexTargets(TIndexDescription("search", type, {"value"}),
+                "/Root/table", "/Root/replica", true);
+            UNIT_ASSERT(!targets.empty());
+            for (const auto& target : targets) {
+                UNIT_ASSERT(!target->IsRowIdIndex());
+                UNIT_ASSERT(target->IsFulltextOrJsonIndex());
+            }
+        }
+    }
+
     Y_UNIT_TEST(BackingTableUsesItsOwnDestinationBase) {
         auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
             NKikimrReplication::TReplicationConfig(), "/Root");

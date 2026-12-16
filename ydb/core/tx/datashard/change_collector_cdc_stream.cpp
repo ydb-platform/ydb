@@ -127,7 +127,9 @@ bool TCdcStreamChangeCollector::NeedToReadKeys() const {
     bool value = false;
     for (const auto& [_, tableInfo] : Self->GetUserTables()) {
         for (const auto& [pathId, streamInfo] : tableInfo->CdcStreams) {
-            if (streamInfo.State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
+            if (streamInfo.State == NKikimrSchemeOp::ECdcStreamStateDisabled
+                || (Streams == ECdcStreamSelection::SchemaAwareOnly && !streamInfo.SchemaChanges))
+            {
                 continue;
             }
 
@@ -165,7 +167,9 @@ bool TCdcStreamChangeCollector::NeedHistoricalPrecharge(const TTableId& tableId,
     // Only initial CDC snapshot reads beyond the persisted scan progress
     // need historical precharge.
     for (const auto& [pathId, stream] : userTable.CdcStreams) {
-        if (stream.State != NKikimrSchemeOp::ECdcStreamStateScan) {
+        if (stream.State != NKikimrSchemeOp::ECdcStreamStateScan
+            || (Streams == ECdcStreamSelection::SchemaAwareOnly && !stream.SchemaChanges))
+        {
             continue;
         }
         if (const auto* info = Self->GetCdcStreamScanManager().Get(pathId)) {
@@ -212,6 +216,9 @@ bool TCdcStreamChangeCollector::Collect(const TTableId& tableId, ERowOp rop,
     }
 
     for (const auto& [pathId, stream] : userTable->CdcStreams) {
+        if (Streams == ECdcStreamSelection::SchemaAwareOnly && !stream.SchemaChanges) {
+            continue;
+        }
         TMaybe<TRowState> initialState;
         TMaybe<TRowVersion> snapshotVersion;
 

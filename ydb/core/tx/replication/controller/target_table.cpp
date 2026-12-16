@@ -20,21 +20,27 @@ TVector<TReplication::ITarget::IConfig::TPtr> GetReplicatedIndexTargets(const NY
     const auto indexName = TString(index.GetIndexName());
     const auto srcIndex = CanonizePath(ChildPath(SplitPath(srcTable), indexName));
     const auto dstIndex = CanonizePath(ChildPath(SplitPath(dstTable), indexName));
+    const auto& indexColumns = index.GetIndexColumns();
     if (*type == NKikimrSchemeOp::EIndexTypeGlobal || *type == NKikimrSchemeOp::EIndexTypeGlobalUnique) {
         // Secondary indexes use the index path as the source.
+        const bool rowIdIndex = *type == NKikimrSchemeOp::EIndexTypeGlobalUnique
+            && indexColumns.size() == 1 && indexColumns.front() == NTableIndex::NFulltext::RowIdColumn;
         targets.emplace_back(std::make_shared<TTargetIndexTable::TIndexTableConfig>(
-            srcIndex, CanonizePath(TStringBuilder() << dstIndex << '/' << NTableIndex::ImplTable), false));
+            srcIndex, CanonizePath(TStringBuilder() << dstIndex << '/' << NTableIndex::ImplTable),
+            /*srcIsImpl=*/false, rowIdIndex));
         return targets;
     }
 
     TVector<TString> columns;
-    for (const auto& column : index.GetIndexColumns()) {
+    for (const auto& column : indexColumns) {
         columns.emplace_back(column.data(), column.size());
     }
+    const bool fulltextOrJsonIndex = NTableIndex::IsFulltextOrJsonIndex(*type);
     for (const auto implTable : NTableIndex::GetImplTables(*type, columns)) {
         targets.emplace_back(std::make_shared<TTargetIndexTable::TIndexTableConfig>(
             CanonizePath(TStringBuilder() << srcIndex << '/' << implTable),
-            CanonizePath(TStringBuilder() << dstIndex << '/' << implTable), true));
+            CanonizePath(TStringBuilder() << dstIndex << '/' << implTable),
+            /*srcIsImpl=*/true, /*rowIdIndex=*/false, fulltextOrJsonIndex));
     }
     return targets;
 }

@@ -428,6 +428,7 @@ namespace NKikimr::NDDisk {
         std::array<std::array<ui64, 2>, 5> MonRateCounters = {};
         std::array<std::optional<TDDiskMonRate>, 5> MonRates;
         TLine<TOperationMetricsFrontend> OperationMetric;
+        std::array<const TOpCountersBase*, 5> GetOperationCounters() const;
         void CollectMonRates();
         void RecordOperationMetrics(TMonotonic sampledAt);
         TLine<TMemoryMetricsFrontend> MemoryMetric;

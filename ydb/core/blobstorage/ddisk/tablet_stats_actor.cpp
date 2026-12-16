@@ -36,7 +36,6 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
     std::set<std::pair<double, ui64>> ByThroughput;
     std::set<std::pair<double, ui64>> ByIops;
     std::set<std::pair<ui64, ui64>> ByChunks;
-    std::set<ui64> ByTabletId;
     std::map<ui64, ui32> ParticipantSlots;
     ui64 TotalChunks = 0;
     double TotalIops = 0;
@@ -72,11 +71,9 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
                 Remove(row);
             }
             if (sample.Retired) {
-                ByTabletId.erase(sample.TabletId);
                 Tablets.erase(it);
                 continue;
             }
-            ByTabletId.insert(sample.TabletId);
             row.TabletId = sample.TabletId;
             row.Chunks = sample.Chunks;
             row.SampledAt = ev->Get()->SampledAt;
@@ -207,18 +204,19 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
             }
             // Stable ID cursor avoids traversing all previous pages. At most the
             // page size plus the 90 prominent IDs are examined on any request.
-            auto it = request.Query.AfterTabletId ? ByTabletId.upper_bound(*request.Query.AfterTabletId) : ByTabletId.begin();
+            auto it = request.Query.AfterTabletId ? Tablets.upper_bound(*request.Query.AfterTabletId) : Tablets.begin();
             std::optional<ui64> lastId;
-            for (; it != ByTabletId.end(); ++it) {
-                if (prominent.contains(*it) || excluded.contains(*it)) {
+            for (; it != Tablets.end(); ++it) {
+                const auto& [id, row] = *it;
+                if (prominent.contains(id) || excluded.contains(id)) {
                     continue;
                 }
                 if (info.TabletStats.size() == TTabletStatsSnapshotQuery::MaxRows) {
                     info.StatsNextTabletId = lastId;
                     break;
                 }
-                info.TabletStats.push_back(Tablets.at(*it));
-                lastId = *it;
+                info.TabletStats.push_back(row);
+                lastId = id;
             }
         }
         Send(ev->Sender, result.release(), 0, ev->Cookie);

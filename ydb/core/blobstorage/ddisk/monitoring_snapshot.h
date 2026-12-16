@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metric_rates.h"
+#include "tablet_stats.h"
 #include <util/generic/string.h>
 #include <array>
 #include <map>
@@ -96,7 +97,7 @@ struct TPersistentBufferMonInfo {
 struct TDDiskMonTabletStats {
     ui64 TabletId = 0;
     ui64 Chunks = 0;
-    std::array<TDDiskMonRate, 3> Rates;
+    std::array<TDDiskMonRate, TabletOperationCount> Rates;
     TInstant SampledAt;
     TDuration Interval;
 };

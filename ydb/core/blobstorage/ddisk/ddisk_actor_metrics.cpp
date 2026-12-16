@@ -2,11 +2,15 @@
 
 namespace NKikimr::NDDisk {
 
-void TDDiskActor::CollectMonRates() {
-    auto now = TActivationContext::Monotonic();
-    std::array<const TOpCountersBase*, 5> counters = {
+auto TDDiskActor::GetOperationCounters() const -> std::array<const TOpCountersBase*, 5> {
+    return {
         &Counters.Interface.Read, &Counters.Interface.Write, &Counters.Interface.Sync,
         &Counters.DirectIO.Read, &Counters.DirectIO.Write};
+}
+
+void TDDiskActor::CollectMonRates() {
+    auto now = TActivationContext::Monotonic();
+    const auto counters = GetOperationCounters();
     for (size_t i = 0; i < counters.size(); ++i) {
         ui64 requests = (counters[i]->Requests ? counters[i]->Requests->Val() : 0);
         ui64 bytes = (counters[i]->Bytes ? counters[i]->Bytes->Val() : 0);
@@ -72,9 +76,7 @@ void TDDiskActor::CollectMemoryMetrics() {
 
 void TDDiskActor::RecordOperationMetrics(TMonotonic sampledAt) {
     if (OperationMetric) {
-        const std::array<const TOpCountersBase*, 5> counters = {
-            &Counters.Interface.Read, &Counters.Interface.Write, &Counters.Interface.Sync,
-            &Counters.DirectIO.Read, &Counters.DirectIO.Write};
+        const auto counters = GetOperationCounters();
         std::array<ui64, 2 * counters.size() + 1> values;
         for (size_t i = 0; i < counters.size(); ++i) {
             values[2 * i] = counters[i]->Requests ? counters[i]->Requests->Val() : 0;

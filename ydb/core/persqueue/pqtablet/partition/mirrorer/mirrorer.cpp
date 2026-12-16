@@ -528,25 +528,14 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
     const ::NKikimrPQ::EScaleStatus value = isSplit ? NKikimrPQ::EScaleStatus::NEED_SPLIT : NKikimrPQ::EScaleStatus::NEED_MERGE;
     THolder request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>();
     request->Record.SetPartitionId(Partition);
-<<<<<<< HEAD
     request->Record.SetScaleStatus(value);
-=======
-    request->Record.SetScaleStatus(NKikimrPQ::EScaleStatus::NEED_SPLIT);
-<<<<<<< HEAD
-    if (const auto& boundary = EndPartitionSessionEvent->GetSplitBoundary()) {
-        request->Record.SetSplitBoundary(TString{*boundary});
-    }
->>>>>>> ee8f03552be (add replication of split boundary)
-=======
->>>>>>> df704340f18 (better)
     auto* relation = request->Record.MutableParticipatingPartitions();
     for (const auto& p : EndPartitionSessionEvent->GetChildPartitionIds()) {
         relation->AddChildPartitionIds(p);
     }
-<<<<<<< HEAD
     for (const auto& p : EndPartitionSessionEvent->GetAdjacentPartitionIds()) {
         relation->AddAdjacentPartitionIds(p);
-=======
+    }
     const auto& ranges = EndPartitionSessionEvent->GetChildPartitionKeyRanges();
     if (relation->ChildPartitionIdsSize() == 2 && ranges.size() == 2) {
         // SchemeShard assigns the first child ID to the lower range.
@@ -560,7 +549,6 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
                 break;
             }
         }
->>>>>>> df704340f18 (better)
     }
     Send(PartitionActor, std::move(request));
     EndPartitionSessionEvent = std::nullopt;

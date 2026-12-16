@@ -7,15 +7,8 @@
 #include <util/datetime/base.h>
 
 #include <optional>
-<<<<<<< HEAD
-=======
-#include <span>
 #include <string>
-<<<<<<< HEAD
->>>>>>> ee8f03552be (add replication of split boundary)
-=======
 #include <vector>
->>>>>>> df704340f18 (better)
 
 namespace NYdb::inline Dev::NTopic {
 

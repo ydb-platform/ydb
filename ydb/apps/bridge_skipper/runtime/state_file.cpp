@@ -213,7 +213,9 @@ TStateFile::~TStateFile() {
     close(DirectoryFd);
 }
 
-std::unique_ptr<TStateFile> TStateFile::Open(const TString& directory, const TString& clusterId) {
+std::unique_ptr<TStateFile> TStateFile::Open(const TString& directory, const TString& clusterId,
+    const std::function<bool()>& failParentSyncForTests)
+{
     Require(!directory.empty(), "invalid state directory");
     Require(!clusterId.empty(), "invalid cluster_id");
     struct stat info;
@@ -230,6 +232,12 @@ std::unique_ptr<TStateFile> TStateFile::Open(const TString& directory, const TSt
     TFd input(openat(result->DirectoryFd, "state.json", O_RDONLY | O_CLOEXEC));
     if (input.Get() < 0) {
         Require(errno == ENOENT, "cannot open state.json");
+        // A previous startup may have created the directory but failed to sync
+        // its entry. Retry before creating state.json while holding the lock.
+        TFd parent(openat(result->DirectoryFd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        Require(parent.Get() >= 0, "cannot open parent of state directory");
+        Require(!(failParentSyncForTests && failParentSyncForTests()) && Sync(parent.Get()),
+            "cannot fsync parent of state directory");
         Require(result->Write(result->State).empty(), "cannot create state.json");
     } else {
         auto state = Decode(ReadState(input.Get()));

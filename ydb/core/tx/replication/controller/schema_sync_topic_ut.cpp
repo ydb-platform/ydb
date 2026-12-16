@@ -16,43 +16,6 @@ namespace {
 const TString SrcTopic = "/Root/src/topic";
 const TString DstTopic = "/Root/dst/topic";
 
-// Forwards everything to the tx proxy; holds TEvAllocateTxId while closed.
-class TTxProxyGate: public TActor<TTxProxyGate> {
-public:
-    static constexpr ui64 ReleaseTag = 0x7a11;
-
-    TTxProxyGate(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed,
-            std::shared_ptr<std::atomic<ui32>> held)
-        : TActor(&TThis::StateWork)
-        , Proxy(proxy)
-        , Closed(std::move(closed))
-        , HeldCount(std::move(held))
-    {
-    }
-
-    STATEFN(StateWork) {
-        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
-            for (auto& event : Held) {
-                TActivationContext::Forward(event, Proxy);
-            }
-            Held.clear();
-            return;
-        }
-        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvAllocateTxId && Closed->load()) {
-            Held.push_back(ev);
-            ++*HeldCount;
-            return;
-        }
-        TActivationContext::Forward(ev, Proxy);
-    }
-
-private:
-    const TActorId Proxy;
-    std::shared_ptr<std::atomic<bool>> Closed;
-    std::shared_ptr<std::atomic<ui32>> HeldCount;
-    TVector<TAutoPtr<IEventHandle>> Held;
-};
-
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
@@ -96,21 +59,6 @@ public:
         AlterTopic(Source, path, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(count, count));
     }
 
-    // Destination tx id allocations wait at the gate while held.
-    void HoldAllocateTxId(bool hold) {
-        auto& runtime = Destination.GetRuntime();
-        if (!TxProxyGate) {
-            const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
-            TxProxyGate = runtime.Register(new TTxProxyGate(proxy, AllocateHeld, AllocateHeldCount));
-            runtime.RegisterService(MakeTxProxyID(), TxProxyGate);
-        }
-        AllocateHeld->store(hold);
-        if (!hold) {
-            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
-        }
-    }
-
     TString ReplicationIssue() {
         const auto desc = Describe();
         if (!desc.GetState().HasError()) {
@@ -122,10 +70,6 @@ public:
         }
         return issues;
     }
-
-    std::shared_ptr<std::atomic<bool>> AllocateHeld = std::make_shared<std::atomic<bool>>(false);
-    std::shared_ptr<std::atomic<ui32>> AllocateHeldCount = std::make_shared<std::atomic<ui32>>(0);
-    TActorId TxProxyGate;
 
     TVector<TString> Consumers(const TString& path) {
         const auto desc = DescribeTopic(Source, path);
@@ -613,6 +557,52 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
         UNIT_ASSERT(!env.DstExists(DstTopic));
         UNIT_ASSERT(env.Consumers(SrcTopic).empty());
+    }
+
+    // The list is not persisted: the first round after a boot walks to rebuild it, whatever the version says.
+    Y_UNIT_TEST(TopicNotReplicatedSurvivesReboot) {
+        TTopicSyncEnv env({}, TSchemaSyncEnv::DefaultFlags());
+        env.WaitInitialRound();
+        env.CreateTopic(env.Source, SrcTopic);
+        const auto isListed = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            return AnyOf(desc.GetSchemaSync().GetNotReplicated(), [](const auto& path) { return path.EndsWith("/topic"); });
+        };
+        env.WaitFor([&] { return isListed(env.Describe()); }, "topic listed as not replicated");
+
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncWalkIntervalSeconds(600);
+        env.WaitRound();
+        env.RebootController();
+        for (int i = 0; i < 2; ++i) {
+            const auto desc = env.WaitRound();
+            UNIT_ASSERT_C(isListed(desc), desc.ShortDebugString());
+        }
+    }
+
+    // A topic split before it is first scanned is left out with topic replication on, also after a reboot.
+    Y_UNIT_TEST(SplitTopicBeforeFirstScanNotReplicated) {
+        TTopicSyncEnv env;
+        env.WaitInitialRound();
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'PAUSED');");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.CreateTopic(env.Source, SrcTopic);
+        env.SplitSourcePartition(SrcTopic, 0);
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'STANDBY');");
+
+        const auto isListed = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            return AnyOf(desc.GetSchemaSync().GetNotReplicated(), [](const auto& path) { return path.EndsWith("/topic"); });
+        };
+        const auto check = [&](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            UNIT_ASSERT_C(isListed(desc), desc.ShortDebugString());
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+            UNIT_ASSERT(!env.DstExists(DstTopic));
+        };
+        env.WaitFor([&] { return isListed(env.Describe()); }, "split topic listed as not replicated");
+        check(env.WaitRound());
+        env.RebootController();
+        check(env.WaitRound());
     }
 }
 

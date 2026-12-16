@@ -7,6 +7,7 @@
 #include "table_settings.h"
 #include "service_table.h"
 
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/protos/console_config.pb.h>
@@ -63,6 +64,16 @@ public:
         }
 
         OpType = *ops.begin();
+
+        // These requests bypass ModifyScheme and later propose with no user token.
+        // CDC operations still reach SchemeShard so it can recognize replication feeds.
+        if ((OpType == EOp::AddIndex || OpType == EOp::RebuildIndex || OpType == EOp::SetColumnConstraint)
+            && AppData()->FeatureFlags.GetEnableClientSchemaRestrictions()
+            && !IsClientSchemaModificationAllowed(AppData(), UserToken.Get()))
+        {
+            return Reply(StatusIds::PRECONDITION_FAILED, ClientSchemaModificationsDisabled,
+                NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
+        }
 
         Ydb::StatusIds::StatusCode code;
         TString error;

@@ -174,6 +174,11 @@ namespace NKikimr::NBlobDepot {
                 items.push_back(TReadItem{groupId, blobId, partOffset, ui32(partLen), outputOffset});
             } else {
                 TString key = value.S3Locator->MakeObjectName(Agent.S3BasePath);
+                // A single range or multi-GET can queue many independent S3 requests.
+                if (!TryCharge(sizeof(TS3Read) + sizeof(TRequestInFlight) + key.size())) {
+                    error = "S3 read exceeds agent request size limit";
+                    return false;
+                }
                 s3items.push_back(TS3ReadItem{std::move(key), partOffset, ui32(partLen), outputOffset});
             }
 
@@ -458,6 +463,9 @@ namespace NKikimr::NBlobDepot {
                     checkContext->Result->Status = NKikimrProto::ERROR;
                     checkContext->AddErrorReason(key, "invalid S3 value chain range");
                     continue;
+                }
+                if (!TryCharge(sizeof(TS3Read) + sizeof(TRequestInFlight) + key.size())) {
+                    return EndWithError(NKikimrProto::ERROR, "S3 read exceeds agent request size limit");
                 }
                 const ui32 len = value.SubrangeEnd - value.SubrangeBegin;
 

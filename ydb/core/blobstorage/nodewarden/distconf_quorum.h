@@ -4,7 +4,14 @@
 
 namespace NKikimr::NStorage {
 
-    bool HasSameConfigVoters(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs);
+    bool HasSameConfiguredDrives(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs);
+    using TConfigVoter = NKikimrBlobStorage::TEvNodeConfigGather::TCollectConfigs::TDiskIdentifier;
+    bool SameConfigVoter(const TConfigVoter& lhs, const TConfigVoter& rhs);
+    NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config);
+    bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks,
+        IOutputStream *out = nullptr);
+    bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> disks,
+        const TNodeWardenConfig& nwConfig, IOutputStream *out = nullptr);
 
     bool HasNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TNodeIdentifier> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, TStringStream *out,

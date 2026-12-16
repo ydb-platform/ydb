@@ -83,6 +83,11 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     void Handle(TEvPrivate::TEvAllowCreateStream::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
+        Permitted = true;
+        if (const auto state = std::exchange(ResumeState, nullptr)) {
+            Become(state);
+            return RetryCurrentOperation();
+        }
         CreateStream();
     }
 
@@ -351,7 +356,20 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     }
 
     void Retry() {
+        if (std::exchange(Permitted, false)) {
+            // Give the slot to other creators while the source is unavailable.
+            Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+            Released = true;
+        }
         Schedule(RetryDelay, new TEvents::TEvWakeup(RequestCookie));
+    }
+
+    void Resume() {
+        if (std::exchange(Released, false)) {
+            ResumeState = CurrentStateFunc();
+            return RequestPermission();
+        }
+        RetryCurrentOperation();
     }
 
     void RetryCurrentOperation() {
@@ -369,16 +387,16 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == RequestCookie) {
-            RetryCurrentOperation();
+            Resume();
         }
     }
 
     void Handle(TEvPrivate::TEvUpdateYdbProxy::TPtr& ev) {
         if (YdbProxy != ev->Get()->YdbProxy) {
             YdbProxy = ev->Get()->YdbProxy;
-            // Keep the controller's existing scheme-operation permission. Only
-            // replay the pending source operation, which may have committed.
-            RetryCurrentOperation();
+            // Keep the controller's existing scheme-operation permission (or ask again if a retry gave it back).
+            // Only replay the pending source operation, which may have committed.
+            Resume();
         }
     }
 
@@ -392,7 +410,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     void Cancel() {
         // Cancellation only releases the limiter; it must not change the
         // persisted stream state as a successful or failed creation would.
-        Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+        if (!Released) {
+            Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+        }
         PassAway();
     }
 
@@ -471,6 +491,9 @@ private:
     const bool ConsumerImportant;
     ETopicOperation TopicOperation = ETopicOperation::CreateConsumer;
     bool VerifyConsumerSettings = false;
+    bool Permitted = false;
+    bool Released = false; // gave the slot back for a retry
+    TReceiveFunc ResumeState = nullptr; // the operation to replay once permitted again
     const bool NeedCreate;
     const bool DescribeOnly;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;

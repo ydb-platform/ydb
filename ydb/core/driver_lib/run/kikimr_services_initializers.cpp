@@ -95,12 +95,7 @@
 #include <ydb/core/kafka_proxy/kafka_proxy.h>
 #include <ydb/core/kafka_proxy/kafka_transactions_coordinator.h>
 
-#include <ydb/core/kqp/common/kqp.h>
-#include <ydb/core/kqp/proxy_service/kqp_proxy_service.h>
-#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
-#include <ydb/services/scheme_secret/service.h>
-#include <ydb/core/kqp/compile_service/kqp_warmup_compile_actor.h>
-#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/kqp/common/warmup/warmup.h>
 
 #include <ydb/core/load_test/service_actor.h>
 
@@ -211,7 +206,6 @@
 #include <ydb/library/folder_service/folder_service.h>
 #include <ydb/library/folder_service/proto/config.pb.h>
 
-#include <ydb/library/yql/providers/s3/actors/yql_s3_actors_factory_impl.h>
 
 #include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
 #include <yql/essentials/parser/pg_wrapper/interface/comp_factory.h>
@@ -2597,94 +2591,6 @@ void TQuoterServiceInitializer::InitializeServices(NActors::TActorSystemSetup* s
         MakeQuoterServiceID(),
         TActorSetupCmd(CreateQuoterService(), TMailboxType::HTSwap, appData->SystemPoolId))
     );
-}
-
-TKqpServiceInitializer::TKqpServiceInitializer(
-        const TKikimrRunConfig& runConfig,
-        std::shared_ptr<TModuleFactories> factories,
-        IGlobalObjectStorage& globalObjects)
-    : IKikimrServicesInitializer(runConfig)
-    , Factories(std::move(factories))
-    , GlobalObjects(globalObjects)
-{}
-
-void TKqpServiceInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    bool enableKqp = true;
-    TVector<NKikimrKqp::TKqpSetting> settings;
-    if (Config.HasKQPConfig()) {
-        auto& kqpConfig = Config.GetKQPConfig();
-        if (kqpConfig.HasEnable()) {
-            enableKqp = kqpConfig.GetEnable();
-        }
-
-        for (auto& setting : kqpConfig.GetSettings()) {
-            settings.push_back(setting);
-        }
-    }
-
-    if (enableKqp) {
-        NKikimrKqp::TKqpSetting enableSpilling;
-        enableSpilling.SetName("_KqpEnableSpilling");
-        enableSpilling.SetValue(appData->EnableKqpSpilling ? "true" : "false");
-        settings.emplace_back(std::move(enableSpilling));
-
-        auto kqpProxySharedResources = std::make_shared<NKqp::TKqpProxySharedResources>();
-
-        const TString warmupDomainName = appData->DomainsInfo->Domain ? appData->DomainsInfo->Domain->Name : TString();
-        TDuration warmupDeadline;
-        if (NKqp::IsCompileCacheWarmupEnabled(Config.GetTableServiceConfig(), appData->TenantName, warmupDomainName)) {
-            auto warmupProto = Config.GetTableServiceConfig().GetCompileCacheWarmupConfig();
-            warmupDeadline = TDuration::Seconds(std::max(
-                warmupProto.GetHardDeadlineSeconds(), warmupProto.GetSoftDeadlineSeconds()));
-        }
-
-        // Create resource manager
-        auto rm = NKqp::CreateKqpResourceManagerActor(Config.GetTableServiceConfig().GetResourceManager(), nullptr,
-            {}, kqpProxySharedResources, NodeId, warmupDeadline);
-        setup->LocalServices.push_back(std::make_pair(
-            NKqp::MakeKqpRmServiceID(NodeId),
-            TActorSetupCmd(rm, TMailboxType::HTSwap, appData->UserPoolId)));
-
-        // We need to keep YqlLoggerScope alive as long as something may be trying to log
-        GlobalObjects.AddGlobalObject(std::make_shared<NYql::NLog::YqlLoggerScope>(
-            new NYql::NLog::TTlsLogBackend(new TNullLogBackend())));
-
-        auto proxy = NKqp::CreateKqpProxyService(Config.GetLogConfig(), Config.GetTableServiceConfig(),
-            Config.GetQueryServiceConfig(), Config.GetTliConfig(), std::move(settings), Factories->QueryReplayBackendFactory, std::move(kqpProxySharedResources),
-            NKqp::MakeKqpFederatedQuerySetupFactory(setup, appData, Config), NYql::NDq::CreateS3ActorsFactory()
-        );
-        setup->LocalServices.push_back(std::make_pair(
-            NKqp::MakeKqpProxyID(NodeId),
-            TActorSetupCmd(proxy, TMailboxType::HTSwap, appData->UserPoolId)));
-
-        auto describeSchemaSecretsService = NSecret::TDescribeSchemaSecretsServiceFactory().CreateService();
-        setup->LocalServices.push_back(std::make_pair(
-            NSecret::MakeDescribeSchemaSecretServiceId(NodeId),
-            TActorSetupCmd(describeSchemaSecretsService, TMailboxType::HTSwap, appData->UserPoolId)));
-
-        if (NKqp::IsCompileCacheWarmupEnabled(Config.GetTableServiceConfig(), appData->TenantName, warmupDomainName)) {
-            auto warmupConfig = NKqp::ImportWarmupConfigFromProto(Config.GetTableServiceConfig().GetCompileCacheWarmupConfig());
-
-            const ui32 cacheSize = Config.GetTableServiceConfig().GetCompileQueryCacheSize();
-            if (cacheSize > 0 && warmupConfig.MaxQueriesToLoad > cacheSize) {
-                warmupConfig.MaxQueriesToLoad = cacheSize;
-            }
-
-            TString database = appData->TenantName;
-            const TString& cluster = warmupDomainName;
-
-            TVector<NActors::TActorId> notifyActorIds = {
-                NKqp::MakeKqpRmServiceID(NodeId),
-                NKqp::MakeKqpProxyID(NodeId),
-                MakeGRpcServersManagerId(NodeId),
-                NGRpcService::CreateGrpcPublisherServiceActorId(),
-            };
-            auto warmupActor = NKqp::CreateKqpWarmupActor(warmupConfig, database, cluster, std::move(notifyActorIds));
-            setup->LocalServices.push_back(std::make_pair(
-                NKqp::MakeKqpWarmupActorId(NodeId),
-                TActorSetupCmd(warmupActor, TMailboxType::HTSwap, appData->UserPoolId)));
-        }
-    }
 }
 
 TScanGroupedMemoryLimiterInitializer::TScanGroupedMemoryLimiterInitializer(const TKikimrRunConfig& runConfig)

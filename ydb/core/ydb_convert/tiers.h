@@ -64,21 +64,18 @@ namespace NKikimr {
                 tier->SetGroupIndexesInDescriptor(tierSettings.group_indexes_in_descriptor());
             }
 
-            // TIER default contains only this request's settings. Inherited values live in family 0.
-            // A later ALTER entry can set the codec and clear an explicitly supplied level.
-            const bool defaultTierHasLevel = tierSettings.name() == "default"
-                && (tierSettings.has_compression_level() || tier->HasColumnCodecLevel());
             if (!NPrivate::ApplyFamilyCompressionSettings(tierSettings, tier, "tier", code, error)) {
                 return false;
             }
-            if (defaultTierHasLevel && tier->HasColumnCodec() && tier->GetColumnCodec() != NKikimrSchemeOp::ColumnCodecZSTD) {
-                *code = Ydb::StatusIds::BAD_REQUEST;
-                *error = "COMPRESSION_LEVEL is supported only for ZSTD compression";
-                return false;
+            // A later codec change can clear the level. Only inherited levels may be discarded.
+            if (tierSettings.has_compression_level()) {
+                ExplicitCompressionLevels[tierSettings.name()] = tierSettings.compression_level();
             }
 
             return NPrivate::ApplyFamilyCacheModeSettings(tierSettings, tier, "tier", code, error);
         }
+
+        bool FinalizeCompressionLevels(Ydb::StatusIds::StatusCode* code, TString* error);
 
     public:
         NKikimrSchemeOp::TPartitionConfig* const PartitionConfig;
@@ -86,6 +83,7 @@ namespace NKikimr {
 
     private:
         THashMap<TString, size_t> NamedTierIndex;
+        THashMap<TString, i32> ExplicitCompressionLevels;
     };
 
     // Apply after the table profile and before explicit column family settings.

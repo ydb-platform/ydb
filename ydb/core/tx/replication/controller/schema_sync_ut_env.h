@@ -15,6 +15,7 @@
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -71,6 +72,43 @@ private:
     std::shared_ptr<std::atomic<bool>> SchemaResultsClosed;
     TVector<TAutoPtr<IEventHandle>> Held;
     TVector<TAutoPtr<IEventHandle>> HeldSchemaResults;
+};
+
+// Forwards everything to the tx proxy; holds TEvAllocateTxId while closed.
+class TTxProxyGate: public TActor<TTxProxyGate> {
+public:
+    static constexpr ui64 ReleaseTag = 0x7a11;
+
+    TTxProxyGate(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed,
+            std::shared_ptr<std::atomic<ui32>> held)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+            for (auto& event : Held) {
+                TActivationContext::Forward(event, Proxy);
+            }
+            Held.clear();
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvAllocateTxId && Closed->load()) {
+            Held.push_back(ev);
+            ++*HeldCount;
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    TVector<TAutoPtr<IEventHandle>> Held;
 };
 
 // Two clusters; replication /Root/src -> /Root/dst created by ModifyScheme with SchemaSync in the config.
@@ -162,9 +200,14 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
-    // Waits for a round that started after now to complete.
-    NKikimrReplication::TEvDescribeReplicationResult WaitRound() {
-        const auto since = TInstant::Now();
+    // Whether a walk has completed after the given time.
+    bool WalkedAfter(TInstant since) {
+        const auto walk = Describe().GetSchemaSync().GetLastWalkTime();
+        return TInstant::Seconds(walk.seconds()) + TDuration::MicroSeconds(walk.nanos() / 1000) > since;
+    }
+
+    // Waits for a round that finishes after since.
+    NKikimrReplication::TEvDescribeReplicationResult WaitRound(TInstant since = TInstant::Now()) {
         NKikimrReplication::TEvDescribeReplicationResult result;
         WaitFor([&] {
             result = Describe();
@@ -302,6 +345,21 @@ public:
         }
     }
 
+    // Destination tx id allocations wait at the gate while held.
+    void HoldAllocateTxId(bool hold) {
+        auto& runtime = Destination.GetRuntime();
+        if (!TxProxyGate) {
+            const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
+            TxProxyGate = runtime.Register(new TTxProxyGate(proxy, AllocateHeld, AllocateHeldCount));
+            runtime.RegisterService(MakeTxProxyID(), TxProxyGate);
+        }
+        AllocateHeld->store(hold);
+        if (!hold) {
+            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
+                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
+        }
+    }
+
     // The factory must outlive the env.
     void SetMirrorReaderFactory(TMirrorReaderFactory& factory) {
         auto& runtime = Destination.GetRuntime();
@@ -435,6 +493,9 @@ public:
     std::shared_ptr<std::atomic<bool>> StopWorkerHeld = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> SchemaChangeResultHeld = std::make_shared<std::atomic<bool>>(false);
     TActorId ServiceGate;
+    std::shared_ptr<std::atomic<bool>> AllocateHeld = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<ui32>> AllocateHeldCount = std::make_shared<std::atomic<ui32>>(0);
+    TActorId TxProxyGate;
 };
 
 }

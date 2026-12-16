@@ -4,6 +4,21 @@
 
 namespace NKikimr {
 
+bool TTierManager::FinalizeCompressionLevels(Ydb::StatusIds::StatusCode* code, TString* error) {
+    for (const auto& [name, level] : ExplicitCompressionLevels) {
+        auto* tier = MutableNamedTier(name);
+        // SchemeShard checks the inherited codec when the request omits it.
+        if (tier->HasColumnCodec() && tier->GetColumnCodec() != NKikimrSchemeOp::ColumnCodecZSTD) {
+            *code = Ydb::StatusIds::BAD_REQUEST;
+            *error = "COMPRESSION_LEVEL is supported only for ZSTD compression";
+            return false;
+        }
+        tier->SetColumnCodecLevel(level);
+    }
+    ExplicitCompressionLevels.clear();
+    return true;
+}
+
 bool ApplyCreateTableTierSettings(
         const Ydb::Table::CreateTableRequest& request,
         NKikimrSchemeOp::TPartitionConfig* partitionConfig,
@@ -21,6 +36,9 @@ bool ApplyCreateTableTierSettings(
         if (!tiers.ApplyTierSettings(settings, code, error)) {
             return false;
         }
+    }
+    if (!tiers.FinalizeCompressionLevels(code, error)) {
+        return false;
     }
 
     const NKikimrSchemeOp::TFamilyDescription* defaultTier = nullptr;

@@ -981,6 +981,9 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
                 return false;
             }
         }
+        if (!tiers.FinalizeCompressionLevels(&code, &error)) {
+            return false;
+        }
 
         // Avoid altering partition config unless we changed something
         if (!families.Modified && !tiers.Modified && !hadPartitionConfig) {

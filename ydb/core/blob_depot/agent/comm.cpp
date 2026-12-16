@@ -70,6 +70,7 @@ namespace NKikimr::NBlobDepot {
         ManagedBridgeChild = msg.HasBridgeGroupGeneration();
         BlobDepotGeneration = msg.GetGeneration();
         HotWriteCreditEpoch = msg.GetHotWriteCreditEpoch();
+        SupportsHotWriteCreditRefill = msg.GetSupportsHotWriteCreditRefill();
         DecommitGroupId = msg.HasDecommitGroupId() ? std::make_optional(msg.GetDecommitGroupId()) : std::nullopt;
 
         THashSet<NKikimrBlobDepot::TChannelKind::E> vanishedKinds;
@@ -242,9 +243,10 @@ namespace NKikimr::NBlobDepot {
         HandlePendingEvent();
     }
 
-    bool TBlobDepotAgent::EnsureHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown) {
-        if (!HotWriteCreditEpoch || bytes <= HotWriteCreditAvailable) {
+    bool TBlobDepotAgent::ReserveHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown) {
+        if (bytes <= HotWriteCreditAvailable) {
             RemoveHotWriteCreditWaiter(query);
+            HotWriteCreditAvailable -= bytes;
             return true;
         }
         if (failOnSlowDown && (HotWriteCreditInFlight || !QueriesWaitingForHotWriteCredit.Empty())) {
@@ -252,15 +254,9 @@ namespace NKikimr::NBlobDepot {
             return false;
         }
         if (!query->HotWriteCreditNeeded) {
-            const ui64 waiterBytes = bytes + HotWriteCreditWaiterOverhead;
-            if (waiterBytes > MaxPendingEventBytes - HotWriteCreditQueueBytes) {
-                query->EndWithError(NKikimrProto::TRYLATER_SIZE, "hot write credit queue size limit exceeded");
-                return false;
-            }
             query->LimitHotWriteCreditWait();
             query->HotWriteCreditNeeded = bytes;
             query->HotWriteCreditFailOnSlowDown = failOnSlowDown;
-            HotWriteCreditQueueBytes += waiterBytes;
             QueriesWaitingForHotWriteCredit.PushBack(query);
         }
         ProcessHotWriteCreditQueue();
@@ -268,13 +264,9 @@ namespace NKikimr::NBlobDepot {
     }
 
     bool TBlobDepotAgent::RemoveHotWriteCreditWaiter(TQuery *query) {
-        const ui64 bytes = std::exchange(query->HotWriteCreditNeeded, 0);
-        if (!bytes) {
+        if (!std::exchange(query->HotWriteCreditNeeded, 0)) {
             return false;
         }
-        const ui64 waiterBytes = bytes + HotWriteCreditWaiterOverhead;
-        Y_DEBUG_ABORT_UNLESS(waiterBytes <= HotWriteCreditQueueBytes);
-        HotWriteCreditQueueBytes -= waiterBytes;
         static_cast<TIntrusiveListItem<TQuery, TPendingHotWriteCredit>&>(*query).Unlink();
         return true;
     }
@@ -323,7 +315,8 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TBlobDepotAgent::ScheduleReturnIdleHotWriteCredits() {
-        if (HotWriteCreditAvailable && !std::exchange(HotWriteCreditReturnScheduled, true)) {
+        // Older tablets rate-limit recalls and rely on the agent returning idle credit.
+        if (!SupportsHotWriteCreditRefill && HotWriteCreditAvailable && !std::exchange(HotWriteCreditReturnScheduled, true)) {
             TActivationContext::Schedule(TDuration::Seconds(1),
                 new IEventHandle(TEvPrivate::EvReturnIdleHotWriteCredits, 0, SelfId(), {}, nullptr, 0));
         }
@@ -331,7 +324,9 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::ReturnIdleHotWriteCredits() {
         HotWriteCreditReturnScheduled = false;
-        ReturnHotWriteCredits();
+        if (!SupportsHotWriteCreditRefill) {
+            ReturnHotWriteCredits();
+        }
     }
 
     void TBlobDepotAgent::ReturnHotWriteCredits() {

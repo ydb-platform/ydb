@@ -3,6 +3,7 @@
 #include <ydb/tools/pdisktool/lib/tabletdump.h>
 #include <ydb/tools/pdisktool/lib/tabletlog.h>
 
+#include <ydb/core/base/blobstorage_tablet_types.h>
 #include <ydb/core/base/logoblob.h>
 #include <ydb/core/erasure/erasure.h>
 #include <ydb/core/protos/tablet.pb.h>
@@ -15,7 +16,7 @@
 #include <ydb/core/tablet_flat/flat_part_writer.h>
 #include <ydb/core/tablet_flat/flat_row_state.h>
 #include <ydb/core/tablet_flat/flat_sausage_packet.h>
-#include <ydb/core/tablet_flat/flat_store_solid.h>
+#include <ydb/core/tablet_flat/flat_store_hotdog.h>
 #include <ydb/core/tablet_flat/flat_update_op.h>
 #include <ydb/core/tablet_flat/flat_writer_bundle.h>
 #include <ydb/core/tablet_flat/flat_writer_conf.h>
@@ -179,7 +180,8 @@ struct TRestored {
     }
 };
 
-void Restore(const TString& dir, TRestored& out, TMaybe<TErasureType> erasure = {}) {
+void Restore(const TString& dir, TRestored& out, TMaybe<ui32> expectedDataGroup,
+        TMaybe<TErasureType> erasure = {}) {
     TBlobStore store(erasure, out.Issues);
     UNIT_ASSERT(store.AddDirectory(dir));
     store.FlushIssues();
@@ -192,6 +194,15 @@ void Restore(const TString& dir, TRestored& out, TMaybe<TErasureType> erasure = 
     TTabletBoot boot(store, Tablet, out.Issues);
     if (!boot.Run(out.History)) {
         return;
+    }
+
+    // Dumping rows alone cannot detect a lost group because the offline store looks up blobs by TLogoBlobID.
+    if (expectedDataGroup) {
+        const auto parts = boot.Database().GetTableParts(TableId);
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 1u);
+        const auto* collection = parts.front()->GetPageCollection(0);
+        UNIT_ASSERT(collection->BackingSize());
+        UNIT_ASSERT_VALUES_EQUAL(collection->Glob(0).Group, *expectedDataGroup);
     }
 
     out.Options.Output = out.Output.Name();
@@ -564,7 +575,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         const TExport dir = MakeRedoLog();
 
         TRestored restored;
-        Restore(dir.Path(), restored);
+        Restore(dir.Path(), restored, Nothing());
         UNIT_ASSERT_C(restored.Ok, Complaints(restored.Issues));
         UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Tables.size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Tables[0].Name, "data");
@@ -591,7 +602,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         TRestored restored;
         restored.Options.Csv = true;
         restored.Options.IncludeErased = true;
-        Restore(dir.Path(), restored);
+        Restore(dir.Path(), restored, Nothing());
         UNIT_ASSERT_C(restored.Ok, Complaints(restored.Issues));
         UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Tables[0].File, "1_data.csv");
         UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Tables[0].Rows, 2u);
@@ -610,7 +621,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
 
         TRestored restored;
         restored.Options.TablesOnly = true;
-        Restore(dir.Path(), restored);
+        Restore(dir.Path(), restored, Nothing());
         UNIT_ASSERT(restored.Ok);
         UNIT_ASSERT(restored.Dump.Tables.empty());
         UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Rows, 0u);
@@ -645,7 +656,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         dir.PutWhole(1, 3, 0, 0, TLogEntryBuilder(1, 1).Confirmed(3).Ref(redo).Serialize());
 
         TRestored restored;
-        Restore(dir.Path(), restored);
+        Restore(dir.Path(), restored, Nothing());
         UNIT_ASSERT(restored.Ok);
 
         const auto lines = restored.Lines(TableId, "data");
@@ -657,12 +668,11 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
     // executor snapshot: this exercises the loader and the offline page reads.
     struct TWrittenPart {
         TVector<NPageCollection::TGlob> Blobs;
-        TVector<NPageCollection::TLargeGlobId> PageCollections;
-        TString Opaque;
+        NTable::TPartComponents Components{.Epoch = NTable::TEpoch::Zero()};
     };
 
     TWrittenPart WritePart(TIntrusiveConstPtr<NTable::TRowScheme> rowScheme,
-            const TVector<std::pair<ui64, TString>>& rows)
+            const TVector<std::pair<ui64, TString>>& rows, bool separateDataGroup)
     {
         NTabletFlatExecutor::NWriter::TConf conf;
         conf.Groups[0].Channel = 1;
@@ -672,6 +682,11 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         conf.ExtraChannel = 1;
         conf.ChannelsShares = NUtil::TChannelsShares({{1, 1.0f}});
         conf.Slots = {{ui8(1), ui32(0)}};
+        if (separateDataGroup) {
+            conf.Slots.front().Group = TGroupID(EGroupConfigurationType::Virtual, 1, 12).GetRaw();
+            conf.Slots.emplace_back(2, 0);
+            conf.PageTableChannel = 2;
+        }
 
         const TLogoBlobID base(Tablet, 1, 1, 0, 0, 0);
         NTabletFlatExecutor::NWriter::TBundle bundle(base, conf);
@@ -700,53 +715,46 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         for (const auto& one : results[0].PageCollections) {
             const auto* pack = CheckedCast<const NPageCollection::TPageCollection*>(
                 one.PageCollection.Get());
-            out.PageCollections.push_back(pack->LargeGlobId);
+            out.Components.PageCollectionComponents.emplace_back().Id = pack->GetId();
         }
-        out.Opaque = results[0].Overlay;
+        out.Components.Opaque = results[0].Overlay;
         return out;
     }
 
-    void FillBundle(NKikimrExecutorFlat::TLogTableSnap* snap, const TWrittenPart& part) {
-        snap->SetTable(TableId);
-        snap->SetCompactionLevel(255);
-        auto* bundle = snap->AddBundles();
-        for (const auto& largeGlobId : part.PageCollections) {
-            NTabletFlatExecutor::TLargeGlobIdProto::Put(
-                *bundle->AddPageCollections()->MutableLargeGlobId(), largeGlobId);
-        }
-        if (part.Opaque) {
-            bundle->SetOpaque(part.Opaque);
-        }
-        bundle->SetEpoch(NTable::TEpoch::Zero().ToProto());
-    }
-
-    Y_UNIT_TEST(PartEndToEnd) {
-        TSourceDb source;
-        const TString scheme = source.MakeScheme(1, 1);
-        const auto rowScheme = source.Db.GetRowScheme(TableId);
-
-        const TVector<std::pair<ui64, TString>> rows{{1, "one"}, {2, "two"}, {3, "three"}};
-        const auto part = WritePart(rowScheme, rows);
-        UNIT_ASSERT(part.Blobs);
-        UNIT_ASSERT(part.PageCollections);
-
-        TExport dir;
-        for (const auto& glob : part.Blobs) {
-            dir.PutGlob(glob.GId, glob.Data);
-        }
+    void PutPartSnapshot(TExport& dir, const TString& scheme, const TWrittenPart& part) {
         const auto alter = dir.PutWhole(1, 1, 0, CookieFor(EIdx::Alter), scheme);
 
         NKikimrExecutorFlat::TLogSnapshot snap;
         snap.SetSerial(1);
         PutLogoBlobId(snap.AddSchemeInfoBodies(), alter);
-        FillBundle(snap.AddDbParts(), part);
+        NTabletFlatExecutor::TPageCollectionProtoHelper::Snap(snap.AddDbParts(), part.Components, TableId, 255);
         const auto snapId = dir.PutWhole(1, 2, 0, CookieFor(EIdx::SnapLz4),
             Pack(snap.SerializeAsString()));
 
         dir.PutWhole(1, 2, 0, 0, TLogEntryBuilder(1, 2).Snapshot().Confirmed(0).Ref(snapId).Serialize());
+    }
+
+    void CheckPartEndToEnd(bool separateDataGroup) {
+        TSourceDb source;
+        const TString scheme = source.MakeScheme(1, 1);
+        const auto rowScheme = source.Db.GetRowScheme(TableId);
+
+        const TVector<std::pair<ui64, TString>> rows{{1, "one"}, {2, "two"}, {3, "three"}};
+        const auto part = WritePart(rowScheme, rows, separateDataGroup);
+        UNIT_ASSERT(part.Blobs);
+        UNIT_ASSERT(part.Components.PageCollectionComponents);
+        const auto& id = part.Components.PageCollectionComponents.front().Id;
+        UNIT_ASSERT_VALUES_EQUAL(id.Label().Channel(), separateDataGroup ? 2u : 1u);
+        UNIT_ASSERT_VALUES_EQUAL(id.DataGroup != id.LargeGlobId.Group, separateDataGroup);
+
+        TExport dir;
+        for (const auto& glob : part.Blobs) {
+            dir.PutGlob(glob.GId, glob.Data);
+        }
+        PutPartSnapshot(dir, scheme, part);
 
         TRestored restored;
-        Restore(dir.Path(), restored);
+        Restore(dir.Path(), restored, id.DataGroup);
         UNIT_ASSERT_C(restored.Ok, Complaints(restored.Issues));
 
         const auto lines = restored.Lines(TableId, "data");
@@ -757,6 +765,14 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         UNIT_ASSERT_VALUES_EQUAL(lines[3], "3\tthree");
     }
 
+    Y_UNIT_TEST(PartEndToEnd) {
+        CheckPartEndToEnd(false);
+    }
+
+    Y_UNIT_TEST(PartWithSeparateDataGroupEndToEnd) {
+        CheckPartEndToEnd(true);
+    }
+
     // The same part with its data blobs withheld: the part is dropped, the run reports it and the
     // remaining tables are still written.
     Y_UNIT_TEST(PartWithHeldBackBlobs) {
@@ -765,13 +781,13 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         const auto rowScheme = source.Db.GetRowScheme(TableId);
 
         const TVector<std::pair<ui64, TString>> rows{{1, "one"}, {2, "two"}};
-        const auto part = WritePart(rowScheme, rows);
+        const auto part = WritePart(rowScheme, rows, /* separateDataGroup */ false);
 
         TExport dir;
         // Only the page collection meta blobs are kept, so the loader cannot read the part.
         THashSet<TLogoBlobID> meta;
-        for (const auto& largeGlobId : part.PageCollections) {
-            for (const auto& id : largeGlobId.Blobs()) {
+        for (const auto& collection : part.Components.PageCollectionComponents) {
+            for (const auto& id : collection.Id.LargeGlobId.Blobs()) {
                 meta.insert(id);
             }
         }
@@ -780,19 +796,10 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
                 dir.PutGlob(glob.GId, glob.Data);
             }
         }
-        const auto alter = dir.PutWhole(1, 1, 0, CookieFor(EIdx::Alter), scheme);
-
-        NKikimrExecutorFlat::TLogSnapshot snap;
-        snap.SetSerial(1);
-        PutLogoBlobId(snap.AddSchemeInfoBodies(), alter);
-        FillBundle(snap.AddDbParts(), part);
-        const auto snapId = dir.PutWhole(1, 2, 0, CookieFor(EIdx::SnapLz4),
-            Pack(snap.SerializeAsString()));
-
-        dir.PutWhole(1, 2, 0, 0, TLogEntryBuilder(1, 2).Snapshot().Confirmed(0).Ref(snapId).Serialize());
+        PutPartSnapshot(dir, scheme, part);
 
         TRestored restored;
-        Restore(dir.Path(), restored);
+        Restore(dir.Path(), restored, Nothing());
         UNIT_ASSERT(restored.Ok);
 
         // The scheme is known, so the table is there, only without the rows of the dropped part.
@@ -820,7 +827,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         dir.PutWhole(1, 2, 0, 0, TLogEntryBuilder(1, 1).Confirmed(1).Body(Pack(redo)).Serialize());
 
         TRestored restored;
-        Restore(dir.Path(), restored);
+        Restore(dir.Path(), restored, Nothing());
         UNIT_ASSERT(!restored.Ok);
         UNIT_ASSERT(restored.Issues.HasErrors());
     }

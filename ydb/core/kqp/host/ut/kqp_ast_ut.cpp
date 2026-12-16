@@ -265,9 +265,19 @@ Y_UNIT_TEST_SUITE(KqpNewYqlAst) {
         UNIT_ASSERT_VALUES_EQUAL(optional.Type.Name.Spelling, "Int64");
         UNIT_ASSERT_VALUES_EQUAL(optional.Type.OptionalDepth, 1);
         const auto& decimal = As<TCast>(columns[3].Expression).Type;
-        UNIT_ASSERT_VALUES_EQUAL(decimal.Parameters[0], "22");
-        UNIT_ASSERT_VALUES_EQUAL(decimal.Parameters[1], "9");
+        LiteralIs(decimal.Parameters[0], "22");
+        LiteralIs(decimal.Parameters[1], "9");
         UNIT_ASSERT_VALUES_EQUAL(As<TCast>(columns[4].Expression).Type.Arguments[0].Name.Spelling, "Int32");
+    }
+
+    Y_UNIT_TEST(BoundDecimalTypeParameters) {
+        auto ast = Parse("SELECT CAST($x AS Decimal($precision, $scale)), CAST($x AS List<Decimal(12, $scale)>);");
+        const auto& decimal = As<TCast>(Select(*ast).Columns[0].Expression).Type;
+        UNIT_ASSERT_VALUES_EQUAL(As<TParameter>(decimal.Parameters[0]).Spelling, "$precision");
+        UNIT_ASSERT_VALUES_EQUAL(As<TParameter>(decimal.Parameters[1]).Spelling, "$scale");
+        const auto& nested = As<TCast>(Select(*ast).Columns[1].Expression).Type.Arguments[0];
+        LiteralIs(nested.Parameters[0], "12");
+        UNIT_ASSERT_VALUES_EQUAL(As<TParameter>(nested.Parameters[1]).Spelling, "$scale");
     }
 
     // A left fold at only one precedence level would misgroup INTERSECT with

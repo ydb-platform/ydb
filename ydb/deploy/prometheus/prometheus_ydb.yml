@@ -605,8 +605,9 @@ scrape_configs:
     file_sd_configs:
       - files:
         - ydbd-storage.yml
-  # Opt-in: detailed VDisk counters and background handle-class latency no longer belong to the
-  # ydb/vdisks job. Uncomment to collect them separately.
+  # Uncomment to collect VDisk details and background latency on upgraded nodes.
+  # During a rolling upgrade, keep the previous ydb/vdisks_async job alongside
+  # ydb/vdisks_extended until all storage nodes are upgraded.
   # - job_name: ydb/vdisks_extended
   #   scrape_interval: 120s
   #   scheme: https

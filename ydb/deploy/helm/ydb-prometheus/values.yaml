@@ -92,8 +92,11 @@ ydb:
     - counter: interconnect
     - counter: vdisks
       type: static
-    # Opt-in: detailed VDisk counters and background handle-class latency, scraped separately
-    # from vdisks.
+    # Opt in to VDisk details and background latency. During a rolling upgrade,
+    # uncomment both entries. Remove vdisks_async once all storage nodes are upgraded.
+    # - counter: vdisks_async
+    #   type: static
+    #   scrapeInterval: 120s
     # - counter: vdisks_extended
     #   type: static
     #   scrapeInterval: 120s

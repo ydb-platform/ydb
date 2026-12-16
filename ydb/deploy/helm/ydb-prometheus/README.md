@@ -10,6 +10,22 @@ This chart installs following resources:
 * Prometheus service-monitor object for internal cluster
 * Configmaps with Grafana dashboards
 
+## VDisk background latency during upgrades
+
+The PutAsyncBlob, GetDiscover and GetAsync panels need an optional storage scrape.
+The default `vdisks` scrape covers foreground latency. Enabling `vdisks_extended`
+also collects detailed VDisk counters.
+
+Before upgrading the first storage node, keep the existing `vdisks_async` entry
+and add `vdisks_extended` to `ydb.counters`. Both entries are shown in
+`values.yaml`. Keep the rest of the list because Helm replaces lists on override.
+Deploy the updated chart before rolling out the storage binaries.
+
+During the rollout, check that each storage node exports latency buckets through
+one of the two jobs. A node may lack the other endpoint. After the last storage
+node is upgraded, remove only `vdisks_async`. The dashboard continues to read
+retained samples under both metric names.
+
 ## Monitoring External YDB Cluster (bare metal or virtual machines)
 
 1. Set following in values.yaml:

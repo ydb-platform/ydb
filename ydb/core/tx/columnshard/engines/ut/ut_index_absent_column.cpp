@@ -23,8 +23,8 @@ constexpr ui32 MinMaxIndexId = 1001;
 constexpr ui32 BloomIndexId = 1002;
 constexpr ui32 RecordsCount = 5;
 
-// `pk` and a nullable `value` without a default; an inplace min_max index and an inplace bloom index on `value`.
-NOlap::ISnapshotSchema::TPtr MakeSchemaWithIndexesOnValue() {
+// `pk` and an optional `value` column with inplace min_max and bloom indexes on `value`.
+NOlap::ISnapshotSchema::TPtr MakeSchemaWithIndexesOnValue(bool hasValueColumn) {
     using namespace NOlap;
     auto storages = TTestStoragesManager::GetInstance();
     auto cache = std::make_shared<TSchemaObjectsCache>();
@@ -35,7 +35,9 @@ NOlap::ISnapshotSchema::TPtr MakeSchemaWithIndexesOnValue() {
         NArrow::NTest::TTestColumn("value", NScheme::TTypeInfo(NScheme::NTypeIds::Int32)),
     };
     *proto.MutableColumns()->Add() = columns[0].CreateColumn(PkColumnId);
-    *proto.MutableColumns()->Add() = columns[1].CreateColumn(ValueColumnId);
+    if (hasValueColumn) {
+        *proto.MutableColumns()->Add() = columns[1].CreateColumn(ValueColumnId);
+    }
     proto.AddKeyColumnNames("pk");
     proto.SetVersion(1);
 
@@ -99,7 +101,7 @@ Y_UNIT_TEST_SUITE(TIndexAbsentColumn) {
     // The payload must be a null TMinMax in the min_max binary format (ASCII '0'), not the generic one-byte placeholder:
     // TMinMax::FromBinaryString treats anything but '0' as a flag followed by lengths and values.
     Y_UNIT_TEST(MinMaxBuildsNull) {
-        const auto schema = MakeSchemaWithIndexesOnValue();
+        const auto schema = MakeSchemaWithIndexesOnValue(true);
         const TString data = BuildIndexOnAbsentColumn(*schema, MinMaxIndexId);
         UNIT_ASSERT_VALUES_EQUAL(data, TString("0"));
         UNIT_ASSERT_VALUES_EQUAL(data, TMinMax::MakeNull(arrow::int32()).ToBinaryString());
@@ -113,8 +115,46 @@ Y_UNIT_TEST_SUITE(TIndexAbsentColumn) {
 
     // The bit-set index keeps its compact one-byte payload for an absent column (all bits zero: nothing matches).
     Y_UNIT_TEST(BloomKeepsOneBytePlaceholder) {
-        const auto schema = MakeSchemaWithIndexesOnValue();
+        const auto schema = MakeSchemaWithIndexesOnValue(true);
         UNIT_ASSERT_VALUES_EQUAL(BuildIndexOnAbsentColumn(*schema, BloomIndexId), TString(1, '\0'));
+    }
+
+    Y_UNIT_TEST(SkipsIndexesOnDroppedColumn) {
+        const auto schema = MakeSchemaWithIndexesOnValue(false);
+        const auto& indexInfo = schema->GetIndexInfo();
+        const auto chunks = MakePkOnlyChunks(*schema);
+        const auto result =
+            indexInfo.AppendIndexes(chunks, NOlap::TTestStoragesManager::GetInstance(), RecordsCount, NOlap::IStoragesManager::DefaultStorageId);
+        UNIT_ASSERT(result.IsSuccess());
+        UNIT_ASSERT(result->GetSecondaryInplaceData().empty());
+        UNIT_ASSERT(result->GetExternalData() == chunks);
+        UNIT_ASSERT(indexInfo.HasIndexId(MinMaxIndexId));
+        UNIT_ASSERT(indexInfo.HasIndexId(BloomIndexId));
+    }
+
+    Y_UNIT_TEST(SkipsStoredIndexOnDroppedColumn) {
+        using namespace NOlap;
+        const auto schema = MakeSchemaWithIndexesOnValue(false);
+        const auto& indexInfo = schema->GetIndexInfo();
+        const auto index = indexInfo.GetIndexVerified(MinMaxIndexId);
+        const TString data = TMinMax::MakeNull(arrow::int32()).ToBinaryString();
+        std::vector<std::shared_ptr<IPortionDataChunk>> chunks = {
+            std::make_shared<NChunks::TPortionIndexChunk>(TChunkAddress(MinMaxIndexId, 0), RecordsCount, data.size(), data),
+        };
+
+        TIndexInfo::TSecondaryData secondaryData;
+        indexInfo
+            .ReuseIndexChunks(std::move(chunks), MinMaxIndexId, TTestStoragesManager::GetInstance(), RecordsCount,
+                IStoragesManager::DefaultStorageId, secondaryData)
+            .Validate();
+        UNIT_ASSERT(secondaryData.GetSecondaryInplaceData().empty());
+        UNIT_ASSERT(secondaryData.GetExternalData().empty());
+
+        UNIT_ASSERT(!indexInfo.GetIndexMetaMinMax(ValueColumnId));
+        const NIndexes::NRequest::TOriginalDataAddress addr(ValueColumnId);
+        const NArrow::NSSA::TIndexCheckOperation op(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true);
+        UNIT_ASSERT(indexInfo.FindSkipIndexes(addr, op).empty());
+        UNIT_ASSERT(!index->SerializeDataToJson(data, indexInfo).Has("data"));
     }
 }
 

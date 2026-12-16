@@ -121,9 +121,12 @@ bool TIndexMeta::IsAvailableType(const NScheme::TTypeInfo type) {
 }
 
 NJson::TJsonValue TIndexMeta::DoSerializeDataToJson(const TString& data, const TIndexInfo& indexInfo) const {
-    const auto& colFeatures = indexInfo.GetColumnFeaturesVerified(GetColumnId());
-    const auto minmax = NArrow::NAccessor::TMinMax::FromBinaryString(data, colFeatures.GetArrowField()->type());
-    const auto typeId = colFeatures.GetTypeInfo().GetTypeId();
+    const auto& colFeatures = indexInfo.GetColumnFeaturesOptional(GetColumnId());
+    if (!colFeatures) {
+        return NJson::JSON_NULL;
+    }
+    const auto minmax = NArrow::NAccessor::TMinMax::FromBinaryString(data, colFeatures->GetArrowField()->type());
+    const auto typeId = colFeatures->GetTypeInfo().GetTypeId();
 
     NJson::TJsonValue json;
 

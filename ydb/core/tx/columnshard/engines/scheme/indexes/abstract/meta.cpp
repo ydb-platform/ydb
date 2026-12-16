@@ -41,7 +41,10 @@ void IIndexMeta::SerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto)
 
 NJson::TJsonValue IIndexMeta::SerializeDataToJson(const TString& iChunk, const TIndexInfo& indexInfo) const {
     NJson::TJsonValue result = NJson::JSON_MAP;
-    result.InsertValue("data", DoSerializeDataToJson(iChunk, indexInfo));
+    auto data = DoSerializeDataToJson(iChunk, indexInfo);
+    if (data.IsDefined()) {
+        result.InsertValue("data", std::move(data));
+    }
     return result;
 }
 

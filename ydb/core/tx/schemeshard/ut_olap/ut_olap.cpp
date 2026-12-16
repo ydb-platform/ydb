@@ -5254,6 +5254,45 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    Y_UNIT_TEST(DropIndexedColumnRequiresDroppingItsIndex) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "key" Type: "Uint64" NotNull: true }
+                Columns { Name: "value" Type: "Int64" }
+                KeyColumnNames: "key"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertMinMaxIndex("Table", "value_max", "value"));
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { DropColumns { Name: "value" } }
+        )", {{NKikimrScheme::StatusSchemeError, "Cannot drop column 'value' used by index 'value_max'"}});
+        UNIT_ASSERT(ColumnTableHasColumn(DescribePrivatePath(runtime, "/MyRoot/Table"), "value"));
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/value_max"), {NLs::PathExist});
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema {
+                DropColumns { Name: "value" }
+                DropIndexes: "value_max"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(!ColumnTableHasColumn(DescribePrivatePath(runtime, "/MyRoot/Table"), "value"));
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/value_max"), {NLs::PathNotExist});
+    }
+
     Y_UNIT_TEST(AlterOwnerAfterReadOnlyCopy) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

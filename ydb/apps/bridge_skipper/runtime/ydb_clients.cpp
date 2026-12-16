@@ -821,8 +821,21 @@ TStateResult DecodeStateResult(
         view.Piles.emplace(TString(pile.PileName), static_cast<EPileState>(pile.State));
     }
     if (const auto& pending = result.GetPendingPileOperation()) {
-        const auto kind = pending->Kind == NYdb::NBridge::TPendingPileOperation::EKind::ADD ? "ADD"
-            : pending->Kind == NYdb::NBridge::TPendingPileOperation::EKind::REMOVE ? "REMOVE" : "UNKNOWN";
+        using EKind = NYdb::NBridge::TPendingPileOperation::EKind;
+        const char* kind = "UNKNOWN";
+        switch (pending->Kind) {
+            case EKind::ADD:
+                kind = "ADD";
+                break;
+            case EKind::REMOVE:
+                kind = "REMOVE";
+                break;
+            case EKind::ROLLBACK:
+                kind = "ROLLBACK";
+                break;
+            default:
+                break;
+        }
         view.Pending = TPendingOperation{kind, TString(pending->PileName), redactor.Redact(pending->ErrorReason)};
     }
     decoded.Error = ValidateClusterView(view);

@@ -396,6 +396,7 @@ TProgramPtr TProgramFactory::Create(
 }
 
 void TProgramFactory::SetProjectSettings(TProjectSettings settings) {
+    settings.ValidateParameters();
     ProjectSettings_ = std::move(settings);
 }
 
@@ -559,6 +560,11 @@ TProgram::TProgram(
     OperationOptions_.Runner = runner;
     UserDataStorage_->SetUrlPreprocessor(urlPreprocessing);
 
+    if (!ProjectSettings_.Parameters.AsMap().empty()) {
+        auto values = NYT::TNode::CreateMap();
+        ProjectSettings_.AddParameterDefaults(values);
+        ApplyParameters(values);
+    }
     if (QContext_) {
         if (UrlListerManager_) {
             UrlListerManager_ = NCommon::WrapUrlListerManagerWithQContext(UrlListerManager_, qContext);
@@ -687,25 +693,29 @@ void TProgram::SetParametersYson(const TString& parameters) {
         if (!node.IsMap()) {
             throw TErrorException(0) << "Invalid parameters: expected Map at first level";
         }
-
-        for (const auto& x : node.AsMap()) {
-            if (!x.second.IsMap()) {
-                throw TErrorException(0) << "Invalid parameters: expected Map at second level";
+        for (const auto& [name, value] : node.AsMap()) {
+            if (!value.IsMap()) {
+                throw TErrorException(0) << "expected Map at second level for parameter " << name;
             }
-
-            if (!x.second.HasKey("Data")) {
-                throw TErrorException(0) << "Invalid parameters: expected Data key";
+            if (!value.HasKey("Data")) {
+                throw TErrorException(0) << "expected Data key for parameter " << name;
             }
-
-            if (x.second.Size() != 1) {
-                throw TErrorException(0) << "Invalid parameters: expected Map with single element";
+            if (value.Size() != 1) {
+                throw TErrorException(0) << "expected Map with single element for parameter " << name;
             }
         }
+        ProjectSettings_.AddParameterDefaults(node);
     } catch (const std::exception& e) {
         ParametersIssue_ = ExceptionToIssue(e);
         return;
     }
+    ApplyParameters(node);
+    if (QContext_.CanWrite()) {
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = ParametersLabel}, parameters).GetValueSync();
+    }
+}
 
+void TProgram::ApplyParameters(const NYT::TNode& node) {
     OperationOptions_.ParametersYson = node;
     if (auto modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
         modules->SetParameters(node);
@@ -713,10 +723,6 @@ void TProgram::SetParametersYson(const TString& parameters) {
 
     if (UrlListerManager_) {
         UrlListerManager_->SetParameters(node);
-    }
-
-    if (QContext_.CanWrite()) {
-        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = ParametersLabel}, parameters).GetValueSync();
     }
 }
 
@@ -928,6 +934,12 @@ bool TProgram::CheckParameters() {
         return false;
     }
 
+    if (StrictConfigValidation_ && !ProjectSettings_.Parameters.AsMap().empty()) {
+        if (!ExprCtx_) {
+            ExprCtx_.Reset(new TExprContext(NextUniqueId_));
+        }
+        return ValidateProjectParameterDefaults(ProjectSettings_.Parameters, *ExprCtx_, *FunctionRegistry_);
+    }
     return true;
 }
 

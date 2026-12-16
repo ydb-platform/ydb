@@ -60,6 +60,7 @@ private:
     TMaybe<TNodePtr> PragmaStatement(const TRule_pragma_stmt& stmt);
     TMaybe<TNodePtr> ApplyPragma(const TString& prefix, const TString& pragma, const TString& normalizedPragma,
                                  TVector<TDeferredAtom>& values, bool pragmaValueDefault, bool allowTopLevelPragmas, bool hasLexicalScope, bool failOnUnknownPragma = true);
+    bool DeclareExternalParameters();
     bool ApplyProjectSettings(TVector<TNodePtr>& blocks);
     void AddStatementToBlocks(TVector<TNodePtr>& blocks, TNodePtr node);
     bool ParseTableStoreFeatures(std::map<TString, TDeferredAtom>& result, const TRule_alter_table_store_action& actions);

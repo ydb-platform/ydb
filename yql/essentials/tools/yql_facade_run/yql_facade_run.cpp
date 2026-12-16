@@ -253,8 +253,15 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     opts.AddLongOption("params-file", "Query parameters values in YSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
         Params = TFileInput(file).ReadAll();
     });
-    opts.AddLongOption("project-settings-json", "Project settings in JSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
-        ProjectSettings = ProjectSettingsFromJson(TFileInput(file).ReadAll());
+    opts.AddLongOption("project-settings-file", "Project settings in YSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
+        const auto yson = TFileInput(file).ReadAll();
+        NYT::TNode node;
+        try {
+            node = NYT::NodeFromYsonString(yson);
+        } catch (const std::exception& error) {
+            ythrow yexception() << "Failed to parse project settings YSON from " << file << ": " << error.what();
+        }
+        ProjectSettings = ProjectSettingsFromYson(node);
     });
     opts.AddLongOption("yson-attrs", "Provide operation yson attribues").Optional().RequiredArgument("VALUE").StoreResult(&YsonAttrs);
     opts.AddLongOption('G', "gateways", TStringBuilder() << "Used gateways, available: " << JoinSeq(",", SupportedGateways_)).DefaultValue(JoinSeq(",", GatewayTypes)).Handler1T<TString>([this](const TString& gateways) {

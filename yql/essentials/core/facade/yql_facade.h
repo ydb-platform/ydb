@@ -424,6 +424,7 @@ private:
     TTypeAnnotationContextPtr GetAnnotationContext() const;
     TTypeAnnotationContextPtr ProvideAnnotationContext(const TString& username);
     bool CollectUsedClusters();
+    void ApplyParameters(const NYT::TNode& node);
     bool CheckParameters();
     bool ValidateLangVersion();
 

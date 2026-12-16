@@ -28,6 +28,8 @@
 #include <yql/essentials/utils/yql_paths.h>
 #include <yql/essentials/public/udf/udf_log.h>
 
+#include <library/cpp/yson/node/node_io.h>
+
 #include <util/generic/scope.h>
 #include <util/string/ascii.h>
 #include <util/string/join.h>
@@ -4592,35 +4594,60 @@ TSourcePtr TSqlQuery::Build(const TRule_multiple_column_assignment& stmt) {
     }
 }
 
-TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
+bool TSqlQuery::DeclareExternalParameters() {
+    if (Mode_ != NSQLTranslation::ESqlMode::QUERY && Mode_ != NSQLTranslation::ESqlMode::DISCOVERY) {
+        return true;
+    }
+    TMap<TString, TNodePtr> declarations;
     if (Mode_ == NSQLTranslation::ESqlMode::QUERY) {
-        // inject externally declared named expressions
-        for (auto [name, type] : Ctx_.Settings.DeclaredNamedExprs) {
+        for (const auto& [name, type] : Ctx_.Settings.DeclaredNamedExprs) {
             if (name.empty()) {
                 Error() << "Empty names for externally declared expressions are not allowed";
-                return nullptr;
+                return false;
             }
             TString varName = "$" + name;
             if (IsAnonymousName(varName)) {
                 Error() << "Externally declared name '" << name << "' is anonymous";
-                return nullptr;
+                return false;
             }
 
             auto parsed = ParseType(type, *Ctx_.Pool, Ctx_.Issues, Ctx_.Pos());
             if (!parsed) {
                 Error() << "Failed to parse type for externally declared name '" << name << "'";
-                return nullptr;
+                return false;
             }
 
             TNodePtr typeNode = Unwrap(BuildBuiltinFunc(Ctx_, Ctx_.Pos(), "ParseType", {BuildLiteralRawString(Ctx_.Pos(), type)},
                                                         /*isYqlSelect=*/false));
-            PushNamedAtom(Ctx_.Pos(), varName);
-            // no duplicates are possible at this stage
-            bool isWeak = true;
-            Ctx_.DeclareVariable(varName, {}, typeNode, isWeak);
-            // avoid 'Symbol is not used' warning for externally declared expression
-            YQL_ENSURE(GetNamedNode(varName));
+            declarations.emplace(varName, std::move(typeNode));
         }
+    }
+    for (const auto& [name, parameter] : Ctx_.Settings.ProjectSettings.Parameters.AsMap()) {
+        if (name == "$" || IsAnonymousName(name)) {
+            Error() << "Invalid project parameter name '" << name << "'";
+            return false;
+        }
+        if (declarations.contains(name)) {
+            Error() << "Project parameter '" << name << "' is also present in DeclaredNamedExprs";
+            return false;
+        }
+        const auto schema = NYT::NodeToYsonString(parameter["Type"], NYT::NYson::EYsonFormat::Text);
+        declarations.emplace(name, new TCallNodeImpl(Ctx_.Pos(), "SqlTypeFromYson", {BuildQuotedAtom(Ctx_.Pos(), schema)}));
+    }
+    for (const auto& [varName, typeNode] : declarations) {
+        PushNamedAtom(Ctx_.Pos(), varName);
+        // no duplicates are possible at this stage
+        const bool isWeak = !Ctx_.Settings.ProjectSettings.Parameters.HasKey(varName);
+        Ctx_.DeclareVariable(varName, {}, typeNode, isWeak);
+        // avoid 'Symbol is not used' warning for externally declared expression
+        YQL_ENSURE(GetNamedNode(varName));
+    }
+    return true;
+}
+
+TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
+    if (!DeclareExternalParameters()) {
+        return nullptr;
     }
 
     const auto& query = ast.GetRule_sql_query();
@@ -4780,34 +4807,8 @@ bool TSqlQuery::ApplyProjectSettings(TVector<TNodePtr>& blocks) {
 }
 
 TNodePtr TSqlQuery::Build(const std::vector<::NSQLv1Generated::TRule_sql_stmt_core>& statements) {
-    if (Mode_ == NSQLTranslation::ESqlMode::QUERY) {
-        // inject externally declared named expressions
-        for (auto [name, type] : Ctx_.Settings.DeclaredNamedExprs) {
-            if (name.empty()) {
-                Error() << "Empty names for externally declared expressions are not allowed";
-                return nullptr;
-            }
-            TString varName = "$" + name;
-            if (IsAnonymousName(varName)) {
-                Error() << "Externally declared name '" << name << "' is anonymous";
-                return nullptr;
-            }
-
-            auto parsed = ParseType(type, *Ctx_.Pool, Ctx_.Issues, Ctx_.Pos());
-            if (!parsed) {
-                Error() << "Failed to parse type for externally declared name '" << name << "'";
-                return nullptr;
-            }
-
-            TNodePtr typeNode = Unwrap(BuildBuiltinFunc(Ctx_, Ctx_.Pos(), "ParseType", {BuildLiteralRawString(Ctx_.Pos(), type)},
-                                                        /*isYqlSelect=*/false));
-            PushNamedAtom(Ctx_.Pos(), varName);
-            // no duplicates are possible at this stage
-            bool isWeak = true;
-            Ctx_.DeclareVariable(varName, {}, typeNode, isWeak);
-            // avoid 'Symbol is not used' warning for externally declared expression
-            YQL_ENSURE(GetNamedNode(varName));
-        }
+    if (!DeclareExternalParameters()) {
+        return nullptr;
     }
 
     TVector<TNodePtr> blocks;

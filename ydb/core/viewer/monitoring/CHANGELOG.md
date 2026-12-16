@@ -1,5 +1,12 @@
 # Changelog
 
+## [22.3.0-hotfix.1](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.3.0...v22.3.0-hotfix.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **bridge:** backport Bridge UI updates to hotfix 22.3.0 ([#4739](https://github.com/ydb-platform/ydb-embedded-ui/issues/4739)) ([9362813](https://github.com/ydb-platform/ydb-embedded-ui/commit/936281310408c15be4ee849dd3decb52b805b26d))
+
 ## [22.3.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.2.0...v22.3.0) (2026-09-30)
 
 

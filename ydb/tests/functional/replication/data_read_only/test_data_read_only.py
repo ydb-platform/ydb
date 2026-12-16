@@ -262,14 +262,14 @@ class TestDataReadOnlyReplication(unittest.TestCase):
 
         assert wait_for(caught_up, timeout_seconds=TIMEOUT), f"Expected {expected!r}, got {rows(self.destination)!r}"
 
-    def test_switchover_from_backup_under_load(self):
+    def freeze_under_load(self, writer, *, first_key, pending_key):
         load_ready = Event()
         stop = Event()
 
-        def write_until_frozen(writer):
+        def write_until_frozen():
             written = []
             payloads = []
-            for first in count(4, LOAD_BATCH_SIZE):
+            for first in count(first_key, LOAD_BATCH_SIZE):
                 if stop.is_set():
                     break
                 keys = range(first, first + LOAD_BATCH_SIZE)
@@ -286,22 +286,8 @@ class TestDataReadOnlyReplication(unittest.TestCase):
                     load_ready.set()
             raise AssertionError("The source never rejected table writes")
 
-        with (
-            self.source_driver.topic_client.writer(f"{SOURCE}/events", partition_id=0) as writer,
-            ThreadPoolExecutor(max_workers=1) as executor,
-        ):
-            writer.write_with_ack(b"before-freeze", timeout=RPC_TIMEOUT)
-            set_data_read_only(self.source_channel, True)
-            with self.assertRaisesRegex(ydb.Error, FROZEN_WRITES):
-                write_rows(self.source, [2])
-            assert rows(self.source) == expected_rows([0, 1])
-            writer.write_with_ack(b"while-frozen", timeout=RPC_TIMEOUT)
-            set_data_read_only(self.source_channel, False)
-            write_rows(self.source, [3])
-            writer.write_with_ack(b"after-resume", timeout=RPC_TIMEOUT)
-            self.wait_for_rows(expected_rows([0, 1, 3]))
-
-            workload = executor.submit(write_until_frozen, writer)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            workload = executor.submit(write_until_frozen)
             try:
                 assert wait_for(
                     lambda: load_ready.is_set() or workload.done(),
@@ -314,8 +300,8 @@ class TestDataReadOnlyReplication(unittest.TestCase):
                 with self.source.checkout(timeout=RPC_TIMEOUT) as session, session.transaction() as pending:
                     settings = ydb.BaseRequestSettings().with_timeout(RPC_TIMEOUT)
                     pending.begin(settings=settings)
-                    upsert_rows(pending, [2], commit_tx=False)
-                    assert pending.tx_id, "The transaction with key 2 must be open before the freeze"
+                    upsert_rows(pending, [pending_key], commit_tx=False)
+                    assert pending.tx_id, f"The transaction with key {pending_key} must be open before the freeze"
                     assert not workload.done(), "The workload stopped before the freeze request"
 
                     set_data_read_only(self.source_channel, True)
@@ -324,11 +310,33 @@ class TestDataReadOnlyReplication(unittest.TestCase):
                 written, load_payloads = workload.result(timeout=TIMEOUT)
             finally:
                 stop.set()
-            writer.flush(timeout=RPC_TIMEOUT)
+
+        writer.flush(timeout=RPC_TIMEOUT)
+        return written, load_payloads
+
+    def test_switchover_from_backup_under_load(self):
+        with self.source_driver.topic_client.writer(f"{SOURCE}/events", partition_id=0) as writer:
+            writer.write_with_ack(b"before-freeze", timeout=RPC_TIMEOUT)
+            first_written, first_payloads = self.freeze_under_load(writer, first_key=4, pending_key=2)
+            writer.write_with_ack(b"while-frozen", timeout=RPC_TIMEOUT)
+            confirmed_keys = [0, 1, *first_written]
+            expected = expected_rows(confirmed_keys)
+            assert rows(self.source) == expected
+            self.wait_for_rows(expected)
+
+            set_data_read_only(self.source_channel, False)
+            resumed_key = confirmed_keys[-1] + 1
+            write_rows(self.source, [resumed_key])
+            writer.write_with_ack(b"after-resume", timeout=RPC_TIMEOUT)
+            confirmed_keys.append(resumed_key)
+            self.wait_for_rows(expected_rows(confirmed_keys))
+
+            second_written, second_payloads = self.freeze_under_load(writer, first_key=resumed_key + 1, pending_key=3)
             # The existing topic writer continues to send data after the row-table fence.
             writer.write_with_ack(b"source-frozen", timeout=RPC_TIMEOUT)
 
-        expected = expected_rows([0, 1, 3, *written])
+        confirmed_keys.extend(second_written)
+        expected = expected_rows(confirmed_keys)
         assert rows(self.source) == expected
         self.wait_for_rows(expected)
 
@@ -336,18 +344,19 @@ class TestDataReadOnlyReplication(unittest.TestCase):
             payloads = [
                 b"initial",
                 b"before-freeze",
+                *first_payloads,
                 b"while-frozen",
                 b"after-resume",
-                *load_payloads,
+                *second_payloads,
                 b"source-frozen",
             ]
             read_messages(reader, payloads)
             query(self.destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE="DONE");')
             self.wait_for_state("done")
 
-            last_key = written[-1] + 1
+            last_key = confirmed_keys[-1] + 1
             write_rows(self.destination, [last_key])
-            assert rows(self.destination) == expected_rows([0, 1, 3, *written, last_key])
+            assert rows(self.destination) == expected_rows([*confirmed_keys, last_key])
             assert rows(self.source) == expected
             with self.destination_driver.topic_client.writer(f"{DESTINATION}/events", partition_id=0) as writer:
                 writer.write_with_ack(b"destination-promoted", timeout=RPC_TIMEOUT)

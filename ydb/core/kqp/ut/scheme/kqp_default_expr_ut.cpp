@@ -1859,14 +1859,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.CheckQuerySucceeded();
     }
 
-    Y_UNIT_TEST(QueryBehindSplitStartsBeforeValidationCompletes) {
+    Y_UNIT_TEST(SplitResponseStartsQueuedCompilation) {
         TCompileAdmissionTest test;
         auto bootstraps = test.BlockWorkerBootstraps();
         Y_DEFER { bootstraps.Stop().Unblock(); };
         test.SendQuery(true);
         test.Runtime.WaitFor("admitted split", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-        test.SendValidation();
-        test.Runtime.WaitFor("admitted column validation", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
 
         test.SendQuery();
         const auto counters = test.Runtime.GetAppData().Counters->GetSubgroup("counters", "kqp");
@@ -1874,12 +1872,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT(compileQueue);
         test.Runtime.WaitFor("query queued behind split", [&] { return compileQueue->Val() == 1; }, TDuration::Seconds(30));
 
-        bootstraps.Stop().Unblock(1);
+        bootstraps.Stop().Unblock();
         UNIT_ASSERT(test.Runtime.GrabEdgeEvent<TEvKqp::TEvSplitResponse>(test.Edge, TDuration::Seconds(30)));
         test.CheckQuerySucceeded();
-        bootstraps.Unblock();
-        const auto validated = test.ReceiveValidation();
-        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(compileQueue->Val(), 0);
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationRejectsConcurrentRetry) {

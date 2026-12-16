@@ -32,7 +32,6 @@
 #include <util/string/escape.h>
 
 #include <algorithm>
-#include <variant>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
 
@@ -158,7 +157,7 @@ struct TKqpCompileRequest {
     void RestartPrepareFromText() {
         Uid = CreateGuidAsString();
         Attempt = {};
-        CompileQueueEnqueuedAt = TAppData::TimeProvider->Now();
+        CompileQueueEnqueuedAt = TInstant::Now();
     }
 
     bool CanShareCompilation() const { return !Attempt.HasExecutionSettingsOverride && !HasTempTables(); }
@@ -169,7 +168,7 @@ struct TKqpCompileRequest {
             && cache.LookupByUid(Uid, false).MatchesSource(Attempt.SourceEntry->Info);
     }
 
-    TInstant CompileQueueEnqueuedAt = TAppData::TimeProvider->Now();
+    TInstant CompileQueueEnqueuedAt = TInstant::Now();
 
     bool IsPastDeadline(TInstant now) const {
         return CompileSettings.Deadline && CompileSettings.Deadline < now;
@@ -205,32 +204,50 @@ public:
         : Counters(counters)
         , MaxSize(maxSize) {}
 
-    bool IsFull() const {
-        return Size() >= MaxSize;
-    }
+    std::optional<TKqpCompileRequest> Enqueue(TKqpCompileRequest&& request) {
+        if (Size() >= MaxSize) {
+            return request;
+        }
 
-    void Enqueue(TKqpCompileRequest&& request) {
-        auto it = Queue.emplace(Queue.end(), std::move(request));
+        Queue.push_back(std::move(request));
+        auto it = std::prev(Queue.end());
         QueryIndex[it->Query].insert(it);
+        return std::nullopt;
     }
 
-    std::optional<TKqpCompileRequest> Dequeue(TInstant now) {
-        for (auto it = Queue.begin(); it != Queue.end();) {
+    TMaybe<TKqpCompileRequest> Dequeue(const TInstant& now) {
+        auto it = Queue.begin();
+
+        while (it != Queue.end()) {
+            auto& request = *it;
             auto curIt = it++;
-            auto& request = *curIt;
+
             if (!request.IsIntrestedInResult()) {
-                EndQueryTraceSpan(request.WaitSpan, Ydb::StatusIds::CANCELLED);
-                EndQueryTraceSpan(request.CompileServiceSpan, Ydb::StatusIds::CANCELLED);
+                auto result = std::move(request);
+                EndQueryTraceSpan(result.WaitSpan, Ydb::StatusIds::CANCELLED);
+                EndQueryTraceSpan(result.CompileServiceSpan, Ydb::StatusIds::CANCELLED);
                 YDB_LOG_DEBUG_CTX(*TlsActivationContext, "Drop compilation request because session is not longer wait for response");
-                EraseQuery(curIt, request.Query);
+                if (auto qIt = QueryIndex.find(result.Query); qIt != QueryIndex.end()) {
+                    qIt->second.erase(curIt);
+                    if (qIt->second.empty()) {
+                        QueryIndex.erase(qIt);
+                    }
+                }
+                Queue.erase(curIt);
                 continue;
             }
 
-            if (!HasActiveRequest(request.Query)) {
+            if (!ActiveRequests.contains(request.Query)) {
                 auto result = std::move(request);
 
                 Counters->ReportCompileQueueWaitTime(now - result.CompileQueueEnqueuedAt);
-                EraseQuery(curIt, result.Query);
+                if (auto qIt = QueryIndex.find(result.Query); qIt != QueryIndex.end()) {
+                    qIt->second.erase(curIt);
+                    if (qIt->second.empty()) {
+                        QueryIndex.erase(qIt);
+                    }
+                }
+                Queue.erase(curIt);
 
                 return result;
             }
@@ -244,13 +261,12 @@ public:
         if (const auto* waiting = QueryIndex.FindPtr(active.Query)) {
             const auto now = TAppData::TimeProvider->Now();
             for (auto it : *waiting) {
-                const auto& request = *it;
                 // Leave canceled and expired V2 waiters to the regular dequeue path.
-                if (isolateContexts && (!request.IsIntrestedInResult() || request.IsPastDeadline(now))) {
+                if (isolateContexts && (!it->IsIntrestedInResult() || it->IsPastDeadline(now))) {
                     continue;
                 }
-                if ((!request.Attempt.RecompileByUid || request.Uid == active.Uid)
-                    && (!isolateContexts || CanJoinCompilation(active, request))) {
+                if ((!it->Attempt.RecompileByUid || it->Uid == active.Uid)
+                    && (!isolateContexts || CanJoinCompilation(active, *it))) {
                     result.push_back(it);
                 }
             }
@@ -291,26 +307,12 @@ public:
         return ActiveRequests.size();
     }
 
-    bool HasActiveRequest(const TKqpQueryId& query) const {
-        return ActiveRequests.contains(query);
-    }
-
     void AddActiveRequest(TKqpCompileRequest&& request) {
         auto result = ActiveRequests.emplace(request.Query, std::move(request));
         Y_ENSURE(result.second);
     }
 
 private:
-    void EraseQuery(TRequestsIterator it, const TKqpQueryId& query) {
-        auto qIt = QueryIndex.find(query);
-        Y_ENSURE(qIt != QueryIndex.end());
-        qIt->second.erase(it);
-        if (qIt->second.empty()) {
-            QueryIndex.erase(qIt);
-        }
-        Queue.erase(it);
-    }
-
     static bool CanJoinCompilation(const TKqpCompileRequest& active, const TKqpCompileRequest& waiting) {
         return active.CanShareCompilation() && waiting.CanShareCompilation()
             && ((!active.Attempt.SourceEntry && !waiting.Attempt.SourceEntry) || active.Uid == waiting.Uid);
@@ -460,9 +462,8 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
                 countDelivery(active);
             }
             for (auto it : waiting) {
-                const auto& request = *it;
-                countDelivery(request);
-                rule.ExplicitPrepare |= request.IsClientPrepare();
+                countDelivery(*it);
+                rule.ExplicitPrepare |= it->IsClientPrepare();
             }
             insertOnMiss = insertOnMiss || rule.ExplicitPrepare;
             rule.WaitForUid = EWaitForUid::ClientPrepares;
@@ -610,7 +611,7 @@ private:
 
         const auto now = ctx.Now();
         if (ValidationQueue.GetNextDeadline() <= now) {
-            ProcessQueue(ValidationQueue, ctx);
+            ProcessValidationQueue(ctx);
         }
         if (TInstant::MicroSeconds(record.GetDeadlineMicros()) <= now) {
             return ReplyValidationError(*ev, Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
@@ -642,11 +643,16 @@ private:
             return ReplyValidationError(*ev, Ydb::StatusIds::OVERLOADED,
                 "Exceeded column expression validation queue memory byte budget");
         }
-        TColumnExpressionValidationRequest request{std::move(ev), TAppData::TimeProvider->Now(), footprintBytes};
-        if (!Submit(ValidationQueue, request, ctx)) {
-            return ReplyValidationError(*request.Event, Ydb::StatusIds::OVERLOADED,
-                "Exceeded maximum number of requests in column expression validation queue.");
+        const auto enqueuedAt = TAppData::TimeProvider->Now();
+        if (ValidationQueue.IsFull()) {
+            ProcessValidationQueue(ctx);
+            if (ValidationQueue.IsFull() && !HasValidationSlot()) {
+                return ReplyValidationError(*ev, Ydb::StatusIds::OVERLOADED,
+                    "Exceeded maximum number of requests in column expression validation queue.");
+            }
         }
+        ValidationQueue.Enqueue({std::move(ev), enqueuedAt, footprintBytes});
+        ProcessValidationQueue(ctx);
     }
 
     void Handle(TEvTenantPool::TEvTenantPoolStatus::TPtr& ev) {
@@ -675,7 +681,7 @@ private:
         }
 
         ActiveColumnExpressionValidations.erase(active);
-        ProcessQueue(ValidationQueue, ctx);
+        ProcessValidationQueue(ctx);
     }
 
     void CheckDatabaseType() {
@@ -862,8 +868,7 @@ private:
 
         auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
         Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
-        ProcessQueue(RequestsQueue, ctx);
-        ProcessQueue(ValidationQueue, ctx);
+        ProcessValidationQueue(ctx);
     }
 
     void HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
@@ -1142,7 +1147,7 @@ private:
         if (compileResult->NeedToSplit) {
             Reply(compileRequest.Sender, compileResult, compileStats, ctx,
                 compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan));
-            ProcessQueue(RequestsQueue, ctx);
+            ProcessQueue(ctx);
             return;
         }
 
@@ -1255,7 +1260,7 @@ private:
                 compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan));
         }
 
-        ProcessQueue(RequestsQueue, ctx);
+        ProcessQueue(ctx);
     }
 
     void Handle(TEvKqp::TEvCompileInvalidateRequest::TPtr& ev, const TActorContext& ctx) {
@@ -1289,7 +1294,7 @@ private:
         if (tag == ScheduledValidationDeadline.MicroSeconds()) {
             ScheduledValidationDeadline = TInstant::Max();
             ValidationDeadlineCookie.Detach();
-            ProcessQueue(ValidationQueue, ctx);
+            ProcessValidationQueue(ctx);
         }
     }
 
@@ -1309,12 +1314,11 @@ private:
             return;
         }
         EraseIf(waiting, [&](auto it) {
-            auto& request = *it;
-            if (!rule.NeedsPublishedUid(request)) {
+            if (!rule.NeedsPublishedUid(*it)) {
                 return false;
             }
-            if (request.Attempt.SourceEntry) {
-                request.RestartPrepareFromText();
+            if (it->Attempt.SourceEntry) {
+                it->RestartPrepareFromText();
             }
             return true;
         });
@@ -1367,17 +1371,24 @@ private:
     void EnqueueCompileRequest(TKqpCompileRequest&& compileRequest, const TActorContext& ctx) {
         compileRequest.WaitSpan = compileRequest.CompileServiceSpan.CreateChild(
             TComponentTracingLevels::TQueryProcessor::Detailed, "Wait for compiler", NWilson::EFlags::AUTO_END);
-        if (!Submit(RequestsQueue, compileRequest, ctx)) {
-            EndQueryTraceSpan(compileRequest.WaitSpan, Ydb::StatusIds::OVERLOADED);
-            Counters->ReportCompileRequestRejected(compileRequest.DbCounters);
+        auto overflow = RequestsQueue.Enqueue(std::move(compileRequest));
+        if (overflow) {
+            EndQueryTraceSpan(overflow->WaitSpan, Ydb::StatusIds::OVERLOADED);
+            Counters->ReportCompileRequestRejected(overflow->DbCounters);
             YDB_LOG_WARN_CTX(ctx, "Requests queue size limit exceeded",
-                {"sender", compileRequest.Sender},
+                {"sender", overflow->Sender},
                 {"queueSize", RequestsQueue.Size()});
             NYql::TIssue issue(NYql::TPosition(),
                 "Exceeded maximum number of requests in compile service queue.");
-            ReplyError(compileRequest.Sender, "", Ydb::StatusIds::OVERLOADED, {issue}, ctx,
-                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan));
+            ReplyError(overflow->Sender, "", Ydb::StatusIds::OVERLOADED, {issue}, ctx,
+                overflow->Cookie, std::move(overflow->Orbit), std::move(overflow->CompileServiceSpan));
+            // A PREPARE retry can reach this path just after freeing an active slot.
+            ProcessQueue(ctx);
+            return;
         }
+        YDB_LOG_DEBUG_CTX(ctx, "Added request to queue",
+            {"queueSize", RequestsQueue.Size()});
+        ProcessQueue(ctx);
     }
 
     void Handle(TEvKqp::TEvSplitResponse::TPtr& ev, const TActorContext& ctx) {
@@ -1387,7 +1398,7 @@ private:
         EndQueryTraceSpan(compileRequest.WaitSpan, ev->Get()->Status);
         EndQueryTraceSpan(compileRequest.CompileServiceSpan, ev->Get()->Status);
         ctx.Send(compileRequest.Sender, ev->Release(), 0, compileRequest.Cookie);
-        ProcessQueue(RequestsQueue, ctx);
+        ProcessQueue(ctx);
     }
 
 private:
@@ -1427,37 +1438,9 @@ private:
         return QueryCache->Publish(WithNewUid(*compileResult, std::move(query)), {.OnMiss = ECacheMissPolicy::Insert}).Evicted;
     }
 
-    bool HasCompileSlot() const {
-        return RequestsQueue.ActiveRequestsCount() < TableServiceConfig.GetCompileMaxActiveRequests();
-    }
-
     bool HasValidationSlot() const {
         return ActiveColumnExpressionValidations.size()
             < TableServiceConfig.GetColumnExpressionValidationConfig().GetMaxActiveRequests();
-    }
-
-    bool CanStart(const TKqpCompileRequest& request) const {
-        return HasCompileSlot() && !RequestsQueue.HasActiveRequest(request.Query);
-    }
-
-    bool CanStart(const TColumnExpressionValidationRequest&) const {
-        return HasValidationSlot();
-    }
-
-    // Moves from the request only if it can wait or run immediately.
-    template <class TQueue, class T>
-    bool Submit(TQueue& queue, T& request, const TActorContext& ctx) {
-        if (queue.IsFull()) {
-            // Give older runnable requests their slots before testing the new request.
-            ProcessQueue(queue, ctx);
-            if (queue.IsFull() && !CanStart(request)) {
-                return false;
-            }
-        }
-        // A request with an idle slot can pass through a full queue without waiting.
-        queue.Enqueue(std::move(request));
-        ProcessQueue(queue, ctx);
-        return true;
     }
 
     void ScheduleValidationDeadline(const TActorContext& ctx) {
@@ -1474,35 +1457,23 @@ private:
         }
     }
 
-    void ProcessQueue(TKqpRequestsQueue& queue, const TActorContext& ctx) {
-        const auto processStartedAt = TAppData::TimeProvider->Now();
-        while (HasCompileSlot()) {
-            auto request = queue.Dequeue(processStartedAt);
-            if (!request) {
-                break;
-            }
-            Dispatch(std::move(*request), ctx);
-        }
-        *Counters->CompileQueueSize = queue.Size();
-    }
-
-    void ProcessQueue(TColumnExpressionValidationQueue& queue, const TActorContext& ctx) {
-        queue.Expire(ctx.Now(), [&](const IEventHandle& request) {
+    void ProcessValidationQueue(const TActorContext& ctx) {
+        ValidationQueue.Expire(ctx.Now(), [&](const IEventHandle& request) {
             ReplyValidationError(request, Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
         });
         const auto processStartedAt = TAppData::TimeProvider->Now();
         while (HasValidationSlot()) {
-            auto request = queue.Dequeue(processStartedAt);
+            auto request = ValidationQueue.Dequeue(processStartedAt);
             if (!request) {
                 break;
             }
-            Dispatch(std::move(*request), ctx);
+            StartValidation(std::move(*request), ctx);
         }
-        *Counters->ColumnExpressionValidationQueueSize = queue.Size();
+        *Counters->ColumnExpressionValidationQueueSize = ValidationQueue.Size();
         ScheduleValidationDeadline(ctx);
     }
 
-    void Dispatch(TColumnExpressionValidationRequest&& request, const TActorContext& ctx) {
+    void StartValidation(TColumnExpressionValidationRequest&& request, const TActorContext& ctx) {
         auto& ev = request.Event;
         const auto& record = ev->Get()->Record;
         if (TInstant::MicroSeconds(record.GetDeadlineMicros()) <= ctx.Now()) {
@@ -1521,19 +1492,35 @@ private:
             KqpSettings, ModuleResolverState));
     }
 
-    void Dispatch(TKqpCompileRequest&& request, const TActorContext& ctx) {
-        if (request.IsPastDeadline(TAppData::TimeProvider->Now())) {
-            YDB_LOG_DEBUG_CTX(ctx, "Compilation timed out",
-                {"sender", request.Sender},
-                {"deadline", request.CompileSettings.Deadline});
+    void ProcessQueue(const TActorContext& ctx) {
+        auto maxActiveRequests = TableServiceConfig.GetCompileMaxActiveRequests();
+        TInstant processStartedAt = TInstant::Now();
+        while (RequestsQueue.ActiveRequestsCount() < maxActiveRequests) {
+            auto request = RequestsQueue.Dequeue(processStartedAt);
+            if (!request) {
+                break;
+            }
 
-            EndQueryTraceSpan(request.WaitSpan, Ydb::StatusIds::TIMEOUT);
-            Counters->ReportCompileRequestTimeout(request.DbCounters);
+            if (request->IsPastDeadline(TAppData::TimeProvider->Now())) {
+                YDB_LOG_DEBUG_CTX(ctx, "Compilation timed out",
+                    {"sender", request->Sender},
+                    {"deadline", request->CompileSettings.Deadline});
 
-            NYql::TIssue issue(NYql::TPosition(), "Compilation timed out.");
-            return ReplyError(request.Sender, "", Ydb::StatusIds::TIMEOUT, {issue}, ctx,
-                request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan));
+                EndQueryTraceSpan(request->WaitSpan, Ydb::StatusIds::TIMEOUT);
+                Counters->ReportCompileRequestTimeout(request->DbCounters);
+
+                NYql::TIssue issue(NYql::TPosition(), "Compilation timed out.");
+                ReplyError(request->Sender, "", Ydb::StatusIds::TIMEOUT, {issue}, ctx,
+                    request->Cookie, std::move(request->Orbit), std::move(request->CompileServiceSpan));
+            } else {
+                StartCompilation(std::move(*request), ctx);
+            }
         }
+
+        *Counters->CompileQueueSize = RequestsQueue.Size();
+    }
+
+    void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
         TOptimizerInput optimizerInput;
         request.Attempt.EnablePreCboCache = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()

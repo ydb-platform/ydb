@@ -4130,7 +4130,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 response->Get()->Record.DebugString());
         };
         execute("UPSERT INTO `/MyRoot/Table` (key, a, marker) VALUES "
-            "(1u,41,7),(2u,51,7),(3u,61,7),(4u,71,7),(5u,81,7),(6u,91,7);");
+            "(1u,41,7),(2u,51,7),(3u,61,7),(4u,71,7),(5u,81,7),(6u,91,7),(10u,NULL,7);");
         TActorId workerId;
         ui64 taskId = 0;
         size_t submissions = 0, finishes = 0;
@@ -4156,7 +4156,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return record.HasFillIfUnset() && record.GetFillIfUnset().GetBuildIndexId() == buildId;
         });
         auto buildRequest = MakeStoredGeneratedIncrementRequest(runtime, buildId);
-        buildRequest->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(6);
+        buildRequest->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(7);
         SendStoredGeneratedBuildRequest(runtime, sender, std::move(buildRequest));
         runtime.WaitFor("evaluated conditional backfill", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
@@ -4164,13 +4164,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL(finishes, 0u);
         UNIT_ASSERT(!lease.expired());
         const auto pending = uploads.front()->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL(pending.RowsSize(), 6);
+        UNIT_ASSERT_VALUES_EQUAL(pending.RowsSize(), 7);
         THashMap<ui32, i32> evaluated;
         for (const auto& row : pending.GetRows()) {
             const TSerializedCellVec key(row.GetKeyColumns());
             const TSerializedCellVec value(row.GetValueColumns());
             UNIT_ASSERT_VALUES_EQUAL(key.GetCells().size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(value.GetCells().size(), 1u);
+            if (key.GetCells()[0].AsValue<ui32>() == 10) {
+                UNIT_ASSERT(value.GetCells()[0].IsNull());
+                continue;
+            }
             UNIT_ASSERT(!value.GetCells()[0].IsNull());
             evaluated.emplace(key.GetCells()[0].AsValue<ui32>(), value.GetCells()[0].AsValue<i32>());
         }
@@ -4181,14 +4185,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto check = [&] {
             const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g", "marker"});
             const auto rows = NClient::TValue::Create(data)["Result"]["List"];
-            UNIT_ASSERT_VALUES_EQUAL_C(rows.Size(), 6u, data.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(rows.Size(), 7u, data.DebugString());
             THashSet<ui32> keys;
             for (size_t i = 0; i < rows.Size(); ++i) {
                 const ui32 key = static_cast<ui32>(rows[i]["key"]);
                 UNIT_ASSERT(keys.insert(key).second);
-                UNIT_ASSERT(key == 1 || key == 2 || key == 4 || key == 5 || key == 6 || key == 7);
+                UNIT_ASSERT(key == 1 || key == 2 || key == 4 || key == 5 || key == 6 || key == 7 || key == 10);
                 const i32 expected = key == 1 ? 99 : key == 4 ? 170 : key == 7 ? 110 : i32(key * 10 + 31);
-                if (key == 2) {
+                if (key == 2 || key == 10) {
                     UNIT_ASSERT_C(rows[i]["a"].IsNull() && rows[i]["g"].IsNull(), data.DebugString());
                 } else {
                     UNIT_ASSERT_VALUES_EQUAL_C(rows[i]["a"].GetDataType(), NScheme::NTypeIds::Int32, data.DebugString());
@@ -4202,7 +4206,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         execute("UPDATE `/MyRoot/Table` SET a = 99 WHERE key = 1u;");
         const auto committed = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g"});
         const auto committedRows = NClient::TValue::Create(committed)["Result"]["List"];
-        UNIT_ASSERT_VALUES_EQUAL(committedRows.Size(), 6u);
+        UNIT_ASSERT_VALUES_EQUAL(committedRows.Size(), 7u);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(committedRows[0]["key"]), 1u);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(committedRows[0]["a"]), 99);
         UNIT_ASSERT_VALUES_EQUAL_C(committedRows[0]["g"].GetDataType(), NScheme::NTypeIds::Int32, committed.DebugString());
@@ -4213,12 +4217,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         execute("UPDATE `/MyRoot/Table` SET marker = 8 WHERE key = 6u;");
         const auto beforeRelease = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g"});
         const auto beforeRows = NClient::TValue::Create(beforeRelease)["Result"]["List"];
-        UNIT_ASSERT_VALUES_EQUAL(beforeRows.Size(), 6u);
+        UNIT_ASSERT_VALUES_EQUAL(beforeRows.Size(), 7u);
         THashSet<ui32> beforeKeys;
         for (size_t i = 0; i < beforeRows.Size(); ++i) {
             const ui32 key = static_cast<ui32>(beforeRows[i]["key"]);
             UNIT_ASSERT(beforeKeys.insert(key).second);
-            if (key == 2) {
+            if (key == 2 || key == 10) {
                 UNIT_ASSERT(beforeRows[i]["a"].IsNull());
                 UNIT_ASSERT(beforeRows[i]["g"].IsNull());
             } else if (key == 5) {
@@ -4269,6 +4273,31 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedBrokerUsage(runtime, {shard}, 0, 0);
         UNIT_ASSERT_VALUES_EQUAL(GeneratedCounter(runtime, "UploadBufferBytes")->Val(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(GeneratedCounter(runtime, "QueuedResultBytes")->Val(), 0u);
+
+        // Compare the internal backfill boundary with the real SQL writer on equal typed inputs after publication.
+        execute("UPSERT INTO `/MyRoot/Table` (key,a,marker) VALUES (8u,81,7),(9u,NULL,7);");
+        execute("UPDATE `/MyRoot/Table` SET a = 81 WHERE key = 6u;");
+        execute("UPDATE `/MyRoot/Table` SET a = NULL WHERE key = 7u;");
+        const auto parity = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g"});
+        const auto parityRows = NClient::TValue::Create(parity)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(parityRows.Size(), 9u);
+        ui32 equalValues = 0;
+        ui32 equalNulls = 0;
+        for (size_t i = 0; i < parityRows.Size(); ++i) {
+            const ui32 key = static_cast<ui32>(parityRows[i]["key"]);
+            if (key == 5 || key == 6 || key == 8) {
+                UNIT_ASSERT_VALUES_EQUAL_C(parityRows[i]["a"].GetDataType(), NScheme::NTypeIds::Int32, parity.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(parityRows[i]["g"].GetDataType(), NScheme::NTypeIds::Int32, parity.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(parityRows[i]["a"]), 81);
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(parityRows[i]["g"]), 82);
+                ++equalValues;
+            } else if (key == 2 || key == 7 || key == 9 || key == 10) {
+                UNIT_ASSERT_C(parityRows[i]["a"].IsNull() && parityRows[i]["g"].IsNull(), parity.DebugString());
+                ++equalNulls;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(equalValues, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(equalNulls, 4u);
     }
 
     Y_UNIT_TEST(PublishedGeneratedColumnSurvivesUnlockAdmissionFailure) {

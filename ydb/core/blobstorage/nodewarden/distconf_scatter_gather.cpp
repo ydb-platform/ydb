@@ -172,6 +172,10 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::IssueScatterTaskForNode(ui32 nodeId, TBoundNode& info, ui64 cookie, TScatterTask& task) {
+        if (task.Request.HasVotingLayout() && std::ranges::none_of(task.Request.GetVotingLayout().GetDisks(),
+                [&](const auto& disk) { return info.BoundNodeIds.contains(TNodeIdentifier(disk.GetNodeId())); })) {
+            return;
+        }
         if (!info.ReportedSubtreeHeight && IsTimedScatterRequest(task.Request)
                 && std::ranges::any_of(info.ExpiredScatterTasks, [](const auto& item) {
                     return item.second <= TActivationContext::Monotonic();

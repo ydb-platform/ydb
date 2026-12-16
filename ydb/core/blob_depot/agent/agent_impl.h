@@ -632,11 +632,12 @@ namespace NKikimr::NBlobDepot {
 
         ui64 HotWriteCreditEpoch = 0;
         ui64 HotWriteCreditAvailable = 0;
+        bool SupportsHotWriteCreditRefill = false;
         bool HotWriteCreditInFlight = false;
         bool HotWriteCreditReturnScheduled = false;
         TIntrusiveList<TQuery, TPendingHotWriteCredit> QueriesWaitingForHotWriteCredit;
 
-        bool EnsureHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown);
+        bool ReserveHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown);
         bool RemoveHotWriteCreditWaiter(TQuery *query);
         void ProcessHotWriteCreditQueue();
         void ScheduleReturnIdleHotWriteCredits();

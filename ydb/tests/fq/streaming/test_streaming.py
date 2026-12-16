@@ -4,6 +4,7 @@ import pytest
 import random
 import string
 import time
+from datetime import datetime, timezone
 from typing import Callable
 
 import ydb
@@ -3007,25 +3008,27 @@ FROM `{table_name}`"""
         join_row_table = f"test_join_and_other_ops_join_row_table_{local_topics!s:.1}_{additional_operator}"
         join_column_table = f"test_join_and_other_ops_join_column_table_{local_topics!s:.1}_{additional_operator}"
         output_table = f"test_join_and_other_ops_output_table_{local_topics!s:.1}_{additional_operator}"
-        kikimr.ydb_client.query(f"""
-            CREATE TABLE `{join_row_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key)
-            );
-            CREATE TABLE `{join_column_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key)
-            ) WITH (
-                STORE = COLUMN
-            );
-            CREATE TABLE `{output_table}` (
-                Key Int32 NOT NULL,
-                Value String NOT NULL,
-                PRIMARY KEY (Key, Value)
-            );
-        """)
+
+        def create_empty_table(name: str, primary_key: list[str], store: str) -> None:
+            # The SDK retries the whole query, even when a CREATE has already taken effect.
+            kikimr.ydb_client.query(f"""
+                CREATE TABLE IF NOT EXISTS `{name}` (
+                    Key Int32 NOT NULL,
+                    Value String NOT NULL,
+                    PRIMARY KEY ({", ".join(primary_key)})
+                ) WITH (STORE = {store});
+            """)
+            path = f"{kikimr.get_database_name()}/{name}"
+            table = kikimr.ydb_client.driver.table_client.describe_table(path)
+            columns = {column.name: column.type for column in table.columns}
+            assert columns == {"Key": ydb.PrimitiveType.Int32, "Value": ydb.PrimitiveType.String}, path
+            assert table.primary_key == primary_key, path
+            assert table.is_column_table() == (store == "COLUMN"), path
+            assert not kikimr.ydb_client.query(f"SELECT * FROM `{name}` LIMIT 1")[0].rows, path
+
+        create_empty_table(join_row_table, ["Key"], "ROW")
+        create_empty_table(join_column_table, ["Key"], "COLUMN")
+        create_empty_table(output_table, ["Key", "Value"], "ROW")
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_row_table}`
                 (Key, Value)
@@ -3812,30 +3815,45 @@ FROM `{table_name}`"""
         tasks_before_scaling = streaming_query_tasks_count()
         assert tasks_before_scaling > 0
 
-        def retry_count() -> int:
-            result_sets = kikimr.ydb_client.query(
-                f'SELECT RetryCount FROM `.sys/streaming_queries` WHERE Path = "{path}";'
-            )
+        def query_state():
+            result_sets = kikimr.ydb_client.query(f"""
+                SELECT RetryCount, Status, LastFailAt, LastExecutionId, Issues
+                FROM `.sys/streaming_queries` WHERE Path = "{path}";
+            """)
             assert len(result_sets) == 1
             assert len(result_sets[0].rows) == 1
-            return result_sets[0].rows[0]["RetryCount"]
+            return {"observed_at": datetime.now(timezone.utc).isoformat(), **result_sets[0].rows[0]}
 
-        retry_count_before_scaling = retry_count()
+        before = query_state()
+        last_state = before
+
+        def has_new_retry() -> bool:
+            nonlocal last_state
+            last_state = query_state()
+            return last_state["RetryCount"] > before["RetryCount"]
 
         added_slots = kikimr.cluster.register_and_start_slots(kikimr.get_database_name(), count=3)
         try:
+            slots_started_at = datetime.now(timezone.utc)
             kikimr.cluster.wait_tenant_up(kikimr.get_database_name(), token="root@builtin")
+            tenant_up_at = datetime.now(timezone.utc)
             assert len(kikimr.cluster.slots) == 5
 
-            retry_count_increased = wait_for(
-                lambda: retry_count() > retry_count_before_scaling,
+            retried = wait_for(
+                has_new_retry,
                 timeout_seconds=60 if should_restart else 30,
                 step_seconds=1,
             )
+            diagnostics = (
+                f"{path} had {tasks_before_scaling} tasks before scaling\n"
+                f"Slots {[slot.node_id for slot in added_slots]} started at {slots_started_at}\n"
+                f"Tenant ready at {tenant_up_at}\n"
+                f"Before scaling {before}\nLast poll {last_state}"
+            )
             if should_restart:
-                assert retry_count_increased, "Streaming query RetryCount did not increase after adding slots"
+                assert retried, f"Streaming query RetryCount did not increase after adding slots\n{diagnostics}"
             else:
-                assert not retry_count_increased, "Streaming query restarted after adding slots"
+                assert not retried, f"Streaming query restarted after adding slots\n{diagnostics}"
 
             # TODO
             # assert wait_for(

@@ -535,8 +535,7 @@ NYdb::NQuery::TSession CreateTableWithDistinctKeysOutOfPkOrder(TKikimrRunner& ki
     return querySession;
 }
 
-void CheckDistinctLimitWithKeyOrderDifferentFromPk(const TString& readerClass) {
-    auto settings = TKikimrSettings().SetWithSampleTables(false);
+void CheckDistinctLimitWithKeyOrderDifferentFromPk(TKikimrSettings settings, const TString& readerClass) {
     if (!readerClass.empty()) {
         settings.SetColumnShardReaderClassName(readerClass);
     }
@@ -551,13 +550,19 @@ void CheckDistinctLimitWithKeyOrderDifferentFromPk(const TString& readerClass) {
             "ORDER BY resource_id", kLimit);
     });
 
+    CompareYson(R"([[["a"]];[["b"]]])", run.On.ResultSetYson,
+        "ORDER BY must return the smallest distinct keys");
     AssertOnOffSameResult(run, kLimit,
         "forced DISTINCT LIMIT must preserve the smallest distinct keys when PK and DISTINCT-key orders differ",
         ECounterOnForce::MustStay,
         "DistinctLimit sync point must be skipped when ORDER BY follows DISTINCT",
         /*unordered=*/false);
-    CompareYson(R"([[["a"]];[["b"]]])", run.On.ResultSetYson,
-        "ORDER BY must return the smallest distinct keys");
+}
+
+TKikimrSettings DistinctLimitSettings(bool newRbo) {
+    auto settings = TKikimrSettings().SetWithSampleTables(false);
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
+    return settings;
 }
 
 void AssertQueryPlanContains(
@@ -1070,16 +1075,16 @@ Y_UNIT_TEST_SUITE(KqpOlapDistinctPushdownE2E) {
             /*unordered=*/false);
     }
 
-    Y_UNIT_TEST(OneShard_DistinctLimit_DistinctKeyOrderDiffersFromPk_SimpleReader) {
-        CheckDistinctLimitWithKeyOrderDifferentFromPk("");
+    Y_UNIT_TEST_TWIN(OneShard_DistinctLimit_DistinctKeyOrderDiffersFromPk_SimpleReader, NewRbo) {
+        CheckDistinctLimitWithKeyOrderDifferentFromPk(DistinctLimitSettings(NewRbo), "");
     }
 
-    Y_UNIT_TEST(OneShard_DistinctLimit_DistinctKeyOrderDiffersFromPk_TrivialReader) {
-        CheckDistinctLimitWithKeyOrderDifferentFromPk("TRIVIAL");
+    Y_UNIT_TEST_TWIN(OneShard_DistinctLimit_DistinctKeyOrderDiffersFromPk_TrivialReader, NewRbo) {
+        CheckDistinctLimitWithKeyOrderDifferentFromPk(DistinctLimitSettings(NewRbo), "TRIVIAL");
     }
 
-    Y_UNIT_TEST(OneShard_DistinctLimit_OrderByWithoutSqlLimitKeepsAllKeys) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+    Y_UNIT_TEST_TWIN(OneShard_DistinctLimit_OrderByWithoutSqlLimitKeepsAllKeys, NewRbo) {
+        TKikimrRunner kikimr(DistinctLimitSettings(NewRbo));
         auto session = CreateTableWithDistinctKeysOutOfPkOrder(kikimr);
 
         const auto result = session.ExecuteQuery(R"(
@@ -1092,12 +1097,19 @@ Y_UNIT_TEST_SUITE(KqpOlapDistinctPushdownE2E) {
         CompareYson(R"([[["a"]];[["b"]];[["c"]]])", NYdb::FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST(OneShard_DistinctLimit_TopSortInSiblingBranchKeepsPushdown) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+    Y_UNIT_TEST_TWIN(OneShard_DistinctLimit_TopSortInSiblingBranchKeepsPushdown, NewRbo) {
+        TKikimrRunner kikimr(DistinctLimitSettings(NewRbo));
         auto session = CreateTableWithDistinctKeysOutOfPkOrder(kikimr);
+        TLocalHelperModuloTsSharding(kikimr).CreateTestOlapStandaloneTable("sortTable", 1);
+        const auto insert = session.ExecuteQuery(R"(
+            INSERT INTO `/Root/sortTable` (timestamp, uid)
+            VALUES (Unwrap(DateTime::FromMicroseconds(1)), Utf8("sort_2")),
+                   (Unwrap(DateTime::FromMicroseconds(2)), Utf8("sort_1"));
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
         const auto before = ReadDistinctLimitSyncPointInvocations(kikimr);
 
-        const auto result = session.ExecuteQuery(R"(
+        const TString query = R"(
             PRAGMA Kikimr.OptEnableOlapPushdown = "true";
             PRAGMA Kikimr.OptForceOlapPushdownDistinct = "resource_id";
             PRAGMA Kikimr.OptForceOlapPushdownDistinctLimit = "2";
@@ -1106,9 +1118,11 @@ Y_UNIT_TEST_SUITE(KqpOlapDistinctPushdownE2E) {
             )
             UNION ALL
             SELECT resource_id FROM (
-                SELECT resource_id FROM `/Root/olapStore/olapTable` ORDER BY resource_id LIMIT 1
+                SELECT uid AS resource_id FROM `/Root/sortTable` ORDER BY uid LIMIT 1
             );
-        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        )";
+
+        const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 3u);
         UNIT_ASSERT_C(ReadDistinctLimitSyncPointInvocations(kikimr) > before,

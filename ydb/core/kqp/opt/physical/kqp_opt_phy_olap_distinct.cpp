@@ -11,6 +11,7 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
+#include <util/generic/stack.h>
 #include <util/string/cast.h>
 
 #include <limits>
@@ -21,6 +22,58 @@ using namespace NYql;
 using namespace NYql::NNodes;
 
 namespace {
+
+using TExprNodeStack = TStack<const TExprNode*, TVector<const TExprNode*>>;
+
+void AddStageArguments(const TExprNode& input, const TExprNode& inputs, const TParentsMap& parents, TExprNodeStack& pending) {
+    const auto it = parents.find(&inputs);
+    if (it == parents.end()) {
+        return;
+    }
+    for (const auto* parent : it->second) {
+        const auto stage = TExprBase(parent).Maybe<TDqStageBase>();
+        if (!stage || stage.Cast().Inputs().Raw() != &inputs) {
+            continue;
+        }
+        const auto args = stage.Cast().Program().Args();
+        for (ui32 i = 0; i < inputs.ChildrenSize(); ++i) {
+            if (inputs.Child(i) == &input) {
+                pending.push(args.Arg(i).Raw());
+            }
+        }
+    }
+}
+
+bool HasSortConsumer(const TExprNode& read, const TParentsMap& parents) {
+    TExprNodeStack pending;
+    pending.push(&read);
+    TNodeSet visited;
+    while (!pending.empty()) {
+        const auto* node = pending.top();
+        pending.pop();
+        if (!visited.insert(node).second) {
+            continue;
+        }
+        const auto it = parents.find(node);
+        if (it == parents.end()) {
+            continue;
+        }
+        for (const auto* parent : it->second) {
+            if ((TCoSortBase::Match(parent) || TCoTopBase::Match(parent) || TCoWideSort::Match(parent) ||
+                    TCoWideTopBase::Match(parent) || TDqCnMerge::Match(parent)) && &parent->Head() == node) {
+                return true;
+            }
+            if (parent->IsList()) {
+                // Follow the uses of this stage input in its program.
+                AddStageArguments(*node, *parent, parents, pending);
+            }
+            if (!TDqStageBase::Match(parent) || parent->Child(TDqStageBase::idx_Inputs) != node) {
+                pending.push(parent);
+            }
+        }
+    }
+    return false;
+}
 
 // --- OLAP read / combine discovery (centralized FindNodes predicates, see PR review §40) ---
 // Physical opt applies handlers per node; helpers below only factor repeated subtree scans.
@@ -339,7 +392,8 @@ std::optional<TExprBase> TryReplaceBlockOlapReadInputWithDistinct(
     TExprContext& ctx,
     TPositionHandle pos,
     const TKqpOptimizeContext& kqpCtx,
-    const TExprBase& combineNode)
+    const TExprBase& combineNode,
+    const TParentsMap* parents)
 {
     TOlapReadsUnderCombineInput olapReads;
     CollectOlapReadsUnderCombineInput(combineInput, olapReads);
@@ -481,7 +535,7 @@ std::optional<TExprBase> TryReplaceBlockOlapReadInputWithDistinct(
 
     auto settings = TKqpReadTableSettings::Parse(read);
     const auto forceLimit = kqpCtx.Config->OptForceOlapPushdownDistinctLimit.Get();
-    if (forceLimit && forceLimit.GetRef() > 0) {
+    if (forceLimit && forceLimit.GetRef() > 0 && parents && !HasSortConsumer(read.Ref(), *parents)) {
         if (settings.ItemsLimit) {
             if (const auto existingLimit = TryParseLiteralItemsLimit(settings.ItemsLimit)) {
                 if (*existingLimit != forceLimit.GetRef()) {
@@ -520,11 +574,11 @@ std::optional<TExprBase> TryReplaceBlockOlapReadInputWithDistinct(
 
 } // anonymous namespace
 
-TExprBase KqpPushOlapDistinct(TExprBase node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
+TExprBase KqpPushOlapDistinct(TExprBase node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, const TParentsMap* parents) {
     if (node.Maybe<TDqPhyHashCombine>()) {
         const auto combine = node.Cast<TDqPhyHashCombine>();
         if (const auto newInput = TryReplaceBlockOlapReadInputWithDistinct(
-                combine.Input(), ctx, node.Pos(), kqpCtx, node))
+                combine.Input(), ctx, node.Pos(), kqpCtx, node, parents))
         {
             return Build<TDqPhyHashCombine>(ctx, node.Pos())
                 .Input(*newInput)
@@ -541,7 +595,7 @@ TExprBase KqpPushOlapDistinct(TExprBase node, TExprContext& ctx, const TKqpOptim
     if (node.Maybe<TCoCombineCore>()) {
         const auto combine = node.Cast<TCoCombineCore>();
         if (const auto newInput = TryReplaceBlockOlapReadInputWithDistinct(
-                combine.Input(), ctx, node.Pos(), kqpCtx, node))
+                combine.Input(), ctx, node.Pos(), kqpCtx, node, parents))
         {
             return Build<TCoCombineCore>(ctx, node.Pos())
                 .Input(*newInput)
@@ -679,7 +733,7 @@ bool AnyBlockReadHasOlapDistinctInProcess(const TExprNode::TPtr& root) {
 }
 
 TExprBase ApplyOlapDistinctReadFallback(const TExprBase& readNode, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx,
-    const TDistinctFallbackScan& scan)
+    const TDistinctFallbackScan& scan, const TParentsMap& parents)
 {
     if (!readNode.Maybe<TKqpBlockReadOlapTableRanges>()) {
         return readNode;
@@ -752,7 +806,7 @@ TExprBase ApplyOlapDistinctReadFallback(const TExprBase& readNode, TExprContext&
 
     auto settings = TKqpReadTableSettings::Parse(read);
     const auto forceLimit = kqpCtx.Config->OptForceOlapPushdownDistinctLimit.Get();
-    if (forceLimit && forceLimit.GetRef() > 0) {
+    if (forceLimit && forceLimit.GetRef() > 0 && !HasSortConsumer(read.Ref(), parents)) {
         if (settings.ItemsLimit) {
             if (const auto existingLimit = TryParseLiteralItemsLimit(settings.ItemsLimit)) {
                 if (*existingLimit != forceLimit.GetRef()) {
@@ -829,7 +883,7 @@ bool KqpValidateOlapForceDistinctCombinesPragmaOnRoot(const TExprNode::TPtr& roo
 }
 
 TExprBase KqpPushOlapDistinctOnBlockReadForGraph(TExprBase readNode, const TExprNode* graphRoot, TExprContext& ctx,
-    const TKqpOptimizeContext& kqpCtx)
+    const TKqpOptimizeContext& kqpCtx, const TParentsMap& parents)
 {
     if (!readNode.Maybe<TKqpBlockReadOlapTableRanges>()) {
         return readNode;
@@ -843,7 +897,7 @@ TExprBase KqpPushOlapDistinctOnBlockReadForGraph(TExprBase readNode, const TExpr
     }
     TDistinctFallbackScan scan;
     PopulateDistinctFallbackScan(rootPtr, kqpCtx, scan);
-    const TExprBase out = ApplyOlapDistinctReadFallback(readNode, ctx, kqpCtx, scan);
+    const TExprBase out = ApplyOlapDistinctReadFallback(readNode, ctx, kqpCtx, scan, parents);
 
     const auto reads = FindBlockOlapReadsInExpr(rootPtr);
     const TExprNode* canonicalRead = nullptr;

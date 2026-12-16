@@ -54,9 +54,11 @@ class VhostIo:
     thread: threading.Thread
     writes: list
     errors: list
-    # Last acked data by block index. A block whose write got no reply is
-    # left out: that write may land at any time.
-    payloads: dict = field(default_factory=dict)
+    # Block index -> data of its last acked write. A block with a write that
+    # got no reply is left out: that write may land at any time.
+    acked: dict = field(default_factory=dict)
+    # Read-after-write mismatches. They are in ``errors`` too.
+    mismatches: list = field(default_factory=list)
 
     def stop_and_join(self, timeout=10):
         """Signal the writer and wait for the thread to exit."""
@@ -314,8 +316,10 @@ class NbsCase(NbsTestBase):
         stop = threading.Event()
         writes = [0]
         errors = []
-        payloads = {}
-        unknown = set()
+        acked = {}
+        # Blocks with a write that got no reply. They are never checked.
+        unanswered = set()
+        mismatches = []
 
         def _run():
             # Keep issuing requests across reconnects so TOracle::Think can
@@ -327,8 +331,9 @@ class NbsCase(NbsTestBase):
                         while not stop.is_set():
                             data = self.as_bytes(self.generate_random_data(disk.block_size))
                             try:
-                                # Until the write is acked, the block content is unknown.
-                                payloads.pop(index, None)
+                                # The block is being rewritten: its old data is not
+                                # expected any more.
+                                acked.pop(index, None)
                                 status = client.write(
                                     disk.byte_offset(index), data, timeout=5.0
                                 )
@@ -337,24 +342,24 @@ class NbsCase(NbsTestBase):
                                         (index - start_index + 1) % range_blocks
                                     )
                                     continue
-                                if index not in unknown:
-                                    payloads[index] = data
+                                if index not in unanswered:
+                                    acked[index] = data
                                 if verify:
                                     read_status, got = client.read(
                                         disk.byte_offset(index), disk.block_size, timeout=5.0
                                     )
                                     if read_status != VIRTIO_BLK_S_OK or got != data:
-                                        errors.append(
-                                            'read-after-write mismatch at block {}'.format(index)
-                                        )
+                                        mismatch = 'read-after-write mismatch at block {}'.format(index)
+                                        mismatches.append(mismatch)
+                                        errors.append(mismatch)
                                         return
                                 writes[0] += 1
                                 index = start_index + (
                                     (index - start_index + 1) % range_blocks
                                 )
                             except Exception as e:
-                                unknown.add(index)
-                                payloads.pop(index, None)
+                                unanswered.add(index)
+                                acked.pop(index, None)
                                 errors.append(e)
                                 break
                 except Exception as e:
@@ -364,7 +369,14 @@ class NbsCase(NbsTestBase):
 
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
-        return VhostIo(stop=stop, thread=thread, writes=writes, errors=errors, payloads=payloads)
+        return VhostIo(
+            stop=stop,
+            thread=thread,
+            writes=writes,
+            errors=errors,
+            acked=acked,
+            mismatches=mismatches,
+        )
 
     @staticmethod
     def vhost_socket_identity(disk):

@@ -9,15 +9,15 @@ class TestF2_16OneDbgHostDownUnderLoad(NbsCase):
     not restarted."""
 
     def _disk_with_stoppable_host(self):
-        # Writes are acked by PBuffers. Node 1 serves mon and dstool and
-        # cannot be stopped.
+        # Writes are acked by PBuffers, so the test stops a PBuffer node.
+        # Node 1 serves mon and dstool, so it cannot be stopped.
         disk = self.make_disk()
-        hosts = [
+        stoppable = [
             h for h in self.dbg_hosts(disk.tablet_id)
             if h.pbuffer_node_id and h.pbuffer_node_id != 1
         ]
-        assert hosts, 'no DBG host with a PBuffer off node 1'
-        return disk, min(hosts, key=lambda h: h.index)
+        assert stoppable, 'every PBuffer of the disk is on node 1: there is no node to stop'
+        return disk, min(stoppable, key=lambda h: h.index)
 
     @pytest.mark.timeout(150)
     def test_one_dbg_host_down_under_load(self):
@@ -27,32 +27,27 @@ class TestF2_16OneDbgHostDownUnderLoad(NbsCase):
         assert generation is not None
 
         io = self.start_vhost_io(disk, start_index=8)
-
-        def mismatches():
-            return [e for e in io.errors if isinstance(e, str)]
-
         self.wait_until(
-            lambda: mismatches() or io.writes[0] > 20,
+            lambda: io.mismatches or io.writes[0] > 20,
             timeout_seconds=15,
             description='vhost read-after-write started',
         )
 
         self.faults.stop_node(host.pbuffer_node_id)
-        # Counted from here: the node is down for these writes.
-        written_after_stop = io.writes[0]
-
+        # The node is down. Wait for 100 more verified writes.
+        writes_at_stop = io.writes[0]
         self.wait_until(
-            lambda: mismatches() or io.writes[0] >= written_after_stop + 100,
+            lambda: io.mismatches or io.writes[0] >= writes_at_stop + 100,
             timeout_seconds=30,
             sleep_seconds=0.05,
             description='vhost IO goes on after the host stop',
         )
         io.stop_and_join()
 
-        assert not mismatches(), mismatches()
+        assert not io.mismatches, io.mismatches
         assert self.tablet_generation(disk.tablet_id) == generation, 'the tablet was restarted'
 
         self.assert_pattern(disk, payloads)
         # Every block acked under load, before and after the stop, is there.
-        self.assert_pattern(disk, io.payloads)
+        self.assert_pattern(disk, io.acked)
         self.write_and_verify(disk, 400, 4)

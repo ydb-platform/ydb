@@ -291,7 +291,7 @@
         "type": "prometheus",
         "uid": "${ds}"
       },
-      "description": "Displays the current number of VDisks",
+      "description": "Number of VDisks reporting the OK state",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -377,15 +377,15 @@
             "uid": "${ds}"
           },
           "editorMode": "code",
-          "expr": "sum(vdisks_VDiskCount)",
+          "expr": "sum(vdisks_VDiskState_OK) or 0 * sum({__name__=~\"vdisks_VDiskState_.+\"})",
           "hide": false,
           "instant": false,
-          "legendFormat": "VDisks count",
+          "legendFormat": "VDisks in OK state",
           "range": true,
           "refId": "B"
         }
       ],
-      "title": "VDisks count",
+      "title": "VDisks in OK state",
       "type": "timeseries"
     },
     {

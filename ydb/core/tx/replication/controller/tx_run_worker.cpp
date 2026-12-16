@@ -214,7 +214,8 @@ public:
         return TXTYPE_COMPLETE_WORKER_SET;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         const auto replication = Self->Find(key.first);
         if (!replication || !replication->FindTarget(key.second)) {
@@ -222,6 +223,13 @@ public:
             return true;
         }
         auto* target = replication->FindTarget(key.second);
+        if (!target->IsExpectedWorkerRegistar(Event->Sender)) {
+            YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete worker registrar",
+                {"rid", key.first},
+                {"tid", key.second},
+                {"sender", Event->Sender});
+            return true;
+        }
         const bool canRunWorkers = Self->CanRunTargetWorkers(key.first, key.second);
         if (!canRunWorkers || target->IsWorkerRunRejected()) {
             target->ResetWorkerRegistar();

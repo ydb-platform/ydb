@@ -414,13 +414,37 @@ Do not edit generations or delete state to clear an ordinary blocker.
 
 ## Backup and restore
 
-Stop Skipper, prevent restart and preserve the state directory,
-config and exact build IDs together. Keep credentials under their own secret
-policy. This is controller state backup, not YDB data backup. A stale backup
-forgets later high-water advancement and pending mutations; reconcile all
-activity since it was taken before dispatch. Never run original and restored
-copies concurrently. Keep restored operation manual until history and exclusive
-control have been established.
+For a planned backup, switch Skipper to Observe. In a fresh `GET /api/state`
+response from that controller, require both `"mode": "observe"` and
+`"state_write_error": null`. In the UI, wait for Observe with the save warning
+cleared. A failed directory sync can leave both the UI and `state.json`
+showing Observe before the save is durable. Once the save is confirmed, stop
+Skipper, prevent restart and preserve the state directory, config and exact
+build IDs together. Keep credentials under their own secret policy. This is a
+controller state backup, not a YDB data backup.
+
+Before starting the restored controller, verify that the actual `--state-dir`
+contains the backup's `state.json` and that its `generation_high_water` and
+`pending_mutation` match the backup. If the file is missing or does not match,
+stop the restore and recover the correct file. Starting without it creates
+fresh Observe state with a zero generation floor and no pending mutation.
+
+A restored `state.json` supplies the startup mode. Restored Auto can dispatch a
+failover as soon as its plan is Ready, before an operator can change the mode.
+If the saved mode is Auto, Manual or unknown, start the restored controller
+only while it is isolated from YDB and switch it to Observe there. Before
+connecting to YDB, confirm Observe with no save error using the same check as
+for a planned backup. If isolation is required and cannot be verified, or if
+the save cannot be confirmed, keep the restored controller stopped. Never run
+the original and restored controllers concurrently.
+
+Before giving the restored controller access to YDB, verify exclusive control
+and reconcile cluster history with independently trusted observations. A stale
+backup can be missing later high-water advances and pending mutations. Account
+for all activity since the backup, including earlier requests that can still
+commit after shutdown. Preserve the backup and its pending record and high-water
+mark. Restore in Observe, verify fresh coherent state, then enable Manual or
+Auto only after completing these checks.
 
 ## Database availability during pile operations
 

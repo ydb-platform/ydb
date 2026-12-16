@@ -22,7 +22,7 @@ namespace NKikimr::NPQ::NPartitionChooser {
 
 class TTableHelper {
 public:
-    enum class EUpdateMode { Auto, AccessTimeOnly, Upsert };
+    enum class EUpdateMode { Auto, AccessTimeOnly, AccessTimeReturning, Upsert };
 
     TTableHelper(const NPersQueue::TTopicConverterPtr& fullConverter,
                   const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr)
@@ -181,9 +181,12 @@ public:
         return SelectPhase == ESelectPhase::Primary && LegacyKeySelectEnabled && !PartitionId_;
     }
 
-    // During migration, we can update only AccessTime in the shared table
-    // if the current transaction has already read the same partition binding
-    // under the primary key. Otherwise, an UPSERT is required.
+    bool HasOpenTransaction() const {
+        return !TxId.empty();
+    }
+
+    // Compare with the binding actually read under this table's primary key.
+    // ImportRow may have replaced PartitionId_ with a binding from the other table.
     bool CanUpdateAccessTimeOnly(ui32 partitionId) const {
         return !TxId.empty() && SelectPhase == ESelectPhase::Primary && SelectedPartitionId == partitionId;
     }
@@ -246,8 +249,13 @@ public:
 
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
-        ev->Record.MutableRequest()->SetQuery(mode == EUpdateMode::Upsert || (mode == EUpdateMode::Auto && TxId)
-            ? UpdateQuery : UpdateAccessTimeQuery);
+        if (mode == EUpdateMode::AccessTimeReturning) {
+            ev->Record.MutableRequest()->SetQuery(GetUpdateAccessTimeQueryFromPath(
+                AppData(ctx)->PQConfig.GetSourceIdTablePath(), TableGeneration, /*returnPartition=*/true));
+        } else {
+            ev->Record.MutableRequest()->SetQuery(mode == EUpdateMode::Upsert || (mode == EUpdateMode::Auto && TxId)
+                ? UpdateQuery : UpdateAccessTimeQuery);
+        }
         ev->Record.MutableRequest()->SetDatabase(GetDatabaseName(ctx));
         // fill tx settings: set commit tx flag&  begin new serializable tx.
         ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);

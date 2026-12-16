@@ -250,12 +250,9 @@ protected:
         if (TableHelper.PartitionId()) {
             Partition = Chooser->GetPartition(TableHelper.PartitionId().value());
         }
-        if (MigrationEnabled && !sharedTableAlreadyRead) {
-            // Read T0 even for a local hit: restoring a missing shared row must
-            // conflict with a concurrent writer moving the binding after a split.
-            TThis::Become(&TThis::StateSharedCreateSession);
-            SharedTableHelper->SendCreateSessionRequest(ctx);
-            return;
+        // A missing or inactive local binding may already have an active successor in T0.
+        if (MigrationEnabled && !sharedTableAlreadyRead && !Partition) {
+            return StartSharedSelect(ctx);
         }
         SeqNo = TableHelper.SeqNo();
 
@@ -271,6 +268,11 @@ protected:
         SeqNo.reset();
         MigrationAccessTime.reset();
         StartKqpSession(ctx);
+    }
+
+    void StartSharedSelect(const TActorContext& ctx) {
+        TThis::Become(&TThis::StateSharedCreateSession);
+        SharedTableHelper->SendCreateSessionRequest(ctx);
     }
 
     void HandleSharedSession(NKqp::TEvKqp::TEvCreateSessionResponse::TPtr& ev, const TActorContext& ctx) {
@@ -300,8 +302,9 @@ protected:
                 TStringBuilder() << "Shared partition " << *sharedId
                     << " is not a descendant of local partition " << *localId, ctx);
         }
-        if (localId && !sharedId) {
-            // T0 expired. Keep the local parent for the graph and MaxSeqNo lookup.
+        if (localId && (!sharedId || (Partition && localId == sharedId))) {
+            // Restore an expired T0 row from T1. If the same active binding
+            // reappeared during fallback, keep the local SeqNo and CreateTime.
             SharedTableHelper->ImportRow(TableHelper);
         } else {
             TableHelper.ImportRow(*SharedTableHelper);
@@ -328,6 +331,19 @@ protected:
         }
         SharedTableHelper->CloseKqpSession(ctx);
         return true;
+    }
+
+    void HandleConditionalSharedUpdate(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
+        if (!CheckSharedCommit(ev, ctx)) {
+            return;
+        }
+        const auto& response = ev->Get()->Record.GetResponse();
+        if (response.YdbResultsSize() != 1 || response.GetYdbResults(0).rows_size() == 0) {
+            // T0 expired or moved. Keep Tr1 open and read T0 in a new transaction
+            // before restoring the row or following a split.
+            return StartSharedSelect(ctx);
+        }
+        SendLocalUpdateRequest(ctx);
     }
 
     void HandleSharedUpdate(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
@@ -365,6 +381,13 @@ protected:
         }
     }
 
+    STATEFN(StateConditionalSharedUpdate) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NKqp::TEvKqp::TEvQueryResponse, HandleConditionalSharedUpdate);
+            SFunc(TEvents::TEvPoison, TThis::Die);
+        }
+    }
+
     STATEFN(StateSharedUpdate) {
         switch (ev->GetTypeRewrite()) {
             HFunc(NKqp::TEvKqp::TEvQueryResponse, HandleSharedUpdate);
@@ -395,9 +418,16 @@ protected:
             );
             if (MigrationEnabled) {
                 MigrationAccessTime = TAppData::TimeProvider->Now().MilliSeconds();
-                const auto mode = PartitionPersisted || SharedTableHelper->CanUpdateAccessTimeOnly(Partition->PartitionId)
-                    ? TTableHelper::EUpdateMode::AccessTimeOnly : TTableHelper::EUpdateMode::Upsert;
-                TThis::Become(&TThis::StateSharedUpdate);
+                TTableHelper::EUpdateMode mode;
+                if (!PartitionPersisted && !SharedTableHelper->HasOpenTransaction()) {
+                    // Active T1 hit. Check that the matching T0 row still exists.
+                    mode = TTableHelper::EUpdateMode::AccessTimeReturning;
+                    TThis::Become(&TThis::StateConditionalSharedUpdate);
+                } else {
+                    mode = PartitionPersisted || SharedTableHelper->CanUpdateAccessTimeOnly(Partition->PartitionId)
+                        ? TTableHelper::EUpdateMode::AccessTimeOnly : TTableHelper::EUpdateMode::Upsert;
+                    TThis::Become(&TThis::StateSharedUpdate);
+                }
                 auto ev = SharedTableHelper->MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime, mode);
                 ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
             } else {
@@ -410,7 +440,9 @@ protected:
 
     void SendLocalUpdateRequest(const TActorContext& ctx) {
         TThis::Become(&TThis::StateUpdate);
-        auto ev = TableHelper.MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime);
+        const auto mode = MigrationEnabled && TableHelper.CanUpdateAccessTimeOnly(Partition->PartitionId)
+            ? TTableHelper::EUpdateMode::AccessTimeOnly : TTableHelper::EUpdateMode::Auto;
+        auto ev = TableHelper.MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime, mode);
         ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
     }
 

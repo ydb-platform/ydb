@@ -426,9 +426,6 @@ void TTokenSource::Reload() {
         {
             std::lock_guard lock(Mutex);
             if (generation != ReloadGeneration) {
-                if (Current->Value == *token) {
-                    return;
-                }
                 continue;
             }
             // A successful read of the unchanged token also supersedes

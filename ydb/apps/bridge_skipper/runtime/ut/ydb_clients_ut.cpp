@@ -12,6 +12,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/scope.h>
 #include <util/stream/file.h>
 #include <util/string/cast.h>
 #include <util/system/tempfile.h>
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <future>
 #include <mutex>
+#include <semaphore>
 #include <thread>
 #include <utility>
 
@@ -1184,17 +1186,67 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
 
         std::thread first([&] { source.Reload(); });
         firstRead.wait();
-        auto second = std::async(std::launch::async, [&] { source.Reload(); });
+        auto second = std::async(std::launch::async, [&] {
+            source.Reload();
+            return source.Token();
+        });
         const bool completedWhileFirstWasHeld =
             second.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-        const auto tokenBeforeRelease = source.Token();
         releaseFirstRead.set_value();
         first.join();
-        second.get();
+        const auto tokenAfterSecondReload = second.get();
 
         UNIT_ASSERT(completedWhileFirstWasHeld);
-        UNIT_ASSERT_VALUES_EQUAL(tokenBeforeRelease, "after-rotation");
+        UNIT_ASSERT_VALUES_EQUAL(tokenAfterSecondReload, "after-rotation");
         UNIT_ASSERT_VALUES_EQUAL(source.Token(), "after-rotation");
+    }
+
+    Y_UNIT_TEST(ConcurrentReloadFencesStaleReadAfterRotationBack) {
+        const auto timeout = std::chrono::seconds(5);
+        std::atomic<unsigned> reads = 0;
+        std::promise<void> firstReadStarted;
+        auto firstRead = firstReadStarted.get_future();
+        std::promise<void> obsoleteReadStarted;
+        auto obsoleteRead = obsoleteReadStarted.get_future();
+        std::binary_semaphore resumeFirstRead(0);
+        std::binary_semaphore resumeObsoleteRead(0);
+        TTokenSource source(TString("unused"), TString("initial"), [&](const auto&) -> TMaybe<TString> {
+            switch (reads.fetch_add(1)) {
+                case 0:
+                    firstReadStarted.set_value();
+                    resumeFirstRead.acquire();
+                    break;
+                case 2:
+                    obsoleteReadStarted.set_value();
+                    resumeObsoleteRead.acquire();
+                    return TString("obsolete");
+            }
+            return TString("current");
+        });
+
+        std::future<void> first;
+        std::future<void> installCurrent;
+        std::future<void> obsolete;
+        TDeferredOnceFunction releaseFirst([&]() noexcept { resumeFirstRead.release(); });
+        TDeferredOnceFunction releaseObsolete([&]() noexcept { resumeObsoleteRead.release(); });
+
+        first = std::async(std::launch::async, [&] { source.Reload(); });
+        UNIT_ASSERT(firstRead.wait_for(timeout) == std::future_status::ready);
+        installCurrent = std::async(std::launch::async, [&] { source.Reload(); });
+        UNIT_ASSERT(installCurrent.wait_for(timeout) == std::future_status::ready);
+        installCurrent.get();
+
+        // Park a read of the intermediate token while the first reader sees
+        // the file after it has rotated back to the installed value.
+        obsolete = std::async(std::launch::async, [&] { source.Reload(); });
+        UNIT_ASSERT(obsoleteRead.wait_for(timeout) == std::future_status::ready);
+        std::move(releaseFirst).CallNow();
+        UNIT_ASSERT(first.wait_for(timeout) == std::future_status::ready);
+        first.get();
+        std::move(releaseObsolete).CallNow();
+        obsolete.get();
+
+        UNIT_ASSERT_VALUES_EQUAL(source.Token(), "current");
     }
 
     Y_UNIT_TEST(TokenFileIsReReadBeforeUpdateAndAfterUnauthorized) {

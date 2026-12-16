@@ -179,6 +179,9 @@ struct TActorBenchmark {
                     SpecialSend(ev, ctx, true);
                 }
             }
+            if (IsLeader && !OwnEventsCounter) {
+                CheckWorkIsDone();
+            }
         }
 
         void SpecialSend(TAutoPtr<IEventHandle> ev, const TActorContext &ctx, bool own) {
@@ -524,28 +527,39 @@ struct TActorBenchmark {
         };
     }
 
+    static ui64 StarFollowerBudget(ui64 leaderBudget, ui32 followers, ui32 index) {
+        return leaderBudget / followers + (index < leaderBudget % followers);
+    }
+
     static auto BenchStarContentedThreads(ui32 threads, ui32 actorsPairsCount, EPoolType poolType, ESendingType sendingType, TDuration testDuration = TDuration::Zero(), ui32 starMultiply=10) {
         THolder<TActorSystemSetup> setup = InitActorSystemSetup(poolType, 1, threads, true);
         TActorSystem actorSystem(setup);
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        // Keep registration itself alive: a short-lived leader may finish before the next one is registered.
+        TAtomic actorsAlive = 1;
 
         TEventSharedCounters sharedCounters(actorsPairsCount);
 
         ui64 totalEvents = TSettings::TotalEventsAmountPerThread * threads;
         ui64 eventsPerPair = totalEvents / actorsPairsCount;
+        ui64 leaderBudget = eventsPerPair / 2;
+        Y_ENSURE(testDuration || (leaderBudget && starMultiply), "Finite star benchmark needs a positive message budget and at least one follower");
 
         for (ui32 i = 0; i < actorsPairsCount; ++i) {
             ui32 followerPoolId = 0;
             ui32 leaderPoolId = 0;
             std::vector<TActorId> receivers;
             for (ui32 idx = 0; idx < starMultiply; ++idx) {
+                ui64 budget = StarFollowerBudget(leaderBudget, starMultiply, idx);
+                if (!testDuration && !budget) {
+                    break; // No initial ping for followers with no work.
+                }
                 TActorId followerId = actorSystem.Register(
                     new TSendReceiveActor(
                         TSendReceiveActorParams{
-                            .OtherEvents = eventsPerPair / 2 / starMultiply,
+                            .OtherEvents = budget,
                             .EndlessSending = bool(testDuration),
                             .Allocation = false,
                             .SharedCounters = &sharedCounters,
@@ -559,7 +573,7 @@ struct TActorBenchmark {
             THolder<IActor> leader{
                 new TTestEndDecorator(
                     THolder(new TSendReceiveActor(TSendReceiveActorParams{
-                        .OwnEvents = eventsPerPair / 2,
+                        .OwnEvents = leaderBudget,
                         .EndlessSending = bool(testDuration),
                         .Receivers=receivers,
                         .Allocation = false,
@@ -573,13 +587,14 @@ struct TActorBenchmark {
             actorSystem.Register(leader.Release(), TMailboxType::HTSwap, leaderPoolId);
         }
 
+        intptr_t remaining = AtomicDecrement(actorsAlive);
         if (testDuration) {
             Sleep(testDuration);
             for (ui32 idx = 0; idx < actorsPairsCount; ++idx) {
                 sharedCounters.EndedCounters[idx].store(sharedCounters.Counters[idx]);
             }
             sharedCounters.EndTimeTs = GetCycleCountFast();
-        } else {
+        } else if (remaining) {
             pad.Park();
         }
         actorSystem.Stop();

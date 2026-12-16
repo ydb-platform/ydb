@@ -21,6 +21,7 @@ SRCS(
     upload_rows_common_impl.cpp
     upload_rows.cpp
     global.cpp
+    erase_rows.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(read_table_impl.h)

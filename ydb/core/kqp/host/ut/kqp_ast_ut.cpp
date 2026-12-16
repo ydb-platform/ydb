@@ -595,7 +595,10 @@ Y_UNIT_TEST_SUITE(KqpNewYqlAst) {
         for (const TString& prefix : {TString(), TString("--!ansi_lexer\n")}) {
             const auto sql = prefix + R"(
                 ALTER TABLE documents
-                    ADD TIER tier (DATA = 'rot', COMPRESSION = 'zstd', COMPRESSION_LEVEL = 0),
+                    ADD TIER tier (
+                        DATA = 'rot', COMPRESSION = 'zstd', COMPRESSION_LEVEL = 0,
+                        GROUP_INDEXES_IN_DESCRIPTOR = true
+                    ),
                     ALTER TIER tier SET KEY_INDEX_IN_DESCRIPTOR false,
                     ALTER TIER default SET COMPRESSION 'off';
             )";
@@ -606,9 +609,9 @@ Y_UNIT_TEST_SUITE(KqpNewYqlAst) {
             UNIT_ASSERT_VALUES_EQUAL(alter.Table.Spelling, "documents");
             UNIT_ASSERT_VALUES_EQUAL(alter.Actions.size(), 3);
             const auto& add = alter.Actions[0];
-            UNIT_ASSERT(add.Kind == ETierActionKind::Add);
+            UNIT_ASSERT(add.Kind == EDataPlacementActionKind::Add);
             UNIT_ASSERT_VALUES_EQUAL(add.Name.Spelling, "tier");
-            UNIT_ASSERT_VALUES_EQUAL(add.Settings.size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(add.Settings.size(), 4);
             UNIT_ASSERT_VALUES_EQUAL(add.Settings[0].Name.Spelling, "DATA");
             UNIT_ASSERT(add.Settings[0].Value.Kind == ELiteralKind::String);
             UNIT_ASSERT_VALUES_EQUAL(add.Settings[0].Value.Spelling, "'rot'");
@@ -616,13 +619,19 @@ Y_UNIT_TEST_SUITE(KqpNewYqlAst) {
             UNIT_ASSERT(level.Value.Kind == ELiteralKind::Integer);
             UNIT_ASSERT_VALUES_EQUAL(level.Value.Spelling, "0");
             UNIT_ASSERT_VALUES_EQUAL(sql.substr(level.ValueRange.Begin, level.ValueRange.End - level.ValueRange.Begin), "0");
+            UNIT_ASSERT_VALUES_EQUAL(add.Settings[3].Name.Spelling, "GROUP_INDEXES_IN_DESCRIPTOR");
+            UNIT_ASSERT(add.Settings[3].Value.Kind == ELiteralKind::Boolean);
+            UNIT_ASSERT_VALUES_EQUAL(add.Settings[3].Value.Spelling, "true");
             const auto& change = alter.Actions[1];
-            UNIT_ASSERT(change.Kind == ETierActionKind::Alter);
+            UNIT_ASSERT(change.Kind == EDataPlacementActionKind::Alter);
             UNIT_ASSERT_VALUES_EQUAL(change.Name.Spelling, "tier");
             UNIT_ASSERT_VALUES_EQUAL(change.Settings.size(), 1);
             UNIT_ASSERT(change.Settings[0].Value.Kind == ELiteralKind::Boolean);
             UNIT_ASSERT_VALUES_EQUAL(change.Settings[0].Value.Spelling, "false");
             UNIT_ASSERT_VALUES_EQUAL(alter.Actions[2].Name.Spelling, "default");
+            UNIT_ASSERT_VALUES_EQUAL(alter.Actions[2].Settings.size(), 1);
+            UNIT_ASSERT(alter.Actions[2].Settings[0].Value.Kind == ELiteralKind::String);
+            UNIT_ASSERT_VALUES_EQUAL(alter.Actions[2].Settings[0].Value.Spelling, "'off'");
         }
     }
 

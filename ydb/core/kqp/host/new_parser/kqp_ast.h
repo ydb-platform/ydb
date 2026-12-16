@@ -466,24 +466,24 @@ struct TStatement {
     std::variant<TQueryStatement, TPragmaStatement, TNamedBinding, TDeclareStatement, TWriteStatement> Value;
 };
 
-struct TTierSetting {
+struct TDataPlacementSetting {
     TIdentifier Name;
     TSourceRange ValueRange;
     TLiteral Value;
 };
 
-enum class ETierActionKind { Add, Alter };
-struct TTierAction {
+enum class EDataPlacementActionKind { Add, Alter };
+struct TDataPlacementAction {
     TSourceRange Range;
-    ETierActionKind Kind;
+    EDataPlacementActionKind Kind;
     TIdentifier Name;
-    TVector<TTierSetting> Settings;
+    TVector<TDataPlacementSetting> Settings;
 };
 
 struct TAlterTableTiers {
     TSourceRange Range;
     TIdentifier Table;
-    TVector<TTierAction> Actions;
+    TVector<TDataPlacementAction> Actions;
 };
 
 // Pragmas remain interleaved with queries so each semantic pass can apply

@@ -163,8 +163,10 @@ private:
         return Identifier(id);
     }
 
-    TTierSetting TierSetting(TContext* name, TContext* context) {
-        auto* value = Child(context, P::RuleTier_setting_value);
+    TDataPlacementSetting DataPlacementSetting(TContext* name, TContext* value) {
+        if (auto* familyValue = Child(value, P::RuleFamily_setting_value)) {
+            value = familyValue;
+        }
         return {Identifier(name), Range(value), LiteralValue(value)};
     }
 
@@ -173,15 +175,18 @@ private:
         for (auto* action : Children(context, P::RuleAlter_table_action)) {
             if (auto* add = Child(action, P::RuleAlter_table_add_tier)) {
                 auto* tier = Child(add, P::RuleTier_entry);
-                TTierAction item{Range(action), ETierActionKind::Add, Identifier(Child(tier, P::RuleAn_id)), {}};
-                for (auto* entry : Children(tier, P::RuleTier_setting_entry)) {
-                    item.Settings.push_back(TierSetting(Child(entry, P::RuleAn_id), entry));
+                TDataPlacementAction item{Range(action), EDataPlacementActionKind::Add,
+                    Identifier(Child(tier, P::RuleAn_id)), {}};
+                auto* settings = Child(tier, P::RuleTier_settings);
+                for (auto* entry : Children(settings, P::RuleTier_settings_entry)) {
+                    item.Settings.push_back(DataPlacementSetting(
+                        Child(entry, P::RuleAn_id), Child(entry, P::RuleTier_setting_value)));
                 }
                 result.Actions.push_back(std::move(item));
             } else if (auto* alter = Child(action, P::RuleAlter_table_alter_tier)) {
                 const auto names = Children(alter, P::RuleAn_id);
-                result.Actions.push_back({Range(action), ETierActionKind::Alter,
-                    Identifier(names[0]), {TierSetting(names[1], alter)}});
+                result.Actions.push_back({Range(action), EDataPlacementActionKind::Alter,
+                    Identifier(names[0]), {DataPlacementSetting(names[1], Child(alter, P::RuleTier_setting_value))}});
             } else {
                 Unsupported(action, "this ALTER TABLE action");
             }

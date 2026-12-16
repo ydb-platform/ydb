@@ -233,7 +233,7 @@ public:
         TExprNode::TListType actions;
         // The provider accepts one settings list per tier in each action. An
         // ALTER can also refine a tier added in the same schema transaction.
-        for (auto kind : {ETierActionKind::Add, ETierActionKind::Alter}) {
+        for (auto kind : {EDataPlacementActionKind::Add, EDataPlacementActionKind::Alter}) {
             THashMap<TString, size_t> indices;
             TVector<TExprNode::TListType> tiers;
             THashSet<std::pair<size_t, TString>> seen;
@@ -249,7 +249,7 @@ public:
                 if (inserted) {
                     const auto namePos = Pos(action.Name.Range);
                     tiers.emplace_back().push_back(Ctx.NewList(namePos, {Atom(namePos, "name"), Atom(namePos, name)}));
-                } else if (kind == ETierActionKind::Add) {
+                } else if (kind == EDataPlacementActionKind::Add) {
                     Error(action.Name.Range, TStringBuilder() << "Duplicate ADD TIER for '" << name << "'");
                 }
                 for (const auto& setting : action.Settings) {
@@ -268,7 +268,8 @@ public:
                     entries.push_back(Ctx.NewList(tierPos, std::move(tier)));
                 }
                 actions.push_back(Ctx.NewList(pos, {
-                    Atom(pos, kind == ETierActionKind::Add ? "addTiers" : "alterTiers"), Ctx.NewList(pos, std::move(entries))}));
+                    Atom(pos, kind == EDataPlacementActionKind::Add ? "addTiers" : "alterTiers"),
+                    Ctx.NewList(pos, std::move(entries))}));
             }
         }
         return Call(pos, "Write!", {
@@ -283,7 +284,7 @@ public:
     }
 
 private:
-    TNode TierSettingValue(TStringBuf key, const TTierSetting& setting) {
+    TNode TierSettingValue(TStringBuf key, const TDataPlacementSetting& setting) {
         ELiteralKind expected;
         if (key == "data" || key == "compression" || key == "cache_mode") {
             expected = ELiteralKind::String;

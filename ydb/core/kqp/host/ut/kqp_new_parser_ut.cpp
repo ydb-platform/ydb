@@ -46,8 +46,7 @@ void CheckProcessWideCaches() {
     }
 }
 
-// Exercise identifier positions directly, before AST support or validation of
-// type and setting names can affect the result.
+// Like other compatible keywords, TIER needs quoting in identifier and an_id_pure.
 template <typename TLexer, typename TParser>
 void CheckTierIdentifiers() {
     antlr4::ANTLRInputStream input(R"(
@@ -55,13 +54,13 @@ void CheckTierIdentifiers() {
         SELECT tier AS tier FROM tier;
         ALTER TABLE t ADD tier Uint64;
         ALTER TABLE t ADD TIER tier ();
-        ALTER TABLESTORE ts ADD COLUMN c tier;
+        ALTER TABLESTORE ts ADD COLUMN c `tier`;
         ALTER TOPIC t ADD CONSUMER tier;
-        ALTER TOPIC t ALTER CONSUMER tier RESET (a, tier);
-        ALTER TOPIC t DROP CONSUMER tier;
-        ALTER TOPIC t RESET (a, tier);
+        ALTER TOPIC t ALTER CONSUMER `tier` RESET (a, tier);
+        ALTER TOPIC t DROP CONSUMER `tier`;
+        ALTER TOPIC t RESET (a, `tier`);
         SELECT * FROM t MATCH_RECOGNIZE (
-            AFTER MATCH SKIP TO tier PATTERN (a tier) DEFINE a AS true, tier AS false
+            AFTER MATCH SKIP TO `tier` PATTERN (a `tier`) DEFINE a AS true, `tier` AS false
         );
     )");
     TLexer lexer(&input);

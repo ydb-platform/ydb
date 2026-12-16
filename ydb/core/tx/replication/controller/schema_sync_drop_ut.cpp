@@ -763,17 +763,20 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        // The failure doubles it to the 10 min cap.
+        SetObjectColumn(env, "/Root/src/t", "RemovalRetryDelay", TDuration::Minutes(10).MicroSeconds());
         env.SetDropStreamLimit(0);
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RebootController();
+        env.WaitFor([&] { return IsStreamRemoving(env, rid, tid); }, "removal");
         FailStreamDrop(env, rid, tid);
-        env.WaitFor([&] { return IsStreamRemoving(env, rid, tid); }, "round retry after the backoff");
-        FailStreamDrop(env, rid, tid);
-        const auto failedAt = TInstant::Now();
+        UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Minutes(10).MicroSeconds());
+        const auto retryAfter = TInstant::MicroSeconds(ObjectColumn(env, "/Root/src/t", "RemovalRetryAfter"));
 
         env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
             << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
         env.WaitFor([&] { return IsStreamRemoving(env, rid, tid); }, "DONE retry");
-        UNIT_ASSERT_C(TInstant::Now() < failedAt + TDuration::Seconds(9), "DONE waited for the 10 s backoff");
+        UNIT_ASSERT_C(TInstant::Now() < retryAfter, "DONE waited for the backoff");
 
         env.SetDropStreamLimit(1);
         env.PokeDropStreamQueue();

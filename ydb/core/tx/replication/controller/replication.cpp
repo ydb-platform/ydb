@@ -184,14 +184,29 @@ class TReplication::TImpl: public TLagProvider {
 
     THashSet<ui64> CollectFailedRemovalTables() const {
         THashSet<ui64> tables;
+        TVector<const ITarget*> failedIndexes;
         for (const auto& [id, target] : Targets) {
             if (!IsFailedTargetRemoval(*target.Ptr)) {
                 continue;
             }
             if (target->GetKind() != ETargetKind::IndexTable) {
                 tables.insert(id);
-            } else if (const auto* table = FindBaseTableTarget(*target.Ptr)) {
-                tables.insert(table->GetId());
+            } else {
+                failedIndexes.push_back(target.Ptr.Get());
+            }
+        }
+        if (failedIndexes.empty()) {
+            return tables;
+        }
+        THashMap<TString, ui64> tableByPath;
+        for (const auto& [id, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Table) {
+                tableByPath.emplace(CanonizePath(target->GetSrcPath()), id);
+            }
+        }
+        for (const auto* index : failedIndexes) {
+            if (const auto* id = tableByPath.FindPtr(CanonizePath(TString(ExtractParent(index->GetSrcIndexPath()))))) {
+                tables.insert(*id);
             }
         }
         return tables;

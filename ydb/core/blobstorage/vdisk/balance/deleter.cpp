@@ -160,7 +160,7 @@ namespace {
             ++Responses;
             ++Ctx->MonGroup.MarkedReadyToDeleteResponse();
             Ctx->MonGroup.MarkedReadyToDeleteWithResponseBytes() += GInfo->GetTopology().GType.PartSize(ev->Get()->Id);
-            YDB_LOG_INFO(VDISKP(Ctx->VCtx, "Deleted local"),
+            YDB_LOG_INFO(VDISKP(Ctx->VCtx, "Received handoff deletion response"),
                 {"marker", "BSVB21"},
                 {"logoBlobID", ev->Get()->Id});
         }
@@ -257,7 +257,7 @@ namespace {
         void DeleteLocalParts() {
             Become(&TThis::DeleteState);
 
-            if (CheckPartsOnMain() == 0) {
+            if (CheckPartsOnMain() == 0 || !GInfo->IsInNormalState()) {
                 YDB_LOG_DEBUG(VDISKP(Ctx->VCtx, "Nothing to delete. PassAway"),
                     {"marker", "BSVB25"});
                 PassAway();

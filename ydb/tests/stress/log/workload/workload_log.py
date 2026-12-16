@@ -4,7 +4,6 @@ import subprocess
 import tempfile
 import os
 import stat
-import time
 from library.python import resource
 
 
@@ -83,7 +82,7 @@ class YdbLogWorkload(WorkloadBase):
 
     def __loop(self):
         writers = ('bulk-upsert', 'upsert', 'insert')
-        deadline = time.monotonic() + self.duration
+        seconds = max(1, self.duration // 4)
         with ThreadPoolExecutor() as executor:
             reader = executor.submit(
                 self.cmd_run,
@@ -94,8 +93,7 @@ class YdbLogWorkload(WorkloadBase):
                 ]
             )
 
-            for index, writer in enumerate(writers):
-                seconds = max(1, int((deadline - time.monotonic()) / (len(writers) - index)))
+            for writer in writers:
                 self.cmd_run(
                     self.get_command_prefix(['run', writer]) + self.get_insert_command_params()
                     + ['--seconds', str(seconds), '--threads', '10']

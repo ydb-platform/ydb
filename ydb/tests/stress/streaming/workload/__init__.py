@@ -1,6 +1,4 @@
 # -*- coding: utf-8 -*-
-from contextlib import ExitStack
-
 import ydb
 from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool
 import time
@@ -14,7 +12,7 @@ class Workload:
     def __init__(
         self, endpoint: str, database: str, duration: int, partitions_count: int, prefix: str, *, row_only_joins=False
     ):
-        self.cleanup = ExitStack()
+        self.drop_statements = []
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
@@ -36,11 +34,11 @@ class Workload:
         self.pool.execute_with_retries(f"""
                 CREATE TOPIC `{self.input_topic}` WITH (min_active_partitions = {self.partitions_count}, retention_period = Interval('PT1H'));
             """)
-        self.cleanup.callback(self.pool.execute_with_retries, f"DROP TOPIC IF EXISTS `{self.input_topic}`;")
+        self.drop_statements.append(f"DROP TOPIC IF EXISTS `{self.input_topic}`;")
         self.pool.execute_with_retries(f"""
                 CREATE TOPIC `{self.output_topic}` (CONSUMER {self.consumer_name}) WITH (retention_period = Interval('PT12H'));
             """)
-        self.cleanup.callback(self.pool.execute_with_retries, f"DROP TOPIC IF EXISTS `{self.output_topic}`;")
+        self.drop_statements.append(f"DROP TOPIC IF EXISTS `{self.output_topic}`;")
 
     def create_external_data_source(self):
         logger.info("Workload::create_external_data_source")
@@ -52,7 +50,7 @@ class Workload:
                     AUTH_METHOD="NONE");
             """)
 
-        self.cleanup.callback(self.pool.execute_with_retries, f"DROP EXTERNAL DATA SOURCE `{self.prefix}/source_name`;")
+        self.drop_statements.append(f"DROP EXTERNAL DATA SOURCE `{self.prefix}/source_name`;")
 
     def create_table(self):
         logger.info("Workload::create_table")
@@ -63,7 +61,7 @@ class Workload:
                     PRIMARY KEY (key)
                 );
             """)
-        self.cleanup.callback(self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.prefix}/table_name`;")
+        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/table_name`;")
         self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/table_name` (key, value) VALUES ('key1', 'value1');
             """)
@@ -77,7 +75,7 @@ class Workload:
                     PRIMARY KEY (level)
                 );
             """)
-        self.cleanup.callback(self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.prefix}/join_row_table`;")
+        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/join_row_table`;")
         self.pool.execute_with_retries(f"""
                 CREATE TABLE `{self.lookup_table}` (
                     level Utf8 NOT NULL,
@@ -87,7 +85,7 @@ class Workload:
                     STORE = {self.lookup_store}
                 );
             """)
-        self.cleanup.callback(self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.lookup_table}`;")
+        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.lookup_table}`;")
         self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/join_row_table` (level, descr) VALUES ('error', 'row-descr');
             """)
@@ -106,9 +104,7 @@ class Workload:
                     );
                 """)
 
-            self.cleanup.callback(
-                self.pool.execute_with_retries, f"DROP TABLE IF EXISTS `{self.prefix}/output_table_{suffix}`;"
-            )
+            self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/output_table_{suffix}`;")
 
     def create_streaming_query(self, external):
         logger.info("Workload::create_streaming_query")
@@ -156,9 +152,7 @@ class Workload:
             """)
 
         suffix = 'ext' if external else 'loc'
-        self.cleanup.callback(
-            self.pool.execute_with_retries, f"DROP STREAMING QUERY IF EXISTS `{self.prefix}/query_name_{suffix}`;"
-        )
+        self.drop_statements.append(f"DROP STREAMING QUERY IF EXISTS `{self.prefix}/query_name_{suffix}`;")
 
     def check_status(self):
         result_sets = self.pool.execute_with_retries(
@@ -256,7 +250,16 @@ class Workload:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
-            self.cleanup.close()
+            first_error = None
+            for statement in reversed(self.drop_statements):
+                try:
+                    self.pool.execute_with_retries(statement)
+                except Exception as error:
+                    logger.exception("Cleanup failed for %s", statement)
+                    if first_error is None:
+                        first_error = error
+            if exc_type is None and first_error is not None:
+                raise first_error
         finally:
             try:
                 self.pool.stop()

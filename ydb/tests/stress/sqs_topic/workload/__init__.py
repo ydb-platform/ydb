@@ -1,5 +1,4 @@
 import concurrent.futures
-from contextlib import ExitStack
 import logging
 import os
 import time
@@ -87,9 +86,16 @@ class Workload:
 
     def drop_topics(self):
         with ydb.QuerySessionPool(self.driver) as session_pool:
-            with ExitStack() as cleanup:
-                for topic in (self.dlq_topic_name, self.topic_name):
-                    cleanup.callback(session_pool.execute_with_retries, f"DROP TOPIC IF EXISTS `{topic}`;")
+            try:
+                session_pool.execute_with_retries(f"""
+                        DROP TOPIC `{self.topic_name}`;
+                    """)
+                session_pool.execute_with_retries(f"""
+                        DROP TOPIC `{self.dlq_topic_name}`;
+                    """)
+            except Exception as e:
+                logging.error(f"Error dropping topics: {e}")
+                pass
 
     def get_command(self, subcmds: list[str]) -> list[str]:
         return (
@@ -142,11 +148,11 @@ class Workload:
 
     def write_to_topic(self):
         logging.info(f"Writing to topic for {self.duration} seconds. SQS endpoint: {self.sqs_endpoint}")
-        return self.cmd_run(self._write_command())
+        return self.cmd_run(self._write_command(), check=False)
 
     def read_from_topic(self):
         logging.info(f"Reading from topic for {self.duration} seconds. SQS endpoint: {self.sqs_endpoint}")
-        return self.cmd_run(self._read_command())
+        return self.cmd_run(self._read_command(), check=False)
 
     def loop(self):
         self.create_topics()
@@ -171,7 +177,6 @@ class Workload:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        with ExitStack() as cleanup:
-            cleanup.callback(self.tempdir.cleanup)
-            cleanup.callback(self.driver.stop)
-            self.drop_topics()
+        self.drop_topics()
+        self.driver.stop()
+        self.tempdir.cleanup()

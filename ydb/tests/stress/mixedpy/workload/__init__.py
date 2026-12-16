@@ -4,7 +4,6 @@ import subprocess
 import tempfile
 import os
 import stat
-import time
 from library.python import resource
 
 
@@ -99,10 +98,9 @@ class YdbMixedWorkload(WorkloadBase):
         bulk = self.get_bulk_upsert_cmd
         select = self.get_select_cmd
         phases = ([bulk], [bulk, select], [bulk, select, self.get_update_cmd])
-        deadline = time.monotonic() + self.duration
+        seconds = max(1, self.duration // 4)
         with ThreadPoolExecutor() as executor:
-            for index, commands in enumerate(phases):
-                seconds = max(1, int((deadline - time.monotonic()) / (len(phases) - index)))
+            for commands in phases:
                 futures = [executor.submit(self.cmd_run, command(seconds)) for command in commands]
                 for future in futures:
                     future.result()

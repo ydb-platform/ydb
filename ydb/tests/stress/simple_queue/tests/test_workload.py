@@ -62,10 +62,11 @@ class TestYdbWorkload(StressFixture):
             result = pool.execute_with_retries(f"SELECT COUNT(*) AS n FROM `{new_table}`")
             assert result[0].rows[0].n == 1
 
-    def test_column_compaction(self):
+    def test_plain_column_compaction(self):
         stats = WorkloadStats(*EventKind.list())
         with InstrumentedQuerySessionPool(self.driver, size=1) as pool:
-            queue = YdbQueue(0, self.database, stats, self.driver, pool, "column", False, blob_min_size=8)
+            queue = YdbQueue(0, self.database, stats, self.driver, pool, "column", False,
+                             blob_min_size=8, cascade_compaction=False)
             queue.write()
             queue.compact_table()
             queue.compact_table()

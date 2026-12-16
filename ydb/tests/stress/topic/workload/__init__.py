@@ -230,7 +230,8 @@ class YdbTopicWorkload(WorkloadBase):
         if use_tx:
             args.extend(['--use-tx', '--tx-commit-interval', tx_commit_interval])
             if tx_commit_messages is not None:
-                args.extend(['--tx-commit-messages', str(tx_commit_messages)])
+                # Older CLI versions apply the unused alias's default to the same setting.
+                args.extend(['--tx-commit-messages', str(tx_commit_messages), '--commit-messages', str(tx_commit_messages)])
         if keyed_writes:
             args.append('--keyed-writes')
         if producer_keys_count is not None:

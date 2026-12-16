@@ -242,7 +242,8 @@ class WorkloadStats(object):
 
 
 class YdbQueue(object):
-    def __init__(self, idx, database, stats, driver, pool, mode, in_memory, blob_min_size=BLOB_MIN_SIZE, table_name=None):
+    def __init__(self, idx, database, stats, driver, pool, mode, in_memory, blob_min_size=BLOB_MIN_SIZE, table_name=None,
+                 *, cascade_compaction=True):
         self.working_dir = os.path.join(database, socket.gethostname().split('.')[0].replace('-', '_') + f"_{mode}_" + str(idx))
         self.copies_dir = os.path.join(self.working_dir, 'copies')
         self.table_name = table_name if table_name is not None else self.table_name_with_timestamp()
@@ -259,7 +260,7 @@ class YdbQueue(object):
         self._make_directory(self.working_dir)
         self._make_directory(self.copies_dir)
         self.mode = mode
-        self.cascade_compaction = True
+        self.cascade_compaction = cascade_compaction
         self.in_memory = in_memory
         print("Working dir %s" % self.working_dir)
         if table_name is None:
@@ -306,16 +307,12 @@ class YdbQueue(object):
     def update_stats(self, event):
         self.stats.save_event(event)
 
-    def send_query(self, query, parameters, event_kind, *, propagate_bad_request=None):
+    def send_query(self, query, parameters, event_kind):
         try:
             result_list = self.pool.execute_with_retries(query, parameters=parameters, retry_settings=ydb.RetrySettings(max_retries=0), settings=self.ops, operation_name=event_kind)
             self.update_stats(event_kind)
             return result_list
         except ydb.Error as e:
-            if propagate_bad_request is not None and isinstance(e, ydb.BadRequest):
-                issues = list(e.issues or ())
-                if len(issues) == 1 and issues[0].message == propagate_bad_request and not issues[0].issues:
-                    raise
             self.stats.save_event(event_kind, e.status)
             if event_kind == EventKind.WRITE and isinstance(e, ydb.SchemeError):
                 self._refresh_write_table()
@@ -511,15 +508,7 @@ class YdbQueue(object):
     def compact_table(self):
         query = f"ALTER TABLE `{self.table_name}` COMPACT"
         if self.cascade_compaction:
-            unsupported = "Cascade compaction is not supported for column tables" if self.mode == "column" else None
-            try:
-                self.send_query(
-                    query + " WITH (CASCADE = true)", None, EventKind.COMPACT,
-                    propagate_bad_request=unsupported,
-                )
-                return
-            except ydb.BadRequest:
-                self.cascade_compaction = False
+            query += " WITH (CASCADE = true)"
         self.send_query(query, None, EventKind.COMPACT)
 
     def pending_table_drops(self):
@@ -559,7 +548,8 @@ class WorkloadWorker:
             in_memory_modes.append(True)
         self.ydb_queues = [
             YdbQueue(idx, workload.database, self.workload_stats, workload.driver, workload.pool,
-                     self.mode, in_memory, blob_min_size, table_names[idx] if table_names is not None else None)
+                     self.mode, in_memory, blob_min_size, table_names[idx] if table_names is not None else None,
+                     cascade_compaction=workload.cascade_compaction)
             for idx, in_memory in enumerate(in_memory_modes)
         ]
 
@@ -629,10 +619,11 @@ class WorkloadWorker:
 
 
 class Workload:
-    def __init__(self, endpoint, database, duration, mode, *, stop_event=None):
+    def __init__(self, endpoint, database, duration, mode, *, stop_event=None, cascade_compaction=True):
         self.database = database
         self.duration = duration
         self.mode = mode
+        self.cascade_compaction = cascade_compaction
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.workload_stats = WorkloadStats(*EventKind.list())
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))

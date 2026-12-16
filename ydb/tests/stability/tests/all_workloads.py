@@ -39,7 +39,8 @@ def _init_stress_utils():
         },
         'Ctas': {
             'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--path", "workload_ctas_{node_host}_iter_{iteration_num}_{uuid}"],
+                     "--path", "workload_ctas_{node_host}_iter_{iteration_num}_{uuid}",
+                     "--max-table-rows", "65536"],
             'local_path': 'ydb/tests/stress/ctas/ctas'
         },
         'Kafka': {
@@ -163,13 +164,11 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/system_tablet_backup/system_tablet_backup'
         },
         'Tpcc': {
-            # 1000 warehouses start 10000 terminals. Their staggered startup requires 101s before measurement.
-            'warmup_seconds': 101,
             'pre_nemesis_args': [
                 "--endpoint", "grpc://{node_host}:2135",
                 "--path", "workload_tpcc_{node_host}_{test_run_uuid}",
                 "--warehouses", "1000",
-                "--phase", "prepare", "--retry-import",
+                "--phase", "prepare",
             ],
             'args': [
                 "--endpoint", "grpc://{node_host}:2135",
@@ -279,6 +278,8 @@ def _init_stress_utils():
 
     if yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None)):
         _all_stress_utils['NodeBroker']['args'].extend(('--bridge-pile-name', '{bridge_pile_name}'))
+        # The pinned bridge YDBD predates CASCADE support for column tables.
+        _all_stress_utils['SimpleQueue_column']['args'].append('--no-cascade-compaction')
         _all_stress_utils['Streaming']['args'].append('--row-only-joins')
         _all_stress_utils['Oltp']['args'].extend(('--optional-tli-span', '--monitoring-endpoint', 'http://{node_host}:8765'))
 

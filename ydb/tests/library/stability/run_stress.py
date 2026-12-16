@@ -29,7 +29,8 @@ from ydb.tests.library.stability.utils.workload_logs import (
 
 
 _FAILED_RUN_RETRY_DELAY_SECONDS = 10
-_WORKLOAD_TIMEOUT_GRACE_SECONDS = 60
+# Allow CLI startup and shutdown, including the ~101s TPC-C terminal warmup.
+_WORKLOAD_TIMEOUT_GRACE_SECONDS = 180
 _PRE_POST_COMMAND_TIMEOUT_SECONDS = 3600
 
 
@@ -236,7 +237,6 @@ class StressRunExecutor:
                             run_config_copy["iteration_num"] = current_iteration
                             run_config_copy["node_host"] = node_host
                             run_config_copy["duration"] = round(run_duration)
-                            run_config_copy["warmup_seconds"] = workload_config.get("warmup_seconds", 0)
                             run_config_copy["node_role"] = node['node'].role
                             run_config_copy["database"] = self.database
                             run_config_copy["thread_id"] = (
@@ -575,9 +575,7 @@ class StressRunExecutor:
             wrapped, stdout_path, stderr_path = build_redirected_workload_command(
                 cmd, make_log_id(run_name), include_failure_tail=run_config.get("iteration_num") == 0
             )
-            run_timeout = (
-                run_config["duration"] + run_config.get("warmup_seconds", 0) + _WORKLOAD_TIMEOUT_GRACE_SECONDS
-            )  # Add buffer for completion
+            run_timeout = run_config["duration"] + _WORKLOAD_TIMEOUT_GRACE_SECONDS
 
             execution_result = execute_command(
                 target_node.host,

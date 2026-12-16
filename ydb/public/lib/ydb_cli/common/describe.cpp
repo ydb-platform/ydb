@@ -697,16 +697,17 @@ void PrintReplicationChecksum(ui64 itemId, TStringBuf dstPath, const NReplicatio
     }
 
     TPrettyTable comparisons({
-        "Compared at", "Result", "Source rows", "Destination rows", "Source hash", "Destination hash"
+        "Finished at", "Result", "Source snapshot", "Source rows", "Destination rows", "Source hash", "Destination hash"
     });
     for (const auto& comparison : status.LastResults) {
         comparisons.AddRow()
             .Column(0, comparison.FinishedAt ? comparison.FinishedAt.ToStringUpToSeconds() : "n/a")
             .Column(1, FormatChecksumResult(comparison))
-            .Column(2, comparison.Source.RowCount)
-            .Column(3, comparison.Destination.RowCount)
-            .Column(4, comparison.Source.Hash)
-            .Column(5, comparison.Destination.Hash);
+            .Column(2, comparison.SourceSnapshot ? comparison.SourceSnapshot->ToString() : "n/a")
+            .Column(3, comparison.Source.RowCount)
+            .Column(4, comparison.Destination.RowCount)
+            .Column(5, comparison.Source.Hash)
+            .Column(6, comparison.Destination.Hash);
     }
     out << "  Comparisons:" << Endl << comparisons;
 }

@@ -37,7 +37,8 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         UNIT_ASSERT_C(!out.Contains("Latest checksum result"), out);
     }
 
-    Y_UNIT_TEST(ChecksumPending) {
+    // Fork these tests so TPrettyTable sees captured stdout and keeps cells unwrapped.
+    SIMPLE_UNIT_FORKED_TEST(ChecksumPending) {
         Ydb::Replication::DescribeReplicationResult proto;
         auto* unchecked = proto.add_items();
         unchecked->set_id(1);
@@ -58,10 +59,10 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         UNIT_ASSERT_C(out.Contains("Latest attempt: Pending"), out);
         UNIT_ASSERT_C(!out.Contains("Finished at:"), out);
         UNIT_ASSERT_C(!out.Contains("Comparisons:"), out);
-        UNIT_ASSERT_C(!out.Contains("Compared at"), out);
+        UNIT_ASSERT_C(!out.Contains("│ Finished at"), out);
     }
 
-    Y_UNIT_TEST(ChecksumMismatch) {
+    SIMPLE_UNIT_FORKED_TEST(ChecksumMismatch) {
         Ydb::Replication::DescribeReplicationResult proto;
         auto* status = proto.add_items()->mutable_checksum_status();
         status->set_status(Ydb::StatusIds::SUCCESS);
@@ -75,17 +76,18 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         const auto out = PrintPretty(std::move(proto));
         UNIT_ASSERT_C(out.Contains("Latest attempt: SUCCESS"), out);
         UNIT_ASSERT_C(out.Contains("  Comparisons:\n┌"), out);
-        const auto history = out.find("Compared at │ Result");
+        const auto history = out.find("│ Finished at │ Result");
         UNIT_ASSERT_C(history != TString::npos && out.find("│ MISMATCH ") < history, out);
-        UNIT_ASSERT_C(out.Contains("│ Source rows │ Destination rows │ Source hash"), out);
+        UNIT_ASSERT_C(out.Contains("│ Source snapshot │ Source rows │ Destination rows │ Source hash"), out);
         UNIT_ASSERT_C(out.Contains("│ Destination hash │"), out);
         UNIT_ASSERT_C(out.find("│ n/a ", history) != TString::npos, out);
-        UNIT_ASSERT_C(out.Contains("│ MISMATCH │ 12345 "), out);
+        UNIT_ASSERT_C(out.Contains("│ MISMATCH │ n/a "), out);
+        UNIT_ASSERT_C(out.Contains("│ 12345 "), out);
         UNIT_ASSERT_C(out.Contains("│ 12346 "), out);
         UNIT_ASSERT_C(out.Contains("│ 0000000000000001 │ 0000000000000002 │"), out);
     }
 
-    Y_UNIT_TEST(ChecksumHistoryAfterFailure) {
+    SIMPLE_UNIT_FORKED_TEST(ChecksumHistoryAfterFailure) {
         Ydb::Replication::DescribeReplicationResult proto;
         auto* status = proto.add_items()->mutable_checksum_status();
         status->set_status(Ydb::StatusIds::ABORTED);
@@ -104,8 +106,8 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         older->mutable_finished_at()->set_seconds(1699999990);
 
         const auto out = PrintPretty(std::move(proto));
-        const auto history = out.find("Compared at");
-        UNIT_ASSERT_C(history != TString::npos && history == out.rfind("Compared at"), out);
+        const auto history = out.find("│ Finished at");
+        UNIT_ASSERT_C(history != TString::npos && history == out.rfind("│ Finished at"), out);
         UNIT_ASSERT_C(out.find("│ MATCH ") < history, out);
         UNIT_ASSERT_C(out.find("│ MISMATCH ") > history, out);
         UNIT_ASSERT_C(out.Contains("Latest attempt: ABORTED"), out);
@@ -114,8 +116,9 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         const auto first = out.find("2023-11-14T22:13:20Z │ MATCH");
         const auto second = out.find("2023-11-14T22:13:10Z │ MISMATCH");
         UNIT_ASSERT_C(history < first && first < second && second != TString::npos, out);
-        UNIT_ASSERT_C(!out.Contains("snapshot:"), out);
-        UNIT_ASSERT_C(!out.Contains("plan_step"), out);
+        UNIT_ASSERT_C(out.Contains("│ { plan_step: 100, tx_id: 2 } │"), out);
+        UNIT_ASSERT_C(!out.Contains("Destination snapshot"), out);
+        UNIT_ASSERT_C(!out.Contains("plan_step: 200"), out);
         UNIT_ASSERT_C(!out.Contains("CityHash64"), out);
     }
 

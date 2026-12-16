@@ -80,6 +80,7 @@ struct TReadIteratorVectorTop {
     std::unique_ptr<NKMeans::IClusters> KMeans;
     std::vector<ui32> DistinctColumns;
     ui32 HnswEfSearch = NKMeans::DefaultHnswEfSearch;
+    bool UnboundedRange = false;
 
     // Set when a ready in-memory HNSW index is available for this table/column;
     // if set, TReader::IterateRange uses it instead of the brute-force scan below.
@@ -1511,8 +1512,10 @@ private:
         if (State.VectorTopK && State.VectorTopK->HnswIndex
                 && CanUseHnsw(*Self, State, State.VectorTopK->HnswIndexId)
                 && State.VectorTopK->HnswIndex->CanRead(State.ReadVersion)) {
-            if (TableInfo.CoversFullShard(tableRange)) {
-                auto& topK = *State.VectorTopK;
+            auto& topK = *State.VectorTopK;
+            const bool coversFullShard = (topK.UnboundedRange && !LastProcessedKey)
+                || TableInfo.CoversFullShard(tableRange);
+            if (coversFullShard) {
                 if (!topK.HnswCandidates || topK.HnswCandidatesVersion != State.ReadVersion) {
                     topK.HnswReadPin = topK.HnswIndex->PinReadVersion(State.ReadVersion);
                     topK.HnswCandidates = SearchHnswDistinct();
@@ -1521,14 +1524,14 @@ private:
                 const auto& results = *topK.HnswCandidates;
                 // Filtering may exhaust NMSLIB's bounded candidate set. Preserve
                 // the exact path when it cannot supply enough visible neighbors.
-                if (results.Covered && results.Results.size() >= State.VectorTopK->Limit) {
+                if (results.Covered && results.Results.size() >= topK.Limit) {
                     if (const auto status = MaterializeHnswResults(results, txc)) {
                         return *status;
                     }
                 }
             }
-            Self->RegisterHnswFallback(TableInfo.LocalTid, TableInfo.CoversFullShard(tableRange)
-                ? TDataShard::EHnswFallback::Candidates : TDataShard::EHnswFallback::PartialRange, State.VectorTopK->HnswIndexId);
+            Self->RegisterHnswFallback(TableInfo.LocalTid, coversFullShard
+                ? TDataShard::EHnswFallback::Candidates : TDataShard::EHnswFallback::PartialRange, topK.HnswIndexId);
         }
 
         auto keyAccessSampler = Self->GetKeyAccessSampler();
@@ -2862,6 +2865,14 @@ public:
             state.Sampling = &sampling;
         }
 
+        // Recognize an unbounded HNSW read before padding its lower bound.
+        bool unboundedHnswRange = false;
+        if (TableInfo.HnswTable && request->Ranges.size() == 1) {
+            const auto& range = request->Ranges.front();
+            unboundedHnswRange = !range.Point && range.FromInclusive && range.ToInclusive
+                && range.From.GetCells().empty() && range.To.GetCells().empty();
+        }
+
         // Make ranges in the new 'any' form compatible with the old '+inf' form
         for (size_t i = 0; i < request->Ranges.size(); ++i) {
             auto& range = request->Ranges[i];
@@ -2968,6 +2979,7 @@ public:
             topState->Column = topK.GetColumn();
             topState->Limit = topK.GetLimit();
             topState->Target = topK.GetTargetVector();
+            topState->UnboundedRange = unboundedHnswRange;
 
             if (AppData()->FeatureFlags.GetEnableHnswIndex() && TableInfo.HnswTable) {
                 const ui32 localTid = TableInfo.LocalTid;

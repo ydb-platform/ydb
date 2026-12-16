@@ -89,6 +89,7 @@ public:
         TMaybe<ui32> NodeId;
         bool IsFirst = false;
         bool IsFake = false;
+        bool ReadWholeShard = false;
 
 
         TShardState(ui64 tabletId)
@@ -243,6 +244,13 @@ public:
         }
 
         void FillEvRead(TEvDataShard::TEvRead& ev, TConstArrayRef<NScheme::TTypeInfo> keyTypes, bool reversed) {
+            if (ReadWholeShard && LastKey.empty() && FirstUnprocessedRequest.GetOrElse(0) == 0) {
+                // The selected shard receives an unbounded range. Keep its actual
+                // partition bounds in Ranges for retries and split handling.
+                const TConstArrayRef<TCell> unbounded;
+                ev.Ranges.emplace_back(unbounded, true, unbounded, true);
+                return;
+            }
             if (Ranges.empty()) {
                 FillUnprocessedPoints(ev.Keys, reversed);
             } else {
@@ -758,6 +766,7 @@ public:
                     }
                     if (comparison == 0) {
                         newShard->AddRange(TSerializedTableRange(partitionRange));
+                        newShard->ReadWholeShard = !Settings->HasLockTxId();
                         newShards.push_back(std::move(newShard));
                     }
                     break;

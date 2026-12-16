@@ -297,6 +297,127 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         AssertTableReads(snapshot, "/Root/HnswFullRange/index/indexImplPostingTable", 3);
     }
 
+    void TestHnswPostingReadBounds(bool prefixed) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        appConfig.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
+        appConfig.MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
+        TKikimrRunner kikimr{TKikimrSettings(appConfig).SetEnableHnswIndex(true)
+            .SetNeedsStatsCollectors(true).SetUseRealThreads(false)};
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto scheme = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme(R"(
+            CREATE TABLE `/Root/HnswBounds` (
+                pk Uint64 NOT NULL, tenant Uint32 NOT NULL, emb String, PRIMARY KEY (pk)
+            );
+        )");
+        const auto written = kikimr.RunCall([&] { return ExecuteDataQuery(session, R"(
+            UPSERT INTO `/Root/HnswBounds` (pk, tenant, emb) VALUES
+                (1u, 1u, Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector")),
+                (2u, 1u, Untag(Knn::ToBinaryStringFloat([4.0f, 0.0f]), "FloatVector")),
+                (3u, 2u, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"));
+        )"); });
+        UNIT_ASSERT_C(written.IsSuccess(), written.GetIssues().ToString());
+        scheme(TStringBuilder() << "ALTER TABLE `/Root/HnswBounds` ADD INDEX idx GLOBAL USING hnsw ON ("
+            << (prefixed ? "tenant, emb" : "emb") << ") WITH (distance=euclidean, vector_type=float, "
+            << "vector_dimension=2, levels=1, clusters=1, min_rows=1);");
+
+        const TString posting = "/Root/HnswBounds/idx/indexImplPostingTable";
+        const auto selectedParent = kikimr.RunCall([&] { return ExecuteDataQuery(session,
+            "SELECT __ydb_parent FROM `" + posting + "` WHERE pk = 1u;"); });
+        UNIT_ASSERT_C(selectedParent.IsSuccess(), selectedParent.GetIssues().ToString());
+        TResultSetParser parents(selectedParent.GetResultSet(0));
+        UNIT_ASSERT(parents.TryNextRow());
+        const ui64 parent = parents.ColumnParser(0).GetUint64();
+        UNIT_ASSERT(!parents.TryNextRow());
+
+        const auto sender = runtime.AllocateEdgeActor();
+        auto shards = GetTableShards(&kikimr.GetTestServer(), sender, posting);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        if (!prefixed) {
+            // Route the cluster to a partition with a finite lower boundary.
+            const auto status = kikimr.RunCall([&] {
+                return kikimr.GetTestClient().SplitTable(posting, shards.front(), parent);
+            });
+            UNIT_ASSERT_VALUES_EQUAL(status, NMsgBusProxy::MSTATUS_OK);
+            shards = GetTableShards(&kikimr.GetTestServer(), sender, posting);
+            UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
+        }
+        const auto postingId = Navigate(runtime, sender, posting,
+            NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown)->ResultSet.at(0).TableId.PathId.LocalPathId;
+        const auto shardActor = ResolveTablet(runtime, shards.back());
+        auto graphStats = [&] {
+            const auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(shardActor));
+            UNIT_ASSERT(shard);
+            return shard->GetHnswIndexStats(shard->GetUserTables().at(postingId)->LocalTid, {});
+        };
+
+        const TString query = TStringBuilder()
+            << "PRAGMA ydb.KMeansTreeSearchTopSize = \"1\"; "
+            << "SELECT pk FROM `/Root/HnswBounds` VIEW idx "
+            << (prefixed ? "WHERE tenant = 1u " : "")
+            << "ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1;";
+        auto search = [&] {
+            auto result = kikimr.RunCall([&] { return session.ExecuteDataQuery(query,
+                TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(),
+                TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        auto before = graphStats();
+        for (ui32 attempt = 0; attempt < 30 && (!before || !before->Ready); ++attempt) {
+            search();
+            runtime.SimulateSleep(TDuration::MilliSeconds(200));
+            before = graphStats();
+        }
+        UNIT_ASSERT_C(before && before->Ready, "Posting shard did not build an HNSW graph");
+
+        ui32 postingReads = 0;
+        const auto observer = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            const auto* request = ev->Get();
+            if (request->Record.GetTableId().GetTableId() != postingId) {
+                return;
+            }
+            ++postingReads;
+            UNIT_ASSERT(request->Record.HasVectorTopK());
+            UNIT_ASSERT_VALUES_EQUAL(request->Ranges.size(), 1u);
+            const auto& range = request->Ranges.front();
+            UNIT_ASSERT(range.ToInclusive);
+            if (prefixed) {
+                UNIT_ASSERT(!range.FromInclusive);
+                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(range.To.GetCells().size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().front().template AsValue<ui64>(), parent - 1);
+                UNIT_ASSERT_VALUES_EQUAL(range.To.GetCells().front().template AsValue<ui64>(), parent);
+            } else {
+                UNIT_ASSERT(range.FromInclusive);
+                UNIT_ASSERT(range.From.GetCells().empty());
+                UNIT_ASSERT(range.To.GetCells().empty());
+            }
+        });
+        const auto result = search();
+        UNIT_ASSERT_VALUES_EQUAL(postingReads, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), prefixed ? "[[1u]]" : "[[3u]]");
+        AssertTableReads(result, posting, prefixed ? 2u : 1u);
+        const auto after = graphStats();
+        UNIT_ASSERT(after && after->Ready);
+        UNIT_ASSERT_GT(after->CacheHits, before->CacheHits);
+        UNIT_ASSERT_VALUES_EQUAL(after->RangeFallbacks, before->RangeFallbacks + (prefixed ? 1u : 0u));
+    }
+
+    Y_UNIT_TEST(HnswPrefixedPostingReadKeepsClusterRange) {
+        TestHnswPostingReadBounds(true);
+    }
+
+    Y_UNIT_TEST(HnswUnprefixedPostingReadCoversShard) {
+        TestHnswPostingReadBounds(false);
+    }
+
     Y_UNIT_TEST_TWIN(HnswPreciseShardRouting, Split) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
@@ -384,9 +505,14 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         ui64 fallbackPostingReads = 0;
         const auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
-                const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
+                const auto* request = ev->Get<TEvDataShard::TEvRead>();
+                const auto& read = request->Record;
                 // Posting ranks emb at column 0; level reads rank column 2.
                 if (read.HasVectorTopK() && read.GetVectorTopK().GetColumn() == 0) {
+                    UNIT_ASSERT_VALUES_EQUAL(request->Ranges.size(), 1u);
+                    const auto& range = request->Ranges.front();
+                    UNIT_ASSERT(range.FromInclusive && range.From.GetCells().empty());
+                    UNIT_ASSERT(range.ToInclusive && range.To.GetCells().empty());
                     const ui32 ef = read.GetVectorTopK().GetHnswEfSearch();
                     if (allowPostingFallback && ef == 15) {
                         ++fallbackPostingReads;

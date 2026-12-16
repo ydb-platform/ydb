@@ -3,6 +3,7 @@
 #include "datashard_active_transaction.h"
 
 #include <ydb/core/formats/factory.h>
+#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
@@ -2947,6 +2948,88 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
                 UNIT_ASSERT_C(ev->Get()->OpenTxs.empty(), "at shard " << shardId);
             }
         }
+    }
+
+    Y_UNIT_TEST_QUAD(CopySnapshotWaitKeepsConsistentCut, RebootSource, DistributedWrite) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false)
+            .SetDomainPlanResolution(100);
+        serverSettings.FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+
+        Tests::TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "source", 2);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
+        ExecSQL(server, sender,
+            "UPSERT INTO `/Root/source` (key, value) VALUES (1, 11), (3000000000u, 11);");
+
+        // Hold the physical flush after both source shards have frozen their
+        // snapshot epochs. Only one of the contexts will be lost on restart.
+        THashSet<TString> taskNames;
+        for (ui64 shard : shards) {
+            const auto localTableId = GetTablesByPathId(server, shard).first.at(tableId.PathId).GetLocalId();
+            taskNames.insert(TStringBuilder() << "gen0-table-" << localTableId << "-tablet-" << shard);
+        }
+        THashMap<TActorId, ui64> tasks;
+        auto observeTasks = runtime.AddObserver<NResourceBroker::TEvResourceBroker::TEvSubmitTask>([&](auto& ev) {
+            if (taskNames.contains(ev->Get()->Task.Name)) {
+                tasks[ev->Sender] = ev->Get()->Task.TaskId;
+            }
+        });
+        using TEvAllocated = NResourceBroker::TEvResourceBroker::TEvResourceAllocated;
+        std::vector<TEvAllocated::TPtr> compactions;
+        auto blockCompactions = runtime.AddObserver<TEvAllocated>([&](auto& ev) {
+            const auto it = tasks.find(ev->GetRecipientRewrite());
+            if (it != tasks.end() && it->second == ev->Get()->TaskId) {
+                compactions.emplace_back(std::move(ev));
+            }
+        });
+        const auto copySender = runtime.AllocateEdgeActor();
+        const auto copyTxId = AsyncCreateCopyTable(server, copySender, "/Root", "copy", "/Root/source");
+        runtime.WaitFor("both copy snapshot compactions are waiting", [&] { return compactions.size() == 2; });
+
+        const TString query = DistributedWrite
+            ? "UPSERT INTO `/Root/source` (key, value) VALUES (1, 22), (3000000000u, 22);"
+            : "UPSERT INTO `/Root/source` (key, value) VALUES (1, 22);";
+        auto write = KqpSimpleSend(runtime, query);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_C(!write.HasValue(), "Write passed the pending physical snapshot");
+
+        blockCompactions.Remove();
+        observeTasks.Remove();
+        if (RebootSource) {
+            RebootTablet(runtime, shards.at(0), sender);
+        }
+        for (auto& ev : compactions) {
+            runtime.Send(ev.Release(), 0, true);
+        }
+        WaitTxNotification(server, copySender, copyTxId);
+
+        const auto response = AwaitResponse(runtime, write);
+        const auto status = response.operation().status();
+        if (RebootSource && (status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::UNDETERMINED
+                || status == Ydb::StatusIds::ABORTED)) {
+            // The reboot may interrupt the client request. The UPSERT is idempotent.
+            ExecSQL(server, sender, query);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(status, Ydb::StatusIds::SUCCESS, response.DebugString());
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(KqpSimpleExec(runtime,
+            "SELECT key, value FROM `/Root/copy` ORDER BY key;"),
+            "{ items { uint32_value: 1 } items { uint32_value: 11 } }, "
+            "{ items { uint32_value: 3000000000 } items { uint32_value: 11 } }");
+        UNIT_ASSERT_VALUES_EQUAL(KqpSimpleExec(runtime,
+            "SELECT key, value FROM `/Root/source` ORDER BY key;"),
+            DistributedWrite
+                ? "{ items { uint32_value: 1 } items { uint32_value: 22 } }, "
+                  "{ items { uint32_value: 3000000000 } items { uint32_value: 22 } }"
+                : "{ items { uint32_value: 1 } items { uint32_value: 22 } }, "
+                  "{ items { uint32_value: 3000000000 } items { uint32_value: 11 } }");
     }
 
     Y_UNIT_TEST(LockedWriteCleanupOnCopyTable) {

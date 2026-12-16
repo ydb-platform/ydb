@@ -20,14 +20,11 @@ independently for the proxy panels. Update saved links that used
 `var-storagePool=pool-b` for both sets of panels to include
 `var-storagePool=pool-b&var-proxyPool=pool-b`.
 
-By default, the chart tells Grafana the bundled Prometheus version so it can
-request distinct label values. This requires an image tag like `v2.41.0` and
-the default data source URL. Leave
-`kube-prometheus-stack.grafana.sidecar.datasources.defaultDatasourceEnabled`
-at `null` for this behavior. An explicit `true` uses the stack's original
-provisioning without version metadata. Set it to `false` to disable the source.
-For an external data source, configure `jsonData.prometheusType` and
-`jsonData.prometheusVersion` to match the actual backend.
+The bundled Grafana 9.3.1 data source uses the Prometheus series API for
+filtered dropdowns. On large clusters this can transfer many series per
+refresh. If you manage the data source separately, set `jsonData.prometheusType`
+and `jsonData.prometheusVersion` to match your backend. For Prometheus 2.24
+or later, Grafana can then request distinct label values instead.
 
 The default `vdisks` scrape covers foreground latency. On upgraded nodes,
 `vdisks_extended` supplies PutAsyncBlob, GetDiscover and GetAsync latency
@@ -40,9 +37,10 @@ If `monitoring_config.database_labels.services` explicitly includes `vdisks` or
 the `database` and `slot` labels. Keep the existing entries while their services
 are in use. Leave the default empty list unchanged.
 
-Each node populates only one background endpoint. An absent counter group
-returns HTTP 204, which Prometheus 2.41 reports as `up=0`. Explicit service
-labels can create an empty group that returns HTTP 200 and reports `up=1`.
+Each node hosting VDisks populates one background endpoint. An absent
+counter group returns HTTP 204, which Prometheus 2.41 reports as `up=0`.
+Explicit service labels can create an empty group that returns HTTP 200
+and reports `up=1`.
 
 1. Before enabling both jobs, set two time-limited Alertmanager silences to
    suppress `TargetDown` notifications during the rollout. Match
@@ -53,8 +51,8 @@ labels can create an empty group that returns HTTP 200 and reports `up=1`.
    before upgrading storage nodes. Keep the rest of the list because Helm
    replaces lists on override.
 3. Keep the regular job monitored. Alerts can still fire, and the silences also
-   suppress notifications for real failures. For each storage node, verify
-   a fresh `vdisks_async_LatencyMs_bucket` or `vdisks_extended_LatencyMs_bucket`
+   suppress notifications for real failures. On each node expected to host VDisks,
+   verify a fresh `vdisks_async_LatencyMs_bucket` or `vdisks_extended_LatencyMs_bucket`
    sample after each upgrade step. Checking `up` alone can miss an empty response.
 4. After the last upgrade, remove `vdisks_async` and expire both silences.
    The dashboard still reads retained samples from both jobs.

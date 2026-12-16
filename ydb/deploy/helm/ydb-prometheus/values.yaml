@@ -6,12 +6,6 @@ fullnameOverride: ""
 kube-prometheus-stack:
   enabled: true
 
-  grafana:
-    sidecar:
-      datasources:
-        # null adds Prometheus version metadata. Explicit true/false keeps the stack's native behavior.
-        defaultDatasourceEnabled: null
-
   # Install prometheus crd object
   prometheus:
     enabled: true

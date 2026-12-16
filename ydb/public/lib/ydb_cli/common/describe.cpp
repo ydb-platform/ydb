@@ -1192,9 +1192,9 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
             Out << Endl << "Objects not active or kept at DONE:" << Endl << table;
         }
 
-        if (!schemaSync->NotReplicatedDetails.empty()) {
-            Out << Endl << "Not replicated:";
-            for (const auto& [path, reason] : schemaSync->NotReplicatedDetails) {
+        if (!schemaSync->NotReplicatedObjects.empty()) {
+            Out << Endl << "Not replicated objects:";
+            for (const auto& [path, reason] : schemaSync->NotReplicatedObjects) {
                 Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(path), TStringBuf(srcDatabase));
                 if (!reason.empty()) {
                     Out << " — " << reason;

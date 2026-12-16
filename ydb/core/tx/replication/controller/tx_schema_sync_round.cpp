@@ -420,7 +420,7 @@ private:
         }
         row.PartitionCount = 0; // the destination's count is unknown: TryJoin follows the source one
         if (seen.DstIndexes) {
-            TVector<TNotReplicated> skipped;
+            TVector<TNotReplicatedObject> skipped;
             for (const auto& index : seen.Indexes) {
                 if (!IsIn(*seen.DstIndexes, index)) {
                     skipped.push_back({index, "Index is missing on the destination table"});

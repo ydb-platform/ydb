@@ -1526,7 +1526,7 @@ private:
 
     const TString Database;
     TString Owner;
-    TVector<TNotReplicated> NotReplicatedIndexes;
+    TVector<TNotReplicatedObject> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
     NKikimrSchemeOp::TModifyScheme TxBody;
     NKikimrSchemeOp::TModifyScheme SwitchoverTx;

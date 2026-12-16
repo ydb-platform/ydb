@@ -1,5 +1,7 @@
 #include "columnshard_impl.h"
 
+#include "blobs_action/transaction/tx_blobs_written.h"
+
 namespace NKikimr::NColumnShard {
 
 void TColumnShard::TryMakeMediatorTimeReady(const TActorContext& ctx) {
@@ -26,12 +28,7 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, cons
     if (!MediatorTime.Ready()) {
         TryMakeMediatorTimeReady(ctx);
     } else if (CurrentStateFunc() == &TThis::StateWork) {
-        // A plan step already schedules its transactions. Only NoTx writes can be waiting here for mediator time.
-        const auto next = ProgressTxController->GetNextTxToExecute();
-        if (next && next->Kind == IPlannedTxs::EQueueEntryKind::NoTxWrite) {
-            EnqueueProgressTx(ctx);
-        }
-        RescheduleWaitingReads();
+        OnPlanStepAdvanced(ctx);
     }
 }
 
@@ -47,6 +44,24 @@ void TColumnShard::OnMediatorTimeReady() {
     DrainWriteQueue(ActorContext());
 }
 
+void TColumnShard::OnPlanStepAdvanced(const TActorContext& ctx) {
+    const auto replies = ProgressTxController->CollectNoTxWritesReadyToReply();
+    for (const auto& write : replies.Ready) {
+        write->SendPendingSuccessReplies(ctx, Counters);
+    }
+    if (replies.NextStep) {
+        MediatorTime.WaitStep(*replies.NextStep, ctx);
+    }
+
+    RescheduleWaitingReads();
+
+    // Only NoTx writes can stop the queue while waiting for their plan step.
+    const auto next = ProgressTxController->GetNextTxToExecute();
+    if (next && next->Kind == IPlannedTxs::EQueueEntryKind::NoTxWrite) {
+        EnqueueProgressTx(ctx);
+    }
+}
+
 void TColumnShard::WaitForScanPlanStep(ui64 step) {
     if (!MediatorTime.Ready()) {
         return;
@@ -58,7 +73,7 @@ void TColumnShard::WaitForScanPlanStep(ui64 step) {
     MediatorTime.WaitStep(step, ActorContext());
 }
 
-bool TColumnShard::WaitForNoTxPlanStep(ui64 step, const TActorContext& ctx) {
+bool TColumnShard::WaitForPlanStep(ui64 step, const TActorContext& ctx) {
     YDB_LOG_VERIFY(MediatorTime.Ready());
     if (step <= SnapshotOrdering.GetMaxObservedStep()) {
         return false;

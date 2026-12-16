@@ -2,6 +2,7 @@
 
 #include "transactions/tx_finish_async.h"
 
+#include <ydb/core/tx/columnshard/blobs_action/transaction/tx_blobs_written.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -248,19 +249,7 @@ void TTxController::ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(NoTxQueue.emplace(snapshot, nullptr).second, {"snapshot", snapshot});
 }
 
-void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write) {
-    auto& slot = NoTxQueue.at(snapshot);
-    YDB_LOG_VERIFY(!slot && write);
-    slot = std::move(write);
-}
-
-bool TTxController::CanReplyBeforeNoTxCommit(const NOlap::TSnapshot& snapshot) const {
-    // A fresh read after the reply could still get an earlier step.
-    if (snapshot.GetPlanStep() > SnapshotOrdering.GetMaxObservedStep()) {
-        return false;
-    }
-
-    // An earlier schema change can still invalidate the write.
+bool TTxController::HasPendingSchemaTxBefore(const NOlap::TSnapshot& snapshot) const {
     for (const auto* queue : { &RunningPlannedTxs, &PlanQueue }) {
         for (const auto& planned : *queue) {
             // NoTx writes usually fit right after the first planned transaction, so we stop near the front of PlanQueue.
@@ -269,11 +258,37 @@ bool TTxController::CanReplyBeforeNoTxCommit(const NOlap::TSnapshot& snapshot) c
             }
             const auto tx = GetTxOperator(planned.GetTxId(), ETxOperatorStatus::Any);
             if (tx->GetTxInfo().TxKind == NKikimrTxColumnShard::TX_KIND_SCHEMA) {
-                return false;
+                return true;
             }
         }
     }
-    return true;
+    return false;
+}
+
+void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write) {
+    auto& slot = NoTxQueue.at(snapshot);
+    YDB_LOG_ENSURE(!slot && write, {"snapshot", snapshot});
+    slot = std::move(write);
+}
+
+TTxController::TNoTxReplies TTxController::CollectNoTxWritesReadyToReply() {
+    TNoTxReplies replies;
+    const ui64 observedStep = SnapshotOrdering.GetMaxObservedStep();
+    // We never recheck writes with CommitGuaranteed == false. We decide whether to commit or abort them at publication.
+    auto it = NoTxQueue.upper_bound(NOlap::TSnapshot::MaxForPlanStep(LastStepCheckedForNoTxReplies));
+    for (; it != NoTxQueue.end(); ++it) {
+        const auto& [snapshot, write] = *it;
+        if (snapshot.GetPlanStep() > observedStep) {
+            replies.NextStep = snapshot.GetPlanStep();
+            break;
+        }
+        // If enqueue is still in progress, CompleteEnqueue() will check whether we can reply.
+        if (write && write->IsCommitGuaranteed()) {
+            replies.Ready.push_back(write);
+        }
+    }
+    LastStepCheckedForNoTxReplies = observedStep;
+    return replies;
 }
 
 void TTxController::StartPlannedTx(const NOlap::TSnapshot& snapshot) {

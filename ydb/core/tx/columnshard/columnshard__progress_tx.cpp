@@ -106,7 +106,7 @@ public:
 
 private:
     bool TryExecuteNoTxWrite(const NOlap::TSnapshot& snapshot, TTransactionContext& txc, const TActorContext& ctx) {
-        if (Self->WaitForNoTxPlanStep(snapshot.GetPlanStep(), ctx)) {
+        if (Self->WaitForPlanStep(snapshot.GetPlanStep(), ctx)) {
             return false;
         }
         auto noTxWrite = Self->ProgressTxController->TryStartNoTxWrite(snapshot);

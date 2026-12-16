@@ -605,9 +605,10 @@ private:
     ui32 ExecutorStatsEvInflight = 0;
     void TryMakeMediatorTimeReady(const TActorContext& ctx);
     void OnMediatorTimeReady();
+    void OnPlanStepAdvanced(const TActorContext& ctx);
 
     void WaitForScanPlanStep(ui64 step);
-    [[nodiscard]] bool WaitForNoTxPlanStep(ui64 step, const TActorContext& ctx);
+    [[nodiscard]] bool WaitForPlanStep(ui64 step, const TActorContext& ctx);
 
     void RescheduleWaitingReads();
     void PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const;

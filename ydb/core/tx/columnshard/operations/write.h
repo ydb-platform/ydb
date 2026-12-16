@@ -66,6 +66,7 @@ private:
     YDB_READONLY_DEF(std::vector<TInsertWriteId>, InsertWriteIds);
     YDB_READONLY_DEF(std::vector<ui64>, PortionIds);
     YDB_READONLY_DEF(std::optional<NOlap::TSnapshot>, NoTxCommitSnapshot);
+    YDB_READONLY(bool, CommitGuaranteed, false);
     YDB_ACCESSOR(EOperationBehaviour, Behaviour, EOperationBehaviour::Undefined);
     YDB_ACCESSOR_DEF(std::optional<TMonotonic>, Deadline);
     YDB_READONLY_DEF(std::optional<ui32>, GranuleShardingVersionId);
@@ -73,8 +74,8 @@ private:
     YDB_READONLY_FLAG(Bulk, false);
     const std::shared_ptr<NOlap::TActivityChecker> Activity = std::make_shared<NOlap::TActivityChecker>();
 
-    void PrepareAndPersist(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds,
-        const std::vector<ui64>& portionIds, std::optional<NOlap::TSnapshot> noTxCommitSnapshot);
+    void PrepareAndPersist(
+        NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds);
 
 public:
     using TPtr = std::shared_ptr<TWriteOperation>;
@@ -94,6 +95,7 @@ public:
     void Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NActors::TActorId& source,
         const NOlap::TWritingContext& context, const std::shared_ptr<NLWTrace::TOrbit>& orbit, const ui64 txId,
         const TMonotonic orbitStartInstant);
+    void SetNoTxCommit(const NOlap::TSnapshot& snapshot, bool commitGuaranteed);
     void PrepareImmediate();
     void CommitOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) const;
     void CommitOnComplete(TColumnShard& owner) const;

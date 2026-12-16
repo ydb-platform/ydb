@@ -96,7 +96,7 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
         Self->SnapshotOrdering.SetLastPlannedSnapshot({ step, lastTxId });
         Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedStep, step);
         Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedTxId, lastTxId);
-        Self->RescheduleWaitingReads();
+        Self->OnPlanStepAdvanced(ctx);
     } else {
         YDB_LOG_ERROR("Ignore old txIds for step with known last planned step",
             {"step", "plan"},

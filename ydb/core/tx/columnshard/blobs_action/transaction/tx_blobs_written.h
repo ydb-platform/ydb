@@ -63,8 +63,7 @@ private:
 
 protected:
     std::unique_ptr<TTxBlobsWritingFailed> FailedWrite;
-    void PrepareWriteOperation(
-        NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner, std::optional<NOlap::TSnapshot> noTxCommitSnapshot = {});
+    void PrepareWriteOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner);
     void InstallUncommittedPortions(const TWriteOperation& owner);
     bool RecordWriteForReadLocks(const TWriteResult& result, const TWriteOperation& op);
     void AddWriteReply(const TWriteResult& result, const TWriteOperation& op, std::unique_ptr<NEvents::TDataEvents::TEvWriteResult> reply);
@@ -110,6 +109,7 @@ public:
 
 class TQueuedNoTxWrite {
     const TOperationWriteId OwnerId;
+    const bool CommitGuaranteed;
     const ui32 WritesCount;
     std::vector<TPendingWriteReply> PendingReplies;
     const TInstant StartTime;
@@ -117,8 +117,13 @@ class TQueuedNoTxWrite {
     bool Aborted = false;
 
 public:
-    TQueuedNoTxWrite(TOperationWriteId ownerId, std::vector<TPendingWriteReply>&& replies, TInstant startTime);
-    void SendPendingSuccessReplies(const TActorContext& ctx, const TWriteCompletionStats& stats);
+    TQueuedNoTxWrite(const TWriteOperation& owner, std::vector<TPendingWriteReply>&& replies, TInstant startTime, TDuration transactionTime);
+
+    bool IsCommitGuaranteed() const {
+        return CommitGuaranteed;
+    }
+
+    void SendPendingSuccessReplies(const TActorContext& ctx, const TCountersManager& counters);
     void Execute(TColumnShard& shard, const NOlap::TSnapshot& snapshot, NTabletFlatExecutor::TTransactionContext& txc);
     void Complete(TColumnShard& shard, const TActorContext& ctx);
 };

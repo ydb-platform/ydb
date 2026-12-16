@@ -305,8 +305,7 @@ public:
     TWriteOperation::TPtr CreateWriteOperation(const TUnifiedPathId& pathId, const ui64 lockId, const ui64 cookie,
         const std::optional<ui32> granuleShardingVersionId, const NEvWrite::EModificationType mType, const bool isBulk);
     void PrepareAndPersistOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner,
-        const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds,
-        std::optional<NOlap::TSnapshot> noTxCommitSnapshot);
+        const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds);
 
     TLockFeatures& GetOrCreateLock(const ui64 lockId, const ui64 generationId) {
         return LockFeatures.try_emplace(lockId, lockId, generationId).first->second;

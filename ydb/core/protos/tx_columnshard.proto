@@ -382,6 +382,7 @@ message TInternalOperationData {
     optional uint64 SchemeShardLocalPathId = 6;
     repeated uint64 PortionIds = 7;
     optional NKikimrColumnShardProto.TSnapshot NoTxCommitSnapshot = 8;
+    optional bool CommitGuaranteed = 9;
 }
 
 // Sent by columnshard when some overload reason stopped being relevant

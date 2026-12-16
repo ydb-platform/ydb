@@ -348,8 +348,8 @@ TWriteOperation::TPtr TOperationsManager::CreateWriteOperation(const TUnifiedPat
 }
 
 void TOperationsManager::PrepareAndPersistOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner,
-    const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds, std::optional<NOlap::TSnapshot> noTxCommitSnapshot) {
-    owner.PrepareAndPersist(txc, insertWriteIds, portionIds, noTxCommitSnapshot);
+    const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds) {
+    owner.PrepareAndPersist(txc, insertWriteIds, portionIds);
     RegisterInsertWriteIds(owner);
 }
 

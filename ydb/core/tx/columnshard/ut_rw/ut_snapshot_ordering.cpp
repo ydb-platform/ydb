@@ -71,11 +71,11 @@ public:
         });
     }
 
-    TPlanStep ProposeSchemaV2() {
+    TPlanStep ProposeSchemaV2(ui64 txId = TxId) {
         NKikimrTxColumnShard::TSchemaTxBody tx;
         UNIT_ASSERT(tx.ParseFromString(TTestSchema::AlterTableTxBody(TableId, true, 2, Table.Schema, Table.Pk, {})));
         tx.MutableAlterTable()->MutableSchema()->SetVersion(2);
-        return ProposeSchemaTx(Runtime, Sender, tx.SerializeAsString(), TxId);
+        return ProposeSchemaTx(Runtime, Sender, tx.SerializeAsString(), txId);
     }
 
     TPlanStep PrepareTwoWrites() {
@@ -101,14 +101,14 @@ public:
         ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, plan.Release());
     }
 
-    TPlanStep ProposeDistributedCommit() {
+    TPlanStep ProposeDistributedCommit(ui64 txId = TxId) {
         UNIT_ASSERT(WriteData(Runtime, Sender, TxId, TableId, MakeTestBlob({ 2, 3 }, Table.Schema), Table.Schema, false, nullptr,
             NEvWrite::EModificationType::Replace, TxId));
         const auto write = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, Timeout);
         UNIT_ASSERT(write);
         UNIT_ASSERT_VALUES_EQUAL(write->Get()->Record.TxLocksSize(), 1);
 
-        auto commit = MakeHolder<NEvents::TDataEvents::TEvWrite>(TxId, NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+        auto commit = MakeHolder<NEvents::TDataEvents::TEvWrite>(txId, NKikimrDataEvents::TEvWrite::MODE_PREPARE);
         auto& locks = *commit->Record.MutableLocks();
         locks.SetOp(NKikimrDataEvents::TKqpLocks::Commit);
         *locks.AddLocks() = write->Get()->Record.GetTxLocks(0);
@@ -124,19 +124,19 @@ public:
         return TPlanStep(prepared->Get()->Record.GetMinStep());
     }
 
-    void WaitForLocalVote() {
+    void WaitForLocalVote(ui64 txId = TxId) {
         const auto op =
-            Tablet().GetProgressTxController().GetTxOperatorAs<TEvWriteCommitSyncTransactionOperator>(TxId, ETxOperatorStatus::InProgress);
+            Tablet().GetProgressTxController().GetTxOperatorAs<TEvWriteCommitSyncTransactionOperator>(txId, ETxOperatorStatus::InProgress);
         Runtime.WaitFor("local vote cast, waiting for peer", [&] {
             return op->SerializeToProto().GetPrimaryTabletData().HasTxBroken();
         }, Timeout);
     }
 
-    void SendPeerVote(TPlanStep step) {
+    void SendPeerVote(TPlanStep step, ui64 txId = TxId) {
         NKikimrTx::TReadSetData vote;
         vote.SetDecision(NKikimrTx::TReadSetData::DECISION_COMMIT);
         ForwardToTablet(Runtime, Tablet().TabletID(), Sender,
-            new TEvTxProcessing::TEvReadSet(step.Val(), TxId, PeerTabletId, Tablet().TabletID(), PeerTabletId, vote.SerializeAsString()));
+            new TEvTxProcessing::TEvReadSet(step.Val(), txId, PeerTabletId, Tablet().TabletID(), PeerTabletId, vote.SerializeAsString()));
     }
 
     void WaitForBlockedCommit(const TBlockEvents<TEvTablet::TEvCommitResult>& commits) {
@@ -201,6 +201,30 @@ public:
         UNIT_ASSERT(reply);
         UNIT_ASSERT(!reply->Get()->Record.HasTxId());
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    std::optional<NKikimrTxColumnShard::TInternalOperationData> ReadPersistedOperation(TOperationWriteId writeId) {
+        const auto query = Sprintf(R"(
+            (
+                (let key '('('WriteId (Uint64 '%lu))))
+                (return (AsList (SetResult 'Result (SelectRow 'Operations key '('Metadata)))))
+            )
+        )", static_cast<unsigned long>(writeId));
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(Runtime, Tablet().TabletID(), query, result), NKikimrProto::OK);
+        const auto& row = result.GetValue().GetStruct(0).GetOptional();
+        if (!row.HasOptional()) {
+            return std::nullopt;
+        }
+        NKikimrTxColumnShard::TInternalOperationData data;
+        UNIT_ASSERT(data.ParseFromString(row.GetOptional().GetStruct(0).GetOptional().GetBytes()));
+        return data;
+    }
+
+    void WaitForNoTxPublication() {
+        Runtime.WaitFor("all NoTx writes published", [&] {
+            return !Tablet().GetProgressTxController().GetLastPendingNoTxSnapshot();
+        }, Timeout);
     }
 
     void WriteNoTx(ui64 key, NEvWrite::EModificationType type) {
@@ -304,7 +328,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_GE(tablet.GetMemoryUsage(), tabletBefore + preparedBytes);
     }
 
-    Y_UNIT_TEST(QueuedNoTxWritePersistsSnapshotAndPortionId) {
+    Y_UNIT_TEST(QueuedNoTxWritePersistsCommitDecision) {
         TTestShard shard;
         const auto snapshot = shard.QueueNoTxWriteAfterScan();
         shard.Runtime.WaitFor("uncommitted portion installed", [&] {
@@ -314,26 +338,9 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT(!portion->IsCommitted());
         const auto owner = shard.Tablet().GetOperationsManager().GetOperationByInsertWriteIdVerified(insertId);
 
-        const auto readOperation = [&]() -> std::optional<NKikimrTxColumnShard::TInternalOperationData> {
-            const auto query = Sprintf(R"(
-                (
-                    (let key '('('WriteId (Uint64 '%lu))))
-                    (return (AsList (SetResult 'Result (SelectRow 'Operations key '('Metadata)))))
-                )
-            )", static_cast<unsigned long>(owner->GetWriteId()));
-            NKikimrMiniKQL::TResult result;
-            UNIT_ASSERT_VALUES_EQUAL(LocalQuery(shard.Runtime, shard.Tablet().TabletID(), query, result), NKikimrProto::OK);
-            const auto& row = result.GetValue().GetStruct(0).GetOptional();
-            if (!row.HasOptional()) {
-                return std::nullopt;
-            }
-            NKikimrTxColumnShard::TInternalOperationData data;
-            UNIT_ASSERT(data.ParseFromString(row.GetOptional().GetStruct(0).GetOptional().GetBytes()));
-            return data;
-        };
-
-        const auto data = readOperation();
+        const auto data = shard.ReadPersistedOperation(owner->GetWriteId());
         UNIT_ASSERT(data);
+        UNIT_ASSERT(data->GetCommitGuaranteed());
         UNIT_ASSERT_VALUES_EQUAL(data->PortionIdsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(data->GetPortionIds(0), portion->GetPortionId());
         UNIT_ASSERT_VALUES_EQUAL(data->GetNoTxCommitSnapshot().GetPlanStep(), snapshot.GetPlanStep());
@@ -341,7 +348,8 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
         AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
         shard.ExpectNoTxReply(shard.Sender);
-        UNIT_ASSERT(!readOperation());
+        shard.WaitForNoTxPublication();
+        UNIT_ASSERT(!shard.ReadPersistedOperation(owner->GetWriteId()));
     }
 
     Y_UNIT_TEST(TwoRequestsShareOneQueuedNoTxOperation) {
@@ -359,6 +367,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
         shard.ExpectNoTxReply(shard.Sender);
         shard.ExpectNoTxReply(secondSender);
+        shard.WaitForNoTxPublication();
         UNIT_ASSERT_VALUES_EQUAL(portion->GetCommitSnapshotVerified(), snapshot);
         UNIT_ASSERT(operations.GetLockIdsOfNotProposedTransactions().empty());
         UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
@@ -383,6 +392,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
         shard.ExpectNoTxReply(shard.Sender);
         shard.ExpectNoTxReply(secondSender);
+        shard.WaitForNoTxPublication();
         UNIT_ASSERT(operations.GetLockVerified(firstLock).IsBroken());
         UNIT_ASSERT(operations.GetLockVerified(secondLock).IsBroken());
     }
@@ -406,6 +416,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT(!operations.GetLockVerified(lockId).IsBroken());
         AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
         shard.ExpectNoTxReply(shard.Sender);
+        shard.WaitForNoTxPublication();
         UNIT_ASSERT(operations.GetLockVerified(lockId).IsBroken());
     }
 
@@ -453,7 +464,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
     }
 
-    Y_UNIT_TEST(NoTxReplyWaitsForObservedStep) {
+    Y_UNIT_TEST(NoTxReplyWaitsForMediatorStepButNotPublication) {
         TTestShard shard;
         const auto snapshot = shard.QueueNoTxWriteAfterScan();
         shard.Runtime.WaitFor("uncommitted portion installed", [&] {
@@ -461,7 +472,109 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         }, Timeout);
         UNIT_ASSERT(!shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, TDuration::Seconds(1)));
 
+        auto commits = shard.BlockCommitCompletion();
         AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
+        shard.WaitForBlockedCommit(commits);
+        shard.ExpectNoTxReply(shard.Sender);
+        commits.Stop().Unblock();
+        shard.WaitForNoTxPublication();
+    }
+
+    Y_UNIT_TEST(PlanStepReleasesNoTxReplyBeforePublication) {
+        TTestShard shard;
+        const auto minStep = shard.ProposeSchemaV2();
+        const auto snapshot = shard.QueueNoTxWriteAfterScan(minStep.Val());
+        shard.Runtime.WaitFor("uncommitted portion installed", [&] {
+            return !shard.InsertedPortions().empty();
+        }, Timeout);
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(shard.Runtime, [&](const auto& ev) {
+            return ev->Get()->TabletID == shard.Tablet().TabletID();
+        });
+        shard.Plan(TPlanStep(snapshot.GetPlanStep()), { TxId });
+        shard.WaitForBlockedCommit(commits);
+        shard.ExpectNoTxReply(shard.Sender);
+        commits.Stop().Unblock();
+        shard.WaitForNoTxPublication();
+    }
+
+    Y_UNIT_TEST(NoTxRepliesOnceWhenPlanAndMediatorReachSameStep) {
+        TTestShard shard;
+        // The last txId forces the NoTx write onto the next step while the peer vote blocks publication.
+        constexpr ui64 commitTxId = Max<ui64>();
+        const auto commitStep = shard.ProposeDistributedCommit(commitTxId);
+        const auto schemaStep = shard.ProposeSchemaV2(SecondTxId);
+        const TPlanStep step(std::max(commitStep.Val(), schemaStep.Val()));
+        shard.Plan(step, { commitTxId });
+        shard.WaitForLocalVote(commitTxId);
+
+        const NOlap::TSnapshot snapshot(step.Val() + 1, 1);
+        auto sender = shard.Runtime.AllocateEdgeActor();
+        const auto& schema = shard.Table.Schema;
+        UNIT_ASSERT(WriteData(shard.Runtime, sender, 1, TableId, MakeTestBlob({ 1, 2 }, schema), schema, false, nullptr,
+            NEvWrite::EModificationType::Upsert, /*lockId=*/0));
+        shard.Runtime.WaitFor("NoTx write queued behind the distributed commit", [&] {
+            return shard.InsertedPortions().size() == 2;
+        }, Timeout);
+        UNIT_ASSERT(shard.Tablet().GetProgressTxController().GetLastPendingNoTxSnapshot() == snapshot);
+
+        shard.Plan(TPlanStep(snapshot.GetPlanStep()), { SecondTxId });
+        shard.ExpectNoTxReply(sender);
+
+        bool notified = false;
+        const auto observer = shard.Runtime.AddObserver<TEvMediatorTimecast::TEvNotifyPlanStep>([&](const auto& ev) {
+            if (ev->Get()->TabletId == TTestTxConfig::TxTablet0 && ev->Get()->PlanStep == snapshot.GetPlanStep()) {
+                notified = true;
+            }
+        });
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
+        shard.Runtime.WaitFor("mediator notification for the same step", [&] {
+            return notified;
+        }, Timeout);
+        UNIT_ASSERT(!shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, TDuration::Seconds(1)));
+
+        shard.SendPeerVote(step, commitTxId);
+        shard.WaitForNoTxPublication();
+        UNIT_ASSERT(!shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, TDuration::Seconds(1)));
+    }
+
+    Y_UNIT_TEST(PendingSchemaChangePreventsEarlyReply) {
+        TTestShard shard;
+        // Use the last txId so both writes have to wait for the next step.
+        constexpr ui64 schemaTxId = Max<ui64>();
+        const auto step = shard.ProposeSchemaV2(schemaTxId);
+        auto schemaCommit = shard.BlockCommitCompletion();
+        shard.Plan(step, { schemaTxId });
+        shard.WaitForBlockedCommit(schemaCommit);
+
+        const auto upsert = [&](TActorId sender, ui64 key) {
+            const auto& schema = shard.Table.Schema;
+            UNIT_ASSERT(WriteData(shard.Runtime, sender, key, TableId, MakeTestBlob({ key, key + 1 }, schema), schema, false, nullptr,
+                NEvWrite::EModificationType::Upsert, /*lockId=*/0, /*schemaVersion=*/2));
+        };
+        upsert(shard.Sender, 1);
+        shard.Runtime.WaitFor("first write reserved while schema change is pending", [&] {
+            return shard.Tablet().GetProgressTxController().GetLastPendingNoTxSnapshot() == NOlap::TSnapshot(step.Val() + 1, 1);
+        }, Timeout);
+        schemaCommit.Stop().Unblock();
+        shard.Runtime.WaitFor("first write enqueued", [&] {
+            return !shard.InsertedPortions().empty();
+        }, Timeout);
+
+        const auto secondSender = shard.Runtime.AllocateEdgeActor();
+        upsert(secondSender, 2);
+        shard.Runtime.WaitFor("second write enqueued", [&] {
+            return shard.InsertedPortions().size() == 2;
+        }, Timeout);
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(shard.Runtime, [&](const auto& ev) {
+            return ev->Get()->TabletID == shard.Tablet().TabletID();
+        });
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, step.Val() + 1);
+        shard.WaitForBlockedCommit(commits);
+        shard.ExpectNoTxReply(secondSender);
+        UNIT_ASSERT(!shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, TDuration::Seconds(1)));
+        commits.Stop().Unblock();
         shard.ExpectNoTxReply(shard.Sender);
     }
 
@@ -479,9 +592,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
         shard.SendPeerVote(step);
         shard.ExpectPlannedTxReply(TxId);
-        shard.Runtime.WaitFor("NoTx write published", [&] {
-            return !controller.GetLastPendingNoTxSnapshot();
-        }, Timeout);
+        shard.WaitForNoTxPublication();
         UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
         UNIT_ASSERT(!shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, TDuration::Seconds(1)));
     }
@@ -558,6 +669,9 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         const auto& lock = operations.GetLockVerified(locks.front());
         UNIT_ASSERT_VALUES_EQUAL(lock.GetWriteOperations().size(), 1);
         const auto writeId = lock.GetWriteOperations().front()->GetWriteId();
+        const auto data = shard.ReadPersistedOperation(writeId);
+        UNIT_ASSERT(data && data->HasCommitGuaranteed());
+        UNIT_ASSERT(!data->GetCommitGuaranteed());
 
         shard.SendPeerVote(step);
         shard.ExpectPlannedTxReply(TxId);

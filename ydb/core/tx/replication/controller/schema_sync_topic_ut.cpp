@@ -466,7 +466,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_C(!env.ReplicationIssue().Contains("Source topic cannot be followed"), env.ReplicationIssue());
 
         env.HoldAllocateTxId(false);
-        env.WaitFor([&] { return env.DstExists(DstTopic); }, "mirror created after the split");
+        env.WaitFor([&] { return !env.MirrorConsumer(DstTopic).empty(); }, "mirror attached after the split");
 
         auto& runtime = env.Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();

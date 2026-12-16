@@ -156,14 +156,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
     }
 
     Y_UNIT_TEST(DoneStopsRoundsAndErasesCatalog) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
-        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && HasObject(env.Describe(), 1); }, "initial round");
-        env.CreateTopic(env.Source, "/Root/src/topic");
+        // No round timer refreshes the gauges after the initial walk.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, "CREATE TOPIC `/Root/src/topic`;"},
+            "/Root/src", {}, {}, "root@builtin", 0, 600);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "initial round");
         env.WaitFor([&] { return env.Counters()["SchemaSyncNotReplicatedObjects"] == 1; }, "skipped topic counted");
-        // No round timer refreshes the gauges meanwhile.
-        const auto since = TInstant::Now();
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
-        env.WaitRound(since);
 
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");

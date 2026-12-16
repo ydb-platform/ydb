@@ -7123,6 +7123,29 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         AssertEventuallyDone(env, env.Info);
     }
 
+    Y_UNIT_TEST(ShouldStopIndexBuildCancellationWhenDropRemovesIndexTarget) {
+        // given
+        TIndexCancellationInFlightEnv env;
+        auto& runtime = env.GetRuntime();
+        auto drop = MakeHolder<TEvController::TEvDropReplication>();
+        env.Info.PathId.ToProto(drop->Record.MutablePathId());
+        drop->Record.MutableOperationId()->SetTxId(1108);
+        drop->Record.SetCascade(false);
+        drop->Record.SetSourceCleanup(NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON);
+
+        // when
+        env.SendAsync(env.Info.ControllerId, std::move(drop));
+
+        // then
+        env.StopWorker(env.Base);
+        const auto dropped = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(env.GetSender(),
+            TDuration::Seconds(30));
+        UNIT_ASSERT_C(dropped, "DROP did not remove the replication");
+        UNIT_ASSERT_C(WaitFor([&] {
+            return !runtime.FindActor(env.Cancel->Sender);
+        }), "Index build cancellation outlived its removed target");
+    }
+
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
         TEnv env(MakeIndexReplicationFlags());
         const auto info = StartReplication(env, 1, "root@builtin", true, false,

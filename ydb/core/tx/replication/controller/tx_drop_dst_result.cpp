@@ -179,6 +179,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         }
         IndexBuilds.erase(build);
     }
+    if (const auto actor = IndexReadyActors.find(key); actor != IndexReadyActors.end()) {
+        Send(actor->second, new TEvents::TEvPoison());
+        IndexReadyActors.erase(actor);
+    }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
         if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {
             db.Table<Schema::IndexBuildWorkers>().Key(rid, targetId, it->first.WorkerId()).Delete();

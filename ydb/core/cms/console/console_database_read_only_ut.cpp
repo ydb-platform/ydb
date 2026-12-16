@@ -81,9 +81,8 @@ struct TEnv {
             reply->Record.SetPathId(request.GetPathId());
             reply->Record.SetEpoch(request.GetEpoch());
             reply->Record.SetReady(status.has_value());
-            if (status) {
-                reply->Record.SetStatus(*status);
-            } else {
+            reply->Record.SetStatus(status.value_or(TStatus::SUCCESS));
+            if (!status) {
                 reply->Record.SetIssue(freeze ? FreezeProgress : ThawProgress);
             }
             const auto nodeIndex = ev->Sender.NodeId() - Runtime.GetFirstNodeId();

@@ -127,11 +127,11 @@ struct TEnv {
         return status;
     }
 
-    Ydb::Operations::Operation Alter(Ydb::Cms::AlterDatabaseRequest request) {
+    auto StartAlter(Ydb::Cms::AlterDatabaseRequest request) {
         if (request.path().empty()) {
             request.set_path(Database);
         }
-        return Kikimr.RunCall([&] {
+        return Kikimr.RunInThreadPool([this, request = std::move(request)] {
             grpc::ClientContext context;
             context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
             Ydb::Cms::AlterDatabaseResponse response;
@@ -139,6 +139,10 @@ struct TEnv {
             UNIT_ASSERT_C(status.ok(), status.error_message());
             return response.operation();
         });
+    }
+
+    Ydb::Operations::Operation Alter(Ydb::Cms::AlterDatabaseRequest request) {
+        return Runtime.WaitFuture(StartAlter(std::move(request)));
     }
 
     Ydb::Operations::Operation SetDataReadOnly(bool readOnly,
@@ -456,26 +460,30 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         denied.set_ready(true);
         denied.set_status(Ydb::StatusIds::UNAUTHORIZED);
         const TString userToken = NACLib::TUserToken("read-only-user", {}).SerializeAsString();
-        for (const auto* expected : {&pending, &completed, &denied}) {
-            const auto& credentials = expected == &denied ? userToken : token;
+        auto checkPoll = [&](const TString& credentials, const TOperation& expected) {
             auto future = env.StartGet(requestedId, credentials);
             env.Runtime.WaitFor("GetOperation request to Console", [&] { return !polling.empty(); }, TDuration::Seconds(30));
             const auto& forwarded = polling.front()->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(forwarded.GetRequest().id(), requestedId);
             UNIT_ASSERT_VALUES_EQUAL(forwarded.GetUserToken(), credentials);
-            env.Reply<TEvConsole::TEvGetOperationResponse>(polling.front(), *expected);
+            env.Reply<TEvConsole::TEvGetOperationResponse>(polling.front(), expected);
             polling.pop_front();
             const auto actual = env.Runtime.WaitFuture(future, TDuration::Seconds(30)).operation();
             UNIT_ASSERT_VALUES_EQUAL(actual.id(), requestedId);
-            UNIT_ASSERT_VALUES_EQUAL(actual.ready(), expected->ready());
-            UNIT_ASSERT_VALUES_EQUAL(actual.status(), expected->status());
-            UNIT_ASSERT_VALUES_EQUAL(actual.has_metadata(), expected->has_metadata());
+            UNIT_ASSERT_VALUES_EQUAL(actual.ready(), expected.ready());
+            UNIT_ASSERT_VALUES_EQUAL(actual.status(), expected.status());
+            UNIT_ASSERT_VALUES_EQUAL(actual.has_metadata(), expected.has_metadata());
+            UNIT_ASSERT_VALUES_EQUAL(actual.has_result(), expected.has_result());
             if (actual.has_metadata()) {
                 Ydb::Cms::DatabaseReadOnlyMetadata parsed;
                 UNIT_ASSERT(actual.metadata().UnpackTo(&parsed));
                 UNIT_ASSERT_VALUES_EQUAL(parsed.details(), metadata.details());
             }
-        }
+        };
+        checkPoll(token, pending);
+        checkPoll(token, completed);
+        checkPoll(userToken, denied);
+        checkPoll(TString(), denied);
     }
 
     Y_UNIT_TEST(SyncReturnsOnlyAfterConsoleCompletesTheOperation) {
@@ -534,7 +542,8 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
                 sealed.insert(result.GetTabletId());
             }
         });
-        const auto readOnly = env.SetDataReadOnly(true);
+        const TString freezeKey = "freeze-with-blocked-cdc";
+        const auto readOnly = env.SetDataReadOnly(true, TOperationParams::ASYNC, freezeKey);
         UNIT_ASSERT(!readOnly.id().empty());
         UNIT_ASSERT(!readOnly.ready());
         UNIT_ASSERT(!env.Get(readOnly.id()).ready());
@@ -551,9 +560,30 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         auto read = env.Write("SELECT * FROM `Table`;");
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
 
+        bool subscribed = false;
+        auto subscription = env.Runtime.AddObserver<TEvConsole::TEvNotifyOperationCompletionResponse>([&](auto& ev) {
+            const auto& operation = ev->Get()->Record.GetResponse().operation();
+            if (operation.id() == readOnly.id() && !operation.ready()) {
+                subscribed = true;
+            }
+        });
+        Ydb::Cms::AlterDatabaseRequest request;
+        request.set_data_read_only(true);
+        request.set_idempotency_key(freezeKey);
+        request.mutable_operation_params()->set_operation_mode(TOperationParams::SYNC);
+        auto syncFreeze = env.StartAlter(std::move(request));
+        env.Runtime.WaitFor("sync freeze completion subscription", [&] {
+            return subscribed || syncFreeze.IsReady();
+        });
+        UNIT_ASSERT_C(!syncFreeze.IsReady(), "SYNC freeze replied with the CDC acknowledgement held");
+        subscription.Remove();
+
         ack.Stop().Unblock();
-        const auto done = env.Wait(readOnly.id());
+        const auto done = env.Runtime.WaitFuture(syncFreeze);
+        UNIT_ASSERT(done.ready());
+        UNIT_ASSERT_VALUES_EQUAL(done.id(), readOnly.id());
         UNIT_ASSERT_VALUES_EQUAL_C(done.status(), Ydb::StatusIds::SUCCESS, done.DebugString());
+        UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), "key = 1, value = 10\n");
         auto reader = env.Reader();
         env.ExpectChange(reader, 1, 10);

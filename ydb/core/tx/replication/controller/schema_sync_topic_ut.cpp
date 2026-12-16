@@ -558,6 +558,52 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT(!env.DstExists(DstTopic));
         UNIT_ASSERT(env.Consumers(SrcTopic).empty());
     }
+
+    // The list is not persisted: the first round after a boot walks to rebuild it, whatever the version says.
+    Y_UNIT_TEST(TopicNotReplicatedSurvivesReboot) {
+        TTopicSyncEnv env({}, TSchemaSyncEnv::DefaultFlags());
+        env.WaitInitialRound();
+        env.CreateTopic(env.Source, SrcTopic);
+        const auto isListed = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            return AnyOf(desc.GetSchemaSync().GetNotReplicated(), [](const auto& path) { return path.EndsWith("/topic"); });
+        };
+        env.WaitFor([&] { return isListed(env.Describe()); }, "topic listed as not replicated");
+
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncWalkIntervalSeconds(600);
+        env.WaitRound();
+        env.RebootController();
+        for (int i = 0; i < 2; ++i) {
+            const auto desc = env.WaitRound();
+            UNIT_ASSERT_C(isListed(desc), desc.ShortDebugString());
+        }
+    }
+
+    // A topic split before it is first scanned is left out with topic replication on, also after a reboot.
+    Y_UNIT_TEST(SplitTopicBeforeFirstScanNotReplicated) {
+        TTopicSyncEnv env;
+        env.WaitInitialRound();
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'PAUSED');");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.CreateTopic(env.Source, SrcTopic);
+        env.SplitSourcePartition(SrcTopic, 0);
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'STANDBY');");
+
+        const auto isListed = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            return AnyOf(desc.GetSchemaSync().GetNotReplicated(), [](const auto& path) { return path.EndsWith("/topic"); });
+        };
+        const auto check = [&](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            UNIT_ASSERT_C(isListed(desc), desc.ShortDebugString());
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+            UNIT_ASSERT(!env.DstExists(DstTopic));
+        };
+        env.WaitFor([&] { return isListed(env.Describe()); }, "split topic listed as not replicated");
+        check(env.WaitRound());
+        env.RebootController();
+        check(env.WaitRound());
+    }
 }
 
 }

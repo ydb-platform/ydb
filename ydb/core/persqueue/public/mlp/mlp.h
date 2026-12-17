@@ -2,9 +2,12 @@
 
 #include <ydb/core/persqueue/events/events.h>
 #include <ydb/core/persqueue/public/describer/describer.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/library/actors/core/actorsystem_fwd.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
+
+#include <util/string/builder.h>
 
 namespace NACLib {
 
@@ -35,6 +38,30 @@ struct TMessageId {
     ui64 Offset;
 };
 
+// Topic part of an SQS MessageId. Fields and the id algorithm are private so callers only pass the value.
+class TTopicIdentity {
+public:
+    TTopicIdentity() = default;
+
+    static TTopicIdentity FromDirEntry(const NKikimrSchemeOp::TDirEntry& entry) {
+        return TTopicIdentity(entry.GetSchemeshardId(), entry.GetPathId());
+    }
+
+    TString UniqueId() const {
+        return TStringBuilder() << SchemeshardId << "-" << PathId;
+    }
+
+private:
+    TTopicIdentity(ui64 schemeshardId, ui64 pathId)
+        : SchemeshardId(schemeshardId)
+        , PathId(pathId)
+    {
+    }
+
+    ui64 SchemeshardId = 0; // scheme owner of the topic
+    ui64 PathId = 0; // LocalPathId of the topic
+};
+
 struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, static_cast<ui32>(EEv::EvWriteResponse)> {
 
     // Not SUCCESS when the topic write mode rejected the whole request before any tablet call.
@@ -44,8 +71,7 @@ struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, static_c
 
     NDescriber::EStatus DescribeStatus;
     ui64 BalancerTabletId = 0;
-    ui64 TopicSchemeshardId = 0; // scheme owner of the topic, from describe
-    ui64 TopicPathId = 0; // LocalPathId of the topic, from describe
+    TTopicIdentity TopicIdentity;
 
     struct TMessage {
         size_t Index;
@@ -67,8 +93,7 @@ struct TEvReadResponse : public NActors::TEventLocal<TEvReadResponse, static_cas
     Ydb::StatusIds::StatusCode Status;
     TString ErrorDescription;
     ui64 BalancerTabletId = 0;
-    ui64 TopicSchemeshardId = 0; // scheme owner of the topic, from describe
-    ui64 TopicPathId = 0; // LocalPathId of the topic, from describe
+    TTopicIdentity TopicIdentity;
 
     struct TMessage {
         TMessageId MessageId;

@@ -56,8 +56,7 @@ void TReaderActor::Handle(NDescriber::TEvDescribeTopicsResponse::TPtr& ev) {
         case NDescriber::EStatus::Success: {
             YDB_LOG_ENSURE(topic.Self,
                 {"topic", Settings.TopicName});
-            TopicSchemeshardId = topic.Self->Info.GetSchemeshardId();
-            TopicPathId = topic.Self->Info.GetPathId();
+            TopicIdentity = TTopicIdentity::FromDirEntry(topic.Self->Info);
             Info = topic.Info;
             ConsumerConfig = GetConsumer(Info->Description.GetPQTabletConfig(), Settings.Consumer);
             if (!ConsumerConfig) {
@@ -67,8 +66,7 @@ void TReaderActor::Handle(NDescriber::TEvDescribeTopicsResponse::TPtr& ev) {
             if (GetWriteModeError(Info->Description.GetPQTabletConfig())) {
                 auto response = std::make_unique<TEvReadResponse>();
                 response->BalancerTabletId = Info->Description.GetBalancerTabletID();
-                response->TopicSchemeshardId = TopicSchemeshardId;
-                response->TopicPathId = TopicPathId;
+                response->TopicIdentity = TopicIdentity;
                 Send(ParentId, std::move(response));
                 return PassAway();
             }
@@ -158,8 +156,7 @@ void TReaderActor::Handle(TEvPQ::TEvMLPReadResponse::TPtr& ev) {
 
     auto response = std::make_unique<TEvReadResponse>();
     response->BalancerTabletId = Info->Description.GetBalancerTabletID();
-    response->TopicSchemeshardId = TopicSchemeshardId;
-    response->TopicPathId = TopicPathId;
+    response->TopicIdentity = TopicIdentity;
     response->WaitDuration = TDuration::MilliSeconds(ev->Get()->Record.GetWaitDurationMs());
     for (auto& message : *ev->Get()->Record.MutableMessage()) {
         NKikimrPQClient::TDataChunk proto;

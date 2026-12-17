@@ -56,8 +56,7 @@ void TWriterActor::Handle(NDescriber::TEvDescribeTopicsResponse::TPtr& ev) {
         case NDescriber::EStatus::Success: {
             YDB_LOG_ENSURE(topic.Self,
                 {"topic", Settings.TopicName});
-            TopicSchemeshardId = topic.Self->Info.GetSchemeshardId();
-            TopicPathId = topic.Self->Info.GetPathId();
+            TopicIdentity = TTopicIdentity::FromDirEntry(topic.Self->Info);
             TopicInfo = topic.Info;
             if (const auto error = GetWriteModeError(TopicInfo->Description.GetPQTabletConfig())) {
                 Status = error->Status;
@@ -304,8 +303,7 @@ void TWriterActor::ReplyIfPossible() {
     response->Status = Status;
     response->ErrorDescription = ErrorDescription;
     response->DescribeStatus = DescribeStatus;
-    response->TopicSchemeshardId = TopicSchemeshardId;
-    response->TopicPathId = TopicPathId;
+    response->TopicIdentity = TopicIdentity;
     if (TopicInfo) {
         response->BalancerTabletId = TopicInfo->Description.GetBalancerTabletID();
     }

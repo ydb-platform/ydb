@@ -54,8 +54,7 @@ private:
 
     TActorId ChildActorId;
     TIntrusiveConstPtr<NSchemeCache::TSchemeCacheNavigate::TPQGroupInfo> Info;
-    ui64 TopicSchemeshardId = 0;
-    ui64 TopicPathId = 0;
+    TTopicIdentity TopicIdentity;
     const NKikimrPQ::TPQTabletConfig::TConsumer* ConsumerConfig;
     ui32 PartitionId;
     ui64 PQTabletId;

@@ -8,6 +8,7 @@
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/scheme_board/events_internal.h>
 #include <ydb/public/api/protos/ydb_scripting.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/import/import.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
@@ -415,6 +416,45 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         UNIT_ASSERT_VALUES_EQUAL_C(*uploadSchemaVersion, expectedVersion, "ImportData must send the resolved table schema version");
     }
 
+    Y_UNIT_TEST(ImportDataRefreshesSchemaAfterAlter) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+
+        const TString tablePath = "/Root/Test";
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+        NYdb::NImport::TImportYdbDumpDataSettings importSettings;
+        importSettings.AppendColumns("Key").AppendColumns("Value");
+        const auto seed = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\"\n"), importSettings));
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        const auto schemeCache = runtime.GetLocalServiceId(MakeSchemeCacheID());
+        NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> updates(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == schemeCache && ev->Get()->Path == tablePath;
+        });
+        auto query = kikimr.GetQueryClient();
+        const auto alter = runtime.WaitFuture(query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD COLUMN Extra Int32",
+            NYdb::NQuery::TTxControl::NoTx()));
+        UNIT_ASSERT_C(alter.IsSuccess(), alter.GetIssues().ToString());
+        runtime.WaitFor("delayed table schema update", [&] { return !updates.empty(); });
+
+        NActors::TBlockEvents<NSchemeBoard::NInternalEvents::TEvSyncResponse> sync(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == schemeCache && ev->Get()->Path == tablePath;
+        });
+        auto pending = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+        runtime.WaitFor("ImportData schema synchronization or response", [&] {
+            return !sync.empty() || pending.HasValue() || pending.HasException();
+        });
+        // Restore the delivery order between the schema notification and the sync response.
+        updates.Stop().Unblock();
+        sync.Stop().Unblock();
+
+        const auto result = runtime.WaitFuture(pending);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
     Y_UNIT_TEST_TWIN(ImportDataRejectsStaleSchema, DuringDefaultBackfill) {
         TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -443,18 +483,6 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         if constexpr (DuringDefaultBackfill) {
             // Hold the completion event after the scan has passed key 2 and before the schema is finalized.
             runtime.WaitFor("backfill scan completion", [&] { return !backfillDone.empty(); });
-
-            // Refresh the cache so these imports resolve the building schema, unlike the stale upload above.
-            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-            auto navigate = MakeHolder<TNavigate>();
-            auto& entry = navigate->ResultSet.emplace_back();
-            entry.Path = SplitPath(tablePath);
-            entry.Operation = TNavigate::OpTable;
-            entry.SyncVersion = true;
-            const auto sender = runtime.AllocateEdgeActor();
-            runtime.Send(MakeSchemeCacheID(), sender, new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()));
-            const auto response = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender);
-            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ResultSet.front().Status, TNavigate::EStatus::Ok);
 
             const auto missingColumn = runtime.WaitFuture(import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings));
             UNIT_ASSERT_VALUES_EQUAL_C(missingColumn.GetStatus(), NYdb::EStatus::SCHEME_ERROR, missingColumn.GetIssues().ToString());

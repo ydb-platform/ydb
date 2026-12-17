@@ -124,6 +124,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = TNavigate::OpTable;
+        entry.SyncVersion = true;
         entry.Path = NKikimr::SplitPath(Request->NormalizePath(GetProtoRequest()->path()));
 
         Send(MakeSchemeCacheID(), new TEvNavigate(request.Release()));

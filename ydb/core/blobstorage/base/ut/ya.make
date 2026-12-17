@@ -13,6 +13,7 @@ PEERDIR(
 SRCS(
     ydb/core/blobstorage/base/batched_vec_ut.cpp
     ydb/core/blobstorage/base/bufferwithgaps_ut.cpp
+    pdisk_filter_ut.cpp
     ydb/core/blobstorage/base/ptr_ut.cpp
 )
 

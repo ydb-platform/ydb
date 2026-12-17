@@ -39,6 +39,7 @@ public:
             auto boxStoragePool = db.Table<Schema::BoxStoragePool>().Range().Select();
             auto boxStoragePoolUser = db.Table<Schema::BoxStoragePoolUser>().Range().Select();
             auto boxStoragePoolPDiskFilter = db.Table<Schema::BoxStoragePoolPDiskFilter>().Range().Select();
+            auto boxStoragePoolPDiskFilterV2 = db.Table<Schema::BoxStoragePoolPDiskFilterV2>().Range().Select();
             auto groupStoragePool = db.Table<Schema::GroupStoragePool>().Range().Select();
             auto groupLatencies = db.Table<Schema::GroupLatencies>().Select();
             auto scrubState = db.Table<Schema::ScrubState>().Select();
@@ -59,6 +60,7 @@ public:
                     || !boxStoragePool.IsReady()
                     || !boxStoragePoolUser.IsReady()
                     || !boxStoragePoolPDiskFilter.IsReady()
+                    || !boxStoragePoolPDiskFilterV2.IsReady()
                     || !groupStoragePool.IsReady()
                     || !groupLatencies.IsReady()
                     || !scrubState.IsReady()
@@ -267,7 +269,16 @@ public:
                 || !NTableAdapter::FetchTable<Schema::BlobDepotDeleteQueue>(db, Self, Self->BlobDepotDeleteQueue)) {
             return false;
         }
-        for (const auto& [storagePoolId, storagePool] : Self->StoragePools) {
+        for (auto& [storagePoolId, storagePool] : Self->StoragePools) {
+            if (!storagePool.LoadPDiskFilters(db, storagePoolId)) {
+                return false;
+            }
+            for (const auto& filter : storagePool.PDiskFilters) {
+                if (filter.IsUnsupported) {
+                    STLOG(PRI_WARN, BS_CONTROLLER, BSCTXLE05, "Loaded an invalid or unsupported PDisk filter, this branch matches no disks",
+                        (BoxId, std::get<0>(storagePoolId)), (StoragePoolId, std::get<1>(storagePoolId)));
+                }
+            }
             Self->SysViewChangedStoragePools.insert(storagePoolId);
         }
 

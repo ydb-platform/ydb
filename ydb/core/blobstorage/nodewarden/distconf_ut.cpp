@@ -118,6 +118,39 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
         UNIT_ASSERT_VALUES_EQUAL(serviceSet.GroupsSize(), 1);
     }
 
+    Y_UNIT_TEST(PDiskFilterUnknownPropertyExcludesStaticPlacement) {
+        NKikimrBlobStorage::TStorageConfig config;
+        auto *node = config.AddAllNodes();
+        node->SetNodeId(1);
+        node->MutableLocation()->SetDataCenter("dc-1");
+        node->MutableLocation()->SetRack("rack-1");
+        node->MutableLocation()->SetUnit("unit-1");
+
+        auto *bsConfig = config.MutableBlobStorageConfig();
+        auto *hostConfig = bsConfig->AddDefineHostConfig();
+        hostConfig->SetHostConfigId(1);
+        auto *drive = hostConfig->AddDrive();
+        drive->SetPath("/dev/disk1");
+        drive->SetType(NKikimrBlobStorage::SSD);
+        auto *host = bsConfig->MutableDefineBox()->AddHost();
+        host->SetHostConfigId(1);
+        host->SetEnforcedNodeId(1);
+
+        NStorage::TDistributedConfigKeeper keeper(nullptr, config, true);
+        NProtoBuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter> filters;
+        auto* property = filters.Add()->AddProperty();
+        property->SetType(NKikimrBlobStorage::SSD);
+        property->GetReflection()->MutableUnknownFields(property)->AddVarint(100, 7);
+        auto allocate = [&] {
+            keeper.AllocateStaticGroup(&config, 0, 1, TBlobStorageGroupType(TBlobStorageGroupType::ErasureNone),
+                {}, filters, std::nullopt, {}, {}, 0, nullptr, false, false, false);
+        };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(allocate(), NStorage::TDistributedConfigKeeper::TExConfigError, "group allocation failed");
+        filters.Add()->AddProperty()->SetType(NKikimrBlobStorage::SSD);
+        allocate();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetBlobStorageConfig().GetServiceSet().PDisksSize(), 1);
+    }
+
     Y_UNIT_TEST_TWIN(StaticBlockGroupQuorum, block82) {
         const TBlobStorageGroupType erasure(block82
             ? TBlobStorageGroupType::Erasure8Plus2Block : TBlobStorageGroupType::Erasure4Plus2Block);

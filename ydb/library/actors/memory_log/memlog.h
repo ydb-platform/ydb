@@ -155,6 +155,7 @@ private:
         size_t Size = 0;
 #ifdef _win_
         friend struct TMemoryLogMappingTestAccess;
+        static void* MapViewOrClose(HANDLE mapping, size_t amount);
         HANDLE Mapping = nullptr;
 #endif
 

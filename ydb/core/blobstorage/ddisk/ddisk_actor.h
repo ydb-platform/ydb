@@ -1527,7 +1527,7 @@ namespace NKikimr::NDDisk {
 
         absl::flat_hash_map<ui64, std::vector<ui64>> PersistentBufferDataSectorChecksums;
         // Records parsed during restore, in scan order, before data validation.
-        std::vector<TPersistentBufferRestoreCandidate> PersistentBufferRestoreRecords;
+        TPersistentBufferRestoreCandidates PersistentBufferRestoreRecords;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;
         absl::flat_hash_set<ui32> PersistentBufferRestoringChunks;
 

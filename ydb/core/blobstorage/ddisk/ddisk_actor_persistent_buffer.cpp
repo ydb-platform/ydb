@@ -761,11 +761,13 @@ namespace NKikimr::NDDisk {
                     && isRestoredRecordValid(candidate.Record);
             }
             const auto verdicts = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
-            for (size_t i = 0; i < PersistentBufferRestoreRecords.size(); ++i) {
-                auto& candidate = PersistentBufferRestoreRecords[i];
+            for (const auto verdict : verdicts) {
+                // Free the candidates on the way: with millions of records they take gigabytes.
+                auto candidate = std::move(PersistentBufferRestoreRecords.front());
+                PersistentBufferRestoreRecords.pop_front();
                 const auto& id = candidate.Id;
                 auto& record = candidate.Record;
-                if (verdicts[i] == EPersistentBufferRestoreVerdict::Conflict) {
+                if (verdict == EPersistentBufferRestoreVerdict::Conflict) {
                     YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer dropped a record that shares a data sector with a restored one, their order is unknown",
                         {"marker", "BSPB"},
                         {"PBufferId", SelfId()},
@@ -777,7 +779,7 @@ namespace NKikimr::NDDisk {
                         {"sequence", candidate.Sequence});
                     continue;
                 }
-                if (verdicts[i] == EPersistentBufferRestoreVerdict::Drop) {
+                if (verdict == EPersistentBufferRestoreVerdict::Drop) {
                     if (candidate.Valid) {
                         YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer superseded record in persistent buffer",
                             {"marker", "BSPB"},
@@ -794,8 +796,6 @@ namespace NKikimr::NDDisk {
                 const bool inserted = pb.Records.emplace(id.Lsn, std::move(record)).second;
                 Y_ABORT_UNLESS(inserted);
             }
-            // Release the storage: clear() and assignment from {} keep the capacity.
-            decltype(PersistentBufferRestoreRecords)().swap(PersistentBufferRestoreRecords);
             PersistentBufferDataSectorChecksums.clear();
 
             for (const auto& [key, location] : PersistentBufferBarriersManager.PersistentBufferBarriersLocation) {

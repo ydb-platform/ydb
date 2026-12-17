@@ -31,7 +31,7 @@ namespace {
     }
 
     std::vector<TString> Select(const std::vector<TLabeledCandidate>& labeled, const std::vector<size_t>& order) {
-        std::vector<TPersistentBufferRestoreCandidate> candidates;
+        TPersistentBufferRestoreCandidates candidates;
         for (size_t i : order) {
             candidates.push_back(labeled[i].Candidate);
         }
@@ -203,7 +203,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
             Candidate("dead-copy", 1, 0, 10, {11}, true),
             Candidate("live-copy", 1, 0, 20, {21}, true),
             Candidate("reuser", 2, 5, 12, {11}, true),
-        }, {"live-copy", "reuser"});
+        }, {"conflict:dead-copy", "live-copy", "reuser"});
     }
 
     // An intact but superseded sequenced copy is dead and does not hide a legacy record: neither by key...
@@ -258,14 +258,20 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
     }
 
     // Nothing orders two intact headers without a sequence that share a data sector. Only one of the
-    // records may own it, and the other is reported.
-    Y_UNIT_TEST(UnorderedRecordsNeverShareDataSector) {
-        const std::vector<TLabeledCandidate> sharing{
-            Candidate("first", 1, 0, 10, {11}, true),
-            Candidate("second", 2, 0, 20, {11}, true),
-        };
-        UNIT_ASSERT_VALUES_EQUAL(Join(Select(sharing, {0, 1})), "conflict:second first ");
-        UNIT_ASSERT_VALUES_EQUAL(Join(Select(sharing, {1, 0})), "conflict:first second ");
+    // records may own it: the one with the greater LSN is more likely live, and the other is reported.
+    Y_UNIT_TEST(UnorderedLegacyRecordsNeverShareDataSector) {
+        CheckEveryScanOrder({
+            Candidate("smaller-lsn", 1, 0, 10, {11}, true),
+            Candidate("greater-lsn", 2, 0, 20, {11}, true),
+        }, {"conflict:smaller-lsn", "greater-lsn"});
+    }
+
+    // After a rollback the header without a sequence may be the newer one. Nothing tells, so it is reported.
+    Y_UNIT_TEST(LegacyRecordLosesDataSectorWithConflict) {
+        CheckEveryScanOrder({
+            Candidate("sequenced", 1, 5, 10, {11}, true),
+            Candidate("legacy", 2, 0, 20, {11}, true),
+        }, {"conflict:legacy", "sequenced"});
     }
 
     // Headers written before the sequence existed keep the first valid candidate for a key.

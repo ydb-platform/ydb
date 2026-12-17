@@ -4,24 +4,22 @@
 #include <library/cpp/containers/absl/flat_hash_set.h>
 
 #include <algorithm>
-#include <numeric>
 #include <span>
+#include <tuple>
 
 namespace NKikimr::NDDisk {
 
     namespace {
 
-        using TCandidates = std::vector<TPersistentBufferRestoreCandidate>;
-
-        constexpr ui32 NoCandidate = Max<ui32>();
+        constexpr ui32 NoHeader = Max<ui32>();
 
         struct TSectorUsage {
             // The greatest sequence of the headers that use the sector.
             ui64 Sequence = 0;
             // The first candidate of the header that sits in the sector.
-            ui32 Header = NoCandidate;
-            // The kept candidate that has its data in the sector.
-            ui32 Owner = NoCandidate;
+            ui32 Header = NoHeader;
+            // A kept candidate has its data in the sector.
+            bool Owned = false;
         };
 
         // Dense per chunk: restore of a full persistent buffer references millions of sectors.
@@ -49,7 +47,7 @@ namespace NKikimr::NDDisk {
         }
 
         // The end of the range of candidates that share the header of the candidate at begin.
-        size_t HeaderEnd(const TCandidates& candidates, size_t begin) {
+        size_t HeaderEnd(const TPersistentBufferRestoreCandidates& candidates, size_t begin) {
             const auto header = Location(candidates[begin].Record.Sectors[0]);
             size_t end = begin + 1;
             while (end < candidates.size() && Location(candidates[end].Record.Sectors[0]) == header) {
@@ -62,7 +60,7 @@ namespace NKikimr::NDDisk {
         // did not complete and was never acknowledged. Y took its sectors after their previous owner freed
         // them, so a record of X that shares a data sector with Y is dead even if its data looks intact. This
         // is proven by the disk itself and holds whatever sequences the headers have.
-        std::vector<bool> FindLiveCandidates(const TCandidates& candidates, TSectorUsageMap& sectors) {
+        std::vector<bool> FindLiveCandidates(const TPersistentBufferRestoreCandidates& candidates, TSectorUsageMap& sectors) {
             std::vector<bool> live(candidates.size());
             for (size_t begin = 0, end; begin < candidates.size(); begin = end) {
                 end = HeaderEnd(candidates, begin);
@@ -70,7 +68,7 @@ namespace NKikimr::NDDisk {
                 for (size_t i = begin; i < end; ++i) {
                     for (const auto& sector : DataSectors(candidates[i])) {
                         const ui32 header = sectors[sector].Header;
-                        if (header == NoCandidate) {
+                        if (header == NoHeader) {
                             continue;
                         }
                         for (size_t j = header, headerEnd = HeaderEnd(candidates, header); j < headerEnd; ++j) {
@@ -91,6 +89,20 @@ namespace NKikimr::NDDisk {
             return live;
         }
 
+        // What the order of candidates depends on, kept apart from the candidates to sort millions of them.
+        struct TOrderItem {
+            ui64 Sequence;
+            ui64 Lsn;
+            ui32 Generation;
+            ui32 Index;
+            bool Live;
+
+            bool operator<(const TOrderItem& other) const {
+                return std::tie(other.Sequence, other.Live, other.Generation, other.Lsn, Index)
+                    < std::tie(Sequence, Live, Generation, Lsn, other.Index);
+            }
+        };
+
     } // anonymous
 
     // Restore replays the data headers as a log, newest write first. A write to a key reaches the disk only
@@ -101,31 +113,45 @@ namespace NKikimr::NDDisk {
     //
     // Headers written without a sequence (before it was introduced, or by an older binary after a rollback)
     // carry 0, so the sequence does not tell their place in the log. They lose only to a kept candidate: one
-    // that shares the key or a data sector. If that candidate has no greater sequence either, the choice
-    // between the two is arbitrary.
-    std::vector<EPersistentBufferRestoreVerdict> SelectRestoredPersistentBufferRecords(const TCandidates& candidates) {
-        Y_ABORT_UNLESS(candidates.size() < NoCandidate);
+    // that shares the key or a data sector. Losing a data sector is a conflict, because such a record may be
+    // the live one. The choice is then a guess: a header with a sequence is usually newer, and of two headers
+    // without it the one with the greater LSN is.
+    std::vector<EPersistentBufferRestoreVerdict> SelectRestoredPersistentBufferRecords(
+        const TPersistentBufferRestoreCandidates& candidates)
+    {
+        Y_ABORT_UNLESS(candidates.size() < NoHeader);
         TSectorUsageMap sectors;
         for (size_t begin = 0; begin < candidates.size(); begin = HeaderEnd(candidates, begin)) {
             sectors[candidates[begin].Record.Sectors[0]].Header = begin;
         }
         const std::vector<bool> live = FindLiveCandidates(candidates, sectors);
 
-        std::vector<ui32> order(candidates.size());
-        std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](ui32 x, ui32 y) {
-            if (candidates[x].Sequence != candidates[y].Sequence) {
-                return candidates[x].Sequence > candidates[y].Sequence;
-            }
-            return live[x] && !live[y];
-        });
+        std::vector<TOrderItem> order;
+        order.reserve(candidates.size());
+        for (ui32 i = 0; i < candidates.size(); ++i) {
+            const auto& candidate = candidates[i];
+            order.push_back({
+                .Sequence = candidate.Sequence,
+                .Lsn = candidate.Id.Lsn,
+                .Generation = candidate.Id.Generation,
+                .Index = i,
+                .Live = live[i],
+            });
+        }
+        std::sort(order.begin(), order.end());
 
-        // Key -> whether a kept candidate claimed it.
-        absl::flat_hash_map<TPersistentBufferRecordId, bool> claimedKeys;
-        claimedKeys.reserve(candidates.size());
+        // Key, given by the index of a candidate that has it -> whether a kept candidate claimed it.
+        const auto hash = [&](ui32 i) {
+            return absl::Hash<TPersistentBufferRecordId>()(candidates[i].Id);
+        };
+        const auto equal = [&](ui32 x, ui32 y) {
+            return candidates[x].Id == candidates[y].Id;
+        };
+        absl::flat_hash_map<ui32, bool, decltype(hash), decltype(equal)> claimedKeys(candidates.size(), hash, equal);
 
         std::vector<EPersistentBufferRestoreVerdict> verdicts(candidates.size(), EPersistentBufferRestoreVerdict::Drop);
-        for (const ui32 i : order) {
+        for (const auto& item : order) {
+            const ui32 i = item.Index;
             const auto& candidate = candidates[i];
             const bool legacy = candidate.Sequence == 0;
             bool superseded = false;
@@ -133,16 +159,12 @@ namespace NKikimr::NDDisk {
             for (const auto& sector : candidate.Record.Sectors) {
                 auto& usage = sectors[sector];
                 superseded |= !legacy && usage.Sequence > candidate.Sequence;
+                conflict |= usage.Owned;
                 usage.Sequence = Max(usage.Sequence, candidate.Sequence);
-                if (usage.Owner != NoCandidate) {
-                    const bool ownerNewer = candidates[usage.Owner].Sequence > candidate.Sequence;
-                    superseded |= ownerNewer;
-                    conflict |= !ownerNewer;
-                }
             }
-            const auto [keyIt, inserted] = claimedKeys.try_emplace(candidate.Id, false);
+            const auto [keyIt, inserted] = claimedKeys.try_emplace(i, false);
             superseded |= !inserted && (keyIt->second || !legacy);
-            if (!live[i] || superseded) {
+            if (!item.Live || superseded) {
                 continue;
             }
             if (conflict) {
@@ -152,7 +174,7 @@ namespace NKikimr::NDDisk {
             verdicts[i] = EPersistentBufferRestoreVerdict::Keep;
             keyIt->second = true;
             for (const auto& sector : DataSectors(candidate)) {
-                sectors[sector].Owner = i;
+                sectors[sector].Owned = true;
             }
         }
         return verdicts;

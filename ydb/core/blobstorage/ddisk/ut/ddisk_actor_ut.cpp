@@ -12863,6 +12863,13 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         return lsns;
     }
 
+    // Updates the checksum of a data header after the test changed it.
+    void SealDataHeader(void* sector) {
+        auto* header = static_cast<NDDisk::TPersistentBufferHeader*>(sector);
+        header->Checksum = 0;
+        header->Checksum = NDDisk::CalculateRawChecksum(header, header->HeaderDataSize) ^ header->PersistentBufferUniqueId;
+    }
+
     // Drives persistent buffer writes against a disk image kept by the test: a write's parts reach
     // the image only when the test persists them, and its completion can be turned into a failure.
     struct TPersistentBufferImageWriter {
@@ -12909,9 +12916,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto* header = reinterpret_cast<NDDisk::TPersistentBufferHeader*>(chunk.Detach() + raw.Offset);
             if (LegacyHeaders && header->Flags == NDDisk::TPersistentBufferHeader::NONE && header->BatchSize) {
                 header->RecordLsn = 0;
-                header->Checksum = 0;
-                header->Checksum = NDDisk::CalculateRawChecksum(header, header->HeaderDataSize)
-                    ^ header->PersistentBufferUniqueId;
+                SealDataHeader(header);
             }
         }
 
@@ -13172,10 +13177,33 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             RestoreAfterSectorReuse({.BarrierErase = true, .DetachedReuserHeader = true}), "reuser ");
     }
 
-    // Nothing tells which record is live: restore keeps one of them and does not abort.
+    // Nothing tells which record is live: restore does not abort and keeps the one with the greater LSN.
     Y_UNIT_TEST(PersistentBufferRestoreSurvivesUnorderedSectorConflict) {
-        const TString restored = RestoreAfterSectorReuse({.LegacyBatch = true, .DetachedReuserHeader = true});
-        UNIT_ASSERT_C(restored == "erased " || restored == "reuser ", restored);
+        UNIT_ASSERT_VALUES_EQUAL(
+            RestoreAfterSectorReuse({.LegacyBatch = true, .DetachedReuserHeader = true}), "reuser ");
+    }
+
+    // A stale header can point to a chunk that the persistent buffer does not own any more.
+    Y_UNIT_TEST(PersistentBufferRestoreDropsRecordInForeignChunk) {
+        TTestContext ctx;
+        TPersistentBufferImageWriter writer(ctx, 94, 94);
+        writer.Write(1, MakeData('A', BlockSize));
+        const auto stale = writer.Write(2, MakeData('S', BlockSize));
+
+        char* header = writer.ChunkData.at(stale->Get()->ChunkIdx).Detach() + stale->Get()->Offset;
+        char* location = header + sizeof(NDDisk::TPersistentBufferHeader) + sizeof(NDDisk::TPersistentBufferLsnRecordHeader);
+        NDDisk::TPersistentBufferSectorInfo sector;
+        memcpy(&sector, location, sizeof(sector));
+        UNIT_ASSERT_VALUES_EQUAL(ui32(sector.ChunkIdx), stale->Get()->ChunkIdx);
+        sector.ChunkIdx = writer.Disk.FirstChunkId + PersistentBufferInitChunks;
+        memcpy(location, &sector, sizeof(sector));
+        SealDataHeader(header);
+
+        const TDiskHandle disk2 = RestartPersistentBuffer(ctx, writer.Disk,
+            WrittenHeader(*stale->Get()).PersistentBufferUniqueId, 0, writer.ChunkData);
+        const auto lsns = ListPersistentBufferLsns(ctx, disk2, Connect(ctx, disk2.PBServiceId, 94, 1));
+        UNIT_ASSERT_VALUES_EQUAL(lsns.size(), 1);
+        UNIT_ASSERT(lsns.contains(1));
     }
 
     // New data headers continue the write sequence found at restore: past every data header on

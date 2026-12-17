@@ -203,6 +203,14 @@ SUSPENDED_PILE_LOST NO_MUTATION_ENDPOINT STATE_WRITE_FAILED
 named `bridge_skipper`. Adapt the job selector and time thresholds to the
 deployed timing configuration and measured workload. The examples use the
 8 s evidence TTL and do not establish production timing qualification.
+`SkipperLoopStalled` fires after its condition persists for 30 s: the last
+controller tick is more than 5 s old, or a successful scrape has no loop-age
+series for that target. The latter covers stalls before the first tick.
+The rule matches on `job` and `instance`. Preserve both labels on `up` and
+`skipper_loop_age_seconds`, and assign each target a unique pair in the rule's
+query scope. Keep instance values distinct across clusters if the rule
+evaluates their metrics together. Run the rule tests with
+`promtool test rules alerts_test.yaml` from this directory.
 The stale-view rule warns above 4 s before the selected-view series disappears
 at expiry. Use 1 s scrape and rule-evaluation intervals for that short window;
 slower monitoring requires coordinated threshold and TTL adjustments.

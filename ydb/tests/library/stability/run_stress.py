@@ -7,6 +7,7 @@ import random
 import time as time_module
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from typing import NamedTuple, Optional, Union
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
 
@@ -22,6 +23,7 @@ from ydb.tests.library.stability.deploy import StressUtilDeployer
 from ydb.tests.library.stability.utils.remote_execution import execute_command
 from ydb.tests.library.stability.utils.workload_logs import (
     build_redirected_workload_command,
+    build_workload_tail_command,
     make_log_id,
     parse_workload_trailer,
 )
@@ -44,6 +46,23 @@ class WorkloadRunOutcome(NamedTuple):
     stdout_bytes: Optional[int] = None
     stderr_bytes: Optional[int] = None
     error: Optional[str] = None
+
+
+@contextmanager
+def _scheduled_nemesis(deployer, names):
+    if not names:
+        yield
+        return
+
+    cancelled = threading.Event()
+    starter = threading.Thread(target=deployer.delayed_nemesis_start, args=(15, names, cancelled))
+    starter.start()
+    try:
+        yield
+    finally:
+        # The caller checks nemesis_started immediately after the workload phase.
+        cancelled.set()
+        starter.join()
 
 
 class StressRunExecutor:
@@ -177,18 +196,6 @@ class StressRunExecutor:
             ):
                 workload_start_time = time_module.time()
 
-                # Start nemesis 15 seconds after workload
-                # execution begins
-                if nemesis:
-                    logging.info("Starting nemesis service")
-                    nemesis_thread = threading.Thread(
-                        target=stress_deployer.delayed_nemesis_start,
-                        args=(15, list(workload_params.keys())),  # 15 seconds delay
-                        daemon=False,  # Remove daemon=True so thread isn't interrupted
-                    )
-                    nemesis_thread.start()
-                    logging.info("Scheduled nemesis to start in 15 seconds")
-
                 # Function to execute workload on a single node
                 def execute_on_node(workload_config, stress_name, node) -> StressUtilNodeResult:
                     node_host = node['node'].host
@@ -202,10 +209,6 @@ class StressRunExecutor:
                     start_time = time_module.time()
                     node_result.start_time = time_module.time()
                     node_result.total_execution_time = 0
-
-                    if (stress_name, node_host) in preparation_failures:
-                        node_result.end_time = node_result.start_time
-                        return node_result
 
                     logging.info(f"Starting execution on node {node_host}")
 
@@ -303,17 +306,29 @@ class StressRunExecutor:
 
                     return node_result
 
-                # Start parallel execution on all nodes
-                with ThreadPoolExecutor(
-                    max_workers=len(workload_params) * len(preparation_result["total_hosts"])
-                ) as executor:
-                    future_to_node = {}
-                    for name, stress_config in workload_params.items():
-                        execution_result.stress_util_runs[name] = StressUtilResult()
-                        execution_result.stress_util_runs[name].execution_args = stress_config['args']
-                        execution_result.stress_util_runs[name].start_time = time_module.time()
-                        for node in deployed_nodes[name].nodes:
-                            future_to_node[executor.submit(execute_on_node, stress_config, name, node)] = (name, node)
+                ready = []
+                for name, config in workload_params.items():
+                    result = StressUtilResult()
+                    execution_result.stress_util_runs[name] = result
+                    result.execution_args = config['args']
+                    result.start_time = time_module.time()
+                    result.end_time = result.start_time
+                    for node in deployed_nodes[name].nodes:
+                        host = node['node'].host
+                        if (name, host) in preparation_failures:
+                            result.preparation_failures[host] = preparation_failures[name, host]
+                        else:
+                            ready.append((name, node))
+
+                names = list(dict.fromkeys(name for name, _ in ready)) if nemesis else []
+                with (
+                    _scheduled_nemesis(stress_deployer, names),
+                    ThreadPoolExecutor(max_workers=max(1, len(ready))) as executor,
+                ):
+                    future_to_node = {
+                        executor.submit(execute_on_node, workload_params[name], name, node): (name, node)
+                        for name, node in ready
+                    }
 
                     for future in as_completed(future_to_node):
                         try:
@@ -565,8 +580,10 @@ class StressRunExecutor:
             env_prefix = ''.join(f'{e};' for e in env_exports)
             cmd = f"{env_prefix}stdbuf -o0 -e0 {deployed_binary_path} {command_args}"
             run_config['run_command'] = cmd
+            log_id = make_log_id(run_name)
+            first_attempt = run_config.get("iteration_num") == 0
             wrapped, stdout_path, stderr_path = build_redirected_workload_command(
-                cmd, make_log_id(run_name), include_failure_tail=run_config.get("iteration_num") == 0
+                cmd, log_id, include_failure_tail=first_attempt
             )
             run_timeout = run_config["duration"] + _WORKLOAD_TIMEOUT_GRACE_SECONDS
 
@@ -601,8 +618,20 @@ class StressRunExecutor:
             if success:
                 logging.info("%s completed in %.1fs", run_name, execution_time)
             else:
-                if run_config.get("iteration_num") == 0 and execution_result.stderr:
-                    allure.attach(execution_result.stderr, f"{run_name} failure output", allure.attachment_type.TEXT)
+                if first_attempt:
+                    output = execution_result.stderr
+                    # A timeout can interrupt the wrapper before it prints the trailer or log tails.
+                    if is_timeout or not info.parsed:
+                        try:
+                            tails = execute_command(
+                                target_node.host, build_workload_tail_command(log_id),
+                                timeout=10, raise_on_error=False, raise_on_timeout=False,
+                            )
+                            output = "\n".join(filter(None, (output, tails.stdout)))
+                        except Exception:
+                            logging.exception("Could not read log tails for %s", run_name)
+                    if output:
+                        allure.attach(output, f"{run_name} failure output", allure.attachment_type.TEXT)
                 logging.warning(
                     "%s failed in %.1fs timeout=%s stdout=%s stderr=%s",
                     run_name, execution_time, is_timeout, stdout_path, stderr_path,

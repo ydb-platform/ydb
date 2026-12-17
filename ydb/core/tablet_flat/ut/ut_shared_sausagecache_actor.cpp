@@ -952,6 +952,33 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->SucceedRequests->Val(), 2);
     }
 
+    Y_UNIT_TEST(Request_Queue_BulkFetchesPendingBackgroundPage) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetAsyncQueueInFlyLimit(0);
+        TSharedPageCacheMock sharedCache(config);
+        const auto page = _P(1);
+        const auto blocker = _P(0);
+
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection2, { blocker }, EPriority::Bkgr);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { blocker } } });
+        sharedCache.Request(
+            sharedCache.Sender1, sharedCache.Collection1, { page }, EPriority::Bkgr);
+        sharedCache.CheckFetches({});
+
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection1, { page }, EPriority::Bulk);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { page } } });
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection1, {} } }, NKikimrProto::RACE);
+
+        sharedCache.Provide(sharedCache.Collection1, { page }, SCAN_QUEUE_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection1, { page } } });
+        sharedCache.Provide(sharedCache.Collection2, { blocker }, ASYNC_QUEUE_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection2, { blocker } } });
+        sharedCache.CheckFetches({});
+    }
+
     Y_UNIT_TEST(Request_Queue_Failed) {
         TSharedPageCacheMock sharedCache;
         

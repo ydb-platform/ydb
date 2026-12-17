@@ -982,12 +982,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             
             Owners[ev->Sender][&collection].PushBack(request.Get());
 
-            if (pagesToRequest) {
-                if (queue) {
-                    RequestFromQueue(*queue);
-                } else {
-                    SendRequest(*request, std::move(pagesToRequest), pagesToRequestBytes, EBlockIOFetchTypeCookie::NoQueue);
-                }
+            if (queue) {
+                RequestFromQueue(*queue);
+            } else if (pagesToRequest) {
+                SendRequest(
+                    *request, std::move(pagesToRequest), pagesToRequestBytes,
+                    EBlockIOFetchTypeCookie::NoQueue);
             }
         } else {
             LOG_TRACE_S(ctx, NKikimrServices::TABLET_SAUSAGECACHE, "Request page collection " << pageCollectionId

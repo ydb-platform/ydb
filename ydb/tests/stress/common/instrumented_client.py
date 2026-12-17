@@ -72,7 +72,7 @@ class InstrumentedYdbClient(YdbClient):
             del caller_frame
 
     def query(self, statement: str, is_ddl: bool, parameters=None, retry_settings=None, log_error=True,
-              operation_name: Optional[str] = None, *, deadline: Optional[float] = None):
+              operation_name: Optional[str] = None):
         """
         Executes query with automatic metrics collection.
 
@@ -82,23 +82,22 @@ class InstrumentedYdbClient(YdbClient):
             retry_settings: Retry settings
             operation_name: Operation name for metrics (optional)
                           If not specified, uses 'ddl' or 'dml'
-            deadline: Absolute time.monotonic() deadline shared by all attempts.
 
         Returns:
-            Query execution result, or None if the deadline elapsed or the worker stopped.
+            Query execution result
         """
         retry_settings = maybe_extended_retry_settings(retry_settings)
         if operation_name is None:
             operation_name = 'ddl' if is_ddl else 'dml'
-
-        def execute():
-            return super(InstrumentedYdbClient, self).query(
-                statement, is_ddl, parameters, retry_settings, log_error, deadline=deadline
-            )
-
         if not self.enable_metrics:
-            return execute()
-        return self.metrics_collector.wrap_call(execute, operation_name, self.full_name, skip_none=deadline is not None)
+            return super(InstrumentedYdbClient, self).query(statement, is_ddl, parameters=parameters, retry_settings=retry_settings, log_error=log_error)
+
+        return self.metrics_collector.wrap_call(
+            lambda: super(InstrumentedYdbClient, self).query(
+                statement, is_ddl, parameters=parameters, retry_settings=retry_settings, log_error=log_error
+            ),
+            operation_name, self.full_name
+        )
 
     def drop_table(self, path_to_table: str, operation_name: str = 'drop_table'):
         """

@@ -27,49 +27,14 @@ class YdbClient:
     def wait_connection(self, timeout=5):
         self.driver.wait(timeout, fail_fast=True)
 
-    def _query_with_deadline(self, statement, is_ddl, parameters, retry_settings, deadline):
-        stop = worker_stop.get() or threading.Event()
-        retries = retry_settings or ydb.RetrySettings()
-        acquire_timeout = retries.max_session_acquire_timeout if self.use_query_service else retries.get_session_client_timeout
-
-        def execute():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or stop.is_set():
-                return None
-            timeout = remaining if acquire_timeout is None else min(remaining, acquire_timeout)
-            with self.session_pool.checkout(timeout=timeout) as session:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or stop.is_set():
-                    return None
-                settings = ydb.BaseRequestSettings().with_timeout(remaining)
-                if self.use_query_service:
-                    stream = session.execute(statement, parameters, settings=settings)
-                    return ydb.convert.aggregate_result_sets_by_index(stream)
-                if is_ddl:
-                    return session.execute_scheme(statement, settings=settings)
-                return session.transaction().execute(statement, parameters=parameters, commit_tx=True, settings=settings)
-
-        # Keep the SDK retry policy, but bound each attempt and backoff by the same deadline.
-        for step in ydb.retry_operation_impl(execute, retries):
-            if not isinstance(step, ydb.YdbRetryOperationSleepOpt):
-                return step.result
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or stop.wait(min(step.timeout, remaining)):
-                return None
-
-    def query(self, statement, is_ddl, parameters=None, retry_settings=None, log_error=True, *, deadline=None):
-        """With an absolute time.monotonic() deadline, return None on expiry or worker stop."""
-        if self.use_query_service or deadline is not None:
+    def query(self, statement, is_ddl, parameters=None, retry_settings=None, log_error=True):
+        if self.use_query_service:
             try:
-                if deadline is not None:
-                    return self._query_with_deadline(statement, is_ddl, parameters, retry_settings, deadline)
                 return self.session_pool.execute_with_retries(query=statement, parameters=parameters, retry_settings=retry_settings)
-            except Exception as error:
-                if isinstance(error, (ydb.DeadlineExceed, ydb.SessionPoolEmpty)) and deadline is not None and time.monotonic() >= deadline:
-                    return None
+            except Exception as e:
                 if log_error:
-                    logger.error(f"Error: {error} while executing query: {statement}")
-                raise
+                    logger.error(f"Error: {e} while executing query: {statement}")
+                raise e
         else:
             if is_ddl:
                 return self.session_pool.retry_operation_sync(lambda session: session.execute_scheme(statement))

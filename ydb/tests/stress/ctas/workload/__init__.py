@@ -1,20 +1,18 @@
 # -*- coding: utf-8 -*-
 import ydb
-import time
 import threading
 
 from ydb.tests.stress.common.common import WorkloadBase, run_thread_workloads
 
 
 class WorkloadCtas(WorkloadBase):
-    def __init__(self, client, prefix, stop, is_olap, deadline):
+    def __init__(self, client, prefix, stop, is_olap):
         super().__init__(client, prefix, "ctas", stop)
         self.tables_count = 0
         self.total_rows = 0
         self.is_olap = is_olap
         self.table_name = "table_olap" if is_olap else "table_oltp"
         self.lock = threading.Lock()
-        self.deadline = deadline
 
         self.value_bytes = 1024
         self.prev_rows = (1, 0)
@@ -69,21 +67,37 @@ class WorkloadCtas(WorkloadBase):
             FROM `{prev_table_path2}`
         """
 
+    def prepare(self):
+        create_query = self.get_create_query()
+        self.client.query(
+            create_query,
+            True,
+        )
+        self.tables_count += 1
+        create_query = self.get_create_query()
+        self.client.query(
+            create_query,
+            True,
+        )
+        self.tables_count += 1
+
     def _loop(self):
-        for _ in range(2):
-            if self.client.query(self.get_create_query(), True, deadline=self.deadline) is None:
-                return
-            self.tables_count += 1
+        self.prepare()
 
         while not self.is_stop_requested():
-            if self.client.query(self.get_ctas_query(), True, deadline=self.deadline) is None:
-                return
+            ctas_query = self.get_ctas_query()
+            self.client.query(
+                ctas_query,
+                True,
+            )
 
             table_path = self.get_table_path(self.table_name + str(self.tables_count))
-            result = self.client.query(f"SELECT COUNT(*) as cnt FROM `{table_path}`", False, deadline=self.deadline)
-            if result is None:
-                return
-            actual = result[0].rows[0]['cnt']
+            actual = self.client.query(
+                f"""
+                SELECT COUNT(*) as cnt FROM `{table_path}`
+            """,
+                False,
+            )[0].rows[0]['cnt']
             expected = self.prev_rows[0] + self.prev_rows[1]
             if actual != expected:
                 raise Exception(f"Incorrect result: expected:{expected}, actual:{actual}")
@@ -118,9 +132,8 @@ class WorkloadRunner:
 
     def run(self):
         stop = threading.Event()
-        deadline = time.monotonic() + self.duration
         workloads = [
-            WorkloadCtas(self.client, self.name, stop, True, deadline),
-            WorkloadCtas(self.client, self.name, stop, False, deadline),
+            WorkloadCtas(self.client, self.name, stop, True),
+            WorkloadCtas(self.client, self.name, stop, False),
         ]
         run_thread_workloads(workloads, stop, self.duration)

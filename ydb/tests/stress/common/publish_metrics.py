@@ -268,16 +268,25 @@ class MetricsCollector:
         }
         self.publisher = publisher or _global_publisher
 
-    def wrap_call(self, method: Callable, operation_name: str, stress_util_name: str, *, skip_none=False) -> Any:
-        """Optionally ignore a query stopped by its workload deadline."""
+    def wrap_call(self, method: Callable, operation_name: str, stress_util_name: str) -> Any:
+        """Calls method and records success/failure metrics."""
+        success = True
+        error_type = None
+
         try:
             result = method()
-        except Exception as error:
-            self.record_query(operation_name, False, type(error).__name__, stress_util_name)
+            return result
+        except Exception as e:
+            success = False
+            error_type = e.__class__.__name__
             raise
-        if not skip_none or result is not None:
-            self.record_query(operation_name, True, stress_util_name=stress_util_name)
-        return result
+        finally:
+            self.record_query(
+                operation=operation_name,
+                success=success,
+                error_type=error_type,
+                stress_util_name=stress_util_name,
+            )
 
     def record_query(self, operation: str, success: bool, error_type: str = None,
                      stress_util_name: str = None):

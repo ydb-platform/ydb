@@ -12,10 +12,26 @@ to a provider can call its declared functions with arbitrary arguments. Validate
 all inputs in the library. Function signatures in the native manifest are trusted
 because dynamic linking cannot verify a C function's signature.
 
-Enable UDF Store, `EnableWasmUdf`, `EnableUnsafeNativeUdf` and configure
-`UnsafeNativeUdfDir`. The latter two settings also enable existing native
-MiniKQL plugins. Restrict write access to the metadata, KV volume and local
-directory. The public UDF RPC continues to reject native uploads.
+Native imports require an explicit opt-in on each serving node. The
+`EnableWasmNativeHostImports` setting defaults to `false`, including on nodes
+that already support both WASM and native MiniKQL plugins. When disabled,
+the loader skips stored host libraries and their WASM consumers. The UDF RPC
+rejects uploads with nonempty `required_native_modules` with `PRECONDITION_FAILED`.
+Ordinary WASM modules and native MiniKQL plugins keep their existing settings.
+
+Example configuration for a dedicated test cluster
+
+```yaml
+udf_store_config:
+  enabled: true
+  enable_wasm_udf: true
+  enable_unsafe_native_udf: true
+  unsafe_native_udf_dir: /var/lib/ydb/udfs
+  enable_wasm_native_host_imports: true
+```
+
+Restrict write access to the metadata, KV volume and local directory. The
+public UDF RPC continues to reject native uploads even with imports enabled.
 
 For a local test, build the test uploader, KV volume tool, native examples
 and experimental YDB CLI. Run these commands from the UDF Store functional

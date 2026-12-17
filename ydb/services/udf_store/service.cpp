@@ -1,4 +1,5 @@
 #include "cpu_spec.h"
+#include "native_host_config.h"
 #include "service.h"
 
 #include "metadata_subscription/fetcher.h"
@@ -56,6 +57,7 @@ TUdfStoreService::TUdfStoreService(
     , EnableUnsafeNativeUdfFlag(config.GetEnableUnsafeNativeUdf())
     , UnsafeNativeUdfDir(config.GetUnsafeNativeUdfDir())
     , EnableWasmUdfFlag(config.GetEnableWasmUdf())
+    , EnableWasmNativeHostImportsFlag(AreWasmNativeHostImportsEnabled(config))
     , CompileCapacity(Max<ui32>(1, config.GetWasmCompileMaxPerDinode()))
     , WasmCpuSpecOverride(config.GetWasmCpuSpecOverride())
     , LocalCpuSpec(DetectLocalCpuSpec(WasmCpuSpecOverride))
@@ -97,6 +99,10 @@ bool TUdfStoreService::AreLibraryDependenciesReady(TStringBuf manifest, const TS
     }
     try {
         const auto parsed = NWasm::ParseManifest(manifest);
+        // This path also runs when the controller announces a cached artifact.
+        if (!EnableWasmNativeHostImportsFlag && !parsed.RequiredNativeModules.empty()) {
+            return false;
+        }
         for (const auto& libraryName : parsed.RequiredLibraries) {
             const auto* library = snap->GetLibraryByName(libraryName);
             const auto ready = LocallyReadyLibraries.find(libraryName);
@@ -143,6 +149,11 @@ void TUdfStoreService::EnqueueNativeUdfIfNeeded(const TUdfModule& udf) {
         return;
     }
     if (LoadedUdfs.contains(name) || IsNamePending(name, EUdfType::NATIVE_UNSAFE)) {
+        return;
+    }
+    // Never pass a disabled host provider to the legacy MiniKQL loader.
+    // Check here so requeues after a concurrent replacement are covered too.
+    if (!EnableWasmNativeHostImportsFlag && IsNativeHost(udf.GetManifest())) {
         return;
     }
     PendingNativeUdfs.push_back(TPendingUdf{

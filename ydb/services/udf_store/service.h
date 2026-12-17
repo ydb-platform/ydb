@@ -57,6 +57,7 @@ private:
     TString KvVolumePath;
     TString UnsafeNativeUdfDir;
     YDB_READONLY_FLAG(EnableWasmUdf, false);
+    YDB_READONLY_FLAG(EnableWasmNativeHostImports, false);
     ui32 CompileCapacity = 1;
     TString WasmCpuSpecOverride;
     TString LocalCpuSpec;

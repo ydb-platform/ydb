@@ -1,5 +1,6 @@
 #include "bridge_test_helpers.h"
 
+#include <ydb/services/udf_store/native_host_config.h>
 #include <ydb/services/udf_store/wasm/native_host.h>
 
 #include <library/cpp/testing/common/env.h>
@@ -57,6 +58,27 @@ std::shared_ptr<TWasmModuleArtifact> Guest() {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TWasmNativeHost) {
+    Y_UNIT_TEST(NativeImportsRequireAnExplicitOptIn) {
+        NKikimrConfig::TUdfStoreConfig config;
+        config.SetEnabled(true);
+        config.SetEnableWasmUdf(true);
+        config.SetEnableUnsafeNativeUdf(true);
+        config.SetUnsafeNativeUdfDir("/tmp/udfs");
+        UNIT_ASSERT(!config.HasEnableWasmNativeHostImports());
+        UNIT_ASSERT(!AreWasmNativeHostImportsEnabled(config));
+
+        config.SetEnableWasmNativeHostImports(true);
+        UNIT_ASSERT(AreWasmNativeHostImportsEnabled(config));
+        config.SetEnableUnsafeNativeUdf(false);
+        UNIT_ASSERT(!AreWasmNativeHostImportsEnabled(config));
+        config.SetEnableUnsafeNativeUdf(true);
+        config.SetEnableWasmUdf(false);
+        UNIT_ASSERT(!AreWasmNativeHostImportsEnabled(config));
+        config.SetEnableWasmUdf(true);
+        config.ClearUnsafeNativeUdfDir();
+        UNIT_ASSERT(!AreWasmNativeHostImportsEnabled(config));
+    }
+
     Y_UNIT_TEST(GenerationLivesUntilLastCompartment) {
         TBridgeEnv env;
         auto fn = env.Function("calc", { env.Type("Int64"), env.Type("Int64") }, env.Type("Int64"));

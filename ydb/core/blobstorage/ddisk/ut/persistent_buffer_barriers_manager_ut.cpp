@@ -566,6 +566,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         auto alloc = MakeAllocator(1024, 0);
 
         const ui64 tabletId = 1001;
+        const ui32 generation = 1;
 
         // Set up a barrier at LSN=30 for the tablet via AddBarrier + RestoreBarriers.
         {
@@ -577,7 +578,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.PersistentBufferUniqueId = 1;
             bh.Header.NodeId = 1; bh.Header.PDiskId = 1; bh.Header.SlotId = 1;
             bh.Header.RecordIdx = 0;
-            bh.Barriers[0] = {tabletId, /*Generation=*/1, /*Lsn=*/30};
+            bh.Barriers[0] = {tabletId, generation, /*Lsn=*/30};
             mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
 
             // RestoreBarriers needs records > barrier to keep the tablet alive.
@@ -585,7 +586,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             TPersistentBuffer buf;
             buf.Records[40] = {};
             buf.Records[50] = {};
-            pbsForBarrier[{tabletId, 0}] = std::move(buf);
+            pbsForBarrier[{tabletId, generation}] = std::move(buf);
             mgr.RestoreBarriers(pbsForBarrier, alloc);
         }
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(tabletId).Lsn, 30u);
@@ -599,11 +600,12 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             eh.Header.PersistentBufferUniqueId = 1;
             eh.Header.NodeId = 1; eh.Header.PDiskId = 1; eh.Header.SlotId = 1;
             eh.TabletId = tabletId;
+            eh.Generation = generation;
             ui64 lsns[] = {10, 20, 30, 40, 50};
             for (int i = 0; i < 5; i++) {
                 memcpy(eh.CompactLsns + i * 8, &lsns[i], 8);
             }
-            mgr.AddErase((TPersistentBufferHeader*)&eh, /*chunkIdx=*/0, /*sectorIdx=*/2);
+            UNIT_ASSERT(mgr.AddErase(&eh.Header, /*chunkIdx=*/0, /*sectorIdx=*/2));
         }
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetErasesCount(tabletId), 5u);
 
@@ -614,15 +616,17 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             TPersistentBuffer buf;
             buf.Records[40] = {};
             buf.Records[50] = {};
-            pbs[{tabletId, 0}] = std::move(buf);
+            pbs[{tabletId, generation}] = std::move(buf);
         }
 
         mgr.RestoreErases(pbs, alloc);
+        const std::vector<ui64> expectedLsns = {40, 50};
+        UNIT_ASSERT_VALUES_EQUAL(mgr.Erases.at({tabletId, 0}).Lsns, expectedLsns);
 
         // LSNs 10, 20, 30 were filtered out (≤ barrier=30) from erase.Lsns,
         // so they are NOT applied. LSNs 40 and 50 were applied as erases.
         // After erasing 40 and 50, the buffer is empty → tablet removed.
-        UNIT_ASSERT_C(pbs.find({tabletId, 0}) == pbs.end(),
+        UNIT_ASSERT_C(pbs.find({tabletId, generation}) == pbs.end(),
             "Tablet must be removed: records 40 and 50 were erased by RestoreErases");
     }
 
@@ -631,6 +635,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         auto alloc = MakeAllocator(1024, 0);
 
         const ui64 tabletId = 1002;
+        const ui32 generation = 1;
 
         // Barrier at LSN=100 covers all erase LSNs {10, 20, 30}.
         {
@@ -642,13 +647,13 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.PersistentBufferUniqueId = 1;
             bh.Header.NodeId = 1; bh.Header.PDiskId = 1; bh.Header.SlotId = 1;
             bh.Header.RecordIdx = 0;
-            bh.Barriers[0] = {tabletId, /*Generation=*/1, /*Lsn=*/100};
+            bh.Barriers[0] = {tabletId, generation, /*Lsn=*/100};
             mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
 
             std::map<TPersistentBufferId, TPersistentBuffer> pbsForBarrier;
             TPersistentBuffer buf;
             buf.Records[200] = {};
-            pbsForBarrier[{tabletId, 0}] = std::move(buf);
+            pbsForBarrier[{tabletId, generation}] = std::move(buf);
             mgr.RestoreBarriers(pbsForBarrier, alloc);
         }
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(tabletId).Lsn, 100u);
@@ -662,11 +667,12 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             eh.Header.PersistentBufferUniqueId = 1;
             eh.Header.NodeId = 1; eh.Header.PDiskId = 1; eh.Header.SlotId = 1;
             eh.TabletId = tabletId;
+            eh.Generation = generation;
             ui64 lsns[] = {10, 20, 30};
             for (int i = 0; i < 3; i++) {
                 memcpy(eh.CompactLsns + i * 8, &lsns[i], 8);
             }
-            mgr.AddErase((TPersistentBufferHeader*)&eh, /*chunkIdx=*/0, /*sectorIdx=*/2);
+            UNIT_ASSERT(mgr.AddErase(&eh.Header, /*chunkIdx=*/0, /*sectorIdx=*/2));
         }
 
         // persistentBuffers has only record at LSN=200 (above barrier).
@@ -674,13 +680,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         {
             TPersistentBuffer buf;
             buf.Records[200] = {};
-            pbs[{tabletId, 0}] = std::move(buf);
+            pbs[{tabletId, generation}] = std::move(buf);
         }
 
         mgr.RestoreErases(pbs, alloc);
+        UNIT_ASSERT(mgr.Erases.at({tabletId, 0}).Lsns.empty());
 
         // All erase LSNs were filtered (≤ barrier=100), so record 200 is untouched.
-        auto pbIt = pbs.find({tabletId, 0});
+        auto pbIt = pbs.find({tabletId, generation});
         UNIT_ASSERT_C(pbIt != pbs.end(), "Tablet must still exist");
         UNIT_ASSERT_C(pbIt->second.Records.count(200), "Record 200 must remain untouched");
     }

@@ -1,4 +1,5 @@
 #include "update.h"
+#include <set>
 #include <ydb/core/tx/schemeshard/olap/operations/alter/abstract/converter.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 
@@ -20,13 +21,6 @@ void TInStoreShardsUpdate::InitializeShardIds() {
     for (auto&& i : Sharding->GetModifiedShardIds(Alter.GetModification())) {
         ShardIds.emplace(i);
         YDB_LOG_VERIFY(ModifiedShardIds.emplace(i).second);
-    }
-
-    // Write-flag changes must reach the shards: the metadata-only fast path has no
-    // plan step, and DoFinishImpl needs a real snapshot to record the open barrier.
-    for (auto&& i : Alter.GetModification().GetOpenWriteIds()) {
-        ShardIds.emplace(i);
-        ModifiedShardIds.emplace(i);
     }
 }
 
@@ -56,6 +50,22 @@ TConclusionStatus TInStoreShardsUpdate::DoInitializeImpl(const TUpdateInitializa
     auto modification = Sharding->ApplyModification(Alter.GetModification());
     if (modification.IsFail()) {
         return modification;
+    }
+    {
+        std::set<ui64> covered;
+        for (auto&& i : Sharding->GetModifiedShardIds(Alter.GetModification())) {
+            covered.emplace(i);
+        }
+        for (auto&& i : Alter.GetModification().GetNewShardIds()) {
+            covered.emplace(i);
+        }
+        for (auto&& i : Alter.GetModification().GetOpenWriteIds()) {
+            if (!covered.contains(i)) {
+                return TConclusionStatus::Fail(TStringBuilder()
+                    << "open write flag for shard " << i
+                    << " requires the shard to be reassigned in the same modification (consistency intervals or modulo shards)");
+            }
+        }
     }
     *description.MutableSharding() = Sharding->SerializeToProto();
     InitializeShardIds();

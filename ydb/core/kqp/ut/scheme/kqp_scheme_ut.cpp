@@ -17855,6 +17855,15 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
         }
 
         {
+            // The combined statement must be rejected while the TTL index still exists.
+            auto combinedQuery = TStringBuilder() << "ALTER TABLE `" << testTable.GetName() << "` DROP COLUMN timestamp, RESET (TTL);";
+            auto combinedResult = testHelper.GetSession().ExecuteSchemeQuery(combinedQuery).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(combinedResult.GetStatus(), EStatus::GENERIC_ERROR, combinedResult.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS_C(combinedResult.GetIssues().ToString(),
+                "Cannot drop column 'timestamp' because it is used by index 'min_max_pk_int'", combinedResult.GetIssues().ToString());
+        }
+
+        {
             auto alterQuery = TStringBuilder() << "ALTER TABLE `" << testTable.GetName() << "` RESET (TTL);";
             auto alterResult = testHelper.GetSession().ExecuteSchemeQuery(alterQuery).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(alterResult.GetStatus(), EStatus::SUCCESS, alterResult.GetIssues().ToString());

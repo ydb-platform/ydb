@@ -169,10 +169,10 @@ bool TOlapStoreInfo::ParseFromRequest(const NKikimrSchemeOp::TColumnStoreDescrip
 
         if (!AppData()->FeatureFlags.GetEnableSparsedColumns()) {
             for (auto& [_, column] : preset.GetColumns().GetColumns()) {
-                if (column.GetDefaultValue().GetValue() || (column.GetAccessorConstructor().GetClassName() == NKikimr::NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName)) {
+                if (column.GetAccessorConstructor().GetClassName() == NKikimr::NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName) {
                     errors.AddError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
                         << "Sparsed columns are disabled for column tables: column '" << column.GetName()
-                        << "' has a default value or a sparsed accessor");
+                        << "' has a sparsed accessor");
                     return false;
                 }
             }

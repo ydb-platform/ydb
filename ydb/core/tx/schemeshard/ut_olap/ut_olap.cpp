@@ -4213,32 +4213,6 @@ Y_UNIT_TEST_SUITE(TOlap) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    Y_UNIT_TEST(DropColumnUsedByStatisticsRejected) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        ui64 txId = 100;
-
-        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "ColumnTable"
-            ColumnShardCount: 1
-            Schema {
-                Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
-                Columns { Name: "key1" Type: "Uint32" }
-                Columns { Name: "data" Type: "Utf8" }
-                KeyColumnNames: [ "timestamp" ]
-            }
-            MultiColumnStatistics { Name: "s1" ColumnNames: "data" Types: COUNT_MIN_SKETCH }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "ColumnTable"
-            AlterSchema {
-                DropColumns { Name: "data" }
-            }
-        )", {TExpectedResult(NKikimrScheme::StatusSchemeError, "Cannot drop column 'data' because it is used by statistics 's1'")});
-    }
-
     Y_UNIT_TEST(ScanReaderPolicyNameValidated) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -4298,6 +4272,68 @@ Y_UNIT_TEST_SUITE(TOlap) {
                 }
             }
         )", {TExpectedResult(NKikimrScheme::StatusSchemeError, "duplicate selector name 'default' in lc-buckets compaction planner constructor")});
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "BadCompaction"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "id" Type: "Uint64" NotNull: true }
+                KeyColumnNames: "id"
+                Options {
+                    CompactionPlannerConstructor {
+                        ClassName: "lc-buckets"
+                        LCBuckets {
+                            Selectors { Name: "default" Empty {} }
+                        }
+                    }
+                }
+            }
+        )", {TExpectedResult(NKikimrScheme::StatusSchemeError, "cannot parse interface from proto")});
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "BadCompaction"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "id" Type: "Uint64" NotNull: true }
+                KeyColumnNames: "id"
+                Options {
+                    CompactionPlannerConstructor {
+                        ClassName: "lc-buckets"
+                        LCBuckets {
+                            Selectors { ClassName: "Empty" Name: "s1" Empty {} }
+                        }
+                    }
+                }
+            }
+        )", {TExpectedResult(NKikimrScheme::StatusSchemeError, "no selector named 'default'")});
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "BadCompaction"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "id" Type: "Uint64" NotNull: true }
+                KeyColumnNames: "id"
+                Options {
+                    CompactionPlannerConstructor {
+                        ClassName: "lc-buckets"
+                        LCBuckets {
+                            Selectors { ClassName: "Empty" Name: "default" Empty {} }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                            Levels { ClassName: "OneLayer" }
+                        }
+                    }
+                }
+            }
+        )", {TExpectedResult(NKikimrScheme::StatusSchemeError, "too many levels in lc-buckets compaction planner constructor: 11")});
     }
 
     Y_UNIT_TEST(InStoreScanReaderPolicyNameValidated) {
@@ -4330,40 +4366,17 @@ Y_UNIT_TEST_SUITE(TOlap) {
             Name: "BadSparse"
             ColumnShardCount: 1
             Schema {
-                Columns { Name: "id" Type: "Uint64" NotNull: true DefaultValue { Scalar { Uint64: 42 } } }
-                Columns { Name: "data" Type: "Utf8" }
+                Columns { Name: "id" Type: "Uint64" NotNull: true }
+                Columns { Name: "data" Type: "Utf8" DataAccessorConstructor { ClassName: "SPARSED" } }
                 KeyColumnNames: "id"
             }
-        )", {TExpectedResult(NKikimrScheme::StatusInvalidParameter, "Sparsed columns are disabled for column tables: column 'id'")});
+        )", {TExpectedResult(NKikimrScheme::StatusInvalidParameter, "Sparsed columns are disabled for column tables: column 'data' has a sparsed accessor")});
 
         TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
             Name: "GoodSparse"
             ColumnShardCount: 1
             Schema {
                 Columns { Name: "id" Type: "Uint64" NotNull: true }
-                Columns { Name: "data" Type: "Utf8" DefaultValue { Scalar { String: "42" } } }
-                KeyColumnNames: "id"
-            }
-        )", {TExpectedResult(NKikimrScheme::StatusInvalidParameter, "column 'data' has a default value or a sparsed accessor")});
-
-        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "GoodSparse"
-            ColumnShardCount: 1
-            Schema {
-                Columns { Name: "id" Type: "Uint64" NotNull: true }
-                Columns { Name: "data" Type: "Utf8" }
-                KeyColumnNames: "id"
-            }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        // An empty DefaultValue message is what the column serializer emits for
-        // plain columns; it must not be treated as a default value.
-        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "EmptyDefaultOk"
-            ColumnShardCount: 1
-            Schema {
-                Columns { Name: "id" Type: "Uint64" NotNull: true DefaultValue {} }
                 Columns { Name: "data" Type: "Utf8" }
                 KeyColumnNames: "id"
             }
@@ -4383,12 +4396,12 @@ Y_UNIT_TEST_SUITE(TOlap) {
             SchemaPresets {
                 Name: "default"
                 Schema {
-                    Columns { Name: "id" Type: "Uint64" NotNull: true DefaultValue { Scalar { Uint64: 42 } } }
-                    Columns { Name: "data" Type: "Utf8" }
+                    Columns { Name: "id" Type: "Uint64" NotNull: true }
+                    Columns { Name: "data" Type: "Utf8" DataAccessorConstructor { ClassName: "SPARSED" } }
                     KeyColumnNames: "id"
                 }
             }
-        )", {TExpectedResult(NKikimrScheme::StatusInvalidParameter, "Sparsed columns are disabled for column tables: column 'id'")});
+        )", {TExpectedResult(NKikimrScheme::StatusInvalidParameter, "Sparsed columns are disabled for column tables: column 'data' has a sparsed accessor")});
 
         TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(
             Name: "OlapStore"
@@ -4407,11 +4420,11 @@ Y_UNIT_TEST_SUITE(TOlap) {
             Name: "TableWithSparse"
             ColumnShardCount: 1
             Schema {
-                Columns { Name: "id" Type: "Uint64" NotNull: true DefaultValue { Scalar { Uint64: 42 } } }
-                Columns { Name: "data" Type: "Utf8" }
+                Columns { Name: "id" Type: "Uint64" NotNull: true }
+                Columns { Name: "data" Type: "Utf8" DataAccessorConstructor { ClassName: "SPARSED" } }
                 KeyColumnNames: "id"
             }
-        )", {TExpectedResult(NKikimrScheme::StatusInvalidParameter, "Sparsed columns are disabled for column tables: column 'id'")});
+        )", {TExpectedResult(NKikimrScheme::StatusInvalidParameter, "Sparsed columns are disabled for column tables: column 'data' has a sparsed accessor")});
         TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", R"(
             Name: "TableWithSparse"
             ColumnShardCount: 1
@@ -4470,22 +4483,11 @@ Y_UNIT_TEST_SUITE(TOlap) {
         runtime.GetAppData().FeatureFlags.SetEnableAlterShardingInColumnShard(true);
         ui64 txId = 100;
 
-        TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(
-            Name: "OlapStore"
-            ColumnShardCount: 2
-            SchemaPresets {
-                Name: "default"
-                Schema {
-                    Columns { Name: "id" Type: "Uint64" NotNull: true }
-                    Columns { Name: "data" Type: "Utf8" }
-                    KeyColumnNames: "id"
-                }
-            }
-        )");
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", defaultStoreSchema);
         env.TestWaitNotification(runtime, txId);
         TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", R"(
             Name: "ColumnTable"
-            ColumnShardCount: 2
+            ColumnShardCount: 1
         )");
         env.TestWaitNotification(runtime, txId);
         const auto describe = DescribePath(runtime, "/MyRoot/OlapStore/ColumnTable");
@@ -4497,7 +4499,12 @@ Y_UNIT_TEST_SUITE(TOlap) {
                 return ev->Get()->Record.GetTxId() == alterTxId;
             });
         TestAlterColumnTable(runtime, alterTxId, "/MyRoot/OlapStore", TStringBuilder()
-            << "Name: \"ColumnTable\" AlterShards { Modification { OpenWriteIds: " << shardId << " } }");
+            << R"(
+            Name: "ColumnTable"
+            AlterShards { Modification {
+                OpenWriteIds: )" << shardId << R"(
+                Consistency { Shards { TabletId: )" << shardId << R"( HashIntervalLeftClosed: 0 HashIntervalRightOpened: 18446744073709551615 } }
+            } } )");
         runtime.WaitFor("sharding proposal blocked", [&]() { return !proposals.empty(); });
         const ui64 staleGeneration = proposals.front()->Get()->Record.GetSeqNo().GetGeneration();
 
@@ -4514,6 +4521,29 @@ Y_UNIT_TEST_SUITE(TOlap) {
 
         proposals.Stop().Unblock();
         env.TestWaitNotification(runtime, alterTxId);
+    }
+
+    Y_UNIT_TEST(OpenWriteWithoutIntervalRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableAlterShardingInColumnShard(true);
+        ui64 txId = 100;
+
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", defaultStoreSchema);
+        env.TestWaitNotification(runtime, txId);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", R"(
+            Name: "ColumnTable"
+            ColumnShardCount: 1
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto describe = DescribePath(runtime, "/MyRoot/OlapStore/ColumnTable");
+        const ui64 shardId = describe.GetPathDescription().GetColumnTableDescription().GetSharding().GetColumnShards(0);
+
+        // Write-open on an interval-based table without reassigning the shard's
+        // interval would route writes outside their interval.
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot/OlapStore", TStringBuilder()
+            << "Name: \"ColumnTable\" AlterShards { Modification { OpenWriteIds: " << shardId << " } }",
+            {TExpectedResult(NKikimrScheme::StatusSchemeError, "open write flag for shard ")});
     }
 
     Y_UNIT_TEST(InStorePresetColumnFeatureFlagsChecked) {

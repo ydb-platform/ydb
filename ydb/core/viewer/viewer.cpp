@@ -6,7 +6,6 @@
 #include "json_handlers.h"
 #include "log.h"
 #include "viewer_request.h"
-#include "viewer_tenantinfo_access.h"
 #include <library/cpp/mime/types/mime.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/protobuf/json/proto2json.h>
@@ -392,7 +391,6 @@ public:
                     {"/viewer/commit_offset", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/hotkeys", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/put_record", {EViewerEndpointAccessType::Database, true}},
-                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/whoami", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/query", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/acl", {EViewerEndpointAccessType::Database, true}},
@@ -401,6 +399,8 @@ public:
                     {"/viewer/computation_graph", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/storage_stats", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/database_stats", {EViewerEndpointAccessType::Database, true}},
+                    // Tenant info checks the required access level and database parameter per HTTP method.
+                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, false}},
                     // The effective access level of healthcheck endpoint is checked in the handler:
                     // it requires the Monitoring level, except for the prometheus format,
                     // which is checked separately (see RequireHealthcheckAuthentication).
@@ -509,6 +509,11 @@ public:
         return IsAdministrator(AppData(), userTokenObject)
             || IsTokenAllowed(userTokenObject, AppData()->DomainsConfig.GetSecurityConfig().GetMonitoringAllowedSIDs())
             || IsTokenAllowed(userTokenObject, AppData()->DomainsConfig.GetSecurityConfig().GetViewerAllowedSIDs());
+    }
+
+    bool CheckViewerAllowedSIDs(const TRequestState& request) override {
+        // Match TMon's combined list even when one of the individual SID lists is empty.
+        return IsTokenAllowed(request.GetUserTokenObject(), ViewerAllowedSIDs);
     }
 
     static bool IsStaticGroup(ui32 groupId) {
@@ -776,15 +781,12 @@ private:
         if (!IsDatabaseAccessEndpoint(path)) {
             return EDatabaseScopedRequestValidationResult::Ok;
         }
-        if (!IsStrictDatabaseOnlyToken(AppData(), serializedToken)) {
-            return EDatabaseScopedRequestValidationResult::Ok;
-        }
         const auto itAccess = EndpointAccess.find(path);
-        if (itAccess != EndpointAccess.end() && itAccess->second.RequireDatabaseParam) {
-            if (ExtractHttpDatabaseParam(params, method, body, contentType).empty()) {
-                error = TStringBuilder() << "`database` is required for " << path;
-                return EDatabaseScopedRequestValidationResult::DatabaseRequired;
-            }
+        if (itAccess != EndpointAccess.end() && itAccess->second.RequireDatabaseParam
+            && IsStrictDatabaseOnlyToken(AppData(), serializedToken)
+            && ExtractHttpDatabaseParam(params, method, body, contentType).empty()) {
+            error = TStringBuilder() << "`database` is required for " << path;
+            return EDatabaseScopedRequestValidationResult::DatabaseRequired;
         }
         return EDatabaseScopedRequestValidationResult::Ok;
     }
@@ -1219,12 +1221,6 @@ private:
         const TCgiParameters proxyParams(ev->Get()->Request->URL.After('?'));
         auto handler = JsonHandlers.FindHandler(path);
         if (handler) {
-            // POST checks a batch across databases. Enforce viewer access before
-            // the database-scoped GET checks, including on the legacy JSON alias.
-            if (ev->Get()->Request->Method == "POST" && handler == JsonHandlers.FindHandler("/viewer/tenantinfo")) {
-                Register(CreateTenantInfoAccessActor(ev, ViewerAllowedSIDs));
-                return;
-            }
             TString scopeError;
             switch (ValidateDatabaseScopedRequest(
                 path,

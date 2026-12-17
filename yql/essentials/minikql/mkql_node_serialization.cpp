@@ -1105,7 +1105,7 @@ public:
             if (childCount != 0) {
                 // Even a reference to an existing child consumes an encoded byte.
                 if (childCount > MaxNodeContexts_ - CtxStack_.size()) {
-                    ThrowCorrupted();
+                    THROW yexception() << "Serialized node context stack exceeds the input";
                 }
                 CtxStack_.insert(CtxStack_.end(), childCount, TNodeContext());
             } else {
@@ -1172,7 +1172,7 @@ private:
     ui32 ReadArity(ui32 multiplier = 1, ui32 fixedChildren = 0) {
         const ui64 children = ui64(ReadVar32()) * multiplier + fixedChildren;
         if (children >= RequiresNextPass || children > static_cast<size_t>(End_ - Current_)) {
-            ThrowCorrupted();
+            THROW yexception() << "Serialized node arity exceeds the input";
         }
         return static_cast<ui32>(children);
     }

@@ -1,12 +1,25 @@
 #include "mkql_node_printer.h"
 #include "mkql_node_builder.h"
 #include "mkql_node_serialization.h"
+#include "pack_num.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NMiniKQL {
 
 namespace {
+// The stream begins with the system Begin command followed by the name count.
+TString StartNodeStream() {
+    return TString("\x1f\x00", 2);
+}
+
+void AppendArity(TString& stream, char nodeCode, ui32 count) {
+    stream.push_back(nodeCode);
+    char packed[MAX_PACKED32_SIZE];
+    const auto size = Pack32(count, packed);
+    stream.append(packed, size);
+}
+
 TNode* BuildGraph(const TTypeEnvironment& env) {
     TStructLiteralBuilder structBuilder(env);
     TDataType* dtype1 = TDataType::Create(NUdf::TDataType<ui32>::Id, env);
@@ -116,6 +129,49 @@ Y_UNIT_TEST(RuntimeNodeSerialization) {
 
     UNIT_ASSERT(r1 != r3);
 }
+Y_UNIT_TEST(RejectsOverflowingSerializedArity) {
+    TScopedAlloc alloc(__LOCATION__);
+    TTypeEnvironment env(alloc);
+    // List arity adds its type child. A dictionary also has two children per item.
+    for (const auto& [kind, count] : {
+            std::pair{TType::EKind::List, Max<ui32>()},
+            std::pair{TType::EKind::Dict, Max<ui32>() / 2 + 1}}) {
+        auto stream = StartNodeStream();
+        AppendArity(stream, char(kind), count);
+        stream.push_back('\x2f'); // End
+        UNIT_ASSERT_EXCEPTION_CONTAINS(DeserializeNode(stream, env), yexception, "Serialized node arity exceeds the input");
+    }
+}
+
+Y_UNIT_TEST(RejectsOversizedNestedContextStack) {
+    TScopedAlloc alloc(__LOCATION__);
+    TTypeEnvironment env(alloc);
+    auto stream = StartNodeStream();
+    const char tupleType = char(0x80 | ui8(TType::EKind::Tuple));
+    AppendArity(stream, tupleType, 8);
+    AppendArity(stream, tupleType, 8);
+    stream.append(8, char(0x80 | ui8(TType::EKind::Void)));
+    stream.push_back('\x2f'); // End
+    // Each tuple's immediate arity fits in the remaining input. Scheduling both
+    // sets of children together would exceed the total stream length.
+    UNIT_ASSERT_EXCEPTION_CONTAINS(DeserializeNode(stream, env), yexception, "Serialized node context stack exceeds the input");
+}
+
+Y_UNIT_TEST(WideTupleWithSharedTypesRoundTrips) {
+    TScopedAlloc alloc(__LOCATION__);
+    TTypeEnvironment env(alloc);
+    TVector<TType*> types(1024, env.GetUi32Lazy());
+    auto* tuple = TTupleType::Create(types.size(), types.data(), env);
+    const auto serialized = SerializeNode(tuple, env);
+    const auto* decoded = static_cast<TTupleType*>(DeserializeNode(serialized, env));
+    UNIT_ASSERT_VALUES_EQUAL(decoded->GetElementsCount(), types.size());
+    const auto* first = decoded->GetElementType(0);
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<const TDataType*>(first)->GetSchemeType(), NUdf::TDataType<ui32>::Id);
+    for (ui32 i = 1; i < decoded->GetElementsCount(); ++i) {
+        UNIT_ASSERT_VALUES_EQUAL(decoded->GetElementType(i), first);
+    }
+}
+
 } // Y_UNIT_TEST_SUITE(TMiniKQLNodePrinterTest)
 
 } // namespace NKikimr::NMiniKQL

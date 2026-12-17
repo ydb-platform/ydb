@@ -48,13 +48,8 @@ TVector<ISubOperation::TPtr> CreateColumnTableWithLocalIndexes(TOperationId next
     result.push_back(CreateNewColumnTable(NextPartId(nextId, result), tx));
 
     for (auto& indexConfig : indexConfigs) {
-        auto scheme = TransactionTemplate(
-            workingDir + "/" + tableName,
-            NKikimrSchemeOp::EOperationType::ESchemeOpCreateTableIndex);
-        scheme.SetInternal(true);
-        *scheme.MutableCreateTableIndex() = std::move(indexConfig);
-
-        result.push_back(CreateNewColumnTableLocalIndex(NextPartId(nextId, result), scheme));
+        result.push_back(NOlap::CreateLocalIndexSchemeObject(
+            NextPartId(nextId, result), workingDir + "/" + tableName, std::move(indexConfig)));
     }
 
     return result;

@@ -2,7 +2,6 @@
 
 #include "schemeshard_impl.h"
 #include "schemeshard_path.h"
-#include <ydb/core/tx/schemeshard/olap/operations/local_index_helpers.h>
 
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
@@ -11,8 +10,15 @@
 
 namespace NKikimr::NSchemeShard {
 
+const TString& TLocalIndexMigrationItem::GetIndexName() const {
+    if (const auto* columnIndex = std::get_if<TColumnIndex>(&Index)) {
+        return columnIndex->Name;
+    }
+    return std::get<NKikimrSchemeOp::TIndexCreationConfig>(Index).GetName();
+}
+
 TString TLocalIndexMigrationItem::DebugString() const {
-    return TStringBuilder() << "create local index '" << JoinPath({WorkingDir, IndexConfig.GetName()}) << "'";
+    return TStringBuilder() << "create local index '" << JoinPath({WorkingDir, GetIndexName()}) << "'";
 }
 
 namespace {
@@ -105,7 +111,7 @@ private:
         auto& item = PendingItems.back();
 
         YDB_LOG_NOTICE_CTX(ctx, "LocalIndexMigrator: Processing index",
-            {"index", JoinPath({item.WorkingDir, item.IndexConfig.GetName()})},
+            {"index", JoinPath({item.WorkingDir, item.GetIndexName()})},
             {"txId", txId},
             {"remaining", PendingItems.size() - 1},
         );
@@ -146,41 +152,21 @@ private:
         modifyScheme.SetInternal(true);
         modifyScheme.SetFailOnExist(false);
 
-        if (item.IsColumnTable) {
+        if (const auto* columnIndex = std::get_if<TLocalIndexMigrationItem::TColumnIndex>(&item.Index)) {
             modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterColumnTable);
 
             auto& alterColumnTable = *modifyScheme.MutableAlterColumnTable();
             alterColumnTable.SetName(tableName);
 
-            auto& alterSchema = *alterColumnTable.MutableAlterSchema();
-            auto& upsertIndex = *alterSchema.AddUpsertIndexes();
-
-            // Convert TIndexCreationConfig to TOlapIndexRequested
-            if (!NOlap::ConvertCreationConfigToRequested(item.IndexConfig, upsertIndex)) {
-                SchemeShard->ReturnTxIdToCache(txId);
-                if (item.Backoff.HasMore()) {
-                    auto delay = item.Backoff.Next();
-                    YDB_LOG_ERROR_CTX(ctx, "LocalIndexMigrator: failed to convert index config, will retry",
-                        {"schemeshard", SelfTabletId},
-                        {"path", item.WorkingDir},
-                        {"retryDelay", delay},
-                    );
-                    ctx.Schedule(delay, new TEvents::TEvWakeup());
-                } else {
-                    YDB_LOG_CRIT_CTX(ctx, "LocalIndexMigrator: failed to convert index config after max retries, dying",
-                        {"schemeshard", SelfTabletId},
-                        {"path", item.WorkingDir},
-                    );
-                    PassAway();
-                }
-                return;
-            }
+            auto& registration = *alterColumnTable.MutableRegisterLocalIndex();
+            columnIndex->TablePathId.ToProto(registration.MutableTablePathId());
+            registration.SetIndexId(columnIndex->Id);
         } else {
             // Row table: register the scheme object only; ByKeyFilterPrefixes already exists.
             modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
             auto& alterTable = *modifyScheme.MutableAlterTable();
             alterTable.SetName(tableName);
-            const auto& cfg = item.IndexConfig;
+            const auto& cfg = std::get<NKikimrSchemeOp::TIndexCreationConfig>(item.Index);
             auto& indexDesc = *alterTable.AddTableIndexes();
             indexDesc.SetName(cfg.GetName());
             indexDesc.SetType(cfg.GetType());

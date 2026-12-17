@@ -16,6 +16,7 @@
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/library/testlib/helpers.h>
 #include <yql/essentials/ast/yql_ast_escaping.h>
@@ -4559,12 +4560,9 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
                 KeyColumnNames: "timestamp"
                 Indexes {
                     Id: 4
-                    Name: "bloom_key"
-                    ClassName: "BLOOM_FILTER"
-                    BloomFilter {
-                        ColumnIds: [2]
-                        FalsePositiveProbability: 0.01
-                    }
+                    Name: "max_key"
+                    ClassName: "MIN_MAX"
+                    MinMaxIndex { ColumnId: 2 }
                 }
             }
         )");
@@ -4610,12 +4608,12 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
             auto descr = DescribePath(runtime, "/MyRoot/MigrationTableCreate");
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(1)});
             const auto& children = descr.GetPathDescription().GetChildren();
-            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "bloom_key");
+            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "max_key");
             UNIT_ASSERT_VALUES_EQUAL(children[0].GetPathType(), NKikimrSchemeOp::EPathTypeTableIndex);
         }
 
-        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableCreate", "bloom_key",
-            NKikimrSchemeOp::EIndexTypeLocalBloomFilter, {"key"});
+        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableCreate", "max_key",
+            NKikimrSchemeOp::EIndexTypeLocalMinMax, {"key"});
 
         // After migration: ALTER-created index appears as scheme object
         {
@@ -4646,7 +4644,7 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
             Name: "MigrationTableCreate"
             AlterSchema {
-                DropIndexes: ["bloom_key"]
+                DropIndexes: ["max_key"]
             }
         )");
         env.TestWaitNotification(runtime, txId);
@@ -4655,6 +4653,64 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
             auto descr = DescribePath(runtime, "/MyRoot/MigrationTableCreate");
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(0)});
         }
+    }
+
+    Y_UNIT_TEST_TWIN(LocalIndexMigrationSkipsDroppedIndex, RecreateIndex) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableLocalIndexAsSchemeObject(false);
+        ui64 txId = 100;
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "key" Type: "Uint64" NotNull: true }
+                Columns { Name: "value" Type: "Int64" }
+                KeyColumnNames: "key"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertBloomFilterIndex("Table", "value_idx", "value", 0.01));
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> migration(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() == 1 && record.GetTransaction(0).GetInternal()
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterColumnTable;
+        });
+        flags.SetEnableLocalIndexAsSchemeObject(true);
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("local index migration proposal", [&] { return !migration.empty(); });
+        const auto migrationTxId = migration.front()->Get()->Record.GetTxId();
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" AlterSchema { DropIndexes: "value_idx" })");
+        env.TestWaitNotification(runtime, txId);
+        if (RecreateIndex) {
+            flags.SetEnableLocalIndexAsSchemeObject(false);
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertBloomFilterIndex("Table", "value_idx", "value", 0.05));
+            env.TestWaitNotification(runtime, txId);
+            flags.SetEnableLocalIndexAsSchemeObject(true);
+        }
+
+        const auto before = DescribePrivatePath(runtime, "/MyRoot/Table");
+        std::optional<NKikimrScheme::EStatus> migrationStatus;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxId() == migrationTxId) {
+                migrationStatus = record.GetStatus();
+            }
+        });
+        migration.Stop().Unblock();
+        runtime.WaitFor("local index migration result", [&] { return migrationStatus.has_value(); });
+        if (*migrationStatus == NKikimrScheme::StatusAccepted) {
+            env.TestWaitNotification(runtime, migrationTxId);
+        }
+        const auto after = DescribePrivatePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPathDescription().GetColumnTableDescription().GetSchema().SerializeAsString(),
+            before.GetPathDescription().GetColumnTableDescription().GetSchema().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPathDescription().ChildrenSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(*migrationStatus, NKikimrScheme::StatusSuccess);
     }
 
     // Test migration with many local indexes (more than DefaultBatchSize of 20)

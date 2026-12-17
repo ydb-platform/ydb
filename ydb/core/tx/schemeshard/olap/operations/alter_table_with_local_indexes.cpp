@@ -8,6 +8,50 @@
 
 namespace NKikimr::NSchemeShard {
 
+namespace {
+
+TVector<ISubOperation::TPtr> RegisterColumnTableLocalIndex(
+    TOperationId nextId, const TTxTransaction& tx, const TPath& tablePath, TOperationContext& context)
+{
+    const auto& registration = tx.GetAlterColumnTable().GetRegisterLocalIndex();
+    if (!tx.GetInternal()) {
+        return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter, "Local index registration is internal")};
+    }
+    if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()
+        || !tablePath.IsResolved() || tablePath.IsDeleted() || !tablePath->IsColumnTable()
+        || tablePath->PathId != TPathId::FromProto(registration.GetTablePathId()) || tablePath.IsReadOnlyColumnTable()) {
+        return {CreateReject(nextId, NKikimrScheme::StatusSuccess, "Local index registration skipped")};
+    }
+
+    const auto table = context.SS->ColumnTables.GetVerifiedPtr(tablePath->PathId);
+    const auto& schema = table->Description.GetSchema();
+    const auto& indexes = schema.GetIndexes();
+    const auto index = std::ranges::find(indexes, registration.GetIndexId(), &NKikimrSchemeOp::TOlapIndexDescription::GetId);
+    if (index == indexes.end()) {
+        return {CreateReject(nextId, NKikimrScheme::StatusSuccess, "Local index was dropped")};
+    }
+    const auto child = tablePath.Child(index->GetName());
+    if (child.IsResolved() && !child.IsDeleted() && child->IsTableIndex()) {
+        return {CreateReject(nextId, NKikimrScheme::StatusSuccess, "Local index is already registered")};
+    }
+
+    NKikimrSchemeOp::TIndexCreationConfig creationConfig;
+    if (!NOlap::ConvertOlapIndexToCreationConfig(*index, NOlap::BuildColumnIdToNameMap(schema), creationConfig)) {
+        return {CreateReject(nextId, NKikimrScheme::StatusSuccess, "Local index cannot be registered")};
+    }
+
+    // Keep the table under the same operation as the child until registration commits.
+    auto alter = tx;
+    alter.MutableAlterColumnTable()->ClearRegisterLocalIndex();
+    alter.MutableAlterColumnTable()->MutableAlterSchema();
+    TVector<ISubOperation::TPtr> result;
+    result.push_back(CreateAlterColumnTable(NextPartId(nextId, result), alter));
+    result.push_back(NOlap::CreateLocalIndexSchemeObject(NextPartId(nextId, result), tablePath.PathString(), std::move(creationConfig)));
+    return result;
+}
+
+}
+
 TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
     TVector<ISubOperation::TPtr> result;
 
@@ -27,6 +71,9 @@ TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextI
     }
 
     TPath tablePath = TPath::Resolve(parentPathStr, context.SS).Dive(tableName);
+    if (tx.GetAlterColumnTable().HasRegisterLocalIndex()) {
+        return RegisterColumnTableLocalIndex(nextId, tx, tablePath, context);
+    }
     if (!tablePath.IsResolved() || tablePath.IsDeleted() || !tablePath->IsColumnTable()) {
         result.push_back(CreateAlterColumnTable(NextPartId(nextId, result), tx));
         return result;
@@ -244,13 +291,8 @@ TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextI
                         TStringBuilder() << "Failed to convert altering config to creation config for index '" << indexName << "'")};
                 }
 
-                auto scheme = TransactionTemplate(
-                    parentPathStr + "/" + tableName,
-                    NKikimrSchemeOp::EOperationType::ESchemeOpCreateTableIndex);
-                scheme.SetInternal(true);
-                *scheme.MutableCreateTableIndex() = creationConfig;
-
-                result.push_back(CreateNewColumnTableLocalIndex(NextPartId(nextId, result), scheme));
+                result.push_back(NOlap::CreateLocalIndexSchemeObject(
+                    NextPartId(nextId, result), parentPathStr + "/" + tableName, std::move(creationConfig)));
             }
         }
 

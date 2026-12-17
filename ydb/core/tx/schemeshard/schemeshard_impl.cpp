@@ -7,7 +7,6 @@
 
 #include "olap/bg_tasks/adapter/adapter.h"
 #include "olap/bg_tasks/events/global.h"
-#include "olap/operations/local_index_helpers.h"
 #include "schemeshard.h"
 #include "schemeshard__root_shred_manager.h"
 #include "schemeshard__tenant_shred_manager.h"
@@ -226,7 +225,6 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
         }
 
         const TPathElement::TPtr tablePath = PathsById.at(tablePathId);
-        const auto columnIdToName = NOlap::BuildColumnIdToNameMap(schema);
         const TString workingDir = TPath::Init(tablePathId, this).PathString();
 
         YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: processing table",
@@ -247,24 +245,13 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
                     continue;
                 }
             }
-
-
-            NKikimrSchemeOp::TIndexCreationConfig indexConfig;
-            if (!NOlap::ConvertOlapIndexToCreationConfig(indexProto, columnIdToName, indexConfig)) {
-                YDB_LOG_ERROR_CTX(ctx, "LocalIndexMigrator skip index: failed to build creation config",
-                    {"table", workingDir},
-                    {"index", indexName},
-                );
-                continue;
-            }
-
             YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: adding index",
                 {"table", workingDir},
                 {"index", indexName},
             );
             items.emplace_back(TLocalIndexMigrationItem{
                 .WorkingDir = workingDir,
-                .IndexConfig = std::move(indexConfig),
+                .Index = TLocalIndexMigrationItem::TColumnIndex{tablePathId, indexProto.GetId(), indexName},
             });
         }
     }
@@ -358,8 +345,7 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
             );
             items.emplace_back(TLocalIndexMigrationItem{
                 .WorkingDir = workingDir,
-                .IndexConfig = std::move(indexConfig),
-                .IsColumnTable = false,
+                .Index = std::move(indexConfig),
             });
         }
     }

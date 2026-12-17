@@ -25,6 +25,6 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
 TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc);
 
 // Why a source topic cannot be replicated; empty if it can. The CDC-topic check needs its parent and stays in discovery.
-TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover = false);
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description);
 
 }

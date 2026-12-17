@@ -2216,7 +2216,9 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "PLAN_CHANGED");
         UNIT_ASSERT(f.Clients->Updates.empty());
         UNIT_ASSERT(!f.File->GetState().PendingMutation);
-        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "another").Status, 409);
+        const auto retry = f.Execute(plan, "another");
+        UNIT_ASSERT_VALUES_EQUAL(retry.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(retry.Body["error"].GetString(), "PLAN_CONSUMED");
     }
 
     Y_UNIT_TEST(ModeRevisionIsConsumedOnRefusalAndOffSaveFailureStopsDispatch) {

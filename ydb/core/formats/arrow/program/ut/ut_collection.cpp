@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(AccessorsCollectionRecordsCount) {
         collection.AddFilter(TColumnFilter::BuildConstFilter(true, { 2, 1, 2 })).Validate();
         const auto status = collection.AddFilter(TColumnFilter::BuildConstFilter(false, { 1 }));
         UNIT_ASSERT_C(status.IsFail(), status.GetErrorMessage());
-        UNIT_ASSERT_STRING_CONTAINS(status.GetErrorMessage(), "filter_row_space_mismatch");
+        UNIT_ASSERT_STRING_CONTAINS(status.GetErrorMessage(), "Internal data processing error (error_id: ");
     }
 
     Y_UNIT_TEST(FilterRowSpaceMismatchIsReportedApplied) {
@@ -49,7 +49,7 @@ Y_UNIT_TEST_SUITE(AccessorsCollectionRecordsCount) {
         collection.AddVerified(/*columnId=*/1, MakeUtf8Accessor(3), /*withFilter=*/false);
         const auto status = collection.AddFilter(TColumnFilter::BuildConstFilter(true, { 1, 1 }));
         UNIT_ASSERT_C(status.IsFail(), status.GetErrorMessage());
-        UNIT_ASSERT_STRING_CONTAINS(status.GetErrorMessage(), "filter_row_space_mismatch");
+        UNIT_ASSERT_STRING_CONTAINS(status.GetErrorMessage(), "Internal data processing error (error_id: ");
         UNIT_ASSERT_VALUES_EQUAL(collection.GetRecordsCountRobustVerified(), 3u);
     }
 #endif

@@ -1,7 +1,6 @@
 #include "verify.h"
 
-#include <ydb/library/actors/struct_log/text_writer.h>
-
+#include <util/generic/guid.h>
 #include <util/string/builder.h>
 #include <util/string/printf.h>
 
@@ -19,20 +18,19 @@ std::atomic<ui64> VerifyFailedCount = 0;
 TString BuildVerifyFailedText(const char* condition, const TStringBuf file, const ui64 line,
     const NActors::NStructuredLog::TStructuredMessage& message, NActors::NStructuredLog::TStructuredMessage* structuredMessageOut) {
     VerifyFailedCount.fetch_add(1);
+    const TString errorId = CreateGuidAsString();
     NActors::NStructuredLog::TStructuredMessage structuredMessage = NActors::NStructuredLog::TLogStack::GetTop();
     YDB_LOG_UPDATE_MESSAGE(structuredMessage,
         {"condition", condition},
         {"file", file},
         {"line", line},
-        message);
+        message,
+        {"error_id", errorId});
 
-    TStringBuilder textMessage;
-    textMessage << "Verify failed ";
-    NActors::NStructuredLog::TTextWriter().Write(textMessage, structuredMessage);
     if (structuredMessageOut) {
         *structuredMessageOut = std::move(structuredMessage);
     }
-    return textMessage;
+    return TStringBuilder() << "Internal data processing error (error_id: " << errorId << ")";
 }
 
 void LogVerifyFailedText(const NActors::NLog::EComponent component, const TStringBuf file, const ui64 line,
@@ -72,7 +70,7 @@ void ThrowVerifyFailed(const char* condition, const TStringBuf file, const ui64 
     NActors::NStructuredLog::TStructuredMessage structuredMessage;
     const TString text = BuildVerifyFailedText(condition, file, line, message, &structuredMessage);
     LogVerifyFailedText(YDB_LOG_THIS_FILE_COMPONENT, file, line, std::move(structuredMessage));
-    ythrow TVerifyFailedException() << text;
+    throw TVerifyFailedException() << text;
 #endif
 }
 

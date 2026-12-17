@@ -14,13 +14,14 @@ class TVerifyFailedException: public yexception {
 
 // Reports a violated invariant found on a data processing path. Debug builds abort the process exactly like
 // YDB_LOG_VERIFY does. Release builds log the violation (ERROR, with the condition, the location and the structured
-// fields) and return a failed TConclusionStatus with the same text, so the request fails instead of the node.
+// fields) and return a failed TConclusionStatus with a client-safe description and an error_id linking it to the log.
 [[nodiscard]] TConclusionStatus OnVerifyFailed(const NActors::NLog::EComponent component, const char* condition, const TStringBuf file,
     const ui64 line, NActors::NStructuredLog::TStructuredMessage&& message);
 
 // The same for code that cannot return a status (constructors, getters, value types): release builds throw
 // TVerifyFailedException, which the nearest execution boundary (conveyor task, scan actor, TConclusion-returning
-// entry point) converts into an error of the request. Debug builds abort.
+// entry point) converts into an error of the request. Its text contains only a client-safe description and error_id;
+// the diagnostic details stay in the log. Debug builds abort.
 [[noreturn]] void ThrowVerifyFailed(
     const char* condition, const TStringBuf file, const ui64 line, NActors::NStructuredLog::TStructuredMessage&& message);
 [[noreturn]] void ThrowVerifyFailedFormat(const char* condition, const char* file, const ui64 line, const char* format = "", ...)

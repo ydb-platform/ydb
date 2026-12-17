@@ -398,6 +398,9 @@ public:
                 const TUserTable& userTable = *DataShard.GetUserTables().at(tableId);
 
                 const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
+                if (matrix.GetRowCount() == 0) {
+                    continue;
+                }
                 const auto operationType = validatedOperation.GetOperationType();
 
                 const bool operationNeedsRead =
@@ -504,22 +507,21 @@ public:
 
         const size_t keyCount = userTable.KeyColumnTypes.size();
         TSmallVec<TRawTypeValue> key;
-        key.reserve(keyCount);
-
-        // Tags and types follow matrix column order and are shared by all rows.
         TSmallVec<NTable::TUpdateOp> ops;
-        TSmallVec<NScheme::TTypeId> valueTypes;
-        if (operationType != NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE) {
-            const NTable::TScheme& scheme = txc.DB.GetScheme();
-            const NTable::TScheme::TTableInfo& tableInfo = *scheme.GetTableInfo(userTable.LocalTid);
-            const auto& columnIds = validatedOperation.GetColumnIds();
-            Y_ENSURE(columnIds.size() >= keyCount);
-            ops.reserve(columnIds.size() - keyCount);
-            valueTypes.reserve(columnIds.size() - keyCount);
-            for (size_t i = keyCount; i < columnIds.size(); ++i) {
-                const ui32 tag = columnIds[i];
-                ops.emplace_back(tag, NTable::ECellOp::Set, TRawTypeValue());
-                valueTypes.push_back(scheme.GetColumnInfo(&tableInfo, tag)->PType.GetTypeId());
+        if (matrix.GetRowCount() > 0) {
+            key.reserve(keyCount);
+            if (operationType != NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE) {
+                const auto& scheme = txc.DB.GetScheme();
+                const auto* tableInfo = scheme.GetTableInfo(userTable.LocalTid);
+                const auto& columnIds = validatedOperation.GetColumnIds();
+                Y_ENSURE(columnIds.size() >= keyCount);
+                ops.reserve(columnIds.size() - keyCount);
+                for (size_t i = keyCount; i < columnIds.size(); ++i) {
+                    const ui32 tag = columnIds[i];
+                    const auto type = scheme.GetColumnInfo(tableInfo, tag)->PType.GetTypeId();
+                    const auto& cell = matrix.GetCell(0, i);
+                    ops.emplace_back(tag, NTable::ECellOp::Set, TRawTypeValue(cell.AsRef(), type));
+                }
             }
         }
         const ui32 defaultFilledColumnCount = validatedOperation.GetDefaultFilledColumnCount();
@@ -530,9 +532,13 @@ public:
         for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx)
         {
             FillKey(userTable, matrix, rowIdx, key);
-            for (size_t i = 0; i < ops.size(); ++i) {
-                const TCell& cell = matrix.GetCell(rowIdx, keyCount + i);
-                ops[i].Value = cell.IsNull() ? TRawTypeValue() : TRawTypeValue(cell.Data(), cell.Size(), valueTypes[i]);
+            if (rowIdx != 0) {
+                // TRawTypeValue keeps the column type even when the cell is null.
+                for (size_t i = 0; i < ops.size(); ++i) {
+                    const auto& cell = matrix.GetCell(rowIdx, keyCount + i);
+                    auto& value = ops[i].Value;
+                    value = TRawTypeValue(cell.AsRef(), value.Type());
+                }
             }
 
             switch (operationType) {

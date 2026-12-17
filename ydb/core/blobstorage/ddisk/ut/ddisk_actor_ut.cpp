@@ -6276,6 +6276,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     }
 
     Y_UNIT_TEST(PersistentBufferWriteTunnel_DelayedResponse) {
+        TActorId coordinator;
+        std::optional<TInstant> scheduledReply;
         TTestContext ctx;
         const TDiskHandle disk1 = ctx.CreateDDisk(6, 1);
         const TDiskHandle disk2 = ctx.CreateDDisk(7, 1);
@@ -6288,9 +6290,21 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const NDDisk::TBlockSelector selector{3, 0, BlockSize};
 
         auto pbs = std::vector<std::tuple<ui32, ui32, ui32>>{{NodeId, disk1.PDiskId, disk1.SlotId}, {NodeId, disk2.PDiskId, disk2.SlotId}, {NodeId, disk3.PDiskId, disk3.SlotId}};
-        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds, selector, lsn, NDDisk::TWriteInstruction(0)
-            , pbs, 1000);
+        const auto replyTimeout = TDuration::MicroSeconds(1000);
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds, selector, lsn,
+            NDDisk::TWriteInstruction(0), pbs, replyTimeout.MicroSeconds());
         write->AddPayloadThenChecksum(TRope(payload));
+        const auto replyDeadline = ctx.Runtime.GetClock() + replyTimeout;
+        ctx.Runtime.FilterEnqueue = [&](ui32, std::unique_ptr<IEventHandle>& ev, ISchedulerCookie*, TInstant at) {
+            if (ev->GetTypeRewrite() == NDDisk::TEvWritePersistentBuffer::EventType) {
+                coordinator = ev->Sender;
+            } else if (coordinator && ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType
+                    && ev->GetRecipientRewrite() == coordinator) {
+                UNIT_ASSERT(!scheduledReply);
+                scheduledReply = at;
+            }
+            return true;
+        };
         SendToDDisk(ctx, disk1.PBServiceId, write.release());
         for (auto disk : {disk1, disk2}) {
             auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
@@ -6300,8 +6314,12 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
         UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
         // Simulate disk3 response was not received in 1000 microseconds
+        ctx.Runtime.FilterEnqueue = {};
+        UNIT_ASSERT(scheduledReply);
+        UNIT_ASSERT_VALUES_EQUAL(*scheduledReply, replyDeadline);
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(ctx.Runtime.GetClock(), replyDeadline);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 2);
         for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
             auto& wr = writeResult->Get()->Record.GetResult(i);

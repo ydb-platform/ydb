@@ -66,9 +66,23 @@ void FillSetColumnConstraint(
     TSchemeShard* self)
 {
     proto.SetId(ui64(operationInfo.Id));
-    if (operationInfo.GetIssue()) {
+    const TString& issueText = operationInfo.SchemaFailure ? operationInfo.SchemaFailure : operationInfo.GetIssue();
+    if (issueText) {
         auto* issue = proto.AddIssues();
-        issue->set_message(operationInfo.GetIssue());
+        issue->set_message(issueText);
+        issue->set_severity(NYql::TSeverityIds::S_ERROR);
+    }
+    if (operationInfo.IsCancelled) {
+        auto* issue = proto.AddIssues();
+        issue->set_message(operationInfo.CancellationReason);
+        issue->set_severity(NYql::TSeverityIds::S_ERROR);
+    }
+    if (operationInfo.ValidationFailed && !operationInfo.SchemaFailure) {
+        auto* issue = proto.AddIssues();
+        issue->set_message(TStringBuilder()
+            << "Validation failed for SET NOT NULL on table `"
+            << TPath::Init(operationInfo.TablePathId, self).PathString()
+            << "`: one or more columns contain NULL values");
         issue->set_severity(NYql::TSeverityIds::S_ERROR);
     }
 
@@ -132,7 +146,8 @@ void TSchemeShard::PersistCreateSetColumnConstraint(NIceDb::TNiceDb& db, const T
         NIceDb::TUpdate<Schema::SetColumnConstraint::OperationState>(ui32(operationInfo.OperationState)),
         NIceDb::TUpdate<Schema::SetColumnConstraint::StartTime>(operationInfo.StartTime.Seconds()),
         NIceDb::TUpdate<Schema::SetColumnConstraint::DomainOwnerId>(operationInfo.DomainPathId.OwnerId),
-        NIceDb::TUpdate<Schema::SetColumnConstraint::DomainLocalId>(operationInfo.DomainPathId.LocalPathId)
+        NIceDb::TUpdate<Schema::SetColumnConstraint::DomainLocalId>(operationInfo.DomainPathId.LocalPathId),
+        NIceDb::TUpdate<Schema::SetColumnConstraint::ExpectedSchemaVersion>(operationInfo.ExpectedSchemaVersion)
     );
     if (operationInfo.UserSID) {
         db.Table<Schema::SetColumnConstraint>().Key(ui64(operationInfo.Id)).Update(
@@ -238,7 +253,8 @@ void TSchemeShard::PersistSetColumnConstraintValidationFailedValue(
     const TSetColumnConstraintOperationInfo& operationInfo)
 {
     db.Table<Schema::SetColumnConstraint>().Key(ui64(operationInfo.Id)).Update(
-        NIceDb::TUpdate<Schema::SetColumnConstraint::ValidationFailed>(operationInfo.ValidationFailed)
+        NIceDb::TUpdate<Schema::SetColumnConstraint::ValidationFailed>(operationInfo.ValidationFailed),
+        NIceDb::TUpdate<Schema::SetColumnConstraint::SchemaFailure>(operationInfo.SchemaFailure)
     );
 }
 

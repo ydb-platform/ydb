@@ -117,9 +117,16 @@ public:
             return Reply(Ydb::StatusIds::BAD_REQUEST, std::move(error));
         }
 
+        const auto tableId = tablePath.Base()->PathId;
+        if (settings.HasExpectedTableId()
+            && tableId != TPathId::FromProto(settings.GetExpectedTableId()))
         {
-            Y_ABORT_UNLESS(Self->Tables.contains(tablePath.Base()->PathId));
-            const auto& tableInfo = Self->Tables.at(tablePath.Base()->PathId);
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Table changed while checking SET NOT NULL");
+        }
+
+        {
+            Y_ABORT_UNLESS(Self->Tables.contains(tableId));
+            const auto& tableInfo = Self->Tables.at(tableId);
             Y_ABORT_UNLESS(tableInfo);
 
             for (const auto& columnName : sortedSetNotNullColumns) {
@@ -138,7 +145,8 @@ public:
         operationInfo->Id = BuildId;
         operationInfo->Uid = uid;
         operationInfo->DomainPathId = domainPath.Base()->PathId;
-        operationInfo->TablePathId = tablePath.Base()->PathId;
+        operationInfo->TablePathId = tableId;
+        operationInfo->ExpectedSchemaVersion = settings.GetExpectedSchemaVersion();
 
         operationInfo->CreateSender = Request->Sender;
         operationInfo->SenderCookie = Request->Cookie;

@@ -1460,6 +1460,11 @@ public:
                 return tablePromise.GetFuture();
             }
 
+            const auto& metadata = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
+            setColumnConstraintOp->MutableExpectedTableId()->SetOwnerId(metadata.PathId.OwnerId());
+            setColumnConstraintOp->MutableExpectedTableId()->SetLocalId(metadata.PathId.TableId());
+            setColumnConstraintOp->SetExpectedSchemaVersion(metadata.SchemaVersion);
+
             TGenericResult result;
             result.SetSuccess();
             tablePromise.SetValue(result);

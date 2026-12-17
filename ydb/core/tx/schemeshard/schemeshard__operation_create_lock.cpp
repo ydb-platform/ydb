@@ -174,6 +174,13 @@ public:
             return result;
         }
 
+        if ((op.HasExpectedLocalPathId() && pathId.LocalPathId != op.GetExpectedLocalPathId())
+            || (op.HasExpectedSchemaVersion() && context.SS->Tables.at(pathId)->AlterVersion != op.GetExpectedSchemaVersion()))
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Table schema changed before acquiring the lock");
+            return result;
+        }
+
         auto guard = context.DbGuard();
         context.MemChanges.GrabPath(context.SS, pathId);
         context.MemChanges.GrabNewLongLock(context.SS, pathId);

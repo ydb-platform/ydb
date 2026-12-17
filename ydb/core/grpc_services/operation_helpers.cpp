@@ -221,8 +221,12 @@ void ToOperation(const NKikimrSetColumnConstraint::TSetColumnConstraint& constra
             operation->set_status(Ydb::StatusIds::SUCCESS);
             break;
         case Ydb::Table::SetNotNullState::STATE_CANCELLED:
-            operation->set_ready(true);
-            operation->set_status(Ydb::StatusIds::CANCELLED);
+        case Ydb::Table::SetNotNullState::STATE_REJECTED:
+            operation->set_ready(constraint.HasEndTime());
+            if (operation->ready()) {
+                operation->set_status(constraint.GetState() == Ydb::Table::SetNotNullState::STATE_CANCELLED
+                    ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::PRECONDITION_FAILED);
+            }
             break;
         default:
             operation->set_ready(false);

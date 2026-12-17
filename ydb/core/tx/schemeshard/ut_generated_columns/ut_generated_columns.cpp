@@ -4486,6 +4486,70 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         checkImport(ImportGeneratedTestData(runtime, "10,200,201\n", {"key", "a", "g"}), Ydb::StatusIds::SUCCESS);
     }
 
+    Y_UNIT_TEST(GeneratedUploadPreservesCommittedShardWrites) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto mediator = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto keyId = FindColumn(table, "key")->GetId();
+        const auto valueId = FindColumn(table, "a")->GetId();
+        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        for (ui32 key = 1; key <= 4; ++key) {
+            UploadRow(runtime, table, 0, {keyId}, {valueId}, {TCell::Make(key)}, {TCell::Make<i32>(41)});
+        }
+
+        const auto buildId = ++txId;
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, IsGeneratedUpload);
+        auto request = MakeStoredGeneratedIncrementRequest(runtime, buildId);
+        request->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(4);
+        SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), std::move(request));
+        runtime.WaitFor("generated upload evaluated before concurrent writes", [&] { return !uploads.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        const auto& pending = uploads.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(pending.RowsSize(), 4);
+        for (ui32 key = 1; key <= 4; ++key) {
+            const auto& row = pending.GetRows(key - 1);
+            const TSerializedCellVec keyCells(row.GetKeyColumns());
+            const TSerializedCellVec valueCells(row.GetValueColumns());
+            UNIT_ASSERT_VALUES_EQUAL(keyCells.GetCells().size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(valueCells.GetCells().size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(keyCells.GetCells().front().AsValue<ui32>(), key);
+            UNIT_ASSERT_VALUES_EQUAL(valueCells.GetCells().front().AsValue<i32>(), 42);
+        }
+
+        const auto active = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto* generated = FindColumn(active, "g");
+        UNIT_ASSERT(generated && generated->GetIsBuildInProgress());
+        const auto upsert = [&](ui32 key, const TCell& value, const TCell& result) {
+            WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Table", 0,
+                NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, {keyId, valueId, generated->GetId()},
+                TSerializedCellMatrix({TCell::Make(key), value, result}, 1, 3), true);
+        };
+        upsert(1, TCell::Make<i32>(99), TCell::Make<i32>(100));
+        DeleteRow(runtime, ++txId, "/MyRoot/Table", 0, 2);
+        DeleteRow(runtime, ++txId, "/MyRoot/Table", 0, 3);
+        upsert(3, TCell(), TCell());
+
+        uploads.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
+            build.DebugString());
+        const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g"});
+        const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL_C(rows.Size(), 3u, data.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["key"]), 1);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["a"]), 99);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["g"]), 100);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[1]["key"]), 3);
+        UNIT_ASSERT(rows[1]["a"].IsNull() && rows[1]["g"].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[2]["key"]), 4);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[2]["a"]), 41);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[2]["g"]), 42);
+    }
+
     Y_UNIT_TEST(ActiveGeneratedBackfillPreservesOrdinaryCommittedWrites) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true)

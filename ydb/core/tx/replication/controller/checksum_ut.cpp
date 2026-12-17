@@ -1865,7 +1865,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
 
         const auto topic = env.GetDescription("/Root/table1/" + feed + "/streamImpl").GetPathDescription().GetPersQueueGroup();
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(topic.GetPQTabletConfig().GetPartitionStrategy().GetPartitionStrategyType()),
-            static_cast<int>(autoPartition ? NKikimrPQ::TPQTabletConfig::CAN_SPLIT : NKikimrPQ::TPQTabletConfig::DISABLED));
+            static_cast<int>(autoPartition || global ? NKikimrPQ::TPQTabletConfig::CAN_SPLIT : NKikimrPQ::TPQTabletConfig::DISABLED));
 
         const auto write = [&](ui32 key, const char* value) {
             // Touch both source shards and both tables in one transaction.

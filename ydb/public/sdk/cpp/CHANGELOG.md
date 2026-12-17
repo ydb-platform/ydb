@@ -1,8 +1,14 @@
 * Added `TWriteSessionSettings::WriterName`. Write sessions and producers with a non-empty writer name export `ydb.topic.writer.sending.messages`, `ydb.topic.writer.sending.bytes`, `ydb.topic.writer.written.messages` and `ydb.topic.writer.session.errors` through the driver's metric registry, labeled with `topic` and `writer.name`. `sending.bytes` counts uncompressed message bodies and is published only when the registry's counters implement `NMetrics::IDeltaCounter`. With a metric registry, a writer name must be unique among the registry's named writers that are not closed: a write session with invalid settings or a taken name closes with `BAD_REQUEST` and exports nothing, `CreateProducer` with a taken name throws `TContractViolation`, and the name is free again when the write session or producer is closed or destroyed. A producer counts its partition-inactive retries and its terminal stop in `session.errors`, not the retries of its internal sessions; federated write sessions export no writer metrics.
 
+* Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
+
 * Added Topic reader histograms `ydb.topic.reader.compression.duration` and `ydb.topic.reader.message.processing.duration` in seconds, labelled with `codec`, `outcome` and, on failure, `error.type`, recorded for messages the reader decompresses (a codec other than RAW, `Decompress(true)`) and published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry.
 
 * Fixed PersQueue dropping the `_write_mode` attribute when copying topic settings into `CreateTopic` and `AlterTopic` requests.
+
+* Added database removal and resource discovery to `TCmsClient`. Create and alter settings now support storage changes, quotas, and idempotency keys, and database status reports resource issues.
+
+* Added `TListEndpointsResult::GetSelfLocation()` to expose the location of the node that handled discovery.
 
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 

@@ -1,13 +1,18 @@
 import json
+import os
+
+import pexpect
 import pytest
 
 import yatest
 
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin, set_ydb_cli_test_canondata_root
+from ydb.tests.functional.ydb_cli.ydb_cli_interactive_helpers import BaseInteractiveTest
+
 from ydb.tests.library.common.wait_for import retry_assertions, wait_for
 
 CLUSTER_CONFIG = dict(
-    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_data_shard_detailed_metrics"],
+    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_data_shard_detailed_metrics", "enable_cdc_key_range_partitioning"],
     extra_grpc_services=["view", "secret", "replication"],
     query_service_config=dict(available_external_data_sources=["ObjectStorage"]),
 )
@@ -20,11 +25,15 @@ def canonical_result(output_result, tmp_path):
     return yatest.common.canonical_file(output_path, local=True, universal_lines=True)
 
 
-def execute_ydb_cli_command(node, database, args, stdin=None):
-    execution = yatest.common.execute(
-        [ydb_bin(), "--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", database] + args, stdin=stdin
+def run_ydb_cli_command(node, database, args, stdin=None, check_exit_code=True):
+    return yatest.common.execute(
+        [ydb_bin(), "--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", database] + args,
+        stdin=stdin, check_exit_code=check_exit_code,
     )
-    return execution.std_out.decode("utf-8")
+
+
+def execute_ydb_cli_command(node, database, args, stdin=None):
+    return run_ydb_cli_command(node, database, args, stdin=stdin).std_out.decode("utf-8")
 
 
 def create_view(session, view, query="SELECT 42"):
@@ -555,3 +564,186 @@ class TestViewSchemeDescribe:
             output = execute_ydb_cli_command(ydb_cluster.nodes[1], ydb_database, ["scheme", "describe", view_name])
 
             return canonical_result(output, self.tmp_path)
+
+
+class TestSchemeOperations:
+    def test_scheme_completion(self):
+        graph = json.loads(yatest.common.execute([ydb_bin(), "config", "completion", "json"]).std_out)
+        commands = graph["handlers"]["scheme"]["handlers"]
+        assert commands["cp"]["free_args"] == "value"
+        assert commands["rm"]["free_args"] == "value"
+        assert "--best-effort" in commands["cp"]["options"]
+        assert "--recursive" in commands["permissions"]["handlers"]["chown"]["options"]
+
+    def test_copy_table_into_directory(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        pool = ydb_client_session(ydb_database)
+        with pool.checkout() as session:
+            session.execute_scheme("CREATE TABLE source (key Uint64, value Utf8, PRIMARY KEY (key));")
+            session.transaction().execute('UPSERT INTO source (key, value) VALUES (1u, "kept"u);', commit_tx=True)
+
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "target"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "copy", "source", "target"])
+        rejected = run_ydb_cli_command(
+            node, ydb_database, ["scheme", "cp", "source", "target"], check_exit_code=False,
+        )
+        assert rejected.exit_code != 0
+        assert b"Destination already exists" in rejected.std_err
+
+        existing = run_ydb_cli_command(
+            node, ydb_database, ["scheme", "cp", "source", "target/source"], check_exit_code=False,
+        )
+        assert existing.exit_code != 0 and b"Destination already exists" in existing.std_err
+
+        with pool.checkout() as session:
+            rows = session.transaction().execute("SELECT key, value FROM `target/source`;", commit_tx=True)[0].rows
+        assert [(row.key, row.value) for row in rows] == [(1, "kept")]
+
+    def test_copy_directory_checks_before_writing(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "source"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "source/nested"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE `source/orders` (key Uint64, PRIMARY KEY (key));")
+
+        def copy(*flags):
+            return run_ydb_cli_command(
+                node, ydb_database, ["scheme", "cp", "-r", *flags, "source", "target"], check_exit_code=False,
+            )
+
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        for args, reason in [
+            (["cp", "source", "target"], b"Use --recursive"),
+            (["cp", "-r", "source", "source/nested"], b"own subtree"),
+        ]:
+            invalid = run_ydb_cli_command(node, ydb_database, ["scheme", *args], check_exit_code=False)
+            assert invalid.exit_code != 0 and reason in invalid.std_err
+        rejected = copy()
+        assert rejected.exit_code != 0
+        assert b"source/nested" in rejected.std_err
+        assert "target" not in [entry.name for entry in driver.scheme_client.list_directory(ydb_database).children]
+
+        partial = copy("--best-effort")
+        assert partial.exit_code != 0
+        assert b"Skipped:" in partial.std_err and b"source/nested" in partial.std_err
+        assert b"Copied:" in partial.std_out and b"target/orders" in partial.std_out
+        assert [entry.name for entry in driver.scheme_client.list_directory(f"{ydb_database}/target").children] == ["orders"]
+
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "empty"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "cp", "-r", "empty", "empty-copy"])
+        assert not driver.scheme_client.list_directory(f"{ydb_database}/empty-copy").children
+
+    def test_relative_database_paths(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        name = ydb_database.rsplit("/", 1)[-1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme(f"CREATE TABLE `{name}` (key Uint64, PRIMARY KEY (key));")
+        execute_ydb_cli_command(node, name, ["scheme", "mkdir", "src"])
+
+        for source, target in [
+            ("././src", "src/new"),
+            ("./src", f"{ydb_database}/src/new"),
+            (f"{ydb_database}/src", "./src/new"),
+        ]:
+            result = run_ydb_cli_command(node, name, ["scheme", "cp", "-r", source, target], check_exit_code=False)
+            assert result.exit_code != 0 and b"own subtree" in result.std_err
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        scheme = driver.scheme_client
+        assert not scheme.list_directory(f"{ydb_database}/src").children
+
+        execute_ydb_cli_command(node, name, ["scheme", "cp", f"{ydb_database}/{name}", "dst"])
+        execute_ydb_cli_command(node, name, ["scheme", "rm", "-f", name])
+        assert scheme.describe_path(f"{ydb_database}/dst").name == "dst"
+        execute_ydb_cli_command(node, name, ["scheme", "rm", "-rf", f"{ydb_database}/dst"])
+        assert not {name, "dst"}.intersection(entry.name for entry in scheme.list_directory(ydb_database).children)
+
+    def test_rm_preserves_directory_and_database_guards(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE `dir/orders` (key Uint64, PRIMARY KEY (key));")
+
+        for args in [["rm", "dir"], ["rmdir", "dir/orders"], ["rm", "-rf", "."]]:
+            rejected = run_ydb_cli_command(node, ydb_database, ["scheme", *args], check_exit_code=False)
+            assert rejected.exit_code != 0, args
+
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "rm", "--force", "dir/orders"])
+        with open(os.devnull) as no_input:
+            execute_ydb_cli_command(node, ydb_database, ["scheme", "rmdir", "-i", "dir"], stdin=no_input)
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "describe", "dir"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "rmdir", "dir"])
+
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir/nested"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE `dir/nested/orders` (key Uint64, PRIMARY KEY (key));")
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "rm", "-rf", "dir"])
+        missing = run_ydb_cli_command(node, ydb_database, ["scheme", "describe", "dir"], check_exit_code=False)
+        assert missing.exit_code != 0
+
+    @pytest.mark.parametrize("recursive", [False, True], ids=["table", "directory"])
+    def test_rm_prompts_by_default(self, ydb_cluster, ydb_database, ydb_client_session, recursive):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE TABLE `dir/orders` (key Uint64, PRIMARY KEY (key));")
+
+        args = ["scheme", "rm", "-r", "dir"] if recursive else ["scheme", "rm", "dir/orders"]
+        target = args[-1]
+        cli_args = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database, *args]
+
+        def answer(value):
+            with pexpect.spawn(ydb_bin(), cli_args, encoding="utf-8", timeout=15, env={**os.environ, "TERM": "xterm"}) as child:
+                child.expect_exact("[y/N]")
+                child.send(value + "\r")
+                BaseInteractiveTest.close_interactive(child)
+
+        with open(os.devnull) as no_input:
+            execute_ydb_cli_command(node, ydb_database, args, stdin=no_input)
+        answer("n")
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "describe", "dir/orders"])
+
+        answer("y")
+        missing = run_ydb_cli_command(node, ydb_database, ["scheme", "describe", target], check_exit_code=False)
+        assert missing.exit_code != 0
+
+    def test_rm_interactive_keeps_declined_subtree(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            for name in ("keep", "remove"):
+                session.execute_scheme(f"CREATE TABLE `dir/{name}` (key Uint64, PRIMARY KEY (key));")
+
+        args = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database.rsplit("/", 1)[-1],
+                "scheme", "rm", "-ri", "dir"]
+        with pexpect.spawn(ydb_bin(), args, encoding="utf-8", timeout=15, env={**os.environ, "TERM": "xterm"}) as child:
+            for _ in range(2):
+                keep = child.expect_exact(["dir/keep'", "dir/remove'"]) == 0
+                child.expect_exact("[y/N]")
+                child.send("n\r" if keep else "y\r")
+            BaseInteractiveTest.close_interactive(child)
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        scheme = driver.scheme_client
+        assert [entry.name for entry in scheme.list_directory(f"{ydb_database}/dir").children] == ["keep"]
+
+    def test_chown_descendants(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
+        node = ydb_cluster.nodes[1]
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir"])
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "dir/nested"])
+        with ydb_client_session(ydb_database).checkout() as session:
+            session.execute_scheme("CREATE USER newowner;")
+            session.execute_scheme("CREATE TABLE `dir/nested/orders` (key Uint64, PRIMARY KEY (key));")
+
+        driver = ydb_client(ydb_database)
+        driver.wait(timeout=10, fail_fast=True)
+        execute_ydb_cli_command(node, ydb_database, ["scheme", "permissions", "chown", "dir", "newowner"])
+        assert driver.scheme_client.describe_path(f"{ydb_database}/dir").owner == "newowner"
+        assert driver.scheme_client.describe_path(f"{ydb_database}/dir/nested").owner != "newowner"
+        output = execute_ydb_cli_command(
+            node, ydb_database, ["-v", "scheme", "permissions", "chown", "--recursive", "dir", "newowner"],
+        )
+        paths = [f"{ydb_database}/{path}" for path in ["dir", "dir/nested", "dir/nested/orders"]]
+        assert output.splitlines() == paths
+        assert all(driver.scheme_client.describe_path(path).owner == "newowner" for path in paths)

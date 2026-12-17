@@ -43,6 +43,7 @@
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <util/stream/null.h>
+#include <util/string/cast.h>
 #include <util/string/printf.h>
 #include <util/string/subst.h>
 #include <util/system/sanitizers.h>
@@ -2598,6 +2599,66 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TestMigration({}, {});
     }
 
+    Y_UNIT_TEST(TestRepeatedTabletMigrationWithDefaultStoragePool) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 tabletId = MakeTabletID(false, 100500);
+        const ui32 groupId = 42;
+        NHive::TTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& actor, TTabletStorageInfo* info) -> IActor* {
+                hive = new NHive::TTestHive(info, actor);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+
+        auto importTablet = [&](ui32 channelCount, ui64 channelSize) {
+            auto seize = MakeHolder<TEvHive::TEvSeizeTabletsReply>();
+            auto* tablet = seize->Record.AddTablets();
+            tablet->SetTabletID(tabletId);
+            tablet->SetTabletType(TTabletTypes::Dummy);
+            tablet->SetState(static_cast<ui32>(NHive::ETabletState::ReadyToWork));
+            tablet->SetGeneration(1);
+            tablet->SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+            tablet->MutableTabletOwner()->SetOwner(MakeTabletID(false, 1));
+            tablet->MutableObjectDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
+            tablet->MutableObjectDomain()->SetPathId(1);
+            for (ui32 i = 0; i < channelCount; ++i) {
+                // An omitted storage pool denotes the default pool.
+                auto* channel = tablet->AddTabletChannels();
+                channel->MutableBinding()->SetSize(channelSize);
+                channel->AddHistory()->SetGroup(groupId);
+            }
+
+            runtime.SendToPipe(hiveTablet, sender, seize.Release(), 0, GetPipeConfigWithRetries());
+            const auto release = runtime.GrabEdgeEventRethrow<TEvHive::TEvReleaseTablets>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(release->Get()->Record.TabletIDsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(release->Get()->Record.GetTabletIDs(0), tabletId);
+
+            const auto* imported = hive->FindTablet(tabletId);
+            UNIT_ASSERT(imported);
+            UNIT_ASSERT_VALUES_EQUAL(imported->GetChannelCount(), channelCount);
+            const auto* pool = hive->FindStoragePool(NHive::TLeaderTabletInfo::DEFAULT_STORAGE_POOL_NAME);
+            UNIT_ASSERT(pool);
+            UNIT_ASSERT(!hive->FindStoragePool(""));
+            const auto& group = pool->Groups.at(groupId);
+            UNIT_ASSERT_VALUES_EQUAL(group.Units.size(), channelCount);
+            UNIT_ASSERT_VALUES_EQUAL(group.AcquiredResources.Size, channelCount * channelSize);
+            for (ui32 i = 0; i < channelCount; ++i) {
+                const auto channel = imported->GetChannel(i);
+                const auto unit = group.Units.find(channel);
+                UNIT_ASSERT(unit != group.Units.end());
+                UNIT_ASSERT(unit->ChannelInfo == channel.ChannelInfo);
+            }
+        };
+
+        importTablet(3, 1000);
+        // Keep the original groups but grow BoundChannels and change the reservations on retry.
+        importTablet(16, 2000);
+    }
+
     Y_UNIT_TEST(TestServerlessMigration) {
         // Just use a different object domain to model a serverless db
         TSubDomainKey objectDomain(999999, 23);
@@ -3343,6 +3404,70 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST(TestCreateTabletChannelExpansionLeavesDanglingGroupUnits) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        CreateLocal(runtime, 0);
+
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        const TActorId hiveActor = CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        runtime.EnableScheduleForActor(hiveActor);
+        const TActorId sender = runtime.AllocateEdgeActor();
+
+        TChannelsBindings channels = BINDED_CHANNELS;
+        for (auto& channel : channels) {
+            channel.SetIOPS(7);
+            channel.SetThroughput(8192);
+            channel.SetSize(3 << 20);
+        }
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 0, TTabletTypes::Dummy, channels);
+        create->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+        SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(create), 0, true);
+
+        const ui32 originalChannels = channels.size();
+        while (channels.size() < originalChannels * 8) {
+            auto extra = GetChannelBind(STORAGE_POOL + "1");
+            extra.SetIOPS(7);
+            extra.SetThroughput(8192);
+            extra.SetSize(3 << 20);
+            channels.push_back(std::move(extra));
+        }
+        auto update = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 0, TTabletTypes::Dummy, channels);
+        update->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+        SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(update), 0, true);
+
+        NActorsProto::TRemoteHttpInfo request;
+        request.SetMethod(HTTP_METHOD_GET);
+        request.SetPath("/app");
+        auto* tabletId = request.AddQueryParams();
+        tabletId->SetKey("TabletID");
+        tabletId->SetValue(ToString(hiveTablet));
+        auto* page = request.AddQueryParams();
+        page->SetKey("page");
+        page->SetValue("Storage");
+        auto* kinds = request.AddQueryParams();
+        kinds->SetKey("kinds");
+        kinds->SetValue("true");
+        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(handle);
+        UNIT_ASSERT(response);
+        const TString kind = "{IOPS:7.00,Throughput:8.00KB/s,Size:3.0MB}";
+        ui32 totalUnits = 0;
+        for (size_t pos = 0; (pos = response->Html.find(kind, pos)) != TString::npos; ) {
+            const size_t cell = response->Html.find("<td", pos + kind.size());
+            UNIT_ASSERT(cell != TString::npos);
+            const size_t value = response->Html.find('>', cell);
+            const size_t valueEnd = response->Html.find('<', value + 1);
+            UNIT_ASSERT(value != TString::npos && valueEnd != TString::npos);
+            totalUnits += FromString<ui32>(response->Html.substr(value + 1, valueEnd - value - 1));
+            pos = valueEnd;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(totalUnits, channels.size());
     }
 
     Y_UNIT_TEST(TestDeleteTablet) {

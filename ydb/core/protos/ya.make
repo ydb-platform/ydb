@@ -103,6 +103,7 @@ SRCS(
     kafka.proto
     kesus.proto
     key.proto
+    kqp_column_expressions.proto
     kqp_compile_settings.proto
     kqp_tablemetadata.proto
     kqp.proto

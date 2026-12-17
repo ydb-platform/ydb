@@ -849,6 +849,30 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST(ShuffleEliminationJoinOutputPartitioning) {
+        NTests::TIdTestContext f;
+        const auto leftKey = f.Id("leftKey"), rightKey = f.Id("rightKey");
+        struct TCase {
+            TString Kind;
+            TOrderedIUs<> Expected;
+        };
+        for (const auto& testCase : TVector<TCase>{
+                {"Left", {leftKey}},
+                {"Right", {rightKey}},
+                {"Full", {}},
+                {"Exclusion", {}}}) {
+            auto left = f.Read({leftKey});
+            auto right = f.Read({rightKey});
+            left->Props.Metadata.emplace().ColumnsCount = 1;
+            right->Props.Metadata.emplace().ColumnsCount = 1;
+            auto join = MakeIntrusive<TOpJoin>(std::move(left), std::move(right), f.Pos,
+                testCase.Kind, TPairedIUs{{leftKey, rightKey}});
+            join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+            join->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT_C(join->Props.Metadata->ShuffledByColumns == testCase.Expected, testCase.Kind);
+        }
+    }
+
     Y_UNIT_TEST(DistinctShuffleEliminationPreservesRenamedKeys) {
         NTests::TIdTestContext f;
         const auto id = f.Id(), k = f.Id(), intermediateId = f.Id(), intermediateK = f.Id();
@@ -1699,8 +1723,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 UNIT_ASSERT_VALUES_EQUAL_C(execute(unsorted, noParams).RowsCount(), 2, unsorted);
             }
 
-            // A limit that is not a literal: column shards get it computed, and the sort stays a top-N. A row table
-            // read takes no limit then, but its rows still come in the key order.
+            // Both sources accept a computed bound. Row reads preserve key order through the merge.
             const auto assertKeyOrder = [&](const TString& ast, const TString& query) {
                 if (isColumnTable) {
                     assertTopSort(ast, query);
@@ -1711,13 +1734,13 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             const TString expression = pragma + sortedQuery("a", "1 + 2", "1 + 1");
             const auto expressionAst = explain(expression);
             assertKeyOrder(expressionAst, expression);
-            assertReadLimit(expressionAst, expression, isColumnTable ? 1 : 0);
+            assertReadLimit(expressionAst, expression, 1);
             CompareYson("[[2];[3];[4]]", FormatResultSetYson(execute(expression, noParams)));
 
             const TString sortedParams = declare + sortedQuery("a", "$limit", "$offset");
             const auto sortedParamsAst = explain(sortedParams);
             assertKeyOrder(sortedParamsAst, sortedParams);
-            assertReadLimit(sortedParamsAst, sortedParams, isColumnTable ? 1 : 0);
+            assertReadLimit(sortedParamsAst, sortedParams, 1);
             CompareYson("[[2];[3];[4]]", FormatResultSetYson(execute(sortedParams, makeParams(3, 2))));
             CompareYson("[[8];[9]]", FormatResultSetYson(execute(sortedParams, makeParams(maxLimit, 8))));
             CompareYson("[]", FormatResultSetYson(execute(sortedParams, makeParams(0, 2))));
@@ -1728,13 +1751,15 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             CompareYson("[[1];[0]]", FormatResultSetYson(execute(otherOrderParams, makeParams(maxLimit, 8))));
 
             const TString unsortedParams = TStringBuilder() << declare << "select a from `" << table << "` limit $limit offset $offset;";
-            assertReadLimit(explain(unsortedParams), unsortedParams, isColumnTable ? 1 : 0);
+            assertReadLimit(explain(unsortedParams), unsortedParams, 1);
             UNIT_ASSERT_VALUES_EQUAL_C(execute(unsortedParams, makeParams(3, 2)).RowsCount(), 3, unsortedParams);
             UNIT_ASSERT_VALUES_EQUAL_C(execute(unsortedParams, makeParams(maxLimit, 8)).RowsCount(), 2, unsortedParams);
 
             // A limit parameter without an offset.
             const TString limitParam = TStringBuilder() << pragma << "declare $limit as Uint64; select a from `" << table << "` order by a limit $limit;";
-            assertReadLimit(explain(limitParam), limitParam, isColumnTable ? 1 : 0);
+            const auto limitParamAst = explain(limitParam);
+            assertReadLimit(limitParamAst, limitParam, 1);
+            UNIT_ASSERT_C(!limitParamAst.Contains("DqCnValue"), limitParamAst);
             NYdb::TParamsBuilder limitOnly;
             limitOnly.AddParam("$limit").Uint64(2).Build();
             CompareYson("[[0];[1]]", FormatResultSetYson(execute(limitParam, limitOnly.Build())));
@@ -2284,6 +2309,49 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         for (const auto& transaction : transactions) {
             UNIT_ASSERT(!transaction->EnableShuffleElimination());
         }
+    }
+
+    Y_UNIT_TEST(ShuffleEliminationFullJoinGroupsUnmatchedRows) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr(settings);
+
+        auto tableClient = kikimr.GetTableClient();
+        auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, {"lhs", "rhs"});
+
+        // Spread the right keys across tasks. Every unmatched row has the same NULL left key.
+        NYdb::TValueBuilder rows;
+        rows.BeginList();
+        for (i32 id = 0; id < 32; ++id) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("id").Int32(id)
+                .AddMember("k").OptionalInt32(id)
+                .AddMember("payload").OptionalInt32(0)
+                .EndStruct();
+        }
+        const auto inserted = tableClient.BulkUpsert("/Root/rhs", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        const TString query = R"(
+            PRAGMA YqlSelect = 'force';
+            PRAGMA ydb.CostBasedOptimizationLevel = '4';
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.OptimizerHints = 'JoinType(l r Shuffle) JoinOrder(l r)';
+
+            SELECT l.k, COUNT(r.k)
+            FROM lhs AS l FULL OUTER JOIN rhs AS r ON l.k = r.k
+            GROUP BY l.k;
+        )";
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson("[[#;32u]]", FormatResultSetYson(result.GetResultSet(0)));
     }
 
     // A flat 3-way join on TPCH tables with overridden statistics and fixed

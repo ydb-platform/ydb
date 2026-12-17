@@ -1008,10 +1008,14 @@ namespace NKikimr::NDDisk {
             ClearPersistentBufferRecords(inflight, partCookie);
         }
         if (inflight.OperationCookies.empty()) {
-            Counters.Interface.ErasePersistentBuffer.Reply(!inflight.ErrorMessage, inflightRecord.Size,
-                HPMilliSecondsFloat(HPNow() - inflight.StartTs));
+            using EOperation = TPersistentBufferDiskOperationInFlight::EBarrierOperation;
+            const auto operation = inflight.BarrierOperation;
+            if (operation == EOperation::None || operation == EOperation::Erase) {
+                Counters.Interface.ErasePersistentBuffer.Reply(!inflight.ErrorMessage, inflightRecord.Size,
+                    HPMilliSecondsFloat(HPNow() - inflight.StartTs));
+            }
 
-            if (inflight.BarrierOperation != TPersistentBufferDiskOperationInFlight::EBarrierOperation::None) {
+            if (operation != EOperation::None) {
                 CompletePersistentBufferBarrierWrite(inflight);
             } else if (!inflight.ErrorMessage) {
                 PersistentBufferSpaceAllocator.Free(inflightRecord.Sectors);
@@ -1019,8 +1023,6 @@ namespace NKikimr::NDDisk {
                 PersistentBufferSpaceAllocator.Free(inflight.OccupiedSectors);
             }
 
-            using EOperation = TPersistentBufferDiskOperationInFlight::EBarrierOperation;
-            const auto operation = inflight.BarrierOperation;
             const TPersistentBufferTabletKey key{inflightRecord.TabletId, inflightRecord.DirectBlockGroupIndex};
             const bool success = inflight.Status == NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
             std::unique_ptr<IEventBase> replyEv;
@@ -2100,7 +2102,9 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::BarrierErasePersistentBuffer(IEventHandle& queryEv, const TQueryCredentials& creds, const std::vector<TEraseLsnId>& erases, ui64 lsn,
             TPersistentBufferDiskOperationInFlight::EBarrierOperation operation) {
-        Counters.Interface.ErasePersistentBuffer.Request(0);
+        if (operation == TPersistentBufferDiskOperationInFlight::EBarrierOperation::Erase) {
+            Counters.Interface.ErasePersistentBuffer.Request(0);
+        }
         YDB_LOG_TRACE_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::BarrierErasePersistentBuffer",
             {"marker", "BSPB"},
             {"PBufferId", SelfId()},

@@ -9,9 +9,6 @@ There is a couple of options that every call has to be provided with (or it can 
 - endpoint - Endpoint to connect to;
 - database - Database to work with.
 
-<<<<<<< HEAD
-You can use --help option on root or any subcommand for more info.
-=======
 You can use --help option on root or any subcommand for more info.
 
 ## Development
@@ -30,4 +27,3 @@ Run testsuit with `./ya make -tA <dir>` (Linux only):
 
 Run a specific test with `./ya make -tA <dir> -F <test_name>`
 - Use actual test name for <test_name> like YdbWorkloadTopic::ReadWrite_Statistics, or use * as a mask like YdbWorkloadTopic::*
->>>>>>> d431f5abd84 (Speed up and fix ydb CLI tests (#47094))

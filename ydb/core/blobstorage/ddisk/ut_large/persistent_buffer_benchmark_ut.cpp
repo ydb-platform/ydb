@@ -2,6 +2,8 @@
 
 #include <util/datetime/base.h>
 
+#include <bitset>
+
 namespace NKikimr {
     namespace {
 
@@ -49,10 +51,14 @@ namespace NKikimr {
                     request->AddPayloadThenChecksum(MakeAlignedRope(payload));
                     ctx.Send(request.release(), i + 1);
                 }
+                std::bitset<window> replies;
                 bool overfill = false;
                 for (ui64 i = base; i < end; ++i) {
                     auto result = ctx.Grab<NDDisk::TEvWritePersistentBufferResult>();
                     UNIT_ASSERT(result->Cookie > base && result->Cookie <= end);
+                    const auto offset = result->Cookie - base - 1;
+                    UNIT_ASSERT_C(!replies.test(offset), "Duplicate write reply cookie " << result->Cookie);
+                    replies.set(offset);
                     if (result->Get()->Record.GetStatus() == TReplyStatus::OVERFILL) {
                         overfill = true;
                     } else {

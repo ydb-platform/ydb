@@ -55,6 +55,25 @@ constexpr auto ManualCmsCheckBudget = TDuration::Seconds(2);
 constexpr auto DatabaseDirectoryPollInterval = TDuration::Seconds(20);
 constexpr auto MaxStorageRetryDelay = TDuration::Minutes(5);
 
+TInstant ReviewDeadlineUtc(TMonotonic deadline) {
+    // Retry if the scheduler advances while we sample the wall clock.
+    constexpr int MaxClockSamples = 3;
+    TInstant wallNow;
+    TMonotonic before;
+    TMonotonic after;
+    for (int attempt = 0; attempt < MaxClockSamples; ++attempt) {
+        before = NActors::TActivationContext::Monotonic();
+        wallNow = NActors::TActivationContext::Now();
+        after = NActors::TActivationContext::Monotonic();
+        if (before == after) {
+            break;
+        }
+    }
+    // Bound the retries and use the last interval's midpoint if all samples straddle a tick.
+    const auto monotonicNow = before + (after - before) / 2;
+    return wallNow + (deadline - monotonicNow);
+}
+
 using TSlot = std::pair<TString, EYdbMethod>;
 
 struct TEndpointData {
@@ -1542,9 +1561,7 @@ private:
                 result.Body["evidence"][name]["reasons"].AppendValue(reason);
             }
         }
-        const auto wallNow = NActors::TActivationContext::Now();
-        const auto remaining = expiresAt - NActors::TActivationContext::Monotonic();
-        result.Body["expires_at"] = (wallNow + remaining).ToString();
+        result.Body["expires_at"] = ReviewDeadlineUtc(expiresAt).ToString();
         return result;
     }
 

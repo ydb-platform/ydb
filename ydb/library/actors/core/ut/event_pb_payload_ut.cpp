@@ -1,4 +1,5 @@
 #include "event_pb.h"
+#include "event_payload_budget.h"
 #include "events.h"
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -80,6 +81,31 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
             for (size_t size2 = 0; size2 < 10000; size2 += step2) {
                 TestSerializeDeserialize<TEvent, TEvent>(size1, size2);
             }
+        }
+    }
+
+    Y_UNIT_TEST(PayloadLengthBudgetBoundaries) {
+        using NActors::NPrivate::PayloadBytesFit;
+        UNIT_ASSERT(PayloadBytesFit(5, 2, 3));
+        UNIT_ASSERT(!PayloadBytesFit(5, 2, 4));
+        UNIT_ASSERT(PayloadBytesFit(0, 0, 0));
+        // Reading another length field can leave less space than already committed.
+        UNIT_ASSERT(!PayloadBytesFit(4, 5, 0));
+        UNIT_ASSERT(!PayloadBytesFit(Max<size_t>(), Max<size_t>() - 1, 2));
+    }
+
+    Y_UNIT_TEST(PayloadRopesExactlyFillBody) {
+        TEvMessageWithPayload event;
+        event.AddPayload(TRope());
+        event.AddPayload(MakeStringRope("ab"));
+        event.AddPayload(MakeStringRope("cde"));
+        THolder<TAllocChunkSerializer> serializer = MakeHolder<TAllocChunkSerializer>();
+        UNIT_ASSERT(event.SerializeToArcadiaStream(serializer.Get()));
+        TIntrusivePtr<TEventSerializedData> data = serializer->Release(event.CreateSerializationInfo(false));
+        THolder<TEvMessageWithPayload> parsed(TEvMessageWithPayload::Load(data.Get()));
+        UNIT_ASSERT_VALUES_EQUAL(parsed->GetPayloadCount(), 3u);
+        for (ui32 i = 0; i < 3; ++i) {
+            UNIT_ASSERT_EQUAL(parsed->GetPayload(i), event.GetPayload(i));
         }
     }
 

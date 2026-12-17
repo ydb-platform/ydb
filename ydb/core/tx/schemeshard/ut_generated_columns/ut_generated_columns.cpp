@@ -1238,10 +1238,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return workerId && event->GetRecipientRewrite() == workerId;
         });
         size_t released = 0;
-        auto observeRelease = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+        auto observeRelease = runtime.AddObserver<TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
             if (workerId && event->Sender == workerId) {
                 UNIT_ASSERT_VALUES_EQUAL(event->Get()->TaskId, reservationTaskId);
-                UNIT_ASSERT(event->Get()->Cancel);
+                UNIT_ASSERT_VALUES_EQUAL(event->Get()->Cancel, Cancel);
                 ++released;
             }
         });
@@ -1435,10 +1435,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             }
         });
         size_t released = 0;
-        auto observeRelease = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+        auto observeRelease = runtime.AddObserver<TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
             if (event->Sender == workerId) {
                 UNIT_ASSERT_VALUES_EQUAL(event->Get()->TaskId, reservationTaskId);
-                UNIT_ASSERT(event->Get()->Cancel);
+                UNIT_ASSERT_VALUES_EQUAL(event->Get()->Cancel, Cancel);
                 ++released;
             }
         });
@@ -1677,7 +1677,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 lease = *event->Get()->Task.OwnerLease;
             }
         });
-        auto finish = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+        auto finish = runtime.AddObserver<TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
             if (event->Sender == workerId) {
                 UNIT_ASSERT_VALUES_EQUAL(event->Get()->TaskId, taskId);
                 UNIT_ASSERT(event->Get()->Cancel);
@@ -1767,7 +1767,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 lease = *event->Get()->Task.OwnerLease;
             }
         });
-        auto finish = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+        auto finish = runtime.AddObserver<TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
             if (event->Sender == workerId) {
                 UNIT_ASSERT_VALUES_EQUAL(event->Get()->TaskId, taskId);
                 UNIT_ASSERT(event->Get()->Cancel);
@@ -1890,11 +1890,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                     leases.push_back({event->Sender, task.TaskId, task.TabletId, *task.OwnerLease, 0});
                 }
             });
-            auto finish = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+            bool expectCancellation = true;
+            auto finish = runtime.AddObserver<TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
                 for (auto& lease : leases) {
                     if (event->Sender == lease.Worker) {
                         UNIT_ASSERT_VALUES_EQUAL(event->Get()->TaskId, lease.Task);
-                        UNIT_ASSERT(event->Get()->Cancel);
+                        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Cancel, expectCancellation);
                         ++lease.Finishes;
                     }
                 }
@@ -1963,6 +1964,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 CheckGeneratedBrokerUsage(runtime, shards, 0, 0);
                 results.Stop();
                 uploads.Stop();
+                expectCancellation = false;
                 const auto following = ++txId;
                 SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(),
                     MakeStoredGeneratedIncrementRequest(runtime, following));
@@ -2012,10 +2014,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 lease = *event->Get()->Task.OwnerLease;
             }
         });
-        auto finish = runtime.AddObserver<NResourceBroker::TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+        auto finish = runtime.AddObserver<NResourceBroker::TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
             if (event->Sender == workerId) {
                 UNIT_ASSERT_VALUES_EQUAL(event->Get()->TaskId, taskId);
-                UNIT_ASSERT(event->Get()->Cancel);
+                UNIT_ASSERT_VALUES_EQUAL(event->Get()->Cancel, Cancel);
                 ++finishes;
             }
         });
@@ -2108,10 +2110,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                     lease = *event->Get()->Task.OwnerLease;
                 }
             });
-            auto finish = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+            bool expectCancellation = !issue.empty();
+            auto finish = runtime.AddObserver<TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
                 if (event->Sender == workerId) {
                     UNIT_ASSERT_VALUES_EQUAL(event->Get()->TaskId, taskId);
-                    UNIT_ASSERT(event->Get()->Cancel);
+                    UNIT_ASSERT_VALUES_EQUAL(event->Get()->Cancel, expectCancellation);
                     ++finishes;
                 }
             });
@@ -2154,6 +2157,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             CheckGeneratedBrokerUsage(runtime, {table.GetPathDescription().GetTablePartitions(0).GetDatashardId()}, 0, 0);
             UNIT_ASSERT_VALUES_EQUAL(finishes, grants ? 1u : 0u);
             config = defaults;
+            expectCancellation = false;
             const auto nextId = ++txId;
             SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(),
                 MakeStoredGeneratedBuildRequest(nextId, "a", "a", program, Ydb::Type::STRING));
@@ -4635,10 +4639,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 ++submissions;
             }
         });
-        auto finished = runtime.AddObserver<NResourceBroker::TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+        auto finished = runtime.AddObserver<NResourceBroker::TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
             if (event->Sender == workerId) {
                 UNIT_ASSERT_VALUES_EQUAL(event->Get()->TaskId, taskId);
-                UNIT_ASSERT(event->Get()->Cancel);
+                UNIT_ASSERT(!event->Get()->Cancel);
                 ++finishes;
             }
         });

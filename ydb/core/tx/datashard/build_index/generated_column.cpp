@@ -114,9 +114,10 @@ public:
         auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(ReservationTaskId,
             "generated_column_backfill", NResourceBroker::TResourceValues{{1, memory}}, "build_index", 10, nullptr);
         submit->SetOwner(TabletId, 0);
-        Reservation = submit->MakeReservation(*TActivationContext::ActorSystem(), SelfId());
+        const auto broker = MakeResourceBrokerID();
+        Reservation = submit->MakeReservation(*TActivationContext::ActorSystem(), SelfId(), broker);
         Become(&TThis::StateWaitingForResources);
-        Send(MakeResourceBrokerID(), submit.Release());
+        Send(broker, submit.Release());
     }
 
 private:

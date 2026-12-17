@@ -288,6 +288,7 @@ public:
         }
 
         if (progress->Record.GetStatus() == NKikimrIndexBuilder::DONE) {
+            UploadReservation.MarkSuccessful();
             YDB_LOG_NOTICE("Scan completed successfully",
                 {"debug", Debug()},
                 {"progressRecord", progress->Record.ShortDebugString()});

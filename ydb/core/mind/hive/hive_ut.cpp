@@ -11869,7 +11869,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         } else {
             TString serialized;
             if constexpr (std::is_same_v<TResult, TEvHive::TEvStopTabletResult>
-                || std::is_same_v<TResult, TEvHive::TEvResumeTabletResult>) {
+                || std::is_same_v<TResult, TEvHive::TEvResumeTabletResult>)
+            {
                 serialized = TStringBuilder() << result.front()->Get()->Record.AsJSON();
             } else {
                 NProtobufJson::TProto2JsonConfig config;

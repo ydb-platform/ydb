@@ -7248,7 +7248,8 @@ TMaybe<TMonDestroyTarget> ValidateMonDestroyRequest(HTTP_METHOD method, bool ena
         }
     } else if (params.Get("owner").empty() || params.Get("owner_idx").empty()
             || !ParseMonUnsigned(params, "owner", target.Owner)
-            || !ParseMonUnsigned(params, "owner_idx", target.OwnerIdx)) {
+            || !ParseMonUnsigned(params, "owner_idx", target.OwnerIdx))
+    {
         error = "invalid owner or owner_idx parameter";
         return Nothing();
     }
@@ -7401,7 +7402,8 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
             ui64 memory = 0;
             ui64 network = 0;
             if (!ParseMonUnsigned(cgi, "cpu", cpu) || !ParseMonUnsigned(cgi, "kv", kv)
-                || !ParseMonUnsigned(cgi, "memory", memory) || !ParseMonUnsigned(cgi, "network", network)) {
+                || !ParseMonUnsigned(cgi, "memory", memory) || !ParseMonUnsigned(cgi, "network", network))
+            {
                 ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST,
                     R"({"error":"cpu, kv, memory and network must be unsigned 64-bit integers"})"));
                 return;

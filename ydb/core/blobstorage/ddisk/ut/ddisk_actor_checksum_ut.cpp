@@ -2641,13 +2641,17 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 122, 1);
 
         const ui64 lsn = 1;
-        const TString payload = MakeData('R', 4 * BlockSize);
+        // Distinct blocks make an incorrect data or checksum offset observable.
+        const TString payload = MakeData('A', BlockSize) + MakeData('B', BlockSize) +
+            MakeData('C', BlockSize) + MakeData('D', BlockSize);
         const NDDisk::TBlockSelector selector{5, 0, 4 * BlockSize};
 
         auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(creds, selector, lsn, NDDisk::TWriteInstruction(0));
         write->AddPayloadThenChecksum(TRope(payload));
         const std::vector<ui64> allChecksums(write->Record.GetChecksums().begin(), write->Record.GetChecksums().end());
         UNIT_ASSERT_VALUES_EQUAL(allChecksums.size(), 4u);
+        const std::set<ui64> distinctChecksums(allChecksums.begin(), allChecksums.end());
+        UNIT_ASSERT_VALUES_EQUAL(distinctChecksums.size(), allChecksums.size());
 
         SendToDDisk(ctx, disk.PBServiceId, write.release());
         auto pbWriteRaw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);

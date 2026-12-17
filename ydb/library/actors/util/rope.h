@@ -254,7 +254,7 @@ private:
         template<bool Mut = !IsConst, std::enable_if_t<Mut, bool> = true>
         char *UnsafeContiguousDataMut() {
             CheckValid();
-            const size_t offset = ChunkOffset();
+            size_t offset = ChunkOffset();
             char* data = GetChunk().UnsafeGetDataMut() + offset;
             Ptr = data;
             return data;

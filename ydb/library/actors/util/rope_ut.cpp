@@ -129,7 +129,7 @@ Y_UNIT_TEST_SUITE(TRope) {
 
     Y_UNIT_TEST(UnsafeContiguousDataMutUsesChunkOffset) {
         TRope rope = CreateRope("abcdef", 3);
-        auto it = rope.Begin() + 4; // second byte of the second chunk
+        TRope::TIterator it = rope.Begin() + 4; // second byte of the second chunk
         UNIT_ASSERT_VALUES_EQUAL(it.ChunkOffset(), 1u);
         *it.UnsafeContiguousDataMut() = 'X';
         UNIT_ASSERT_VALUES_EQUAL(RopeToString(rope), "abcdXf");

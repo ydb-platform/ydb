@@ -121,7 +121,8 @@ namespace NKikimr::NGRpcProxy::V1 {
 
                 auto close = runtime.GrabEdgeEvent<TEvPQProxy::TEvCloseSession>(parent, TDuration::Seconds(5));
                 UNIT_ASSERT(close);
-                UNIT_ASSERT_VALUES_EQUAL(close->Get()->ErrorCode, Ydb::PersQueue::ErrorCode::ERROR);
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(close->Get()->ErrorCode),
+                    static_cast<int>(Ydb::PersQueue::ErrorCode::ERROR));
                 UNIT_ASSERT_STRING_CONTAINS(close->Get()->Reason, "could not retrieve child topic description");
 
                 TAutoPtr<IEventHandle> second;

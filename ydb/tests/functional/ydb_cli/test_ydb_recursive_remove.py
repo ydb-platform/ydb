@@ -4,7 +4,6 @@ import os
 import pexpect
 
 from hamcrest import assert_that, contains_inanyorder, only_contains
-import pexpect
 import pytest
 
 import yatest
@@ -335,6 +334,9 @@ class TestRecursiveRemove:
         # Approve only the table, leaving its parent in place for the next export.
         scheme("rmdir", "-ri", "archive", answers="yes\nno\n")
         assert json.loads(scheme("ls", "archive", "--format", "json")) == []
+
+        scheme("rmdir", "-I", "archive", answers="no\n")
+        assert "archive" in scheme("ls", ".").split()
         scheme("rmdir", "-I", "archive", answers="yes\n")
         assert "archive" not in scheme("ls", ".").split()
 

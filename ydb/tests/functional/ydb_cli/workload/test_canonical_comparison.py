@@ -98,8 +98,9 @@ class TestQueryCanonicalComparison(FunctionalTestBase):
         # A changed total and a missing column are comparison failures, not execution errors.
         (run / 'total.sql').write_text('SELECT SUM(CAST(amount AS Decimal(12, 2))) AS total FROM sales;')
         (run / 'total.sql.result').write_text('total\n180+-0.01\n')
-        (run / 'orders.sql').write_text('SELECT 1 AS id;')
-        (run / 'orders.sql.result').write_text('id,customer\n1,alice\n')
+        # The first result matches. The missing column must be detected in the second.
+        (run / 'orders.sql').write_text('SELECT 1 AS id; SELECT 2 AS id;')
+        (run / 'orders.sql.result').write_text('id\n1\n...\n\nid,customer\n2,alice\n')
 
         result, rows = self.run_suite(tmp_path)
         assert result.exit_code == 1, result.std_err
@@ -109,4 +110,4 @@ class TestQueryCanonicalComparison(FunctionalTestBase):
             assert int(row['FailsCount'] or 0) == 0, result.std_err
             assert int(row['DiffsCount'] or 0) == diffs, result.std_err
         assert b'180.05' in result.std_err and b'180+-0.01' in result.std_err
-        assert b'column customer not found in result' in result.std_err
+        assert b'Result 1: incorrect scheme, column customer not found in result' in result.std_err

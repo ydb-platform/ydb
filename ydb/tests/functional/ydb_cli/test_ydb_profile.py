@@ -33,12 +33,22 @@ class ProfileTestBase:
     FTXUI_INPUT_DELAY = 0.3
 
     @pytest.fixture(autouse=True)
-    def setup_profile_file(self, tmp_path):
-        """Create isolated profile file for each test"""
+    def setup_profile_file(self, tmp_path, monkeypatch):
+        """Isolate profile selection and credentials for both CLI and PTY sessions."""
+        # Environment credentials take precedence over the active profile and
+        # config info can print them unmasked when stdout is redirected.
+        for name in (
+            "YDB_ENDPOINT", "YDB_DATABASE", "YDB_USER", "YDB_PASSWORD", "YDB_TOKEN",
+            "IAM_TOKEN", "YC_TOKEN", "USE_METADATA_CREDENTIALS", "SA_KEY_FILE", "YDB_OAUTH2_KEY_FILE",
+            "YDB_OIDC_CONFIG", "YDB_OIDC_ISSUER", "YDB_OIDC_FLOW", "YDB_OIDC_CLIENT_ID",
+            "YDB_OIDC_CLIENT_SECRET", "YDB_OIDC_ACCESS_TOKEN", "YDB_OIDC_SCOPE", "YDB_OIDC_CACHE_PATH",
+            "YDB_CA_FILE", "YDB_CLIENT_CERT_FILE", "YDB_CLIENT_CERT_KEY_FILE",
+            "YDB_CLIENT_CERT_KEY_PASSWORD", "YDB_CLIENT_CERT_KEY_PASSWORD_FILE",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
         self.tmp_path = tmp_path
         self.profile_file = str(tmp_path / f"profile_{uuid.uuid4().hex}.yaml")
-        yield
-        # Cleanup handled by tmp_path fixture
 
     def execute_ydb_cli(self, args, stdin=None, check_exit_code=True):
         """Execute YDB CLI command non-interactively"""

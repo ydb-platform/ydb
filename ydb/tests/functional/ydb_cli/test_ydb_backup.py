@@ -2502,7 +2502,7 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
             assert "Type mismatch" in result.stderr and f"{destination}/orders" in result.stderr, result.stderr
             assert self.scheme_listdir(destination) == ["orders"]
             assert self.scheme_listdir(f"{destination}/orders") == ["receipts"]
-            self.execute_ydb_cli_command(["scheme", "rmdir", "--force", "--recursive", f"{destination}/orders"])
+            self.execute_ydb_cli_command(["scheme", "rmdir", "--force", "--recursive", destination])
 
             self.execute_ydb_cli_command(restore + ["--replace"])
             assert are_tables_the_same(session, self.driver.scheme_client, f"{source}/orders", f"{destination}/orders")
@@ -2736,15 +2736,20 @@ class TestReplaceSysACLOptionEnabled(BaseTestReplaceSysACLOption):
             .clear_permissions()\
             .change_owner('user1')
 
-        self.driver.scheme_client.modify_permissions('/Root/.sys', new_permissions_settings)
-        self.driver.scheme_client.modify_permissions('/Root/.sys/partition_stats', new_permissions_settings)
+        sys_paths = ('/Root/.sys', '/Root/.sys/partition_stats')
+        for path in sys_paths:
+            self.driver.scheme_client.modify_permissions(path, new_permissions_settings)
 
-        # The preview must not revert the system view's new owner.
+        # The preview must preserve both the owner and local permissions.
         self.ydb_cli([
             "tools", "restore", "--path", "/Root", "--input", backup_files_dir,
             "--replace", "--replace-sys-acl", "true", "--dry-run",
         ])
-        assert self.driver.scheme_client.describe_path('/Root/.sys/partition_stats').owner == 'user1'
+        for path in sys_paths:
+            desc = self.driver.scheme_client.describe_path(path)
+            assert desc.owner == 'user1', path
+            assert not desc.permissions, path
+
         self.driver.scheme_client.remove_directory('/Root/folder')
 
         # Restore the domain

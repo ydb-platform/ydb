@@ -15,6 +15,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/deque.h>
@@ -348,7 +349,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 const auto stream = known ? ExpectedStreams.Value(src, TString()) : TString();
                 if (table.Finished && (!known || stream)) {
                     SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
-                        .ObjectIdx = Result->Objects.size() - 1, .ExpectedStream = stream});
+                        .ObjectIdx = Result->Objects.size() - 1, .ListedStep = child.CreatedAt.PlanStep,
+                        .ExpectedStream = stream});
                 } else if (stream && !Result->UndescribedFollowed) {
                     Result->UndescribedFollowed = src;
                 }
@@ -466,9 +468,31 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return;
         }
         if (!result.IsSuccess()) {
+            if (req.Disputed && !Result->DisputedCreation) {
+                Result->DisputedCreation = req.SrcPath;
+            }
             if (!Result->UndescribedFollowed) {
                 Result->UndescribedFollowed = req.SrcPath;
             }
+            return MaybeDone();
+        }
+        // TxIds repeat across databases: the changefeed counts only on the listed creation.
+        const auto& created = NYdb::TProtoAccessor::GetProto(result.GetTableDescription()).self().created_at();
+        if (created.tx_id()
+            && (ToString(created.tx_id()) != Result->Objects[req.ObjectIdx].Identity || created.plan_step() != req.ListedStep))
+        {
+            YDB_LOG_INFO("Table identity differs between listing and describe",
+                {"path", req.SrcPath},
+                {"listed", TStringBuilder() << req.ListedStep << ':' << Result->Objects[req.ObjectIdx].Identity},
+                {"described", TStringBuilder() << created.plan_step() << ':' << created.tx_id()});
+            req.Disputed = true;
+            if (req.Backoff.HasMore()) {
+                const ui64 id = NextId++;
+                Schedule(req.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+                Waiting.emplace(id, std::move(req));
+                return;
+            }
+            KeepUndescribed(req);
         } else if (!AnyOf(result.GetTableDescription().GetChangefeedDescriptions(), [&](const auto& changefeed) {
             return changefeed.GetName() == req.ExpectedStream;
         })) {

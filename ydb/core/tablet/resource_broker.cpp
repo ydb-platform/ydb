@@ -19,37 +19,60 @@ namespace NResourceBroker {
 using namespace NKikimrResourceBroker;
 
 struct TResourceReservation::TState {
-    TState(TActorSystem& actorSystem, const TActorId& client, ui64 taskId)
-        : ActorSystem(actorSystem)
+    enum class EOutcome { Cancelled, Successful, Rejected };
+
+    TState(TActorSystem& actorSystem, const TActorId& client, const TActorId& broker, ui64 taskId)
+        : Sender(actorSystem.GetSafeSender())
         , Client(client)
+        , Broker(broker)
         , TaskId(taskId)
     {}
 
     ~TState() {
-        if (FinishOnDestruction.load(std::memory_order_relaxed)) {
-            ActorSystem.Send(new IEventHandle(MakeResourceBrokerID(), Client,
-                new TEvResourceBroker::TEvFinishTask(TaskId, true)));
+        const auto outcome = Outcome.load(std::memory_order_relaxed);
+        if (outcome == EOutcome::Rejected) {
+            return;
         }
+        Sender->Send(std::make_unique<IEventHandle>(Broker, Client,
+            new TEvResourceBroker::TEvReleaseReservation(TaskId, outcome != EOutcome::Successful, OwnerLease)));
     }
 
-    TActorSystem& ActorSystem;
+    const std::shared_ptr<const TActorSystem::TSafeSender> Sender;
     const TActorId Client;
+    const TActorId Broker;
     const ui64 TaskId;
-    std::atomic<bool> FinishOnDestruction = true;
+    std::weak_ptr<void> OwnerLease;
+    std::atomic<EOutcome> Outcome = EOutcome::Cancelled;
 };
+
+void TResourceReservation::MarkSuccessful() noexcept {
+    if (State) {
+        State->Outcome.store(TState::EOutcome::Successful, std::memory_order_relaxed);
+    }
+}
 
 void TResourceReservation::Disarm() noexcept {
     if (State) {
-        State->FinishOnDestruction.store(false, std::memory_order_relaxed);
+        State->Outcome.store(TState::EOutcome::Rejected, std::memory_order_relaxed);
     }
 }
 
 TResourceReservation TEvResourceBroker::TEvSubmitTask::MakeReservation(TActorSystem& actorSystem, const TActorId& client) {
-    Y_ENSURE(Task.TaskId && !Task.OwnerLease);
+    return MakeReservation(actorSystem, client, MakeResourceBrokerID());
+}
+
+TResourceReservation TEvResourceBroker::TEvSubmitTask::MakeReservation(
+    TActorSystem& actorSystem, const TActorId& client, const TActorId& broker)
+{
+    Y_ENSURE(Task.TaskId && !Task.OwnerLease && !Task.Cookie && broker);
     TResourceReservation reservation;
-    reservation.State = std::make_shared<TResourceReservation::TState>(actorSystem, client, Task.TaskId);
+    reservation.State = std::make_shared<TResourceReservation::TState>(actorSystem, client, broker, Task.TaskId);
+    // Erase the type while the state is still alive. Converting an expired
+    // weak_ptr<TState> can lose its control block in the bundled libc++.
+    reservation.State->OwnerLease = reservation.State;
     Task.KeepOnClientDeath = true;
-    Task.OwnerLease = reservation.State;
+    Task.ManagedReservation = true;
+    Task.OwnerLease = reservation.State->OwnerLease;
     return reservation;
 }
 
@@ -612,7 +635,8 @@ TScheduler::TTerminateTaskResult TScheduler::RemoveQueuedTask(ui64 taskId,
 TScheduler::TTerminateTaskResult TScheduler::FinishTask(ui64 taskId,
                                                         const TActorId &client,
                                                         bool cancel,
-                                                        const TActorSystem &as)
+                                                        const TActorSystem &as,
+                                                        const std::optional<std::weak_ptr<void>>& ownerLease)
 {
     auto it = Tasks.find(std::make_pair(client, taskId));
     if (it == Tasks.end()) {
@@ -623,7 +647,12 @@ TScheduler::TTerminateTaskResult TScheduler::FinishTask(ui64 taskId,
     }
 
     auto task = it->second;
-    if (!task->InFly && cancel && task->KeepOnClientDeath) {
+    if (ownerLease && (!task->OwnerLease || ownerLease->owner_before(*task->OwnerLease) ||
+        task->OwnerLease->owner_before(*ownerLease)))
+    {
+        return TTerminateTaskResult(false, nullptr);
+    }
+    if (!task->InFly && (ownerLease || (cancel && task->KeepOnClientDeath))) {
         EraseTask(task, false, as);
         return TTerminateTaskResult(true, task);
     }
@@ -728,6 +757,25 @@ void TScheduler::ScheduleTasks(const TActorSystem &as,
         pending.erase(pending.begin());
 
         auto task = queue->FrontTask();
+        std::shared_ptr<void> owner;
+        const auto pinOwner = [&](const TTaskPtr& candidate) {
+            if (!candidate->OwnerLease) {
+                owner.reset();
+                return true;
+            }
+            owner = candidate->OwnerLease->lock();
+            if (owner.use_count()) {
+                return true;
+            }
+            EraseTask(candidate, false, as);
+            if (!queue->Empty()) {
+                pending.insert(queue);
+            }
+            return false;
+        };
+        if (!pinOwner(task)) {
+            continue;
+        }
         bool blocked = task->GetRequiredResourcesMask() & blockedResources;
         if (queue->StrictMemoryLimit && task->RequiredResources[NKikimrResourceBroker::MEMORY]) {
             const TResourceValues memory{{0, task->RequiredResources[NKikimrResourceBroker::MEMORY]}};
@@ -742,7 +790,7 @@ void TScheduler::ScheduleTasks(const TActorSystem &as,
                 // Legacy scans declare no memory. Keep their own priority
                 // ordering without letting a vector task monopolize the queue.
                 task = queue->FrontMemorylessTask();
-                if (!task) {
+                if (!task || !pinOwner(task)) {
                     continue;
                 }
                 blocked = task->GetRequiredResourcesMask() & blockedResources;
@@ -993,6 +1041,14 @@ TVector<TEvResourceBroker::TQueueUsage> TResourceBroker::GetQueueUsage() const
     }
 }
 
+static TResourceBroker::TOpError MakeInvalidCookieError(ui64 taskId) {
+    auto error = MakeHolder<TEvResourceBroker::TEvTaskOperationError>();
+    error->TaskId = taskId;
+    error->Status.Code = TEvResourceBroker::TStatus::INVALID_COOKIE;
+    error->Status.Message = "managed reservations do not support broker-owned cookies";
+    return error;
+}
+
 static TResourceBroker::TOpError MakeMemoryLimitError(ui64 taskId, const TIntrusivePtr<TThrRefBase>& cookie, ui64 limit)
 {
     auto error = MakeHolder<TEvResourceBroker::TEvTaskOperationError>();
@@ -1025,6 +1081,9 @@ TResourceBroker::TOpError TResourceBroker::SubmitTask(const TEvResourceBroker::T
 {
     with_lock(Lock) {
         Scheduler.UpdateTime(ActorSystem->Timestamp());
+        if (ev.Task.OwnerLease && ev.Task.ManagedReservation && ev.Task.Cookie) {
+            return MakeInvalidCookieError(ev.Task.TaskId);
+        }
         if (ev.Task.OwnerLease && ev.Task.OwnerLease->expired()) {
             auto error = MakeHolder<TEvResourceBroker::TEvTaskOperationError>();
             error->TaskId = ev.Task.TaskId;
@@ -1055,7 +1114,7 @@ TResourceBroker::TOpError TResourceBroker::SubmitTask(const TEvResourceBroker::T
 bool TResourceBroker::SubmitTaskInstant(const TEvResourceBroker::TEvSubmitTask& ev, const TActorId& sender)
 {
     with_lock(Lock) {
-        if (ev.Task.OwnerLease && ev.Task.OwnerLease->expired()) {
+        if (ev.Task.OwnerLease && (ev.Task.OwnerLease->expired() || (ev.Task.ManagedReservation && ev.Task.Cookie))) {
             return false;
         }
         bool success = false;
@@ -1065,15 +1124,15 @@ bool TResourceBroker::SubmitTaskInstant(const TEvResourceBroker::TEvSubmitTask& 
             return false;
         }
         if (Scheduler.SubmitTask(ev.Task, sender, *ActorSystem)) {
-            Scheduler.ScheduleTasks(*ActorSystem, [this, taskId = ev.Task.TaskId, &success](const TTask &task) {
-                if (task.TaskId == taskId) {
+            Scheduler.ScheduleTasks(*ActorSystem, [this, taskId = ev.Task.TaskId, &sender, &success](const TTask &task) {
+                if (task.Client == sender && task.TaskId == taskId) {
                     success = true;
                 } else {
                     ActorSystem->Send(task.Client, new TEvResourceBroker::TEvResourceAllocated(task.TaskId, task.Cookie));
                 }
             });
 
-            if (!success) {
+            if (!success && Scheduler.FindTask(ev.Task.TaskId, sender)) {
                 auto removed = Scheduler.RemoveQueuedTask(ev.Task.TaskId, sender, *ActorSystem);
                 Y_DEBUG_ABORT_UNLESS(removed.Success);
             }
@@ -1186,6 +1245,11 @@ TResourceBroker::TOpError TResourceBroker::UpdateTaskCookie(const TEvResourceBro
 {
     with_lock(Lock) {
         Scheduler.UpdateTime(ActorSystem->Timestamp());
+        if (const auto* task = Scheduler.FindTask(ev.TaskId, sender);
+            ev.Cookie && task && task->OwnerLease && task->ManagedReservation)
+        {
+            return MakeInvalidCookieError(ev.TaskId);
+        }
         if (Scheduler.UpdateTaskCookie(ev.TaskId, sender, ev.Cookie, *ActorSystem)) {
             return {};
         }
@@ -1240,13 +1304,13 @@ TResourceBroker::TOpError TResourceBroker::RemoveTask(const TEvResourceBroker::T
     }
 }
 
-TResourceBroker::TOpError TResourceBroker::FinishTask(const TEvResourceBroker::TEvFinishTask &ev,
-                                                      const TActorId &sender)
+TResourceBroker::TOpError TResourceBroker::FinishTask(ui64 taskId, bool cancel, const TActorId &sender,
+                                                      const std::optional<std::weak_ptr<void>>& ownerLease)
 {
     with_lock(Lock) {
         Scheduler.UpdateTime(ActorSystem->Timestamp());
 
-        auto result = Scheduler.FinishTask(ev.TaskId, sender, ev.Cancel, *ActorSystem);
+        auto result = Scheduler.FinishTask(taskId, sender, cancel, *ActorSystem, ownerLease);
 
         if (result.Success) {
             Scheduler.ScheduleTasks(*ActorSystem, [this](const TTask &task) {
@@ -1256,8 +1320,11 @@ TResourceBroker::TOpError TResourceBroker::FinishTask(const TEvResourceBroker::T
             return {};
         }
 
+        if (ownerLease && !result.Task) {
+            return {};
+        }
         auto error = MakeHolder<TEvResourceBroker::TEvTaskOperationError>();
-        error->TaskId = ev.TaskId;
+        error->TaskId = taskId;
 
         if (result.Task) {
             error->Status.Code = TEvResourceBroker::TStatus::TASK_IN_QUEUE;
@@ -1379,11 +1446,16 @@ void TResourceBrokerActor::Handle(TEvResourceBroker::TEvRemoveTask::TPtr &ev,
 void TResourceBrokerActor::Handle(TEvResourceBroker::TEvFinishTask::TPtr &ev,
                                   const TActorContext &ctx)
 {
-    auto error = ResourceBroker->FinishTask(*ev->Get(), ev->Sender);
+    auto error = ResourceBroker->FinishTask(ev->Get()->TaskId, ev->Get()->Cancel, ev->Sender);
 
     if (error) {
         ctx.Send(ev->Sender, error.Release());
     }
+}
+
+void TResourceBrokerActor::Handle(TEvResourceBroker::TEvReleaseReservation::TPtr &ev, const TActorContext &) {
+    const auto& release = *ev->Get();
+    ResourceBroker->FinishTask(release.TaskId, release.Cancel, ev->Sender, release.OwnerLease);
 }
 
 void TResourceBrokerActor::Handle(TEvResourceBroker::TEvNotifyActorDied::TPtr &ev,

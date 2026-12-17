@@ -827,9 +827,9 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         for (const bool reboot : {false, true}) {
             if (reboot) {
                 RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-                const auto write = env.Write(writeSql);
-                UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
             }
+            const auto write = env.Write(writeSql);
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
             const auto completedFreeze = env.Get(freeze.id());
             UNIT_ASSERT(completedFreeze.ready());
             UNIT_ASSERT_VALUES_EQUAL(completedFreeze.status(), Ydb::StatusIds::CANCELLED);

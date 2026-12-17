@@ -1563,6 +1563,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         UNIT_ASSERT_VALUES_EQUAL(shardRequests, 0);
         env.Write();
         env.CheckSchemaAvailable();
+        env.Wait(2, false);
     }
 
     Y_UNIT_TEST(SharedSchemeShardFreezesOnlyRequestedDatabase) {

@@ -298,6 +298,49 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    Y_UNIT_TEST(RefusedBootstrapLeavesNoPath) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto withConfig = [](const TString& fields) {
+            auto scheme = DefaultScheme("Replication");
+            scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(), " " + fields + " ");
+            return scheme;
+        };
+        TestCreateReplication(runtime, ++txId, "/MyRoot",
+            withConfig("Bootstrap: BOOTSTRAP_MODE_SCAN InitialScan: false"),
+            {{NKikimrScheme::StatusInvalidParameter, "contradict"}});
+        env.TestWaitNotification(runtime, txId);
+        TestCreateReplication(runtime, ++txId, "/MyRoot", withConfig("Bootstrap: BOOTSTRAP_MODE_SWITCHOVER"),
+            {{NKikimrScheme::StatusAccessDenied, "cluster administrator"}});
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTransfer(runtime, ++txId, "/MyRoot", R"(
+            Name: "Transfer"
+            Config {
+              SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" }
+              Bootstrap: BOOTSTRAP_MODE_SCAN
+              TransferSpecific { Target { SrcPath: "/Source/Topic" DstPath: "/MyRoot/Table" } }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "not supported for a transfer"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Transfer"), {NLs::PathNotExist});
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathExist});
+    }
+
     Y_UNIT_TEST(CreateSequential) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));

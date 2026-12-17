@@ -85,7 +85,7 @@ export function seriesStats(s,begin,end){
   else if(valid.length)avg=valid.reduce((a,p)=>a+p.value,0)/valid.length;
   const valueAtEnd=s.step?chartPointAt(s,end):pts.at(-1);
   // Include the predecessor in step statistics only when it covers the selected interval.
-  let exact=valid.map(p=>p.raw);if(s.step&&withinStepHistory(s,begin)){const prev=s.points.filter(p=>p.time<begin).at(-1);if(prev&&prev.value!==null){exact.push(prev.raw);}}
+  let exact=valid.map(p=>p.raw);if(s.step&&withinStepHistory(s,begin)&&pts[0]?.time!==begin){const prev=s.points.filter(p=>p.time<begin).at(-1);if(prev&&prev.value!==null){exact.push(prev.raw);}}
   exact.sort((a,b)=>{if(/^-?\d+$/.test(a)&&/^-?\d+$/.test(b)){const x=BigInt(a),y=BigInt(b);return x<y?-1:x>y?1:0;}return Number(a)-Number(b);});
   return {last:valueAtEnd&&valueAtEnd.value!==null?valueAtEnd.raw:null,min:exact.length?exact[0]:null,max:exact.length?exact.at(-1):null,avg,count:pts.length};
  }

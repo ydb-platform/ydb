@@ -7,6 +7,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 
 namespace NKikimr::NReplication::NController {
@@ -41,7 +42,7 @@ public:
         return desc ? desc->GetPartitions().size() : 0;
     }
 
-    void SplitSourcePartition(const TString& path, ui32 partition) {
+    void SplitSourcePartition(const TString& path, ui32 partition, const TString& boundary = {}) {
         AlterTopic(Source, path, NYdb::NTopic::TAlterTopicSettings()
             .BeginAlterPartitioningSettings()
                 .MaxActivePartitions(4)
@@ -50,8 +51,11 @@ public:
                 .EndAlterAutoPartitioningSettings()
             .EndAlterTopicPartitioningSettings());
         const ui64 balancer = Source.GetDescription(path).GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
-        Source.GetRuntime().SendToPipe(balancer, Source.GetSender(),
-            new TEvPQ::TEvPartitionScaleStatusChanged(partition, NKikimrPQ::EScaleStatus::NEED_SPLIT));
+        auto request = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>(partition, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+        if (!boundary.empty()) {
+            request->Record.SetSplitBoundary(boundary);
+        }
+        Source.GetRuntime().SendToPipe(balancer, Source.GetSender(), request.Release());
         WaitFor([&] { return PartitionCount(Source, path) > 1; }, "source partition split");
     }
 
@@ -464,6 +468,31 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         // PQ replays the split: a message written to a child reaches the destination.
         env.WriteTopic(env.Source, SrcTopic, {"child"}, 1);
         env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 1) == 1u; }, "child partition mirrored");
+    }
+
+    Y_UNIT_TEST(TopicSchemaReplicationPreservesExplicitSplitBoundary) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, TopicSchemaReplicationFlags());
+        env.WriteTopic(env.Source, SrcTopic, {"parent"});
+        env.WaitMirrored({"parent"});
+
+        // A root split without a supplied boundary uses 0x7f.
+        const TString boundary = "\x40";
+        env.SplitSourcePartition(SrcTopic, 0, boundary);
+        env.WriteTopic(env.Source, SrcTopic, {"child"}, 1);
+        env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 1) == 1u; }, "child partition mirrored");
+
+        const auto checkChildren = [&](TSchemaSyncEnv::TEnv& cluster, const TString& path) {
+            const auto response = cluster.GetDescription(path);
+            const auto& partitions = response.GetPathDescription().GetPersQueueGroup().GetPartitions();
+            const auto left = FindIf(partitions, [](const auto& p) { return p.GetPartitionId() == 1; });
+            const auto right = FindIf(partitions, [](const auto& p) { return p.GetPartitionId() == 2; });
+            UNIT_ASSERT_C(left != partitions.end() && right != partitions.end(), path);
+            UNIT_ASSERT_VALUES_EQUAL_C(left->GetKeyRange().GetToBound(), boundary, path);
+            UNIT_ASSERT_VALUES_EQUAL_C(right->GetKeyRange().GetFromBound(), boundary, path);
+        };
+
+        checkChildren(env.Source, SrcTopic);
+        checkChildren(env.Destination, DstTopic);
     }
 
     // Without split replay in PQ the children are never mirrored: the split still fails the replication.

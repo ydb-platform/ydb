@@ -9,6 +9,8 @@
 
 #include <ydb/library/security/util.h>
 
+#include <utility>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
@@ -49,7 +51,9 @@ public:
                     request.HashedPassword = createUser.GetHashedPassword();
                     request.CanLogin = createUser.GetCanLogin();
 
-                    auto response = context.SS->LoginProvider.CreateUser(request);
+                    auto response = context.SS->LoginProvider.CreateUser(request, [&] {
+                        return CheckAclCollision(context, request.User);
+                    });
 
                     if (response.Error) {
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
@@ -129,7 +133,9 @@ public:
                 case NKikimrSchemeOp::TAlterLogin::kCreateGroup: {
                     const auto& createGroup = alterLogin.GetCreateGroup();
                     const TString& group = createGroup.GetGroup();
-                    auto response = context.SS->LoginProvider.CreateGroup({.Group = group});
+                    auto response = context.SS->LoginProvider.CreateGroup({.Group = group}, [&] {
+                        return CheckAclCollision(context, group);
+                    });
                     if (response.Error) {
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
                     } else {
@@ -181,6 +187,8 @@ public:
                     auto response = context.SS->LoginProvider.RenameGroup({
                         .Group = group,
                         .NewName = newName
+                    }, [&] {
+                        return CheckAclCollision(context, newName);
                     });
                     if (response.Error) {
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
@@ -297,6 +305,43 @@ public:
         }
 
         return {}; // success
+    }
+
+    TString CheckAclCollision(TOperationContext& context, const TString& sid) {
+        if (!AppData()->FeatureFlags.GetEnableStrictAclCollisionCheck()) {
+            return {};
+        }
+
+        const auto& securityConfig = context.SS->GetDomainsConfig().GetSecurityConfig();
+        for (const auto& [listName, allowedSids] : {
+            std::pair{"AdministrationAllowedSIDs", &securityConfig.GetAdministrationAllowedSIDs()},
+            std::pair{"MonitoringAllowedSIDs", &securityConfig.GetMonitoringAllowedSIDs()},
+            std::pair{"ViewerAllowedSIDs", &securityConfig.GetViewerAllowedSIDs()},
+            std::pair{"RegisterDynamicNodeAllowedSIDs", &securityConfig.GetRegisterDynamicNodeAllowedSIDs()},
+            std::pair{"BootstrapAllowedSIDs", &securityConfig.GetBootstrapAllowedSIDs()},
+            std::pair{"DatabaseAllowedSIDs", &securityConfig.GetDatabaseAllowedSIDs()}})
+        {
+            for (const auto& allowedSid : *allowedSids) {
+                if (allowedSid == sid) {
+                    return TStringBuilder() << "Name " << sid << " is already referenced in " << listName;
+                }
+            }
+        }
+
+        // When enabled, rejects names referenced by this SchemeShard's own ACLs or owner fields.
+        auto subTree = context.SS->ListSubTree(context.SS->RootPathId(), context.Ctx);
+        for (auto pathId : subTree) {
+            TPathElement::TPtr path = context.SS->PathsById.at(pathId);
+            if (path->Owner == sid) {
+                return TStringBuilder() << "Name " << sid << " is already referenced as owner";
+            }
+            NACLib::TACL acl(path->ACL);
+            if (acl.HasAccess(sid)) {
+                return TStringBuilder() << "Name " << sid << " is already referenced in ACL";
+            }
+        }
+
+        return {};
     }
 
     NLogin::TLoginProvider::TBasicResponse CanRemoveSid(TOperationContext& context, const TString sid, const TString& sidType) {

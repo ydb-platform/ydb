@@ -595,4 +595,5 @@ message TFeatureFlags {
     // Enable only after all DataShards support retryable immediate and volatile commits.
     // Requires EnableDataShardUncommittedWriteSeqNum and EnableDataShardLocksTransferOnSplit.
     optional bool EnableCommitRetry = 449 [default = false];
+    optional bool EnableStrictAclCollisionCheck = 450 [default = false];
 }

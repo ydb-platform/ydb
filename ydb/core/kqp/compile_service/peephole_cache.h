@@ -7,6 +7,9 @@
 namespace NKikimr::NKqp {
 
 struct TPeepholeCacheEntry {
+    // Estimated storage for the index node, LRU links and shared_ptr control block.
+    static constexpr size_t EstimatedOverhead = 96;
+
     TPeepholeResultPtr Result;
     size_t Bytes = 0;
 
@@ -45,11 +48,14 @@ public:
             if (!result) {
                 continue;
             }
-            const size_t bytes = result->ByteSize();
-            if (bytes > MaxBytes) {
+            constexpr size_t overhead = TPeepholeCacheEntry::EstimatedOverhead;
+            const ui64 bodyBytes = result->ByteSize();
+            if (MaxBytes < overhead || key.size() > MaxBytes - overhead
+                || bodyBytes > MaxBytes - overhead - key.size()) {
                 Counters.RejectedTooLarge->Inc();
                 continue;
             }
+            const size_t bytes = overhead + key.size() + static_cast<size_t>(bodyBytes);
             // TODO(anely-d): Measure whether one-off fragments evict frequently reused ones
             // before introducing a probationary LRU segment.
             Counters.Evictions->Add(Insert(key, {std::move(result), bytes}));

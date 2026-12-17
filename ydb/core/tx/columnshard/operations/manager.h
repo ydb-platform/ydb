@@ -208,8 +208,6 @@ public:
 };
 
 class TOperationsManager {
-    static constexpr ui64 FirstDistributedTxId = ui64{ 1 } << 48;
-
     NOlap::NTxInteractions::TInteractionsContext InteractionsContext;
 
     THashMap<ui64, ui64> Tx2Lock;

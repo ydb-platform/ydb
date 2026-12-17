@@ -16,11 +16,11 @@ class IPlannedTxs;
 
 class TSnapshotOrdering {
     const IMediatorTime& MediatorTime;
-    NOlap::TSnapshot LastPlannedSnapshot = NOlap::TSnapshot::Zero();
+    NOlap::TSnapshot MaxPlannedSnapshot = NOlap::TSnapshot::Zero();
     NOlap::TSnapshot LastCompletedTx = NOlap::TSnapshot::Zero();
     NOlap::TSnapshot MaxAdmittedScanSnapshot = NOlap::TSnapshot::Zero();
-    NOlap::TSnapshot LastCommittedNoTxSnapshot = NOlap::TSnapshot::Zero();
-    NOlap::TSnapshot LastInternalCommitSnapshot = NOlap::TSnapshot::Zero();
+    NOlap::TSnapshot MaxCommittedNoTxSnapshot = NOlap::TSnapshot::Zero();
+    NOlap::TSnapshot MaxInternalCommitSnapshot = NOlap::TSnapshot::Zero();
 
 public:
     struct TNoTxWritePlan {
@@ -34,11 +34,11 @@ public:
     }
 
     NOlap::TSnapshot GetLastPlannedSnapshot() const {
-        return LastPlannedSnapshot;
+        return MaxPlannedSnapshot;
     }
 
     void SetLastPlannedSnapshot(const NOlap::TSnapshot& snapshot) {
-        LastPlannedSnapshot = snapshot;
+        MaxPlannedSnapshot = snapshot;
     }
 
     NOlap::TSnapshot GetLastCompletedTx() const {
@@ -67,8 +67,8 @@ public:
     void OnMediatorTimeReady();
 
 private:
-    TNoTxWritePlan PlanNoTxWriteWithEmptyQueue() const;
-    TNoTxWritePlan PlanNoTxWriteWithPendingTxs(const IPlannedTxs& plannedTxs) const;
+    TNoTxWritePlan PlanNoTxWriteWithEmptyQueue(ui64 observedStep) const;
+    TNoTxWritePlan PlanNoTxWriteWithPendingTxs(const IPlannedTxs& plannedTxs, ui64 observedStep) const;
 };
 
 }   // namespace NKikimr::NColumnShard

@@ -9,6 +9,7 @@ namespace NKikimr::NColumnShard {
 class TMediatorTimeCatchUp {
 private:
     THashSet<ui64> Coordinators;
+    const ui64 LastPlannedStep;
     THashSet<ui64> HasReplied;
     std::optional<ui64> TargetStep;
 
@@ -24,7 +25,7 @@ public:
         ui64 TargetStep = 0;
     };
 
-    explicit TMediatorTimeCatchUp(const THashSet<ui64>& coordinators);
+    explicit TMediatorTimeCatchUp(const THashSet<ui64>& coordinators, ui64 lastPlannedStep);
 
     void OnNextReadStep(const ui64 coordinatorId, const ui64 nextReadStep);
 

@@ -222,6 +222,7 @@ Y_UNIT_TEST_SUITE(TColumnShardNotProposedTransactions) {
 
     Y_UNIT_TEST(RollbackWhileInternalScanWaitsForSnapshot) {
         TShardFixture shard;
+        SetFakeMediatorAutoAdvance(shard.Runtime, false);
         const auto step = shard.Shard().GetSnapshotOrdering().GetMaxObservedStep() + 1;
         shard.SendInsert(LockId, step);
         shard.Runtime.WaitFor("internal scan waiting for its snapshot", [&] {

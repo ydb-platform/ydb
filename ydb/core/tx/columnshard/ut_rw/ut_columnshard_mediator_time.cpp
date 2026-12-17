@@ -133,8 +133,8 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         UNIT_ASSERT(!becameReadyAgain);
     }
 
-    TActorId ReplyToRegistrationAndWaitForStep(
-        TTestBasicRuntime & runtime, const TActorId& proxy, const TIntrusivePtr<TMediatorTimecastSharedEntry>& mediatorStep, ui64 targetStep) {
+    TActorId ReplyToRegistrationAndWaitForStep(TTestBasicRuntime & runtime, const TActorId& proxy,
+        const TIntrusivePtr<TMediatorTimecastSharedEntry>& mediatorStep, ui64 nextReadStep, ui64 expectedTargetStep) {
         auto registration = runtime.GrabEdgeEvent<TEvMediatorTimecast::TEvRegisterTablet>(proxy, TDuration::Seconds(10));
         UNIT_ASSERT(registration);
         const auto tabletId = registration->Get()->TabletId;
@@ -144,11 +144,14 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
 
         auto subscription = runtime.GrabEdgeEvent<TEvMediatorTimecast::TEvSubscribeReadStep>(proxy, TDuration::Seconds(10));
         UNIT_ASSERT(subscription);
-        runtime.Send(shard, proxy, new TEvMediatorTimecast::TEvSubscribeReadStepResult(subscription->Get()->CoordinatorId, 0, targetStep,
-                                       new TMediatorTimecastReadStep(targetStep)));
+        runtime.Send(shard, proxy, new TEvMediatorTimecast::TEvSubscribeReadStepResult(subscription->Get()->CoordinatorId, 0, nextReadStep,
+                                       new TMediatorTimecastReadStep(nextReadStep)));
+        auto unsubscribe = runtime.GrabEdgeEvent<TEvMediatorTimecast::TEvUnsubscribeReadStep>(proxy, TDuration::Seconds(10));
+        UNIT_ASSERT(unsubscribe);
+        UNIT_ASSERT_VALUES_EQUAL(unsubscribe->Get()->CoordinatorId, subscription->Get()->CoordinatorId);
         auto wait = runtime.GrabEdgeEvent<TEvMediatorTimecast::TEvWaitPlanStep>(proxy, TDuration::Seconds(10));
         UNIT_ASSERT(wait);
-        UNIT_ASSERT_VALUES_EQUAL(wait->Get()->PlanStep, targetStep);
+        UNIT_ASSERT_VALUES_EQUAL(wait->Get()->PlanStep, expectedTargetStep);
         return shard;
     }
 
@@ -164,7 +167,8 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         const TString tierPath = "/Root/cold";
         specials.Tiers.emplace_back(tierPath).EvictAfter = TDuration::Hours(1);
         TBlockEvents<NTiers::TEvWatchSchemeObject> tierRequests(runtime);
-        Y_UNUSED(SetupSchema(runtime, sender, TTestSchema::CreateStandaloneTableTxBody(TableId, table.Schema, table.Pk, specials), 10));
+        const auto lastPlan =
+            SetupSchema(runtime, sender, TTestSchema::CreateStandaloneTableTxBody(TableId, table.Schema, table.Pk, specials), 10);
 
         runtime.WaitFor("initial tier request", [&] {
             return !tierRequests.empty();
@@ -190,9 +194,9 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         runtime.RegisterService(MakeMediatorTimecastProxyID(), proxy);
         RebootTablet(runtime, tabletId, sender);
 
-        const ui64 targetStep = 1;
+        const ui64 targetStep = lastPlan.Val() + 1;
         auto mediatorStep = MakeIntrusive<TMediatorTimecastSharedEntry>();
-        const auto shard = ReplyToRegistrationAndWaitForStep(runtime, proxy, mediatorStep, targetStep);
+        const auto shard = ReplyToRegistrationAndWaitForStep(runtime, proxy, mediatorStep, /*nextReadStep=*/0, targetStep);
         runtime.WaitFor("restarted shard waiting for tier config", [&] {
             return !tierRequests.empty();
         }, TDuration::Seconds(10));
@@ -229,7 +233,7 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         const ui64 tabletId = TTestTxConfig::TxTablet0;
         RebootTablet(runtime, tabletId, sender);
         auto mediatorStep = MakeIntrusive<TMediatorTimecastSharedEntry>();
-        const auto shard = ReplyToRegistrationAndWaitForStep(runtime, proxy, mediatorStep, targetStep);
+        const auto shard = ReplyToRegistrationAndWaitForStep(runtime, proxy, mediatorStep, targetStep, targetStep + 1);
 
         const auto mediator = runtime.AllocateEdgeActor();
         auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(targetStep, 0, tabletId);
@@ -251,7 +255,7 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         params.AddCoordinators(2);
         UNIT_ASSERT(!runtime.RunCall([&] {
             const auto ctx = TActivationContext::ActorContextFor(sender);
-            time.RegisterAndStartCatchUp(params, ctx);
+            time.RegisterAndStartCatchUp(params, /*lastPlannedStep=*/0, ctx);
             return time.TryBecomeReady(ctx);
         }));
 
@@ -262,12 +266,17 @@ Y_UNIT_TEST_SUITE(TColumnShardMediatorTime) {
         TBlockEvents<TEvMediatorTimecast::TEvUnsubscribeReadStep> unsubscribeAll(runtime, [&](const auto& ev) {
             return ev->Sender == sender && ev->Get()->CoordinatorId == 0;
         });
-        UNIT_ASSERT(runtime.RunCall([&] {
+        UNIT_ASSERT(!runtime.RunCall([&] {
             const auto ctx = TActivationContext::ActorContextFor(sender);
             time.OnNextReadStep(firstReply->Get()->CoordinatorId, firstReply->Get()->NextReadStep, ctx);
             UNIT_ASSERT(!time.TryBecomeReady(ctx));
             time.OnRegistered(registration->Get()->Entry);
             return time.TryBecomeReady(ctx);
+        }));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvMediatorTimecast::TEvNotifyPlanStep>(sender, TDuration::Seconds(10)));
+        UNIT_ASSERT(runtime.RunCall([&] {
+            time.OnNotifyPlanStep();
+            return time.TryBecomeReady(TActivationContext::ActorContextFor(sender));
         }));
         runtime.WaitFor("unsubscribe from all coordinators", [&] {
             return !unsubscribeAll.empty();

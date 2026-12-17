@@ -172,6 +172,7 @@ public:
     }
 
     NOlap::TSnapshot QueueNoTxPackAfterScan(std::initializer_list<std::pair<TActorId, TString>> writes, ui64 minStep = 0) {
+        SetFakeMediatorAutoAdvance(Runtime, false);
         const ui64 step = std::max(minStep, Tablet().GetSnapshotOrdering().GetMaxObservedStep() + 2);
         AdvanceMediatorTime(Runtime, Sender, step);
         TShardReader reader(Runtime, Tablet().TabletID(), TableId, NOlap::TSnapshot::MaxForPlanStep(step));
@@ -742,6 +743,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
     Y_UNIT_TEST(ScanBeforeRunningTxReadsEarlierCommit) {
         TTestShard shard;
+        SetFakeMediatorAutoAdvance(shard.Runtime, false);
         const auto step = shard.PrepareTwoWrites();
         const NOlap::TSnapshot readSnapshot(step.Val(), SecondTxId - 1);
         TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, readSnapshot);
@@ -789,6 +791,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
     Y_UNIT_TEST(CopyScanAtDropStepWaitsForDrop) {
         TTestShard shard;
+        SetFakeMediatorAutoAdvance(shard.Runtime, false);
         constexpr ui64 copyPathId = 2;
         Y_UNUSED(SetupSchema(shard.Runtime, shard.Sender, TTestSchema::CopyTableTxBody(TableId, copyPathId, 1), TxId));
         const auto dropStep = ProposeSchemaTx(shard.Runtime, shard.Sender, TTestSchema::DropTableTxBody(copyPathId, 2), SecondTxId);

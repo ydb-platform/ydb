@@ -1,3 +1,4 @@
+#include "defs.h"
 #include "snapshot_ordering.h"
 
 #include "engines/scheme/versions/versioned_index.h"
@@ -31,8 +32,8 @@ NOlap::TSnapshot PreviousValidSnapshot(const NOlap::TSnapshot& snapshot) {
 }   // namespace
 
 ui64 TSnapshotOrdering::GetMaxObservedStep() const {
-    const ui64 lastPlannedStep = LastPlannedSnapshot.GetPlanStep();
-    return MediatorTime.Ready() ? Max(lastPlannedStep, MediatorTime.GetStepVerified()) : lastPlannedStep;
+    const ui64 maxPlannedStep = MaxPlannedSnapshot.GetPlanStep();
+    return MediatorTime.Ready() ? Max(maxPlannedStep, MediatorTime.GetStepVerified()) : maxPlannedStep;
 }
 
 ui64 TSnapshotOrdering::GetMinStepForTxProposal() const {
@@ -59,7 +60,7 @@ bool TSnapshotOrdering::IsTxFinished(const NOlap::TSnapshot& snapshot, const IPl
     if (const auto firstPlannedSnapshot = plannedTxs.GetFirstPlannedSnapshot()) {
         return snapshot < *firstPlannedSnapshot;
     }
-    return snapshot.GetPlanStep() < LastPlannedSnapshot.GetPlanStep();
+    return snapshot.GetPlanStep() < MaxPlannedSnapshot.GetPlanStep();
 }
 
 void TSnapshotOrdering::OnScanAdmitted(const NOlap::TSnapshot& snapshot) {
@@ -69,43 +70,46 @@ void TSnapshotOrdering::OnScanAdmitted(const NOlap::TSnapshot& snapshot) {
 void TSnapshotOrdering::OnMediatorTimeReady() {
     const auto endOfStep = NOlap::TSnapshot::MaxForPlanStep(GetMaxObservedStep());
     MaxAdmittedScanSnapshot = endOfStep;
-    // The previous generation could already have published an internal operation at (observed step + 1, 1).
-    LastInternalCommitSnapshot = NextValidSnapshot(endOfStep);
+    // Catch-up covers even NoTx writes committed one step ahead before restart.
+    MaxCommittedNoTxSnapshot = endOfStep;
+    MaxInternalCommitSnapshot = NextValidSnapshot(endOfStep);
 }
 
 TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::GetPlanForNoTxWrite(const IPlannedTxs& plannedTxs) const {
     YDB_LOG_VERIFY(MediatorTime.Ready());
-    if (!plannedTxs.GetFirstPendingSnapshot()) {
-        return PlanNoTxWriteWithEmptyQueue();
+    const ui64 observedStep = GetMaxObservedStep();
+    const auto plan =
+        plannedTxs.GetFirstPendingSnapshot() ? PlanNoTxWriteWithPendingTxs(plannedTxs, observedStep) : PlanNoTxWriteWithEmptyQueue(observedStep);
+    // At an unobserved step a coordinator plan can still arrive. Local writes must sort before it.
+    if (plan.Snapshot.GetPlanStep() > observedStep) {
+        YDB_LOG_ENSURE(plan.Snapshot.GetPlanStep() == observedStep + 1, {"snapshot", plan.Snapshot}, {"observedStep", observedStep});
+        YDB_LOG_ENSURE(plan.Snapshot.GetTxId() < FirstDistributedTxId, {"snapshot", plan.Snapshot});
     }
-    return PlanNoTxWriteWithPendingTxs(plannedTxs);
+    return plan;
 }
 
-TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithEmptyQueue() const {
-    const ui64 observedStep = GetMaxObservedStep();
-    const auto lastUsedSnapshot =
-        std::max({ LastPlannedSnapshot, MaxAdmittedScanSnapshot, LastCommittedNoTxSnapshot, LastInternalCommitSnapshot });
-    if (lastUsedSnapshot.GetPlanStep() < observedStep) {
+TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithEmptyQueue(ui64 observedStep) const {
+    const auto maxUsedSnapshot = std::max({ MaxPlannedSnapshot, MaxAdmittedScanSnapshot, MaxCommittedNoTxSnapshot, MaxInternalCommitSnapshot });
+    if (maxUsedSnapshot.GetPlanStep() < observedStep) {
         return { NOlap::TSnapshot(observedStep, 1), /*MustQueue=*/false };
     }
 
-    const auto next = NextValidSnapshot(lastUsedSnapshot);
+    const auto next = NextValidSnapshot(maxUsedSnapshot);
     // A fresh scan after the write reply must be able to see the write.
     const bool mustQueue = next.GetPlanStep() > observedStep;
     return { next, mustQueue };
 }
 
-TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithPendingTxs(const IPlannedTxs& plannedTxs) const {
+TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithPendingTxs(const IPlannedTxs& plannedTxs, ui64 observedStep) const {
     const auto& plans = plannedTxs.GetQueuedPlannedTxs();
     // The first queued plan may already have voted, and new writes must not prolong its wait.
-    const auto planToFollow = plans.empty() ? LastPlannedSnapshot : *plans.begin();
+    const auto planToFollow = plans.empty() ? MaxPlannedSnapshot : *plans.begin();
     const auto lastPendingNoTx = plannedTxs.GetLastPendingNoTxSnapshot().value_or(NOlap::TSnapshot::Zero());
     auto candidate = NextValidSnapshot(
-        std::max({ planToFollow, lastPendingNoTx, MaxAdmittedScanSnapshot, LastCommittedNoTxSnapshot, LastInternalCommitSnapshot }));
+        std::max({ planToFollow, lastPendingNoTx, MaxAdmittedScanSnapshot, MaxCommittedNoTxSnapshot, MaxInternalCommitSnapshot }));
 
     if (plans.empty()) {
-        // Staying on the same step until the NoTx queue drains can starve scans at later steps.
-        const ui64 observedStep = GetMaxObservedStep();
+        // Move new writes to the observed step so continuous NoTx traffic cannot keep scans waiting forever.
         if (candidate.GetPlanStep() < observedStep) {
             candidate = NOlap::TSnapshot(observedStep, 1);
         }
@@ -119,37 +123,27 @@ TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithPendingTxs
 }
 
 void TSnapshotOrdering::OnNoTxWriteCommitted(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_VERIFY(LastCommittedNoTxSnapshot < snapshot);
-    LastCommittedNoTxSnapshot = snapshot;
+    MaxCommittedNoTxSnapshot = std::max(MaxCommittedNoTxSnapshot, snapshot);
 }
 
 NOlap::TSnapshot TSnapshotOrdering::AssignSnapshotForInternalModification(const IPlannedTxs& plannedTxs) {
     const auto snapshot = GetSnapshotForInternalModification(plannedTxs);
-    LastInternalCommitSnapshot = std::max(LastInternalCommitSnapshot, snapshot);
+    MaxInternalCommitSnapshot = std::max(MaxInternalCommitSnapshot, snapshot);
     return snapshot;
 }
 
 NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForInternalModification(const IPlannedTxs& plannedTxs) const {
     YDB_LOG_VERIFY(MediatorTime.Ready());
-    if (const auto nextToExecute = plannedTxs.GetNextTxToExecute()) {
-        if (nextToExecute->Kind == IPlannedTxs::EQueueEntryKind::PlannedTx) {
-            return nextToExecute->Snapshot;
-        }
-
-        const ui64 observedStep = GetMaxObservedStep();
-        if (nextToExecute->Snapshot.GetPlanStep() <= observedStep) {
-            return nextToExecute->Snapshot;
-        } else {
-            // If we publish at the queued write's (step + 1, 2), compaction after a restart could remove that portion at (step + 1, 1).
-            return { observedStep + 1, 1 };
-        }
+    if (const auto next = plannedTxs.GetNextTxToExecute()) {
+        // Compaction may include a NoTx write that committed ahead of the queue.
+        return std::max(next->Snapshot, NextValidSnapshot(MaxCommittedNoTxSnapshot));
     }
 
     // Internal commits may share a snapshot, but removing a written portion at its commit snapshot makes it look aborted.
-    const auto lowerBound = std::max({ LastPlannedSnapshot, MaxAdmittedScanSnapshot, LastCommittedNoTxSnapshot });
+    const auto lowerBound = std::max({ MaxPlannedSnapshot, MaxAdmittedScanSnapshot, MaxCommittedNoTxSnapshot });
     const ui64 mediatorStep = MediatorTime.GetStepVerified();
     const auto candidate = mediatorStep > lowerBound.GetPlanStep() ? NOlap::TSnapshot(mediatorStep, 1) : NextValidSnapshot(lowerBound);
-    return std::max(candidate, LastInternalCommitSnapshot);
+    return std::max(candidate, MaxInternalCommitSnapshot);
 }
 
 NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForWriteAbort(const IPlannedTxs& plannedTxs) const {
@@ -166,7 +160,8 @@ NOlap::TSnapshot TSnapshotOrdering::GetReadSnapshotForSnapshotlessWrite(
     const auto lastPendingNoTx = plannedTxs.GetLastPendingNoTxSnapshot().value_or(NOlap::TSnapshot::Zero());
     // SchemeShard publishes the new schema as soon as it receives the schema transaction's plan step.
     // KQP can use it for a write before ColumnShard even executes the transaction. Its snapshot becomes readable after Complete().
-    const auto readSnapshot = std::max({ GetMaxAllowedScanSnapshot(plannedTxs), lastPendingNoTx, schema.GetSnapshot() });
+    const auto readSnapshot =
+        std::max({ GetMaxAllowedScanSnapshot(plannedTxs), lastPendingNoTx, MaxCommittedNoTxSnapshot, schema.GetSnapshot() });
     const auto nextSchema = versionedIndex.GetNextSchemaSnapshot(schema.GetVersion());
     return nextSchema ? std::min(readSnapshot, nextSchema->GetPreviousSnapshot()) : readSnapshot;
 }

@@ -96,19 +96,6 @@ bool IsCoveringTable(const TKikimrTableMetadata& meta, const TVector<TString>& c
     return std::all_of(columns.begin(), columns.end(), [&](const TString& column) { return meta.Columns.contains(column); });
 }
 
-// Rows found in a secondary index of the main table can be fetched from the main table by its primary key.
-bool IsSecondaryIndexOf(const TKikimrTableMetadata& mainMeta, const TString& indexTable) {
-    for (size_t i = 0; i < mainMeta.Indexes.size() && i < mainMeta.ImplTables.size(); ++i) {
-        const auto& index = mainMeta.Indexes[i];
-        const auto& implTable = mainMeta.ImplTables[i];
-        if (implTable && implTable->Name == indexTable) {
-            return (index.Type == TIndexDescription::EType::GlobalSync || index.Type == TIndexDescription::EType::GlobalSyncUnique)
-                && index.State == TIndexDescription::EIndexState::Ready;
-        }
-    }
-    return false;
-}
-
 // Returns how many leading key columns a lookup fixes: the point prefix and the join keys after it.
 size_t GetLookupKeyPrefixLen(const TVector<TString>& keyColumnNames, size_t pointPrefixLen, const THashSet<TString>& joinKeyColumns) {
     size_t len = pointPrefixLen;
@@ -351,7 +338,8 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
         if (!IsCoveringTable(*meta, readColumns)) {
             // Rows found in a non-covering index are fetched from the main table by a second lookup. Only an inner join
             // can drop the rows without a match before the second lookup, other joins would need its result for them.
-            if (!innerJoin || !IsLookupTable(*mainTableDesc.Metadata) || !IsSecondaryIndexOf(*mainTableDesc.Metadata, meta->Name)) {
+            const auto* index = FindIndexByImplTable(*mainTableDesc.Metadata, meta->Name);
+            if (!innerJoin || !IsLookupTable(*mainTableDesc.Metadata) || !index || !IsValidIndex(*index)) {
                 return;
             }
             mainTable = mainTableDesc.Metadata;

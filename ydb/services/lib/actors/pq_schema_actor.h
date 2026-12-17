@@ -367,7 +367,14 @@ namespace NKikimr::NGRpcProxy::V1 {
         bool ProcessCdc(const NSchemeCache::TSchemeCacheNavigate::TEntry& response) override {
             if constexpr (THasCdcStreamCompatibility<TDerived>::Value) {
                 if (static_cast<TDerived*>(this)->IsCdcStreamCompatible()) {
-                    Y_ABORT_UNLESS(response.ListNodeEntry->Children.size() == 1);
+                    if (!response.ListNodeEntry || response.ListNodeEntry->Children.size() != 1) {
+                        ReplyWithError(
+                            Ydb::StatusIds::SCHEME_ERROR,
+                            Ydb::PersQueue::ErrorCode::ERROR,
+                            TStringBuilder() << "CDC stream '" << GetTopicPath()
+                                << "' describe error, reason: could not retrieve child topic description");
+                        return true;
+                    }
                     PrivateTopicName = response.ListNodeEntry->Children.at(0).Name;
 
                     if (response.Self) {
@@ -628,7 +635,14 @@ namespace NKikimr::NGRpcProxy::V1 {
         bool ProcessCdc(const NSchemeCache::TSchemeCacheNavigate::TEntry& response) override {
             if constexpr (THasCdcStreamCompatibility<TDerived>::Value) {
                 if (static_cast<TDerived*>(this)->IsCdcStreamCompatible()) {
-                    Y_ABORT_UNLESS(response.ListNodeEntry->Children.size() == 1);
+                    if (!response.ListNodeEntry || response.ListNodeEntry->Children.size() != 1) {
+                        AddIssue(FillIssue(
+                            TStringBuilder() << "CDC stream '" << GetTopicPath()
+                                << "' describe error, reason: could not retrieve child topic description",
+                            Ydb::PersQueue::ErrorCode::ERROR));
+                        RespondWithCode(Ydb::StatusIds::SCHEME_ERROR);
+                        return true;
+                    }
                     PrivateTopicName = response.ListNodeEntry->Children.at(0).Name;
 
                     if (response.Self) {

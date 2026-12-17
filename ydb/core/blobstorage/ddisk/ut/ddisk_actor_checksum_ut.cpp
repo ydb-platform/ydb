@@ -1042,20 +1042,20 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(ctx.Edge, false);
         ctx.Runtime.FilterFunction = {};
         UNIT_ASSERT_C(intercepted, "Filter must have fired for the disk2 peer write");
-        UNIT_ASSERT_VALUES_EQUAL(writeResult->Get()->Record.ResultSize(), 3u);
 
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); ++i) {
-            const auto& wr = writeResult->Get()->Record.GetResult(i);
+        std::map<std::tuple<ui32, ui32, ui32>, TReplyStatus::E> expectedStatuses{
+            {{NodeId, disk1.PDiskId, disk1.SlotId}, TReplyStatus::OK},
+            {{NodeId, disk2.PDiskId, disk2.SlotId}, TReplyStatus::CORRUPTED},
+            {{NodeId, disk3.PDiskId, disk3.SlotId}, TReplyStatus::OK},
+        };
+        for (const auto& wr : writeResult->Get()->Record.GetResult()) {
             const auto& pbId = wr.GetPersistentBufferId();
-            const auto status = static_cast<TReplyStatus::E>(wr.GetResult().GetStatus());
-            if (pbId.GetPDiskId() == disk2.PDiskId) {
-                UNIT_ASSERT_C(status == TReplyStatus::CORRUPTED,
-                    "disk2 (corrupted in transit) must report CORRUPTED, got " << TReplyStatus::E_Name(status));
-            } else {
-                UNIT_ASSERT_C(status == TReplyStatus::OK,
-                    "disk1/disk3 (untouched) must succeed, got " << TReplyStatus::E_Name(status));
-            }
+            const auto expected = expectedStatuses.find({pbId.GetNodeId(), pbId.GetPDiskId(), pbId.GetDDiskSlotId()});
+            UNIT_ASSERT_C(expected != expectedStatuses.end(), "Unexpected or repeated PB response: " << pbId.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(wr.GetResult().GetStatus(), expected->second);
+            expectedStatuses.erase(expected);
         }
+        UNIT_ASSERT_C(expectedStatuses.empty(), "Missing PB responses: " << expectedStatuses.size());
     }
 
     // 5. PB write where the sender's Checksums count does not match the payload size (in MinSectorSize

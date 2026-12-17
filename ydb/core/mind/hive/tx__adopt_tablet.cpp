@@ -110,7 +110,11 @@ public:
 
         db.Table<Schema::Tablet>().Key(TabletId).Update(NIceDb::TUpdate<Schema::Tablet::Owner>(newOwner));
 
-        Self->OwnerToTablet[newOwner] = itOwner->second;
+        if (tablet) {
+            tablet->Owner = newOwner;
+        }
+        Self->ForgetReleasedTablet(newOwner, db);
+        Self->OwnerToTablet[newOwner] = tabletId;
         Self->OwnerToTablet.erase(prevOwner);
 
         Explain = "we did it";

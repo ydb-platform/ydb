@@ -48,6 +48,7 @@ public:
         Self->Tablets.clear();
         Self->BootAttempts.clear();
         Self->OwnerToTablet.clear();
+        Self->ReleasedTabletByOwner.clear();
         Self->ObjectToTabletMetrics.clear();
         Self->TabletTypeToTabletMetrics.clear();
         Self->TabletTypeAllowedMetrics.clear();
@@ -247,7 +248,10 @@ public:
             auto end = owners.GetValue<Schema::TabletOwners::End>();
             auto ownerId = owners.GetValue<Schema::TabletOwners::OwnerId>();
 
-           Self->Keeper.AddOwnedSequence(ownerId, {begin, end});
+            Self->Keeper.AddOwnedSequence(ownerId, {begin, end});
+            if (owners.HaveValue<Schema::TabletOwners::ReleasedTabletOwner>()) {
+                Self->ReleasedTabletByOwner.emplace(owners.GetValue<Schema::TabletOwners::ReleasedTabletOwner>(), begin);
+            }
             if (!owners.Next()) {
                 return false;
             }
@@ -547,6 +551,7 @@ public:
                     tablet.Category->Tablets.insert(&tablet);
                 }
                 tablet.BootMode = tabletRowset.GetValue<Schema::Tablet::BootMode>();
+                tablet.BalancerPolicy = tabletRowset.GetValueOrDefault<Schema::Tablet::BalancerPolicy>();
                 tablet.LockedToActor = tabletRowset.GetValueOrDefault<Schema::Tablet::LockedToActor>();
                 tablet.LockedReconnectTimeout = TDuration::MilliSeconds(tabletRowset.GetValueOrDefault<Schema::Tablet::LockedReconnectTimeout>());
                 if (tablet.LockedToActor) {

@@ -1069,6 +1069,11 @@
                 "ColumnId": 3,
                 "ColumnName": "OwnerId",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "ReleasedTabletOwner",
+                "ColumnType": "PairUi64Ui64"
             }
         ],
         "ColumnsDropped": [],
@@ -1077,7 +1082,8 @@
                 "Columns": [
                     1,
                     2,
-                    3
+                    3,
+                    4
                 ],
                 "RoomID": 0,
                 "Codec": 0,

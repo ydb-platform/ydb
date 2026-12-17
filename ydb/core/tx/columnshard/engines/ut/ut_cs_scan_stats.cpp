@@ -695,9 +695,10 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
 
         auto finish = MakeStep("SHARDING");
         finish.MutableShardingFilter()->MutableOutputRows()->SetCount(1);
-        finish.MutableShardingFilter()->AddColumnIds(ProbeColumnId);
+        finish.MutableShardingFilter()->AddColumnIds(ProbeColumnId + 1);
         counters.AddStepDetails(SHARDING_FILTER, finish);
         auto later = MakeStep("SHARDING");
+        later.MutableShardingFilter()->AddColumnIds(ProbeColumnId);
         later.MutableShardingFilter()->AddColumnIds(ProbeColumnId + 1);
         counters.AddStepDetails(SHARDING_FILTER, later);
         const auto after = RequireStepStats(counters);
@@ -709,8 +710,9 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(filter.GetInputRows().GetSum(), ProbeRows);
         UNIT_ASSERT_VALUES_EQUAL(filter.GetOutputRows().GetCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(filter.GetOutputRows().GetSum(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(filter.ColumnIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(filter.ColumnIdsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(filter.GetColumnIds(0), ProbeColumnId);
+        UNIT_ASSERT_VALUES_EQUAL(filter.GetColumnIds(1), ProbeColumnId + 1);
     }
 }
 

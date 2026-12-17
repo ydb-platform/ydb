@@ -131,11 +131,12 @@ TStep& AddStep(TMetastep& metastep, const char* name) {
 }
 
 void MergeColumnIds(google::protobuf::RepeatedField<ui32>& target, const google::protobuf::RepeatedField<ui32>& source) {
-    for (const ui32 id : source) {
-        if (std::find(target.begin(), target.end(), id) == target.end()) {
-            target.Add(id);
-        }
+    if (source.empty() || std::equal(target.begin(), target.end(), source.begin(), source.end())) {
+        return;
     }
+    target.Add(source.begin(), source.end());
+    std::sort(target.begin(), target.end());
+    target.Truncate(std::unique(target.begin(), target.end()) - target.begin());
 }
 
 void MergeMeasurement(TMeasurement& target, const TMeasurement& source) {
@@ -220,9 +221,7 @@ void MergeStepDetails(TStep& target, const TStep& source) {
         }
         case TStep::kShardingFilter: {
             auto& filter = *target.MutableShardingFilter();
-            if (filter.GetColumnIds().empty() && !source.GetShardingFilter().GetColumnIds().empty()) {
-                *filter.MutableColumnIds() = source.GetShardingFilter().GetColumnIds();
-            }
+            MergeColumnIds(*filter.MutableColumnIds(), source.GetShardingFilter().GetColumnIds());
             MergeFilterRows(filter, source.GetShardingFilter());
             break;
         }

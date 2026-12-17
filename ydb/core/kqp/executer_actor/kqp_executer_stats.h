@@ -8,6 +8,7 @@
 #include "kqp_tasks_graph.h"
 #include <ydb/core/kqp/common/simple/current_query_stats.h>
 
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_events.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
@@ -285,6 +286,7 @@ struct TStageExecutionStats {
     std::vector<TStageExecutionStats*> InputStages;
     std::vector<TStageExecutionStats*> OutputStages;
     std::unordered_map<ui32, NYql::NDqProto::TDqComputeActorStats> ComputeActors;
+    std::map<ui64, NColumnShard::TScanStats> CsScanStatsByTask;
 
     TStageExecutionStats() {
         MemoryUsage.Scale = 1_MB;

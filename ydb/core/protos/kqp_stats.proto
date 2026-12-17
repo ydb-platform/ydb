@@ -35,19 +35,16 @@ message TKqpTableExtraStats {
     TKqpReadActorTableAggrExtraStats ReadActorTableAggrExtraStats = 1;
 }
 
-message TColumnShardScanStats {
-    map<uint64, NKikimr.NColumnShard.TScanStats> ByTablet = 1;
-}
-
 // extra for NYql.NDqProto.TDqComputeActorStats
 message TKqpComputeActorExtraStats {
-    TColumnShardScanStats CsScanStats = 1;
+    NKikimr.NColumnShard.TScanStats CsScanStats = 1;
 }
 
 // extra for NYql.NDqProto.TDqStageStats
 message TKqpStageExtraStats {
     repeated NYql.NDqProto.TDqTaskStats DatashardTasks = 1;
     repeated TNodeExecutionStats NodeStats = 4;
+    NKikimr.NColumnShard.TScanStats CsScanStats = 5;
 }
 
 message TKqpScanTaskExtraStats {

@@ -8,7 +8,10 @@
 #include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/actors/test_runtime.h>
+#include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/datashard/datashard_failpoints.h>
 #include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
@@ -915,6 +918,69 @@ TDqComputeActorStats MakeReport(ui64 taskId, ui64 cpu, ui64 memory, ui64 tableBy
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST(ProfileExportsColumnShardScanStats) {
+        NActors::TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        NKqpProto::TKqpPhyTx txProto;
+        txProto.AddStages();
+        txProto.AddStages()->SetStageGuid("scan");
+        const IKqpGateway::TPhysicalTxData tx(std::make_shared<TKqpPhyTxHolder>(nullptr, &txProto, nullptr, nullptr), nullptr);
+        const TVector<IKqpGateway::TPhysicalTxData> transactions;
+        const NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
+        TKqpTasksGraph graph("/Root", transactions, nullptr, {}, aggregation, nullptr, {}, nullptr, false);
+        const NYql::NDq::TStageId stageId(0, 1);
+        graph.AddStageInfo(TStageInfo(stageId, 0, 0, TStageInfoMeta(tx)));
+        auto& stage = graph.GetStageInfo(stageId);
+        stage.Meta.TablePath = "/Root/Table";
+        stage.Meta.TableKind = ETableKind::Olap;
+        auto& firstTask = graph.AddTask(stage);
+        firstTask.Meta.ScanTask = true;
+        const auto firstId = firstTask.Id;
+        auto& secondTask = graph.AddTask(stage);
+        secondTask.Meta.ScanTask = true;
+
+        TQueryExecutionStats stats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE, &graph, nullptr, 0, true);
+        Init(stats);
+        stats.AddNodeShardsCount(stageId.StageId, 1, 3);
+
+        const auto reportScan = [&](ui64 taskId, ui64 calls, EComputeState state) {
+            auto report = MakeReport(taskId, 100, 4096, 1000, 700);
+            report.MutableTasks(0)->SetStageId(stageId.StageId);
+            NKqpProto::TKqpComputeActorExtraStats extra;
+            auto& metastep = *extra.MutableCsScanStats()->AddMetasteps();
+            metastep.SetKind(NColumnShard::PREPARE_SOURCE);
+            auto& step = *metastep.AddSteps();
+            step.SetName("prepare");
+            step.SetCalls(calls);
+            report.MutableExtra()->PackFrom(extra);
+            stats.UpdateTaskStats(1, taskId, report, nullptr, state, TDuration::Max());
+        };
+        reportScan(firstId, 2, COMPUTE_STATE_EXECUTING);
+        reportScan(secondTask.Id, 7, COMPUTE_STATE_FINISHED);
+        const auto checkExport = [&](ui64 expectedCalls) {
+            TDqExecutionStats result;
+            runtime.RunCall([&] {
+                stats.ExportExecStats(result);
+                return true;
+            });
+            UNIT_ASSERT_VALUES_EQUAL(result.StagesSize(), 1);
+            NKqpProto::TKqpStageExtraStats extra;
+            UNIT_ASSERT(result.GetStages(0).GetExtra().UnpackTo(&extra));
+            UNIT_ASSERT_VALUES_EQUAL(extra.NodeStatsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(extra.GetNodeStats(0).GetNodeId(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(extra.GetNodeStats(0).GetShardsCount(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(extra.GetCsScanStats().MetastepsSize(), 1);
+            const auto& metastep = extra.GetCsScanStats().GetMetasteps(0);
+            UNIT_ASSERT(metastep.GetKind() == NColumnShard::PREPARE_SOURCE);
+            UNIT_ASSERT_VALUES_EQUAL(metastep.StepsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(metastep.GetSteps(0).GetCalls(), expectedCalls);
+        };
+        checkExport(9);
+        reportScan(firstId, 5, COMPUTE_STATE_FINISHED);
+        checkExport(12);
+        checkExport(12);
     }
 
     Y_UNIT_TEST(UpdateTotalsFromPartialReports) {

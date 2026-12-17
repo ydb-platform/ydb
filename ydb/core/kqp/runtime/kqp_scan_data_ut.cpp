@@ -268,7 +268,7 @@ TVector<TDataRow> TestRows() {
 
 Y_UNIT_TEST_SUITE(TKqpScanData) {
 
-    Y_UNIT_TEST(ColumnShardProfileAggregatesByTablet) {
+    Y_UNIT_TEST(ColumnShardProfileAggregatesScanReports) {
         using namespace NColumnShard;
 
         const auto makeSnapshot = [](ui32 columnId, ui64 bytes, ui64 calls, ui64 active, ui64 wait) {
@@ -305,16 +305,15 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
             return assemble;
         };
 
-        constexpr ui64 firstTablet = 1001001;
-        constexpr ui64 secondTablet = 1001002;
         NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta meta;
         meta.SetReadType(NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta::ROWS);
         TKqpScanComputeContext::TScanData scanData(meta, NYql::NDqProto::DQ_STATS_MODE_PROFILE);
         TKqpScanComputeContext::TScanData basicScan(meta, NYql::NDqProto::DQ_STATS_MODE_BASIC);
         NYql::NDqProto::TDqComputeActorStats report;
+        UNIT_ASSERT(!scanData.ProfileStats->CsScanStats);
         scanData.FillCsScanStats(report);
         UNIT_ASSERT(!report.HasExtra());
-        basicScan.AddCsScanStats(makeSnapshot(1, 0, 1, 0, 0), firstTablet);
+        basicScan.AddCsScanStats(makeSnapshot(1, 0, 1, 0, 0));
         basicScan.FillCsScanStats(report);
         UNIT_ASSERT(!report.HasExtra());
         auto first = makeSnapshot(1, 27, 2, 10, 4);
@@ -322,14 +321,11 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         auto* firstFilter = addSharding(first);
         firstFilter->MutableInputRows()->SetCount(1);
         firstFilter->MutableInputRows()->SetSum(27);
+        firstFilter->AddColumnIds(3);
         firstFilter->AddColumnIds(1);
-        const auto initial = first.SerializeAsString();
-        scanData.AddCsScanStats(std::move(first), firstTablet);
+        scanData.AddCsScanStats(std::move(first));
 
-        auto other = makeSnapshot(3, 0, 9, 100, 40);
-        const auto otherBefore = other.SerializeAsString();
-        scanData.AddCsScanStats(std::move(other), secondTablet);
-        UNIT_ASSERT_VALUES_EQUAL(scanData.ProfileStats->CsScanStats.at(firstTablet).SerializeAsString(), initial);
+        scanData.AddCsScanStats(makeSnapshot(3, 0, 9, 100, 40));
 
         auto repeat = makeSnapshot(2, 0, 3, 5, 6);
         auto* repeatFetch = repeat.MutableMetasteps(0)->MutableSteps(0)->MutableFetchColumns();
@@ -344,21 +340,21 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         auto* repeatFilter = addSharding(repeat);
         repeatFilter->MutableOutputRows()->SetCount(1);
         repeatFilter->AddColumnIds(2);
-        scanData.AddCsScanStats(std::move(repeat), firstTablet);
+        repeatFilter->AddColumnIds(1);
+        scanData.AddCsScanStats(std::move(repeat));
 
-        UNIT_ASSERT_VALUES_EQUAL(scanData.ProfileStats->CsScanStats.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(scanData.ProfileStats->CsScanStats.at(secondTablet).SerializeAsString(), otherBefore);
-        const auto& merged = scanData.ProfileStats->CsScanStats.at(firstTablet);
+        const auto& merged = scanData.ProfileStats->CsScanStats.value();
         UNIT_ASSERT_VALUES_EQUAL(merged.MetastepsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(merged.GetMetasteps(0).StepsSize(), 2);
         const auto& step = merged.GetMetasteps(0).GetSteps(0);
-        UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 5);
-        UNIT_ASSERT_VALUES_EQUAL(step.GetActiveTimeUs(), 15);
-        UNIT_ASSERT_VALUES_EQUAL(step.GetWaitTimeUs(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 14);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetActiveTimeUs(), 115);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetWaitTimeUs(), 50);
         const auto& bytes = step.GetFetchColumns().GetReadBytesPerColumn();
-        UNIT_ASSERT_VALUES_EQUAL(bytes.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(bytes.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(bytes.at(1), 40);
         UNIT_ASSERT_VALUES_EQUAL(bytes.at(2), 0);
+        UNIT_ASSERT_VALUES_EQUAL(bytes.at(3), 0);
         const auto& assembled = merged.GetMetasteps(0).GetSteps(1).GetAssemble();
         UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 2);
         const auto& zstdStats = assembled.GetColumns(0);
@@ -382,24 +378,28 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         UNIT_ASSERT_VALUES_EQUAL(filter.GetInputRows().GetSum(), 27);
         UNIT_ASSERT_VALUES_EQUAL(filter.GetOutputRows().GetCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(filter.GetOutputRows().GetSum(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(filter.ColumnIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(filter.ColumnIdsSize(), 3);
         UNIT_ASSERT_VALUES_EQUAL(filter.GetColumnIds(0), 1);
+        UNIT_ASSERT_VALUES_EQUAL(filter.GetColumnIds(1), 2);
+        UNIT_ASSERT_VALUES_EQUAL(filter.GetColumnIds(2), 3);
 
         for (size_t i = 0; i < 2; ++i) {
             report.Clear();
             scanData.FillCsScanStats(report);
             NKqpProto::TKqpComputeActorExtraStats extra;
             UNIT_ASSERT(report.GetExtra().UnpackTo(&extra));
-            const auto& byTablet = extra.GetCsScanStats().GetByTablet();
-            UNIT_ASSERT_VALUES_EQUAL(byTablet.size(), 2);
-            const auto& packedFetch = byTablet.at(firstTablet).GetMetasteps(0).GetSteps(0).GetFetchColumns();
-            UNIT_ASSERT_VALUES_EQUAL(packedFetch.ReadBytesPerColumnSize(), 2);
+            UNIT_ASSERT(extra.HasCsScanStats());
+            const auto& packed = extra.GetCsScanStats();
+            const auto& packedStep = packed.GetMetasteps(0).GetSteps(0);
+            UNIT_ASSERT_VALUES_EQUAL(packedStep.GetCalls(), 14);
+            const auto& packedFetch = packedStep.GetFetchColumns();
+            UNIT_ASSERT_VALUES_EQUAL(packedFetch.ReadBytesPerColumnSize(), 3);
             UNIT_ASSERT_VALUES_EQUAL(packedFetch.GetReadBytesPerColumn().at(1), 40);
             UNIT_ASSERT_VALUES_EQUAL(packedFetch.GetReadBytesPerColumn().at(2), 0);
-            const auto& packedAssembled = byTablet.at(firstTablet).GetMetasteps(0).GetSteps(1).GetAssemble();
+            UNIT_ASSERT_VALUES_EQUAL(packedFetch.GetReadBytesPerColumn().at(3), 0);
+            const auto& packedAssembled = packed.GetMetasteps(0).GetSteps(1).GetAssemble();
             UNIT_ASSERT_VALUES_EQUAL(packedAssembled.SerializeAsString(), assembled.SerializeAsString());
-            UNIT_ASSERT_VALUES_EQUAL(byTablet.at(firstTablet).GetMetasteps(1).SerializeAsString(), merged.GetMetasteps(1).SerializeAsString());
-            UNIT_ASSERT_VALUES_EQUAL(byTablet.at(secondTablet).SerializeAsString(), otherBefore);
+            UNIT_ASSERT_VALUES_EQUAL(packed.GetMetasteps(1).SerializeAsString(), merged.GetMetasteps(1).SerializeAsString());
         }
     }
 

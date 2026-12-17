@@ -184,6 +184,11 @@ void TKqpScanFetcherActor::HandleExecute(TEvKqpCompute::TEvScanData::TPtr& ev) {
     TInstant startTime = TActivationContext::Now();
     if (ev->Get()->Finished) {
         state->State = EShardState::PostRunning;
+        if (ev->Get()->CsScanStats && TableKind == ETableKind::Olap &&
+            RuntimeSettings.StatsMode >= NDqProto::DQ_STATS_MODE_PROFILE) {
+            Send(ComputeActorIds[CS_STATS_RECIPIENT_INDEX],
+                new TEvScanExchange::TEvSendScanStats(std::move(*ev->Get()->CsScanStats)));
+        }
     }
 
     ev->Get()->ArrowBatch = NArrow::ClaimMemoryOwnership(ev->Get()->ArrowBatch);
@@ -513,12 +518,8 @@ bool TKqpScanFetcherActor::SendGlobalFail(
 
 bool TKqpScanFetcherActor::SendScanFinished() {
     EndQueryTraceSpan(ScanSpan, Ydb::StatusIds::SUCCESS);
-    for (size_t i = 0; i < ComputeActorIds.size(); ++i) {
-        auto event = MakeHolder<TEvScanExchange::TEvFetcherFinished>();
-        if (Y_UNLIKELY(i == CS_STATS_RECIPIENT_INDEX)) {
-            event->CsScanStats = std::move(CsScanStats);
-        }
-        Send(ComputeActorIds[i], event.Release());
+    for (const auto& actorId : ComputeActorIds) {
+        Send(actorId, new TEvScanExchange::TEvFetcherFinished());
     }
     return true;
 }
@@ -638,9 +639,6 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
 
     state->LastKey = std::move(msg.LastKey);
     state->LastCursorProto = std::move(msg.LastCursorProto);
-    if (msg.CsScanStats) {
-        CsScanStats.push_back({ state->TabletId, std::move(*msg.CsScanStats) });
-    }
     const ui64 rowsCount = msg.GetRowsCount();
     ++BlocksReceived;
     if (msg.ArrowBatch) {

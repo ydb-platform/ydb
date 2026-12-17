@@ -2,6 +2,7 @@
 
 #include <ydb/library/actors/core/actor.h>
 #include <util/generic/array_ref.h>
+#include <utility>
 #include <ydb/core/protos/tx.pb.h>
 
 namespace NKikimrHive {
@@ -14,6 +15,10 @@ namespace NKikimr::NSchemeShard::NExportPrepare {
 // Offsets select tablets in a reserved range. Set sparse when retrying specific indices.
 NActors::IActor* CreateTabletBatchRequest(NActors::TActorId owner, ui64 hive, const NKikimrHive::TEvCreateTablet& range,
     TArrayRef<const ui32> offsets, bool sparse, const NKikimrTx::TMessageSeqNo& seqNo = {});
+
+// Tuples are (owner index, expected TabletID) from an acknowledged create.
+NActors::IActor* CreateTabletBootCheck(NActors::TActorId owner, ui64 hive, ui64 shardOwner,
+    TArrayRef<const std::pair<ui64, ui64>> tablets);
 
 struct TCleanupTarget {
     ui64 ShardOwner;

@@ -562,6 +562,36 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         UNIT_ASSERT_VALUES_EQUAL(result.status(), Ydb::StatusIds::UNSUPPORTED);
     }
 
+    Y_UNIT_TEST(AlterDatabaseForwardsReadOnlyErrorsAndIssues) {
+        TCmsRpcEnv env;
+        TBlockEvents<TEvConsole::TEvAlterTenantRequest> alterations(env.Runtime);
+        for (const auto mode : {TOperationParams::SYNC, TOperationParams::ASYNC}) {
+            for (const auto status : {Ydb::StatusIds::BAD_REQUEST, Ydb::StatusIds::UNAVAILABLE}) {
+                Ydb::Cms::AlterDatabaseRequest request;
+                request.set_data_read_only(true);
+                request.mutable_operation_params()->set_operation_mode(mode);
+                auto future = StartAlterRpc(env.Runtime, std::move(request));
+                env.Runtime.WaitFor("AlterDatabase request to Console", [&] { return !alterations.empty(); }, TDuration::Seconds(30));
+
+                const TString issue = status == Ydb::StatusIds::BAD_REQUEST
+                    ? "idempotency_key and operation_params.labels[uid] must match"
+                    : "A data_read_only operation for this state is already in progress";
+                TOperation rejected;
+                rejected.set_ready(true);
+                rejected.set_status(status);
+                rejected.add_issues()->set_message(issue);
+                env.Reply<TEvConsole::TEvAlterTenantResponse>(alterations.front(), rejected);
+                alterations.pop_front();
+
+                const auto operation = env.Runtime.WaitFuture(future, TDuration::Seconds(30)).operation();
+                UNIT_ASSERT(operation.ready());
+                UNIT_ASSERT_VALUES_EQUAL(operation.status(), status);
+                UNIT_ASSERT_VALUES_EQUAL(operation.issues_size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(operation.issues(0).message(), issue);
+            }
+        }
+    }
+
     Y_UNIT_TEST(RemoveDatabaseForwardsReadOnlyRejections) {
         using TRemoveRpc = TGrpcRequestOperationCall<Ydb::Cms::RemoveDatabaseRequest, Ydb::Cms::RemoveDatabaseResponse>;
         TCmsRpcEnv env;
@@ -700,8 +730,8 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         UNIT_ASSERT_VALUES_EQUAL(cancelled.id(), freeze.id());
         UNIT_ASSERT_VALUES_EQUAL_C(cancelled.status(), Ydb::StatusIds::CANCELLED, cancelled.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+        env.WaitProgress(thawId, "OPEN");
         UNIT_ASSERT(!thawWaiter.IsReady());
-        UNIT_ASSERT(!env.Get(thawId).ready());
         const TString writeSql = "UPSERT INTO `Table` (key, value) VALUES (2, 20);";
         UNIT_ASSERT(!env.Write(writeSql).IsSuccess());
 
@@ -721,6 +751,38 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         const auto write = env.Write(writeSql);
         UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
+        const auto completedThaw = env.Get(thawId);
+        UNIT_ASSERT(completedThaw.ready());
+        UNIT_ASSERT_VALUES_EQUAL(completedThaw.status(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(!completedThaw.has_metadata());
+    }
+
+    Y_UNIT_TEST(DistributedWriteSucceedsAfterThawRetry) {
+        TEnv env;
+        const auto [shards, tableId] = env.CreateTable();
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+        const auto freeze = env.SetDataReadOnly(true, TOperationParams::SYNC);
+        UNIT_ASSERT_VALUES_EQUAL(freeze.status(), Ydb::StatusIds::SUCCESS);
+
+        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
+            auto& result = ev->Get()->Record;
+            if (result.GetTabletId() == shards.front()
+                && result.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::OPEN
+                && result.GetReady() && result.GetStatus() == Ydb::StatusIds::SUCCESS)
+            {
+                result.SetStatus(Ydb::StatusIds::UNAVAILABLE);
+                result.SetIssue("Injected read-write failure");
+            }
+        });
+        const auto failed = env.SetDataReadOnly(false, TOperationParams::SYNC);
+        UNIT_ASSERT_VALUES_EQUAL(failed.status(), Ydb::StatusIds::UNAVAILABLE);
+        failure.Remove();
+        const auto thaw = env.SetDataReadOnly(false, TOperationParams::SYNC);
+        UNIT_ASSERT_VALUES_EQUAL(thaw.status(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(thaw.id() != failed.id());
+        const auto write = env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10), (2147483648, 20);");
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), "key = 1, value = 10\nkey = 2147483648, value = 20\n");
     }
 
     Y_UNIT_TEST(SyncTimeoutDoesNotCancelDurableOperation) {
@@ -814,12 +876,15 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         };
         checkProgress();
         RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+        blockedShards.clear();
+        cdcIssue = "CDC delivery still held after Console restart";
+        checkProgress();
         RebootTablet(env.Runtime, tableId.PathId.OwnerId, env.Sender);
         for (const auto shard : shards) {
             RebootTablet(env.Runtime, shard, env.Sender);
         }
         blockedShards.clear();
-        cdcIssue = "CDC delivery still held after restart";
+        cdcIssue = "CDC delivery still held after all tablet restarts";
         checkProgress();
         UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
         const auto retried = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "restart");
@@ -908,10 +973,12 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
             const auto initialScheme = env.Kikimr.GetTestClient().Describe(&env.Runtime, Database);
             UNIT_ASSERT_C(initialScheme.GetStatus() == NKikimrScheme::StatusSuccess, initialScheme.DebugString());
             const auto& initialDomain = initialScheme.GetPathDescription().GetDomainDescription();
+            const TString writeSql = "UPSERT INTO `Table` (key, value) VALUES (1, 10);";
             for (const bool reboot : {false, true}) {
                 if (reboot) {
                     RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
                 }
+                UNIT_ASSERT(!env.Write(writeSql).IsSuccess());
                 const auto rejected = env.Alter(quotas);
                 UNIT_ASSERT(rejected.ready());
                 UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::PRECONDITION_FAILED, rejected.DebugString());
@@ -930,6 +997,8 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
 
             const auto readWrite = env.SetDataReadOnly(false);
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+            const auto write = env.Write(writeSql);
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
             const auto generation = env.DatabaseStatus().generation();
             const auto accepted = env.Alter(quotas);
             UNIT_ASSERT_VALUES_EQUAL_C(accepted.status(), Ydb::StatusIds::SUCCESS, accepted.DebugString());

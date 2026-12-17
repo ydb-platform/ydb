@@ -63,6 +63,7 @@ struct TEnv {
     ui64 FreezeRequests = 0;
     ui64 ThawRequests = 0;
     ui64 NavigationRequests = 0;
+    THashMap<ui64, THashSet<ui64>> RequestedPathIds;
     TTestActorRuntime::TEventObserverHolder NavigationObserver;
     TTestActorRuntime::TEventObserverHolder SchemeShardObserver;
 
@@ -84,6 +85,7 @@ struct TEnv {
             auto& count = freeze ? FreezeRequests : ThawRequests;
             worker = ev->Sender;
             ++count;
+            RequestedPathIds[request.GetEpoch()].insert(request.GetPathId());
 
             const auto& status = freeze ? FreezeStatus : ThawStatus;
             auto reply = MakeHolder<TFreezeResult>();
@@ -595,6 +597,27 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         TEnv env;
         const TString otherDatabase = TENANT1_2_NAME;
         env.CreateDatabase(otherDatabase, "hdd-1");
+        auto describePathId = [&](const TString& path) {
+            auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeScheme>(path);
+            env.Runtime.SendToPipe(env.SchemeShard, env.Sender, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto response = env.Receive<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>();
+            const auto& description = response->Get()->GetRecord();
+            UNIT_ASSERT_C(description.GetStatus() == NKikimrScheme::StatusSuccess, description.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathOwnerId(), env.SchemeShard);
+            UNIT_ASSERT_C(description.GetPathId(), description.ShortDebugString());
+            return description.GetPathId();
+        };
+        const auto firstPathId = describePathId(Database);
+        const auto secondPathId = describePathId(otherDatabase);
+        UNIT_ASSERT(firstPathId != secondPathId);
+        auto checkPath = [&](const TOperation& operation, ui64 expectedPathId) {
+            const NOperationId::TOperationId id(operation.id());
+            const auto& epochs = id.GetValue("txid");
+            UNIT_ASSERT_VALUES_EQUAL(epochs.size(), 1);
+            const auto& paths = env.RequestedPathIds.at(FromString<ui64>(*epochs.front()));
+            UNIT_ASSERT_VALUES_EQUAL(paths.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(*paths.begin(), expectedPathId);
+        };
         auto setOtherDataReadOnly = [&](bool readOnly, const TString& key) {
             Ydb::Cms::AlterDatabaseRequest request;
             request.set_path(otherDatabase);
@@ -608,6 +631,8 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         UNIT_ASSERT(first.id() != second.id());
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(first.id()).status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(second.id()).status(), Ydb::StatusIds::SUCCESS);
+        checkPath(first, firstPathId);
+        checkPath(second, secondPathId);
         env.Reboot();
         UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, "shared-key").id(), first.id());
         UNIT_ASSERT_VALUES_EQUAL(setOtherDataReadOnly(true, "shared-key").id(), second.id());
@@ -618,6 +643,8 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         UNIT_ASSERT(readWriteFirst.id() != readWriteSecond.id());
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWriteFirst.id()).status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWriteSecond.id()).status(), Ydb::StatusIds::SUCCESS);
+        checkPath(readWriteFirst, firstPathId);
+        checkPath(readWriteSecond, secondPathId);
     }
 
     Y_UNIT_TEST(RecreatedDatabaseHasIndependentIdempotencyKeys) {

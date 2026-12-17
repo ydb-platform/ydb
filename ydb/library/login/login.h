@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -244,15 +245,15 @@ public:
 
     TValidateTokenResponse ValidateToken(const TValidateTokenRequest& request);
 
-    TBasicResponse CreateUser(const TCreateUserRequest& request);
+    TBasicResponse CreateUser(const TCreateUserRequest& request, const std::function<TString()>& additionalCheck = {});
     TBasicResponse ModifyUser(const TModifyUserRequest& request);
     TRemoveUserResponse RemoveUser(const TString& user);
     bool CheckUserExists(const TString& user);
 
-    TBasicResponse CreateGroup(const TCreateGroupRequest& request);
+    TBasicResponse CreateGroup(const TCreateGroupRequest& request, const std::function<TString()>& additionalCheck = {});
     TBasicResponse AddGroupMembership(const TAddGroupMembershipRequest& request);
     TBasicResponse RemoveGroupMembership(const TRemoveGroupMembershipRequest& request);
-    TRenameGroupResponse RenameGroup(const TRenameGroupRequest& request);
+    TRenameGroupResponse RenameGroup(const TRenameGroupRequest& request, const std::function<TString()>& additionalCheck = {});
     TRemoveGroupResponse RemoveGroup(const TString& group);
     bool CheckGroupExists(const TString& group);
 

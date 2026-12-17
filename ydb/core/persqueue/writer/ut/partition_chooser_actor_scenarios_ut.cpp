@@ -1171,6 +1171,62 @@ void SetupMigration(TEnv& env, bool split = false) {
     env.RegisterBalancer(new TTabletMock());
 }
 
+Y_UNIT_TEST(MigrationPhase2_LocalHitUpdatesAndRefreshesOnlyLocalRow) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SelectPartition = 1;
+    settings.SelectSeqNo = 17;
+    TEnv env(false, true, settings);
+    env.Runtime.GetAppData().FeatureFlags.SetEnablePartitionMappingTableMigrationPhase2(true);
+    SetupMigration(env, true);
+    const auto actor = env.StartSm("A_source");
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
+    UNIT_ASSERT(result->SeqNo);
+    UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 17);
+
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Tx, "/Root/local-tx");
+    env.Runtime.Send(new IEventHandle(actor, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
+    env.Runtime.DispatchEvents();
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 3);
+    UNIT_ASSERT(queries[2].Tx.empty());
+    for (const auto& query : queries) {
+        UNIT_ASSERT_VALUES_EQUAL(query.Database, "/Root/local");
+        UNIT_ASSERT(query.Query.Contains("`.metadata/SourceIdMeta2`"));
+    }
+    for (size_t i : {1u, 2u}) {
+        UNIT_ASSERT(queries[i].Query.Contains("SET AccessTime = $AccessTime"));
+        UNIT_ASSERT_VALUES_EQUAL(queries[i].Partition, 1);
+    }
+}
+
+Y_UNIT_TEST(MigrationPhase2_LocalMissCreatesOnlyLocalRow) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.SharedPartition = 1;
+    TEnv env(false, true, settings);
+    env.Runtime.GetAppData().FeatureFlags.SetEnablePartitionMappingTableMigrationPhase2(true);
+    SetupMigration(env);
+    env.StartOld("source", 0);
+    auto result = env.WaitResult();
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 0);
+    const auto& queries = env.Kqp->Queries;
+    UNIT_ASSERT_VALUES_EQUAL(queries.size(), 2);
+    for (const auto& query : queries) {
+        UNIT_ASSERT_VALUES_EQUAL(query.Database, "/Root/local");
+        UNIT_ASSERT(query.Query.Contains("`.metadata/SourceIdMeta2`"));
+        UNIT_ASSERT_VALUES_EQUAL(query.Topic, "0+42");
+    }
+    UNIT_ASSERT(queries[0].Query.Contains("SELECT"));
+    UNIT_ASSERT(queries[1].Query.Contains("UPSERT"));
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Tx, "/Root/local-tx");
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Partition, 0);
+}
+
 Y_UNIT_TEST(MigrationPhase1_LocalHitUpdatesAccessTimeAndRefreshesBoth) {
     TKqpSettings settings;
     settings.Migration = true;

@@ -12,6 +12,39 @@ struct TTestTabletState {
     bool HasChunkState = false;
     bool CanRetire() const { return !HasChunkState; }
 };
+
+class TTabletStatsTestEnv {
+    TTestActorSystem Runtime{1};
+    TActorId Owner;
+    TActorId Actor;
+
+public:
+    TTabletStatsTestEnv() {
+        Runtime.Start();
+        Owner = Runtime.AllocateEdgeActor(1);
+        Actor = Runtime.Register(CreateTabletStatsActor(Owner), 1);
+    }
+
+    ~TTabletStatsTestEnv() {
+        Runtime.Stop();
+    }
+
+    TTabletStats PublishAndRead(std::vector<TTabletStatsSample> samples, ui64 tabletId) {
+        Runtime.Send(new IEventHandle(Actor, Owner, new TEvTabletStatsChanged()), 1);
+        Runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(Owner, false);
+        auto batch = std::make_unique<TEvTabletStatsBatch>();
+        batch->Samples = std::move(samples);
+        Runtime.Send(new IEventHandle(Actor, Owner, batch.release()), 1);
+
+        auto request = std::make_unique<TEvGetTabletStats>();
+        request->TabletId = tabletId;
+        Runtime.Send(new IEventHandle(Actor, Owner, request.release()), 1);
+        auto reply = Runtime.WaitForEdgeActorEvent<TEvTabletStats>(Owner, false);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Tablets.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Tablets.front().TabletId, tabletId);
+        return reply->Get()->Tablets.front();
+    }
+};
 }
 
 Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
@@ -37,7 +70,9 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         stats.AddIo(42, ETabletOperation::Sync, 8, 32768, start);
         auto batch = stats.Collect(start + TDuration::Seconds(2));
         UNIT_ASSERT_VALUES_EQUAL(batch.size(), 1);
-        auto rate = CalculateTabletIoRate(batch[0].Previous[2], batch[0].Current[2], batch[0].Elapsed);
+        TTabletStatsTestEnv env;
+        const auto row = env.PublishAndRead(batch, 42);
+        const auto& rate = row.Rates[static_cast<size_t>(ETabletOperation::Sync)];
         UNIT_ASSERT_VALUES_EQUAL(rate.Iops, 4);
         UNIT_ASSERT_VALUES_EQUAL(rate.BytesPerSecond, 16384);
         stats.Collect(start + TDuration::Seconds(3));
@@ -83,19 +118,20 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         stats.AddChunks(1, 2, start);
         stats.AddChunks(2, 3, start);
         stats.AddIo(2, ETabletOperation::Read, 10, 1000, start);
+        TTabletStatsTestEnv env;
         for (int second = 1; second <= 5; ++second) {
             stats.AddIo(1, ETabletOperation::Write, 1, 100, start + TDuration::Seconds(second));
             const auto batch = stats.Collect(start + TDuration::Seconds(second));
             UNIT_ASSERT_VALUES_EQUAL(batch.size(), second <= 3 ? 2 : 1);
-            if (second == 2 || second == 3) {
-                const auto& idle = batch[1];
-                UNIT_ASSERT_VALUES_EQUAL(idle.TabletId, 2);
-                UNIT_ASSERT_VALUES_EQUAL(idle.Chunks, 3);
-                UNIT_ASSERT(!idle.Retired);
-                const auto rate = CalculateTabletIoRate(idle.Previous[0], idle.Current[0], idle.Elapsed);
-                UNIT_ASSERT_VALUES_EQUAL(rate.Iops, 0);
-                UNIT_ASSERT_VALUES_EQUAL(rate.BytesPerSecond, 0);
+            if (second <= 3) {
+                UNIT_ASSERT_VALUES_EQUAL(batch[1].TabletId, 2);
+                UNIT_ASSERT_VALUES_EQUAL(batch[1].Chunks, 3);
+                UNIT_ASSERT(!batch[1].Retired);
             }
+            const auto row = env.PublishAndRead(batch, 2);
+            const auto& rate = row.Rates[static_cast<size_t>(ETabletOperation::Read)];
+            UNIT_ASSERT_VALUES_EQUAL(rate.Iops, second == 1 ? 10 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(rate.BytesPerSecond, second == 1 ? 1000 : 0);
             UNIT_ASSERT(stats.NextDeadline());
         }
         UNIT_ASSERT_VALUES_EQUAL(stats.Size(), 2);
@@ -129,13 +165,25 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
     }
 
     Y_UNIT_TEST(RateNormalizationAndCounterReset) {
+        TTabletStatsTestEnv env;
+        const auto check = [&](TTabletIoCounters previous, TTabletIoCounters current, TDuration elapsed,
+                float expectedIops, float expectedBytesPerSecond) {
+            constexpr size_t read = static_cast<size_t>(ETabletOperation::Read);
+            TTabletStatsSample sample;
+            sample.TabletId = 42;
+            sample.Previous[read] = previous;
+            sample.Current[read] = current;
+            sample.Elapsed = elapsed;
+            const auto row = env.PublishAndRead({sample}, sample.TabletId);
+            UNIT_ASSERT_VALUES_EQUAL(row.Rates[read].Iops, expectedIops);
+            UNIT_ASSERT_VALUES_EQUAL(row.Rates[read].BytesPerSecond, expectedBytesPerSecond);
+        };
+
         constexpr ui64 baseline = 1ull << 60;
-        const auto rate = CalculateTabletIoRate({baseline, baseline}, {baseline + 3, baseline + 1000},
-            TDuration::MilliSeconds(250));
-        UNIT_ASSERT_VALUES_EQUAL(rate.Iops, 12);
-        UNIT_ASSERT_VALUES_EQUAL(rate.BytesPerSecond, 4000);
-        UNIT_ASSERT_VALUES_EQUAL(CalculateTabletIoRate({}, {1, 1}, {}).Iops, 0);
-        UNIT_ASSERT_VALUES_EQUAL(CalculateTabletIoRate({2, 2}, {1, 3}, TDuration::Seconds(1)).BytesPerSecond, 0);
+        check({baseline, baseline}, {baseline + 3, baseline + 1000}, TDuration::MilliSeconds(250), 12, 4000);
+        check({}, {1, 1}, TDuration::Zero(), 0, 0);
+        check({2, 2}, {1, 3}, TDuration::Seconds(1), 0, 0);
+        check({2, 2}, {3, 1}, TDuration::Seconds(1), 0, 0);
     }
 
     Y_UNIT_TEST(BacklogIsNotIdleAndChangesDuringCollectionSurvive) {

@@ -14,16 +14,6 @@ struct TTabletIoRate {
     float BytesPerSecond = 0;
 };
 
-inline TTabletIoRate CalculateTabletIoRate(const TTabletIoCounters& previous,
-        const TTabletIoCounters& current, TDuration elapsed) {
-    if (!elapsed || current.Requests < previous.Requests || current.Bytes < previous.Bytes) {
-        return {};
-    }
-    const double seconds = elapsed.MicroSeconds() / 1e6;
-    return {static_cast<float>((current.Requests - previous.Requests) / seconds),
-        static_cast<float>((current.Bytes - previous.Bytes) / seconds)};
-}
-
 struct TTabletStats {
     ui64 TabletId = 0;
     ui64 DataMappedChunks = 0;

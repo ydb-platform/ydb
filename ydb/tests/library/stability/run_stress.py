@@ -67,7 +67,7 @@ class StressRunExecutor:
 
         Supported variables:
         - {node_host} - node host
-        - {bridge_pile_name} - bridge pile of the target node
+        - {bridge_pile_arg} - optional bridge pile argument of the target node
         - {slot_kafka_port} - kafka proxy port of a random compute slot on the same host
         - {iteration_num} - iteration number
         - {thread_id} - thread ID (usually node host)
@@ -109,10 +109,10 @@ class StressRunExecutor:
             "{test_run_uuid}": self.test_run_uuid or "",
         }
 
-        if "{bridge_pile_name}" in command_args_template:
-            if not target_node.bridge_pile_name:
-                raise ValueError(f"Missing bridge pile for workload host {node_host}")
-            substitutions["{bridge_pile_name}"] = shlex.quote(target_node.bridge_pile_name)
+        if "{bridge_pile_arg}" in command_args_template:
+            # When the viewer omits the name, let NodeBroker resolve the implicit pile.
+            pile = target_node.bridge_pile_name
+            substitutions["{bridge_pile_arg}"] = "" if pile is None else f"--bridge-pile-name={shlex.quote(pile)}"
 
         if "{slot_kafka_port}" in command_args_template:
             kafka_ports = [

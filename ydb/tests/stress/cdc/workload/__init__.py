@@ -87,9 +87,10 @@ class WorkloadAlterTable(WorkloadBase):
                 expected_issue = 'Column: "extra" already exists' if adding else 'Column "extra" does not exist'
                 if expected_issue not in str(error).replace(r'\"', '"'):
                     raise
-            with self.lock:
-                self.state = self.State.next(self.state)
-                self.altered += 1
+            else:
+                with self.lock:
+                    self.altered += 1
+            self.state = self.State.next(self.state)
 
     def get_workload_thread_funcs(self):
         return [self._alter_table_loop]

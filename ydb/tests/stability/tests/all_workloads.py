@@ -56,7 +56,7 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "grpc://{node_host}:2135",
                 "--mon-endpoint", "http://{node_host}:8765",
-            ] + (['--bridge-pile-name', '{bridge_pile_name}'] if is_bridge else []),
+            ] + (['{bridge_pile_arg}'] if is_bridge else []),
             'local_path': 'ydb/tests/stress/node_broker/node_broker'
         },
         'Olap': {

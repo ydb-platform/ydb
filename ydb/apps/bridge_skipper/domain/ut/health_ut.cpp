@@ -295,9 +295,17 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
                 case 0: // Still within TTL, but before this generation was observed.
                     s.Replies.SelfChecks.back().SentAt = TMonotonic::Seconds(99);
                     break;
-                case 1:
-                    s.Replies.SelfChecks.back().SentAt = s.Now - s.Params.EvidenceTtl;
+                case 1: {
+                    // Observe this generation while the fallback reply is fresh.
+                    const auto evaluation = s.Evaluate();
+                    AssertVerdict(evaluation, "a", EPileVerdict::Failed);
+                    UNIT_ASSERT(evaluation.Piles.at("a").FailureEvidence == EFailureEvidence::Storage);
+                    s.Now = s.Now + s.Params.EvidenceTtl;
+                    for (auto& reply : s.Replies.Connectivity) {
+                        reply.Report.SentAt = s.Now;
+                    }
                     break;
+                }
                 case 2:
                     s.Replies.Endpoints.back().Identity = EEndpointIdentity::Mismatch;
                     break;
@@ -504,7 +512,14 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
                 case 9: s.Replies.SelfChecks.front().ResponderPile.reset(); break;
                 case 10: s.Replies.Endpoints.front().Current = false; break;
                 case 11: s.Replies.Endpoints.front().Identity = EEndpointIdentity::Mismatch; break;
-                case 12: s.Replies.SelfChecks.front().SentAt = s.Now - s.Params.EvidenceTtl; break;
+                case 12: {
+                    // Expire a reply that was sent in the observed generation.
+                    const auto evaluation = s.Evaluate();
+                    AssertVerdict(evaluation, "b", EPileVerdict::Failed);
+                    UNIT_ASSERT(evaluation.Piles.at("b").FailureEvidence == EFailureEvidence::Fallback);
+                    s.Now = s.Now + s.Params.EvidenceTtl;
+                    break;
+                }
                 case 13: s.Replies.SelfChecks.front().SentAt = TMonotonic::Seconds(99); break;
             }
             UNIT_ASSERT_C(s.Evaluate().Piles.at("b").Verdict == EPileVerdict::Unknown, invalid);

@@ -118,7 +118,7 @@ namespace NKikimr::NDDisk {
     // that shares the key or a data sector. Losing a data sector is a conflict, because such a record may be
     // the live one. The choice is then a guess. A header with a sequence wins: it is newer after an upgrade,
     // but may be older if the other one was written during a rollback. Of two headers without a sequence, the
-    // one with the greater LSN wins.
+    // one with the greater (Generation, Lsn) wins, which says nothing about records of different tablets.
     std::vector<EPersistentBufferRestoreVerdict> SelectRestoredPersistentBufferRecords(
         const TPersistentBufferRestoreCandidates& candidates)
     {

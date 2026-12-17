@@ -385,6 +385,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         if ((canReplace || it == Self->SchemaBarriers.end()) && DropsCancellingIndex(key, schema)) {
             YDB_LOG_NOTICE_CTX(ctx, "Defer schema report that drops an index until its build cancellation completes",
                 {"worker", id});
+            Self->TargetsWithDeferredSchemaReport.insert(key);
             return canReplace ? &it->second : nullptr;
         }
 
@@ -440,6 +441,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             );
 
             it = Self->SchemaBarriers.emplace(key, std::move(barrier)).first;
+            Self->TargetsWithDeferredSchemaReport.erase(key);
         }
 
         return &it->second;
@@ -785,6 +787,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 if (DropsCancellingIndex(key, schema)) {
                     YDB_LOG_NOTICE_CTX(ctx, "Defer index reconciliation that drops an index until its build cancellation completes",
                         {"worker", id});
+                    Self->TargetsWithDeferredSchemaReport.insert(key);
                     return;
                 }
 
@@ -792,6 +795,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 // left collection without the index snapshot. Reconcile it
                 // before accepting another report or releasing its workers.
                 barrier.Schema.MutableIndexes()->CopyFrom(schema.GetIndexes());
+                Self->TargetsWithDeferredSchemaReport.erase(key);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString())
                 );

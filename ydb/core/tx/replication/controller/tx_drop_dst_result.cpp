@@ -192,6 +192,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
 
     const auto key = std::make_pair(rid, targetId);
     CompleteWorkerSets.erase(key);
+    TargetsWithDeferredSchemaReport.erase(key);
     if (auto it = ChecksumStates.find(key); it != ChecksumStates.end()) {
         it->second.Remove(key, db);
         ChecksumStates.erase(it);

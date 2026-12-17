@@ -99,6 +99,12 @@ export function createMetricChartCursorGroup(){
   update(source,time){for(const chart of charts)if(chart!==source)chart.setCursor(time,{replacePinned:true});},
  };
 }
+// Milliseconds are shown when axis ticks are closer than one second; the tooltip follows the last tick step.
+const MILLISECOND_TICK_MS=1000;
+const timeOptions=ms=>ms?{hour:'numeric',minute:'numeric',second:'numeric',fractionalSecondDigits:3}:undefined;
+const tickStep=ticks=>ticks.length>1?Math.min(...ticks.slice(1).map((t,i)=>t-ticks[i])):Infinity;
+function formatAxisTime(time,step){const ms=step<MILLISECOND_TICK_MS;return new Date(ms?Math.round(time):Math.floor(time)).toLocaleTimeString(undefined,timeOptions(ms));}
+function formatTooltipTime(time,step){const ms=step<MILLISECOND_TICK_MS,options=timeOptions(ms);return new Date(ms?Math.round(time):Math.floor(time)).toLocaleString(undefined,options&&{year:'numeric',month:'numeric',day:'numeric',...options});}
 export function createMetricChart(chart,options={}){
  const hidden=new Set();
  if(!document.querySelector('link[data-metric-chartkit]')){const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./chartkit.css',import.meta.url).href;link.dataset.metricChartkit='';document.head.append(link);}
@@ -117,6 +123,7 @@ export function createMetricChart(chart,options={}){
   tooltipLayer?.remove();tooltipLayer=null;drawCursor=()=>{};cursorPinned=false;releaseTooltip=()=>{};
   chart.replaceChildren();
   const {begin,end,title,emptyText}=data;
+  let lastTickStep=Infinity; // tooltip precision follows the ticks of this rendering
   const active=data.series.filter(s=>!hidden.has(s.key)).map(s=>({...s,type:s.type||settings.type,fill:s.fill??settings.fill,display:formatSeriesName(s,s.format??settings.format)}));
   const areas=active.filter(s=>s.type==='area'),prepared=prepareChartKitSeries(active,begin,end);
   if(!prepared.hasValues){chart.append(text('div',data.series.length&&!active.length?'No visible series. Select rows in the legend.':emptyText||'No retained numeric samples in this interval','ymc-empty'));renderLegend();return;}
@@ -133,7 +140,7 @@ export function createMetricChart(chart,options={}){
     libraryConfig:{
      chart:{size:{height:H,padding:[20,20,0,0]},timeMultiplier:1,select:{zoom:false}},
      scales:{x:{range:()=>[begin,end]},y:{range:()=>[lo,hi]}},
-     axes:{x:{font:'12px Arial',size:45,values:(_,ticks)=>ticks.map(t=>new Date(t).toLocaleTimeString())},y:{font:'12px Arial',size:axisWidth,values:(_,ticks)=>ticks.map(format)}},
+     axes:{x:{font:'12px Arial',size:45,values:(_,ticks)=>{lastTickStep=tickStep(ticks);return ticks.map(t=>formatAxisTime(t,lastTickStep));}},y:{font:'12px Arial',size:axisWidth,values:(_,ticks)=>ticks.map(format)}},
      bands:prepared.bands,legend:{show:false},tooltip:{show:false},markers:{show:false},cursor:{x:{visible:false},y:{visible:false},maxMarkers:0},
     },
    },widget=>{
@@ -159,7 +166,7 @@ export function createMetricChart(chart,options={}){
   const setPinned=value=>{pinned=value;cursorPinned=value;tip.classList.toggle('ymc-tooltip-pinned',value);if(value)options.onPin?.();const hint=tip.querySelector('footer');if(hint)hint.textContent=value?'Pinned. Click the chart again to move the tooltip.':'Click the chart to pin the tooltip.';};
   releaseTooltip=()=>{setPinned(false);tip.hidden=true;};
   function renderTooltip(){
-   const {time,rows,nearest}=tooltipData;tip.replaceChildren();const header=text('header',''),close=text('button','Close');close.type='button';close.setAttribute('aria-label','Close tooltip');close.addEventListener('click',()=>{setPinned(false);tip.hidden=true;cursorTime=null;drawCursor();publishCursor(null);});header.append(text('strong',new Date(time).toLocaleString()),close);tip.append(header);
+   const {time,rows,nearest}=tooltipData;tip.replaceChildren();const header=text('header',''),close=text('button','Close');close.type='button';close.setAttribute('aria-label','Close tooltip');close.addEventListener('click',()=>{setPinned(false);tip.hidden=true;cursorTime=null;drawCursor();publishCursor(null);});header.append(text('strong',formatTooltipTime(time,Number.isFinite(lastTickStep)?lastTickStep:(end-begin)/10)),close);tip.append(header);
    const table=document.createElement('table'),head=document.createElement('thead'),headRow=document.createElement('tr');for(const [key,title] of [['name','Series'],['value','Value']]){const cell=document.createElement('th'),button=text('button',title+(tooltipSort===key?(tooltipDirection<0?' \u2193':' \u2191'):''),'ymc-sort');button.type='button';button.addEventListener('click',()=>{tooltipDirection=tooltipSort===key?-tooltipDirection:key==='value'?-1:1;tooltipSort=key;renderTooltip();});cell.append(button);headRow.append(cell);}head.append(headRow);table.append(head);const body=document.createElement('tbody');
    const ordered=tooltipSort==='series'?rows:[...rows].sort((a,b)=>{if(tooltipSort==='name')return tooltipDirection*(a.series.display).localeCompare(b.series.display);const av=a.point&&a.point.value,bv=b.point&&b.point.value;return av===null?bv===null?0:1:bv===null?-1:tooltipDirection*(av-bv);});
    for(const row of ordered){const tr=document.createElement('tr');if(row.series.key===nearest)tr.className='ymc-tooltip-nearest';const label=text('td',row.series.display),dot=text('span','','ymc-dot');dot.style.background=row.series.color;label.prepend(dot);tr.append(label,text('td',row.point&&row.point.value!==null?format(row.point.raw):'\u2014'));body.append(tr);}table.append(body);

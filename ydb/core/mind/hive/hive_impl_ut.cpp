@@ -1149,7 +1149,8 @@ Y_UNIT_TEST_SUITE(THiveScatterThresholdStatsTest) {
 // These tests only parse requests. No reset or delete operation is dispatched.
 Y_UNIT_TEST_SUITE(THiveMonDestroyRequestTest) {
     static NActorsProto::TRemoteHttpInfo MakeRequest(const TString& page, const TString& target,
-            const TString& keyData, bool form, bool queryPage = false) {
+            const TString& keyData, bool form, bool queryPage = false)
+    {
         NActorsProto::TRemoteHttpInfo request;
         request.SetMethod(HTTP_METHOD_POST);
         request.SetPath("/app");
@@ -1171,7 +1172,8 @@ Y_UNIT_TEST_SUITE(THiveMonDestroyRequestTest) {
     }
 
     static TMaybe<TMonDestroyTarget> Validate(NActorsProto::TRemoteHttpInfo request,
-            TString& error, bool enabled = true) {
+            TString& error, bool enabled = true)
+    {
         NMon::TEvRemoteHttpInfo event(std::move(request));
         return ValidateMonDestroyRequest(event.GetMethod(), enabled, GetParams(&event), error);
     }

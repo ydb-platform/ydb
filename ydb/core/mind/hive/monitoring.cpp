@@ -4175,7 +4175,10 @@ public:
     }
 };
 
-class TTxMonEvent_KickNode : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_KickNode
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     const TNodeId NodeId;
@@ -4289,7 +4292,10 @@ public:
     }
 };
 
-class TTxMonEvent_DrainNode : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_DrainNode
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     TActorId Source;
@@ -4353,7 +4359,10 @@ public:
     }
 };
 
-class TTxMonEvent_Rebalance : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_Rebalance
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     int MaxMovements = 1000;
@@ -4418,7 +4427,10 @@ public:
     }
 };
 
-class TTxMonEvent_StorageRebalance : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_StorageRebalance
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     TStorageBalancerSettings Settings;
@@ -4482,7 +4494,10 @@ public:
     }
 };
 
-class TTxMonEvent_RebalanceFromScratch : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_RebalanceFromScratch
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     TString TenantName;
@@ -4857,7 +4872,10 @@ public:
     }
 };
 
-class TTxMonEvent_InitMigration : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_InitMigration
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     const TActorId Source;
@@ -5068,7 +5086,10 @@ public:
     }
 };
 
-class TTxMonEvent_MoveTablet : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_MoveTablet
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     const TActorId Source;
@@ -5860,7 +5881,10 @@ public:
 
 };
 
-class TTxMonEvent_ResetTablet : public TTransactionBase<THive>, public TLoggedTransaction {
+class TTxMonEvent_ResetTablet
+    : public TTransactionBase<THive>
+    , public TLoggedTransaction
+{
     class TResetter : public TActorBootstrapped<TResetter> {
         TIntrusivePtr<TTabletStorageInfo> Info;
         const TActorId Source;
@@ -6141,7 +6165,10 @@ public:
 
 // These commands used to launch their actors directly from the monitoring dispatcher.
 // Commit their accepted request before handing it to the asynchronous actor.
-class TTxMonEvent_ActorRequest : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_ActorRequest
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
     THolder<IActor> Actor;
     NJson::TJsonValue Operation;
 
@@ -6412,7 +6439,10 @@ public:
     }
 };
 
-class TTxMonEvent_Subactors : public TTransactionBase<THive>, public TLoggedMonTransaction {
+class TTxMonEvent_Subactors
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
 public:
     const TActorId Source;
     THolder<NMon::TEvRemoteHttpInfo> Event;
@@ -7215,7 +7245,8 @@ public:
 };
 
 TMaybe<TMonDestroyTarget> ValidateMonDestroyRequest(HTTP_METHOD method, bool enabled,
-        const TCgiParameters& params, TString& error) {
+        const TCgiParameters& params, TString& error)
+{
     if (method != HTTP_METHOD_POST) {
         error = "Must use POST request";
         return Nothing();

@@ -15,7 +15,11 @@ This chart installs following resources:
 Select the regular **VDisk job** before choosing a storage pool on the distributed
 storage latency dashboard. Use distinct storage job names for clusters sharing
 a Prometheus data source. The VDisk panels match the selected job and its
-`_async` and `_extended` suffixes. The proxy panels use the database selector.
+`_async` and `_extended` suffixes. Select the database and **DSProxy pool**
+independently for the proxy panels. Each section heading shows its selected
+pool. Update saved links that used
+`var-storagePool=pool-b` for both sets of panels to include
+`var-storagePool=pool-b&var-dsProxyPool=pool-b`.
 
 The default `vdisks` scrape covers foreground latency. On upgraded nodes,
 `vdisks_extended` supplies PutAsyncBlob, GetDiscover and GetAsync latency
@@ -23,8 +27,15 @@ regardless of `ExtendedVDiskCounters`. Detailed counters such as
 `LatencyCompletedCount` require that flag. It defaults to true and changing it
 requires a storage node restart.
 
-During a rolling upgrade, each node serves only one background endpoint.
-The other returns HTTP 204, which Prometheus 2.41 reports as `up=0`.
+If `monitoring_config.database_labels.services` explicitly includes `vdisks` or
+`vdisks_async`, add `vdisks_extended` before upgrading the first node to preserve
+the `database` and `slot` labels. Keep the existing entries while their services
+are in use. Leave the default empty list unchanged.
+
+Each node hosting VDisks populates one background endpoint. An absent
+counter group returns HTTP 204, which Prometheus 2.41 reports as `up=0`.
+Explicit service labels can create an empty group that returns HTTP 200
+and reports `up=1`.
 
 1. Before enabling both jobs, set two time-limited Alertmanager silences to
    suppress `TargetDown` notifications during the rollout. Match
@@ -35,8 +46,9 @@ The other returns HTTP 204, which Prometheus 2.41 reports as `up=0`.
    before upgrading storage nodes. Keep the rest of the list because Helm
    replaces lists on override.
 3. Keep the regular job monitored. Alerts can still fire, and the silences also
-   suppress notifications for real failures. Check that each storage node has
-   one successful background scrape throughout the rollout.
+   suppress notifications for real failures. On each node expected to host VDisks,
+   verify a fresh `vdisks_async_LatencyMs_bucket` or `vdisks_extended_LatencyMs_bucket`
+   sample after each upgrade step. Checking `up` alone can miss an empty response.
 4. After the last upgrade, remove `vdisks_async` and expire both silences.
    The dashboard still reads retained samples from both jobs.
 

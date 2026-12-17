@@ -4,6 +4,11 @@
 #include <ydb/services/metadata/abstract/initialization.h>
 
 namespace NKikimr::NPQ {
+    inline constexpr char LocalSourceIdMetaTablePath[] = ".metadata/SourceIdMeta2";
+
+    TString GetCreateLocalSourceIdMetaQuery();
+    void SetLocalSourceIdMetaPermissions(const TString& database, const NActors::TActorContext& ctx);
+
     // TTL for SourceId mapping rows in TopicPartitionsMapping table (16 days = 1382400 seconds)
     constexpr TDuration SourceIdMappingTtl = TDuration::Days(16);
 

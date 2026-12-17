@@ -76,9 +76,9 @@ int Run(
 {
     using namespace NActors;
     auto snapshots = std::make_shared<TSnapshotStore>();
-    // The flag has process lifetime; the actor and HTTP admission observe the signal directly.
+    // The flag has process lifetime and is shared with the controller.
     const std::shared_ptr<std::atomic<bool>> shutdownRequested(std::shared_ptr<void>{}, &StopRequested);
-    auto admission = std::make_shared<TCommandAdmission>(shutdownRequested);
+    auto admission = std::make_shared<TCommandAdmission>();
     const auto bootId = CreateGuidAsString();
     auto diagnostics = std::make_shared<TDiagnosticStore>(bootId, config.Logging.Level);
     auto tokens = std::make_shared<TTokenSource>(config.Auth.TokenFile, credentials.Token);
@@ -88,6 +88,7 @@ int Run(
     seed->ControllerBootId = bootId;
     seed->Diagnostics = diagnostics;
     seed->BootUtc = TInstant::Now();
+    seed->EvidenceTtl = config.Timing.EvidenceTtl;
     seed->PersistentState = stateFile->GetState();
     seed->GenerationHighWater = seed->PersistentState.GenerationHighWater;
     seed->Selection.Blocker = EBlockerReason::NoView;

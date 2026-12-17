@@ -15,5 +15,4 @@ PEERDIR(
     ydb/library/actors/interconnect/poller
 )
 
-
 END()

@@ -12,10 +12,6 @@
 
 namespace NBridgeSkipper {
 
-TCommandAdmission::TCommandAdmission(std::shared_ptr<const std::atomic<bool>> shutdownRequested)
-    : ShutdownRequested(std::move(shutdownRequested))
-{}
-
 void TCommandAdmission::Open(NActors::TActorId controller) {
     std::lock_guard lock(Mutex);
     Controller = controller;
@@ -28,9 +24,6 @@ void TCommandAdmission::Close() {
 
 std::optional<NActors::TActorId> TCommandAdmission::Read() const {
     std::lock_guard lock(Mutex);
-    if (ShutdownRequested && ShutdownRequested->load()) {
-        return std::nullopt;
-    }
     return Controller;
 }
 

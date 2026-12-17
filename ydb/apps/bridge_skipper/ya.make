@@ -12,5 +12,6 @@ RECURSE(
     domain
     http
     runtime
+    service
     ydbd_mock
 )

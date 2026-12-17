@@ -649,8 +649,13 @@ optimizer_trace::Node BuildPlanNode(
         node.field("JoinAlgo", FormatJoinAlgo(*op->Props.JoinAlgo));
     }
 
-    AddShuffleDecisionField(node, "LeftShuffleBy", "Left shuffle by", op->Props.LeftShuffleBy, registry, op);
-    AddShuffleDecisionField(node, "RightShuffleBy", "Right shuffle by", op->Props.RightShuffleBy, registry, op);
+    if (op->Kind == EOperator::Join && (op->Props.JoinAlgo == EJoinAlgoType::GraceJoin || op->Props.JoinAlgo == EJoinAlgoType::ReverseBlockJoin)) {
+        const auto& join = CastOperator<TOpJoin>(*op);
+        if (!join.JoinKeys.Items().empty()) {
+            AddShuffleDecisionField(node, "LeftShuffleBy", "Left shuffle by", join.GetInputShuffle(0), registry, op);
+            AddShuffleDecisionField(node, "RightShuffleBy", "Right shuffle by", join.GetInputShuffle(1), registry, op);
+        }
+    }
 
     if (op->Props.OrderEnforcer) {
         node.field("OrderEnforcer", FormatOrderEnforcer(*op->Props.OrderEnforcer, registry))

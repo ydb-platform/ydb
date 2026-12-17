@@ -70,8 +70,8 @@ void CheckMapPullup(const TString& kind, bool fromLeft, EMapUse use, bool expect
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
-    Y_UNIT_TEST(KeylessLeftJoinKeysPreserveInputsAndFilters) {
-        for (const TString kind : {"Left", "Inner", "Right", "Full", "Cross"}) {
+    Y_UNIT_TEST(KeylessJoinKeysPreserveInputsAndFilters) {
+        for (const TString kind : {"Left", "LeftSemi", "LeftOnly", "Full", "Inner", "Right", "RightSemi", "RightOnly", "Cross"}) {
             for (const bool keyed : {false, true}) {
                 TIdTestContext f;
                 const auto a = f.Id(), b = f.Id();
@@ -83,8 +83,9 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                 const auto predicate = MakeConstant("Bool", "true", f.Pos, &f.ExprCtx);
                 auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind, std::move(keys), TVector<TExpression>{predicate});
                 TIntrusivePtr<IOperator> input = join;
-                TAddKeylessLeftJoinKeysRule rule;
-                const bool expected = kind == "Left" && !keyed;
+                TAddKeylessJoinKeysRule rule;
+                const bool expected = !keyed && (kind == "Left" || kind == "LeftSemi" || kind == "LeftOnly" || kind == "Full");
+                UNIT_ASSERT_VALUES_EQUAL(rule.QuickMatch(input), expected);
                 UNIT_ASSERT_VALUES_EQUAL(rule.MatchAndApply(input, f.RboCtx, f.Props), expected);
                 UNIT_ASSERT(input == join);
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
@@ -107,7 +108,11 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                     UNIT_ASSERT(value->IsCallable("Uint64"));
                     UNIT_ASSERT_VALUES_EQUAL(value->Head().Content(), "0");
                 }
-                auto root = f.Root(join, {{a, "left"}, {b, "right"}});
+                TOrderedIUs<TString> outputs{{a, "left"}};
+                if (kind != "LeftSemi" && kind != "LeftOnly") {
+                    outputs.Append(b, "right");
+                }
+                auto root = f.Root(join, std::move(outputs));
                 NTests::AssertIdInvariants(*join, root->PlanProps);
             }
         }

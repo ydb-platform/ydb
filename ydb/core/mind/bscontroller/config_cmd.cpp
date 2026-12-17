@@ -211,10 +211,12 @@ namespace NKikimr::NBsController {
                             Self->BridgeSyncTotalRate = value;
                             db.Table<T>().Key(true).Update<T::BridgeSyncTotalRate>(Self->BridgeSyncTotalRate);
                             Self->BridgeSyncNodeRatesDirty = true;
+                            Self->ScheduleSyncers();
                         }
                         for (ui32 value : settings.GetBridgeSyncMaxSyncers()) {
                             Self->BridgeSyncMaxSyncers = value;
                             db.Table<T>().Key(true).Update<T::BridgeSyncMaxSyncers>(Self->BridgeSyncMaxSyncers);
+                            Self->ScheduleSyncers();
                         }
                         return;
                     }

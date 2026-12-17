@@ -5731,6 +5731,7 @@ public:
         }
 
         auto& buildInfo = *buildInfoPtr->get();
+        buildInfo.TxIdAllocationRequested = false;
         YDB_LOG_INFO(LogPrefix << "TTxReply : TEvAllocateResult",
             {"buildId", BuildId},
             {"txId", txId},

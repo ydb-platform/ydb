@@ -135,18 +135,23 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TBroadcastConnection>(rightOutput)));
         }
         else {
-            TOrderedIUs<> leftShuffleKeys;
-            TOrderedIUs<> rightShuffleKeys;
-            for (const auto& [left, right, equalNulls] : join->JoinKeys.Items()) {
-                leftShuffleKeys.Append(left);
-                rightShuffleKeys.Append(right);
+            const auto& effectiveLeftShuffleKeys = join->GetInputShuffle(0);
+            const auto& effectiveRightShuffleKeys = join->GetInputShuffle(1);
+            const bool leftShuffleEliminated = effectiveLeftShuffleKeys.Items().empty();
+            const bool rightShuffleEliminated = effectiveRightShuffleKeys.Items().empty();
+            Y_ENSURE(!leftShuffleEliminated || !rightShuffleEliminated, "Join partitioning must be resolved");
+
+            // A cast in the join stage would be too late to affect the input hashes.
+            // FIXME: Should a shuffle join require matching key types here, or should it
+            // insert missing casts before shuffling? Revisit when we choose shuffle keys
+            // and how casts affect shuffle elimination for this join and subsequent joins.
+            Y_ENSURE(join->GetLeftInput()->GetTypeAnn() && join->GetRightInput()->GetTypeAnn(), "Missing shuffle join input types");
+            for (const auto& key : join->JoinKeys.Items()) {
+                const auto* leftType = join->GetLeftInput()->GetIUType(key.first, ctx.ExprCtx);
+                const auto* rightType = join->GetRightInput()->GetIUType(key.second, ctx.ExprCtx);
+                Y_ENSURE(leftType && rightType && IsSameAnnotation(RemoveOptionality(*leftType), RemoveOptionality(*rightType)),
+                    "Shuffle join keys must have the same value type before stage assignment");
             }
-            const auto& effectiveLeftShuffleKeys =
-                join->Props.LeftShuffleBy ? *join->Props.LeftShuffleBy : leftShuffleKeys;
-            const auto& effectiveRightShuffleKeys =
-                join->Props.RightShuffleBy ? *join->Props.RightShuffleBy : rightShuffleKeys;
-            const bool leftShuffleEliminated = join->Props.LeftShuffleBy && join->Props.LeftShuffleBy->Items().empty();
-            const bool rightShuffleEliminated = join->Props.RightShuffleBy && join->Props.RightShuffleBy->Items().empty();
 
             // Channel spilling (UseSpilling) is opt-in: without a specific need, backpressure
             // is preferred. There are two exceptions to this:
@@ -265,18 +270,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         const auto& newStage = props.StageGraph.AddStage();
         input->Props.StageId = newStage.Id();
 
-        TVector<NYql::NNodes::TCoAtom> columnAtoms;
-        THashSet<TString> fetchedNames;
-        for (const auto id : lookup->GetColumns()) {
-            const auto column = props.InfoUnitRegistry.Get(id).GetColumnName();
-            if (fetchedNames.insert(column).second) {
-                columnAtoms.push_back(NYql::NNodes::Build<NYql::NNodes::TCoAtom>(exprCtx, lookup->Pos).Value(column).Done());
-            }
-        }
-        auto columnsNode = NYql::NNodes::Build<NYql::NNodes::TCoAtomList>(exprCtx, lookup->Pos).Add(columnAtoms).Done().Ptr();
-
         TKqpStreamLookupSettings settings;
-        NYql::TExprNode::TPtr inputTypeNode;
         if (lookup->IsJoin()) {
             settings.Strategy = lookup->JoinKind == "LeftSemi" ? EStreamLookupStrategyType::LookupSemiJoinRows : EStreamLookupStrategyType::LookupJoinRows;
             // For point prefix lookup we allow null keys with it size.
@@ -284,20 +278,12 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             settings.AllowNullKeysPrefixSize = prefixSize + (lookup->AllowNullKeys ? lookup->LookupKeys.Items().size() : 0);
         } else {
             settings.Strategy = EStreamLookupStrategyType::LookupRows;
-
-            TVector<const NYql::TItemExprType*> keyItems;
-            for (const auto& [key, column] : lookup->LookupKeys.Items()) {
-                const auto* keyType = lookup->GetInput()->GetIUType(key, exprCtx);
-                Y_ENSURE(keyType, "Lookup key type is not available");
-                keyItems.push_back(exprCtx.MakeType<NYql::TItemExprType>(column, keyType));
-            }
-            const auto* keyStructType = exprCtx.MakeType<NYql::TStructExprType>(keyItems);
-            const auto* keyListType = exprCtx.MakeType<NYql::TListExprType>(keyStructType);
-            inputTypeNode = NYql::ExpandType(lookup->Pos, *keyListType, exprCtx);
         }
         auto settingsNode = settings.BuildNode(exprCtx, lookup->Pos).Ptr();
 
-        props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TStreamLookupConnection>(output, lookup->Table, columnsNode, inputTypeNode, settingsNode)));
+        auto connection = MakeIntrusive<TStreamLookupConnection>(output, lookup->Table, settingsNode);
+        connection->MaterializeKeys = lookup->Strategy == ELookupStrategy::LookupRowsWithMaterializedKeys;
+        props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*lookup->GetInput()), newStage, std::move(connection)));
         YQL_CLOG(TRACE, CoreDq) << "Assign stages table lookup";
     } else if (input->Kind == EOperator::IndexLookupJoin) {
         // The lookup join shares the stage of its table lookup: the joined pairs only exist inside

@@ -15,7 +15,7 @@ Before you begin:
 - On the target, [create a secret](../yql/reference/syntax/create-secret.md) named `source_token` containing the token that replication will use to connect to the source.
 - Prepare the `mybucket` bucket and [S3 authentication](../reference/ydb-cli/export-import/auth-s3.md). The examples use the `storage.yandexcloud.net` endpoint and read access keys from environment variables or the `~/.aws/credentials` file. The endpoint must be accessible from the servers of both databases: the source writes the backup, and the target reads it.
 - Choose an unused prefix, `replication-bootstrap`, in the bucket. Do not modify the exported files until the import is complete.
-- Make sure that `replica_table` does not exist on the target. The `import s3` command creates the table together with its data and does not overwrite existing tables. Use `scheme ls` to check the path.
+- Before creating replication, make sure that the `replica_table` target path is unused. Check it using `scheme ls`. After creation, replication may prepare a table at this path in the `WAITING_IMPORT` state; before import, such a table is not a name conflict.
 
 Keep the set of replicated tables, their columns, and their indexes unchanged during initial synchronization. The table schemas in the backup must match the source schemas when replication starts.
 
@@ -44,7 +44,7 @@ The `source.example.com:2135` address in the example is the source endpoint. The
 
 The example explicitly selects the `'UNLIMITED'` availability period, which is also the default. For a finite period, specify a positive value of type `Interval`, for example, `AVAILABILITY_PERIOD = Interval('PT48H')`. This parameter cannot be changed using `ALTER ASYNC REPLICATION` after creation.
 
-Replication is created in the `PAUSED` state and prepares changefeeds in the source without exporting the initial data. The `replica_table` table is not created or attached to replication yet. The import operation will create it.
+Replication is created in the `PAUSED` state and prepares changefeeds on the source without exporting initial data. It may create `replica_table` in the `WAITING_IMPORT` state in advance. Import loads data into the prepared table; do not drop or recreate it manually.
 
 ## 2. Wait for the Changefeeds to Be Ready {#wait-for-changefeeds}
 
@@ -70,7 +70,7 @@ For `original_table`, check the changefeed state on the source:
 
 In the `changefeeds` array, find the changefeed with the name from `source_changefeed_name`. Its `state` field must be `STATE_ENABLED`.
 
-For an item corresponding to a synchronous or unique index, `source_path` points to the index. Its implementation table is located at `source_path/indexImplTable`. Check the `changefeeds` array in the description of that table.
+For an ordinary synchronous secondary index, including a unique index, `source_path` points to the index. An example implementation table path is `source_path/indexImplTable`. Check the `changefeeds` array in that table description. This path example does not apply to other index types.
 
 Also use [`scheme describe`](../reference/ydb-cli/commands/scheme-describe.md) to check the changefeed topic settings: the presence of the `replicationConsumer` consumer, its availability policy, and the `RetentionPeriod` value. The changefeed path depends on the object:
 
@@ -135,6 +135,8 @@ Applications can continue changing the source data. Changefeeds retain these cha
 
 ## 4. Import the Data into the Target {#import}
 
+Before import, check the `replica_table` path: a table prepared by this replication instance in `WAITING_IMPORT` is expected. Do not substitute an unrelated table with the same name.
+
 After the export succeeds, start an [import from S3](../reference/ydb-cli/export-import/import-s3.md) using the target profile:
 
 ```bash
@@ -191,7 +193,7 @@ Replication then continues transferring new changes. If the transfer is part of 
 
 ## Errors and Retries {#errors}
 
-- If an export or import fails, check its status and error description using `operation get`. Keep replication in the `PAUSED` state until all table imports succeed. When retrying an import, remember that target tables must not exist; a failed operation does not confirm that no objects were created.
+- If an export or import fails, check its status and error description using `operation get`. Keep replication in the `PAUSED` state until all table imports succeed. Before retrying, check the operation and target table states: a failed operation does not confirm that no objects were created. A table prepared by this replication instance in `WAITING_IMPORT` is valid; do not drop it as a name conflict. Do not retry an import into an already populated table.
 - If starting replication fails, get its JSON description and check the `error` field. In particular, check that all target tables exist, their schemas match, and permissions are sufficient. Do not import over tables already attached as replicas.
 - If required CDC records have been deleted because their retention period expired, continuing to read cannot ensure data completeness. Repeat initial synchronization with new changefeeds and a new backup.
 - Restarting the replication controller preserves the `PAUSED` state; it does not replace an explicit transition to `STANDBY`. If a CLI session is interrupted, check previously started server-side operations by their IDs before starting new ones.

@@ -33,9 +33,12 @@ public:
     TLoggedGrpcServiceConnection(const NYdbGrpc::TGRpcClientConfig& config, std::unique_ptr<NYdbGrpc::TServiceConnection<TGRpcService>> connection)
         : Connection(std::move(connection)), host(config.Locator)
     {
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::GRPC, GetLogPrefix() << Prefix() << "Connect to "
-                    << ((config.EnableSsl || !config.SslCredentials.pem_root_certs.empty()) ? "grpcs://" : "grpc://")
-                    << config.Locator);
+        YDB_LOG_DEBUG_COMP(EService::GRPC, "Connect",
+            {"logPrefix", GetLogPrefix()},
+            {"prefix", Prefix()},
+            {"protocol", ((config.EnableSsl || !config.SslCredentials.pem_root_certs.empty()) ? "grpcs://" : "grpc://")},
+            {"configLocator", config.Locator});
+
     }
 
     template<typename TRequest, typename TResponse>
@@ -46,15 +49,28 @@ public:
                    NYdbGrpc::IQueueClientContextProvider* provider = nullptr)
     {
         const TString& requestName = request.GetDescriptor()->name();
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::GRPC, GetLogPrefix() << Prefix() << "Request " << requestName << " " << Trim(SecureShortDebugString(request)));
+        YDB_LOG_DEBUG_COMP(EService::GRPC, "Request",
+            {"logPrefix", GetLogPrefix()},
+            {"prefix", Prefix()},
+            {"requestName", requestName},
+            {"request", Trim(SecureShortDebugString(request))});
         NActors::TActorSystem* actorSystem = NActors::TlsActivationContext->ActorSystem();
         THPTimer timer;
         NYdbGrpc::TResponseCallback<TResponse> cb =
                 [actorSystem, requestName, host = host, timer = std::move(timer), prefix = Prefix(), callback = std::move(callback)](NYdbGrpc::TGrpcStatus&& status, TResponse&& response) -> void {
             if (status.Ok()) {
-                LOG_DEBUG_S(*actorSystem, EService::GRPC, GetLogPrefix() << prefix << "Response " << response.GetDescriptor()->name() << " " << Trim(SecureShortDebugString(response)));
+                YDB_LOG_DEBUG_CTX_COMP(*actorSystem, EService::GRPC, "Response",
+                    {"logPrefix", GetLogPrefix()},
+                    {"prefix", prefix},
+                    {"responseDescriptorName", response.GetDescriptor()->name()},
+                    {"response", Trim(SecureShortDebugString(response))});
             } else {
-                LOG_DEBUG_S(*actorSystem, EService::GRPC, GetLogPrefix() << prefix << "Status " << status.GRpcStatusCode << " " << status.Msg);
+                YDB_LOG_DEBUG_CTX_COMP(*actorSystem, EService::GRPC, "Status",
+                    {"logPrefix", GetLogPrefix()},
+                    {"prefix", prefix},
+                    {"statusCode", status.GRpcStatusCode},
+                    {"statusMsg", status.Msg});
+
             }
             TMVPAppData* appData = actorSystem->template AppData<TMVPAppData>();
             appData->MetricRegistry->HistogramRate({
@@ -78,15 +94,27 @@ public:
                            NYdbGrpc::IQueueClientContextProvider* provider = nullptr)
     {
         const TString& requestName = request.GetDescriptor()->name();
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::GRPC, GetLogPrefix() << Prefix() << "Request " << requestName << " " << Trim(SecureShortDebugString(request)));
+        YDB_LOG_DEBUG_COMP(EService::GRPC, "Request",
+            {"logPrefix", GetLogPrefix()},
+            {"prefix", Prefix()},
+            {"requestName", requestName},
+            {"request", Trim(SecureShortDebugString(request))});
         NActors::TActorSystem* actorSystem = NActors::TlsActivationContext->ActorSystem();
         THPTimer timer;
         NYdbGrpc::TAdvancedResponseCallback<TResponse> cb =
             [actorSystem, requestName, host = host, timer = std::move(timer), prefix = Prefix(), callback = std::move(callback)](const grpc::ClientContext& context, NYdbGrpc::TGrpcStatus&& status, TResponse&& response) -> void {
             if (status.Ok()) {
-                LOG_DEBUG_S(*actorSystem, EService::GRPC, GetLogPrefix() << prefix << "Response " << response.GetDescriptor()->name() << " " << Trim(SecureShortDebugString(response)));
+                YDB_LOG_DEBUG_CTX_COMP(*actorSystem, EService::GRPC, "Response",
+                    {"logPrefix", GetLogPrefix()},
+                    {"prefix", prefix},
+                    {"responseDescriptorName", response.GetDescriptor()->name()},
+                    {"response", Trim(SecureShortDebugString(response))});
             } else {
-                LOG_DEBUG_S(*actorSystem, EService::GRPC, GetLogPrefix() << prefix << "Status " << status.GRpcStatusCode << " " << status.Msg);
+                YDB_LOG_DEBUG_CTX_COMP(*actorSystem, EService::GRPC, "Status",
+                    {"logPrefix", GetLogPrefix()},
+                    {"prefix", prefix},
+                    {"statusCode", status.GRpcStatusCode},
+                    {"statusMsg", status.Msg});
             }
             TMVPAppData* appData = actorSystem->template AppData<TMVPAppData>();
             appData->MetricRegistry->HistogramRate({

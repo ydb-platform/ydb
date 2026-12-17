@@ -9,6 +9,10 @@
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
 
+namespace Ydb::Export {
+    class ExportToS3Settings;
+}
+
 namespace NKikimr::NBackup {
 
 using TVirtualTimestamp = TRowVersion;
@@ -107,11 +111,12 @@ public:
 
     void SetTableChecksum(const TTableChecksum& checksum);
     const std::optional<TTableChecksum>& GetTableChecksum() const;
+    const TString& GetTableChecksumParseError() const;
     void SetTableChecksumEnabled(bool enabled);
     bool IsTableChecksumEnabled() const;
 
     TString Serialize() const;
-    static TMetadata Deserialize(const TString& metadata, bool readTableChecksum = false);
+    static TMetadata Deserialize(const TString& metadata);
     static TString WithTableChecksum(const TString& metadata, const TTableChecksum& checksum);
 
 private:
@@ -149,6 +154,7 @@ private:
     // 1: The export must have permissions file
     std::optional<bool> EnablePermissions;
     std::optional<TTableChecksum> TableChecksum;
+    TString TableChecksumParseError;
     bool TableChecksumEnabled = false;
 };
 
@@ -172,5 +178,9 @@ public:
 public:
     std::vector<TItem> Items;
 };
+
+inline constexpr TStringBuf ExportCompleteFileName = "export_complete.json";
+
+TString GetExportCompletionPrefix(const Ydb::Export::ExportToS3Settings& settings);
 
 } // namespace NKikimr::NBackup

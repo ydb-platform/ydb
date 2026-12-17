@@ -51,7 +51,11 @@ bool SameThroughputRecords(
 } // anonymous namespace
 
 void TTabletInfo::MarkProtoMetricsDirty() {
-    ProtoMetricsRevision = Hive.AllocateProtoMetricsRevision();
+    ProtoMetricsRevision = Hive.AllocateMetricsRevision();
+}
+
+void TTabletInfo::MarkAggregatesDirty() {
+    AggregatesRevision = Hive.AllocateMetricsRevision();
 }
 
 TTabletInfo::TTabletInfo(ETabletRole role, THive& hive)
@@ -65,6 +69,7 @@ TTabletInfo::TTabletInfo(ETabletRole role, THive& hive)
     , Node(nullptr)
     , LastNodeId(0)
     , ResourceValues()
+    , AggregatesRevision(Hive.AllocateMetricsRevision())
     , ResourceMetricsAggregates(Hive.GetDefaultResourceMetricsAggregates())
     , Weight(0)
     , BalancerPolicy(EBalancerPolicy::POLICY_BALANCE)
@@ -474,6 +479,7 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
     };
     auto maximum = GetResourceMaximumValues();
     bool groupsChanged = false;
+    bool aggregatesChanged = false;
     if (HasAllowedMetric(allowedMetricIds, EResourceToBalance::CPU)) {
         if (metrics.HasCPU()) {
             if (metrics.GetCPU() > static_cast<ui64>(std::get<NMetrics::EResource::CPU>(maximum))) {
@@ -483,10 +489,10 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxCpu", std::get<NMetrics::EResource::CPU>(maximum)},
                     {"tablet", ToString()});
             } else {
-                ResourceMetricsAggregates.MaximumCPU.SetValue(metrics.GetCPU(), now);
+                aggregatesChanged |= ResourceMetricsAggregates.MaximumCPU.SetValue(metrics.GetCPU(), now);
             }
         } else {
-            ResourceMetricsAggregates.MaximumCPU.AdvanceTime(now);
+            aggregatesChanged |= ResourceMetricsAggregates.MaximumCPU.AdvanceTime(now);
         }
         ResourceValues.CPU = ResourceMetricsAggregates.MaximumCPU.GetValue();
     }
@@ -499,10 +505,10 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxMemory", std::get<NMetrics::EResource::Memory>(maximum)},
                     {"tablet", ToString()});
             } else {
-                ResourceMetricsAggregates.MaximumMemory.SetValue(metrics.GetMemory(), now);
+                aggregatesChanged |= ResourceMetricsAggregates.MaximumMemory.SetValue(metrics.GetMemory(), now);
             }
         } else {
-            ResourceMetricsAggregates.MaximumMemory.AdvanceTime(now);
+            aggregatesChanged |= ResourceMetricsAggregates.MaximumMemory.AdvanceTime(now);
         }
         ResourceValues.Memory = ResourceMetricsAggregates.MaximumMemory.GetValue();
     }
@@ -515,12 +521,15 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxNetwork", std::get<NMetrics::EResource::Network>(maximum)},
                     {"tablet", ToString()});
             } else {
-                ResourceMetricsAggregates.MaximumNetwork.SetValue(metrics.GetNetwork(), now);
+                aggregatesChanged |= ResourceMetricsAggregates.MaximumNetwork.SetValue(metrics.GetNetwork(), now);
             }
         } else {
-            ResourceMetricsAggregates.MaximumNetwork.AdvanceTime(now);
+            aggregatesChanged |= ResourceMetricsAggregates.MaximumNetwork.AdvanceTime(now);
         }
         ResourceValues.Network = ResourceMetricsAggregates.MaximumNetwork.GetValue();
+    }
+    if (aggregatesChanged) {
+        MarkAggregatesDirty();
     }
     if (metrics.HasStorage()) {
         ResourceValues.Storage = metrics.GetStorage();

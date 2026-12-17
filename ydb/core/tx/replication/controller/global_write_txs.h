@@ -85,6 +85,8 @@ public:
         const TRowVersion& joinVersion,
         ui64 committingWriteTxId);
     bool StartIndexJoin(const TRowVersion& joinVersion);
+    // Drops the join write tx and the ones opened after it for an abandoned index join.
+    void DropIndexJoin(const TRowVersion& joinVersion, ui64 committingWriteTxId);
 
     std::optional<TAssignedWriteTx> GetWriteTxToCommit() const;
     std::optional<TAssignedWriteTx> FindWriteTx(ui64 writeTxId) const;

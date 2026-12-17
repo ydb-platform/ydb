@@ -1,0 +1,35 @@
+{% extends '//builtin/pypi.ym' %}
+
+{% block pypi_package %}
+backports.shutil-get-terminal-size
+{% endblock %}
+
+{% block current_version %}1.0.0{% endblock %}
+
+{% block keep_if_exists %}
+{{super()}}
+tests/ya.make
+.dist-info/top_level.txt
+{% endblock %}
+
+{% block original_yaml %}
+{% include 'yamaker.yaml' %}
+{% endblock %}
+
+{% block peerdir_policy %}
+PEERDIR_FROM_POLICY(
+    ALLOW
+    devtools/ya/yalibrary/status_view
+    juggler/bundles
+    logbroker/tools/manual/read_topic_and_analyze_write_lag
+)
+{% endblock %}
+
+{% block patch_after_pypi %}
+ls patches/*.diff | while read patch_file; do
+  patch --input=${patch_file} --strip 1 --no-backup-if-mismatch
+done
+{% endblock %}
+
+{% block patch_source %}
+{% endblock %}

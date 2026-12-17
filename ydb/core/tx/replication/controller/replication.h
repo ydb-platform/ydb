@@ -1,6 +1,5 @@
 #pragma once
 
-#include "schema_sync.h"
 #include "sys_params.h"
 
 #include <ydb/core/base/defs.h>
@@ -22,6 +21,8 @@ namespace NKikimrReplication {
 }
 
 namespace NKikimr::NReplication::NController {
+
+struct TSchemaSyncState;
 
 class TReplication: public TSimpleRefCount<TReplication> {
 public:
@@ -62,6 +63,9 @@ public:
         Error = Max<ui8>()
     };
 
+    // Parts (total, completed) of a finished initial scan, if the source reported them.
+    using TFinalScanProgress = std::optional<std::pair<ui32, ui32>>;
+
     class ITargetStats {
     public:
         virtual ~ITargetStats() = default;
@@ -98,6 +102,7 @@ public:
 
         virtual bool IsExpectedDstCreator(const TActorId& actorId) const = 0;
         virtual bool IsExpectedDstAlterer(const TActorId& actorId) const = 0;
+        virtual bool IsExpectedWorkerRegistar(const TActorId& actorId) const = 0;
 
         virtual const TPathId& GetDstPathId() const = 0;
         virtual void SetDstPathId(const TPathId& value) = 0;
@@ -110,7 +115,11 @@ public:
         virtual TString GetStreamPath() const = 0;
 
         virtual EStreamState GetStreamState() const = 0;
+        // Leaving Ready clears the final scan progress: a recreated stream scans again.
         virtual void SetStreamState(EStreamState value) = 0;
+        // Cached for a source connection revision; null if absent or learned from another revision.
+        virtual const TFinalScanProgress* GetFinalScanProgress(ui64 revision) const = 0;
+        virtual void SetFinalScanProgress(ui64 revision, const TFinalScanProgress& value) = 0;
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
 
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
@@ -118,6 +127,9 @@ public:
 
         virtual const TString& GetIssue() const = 0;
         virtual void SetIssue(const TString& value) = 0;
+
+        virtual const TVector<TString>& GetNotReplicatedIndexes() const = 0;
+        virtual void SetNotReplicatedIndexes(const TVector<TString>& value) = 0;
 
         virtual void AddWorker(ui64 id) = 0;
         virtual void RemoveWorker(ui64 id) = 0;
@@ -132,10 +144,19 @@ public:
 
         virtual void Progress(const TActorContext& ctx) = 0;
         virtual void Shutdown(const TActorContext& ctx) = 0;
+        virtual void ResetWorkerRegistar() = 0;
+        virtual void MarkWorkerRunRejected() = 0;
+        virtual bool IsWorkerRunRejected() const = 0;
 
         virtual void UpdateConfig(const NKikimrReplication::TReplicationConfig&) = 0;
 
         virtual TString GetSrcIndexPath() const = 0;
+
+        // Kind-specific behaviour, so shared code does not switch on the kind.
+        virtual bool HasOwnershipMark() const = 0; // a destination at our path can be probed for ownership
+        virtual bool RunsWorkers() const = 0;
+        virtual bool CreatesDstWhilePaused() const = 0;
+        virtual bool CleansDstBeforeStream() const = 0; // on removal the destination goes before the source stream
 
     protected:
         virtual IActor* CreateWorkerRegistar(const TActorContext& ctx) const = 0;
@@ -163,6 +184,8 @@ public:
     const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const;
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
+    bool HasIndexTableTargets() const;
+    TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
     TVector<TString> GetTargetTablePaths() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
@@ -176,6 +199,12 @@ public:
     const TActorId& GetYdbProxy() const;
     void AddTargetDescriber(const TActorId& actorId);
     void RemoveTargetDescriber(const TActorId& actorId);
+    const THashSet<TActorId>& GetTargetDescribers() const;
+    // Target id the next stats round starts from.
+    ui64 GetTargetDescriberCursor() const;
+    void SetTargetDescriberCursor(ui64 value);
+    // Changes whenever the source connection may change.
+    ui64 GetCredentialsRevision() const;
     ui64 GetSchemeShardId() const;
     void SetConfig(NKikimrReplication::TReplicationConfig&& config);
     void SetLocation(const NKikimrReplication::TReplicationLocationConfig& location);
@@ -209,7 +238,7 @@ public:
 
     // Schema sync rounds: one poller at a time, started by Progress when due.
     bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
-    void FinishSchemaRound(TInstant now, bool success);
+    void FinishSchemaRound(TMonotonic now, bool success);
     // A deferred alter can bump the revision without ResetCredentials: forget its poller and rerun the round.
     bool DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId);
     void RequestSchemaRound();
@@ -220,9 +249,14 @@ public:
     // A target that joined late stays out of the replication's lag until it reports one.
     void MarkLateTarget(ui64 id);
     void SetVersionCoversScope(bool value);
+    // A walk left work for the next one (a partition increase waits for its destination): walk on the next poll.
+    void SetSchemaWalkAgain(bool value);
+    // Table targets whose own removal or an index's removal failed.
+    THashSet<ui64> CollectFailedRemovalTables() const;
     // A catalog target whose worker failed waits, workers stopped, for a round to decide.
     void HoldTarget(ui64 id, const TString& error);
     bool IsTargetHeld(ui64 id) const;
+    const TString* GetHeldError(ui64 id) const;
     bool HasHeldTargets() const;
     bool ScheduleHeldRecheck(); // false while one is pending
     void OnHeldRecheck();

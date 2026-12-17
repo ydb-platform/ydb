@@ -7,6 +7,7 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/base/hive.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kesus/tablet/events.h>
@@ -16,6 +17,7 @@
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/scheme/table_digest/table_digest.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet_flat/flat_boot_cookie.h>
 #include <ydb/core/testlib/actor_helpers.h>
@@ -62,6 +64,7 @@
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
 #include <util/string/escape.h>
+#include <util/string/hex.h>
 #include <util/string/join.h>
 #include <util/string/printf.h>
 
@@ -3043,6 +3046,112 @@ value {
         EnableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST(ShouldReportMissingTableDigestOnItsShard) {
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock({}, TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(true);
+
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Original"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            PartitionConfig { PartitioningPolicy { MinPartitionsCount: 2 MaxPartitionsCount: 2 } }
+            SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 2 } } } }
+        )");
+        env.TestWaitNotification(runtime, 100);
+        UpdateRow(runtime, "Original", 1, "valueA", TTestTxConfig::FakeHiveTablets);
+        UpdateRow(runtime, "Original", 2, "valueB", TTestTxConfig::FakeHiveTablets + 1);
+
+        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_path: "/MyRoot/Original" destination_prefix: "" }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot");
+        UNIT_ASSERT(s3Mock.GetData().contains("/table_checksum.json"));
+
+        THashMap<ui64, NSchemeShard::TShardIdx> shards;
+        THashSet<ui64> replied;
+        ui64 missingDigestTablet = 0;
+        ui64 restoreTxId = 0;
+        auto observer =
+            runtime.AddObserver<TEvHive::TEvCreateTabletReply>([&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                shards.emplace(
+                    record.GetTabletID(),
+                    NSchemeShard::TShardIdx(
+                        record.GetOwner(), TLocalShardIdx(record.GetOwnerIdx())));
+            });
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> replies(runtime, [&](const auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!record.GetOpResult().GetSuccess()) {
+                return false;
+            }
+            if (replied.insert(record.GetOrigin()).second) {
+                UNIT_ASSERT(!record.GetOpResult().GetDataDigest().empty());
+            }
+            if (!missingDigestTablet) {
+                missingDigestTablet = record.GetOrigin();
+                restoreTxId = record.GetTxId();
+            }
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), restoreTxId);
+            if (record.GetOrigin() == missingDigestTablet) {
+                record.MutableOpResult()->ClearDataDigest();
+                return false;
+            }
+            return true;
+        });
+
+        TestImport(runtime, 102, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_prefix: "" destination_path: "/MyRoot/Restored" }
+            }
+        )", port));
+        runtime.WaitFor("second restore shard reply blocked", [&] {
+            return !replies.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(replied.size(), 2);
+        UNIT_ASSERT(shards.contains(missingDigestTablet));
+        const auto shardIdx = shards.at(missingDigestTablet);
+        const TString readStatus = Sprintf(R"(
+            (
+                (let key '(
+                    '('TxId (Uint64 '%lu))
+                    '('OwnerShardId (Uint64 '%lu))
+                    '('LocalShardId (Uint64 '%lu))
+                ))
+                (return (AsList (SetResult 'Shard (SelectRow 'TxShardStatus key '('Error 'Success)))))
+            )
+        )", restoreTxId, ui64(shardIdx.GetOwnerId()), ui64(shardIdx.GetLocalId()));
+        const auto persisted = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, readStatus);
+        const auto& selected = persisted.GetValue().GetStruct(0).GetOptional();
+        UNIT_ASSERT(selected.HasOptional());
+        const auto& row = selected.GetOptional();
+        UNIT_ASSERT_VALUES_EQUAL(
+            row.GetStruct(0).GetOptional().GetText(), "shard did not provide a table digest");
+        UNIT_ASSERT(!row.GetStruct(1).GetOptional().GetBool());
+
+        replies.Stop().Unblock();
+        env.TestWaitNotification(runtime, 102);
+        const auto result = TestGetImport(runtime, 102, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto issues = NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues());
+        const TString expectedIssue = TStringBuilder()
+            << "shard: " << shardIdx
+            << ", error: shard did not provide a table digest";
+        UNIT_ASSERT_STRING_CONTAINS(issues, expectedIssue);
+        UNIT_ASSERT(!issues.Contains(", shard:"));
+    }
+
     Y_UNIT_TEST_WITH_COMPRESSION_FLAG(ShouldCountWrittenBytesAndRows, EnableDataShardDirectPartImport) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -4377,6 +4486,126 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             }
             primary_key: "key"
         )";
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldIgnoreEmbeddedChecksum, SkipChecksumValidation) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(SkipChecksumValidation);
+
+        const NBackup::TTableChecksum expected = {
+            .Count = 2,
+            .Hash = "0000000000000000",
+            .Algorithm = "CityHash64",
+        };
+        const auto metadata = NBackup::TMetadata::WithTableChecksum(R"({"version":1})", expected);
+        auto bucket =
+            ConvertTestData(GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata));
+
+        bool restoreProposed = false;
+        auto observer =
+            runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+                for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                    if (tx.GetOperationType() == ESchemeOpRestore) {
+                        restoreProposed = true;
+                        UNIT_ASSERT(!tx.GetRestore().HasTableChecksumAlgorithm());
+                        UNIT_ASSERT_VALUES_EQUAL(
+                            tx.GetRestore().GetValidateChecksums(), !SkipChecksumValidation);
+                    }
+                }
+            });
+        const TString request = TStringBuilder()
+            << R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_prefix: "" destination_path: "/MyRoot/Table" }
+                skip_checksum_validation: )"
+            << (SkipChecksumValidation ? "true" : "false")
+            << R"(
+            }
+        )";
+        Run(runtime, env, std::move(bucket), request);
+        UNIT_ASSERT(restoreProposed);
+    }
+
+    Y_UNIT_TEST(ShouldRecoverTableChecksumFromShardStatuses) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(true);
+
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetTableChecksumEnabled(true);
+        auto bucket = ConvertTestData(
+            GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata.Serialize()));
+        const TString checksumKey = TString("/") + NBackup::TableChecksumFileName;
+        const NBackup::TTableChecksum expected = {
+            .Count = 2,
+            .Hash = "0000000000000000",
+            .Algorithm = "CityHash64",
+        };
+        const TString checksumJson = NBackup::SerializeTableChecksumFile(expected);
+        bucket.emplace(checksumKey, checksumJson);
+        bucket.emplace(
+            NBackup::ChecksumKey(checksumKey),
+            NBackup::ComputeChecksum(checksumJson) + " " + NBackup::TableChecksumFileName);
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(std::move(bucket), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ui64 restoreTxId = 0;
+        TActorId schemeShard;
+        ui32 restoreProposals = 0;
+        auto observer =
+            runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.TransactionSize()
+                    && record.GetTransaction(0).GetOperationType() == ESchemeOpRestore)
+                {
+                    ++restoreProposals;
+                    UNIT_ASSERT_VALUES_EQUAL(restoreProposals, 1);
+                    restoreTxId = record.GetTxId();
+                    schemeShard = ev->Sender;
+                }
+            });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(
+            runtime, [&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                return restoreTxId
+                    && record.GetTxId() == restoreTxId
+                    && record.GetStatus() == NKikimrScheme::StatusAccepted
+                    && ev->Recipient == schemeShard;
+            });
+
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("restore acceptance blocked before reboot", [&] {
+            return !replies.empty();
+        });
+        env.TestWaitNotification(runtime, restoreTxId);
+        replies.Stop();
+        replies.clear();
+
+        bool reattached = false;
+        auto subscriptionObserver =
+            runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletion>([&](const auto& ev) {
+                if (ev->Get()->Record.GetTxId() == restoreTxId && ev->Sender == ev->Recipient) {
+                    reattached = true;
+                }
+            });
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, importId);
+
+        const auto issues = ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Table: table checksum mismatch");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "actual algorithm=CityHash64, count=1");
+        UNIT_ASSERT(!issues.Contains("shard:"));
+        UNIT_ASSERT(reattached);
+        UNIT_ASSERT_VALUES_EQUAL(restoreProposals, 1);
     }
 
     void CreateReplicaPlaceholder(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,
@@ -6426,10 +6655,11 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         Run(runtime, env, ConvertTestData(data), request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, userSID);
     }
 
-    Y_UNIT_TEST_FLAG(CheckItemProgress, EnableDataShardDirectPartImport) {
+    Y_UNIT_TEST_FLAGS(CheckItemProgress, EnableDataShardDirectPartImport, DisableChecksumOnReboot) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(EnableDataShardDirectPartImport);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
         runtime.UpdateCurrentTime(TInstant::Now());
         ui64 txId = 100;
 
@@ -6437,7 +6667,31 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             return ev->Get()->Request.GetKey() == "/data_01.csv";
         });
 
-        const auto data = GenerateTestData(R"(
+        const auto utf8 = NScheme::TTypeInfo(NScheme::NTypeIds::Utf8);
+        NTableDigest::TAccumulator expected(
+            { { "key", utf8 }, { "value", utf8 } }, NYql::NDigest::EAlgorithm::Sha256);
+        for (const TStringBuf key : { "a1", "b1" }) {
+            const TStringBuf value = "value1";
+            const TVector<TCell> cells{
+                TCell(key.data(), key.size()),
+                TCell(value.data(), value.size()),
+            };
+            expected.AddRow(cells);
+        }
+        const NBackup::TTableChecksum restoredChecksum{
+            .Count = expected.GetState().GetCount(),
+            .Hash = HexEncode(expected.GetState().GetHashBytes()),
+            .Algorithm = "Sha256",
+        };
+        auto backupChecksum = restoredChecksum;
+        if constexpr (DisableChecksumOnReboot) {
+            backupChecksum.Count = 1;
+        }
+        const auto metadata =
+            NBackup::TMetadata::WithTableChecksum(R"({"version": 1})", backupChecksum);
+
+        const auto data = GenerateTestData(
+            R"(
                 columns {
                     name: "key"
                     type { optional_type { item { type_id: UTF8 } } }
@@ -6454,14 +6708,29 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 }
                 primary_key: "key"
             )",
-            {{"a", 1}, {"b", 1}}
-        );
+            { { "a", 1 }, { "b", 1 } }, "", metadata);
 
         TPortManager portManager;
         const ui16 port = portManager.GetPort();
 
         TS3Mock s3Mock(ConvertTestData(data), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3Mock.Start());
+
+        THolder<IEventHandle> duplicate;
+        ui32 reports = 0;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (!record.GetOpResult().HasDataDigest()) {
+                return;
+            }
+            if (++reports == 1) {
+                auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
+                notification->Record = record;
+                notification->Record.SetGeneration(record.GetGeneration() + 1);
+                duplicate = MakeHolder<IEventHandle>(
+                    ev->GetRecipientRewrite(), ev->Sender, notification.Release());
+            }
+        });
 
         TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {
@@ -6475,6 +6744,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )", port));
 
         runtime.WaitFor("get object request into 01 partition", [&]{ return blockPartition01.size() >= 1; });
+        runtime.WaitFor("partition 00 restore completion", [&] {
+            return bool(duplicate);
+        });
 
         bool found = false;
         for (int attempt = 0; attempt < 100 && !found; ++attempt) {
@@ -6491,14 +6763,35 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         }
         UNIT_ASSERT_C(found, "partition 00 import didn't complete in time");
 
+        UNIT_ASSERT(duplicate);
+        const auto reportsBeforeReplay = reports;
+        runtime.Send(duplicate.Release(), 0, true);
+        runtime.WaitFor("duplicate partition 00 completion", [&] {
+            return reports > reportsBeforeReplay;
+        });
+
+        if constexpr (DisableChecksumOnReboot) {
+            runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        }
+
         blockPartition01.Stop();
         blockPartition01.Unblock();
 
         env.TestWaitNotification(runtime, txId);
 
-        const auto desc = TestGetImport(runtime, txId, "/MyRoot");
+        const auto desc = TestGetImport(
+            runtime, txId, "/MyRoot",
+            DisableChecksumOnReboot ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
         const auto& entry = desc.GetResponse().GetEntry();
+        if constexpr (DisableChecksumOnReboot) {
+            UNIT_ASSERT_STRING_CONTAINS(entry.DebugString(), "table checksum mismatch");
+            UNIT_ASSERT_STRING_CONTAINS(
+                entry.DebugString(), "; actual " + restoredChecksum.ToString());
+            return;
+        }
         UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Import::ImportProgress::PROGRESS_DONE);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(entry.ItemsProgressSize(), 1);
 
         const auto& item = entry.GetItemsProgress(0);
@@ -6506,6 +6799,199 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_VALUES_EQUAL(item.parts_completed(), 2);
         UNIT_ASSERT_VALUES_UNEQUAL(item.start_time().seconds(), 0);
         UNIT_ASSERT_VALUES_UNEQUAL(item.end_time().seconds(), 0);
+    }
+
+    Y_UNIT_TEST(ShouldRejectOversizedTableChecksumBeforeDownload) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetTableChecksumEnabled(true);
+        auto bucket = ConvertTestData(
+            GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata.Serialize()));
+        const TString checksumKey = TString("/") + NBackup::TableChecksumFileName;
+        bucket.emplace(checksumKey, TString(1_KB + 1, 'x'));
+
+        bool checksumRequested = false;
+        auto observer = runtime.AddObserver<NWrappers::NExternalStorage::TEvGetObjectRequest>(
+            [&](const auto& ev) {
+                if (ev->Get()->Request.GetKey() == checksumKey) {
+                    checksumRequested = true;
+                }
+            });
+
+        const ui64 id =
+            Run(runtime, env, std::move(bucket), ImportTableRequest(), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(
+            ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED),
+            checksumKey + ": table checksum file is too large");
+        UNIT_ASSERT(!checksumRequested);
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldKeepTableChecksumSettingAcrossReboot, EnabledAtStart) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(EnabledAtStart);
+
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetTableChecksumEnabled(true);
+        auto bucket = ConvertTestData(
+            GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata.Serialize()));
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(std::move(bucket), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        TBlockEvents<NWrappers::NExternalStorage::TEvGetObjectRequest> schemeRequests(
+            runtime, [](const auto& ev) {
+                return ev->Get()->Request.GetKey() == "/scheme.pb";
+            });
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("schema download blocked before checksum discovery", [&] {
+            return !schemeRequests.empty();
+        });
+
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(!EnabledAtStart);
+        schemeRequests.Stop();
+        schemeRequests.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, importId);
+
+        if constexpr (EnabledAtStart) {
+            UNIT_ASSERT_STRING_CONTAINS(
+                ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+                "missing table checksum file");
+        } else {
+            TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRecoverPersistedTableChecksumMismatch) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        runtime.UpdateCurrentTime(TInstant::Now());
+
+        const auto utf8 = NScheme::TTypeInfo(NScheme::NTypeIds::Utf8);
+        NTableDigest::TAccumulator digest(
+            { { "key", utf8 }, { "value", utf8 } }, NYql::NDigest::EAlgorithm::Sha256);
+        const TStringBuf key = "a1";
+        const TStringBuf value = "value1";
+        const TVector<TCell> cells{
+            TCell(key.data(), key.size()),
+            TCell(value.data(), value.size()),
+        };
+        digest.AddRow(cells);
+        const NBackup::TTableChecksum expected{
+            .Count = 2,
+            .Hash = HexEncode(digest.GetState().GetHashBytes()),
+            .Algorithm = "Sha256",
+        };
+
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetTableChecksumEnabled(true);
+        auto bucket = ConvertTestData(
+            GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata.Serialize()));
+        const TString checksumKey = TString("/") + NBackup::TableChecksumFileName;
+        const TString checksumJson = NBackup::SerializeTableChecksumFile(expected);
+        bucket.emplace(checksumKey, checksumJson);
+        bucket.emplace(
+            NBackup::ChecksumKey(checksumKey),
+            NBackup::ComputeChecksum(checksumJson) + " " + NBackup::TableChecksumFileName);
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(std::move(bucket), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ui64 restoreTxId = 0;
+        TActorId schemeShard;
+        ui32 restoreProposals = 0;
+        auto observer =
+            runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (!record.TransactionSize()) {
+                    return;
+                }
+                const auto& tx = record.GetTransaction(0);
+                if (tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore) {
+                    if (!restoreTxId) {
+                        restoreTxId = record.GetTxId();
+                        schemeShard = ev->Sender;
+                    }
+                    ++restoreProposals;
+                }
+            });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> notifications(
+            runtime, [&](const auto& ev) {
+                return restoreTxId
+                    && ev->Get()->Record.GetTxId() == restoreTxId
+                    && ev->Recipient == schemeShard;
+            });
+
+        const ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("restore completion blocked before reboot", [&] {
+            return !notifications.empty();
+        });
+        env.TestWaitNotification(runtime, restoreTxId);
+
+        auto actual = expected;
+        actual.Count = digest.GetState().GetCount();
+        const TString mismatch = TStringBuilder()
+            << "table checksum mismatch (version " << NBackup::TTableChecksum::Version
+            << "): expected " << expected.ToString()
+            << "; actual " << actual.ToString();
+
+        const ui64 pathId = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+        const auto persisted = LocalMiniKQL(
+            runtime, TTestTxConfig::SchemeShard,
+            Sprintf(
+                R"(
+            (
+                (let completedRange '(
+                    '('PathId (Uint64 '%lu) (Uint64 '%lu))
+                    '('TxId (Uint64 '%lu) (Uint64 '%lu))
+                    '('DateTimeOfCompletion (Null) (Void))
+                ))
+                (let shardRange '(
+                    '('TxId (Uint64 '%lu) (Uint64 '%lu))
+                    '('OwnerShardId (Null) (Void))
+                    '('LocalShardId (Null) (Void))
+                ))
+                (return (AsList
+                    (SetResult 'Completed (SelectRange 'CompletedBackups completedRange '('SuccessShardCount 'TotalShardCount) '()))
+                    (SetResult 'Shards (SelectRange 'TxShardStatus shardRange '('DataDigest 'Error 'Success) '()))
+                ))
+            )
+        )",
+                pathId, pathId, restoreTxId, restoreTxId, restoreTxId, restoreTxId));
+        const auto& completed = persisted.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(completed.ListSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetList(0).GetStruct(0).GetOptional().GetUint32(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetList(0).GetStruct(1).GetOptional().GetUint32(), 1);
+        const auto& shards = persisted.GetValue().GetStruct(1).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(shards.ListSize(), 1);
+        const auto& shard = shards.GetList(0);
+        UNIT_ASSERT_VALUES_EQUAL(
+            shard.GetStruct(0).GetOptional().GetBytes(), digest.GetState().Serialize());
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetStruct(1).GetOptional().GetText(), "");
+        UNIT_ASSERT(shard.GetStruct(2).GetOptional().GetBool());
+
+        notifications.Stop();
+        notifications.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, importId);
+
+        const auto issues = ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Table: " + mismatch);
+        UNIT_ASSERT(!issues.Contains("shard:"));
+        UNIT_ASSERT_VALUES_EQUAL(restoreProposals, 1);
     }
 
     Y_UNIT_TEST_FLAG(CheckItemProgressWithIndexes, EnableDataShardDirectPartImport) {
@@ -9931,6 +10417,366 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         CompactFulltextImportKeepsEraseMarkers(true);
     }
 
+    // Materialized import of a table with a compact fulltext index: both the table data and the
+    // posting table data are imported as is, so the impl table is created with the temporary
+    // KeepEraseMarkers policy which the import has to reset afterwards
+    struct TCompactFulltextImportEnv {
+        TPortManager PortManager;
+        const ui16 Port;
+        TS3Mock S3Mock;
+
+        explicit TCompactFulltextImportEnv(bool withBuildIndex = false)
+            : Port(PortManager.GetPort())
+            , S3Mock(MakeDump(withBuildIndex), TS3Mock::TSettings(Port))
+        {
+            UNIT_ASSERT(S3Mock.Start());
+        }
+
+        TString Request() const {
+            return Sprintf(R"(
+                ImportFromS3Settings {
+                  endpoint: "localhost:%d"
+                  scheme: HTTP
+                  index_population_mode: INDEX_POPULATION_MODE_IMPORT
+                  items {
+                    source_prefix: "a"
+                    destination_path: "/MyRoot/Table"
+                  }
+                }
+            )", Port);
+        }
+
+    private:
+        static THashMap<TString, TString> MakeDump(bool withBuildIndex) {
+            const auto tableScheme = TStringBuilder() << R"(
+                columns {
+                  name: "key"
+                  type { optional_type { item { type_id: UINT64 } } }
+                }
+                columns {
+                  name: "value"
+                  type { optional_type { item { type_id: UTF8 } } }
+                }
+                primary_key: "key"
+                indexes {
+                  name: "index"
+                  index_columns: "value"
+                  global_fulltext_plain_index {
+                    fulltext_settings {
+                      columns: {
+                        column: "value"
+                        analyzers: {
+                          tokenizer: STANDARD
+                          use_filter_lowercase: true
+                        }
+                      }
+                    }
+                  }
+                }
+            )" << (withBuildIndex ? R"(
+                indexes {
+                  name: "by_key"
+                  index_columns: "key"
+                  global_index {}
+                }
+            )" : "");
+
+            auto a = GenerateTestData(tableScheme, {{"a", 1}});
+            // The key is an integer, so it can't be produced by the generic generator
+            a.Data[0] = TTestData("1,\"value1\"\n", a.Data[0].YsonStr);
+
+            auto b = GenerateTestData(R"(
+                columns {
+                  name: "__ydb_token"
+                  type { type_id: UTF8 }
+                }
+                columns {
+                  name: "__ydb_generation"
+                  type { type_id: UINT64 }
+                  from_sequence { name: "__ydb_gen_sequence" }
+                }
+                columns {
+                  name: "__ydb_max_id"
+                  type { type_id: UINT64 }
+                }
+                columns {
+                  name: "__ydb_added"
+                  type { type_id: BOOL }
+                }
+                columns {
+                  name: "__ydb_segment"
+                  type { type_id: STRING }
+                }
+                primary_key: "__ydb_token"
+                primary_key: "__ydb_generation"
+                primary_key: "__ydb_max_id"
+            )", {{"b", 1}});
+            b.Data[0] = TTestData("\"hello\",18446744073709551615,1,true,\"x\"\n", b.Data[0].YsonStr);
+
+            auto dump = ConvertTestData({{"/a", a}, {"/a/index/indexImplTable", b}});
+            if (withBuildIndex) {
+                // An incompatible impl table scheme makes the import build the index instead of
+                // importing it; the builder rejects an index repeating the table's primary key.
+                auto c = GenerateTestData(R"(
+                    columns {
+                      name: "incompatible"
+                      type { type_id: UTF8 }
+                    }
+                    primary_key: "incompatible"
+                )", {{"c", 1}});
+                for (auto& [key, value] : ConvertTestData({{"/a/by_key/indexImplTable", c}})) {
+                    dump.emplace(key, value);
+                }
+            }
+            return dump;
+        }
+    };
+
+    void AssertCompactFulltextEraseMarkersReset(TTestBasicRuntime& runtime) {
+        const auto implDesc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(implDesc.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& policy = implDesc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        UNIT_ASSERT_C(!policy.GetKeepEraseMarkers(), "KeepEraseMarkers must be reset on cancel");
+        UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
+    }
+
+    // Cancelling mid-import must restore the temporary KeepEraseMarkers policy of the impl tables
+    // left in place, but must not finalize the replica destination: it has to stay IMPORTING.
+    Y_UNIT_TEST(CompactFulltextCancelRestoresEraseMarkersOnReplica) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        CreateReplicaPlaceholder(runtime, env, 10, "Table");
+
+        TCompactFulltextImportEnv import;
+
+        // Cancel after all data has been transferred and the finalizing ALTER has already been
+        // formed, but before it is applied: the policy has to be restored by the cancellation path
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        AssertCompactFulltextEraseMarkersReset(runtime);
+
+        const auto implDesc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(implDesc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::IMPORTING);
+
+        const auto tableDesc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(tableDesc.GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(tableDesc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::IMPORTING);
+    }
+
+    // A rejected restore proposal cancels the import. The item that failed keeps a stale Proposed
+    // substate although its transaction will never acknowledge, so the cancellation must not wait for
+    // it forever: the import finishes as CANCELLED, records the failure and restores the policy.
+    Y_UNIT_TEST(ImportCancelledWhenRestoreProposalRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TCompactFulltextImportEnv import;
+
+        ui64 restoreTxId = 0;
+        bool rejected = false;
+        auto proposeObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore) {
+                    restoreTxId = ev->Get()->Record.GetTxId();
+                }
+            }
+        });
+        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (restoreTxId && record.GetTxId() == restoreTxId
+                    && record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                // The restore proposal is rejected: its transaction mapping is erased, so nothing
+                // will ever acknowledge this item
+                record.SetStatus(NKikimrScheme::StatusPreconditionFailed);
+                record.SetReason("Injected restore rejection");
+                rejected = true;
+            }
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_C(rejected, "the restore proposal must have been rejected");
+
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+            "Injected restore rejection");
+
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
+    // A restore proposal may be rejected after the user has already cancelled the import. The
+    // rejection arrives while the item is in the stale Proposed substate and the import is already
+    // cancelling, so the failure must not leave it waiting for a reply that will never come.
+    Y_UNIT_TEST(CancelWhileRestoreProposedThenRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TCompactFulltextImportEnv import;
+
+        // Hold the base table restore proposal: the import is Transferring with SubState=Proposed
+        // and WaitTxId=Invalid when it gets cancelled
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore
+                    && tx.GetRestore().GetTableName() == "Table")
+                {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        const ui64 restoreTxId = delayed->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTxId();
+        bool rejected = false;
+        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.GetTxId() == restoreTxId && record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                record.SetStatus(NKikimrScheme::StatusPreconditionFailed);
+                record.SetReason("Injected restore rejection after cancel");
+                rejected = true;
+            }
+        });
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        runtime.Send(delayed.Release(), 0, true);
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_C(rejected, "the restore proposal must have been rejected");
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
+    // The rejection of an index-build proposal must not leave its item in the stale Proposed
+    // substate forever: the import is cancelled, the materialized compact fulltext policy of the
+    // other index is restored and the failure is reported.
+    Y_UNIT_TEST(ImportCancelledWhenBuildProposalRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // The fulltext index is materialized, while the second index falls back to an index build
+        // and is rejected by the builder: an index cannot repeat the table's primary key.
+        TCompactFulltextImportEnv import(/*withBuildIndex=*/true);
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+            "index keys shouldn't be table keys");
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
+    // The reset alter may commit before its notification is processed. A restart in that window must
+    // not lose the import: it has to reattach to the persisted transaction id and finish instead of
+    // waiting for it forever (the policy already matches, so the reset list is empty).
+    Y_UNIT_TEST(CompactFulltextCancelReattachesToPersistedFinalizeAfterRestart) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TCompactFulltextImportEnv import;
+
+        // Delay the finalization alter, so the import is cancelled before the policy is restored:
+        // the cancellation proposes the reset alter itself
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 resetTxId = 0;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    resetTxId = ev->Get()->Record.GetTxId();
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> notifications(runtime, [&](const auto& ev) {
+            return resetTxId && ev->Get()->Record.GetTxId() == resetTxId;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        runtime.WaitFor("reset alter notification", [&] { return !notifications.empty(); });
+
+        // The alter is committed, but the notification has not been processed yet
+        notifications.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        notifications.Unblock();
+
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
     void ShouldSucceedOnJsonTableImpl(bool Materialized, bool EnableDataShardDirectPartImport, bool Compact) {
         ShouldSucceedOnIndexedTableImpl(Materialized, R"(
             columns {
@@ -10172,6 +11018,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .InitYdbDriver(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(EnableDataShardDirectPartImport);
         runtime.GetAppData().FeatureFlags.SetEnableReplication(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
@@ -10246,6 +11093,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .InitYdbDriver(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableReplication(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10490,6 +11338,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10548,6 +11397,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10631,6 +11481,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10708,6 +11559,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10785,6 +11637,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -12761,6 +13614,7 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
                 if (createdByQuery) {
                     runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+                    runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
                     runtime.GetAppData().FeatureFlags.SetEnableViews(true);
                     runtime.GetAppData().FeatureFlags.SetEnableReplication(true);
                     runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);

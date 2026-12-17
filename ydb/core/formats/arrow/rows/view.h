@@ -59,7 +59,7 @@ public:
         YDB_LOG_VERIFY(batch);
         Schema = batch->schema();
         Data = TSimpleRowViewV0::BuildString(batch, recordIndex);
-        AFL_VERIFY_DEBUG(TSimpleRowViewV0(Data).DoValidate(Schema));
+        YDB_LOG_VERIFY_DEBUG(TSimpleRowViewV0(Data).DoValidate(Schema));
     }
 
     std::shared_ptr<arrow::RecordBatch> ToBatch() const;
@@ -104,7 +104,7 @@ public:
     TSimpleRow(const TString& data, const std::shared_ptr<arrow::Schema>& schema)
         : Data(data)
         , Schema(schema) {
-        AFL_VERIFY_DEBUG(TSimpleRowViewV0(Data).DoValidate(Schema));
+        YDB_LOG_VERIFY_DEBUG(TSimpleRowViewV0(Data).DoValidate(Schema));
     }
 
     TString DebugString() const {
@@ -132,7 +132,7 @@ public:
     }
 
     std::partial_ordering operator<=>(const TSimpleRowRef& item) const {
-        AFL_VERIFY_DEBUG(Schema.Equals(item.Schema));
+        YDB_LOG_VERIFY_DEBUG(Schema.Equals(item.Schema));
         return Row.Compare(item.Row, Schema).GetResult();
     }
 

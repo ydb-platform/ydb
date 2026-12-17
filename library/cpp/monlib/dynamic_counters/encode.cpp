@@ -46,13 +46,19 @@ namespace NMonitoring {
             void OnHistogram(
                 const TString& labelName, const TString& labelValue,
                 IHistogramSnapshotPtr snapshot, bool derivative) override {
-                EncodeHistogram(labelName, labelValue, std::move(snapshot), derivative, false);
+                OnHistogramSnapshot(labelName, labelValue, std::move(snapshot), derivative, false);
             }
 
-            void OnHistogramCounter(
+            void OnHistogramSnapshot(
                 const TString& labelName, const TString& labelValue,
-                const THistogramCounter* histogram) override {
-                EncodeHistogram(labelName, labelValue, histogram->Snapshot(), histogram->ForDerivative(), histogram->IsMemOnly());
+                IHistogramSnapshotPtr snapshot, bool derivative, bool memOnly) override {
+                NMonitoring::EMetricType metricType = derivative ? EMetricType::HIST_RATE : EMetricType::HIST;
+
+                EncoderImpl_->OnMetricBegin(metricType);
+                EncodeLabels(labelName, labelValue);
+                EncoderImpl_->OnHistogram(ZERO_TIME, snapshot);
+                EncoderImpl_->OnMemOnly(memOnly);
+                EncoderImpl_->OnMetricEnd();
             }
 
             void OnGroupBegin(
@@ -90,18 +96,6 @@ namespace NMonitoring {
                 }
                 EncoderImpl_->OnLabel(labelName, labelValue);
                 EncoderImpl_->OnLabelsEnd();
-            }
-
-            void EncodeHistogram(
-                const TString& labelName, const TString& labelValue,
-                IHistogramSnapshotPtr snapshot, bool derivative, bool memOnly) {
-                NMonitoring::EMetricType metricType = derivative ? EMetricType::HIST_RATE : EMetricType::HIST;
-
-                EncoderImpl_->OnMetricBegin(metricType);
-                EncodeLabels(labelName, labelValue);
-                EncoderImpl_->OnHistogram(ZERO_TIME, snapshot);
-                EncoderImpl_->OnMemOnly(memOnly);
-                EncoderImpl_->OnMetricEnd();
             }
 
         private:

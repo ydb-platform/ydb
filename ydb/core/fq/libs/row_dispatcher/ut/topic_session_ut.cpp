@@ -18,7 +18,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #include <mutex>
 

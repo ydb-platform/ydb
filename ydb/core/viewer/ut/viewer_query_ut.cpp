@@ -179,7 +179,8 @@ public:
         bool Finished = false;
     };
 
-    TScriptResultTestServer() {
+    explicit TScriptResultTestServer(bool disableScriptExecutionApi = false) {
+        Runtime.GetAppData().FeatureFlags.SetDisableScriptExecutionApi(disableScriptExecutionApi);
         Runtime.SetObserverFunc([&runtime = Runtime, proxy = Proxy](TAutoPtr<IEventHandle>& ev) {
             const auto type = ev->GetTypeRewrite();
             if (ev->Recipient != proxy &&
@@ -202,6 +203,10 @@ public:
         if (operationId) {
             url << "&operation_id=" << operationId;
         }
+        SendRequest(url, accept);
+    }
+
+    void SendRequest(TStringBuf url, TStringBuf accept = "application/json") {
         auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
         NHttp::THttpIncomingRequestPtr request =
             new NHttp::THttpIncomingRequest(TStringBuilder() << "GET " << url << " HTTP/1.1\r\nAccept: " << accept << "\r\n\r\n", endpoint, {});
@@ -291,6 +296,17 @@ private:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(ViewerQuery) {
+    Y_UNIT_TEST(LongQueriesWithScriptExecutionApiDisabled) {
+        TScriptResultTestServer script(/* disableScriptExecutionApi */ true);
+
+        for (const TStringBuf action : {"execute-long-query&query=SELECT+42", "fetch-long-query&execution_id=existing"}) {
+            script.SendRequest(TStringBuilder() << "/viewer/query?direct=1&action=" << action);
+            const auto response = script.GetResponse();
+            UNIT_ASSERT_VALUES_EQUAL(response->Status, "400");
+            UNIT_ASSERT_STRING_CONTAINS(response->Body, "Script execution API is disabled");
+        }
+    }
+
     Y_UNIT_TEST(WaitForRuntimeResultPagesAndResultSets) {
         TScriptResultTestServer script;
         script.StartRequest(script.ExecutionId);

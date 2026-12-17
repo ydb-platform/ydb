@@ -131,7 +131,7 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO decision for this join's input edges.
+    // CBO chooses the input shuffles. The cast stage finalizes them before stage assignment.
     // std::nullopt means there was no explicit decision.
     // Empty vector means shuffle is eliminated.
     std::optional<TOrderedIUs<>> LeftShuffleBy;
@@ -702,7 +702,7 @@ public:
     bool PruneOutputs(const TUnorderedIUs& liveOut, TExprContext& ctx) override;
     // Names are resolved from the current registry only for presentation.
     TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
-    virtual TString GetExplainName() const override { return RangeInfo.has_value() ? "TableRangeScan" : "TableFullScan"; }
+    virtual TString GetExplainName() const override { return HasRanges() ? "TableRangeScan" : "TableFullScan"; }
     NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
 
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
@@ -710,6 +710,10 @@ public:
     NYql::EStorageType GetTableStorageType() const;
 
     TExprNode::TPtr GetRanges() const { return RangeInfo ? RangeInfo->ComputeNode : nullptr; }
+    // RangeInfo with no range carries only point prefixes for a lookup join: the read itself is a full scan.
+    bool HasRanges() const {
+        return RangeInfo && (RangeInfo->ComputeNode || RangeInfo->LiteralRange || RangeInfo->ExpectedMaxRanges);
+    }
     TExprNode::TPtr GetLiteralRange() const { return RangeInfo ? RangeInfo->LiteralRange : nullptr; }
     TExprNode::TPtr GetTable() const { return TableCallable; }
 
@@ -1141,6 +1145,9 @@ public:
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
 
+    // Effective keys for a physical input. An empty list means no shuffle.
+    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
+
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
 
@@ -1328,6 +1335,8 @@ private:
 enum class ELookupStrategy : ui32 {
     LookupRows,
     LookupJoinRows,
+    // Bind the list of distinct keys from an earlier transaction before looking up rows.
+    LookupRowsWithMaterializedKeys,
 };
 
 class TOpTableLookup: public IUnaryOperator {

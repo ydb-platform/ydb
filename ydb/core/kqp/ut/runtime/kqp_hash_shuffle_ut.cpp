@@ -1,5 +1,10 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
+#include <ydb/core/kqp/opt/kqp_opt_hash_func_propagate_transformer.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+
+#include <yql/essentials/core/yql_gc_transformer.h>
 
 #include <util/system/fs.h>
 
@@ -10,6 +15,97 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(HashShuffle) {
+
+    Y_UNIT_TEST(PropagationPreservesSharedStagesAcrossGc) {
+        using namespace NYql;
+        using namespace NYql::NNodes;
+
+        TExprContext ctx;
+        const auto pos = ctx.AppendPosition({});
+        ctx.GcConfig.Settings.NodeCountThreshold = 1;
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        config->OptShuffleElimination = true;
+        config->HashShuffleFuncType = NDq::EHashShuffleFuncType::HashV2;
+        auto transformer = CreateKqpTxsHashFuncPropagateTransformer(config);
+        auto gc = CreateGcNodeTransformer();
+        const auto checkLifetimes = [&] {
+            for (const auto& node : ctx.ExprNodes) {
+                UNIT_ASSERT(!node->Dead() || node->UseCount() == 0);
+            }
+        };
+        const auto collect = [&](TExprNode::TPtr& root) {
+            checkLifetimes();
+            gc->Rewind();
+            UNIT_ASSERT(InstantTransform(*gc, root, ctx) == IGraphTransformer::TStatus::Ok);
+            checkLifetimes();
+        };
+
+        TExprNode::TPtr query;
+        {
+            // Only graph structure is needed by hash propagation; annotation belongs to the outer pipeline.
+            const auto makeStage = [&](TExprNode::TListType inputs) {
+                return Build<TDqPhyStage>(ctx, pos)
+                    .Inputs(ctx.NewList(pos, std::move(inputs)))
+                    .Program(ctx.NewLambda(pos, ctx.NewArguments(pos, {}), ctx.NewCallable(pos, "Void", {})))
+                    .Settings().Build()
+                    .Done();
+            };
+            const auto source = makeStage({});
+            const auto output = Build<TDqOutput>(ctx, pos).Stage(source).Index().Build("0").Done();
+            const auto shuffle = Build<TDqCnHashShuffle>(ctx, pos)
+                .Output(output).KeyColumns().Add().Build("key").Build().Done();
+            const auto left = makeStage({shuffle.Ptr()});
+            const auto map = Build<TDqCnMap>(ctx, pos)
+                .Output().Stage(left).Index().Build("0").Build().Done();
+            const auto explicitShuffle = Build<TDqCnHashShuffle>(ctx, pos)
+                .InitFrom(shuffle).UseSpilling().Build(true)
+                .HashFunc().Build(ToString(NDq::EHashShuffleFuncType::HashV1)).Done();
+            const auto right = makeStage({map.Ptr(), explicitShuffle.Ptr()});
+            const auto result = Build<TDqCnUnionAll>(ctx, pos)
+                .Output().Stage(right).Index().Build("0").Build().Done();
+            const auto tx = Build<TKqpPhysicalTx>(ctx, pos)
+                .Stages().Add({source, left, right}).Build()
+                .Results().Add(result).Build()
+                .ParamBindings().Build()
+                .Settings().Build().Done();
+            query = Build<TKqpPhysicalQuery>(ctx, pos)
+                .Transactions().Add({tx, tx}).Build()
+                .Results().Build().Settings().Build().Done().Ptr();
+        }
+
+        for (size_t iteration = 0; iteration < 10; ++iteration) {
+            collect(query);
+            auto original = query;
+            const auto collections = ctx.GcConfig.Statistics.CollectCount;
+            transformer->Rewind();
+            UNIT_ASSERT(transformer->Transform(original, query, ctx) == IGraphTransformer::TStatus::Ok);
+            UNIT_ASSERT_VALUES_EQUAL(ctx.GcConfig.Statistics.CollectCount, collections);
+            if (iteration == 0) {
+                const auto oldShuffle = TKqpPhysicalQuery(original).Transactions().Item(0)
+                    .Stages().Item(1).Inputs().Item(0).Cast<TDqCnHashShuffle>();
+                UNIT_ASSERT(!oldShuffle.HashFunc());
+            }
+            original.Reset();
+            collect(query);
+            for (const auto& tx : TKqpPhysicalQuery(query).Transactions()) {
+                const auto source = tx.Stages().Item(0);
+                const auto left = tx.Stages().Item(1).Inputs().Item(0).Cast<TDqCnHashShuffle>();
+                const auto right = tx.Stages().Item(2);
+                UNIT_ASSERT(left.Output().Stage().Raw() == source.Raw());
+                UNIT_ASSERT(right.Inputs().Item(0).Cast<TDqCnMap>().Output().Stage().Raw() == tx.Stages().Item(1).Raw());
+                const auto explicitShuffle = right.Inputs().Item(1).Cast<TDqCnHashShuffle>();
+                UNIT_ASSERT(explicitShuffle.Output().Stage().Raw() == source.Raw());
+                UNIT_ASSERT_VALUES_EQUAL(left.HashFunc().Cast().Value(), ToString(NDq::EHashShuffleFuncType::HashV2));
+                UNIT_ASSERT_VALUES_EQUAL(explicitShuffle.HashFunc().Cast().Value(), ToString(NDq::EHashShuffleFuncType::HashV1));
+                UNIT_ASSERT_VALUES_EQUAL(left.UseSpilling().Cast().Value(), "0");
+                UNIT_ASSERT_VALUES_EQUAL(explicitShuffle.UseSpilling().Cast().Value(), "1");
+                UNIT_ASSERT(tx.Results().Item(0).Cast<TDqCnUnionAll>().Output().Stage().Raw() == right.Raw());
+            }
+        }
+        query.Reset();
+        collect(query);
+        UNIT_ASSERT(ctx.ExprNodes.empty());
+    }
 
     void RunHashShuffleCompatibility(bool shuffleElimination, bool hashV2) {
         TKikimrSettings settings;

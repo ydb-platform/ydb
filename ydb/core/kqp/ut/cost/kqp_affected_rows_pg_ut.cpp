@@ -606,9 +606,12 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
     }
 
     Y_UNIT_TEST(ReadCommittedRW_WithSecondaryIndex) {
-        TKikimrRunner kikimr(GetAppConfig());
+        auto config = GetAppConfig();
+        config.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        TKikimrRunner kikimr(config);
         auto db = kikimr.GetQueryClient();
         auto session = db.GetSession().GetValueSync().GetSession();
+        const TString indexTable = "/Root/TestTable/IdxAmount/indexImplTable";
 
         {
             auto result = session.ExecuteQuery(R"(
@@ -633,6 +636,7 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
 
             auto affectedRows = GetAffectedRowsForTable(result, "/Root/TestTable");
             UNIT_ASSERT_VALUES_EQUAL(affectedRows, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(GetAffectedRowsForTable(result, indexTable), 0u);
         }
 
         {
@@ -643,6 +647,7 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
 
             auto affectedRows = GetAffectedRowsForTable(result, "/Root/TestTable");
             UNIT_ASSERT_VALUES_EQUAL(affectedRows, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(GetAffectedRowsForTable(result, indexTable), 0u);
         }
 
         {
@@ -654,7 +659,129 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
 
             auto affectedRows = GetAffectedRowsForTable(result, "/Root/TestTable");
             UNIT_ASSERT_VALUES_EQUAL(affectedRows, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(GetAffectedRowsForTable(result, indexTable), 0u);
         }
+    }
+
+    Y_UNIT_TEST(ColumnShardDoesNotSupportCollectAffectedRows) {
+        auto config = GetAppConfig();
+        config.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr(config);
+        auto db = kikimr.GetQueryClient();
+        auto session = db.GetSession().GetValueSync().GetSession();
+        auto create = session.ExecuteQuery(R"(
+            CREATE TABLE `/Root/AffectedRowsColumnTable` (
+                k Int32 NOT NULL,
+                v Int32 NOT NULL,
+                PRIMARY KEY (k)
+            ) PARTITION BY HASH(k) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )", TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), EStatus::SUCCESS, create.GetIssues().ToString());
+
+        for (const auto* query : {"SELECT v FROM `/Root/AffectedRowsColumnTable`",
+                "UPSERT INTO `/Root/AffectedRowsColumnTable` (k, v) VALUES (1, 10)"}) {
+            auto result = session.ExecuteQuery(query, BeginSerializableRW(), GetQuerySettingsBasic()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNSUPPORTED, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "ColumnShard does not support affected rows statistics");
+        }
+
+        auto read = session.ExecuteQuery("SELECT v FROM `/Root/AffectedRowsColumnTable`",
+            BeginSerializableRW(), GetQuerySettingsBasicNoAffectedRows()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(read.GetStatus(), EStatus::SUCCESS, read.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(read.GetResultSet(0).RowsCount(), 0u);
+    }
+
+    Y_UNIT_TEST_TWIN(CreateTableAsRejectsCollectAffectedRows, IsColumnTable) {
+        auto settings = TKikimrSettings(GetAppConfig());
+        settings.SetEnableTempTables(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetQueryClient();
+        auto session = db.GetSession().GetValueSync().GetSession();
+
+        const char* storage = IsColumnTable
+            ? " PARTITION BY HASH(k) WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4)"
+            : "";
+        const TString create = TStringBuilder()
+            << "CREATE TABLE `/Root/AffectedRowsCreate` (k Uint64 NOT NULL, v Int32, PRIMARY KEY (k))"
+            << storage;
+        const TString ctas = TStringBuilder() << "CREATE TABLE `/Root/AffectedRowsCtas` (PRIMARY KEY (k))"
+            << storage << " AS SELECT 1u AS k, 10 AS v";
+        AssertSuccessResult(session.ExecuteQuery(create, TTxControl::NoTx(), GetQuerySettingsBasic()).ExtractValueSync());
+        auto result = session.ExecuteQuery(ctas, TTxControl::NoTx(), GetQuerySettingsBasic()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNSUPPORTED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "CREATE TABLE AS SELECT does not support affected rows statistics");
+
+        auto root = kikimr.GetSchemeClient().ListDirectory("/Root").ExtractValueSync();
+        AssertSuccessResult(root);
+        for (const auto& entry : root.GetChildren()) {
+            UNIT_ASSERT_UNEQUAL(entry.Name, "AffectedRowsCtas");
+        }
+
+        AssertSuccessResult(session.ExecuteQuery(ctas, TTxControl::NoTx(), GetQuerySettingsBasicNoAffectedRows()).ExtractValueSync());
+    }
+
+    Y_UNIT_TEST(CreateExternalTableWithCollectAffectedRows) {
+        TKikimrRunner kikimr(GetAppConfig());
+        auto db = kikimr.GetQueryClient();
+        auto session = db.GetSession().GetValueSync().GetSession();
+
+        AssertSuccessResult(session.ExecuteQuery(R"(
+            CREATE EXTERNAL DATA SOURCE `/Root/AffectedRowsDataSource` WITH (
+                SOURCE_TYPE = "ObjectStorage",
+                LOCATION = "https://storage.example/bucket/",
+                AUTH_METHOD = "NONE"
+            );
+        )", TTxControl::NoTx()).ExtractValueSync());
+        AssertSuccessResult(session.ExecuteQuery(R"(
+            CREATE EXTERNAL TABLE `/Root/AffectedRowsExternalTable` (id Uint64 NOT NULL) WITH (
+                DATA_SOURCE = "/Root/AffectedRowsDataSource",
+                LOCATION = "/objects/",
+                FORMAT = "csv_with_names"
+            );
+        )", TTxControl::NoTx(), GetQuerySettingsBasic()).ExtractValueSync());
+    }
+
+    Y_UNIT_TEST_TWIN(TruncateRejectsCollectAffectedRows, IsColumnTable) {
+        auto settings = TKikimrSettings(GetAppConfig());
+        settings.FeatureFlags.SetEnableTruncateColumnTable(true);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetQueryClient();
+        auto session = db.GetSession().GetValueSync().GetSession();
+
+        const TString create = TStringBuilder() << R"(
+            CREATE TABLE `/Root/AffectedRowsTruncate` (
+                k Int32 NOT NULL,
+                v Int32 NOT NULL,
+                PRIMARY KEY (k)
+            )
+        )" << (IsColumnTable ? " PARTITION BY HASH(k) WITH (STORE = COLUMN, PARTITION_COUNT = 1)" : "");
+        AssertSuccessResult(session.ExecuteQuery(create, TTxControl::NoTx()).ExtractValueSync());
+        AssertSuccessResult(session.ExecuteQuery("UPSERT INTO `/Root/AffectedRowsTruncate` (k, v) VALUES (1, 10)",
+            BeginSerializableRW()).ExtractValueSync());
+
+        const auto* query = "TRUNCATE TABLE `/Root/AffectedRowsTruncate`";
+        auto result = session.ExecuteQuery(query, TTxControl::NoTx(), GetQuerySettingsBasic()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNSUPPORTED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "TRUNCATE TABLE does not support affected rows statistics");
+
+        if (!IsColumnTable) {
+            auto unsafe = session.ExecuteQuery(R"(
+                PRAGMA kikimr.EnableUnsafeTruncateTable = "true";
+                TRUNCATE TABLE `/Root/AffectedRowsTruncate` WITH (unsafe = true);
+            )", TTxControl::NoTx(), GetQuerySettingsBasic()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(unsafe.GetStatus(), EStatus::UNSUPPORTED, unsafe.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(unsafe.GetIssues().ToString(), "TRUNCATE TABLE does not support affected rows statistics");
+        }
+
+        auto read = session.ExecuteQuery("SELECT k, v FROM `/Root/AffectedRowsTruncate`",
+            BeginSerializableRW()).ExtractValueSync();
+        AssertSuccessResult(read);
+        CompareYson("[[1;10]]", FormatResultSetYson(read.GetResultSet(0)));
+
+        AssertSuccessResult(session.ExecuteQuery(query, TTxControl::NoTx(), GetQuerySettingsBasicNoAffectedRows()).ExtractValueSync());
     }
 
     Y_UNIT_TEST(ReadCommittedRW_NoOpUpdate) {

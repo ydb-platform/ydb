@@ -182,10 +182,10 @@ void RunStrategyTest(TBlobStorageGroupType type) {
             }
 
             if (outcome == EStrategyOutcome::DONE) {
-                Y_ABORT_UNLESS(info.GetQuorumChecker().CheckFailModelForGroup(sureFailedDisks));
+                Y_ABORT_UNLESS(TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(sureFailedDisks));
                 break;
             } else if (outcome == EStrategyOutcome::ERROR) {
-                Y_ABORT_UNLESS(!info.GetQuorumChecker().CheckFailModelForGroup(failedDisks));
+                Y_ABORT_UNLESS(!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failedDisks));
                 break;
             } else if (outcome != EStrategyOutcome::IN_PROGRESS) {
                 Y_ABORT("unexpected EStrategyOutcome");
@@ -292,7 +292,7 @@ void RunTestLevel(const TBlobStorageGroupInfo& info, TBlackboard& blackboard,
         if (outcome == EStrategyOutcome::DONE) {
             TBlobStorageGroupInfo::TOrderNums nums;
             info.GetTopology().PickSubgroup(id.Hash(), nums);
-            UNIT_ASSERT(info.GetQuorumChecker().GetBlobState(myPresenceMask, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL);
+            UNIT_ASSERT(TBlobStorageGroupInfo::GetGeometryBlobState(myPresenceMask, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL);
             ++terminals;
         } else {
             RunTestLevel(info, branch, runStrategies, id, stock, myPresenceMask, nonWorkingDomain, context, terminals);

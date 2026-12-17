@@ -9,6 +9,8 @@
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/coordination/coordination.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/rate_limiter/rate_limiter.h>
 
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
@@ -94,16 +96,36 @@ Y_UNIT_TEST_F(DumpRejectsEmptyAndParentPaths, TCliTestFixture) {
 }
 
 Y_UNIT_TEST_F(DumpPreservesEmptyDatabaseSourceAndExclusions, TCliTestFixture) {
-    const TString source = TString(TStringBuf(TEST_DATABASE).SubStr(1)) + "/orders";
-    Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE);
     NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase(TEST_DATABASE));
     NYdb::NDump::TClient client(driver);
-    TTempDir dump;
-    const auto result = client.Dump("/" + source, dump.Name(),
-        NYdb::NDump::TDumpSettings().SchemaOnly(true).ExclusionPatterns({TRegExMatch(("^" + source + "$").c_str())}));
-    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-    UNIT_ASSERT(!TFsPath(dump.Name()).Child("orders").Exists());
-    CheckExpectations();
+    const TString table = TEST_DATABASE + "/orders";
+    struct TCase {
+        TString Source;
+        TString ListPath;
+        TString Pattern;
+    };
+    for (const TCase& c : TVector<TCase>{
+        {table, table, "^" + TString(TStringBuf(table).SubStr(1)) + "$"},
+        {TEST_DATABASE, TEST_DATABASE, "^" + TString(TStringBuf(table).SubStr(1)) + "$"},
+        {"/" + table, table, "^" + table + "$"},
+        {"/./orders", "/orders", "^orders$"},
+        {"/./", TEST_DATABASE, R"(^\./orders$)"},
+        {"//./", "/", "^/orders$"},
+    }) {
+        auto& scheme = Service<TSchemeImpl>();
+        scheme.ClearExpectations();
+        if (c.ListPath == TEST_DATABASE || c.ListPath == "/") {
+            scheme.ExpectChild(c.ListPath, "orders", Ydb::Scheme::Entry::TABLE);
+        } else {
+            scheme.ExpectListDirectory(c.ListPath, Ydb::Scheme::Entry::TABLE);
+        }
+        TTempDir dump;
+        const auto result = client.Dump(c.Source, dump.Name(),
+            NYdb::NDump::TDumpSettings().SchemaOnly(true).ExclusionPatterns({TRegExMatch(c.Pattern)}));
+        UNIT_ASSERT_C(result.IsSuccess(), c.Source << ": " << result.GetIssues().ToString());
+        UNIT_ASSERT(!TFsPath(dump.Name()).Child("orders").Exists());
+        CheckExpectations();
+    }
 }
 
 Y_UNIT_TEST_F(RestoreEmptyDirectoryToRoot, TDatabaseRestoreFixture) {
@@ -269,6 +291,33 @@ Y_UNIT_TEST(NotNullTypeDump) {
             expected);
     }
     UNIT_ASSERT_VALUES_EQUAL(client.Restore(dumpPath.GetPath(), "").GetStatus(), NYdb::EStatus::BAD_REQUEST);
+}
+
+Y_UNIT_TEST(RestoreRateLimiterHierarchy) {
+    NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetYdbEndpoint()).SetDatabase(GetYdbDatabase()));
+    NYdb::NCoordination::TClient coordination(driver);
+    NYdb::NRateLimiter::TRateLimiterClient limiter(driver);
+    const TString source = GetYdbDatabase() + "/quota_source";
+    const TString target = GetYdbDatabase() + "/quota_restored";
+    RunYdb({"scheme", "mkdir", source}, {});
+    const auto node = coordination.CreateNode(source + "/limits").GetValueSync();
+    UNIT_ASSERT_C(node.IsSuccess(), node.GetIssues().ToString());
+
+    const std::pair<std::string, double> quotas[] = {{"checkout", 200}, {"checkout/refunds", 15}};
+    for (const auto& [resource, rate] : quotas) {
+        const auto status = limiter.CreateResource(source + "/limits", resource,
+            NYdb::NRateLimiter::TCreateResourceSettings().MaxUnitsPerSecond(rate)).GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+    }
+
+    const auto backup = GetOutputPath() / "quotas";
+    RunYdb({"tools", "dump", "--path", source, "--output", backup.GetPath()}, {});
+    RunYdb({"tools", "restore", "--path", target, "--input", backup.GetPath()}, {});
+    for (const auto& [resource, rate] : quotas) {
+        const auto restored = limiter.DescribeResource(target + "/limits", resource).GetValueSync();
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetHierarchicalDrrProps().GetMaxUnitsPerSecond().value(), rate);
+    }
 }
 
 }

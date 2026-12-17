@@ -174,7 +174,8 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstruct(
             }
             return true;
         }
-        AFL_VERIFY(false)("type", originalArray->GetDataType()->ToString());
+        YDB_LOG_VERIFY(false,
+            {"type", originalArray->GetDataType()->ToString()});
         return false;
     }));
     YDB_LOG_VERIFY(records.size() == originalArray->GetRecordsCount());
@@ -186,8 +187,8 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstruct(
                 if (r < 0) {
                     TStatusValidator::Validate(builder->AppendNull());
                 } else {
-                    AFL_VERIFY((ui32)r < remap.size());
-                    AFL_VERIFY(remap[r] >= 0);
+                    YDB_LOG_VERIFY((ui32)r < remap.size());
+                    YDB_LOG_VERIFY(remap[r] >= 0);
                     TStatusValidator::Validate(builder->Append((CType)remap[r]));
                 }
             }

@@ -2,7 +2,7 @@
 
 `ydb workload scheme` stresses schema operations through the public table, topic and scheme APIs.
 Optional `init` creates an initial set of empty row tables and topics.
-`run` executes the selected operations until `--seconds` expires or no work remains.
+`run` executes the selected operations until `--duration` expires or no work remains.
 
 This workload is available only in the [experimental CLI](../../../apps/ydb/experimental/ydb/README.md).
 Build it from the repository root and save the example below as `scheme.yaml`.
@@ -32,13 +32,16 @@ topics:
 
 ```bash
 YDB=./ydb/apps/ydb/experimental/ydb/ydb
-"$YDB" -e grpc://localhost:2135 -d /local workload scheme init --config scheme.yaml
-"$YDB" -e grpc://localhost:2135 -d /local workload scheme run --config scheme.yaml --seconds 60 --threads 10
-# Replace the entire operation set for a read-only run on existing objects:
-"$YDB" -e grpc://localhost:2135 -d /local workload scheme run --config scheme.yaml --operations describe=32,list=1
-# Run without a YAML file:
-"$YDB" -e grpc://localhost:2135 -d /local workload scheme run --path scheme_load_002 \
-  --tables 100 --topics 50 --partitions 16 --operations create=16,alter=16,describe=32
+# Optional preparation. Both positions of --path are supported.
+"$YDB" -e grpc://localhost:2135 -d /local workload scheme --path scheme_load_001 init -f scheme.yaml --max-in-flight 8
+"$YDB" -e grpc://localhost:2135 -d /local workload scheme run --path scheme_load_001 --config-file scheme.yaml --duration 5m
+# Run only DESCRIBE and LIST on existing objects.
+"$YDB" -e grpc://localhost:2135 -d /local workload scheme run -f scheme.yaml \
+  --describe-max-in-flight 32 --list-max-in-flight 1
+# Run without a YAML file.
+"$YDB" -e grpc://localhost:2135 -d /local workload scheme --path scheme_load_002 run \
+  --table-count 100 --table-partitions 16 --topic-count 50 --topic-partitions 8 \
+  --create-max-in-flight 16 --alter-max-in-flight 16 --describe-max-in-flight 32
 ```
 
 ## Operations
@@ -61,29 +64,49 @@ At most one object operation runs on a given object at a time, including DESCRIB
 CREATE ends once the target is reached; other enabled operations continue until the deadline.
 A CREATE-only run finishes when all objects exist, even before the deadline.
 
-Without `operations`, CREATE and ALTER are enabled with concurrency 1 each.
-Existing YAML fields `create_concurrency` and `alter_concurrency` remain supported in this mode.
+With no CLI limits or YAML `operations`, CREATE and ALTER are enabled with concurrency 1 each.
+The YAML fields `create_concurrency` and `alter_concurrency` remain supported in this mode.
 Combining either legacy field with `operations` in the same YAML file is an error.
-`init` always prepares `initial_count` objects regardless of the selected run operations;
-it uses CREATE concurrency when configured and otherwise 1. Thus a DESCRIBE-only config can be used for both commands.
 
 ## CLI overrides
 
-`--config` is optional. Explicit CLI options override YAML; omitted options preserve YAML values.
+Both commands accept an optional YAML file via `-f` or `--config-file`.
+Explicit CLI values take precedence over YAML.
 
 | Option | Effect |
 |---|---|
-| `--path PATH` | Replaces the directory relative to the database. |
-| `--tables N`, `--topics N` | Replaces that group's `count`, preserving other fields; adds the group if absent. |
-| `--partitions N` | Replaces initial partition counts in all configured groups. |
-| `--operations create=16,describe=32` | Replaces the entire operation set, including legacy concurrency fields. |
+| `--path PATH` | Sets the directory relative to the database. Accepted before or after `init` or `run`. Conflicting paths are rejected. |
+| `--table-count N`, `--topic-count N` | Sets the target count for the corresponding group, adding it if absent. |
+| `--table-partitions N`, `--topic-partitions N` | Sets the initial partition count per object in the corresponding group. The other group keeps its settings. |
 
 Groups added through CLI default to one partition and ALTER batch size 1.
-Without a file, `--path` and at least one object group are required, except for LIST-only runs.
-LIST-only runs need only an existing `path`; configured object groups are not inspected in that mode.
-If an explicit `initial_count` exceeds the overridden `count`, validation fails.
-Different partition counts per type, `initial_count` and ALTER batch sizes are configured through YAML.
-`--seconds` / `-s` (default 60) applies only to `run`. Thread and duration settings are CLI-only.
+Each partition option requires its group in YAML or the corresponding count option.
+An explicit `initial_count` cannot exceed the overridden `count`.
+Set `initial_count` and `alter_batch_size` in YAML.
+
+### Init
+
+`init` creates each group's `initial_count` objects, even for a read-only run configuration.
+`--max-in-flight N` limits concurrent CREATE operations across tables and topics (1 to 256).
+If omitted, the limit comes from `operations.create` or the legacy `create_concurrency`, defaulting to 1.
+
+### Run
+
+| Option | Concurrent operations |
+|---|---|
+| `--create-max-in-flight N` | Create tables and topics. |
+| `--alter-max-in-flight N` | Add or drop columns and consumers. |
+| `--describe-max-in-flight N` | Describe tables and topics. |
+| `--list-max-in-flight N` | List the workload directory. |
+
+Specifying any of these limits replaces the entire YAML operation set.
+For example, `--list-max-in-flight 1` runs only LIST even if YAML enables ALTER.
+Each limit must be positive and their sum must be at most 256.
+Without a file, specify `--path` and at least one object count, except for LIST-only runs.
+LIST-only runs need only an existing `path` and skip inspection of configured object groups.
+
+`--duration` defaults to 60 seconds. A number without a suffix denotes seconds, so `5m` and `300` are equivalent.
+Duration and thread count are CLI-only settings.
 
 ## Objects and lifecycle
 
@@ -107,7 +130,7 @@ Runs without CREATE never create directories or objects; missing required object
 Before traffic starts, existing object schemas are inspected and validated, including partition counts and settings.
 A complete existing ALTER batch is dropped first; an absent batch is added first.
 Partial batches, indexed tables and incompatible schemas fail validation before mutations start.
-Preparation and validation requests are excluded from load operation counters and `--seconds`.
+Preparation and validation requests are excluded from load operation counters and `--duration`.
 
 At the deadline, interruption or first error, queued calls that have not started are skipped.
 SDK requests already started are allowed to finish; skipped calls are not counted as successful.

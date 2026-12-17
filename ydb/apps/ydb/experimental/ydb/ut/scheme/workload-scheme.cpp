@@ -30,12 +30,12 @@ public:
     }
 
     TString Init() {
-        return RunYdb({"workload", "scheme", "init"}, {"--config", ConfigPath});
+        return RunYdb({"workload", "scheme", "init"}, {"--config-file", ConfigPath});
     }
 
     TString Run() {
         // Allow time for both CREATE and subsequent ALTER on slower test machines.
-        return RunYdb({"workload", "scheme", "run"}, {"--config", ConfigPath, "--seconds", "5"});
+        return RunYdb({"workload", "scheme", "run"}, {"--config-file", ConfigPath, "--duration", "5"});
     }
 
     NYdb::TDriver Driver() {
@@ -182,7 +182,7 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
 
     Y_UNIT_TEST(RunWithoutInitCreatesAndAltersBothTypes) {
         WriteConfig("tables: {count: 2, initial_count: 1, partitions: 2, alter_batch_size: 3}\ntopics: {count: 2, initial_count: 1, partitions: 3, alter_batch_size: 2}");
-        const auto output = RunYdb({"workload", "scheme", "run"}, {"--config", ConfigPath, "--seconds", "5", "-t", "1"});
+        const auto output = RunYdb({"workload", "scheme", "run"}, {"--config-file", ConfigPath, "--duration", "5", "-t", "1"});
         UNIT_ASSERT_STRING_CONTAINS(output, "CreateTable\t2\n");
         UNIT_ASSERT_STRING_CONTAINS(output, "CreateTopic\t2\n");
         UNIT_ASSERT(!output.Contains("AddColumns\t0\n"));
@@ -362,8 +362,10 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
 
     Y_UNIT_TEST(AllOperationsWithoutConfig) {
         // Keep spare ready objects so each operation can visit both types regardless of response order.
-        const auto output = RunYdb({"workload", "scheme", "run"}, {"--path", Path, "--tables", "2", "--topics", "2",
-            "--partitions", "2", "--operations", "create=2,alter=1,describe=1,list=1", "-t", "1", "-s", "5"});
+        const auto output = RunYdb({"workload", "scheme", "run"}, {"--path", Path, "--table-count", "2", "--topic-count", "2",
+            "--table-partitions", "2", "--topic-partitions", "3", "--create-max-in-flight", "2",
+            "--alter-max-in-flight", "1", "--describe-max-in-flight", "1", "--list-max-in-flight", "1",
+            "-t", "1", "--duration", "5s"});
         UNIT_ASSERT_STRING_CONTAINS(output, "CreateTable\t2\n");
         UNIT_ASSERT_STRING_CONTAINS(output, "CreateTopic\t2\n");
         for (const TString& operation : {"AddColumns", "AddConsumers", "DescribeTable", "DescribeTopic", "ListDirectory"}) {
@@ -374,7 +376,7 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         NYdb::NTopic::TTopicClient topics(driver);
         const auto topic = topics.DescribeTopic(std::string(FullPath("topic_0"))).GetValueSync();
         UNIT_ASSERT(topic.IsSuccess());
-        UNIT_ASSERT_VALUES_EQUAL(topic.GetTopicDescription().GetPartitions().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTopicDescription().GetPartitions().size(), 3);
         NYdb::NTable::TTableClient tables(driver);
         const auto table = tables.GetSession().GetValueSync().GetSession().DescribeTable(
             std::string(FullPath("table_0")), NYdb::NTable::TDescribeTableSettings().WithKeyShardBoundary(true)).GetValueSync();
@@ -382,11 +384,11 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         UNIT_ASSERT_VALUES_EQUAL(table.GetTableDescription().GetKeyRanges().size(), 2);
     }
 
-    Y_UNIT_TEST(OperationsOptionReplacesYamlAndReadOnlyPreservesSchemas) {
+    Y_UNIT_TEST(RunLimitsReplaceYamlAndReadOnlyPreservesSchemas) {
         WriteConfig("tables: {count: 2, partitions: 2, alter_batch_size: 3}\ntopics: {count: 2, partitions: 3, alter_batch_size: 2}");
         Init();
-        const auto output = RunYdb({"workload", "scheme", "run"}, {"--config", ConfigPath,
-            "--operations", "describe=4,list=2", "-s", "1", "-t", "1"});
+        const auto output = RunYdb({"workload", "scheme", "run"}, {"--config-file", ConfigPath,
+            "--describe-max-in-flight", "4", "--list-max-in-flight", "2", "--duration", "1", "-t", "1"});
         for (const TString& operation : {"CreateTable", "CreateTopic", "AddColumns", "DropColumns", "AddConsumers", "DropConsumers"}) {
             UNIT_ASSERT_STRING_CONTAINS(output, operation + "\t0\n");
         }
@@ -410,7 +412,7 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
                 << "tables: {count: 1, partitions: 2, alter_batch_size: 3}\n";
         }
         UNIT_ASSERT_STRING_CONTAINS(Init(), "CreateTable\t1\n");
-        const auto output = RunYdb({"workload", "scheme", "run"}, {"--config", ConfigPath, "-s", "1"});
+        const auto output = RunYdb({"workload", "scheme", "run"}, {"--config-file", ConfigPath, "--duration", "1"});
         UNIT_ASSERT_STRING_CONTAINS(output, "CreateTable\t0\n");
         UNIT_ASSERT_STRING_CONTAINS(output, "AddColumns\t0\n");
         UNIT_ASSERT(!output.Contains("DescribeTable\t0\n"));
@@ -418,9 +420,9 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
     }
 
     Y_UNIT_TEST(OptionsOverrideGroupsAndPartitionCounts) {
-        WriteConfig("tables: {count: 3, partitions: 8, alter_batch_size: 3}\ntopics: {count: 2, partitions: 8}");
-        const auto output = RunYdb({"workload", "scheme", "init"}, {"--config", ConfigPath,
-            "--tables", "1", "--topics", "1", "--partitions", "2"});
+        WriteConfig("tables: {count: 3, partitions: 8, alter_batch_size: 3}\ntopics: {count: 2, partitions: 3}");
+        const auto output = RunYdb({"workload", "scheme", "--path", Path, "init"}, {"-f", ConfigPath,
+            "--table-count", "1", "--topic-count", "1", "--table-partitions", "2", "--max-in-flight", "2"});
         UNIT_ASSERT_STRING_CONTAINS(output, "CreateTable\t1\n");
         UNIT_ASSERT_STRING_CONTAINS(output, "CreateTopic\t1\n");
         auto driver = Driver();
@@ -429,13 +431,13 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         NYdb::NTopic::TTopicClient topics(driver);
         const auto topic = topics.DescribeTopic(std::string(FullPath("topic_0"))).GetValueSync();
         UNIT_ASSERT(topic.IsSuccess());
-        UNIT_ASSERT_VALUES_EQUAL(topic.GetTopicDescription().GetPartitions().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTopicDescription().GetPartitions().size(), 3);
     }
 
     Y_UNIT_TEST(ReadOnlyDoesNotCreateMissingDirectoryOrObjects) {
         TString error;
         RunYdb({"workload", "scheme", "run"}, {"--path", Path,
-            "--operations", "list=1", "-s", "1"}, true, true, {}, 1, &error);
+            "--list-max-in-flight", "1", "--duration", "1"}, true, true, {}, 1, &error);
         UNIT_ASSERT_STRING_CONTAINS(error, "DescribePath");
         UNIT_ASSERT_C(!error.Contains("may still complete"), error);
         auto driver = Driver();
@@ -443,13 +445,45 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         UNIT_ASSERT(!scheme.DescribePath(std::string(Database() + "/" + Path)).GetValueSync().IsSuccess());
         WriteConfig("tables: {count: 1, initial_count: 0, partitions: 1}");
         Init();
-        UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "run"}, {"--config", ConfigPath,
-            "--operations", "describe=1", "-s", "1"}), yexception, "create is disabled");
-        const auto output = RunYdb({"workload", "scheme", "run"}, {"--path", Path, "--operations", "list=2", "-s", "1"});
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "run"}, {"--config-file", ConfigPath,
+            "--describe-max-in-flight", "1", "--duration", "1"}), yexception, "create is disabled");
+        const auto output = RunYdb({"workload", "scheme", "run"}, {"--path", Path, "--list-max-in-flight", "2", "--duration", "1"});
         UNIT_ASSERT(!output.Contains("ListDirectory\t0\n"));
         const auto listing = scheme.ListDirectory(std::string(Database() + "/" + Path)).GetValueSync();
         UNIT_ASSERT(listing.IsSuccess());
         UNIT_ASSERT(listing.GetChildren().empty());
+    }
+
+    Y_UNIT_TEST(PathBeforeOrAfterActionOverridesYaml) {
+        {
+            TOFStream out(ConfigPath);
+            out << "path: " << Path << "/unused\noperations: {alter: 2}\ntables: {count: 1, partitions: 2}\n";
+        }
+        const auto init = RunYdb({"workload", "scheme", "init"}, {"--path", Path, "-f", ConfigPath, "--max-in-flight", "1"});
+        UNIT_ASSERT_STRING_CONTAINS(init, "CreateTable\t1\n");
+        const auto run = RunYdb({"workload", "scheme", "--path", Path, "run"},
+            {"--config-file", ConfigPath, "--list-max-in-flight", "1", "--duration", "500ms"});
+        UNIT_ASSERT_STRING_CONTAINS(run, "AddColumns\t0\n");
+        UNIT_ASSERT_C(!run.Contains("ListDirectory\t0\n"), run);
+        auto driver = Driver();
+        NYdb::NTable::TTableClient tables(driver);
+        CheckTable(tables.GetSession().GetValueSync().GetSession(), 0, false);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "--path", Path, "init"},
+            {"--path", Path + "/other", "-f", ConfigPath}), yexception, "Conflicting --path");
+    }
+
+    Y_UNIT_TEST(InitAndRunUseSeparateLimitOptions) {
+        const auto init = RunYdb({"workload", "scheme", "--path", Path, "init"},
+            {"--topic-count", "1", "--max-in-flight", "2"});
+        UNIT_ASSERT_STRING_CONTAINS(init, "CreateTopic\t1\n");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "init"},
+            {"--path", Path, "--topic-count", "1", "--list-max-in-flight", "1"}), yexception, "unknown option");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "run"},
+            {"--path", Path, "--topic-count", "1", "--max-in-flight", "1"}), yexception, "unknown option");
+        for (const TString& value : {"0", "257"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "init"},
+                {"--path", Path, "--topic-count", "1", "--max-in-flight", value}), yexception, "operations.create must be in [1, 256]");
+        }
     }
 
     Y_UNIT_TEST(CancellationBetweenSdkRequestsSkipsDdl) {
@@ -483,7 +517,7 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         WriteConfig("tables: [");
         for (const TString& action : {"init", "run"}) {
             TString error;
-            RunYdb({"workload", "scheme", action}, {"--config", ConfigPath}, true, true, {}, 1, &error);
+            RunYdb({"workload", "scheme", action}, {"--config-file", ConfigPath}, true, true, {}, 1, &error);
             UNIT_ASSERT_STRING_CONTAINS(error, "Invalid scheme workload configuration");
             UNIT_ASSERT_STRING_CONTAINS(error, "line ");
         }
@@ -495,6 +529,6 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         WriteConfig("tables: {count: 1, initial_count: 2, partitions: 1}");
         UNIT_ASSERT_EXCEPTION_CONTAINS(Init(), yexception, "tables.initial_count");
         WriteConfig("tables: {count: 1, partitions: 1}");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "run"}, {"--config", ConfigPath, "--seconds", "0"}), yexception, "--seconds must be positive");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "run"}, {"--config-file", ConfigPath, "--duration", "0"}), yexception, "--duration must be positive");
     }
 }

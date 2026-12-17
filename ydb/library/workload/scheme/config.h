@@ -45,10 +45,14 @@ struct TConfig {
 // Only explicitly supplied CLI options override YAML fields.
 struct TConfigOverrides {
     std::optional<TString> Path;
-    std::optional<TString> Tables;
-    std::optional<TString> Topics;
-    std::optional<TString> Partitions;
-    std::optional<TString> Operations;
+    std::optional<TString> TableCount;
+    std::optional<TString> TopicCount;
+    std::optional<TString> TablePartitions;
+    std::optional<TString> TopicPartitions;
+    std::optional<TString> CreateMaxInFlight;
+    std::optional<TString> AlterMaxInFlight;
+    std::optional<TString> DescribeMaxInFlight;
+    std::optional<TString> ListMaxInFlight;
 };
 
 TConfig ParseConfig(const TString& yaml, const TConfigOverrides& overrides = {});

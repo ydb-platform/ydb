@@ -141,9 +141,12 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
     Y_UNIT_TEST(OptionsBuildConfigurationWithoutFile) {
         TConfigOverrides options;
         options.Path = "load";
-        options.Tables = "3";
-        options.Topics = "2";
-        options.Operations = "create=4,alter=2,describe=8,list=1";
+        options.TableCount = "3";
+        options.TopicCount = "2";
+        options.CreateMaxInFlight = "4";
+        options.AlterMaxInFlight = "2";
+        options.DescribeMaxInFlight = "8";
+        options.ListMaxInFlight = "1";
         const auto config = ParseConfig("{}", options);
         UNIT_ASSERT_VALUES_EQUAL(config.ObjectCount(), 5);
         UNIT_ASSERT_VALUES_EQUAL(config.InitialObjectCount(), 5);
@@ -160,8 +163,8 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
             "topics: {count: 5, partitions: 8}";
         TConfigOverrides options;
         options.Path = "other";
-        options.Tables = "7";
-        options.Operations = "describe=32";
+        options.TableCount = "7";
+        options.DescribeMaxInFlight = "32";
         auto config = ParseConfig(yaml, options);
         UNIT_ASSERT_VALUES_EQUAL(config.Path, "other");
         UNIT_ASSERT_VALUES_EQUAL(config.Tables->Count, 7);
@@ -172,14 +175,14 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
         UNIT_ASSERT_VALUES_EQUAL(config.Topics->Partitions, 8);
         UNIT_ASSERT_VALUES_EQUAL(config.TotalConcurrency(), 32);
         UNIT_ASSERT_VALUES_EQUAL(config.CreateConcurrency + config.AlterConcurrency + config.ListConcurrency, 0);
-        options.Partitions = "16";
+        options.TablePartitions = "16";
         config = ParseConfig(yaml, options);
         UNIT_ASSERT_VALUES_EQUAL(config.Tables->Partitions, 16);
-        UNIT_ASSERT_VALUES_EQUAL(config.Topics->Partitions, 16);
-        options.Tables = "1";
+        UNIT_ASSERT_VALUES_EQUAL(config.Topics->Partitions, 8);
+        options.TableCount = "1";
         UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig(yaml, options), yexception, "initial_count must not exceed count");
         options = {};
-        options.Operations = "list=2";
+        options.ListMaxInFlight = "2";
         config = ParseConfig("path: load\noperations: {describe: 5}", options);
         UNIT_ASSERT_VALUES_EQUAL(config.TotalConcurrency(), 2);
         UNIT_ASSERT_VALUES_EQUAL(config.DescribeConcurrency, 0);
@@ -188,24 +191,24 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
     Y_UNIT_TEST(OptionsDoNotModifyAliasedGroupsOrFields) {
         const TString yaml = "path: load\ntables: &group {count: &n 5, partitions: *n, initial_count: *n}\ntopics: *group";
         TConfigOverrides options;
-        options.Tables = "7";
+        options.TableCount = "7";
         auto config = ParseConfig(yaml, options);
         UNIT_ASSERT_VALUES_EQUAL(config.Tables->Count, 7);
         UNIT_ASSERT_VALUES_EQUAL(config.Tables->InitialCount, 5);
         UNIT_ASSERT_VALUES_EQUAL(config.Tables->Partitions, 5);
         UNIT_ASSERT_VALUES_EQUAL(config.Topics->Count, 5);
-        options.Topics = "9";
+        options.TopicCount = "9";
         config = ParseConfig(yaml, options);
         UNIT_ASSERT_VALUES_EQUAL(config.Tables->Count, 7);
         UNIT_ASSERT_VALUES_EQUAL(config.Topics->Count, 9);
-        options.Tables.reset();
-        options.Partitions = "2";
+        options.TableCount.reset();
+        options.TopicPartitions = "2";
         config = ParseConfig(yaml, options);
         UNIT_ASSERT_VALUES_EQUAL(config.Tables->Count, 5);
         UNIT_ASSERT_VALUES_EQUAL(config.Topics->Count, 9);
         UNIT_ASSERT_VALUES_EQUAL(config.Tables->InitialCount, 5);
         UNIT_ASSERT_VALUES_EQUAL(config.Topics->InitialCount, 5);
-        UNIT_ASSERT_VALUES_EQUAL(config.Tables->Partitions, 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.Tables->Partitions, 5);
         UNIT_ASSERT_VALUES_EQUAL(config.Topics->Partitions, 2);
     }
 
@@ -214,30 +217,51 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
         UNIT_ASSERT_VALUES_EQUAL(ParseConfig(yaml).ObjectCount(), MAX_WORKLOAD_OBJECTS);
         TConfigOverrides options;
         for (const TString& count : {"2", "1000001", "4294967295"}) {
-            options.Topics = count;
+            options.TopicCount = count;
             UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig(yaml, options), yexception,
                 "Total table and topic count must not exceed 1000000");
         }
         UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig("path: load\ntables: {count: 4294967295, partitions: 1}"),
             yexception, "Total table and topic count must not exceed 1000000");
-        options.Tables = "1";
-        options.Topics = "1";
+        options.TableCount = "1";
+        options.TopicCount = "1";
         UNIT_ASSERT_VALUES_EQUAL(ParseConfig(yaml, options).ObjectCount(), 2);
     }
 
-    Y_UNIT_TEST(RejectsInvalidOptions) {
+    Y_UNIT_TEST(ExplicitLimitsReplaceYamlAsAGroup) {
+        const TString yaml = "path: load\noperations: {create: 3, alter: 4}\ntables: {count: 8, partitions: 2}";
         TConfigOverrides options;
-        for (const TString& operations : {"", "list", "list=", "=1", "list=1,", "list=1,list=2", "drop=1", "list=0", "list=1=2", "list=-1"}) {
-            options.Operations = operations;
-            UNIT_ASSERT_EXCEPTION(ParseConfig("path: load", options), std::exception);
+        options.CreateMaxInFlight = "256";
+        auto config = ParseConfig(yaml, options);
+        UNIT_ASSERT_VALUES_EQUAL(config.CreateConcurrency, 256);
+        UNIT_ASSERT_VALUES_EQUAL(config.TotalConcurrency(), 256);
+        options.ListMaxInFlight = "1";
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig(yaml, options), yexception, "Sum of operation concurrency limits");
+        options.CreateMaxInFlight.reset();
+        config = ParseConfig(yaml, options);
+        UNIT_ASSERT_VALUES_EQUAL(config.ListConcurrency, 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.TotalConcurrency(), 1);
+    }
+
+    Y_UNIT_TEST(RejectsInvalidOptions) {
+        for (const TString& value : {"", "0", "-1", "4294967296", "foo"}) {
+            TConfigOverrides options;
+            options.ListMaxInFlight = value;
+            UNIT_ASSERT_EXCEPTION(ParseConfig("path: load", options), yexception);
+            options = {};
+            options.TableCount = value;
+            UNIT_ASSERT_EXCEPTION(ParseConfig("path: load", options), yexception);
+            options.TableCount = "1";
+            options.TablePartitions = value;
+            UNIT_ASSERT_EXCEPTION(ParseConfig("path: load", options), yexception);
         }
+        TConfigOverrides options;
+        options.TopicCount = "1";
+        options.TablePartitions = "2";
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig("path: load", options), yexception, "without a count for tables");
         options = {};
-        options.Partitions = "2";
-        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig("path: load\noperations: {list: 1}", options), yexception, "requires tables or topics");
-        for (const TString& count : {"0", "-1", "4294967296", "foo"}) {
-            options.Tables = count;
-            UNIT_ASSERT_EXCEPTION(ParseConfig("path: load", options), std::exception);
-        }
+        options.TopicPartitions = "2";
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseConfig("path: load\noperations: {list: 1}", options), yexception, "without a count for topics");
     }
 
     Y_UNIT_TEST(ObjectCountDoesNotOverflow) {

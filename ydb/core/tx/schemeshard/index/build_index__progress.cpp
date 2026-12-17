@@ -3747,6 +3747,7 @@ public:
                     return true;
                 }
                 if (*done && owner && *owner == buildInfo.LockTxId) {
+                    // Completion alone does not prove release of the original lock.
                     *done = false;
                     if (!active) {
                         *status = NKikimrScheme::StatusSuccess;
@@ -4347,24 +4348,6 @@ public:
             }
             break;
         case TIndexBuildInfo::EState::Unlocking:
-            if (buildInfo.IsBuildGeneratedColumn()) {
-                const bool active = Self->Operations.contains(buildInfo.UnlockTxId);
-                const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
-                if (!active && buildInfo.UnlockTxStatus != NKikimrScheme::StatusAccepted &&
-                    (!owner || *owner != buildInfo.LockTxId))
-                {
-                    // Recheck after restart or allocation: never unlock a replacement owner's lock.
-                    Self->TxIdToIndexBuilds.erase(buildInfo.UnlockTxId);
-                    ChangeState(BuildId, TIndexBuildInfo::EState::Done);
-                    Progress(BuildId);
-                    break;
-                }
-                if (active && buildInfo.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
-                    buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
-                    NIceDb::TNiceDb db(txc.DB);
-                    Self->PersistBuildIndexUnlockTx(db, buildInfo);
-                }
-            }
             if (buildInfo.UnlockTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
             } else if (buildInfo.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
@@ -4372,21 +4355,6 @@ public:
             } else if (!buildInfo.UnlockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.UnlockTxId)));
             } else {
-                if (buildInfo.IsBuildGeneratedColumn()) {
-                    const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
-                    if (owner && *owner == buildInfo.LockTxId) {
-                        // Completion alone does not prove release. Resolve the same identity;
-                        // only a definite proposal rejection permits allocating a fresh id.
-                        if (!Self->Operations.contains(buildInfo.UnlockTxId)) {
-                            buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
-                        }
-                        buildInfo.UnlockTxDone = false;
-                        NIceDb::TNiceDb db(txc.DB);
-                        Self->PersistBuildIndexUnlockTx(db, buildInfo);
-                        Progress(BuildId);
-                        break;
-                    }
-                }
                 // A timeout can open pipes for a final best-effort release.
                 CloseHnswPipes = bool(buildInfo.HnswWaitStartedAt);
                 ChangeState(BuildId, TIndexBuildInfo::EState::Done);

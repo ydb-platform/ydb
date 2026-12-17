@@ -90,11 +90,12 @@ public:
         Y_ENSURE(step != 0 || params.GetBuildColumnId());
 
         const ui64 buildIndexId = params.GetBuildIndexId();
-        if (const auto* record = DataShard.GetScanManager().Get(buildIndexId)) {
-            for (auto scanId : record->ScanIds) {
+        auto& scanManager = DataShard.GetScanManager();
+        if (scanManager.Has(buildIndexId)) {
+            for (auto scanId : scanManager.Get(buildIndexId)->ScanIds) {
                 DataShard.CancelScan(tableInfo->LocalTid, scanId);
             }
-            DataShard.GetScanManager().Drop(buildIndexId);
+            scanManager.Drop(buildIndexId);
         }
 
         const auto& scans = DataShard.GetBuildIndexScanManager().GetScans();

@@ -56,37 +56,35 @@ public:
             initiate->SetBuildColumnId(txState->BuildColumnId);
         } else {
             initiate->SetSnapshotName("Snapshot0");
+
+            for (const auto& [childName, childPathId] : path->GetChildren()) {
+                Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
+                auto childPath = context.SS->PathsById.at(childPathId);
+
+                if (!childPath->IsTableIndex() || childPath->Dropped() || childPath->PlannedToDrop()) {
+                    continue;
+                }
+
+                Y_ABORT_UNLESS(context.SS->Indexes.contains(childPathId));
+                auto index = context.SS->Indexes.at(childPathId);
+
+                if (index->State != TTableIndexInfo::EState::EIndexStateInvalid) {
+                    // doesn't exist yet so its state is invalid
+                    continue;
+                }
+
+                Y_VERIFY_S(!initiate->HasIndexDescription(), "Too many indexes are planned to create"
+                    << ": found# " << TPathId(initiate->GetIndexDescription().GetPathOwnerId(),
+                        initiate->GetIndexDescription().GetLocalPathId())
+                    << ", another# " << childPathId);
+
+                Y_ABORT_UNLESS(index->AlterData);
+                context.SS->DescribeTableIndex(childPathId, childName, index->AlterData, false, false,
+                    *initiate->MutableIndexDescription()
+                );
+            }
         }
         initiate->SetTableSchemaVersion(tableInfo->AlterVersion + 1);
-
-        bool found = false;
-        for (const auto& [childName, childPathId] : path->GetChildren()) {
-            Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
-            auto childPath = context.SS->PathsById.at(childPathId);
-
-            if (!childPath->IsTableIndex() || childPath->Dropped() || childPath->PlannedToDrop()) {
-                continue;
-            }
-
-            Y_ABORT_UNLESS(context.SS->Indexes.contains(childPathId));
-            auto index = context.SS->Indexes.at(childPathId);
-
-            if (index->State != TTableIndexInfo::EState::EIndexStateInvalid) {
-                // doesn't exist yet so its state is invalid
-                continue;
-            }
-
-            Y_VERIFY_S(!found, "Too many indexes are planned to create"
-                << ": found# " << TPathId(initiate->GetIndexDescription().GetPathOwnerId(),
-                    initiate->GetIndexDescription().GetLocalPathId())
-                << ", another# " << childPathId);
-            found = true;
-
-            Y_ABORT_UNLESS(index->AlterData);
-            context.SS->DescribeTableIndex(childPathId, childName, index->AlterData, false, false,
-                *initiate->MutableIndexDescription()
-            );
-        }
 
         txState->ClearShardsInProgress();
 

@@ -8601,9 +8601,7 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
             descr->SetNotNull(colInfo.NotNull);
             descr->SetSetNotNullInProgress(colInfo.SetNotNullInProgress);
             descr->SetIsBuildInProgress(colInfo.IsBuildInProgress);
-            if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
-                descr->SetDefaultFromSequence(colInfo.DefaultValue);
-            }
+            FillDataShardColumnDefault(colInfo, *descr);
         }
     }
 

@@ -1515,9 +1515,7 @@ TVector<ui32> TTableInfo::FillDescriptionCache(TPathElement::TPtr pathInfo) {
             colDescr->SetSetNotNullInProgress(column.SetNotNullInProgress);
             colDescr->SetIsBuildInProgress(column.IsBuildInProgress);
             colDescr->SetFamily(column.Family);
-            if (column.DefaultKind == ETableColumnDefaultKind::FromSequence) {
-                colDescr->SetDefaultFromSequence(column.DefaultValue);
-            }
+            FillDataShardColumnDefault(column, *colDescr);
         }
         for (auto ci : keyColumnIds) {
             TableDescription.AddKeyColumnIds(ci);

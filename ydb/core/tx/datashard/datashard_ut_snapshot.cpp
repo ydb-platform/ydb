@@ -496,10 +496,10 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             if (reboot) {
                 RebootTablet(runtime, test.Shard, test.Sender);
             }
-            CheckFinalizeSchemeChanged(retryFinalize(wrongIdentity), "build identity");
-            CheckFinalizeSchemeChanged(retryFinalize(changedVersion), "prepared generated column finalization");
-            CheckFinalizeSchemeChanged(retryFinalize(cleanup), "prepared generated column finalization");
-            CheckFinalizeSchemeChanged(retryFinalize(cleanupWithoutIdentity), "prepared generated column finalization");
+            CheckFinalizeSchemeChanged(retryFinalize(wrongIdentity), "prepared generated column build");
+            CheckFinalizeSchemeChanged(retryFinalize(changedVersion), "prepared generated column build");
+            CheckFinalizeSchemeChanged(retryFinalize(cleanup), "prepared generated column build");
+            CheckFinalizeSchemeChanged(retryFinalize(cleanupWithoutIdentity), "prepared generated column build");
             const auto identical = retryFinalize(validTx);
             UNIT_ASSERT_VALUES_EQUAL_C(identical.GetStatus(), TProposeResult::PREPARED, identical.DebugString());
             CheckSameSchema(test.ReadShardSchema(), before);

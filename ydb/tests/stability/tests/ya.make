@@ -45,6 +45,7 @@ PY3TEST()
             ydb/tests/stress/show_create/view
             ydb/tests/stress/show_create/table
             ydb/tests/stress/cdc
+            ydb/tests/stress/replication_checksum
             ydb/tests/stress/statistics_workload
             ydb/tests/stress/viewer
             ydb/tests/stress/testshard_workload

@@ -16,22 +16,23 @@ from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 FEATURE_FLAGS = ["enable_checksum_table", "enable_async_replication_checksum_check"]
 HASH_LENGTHS = {"CityHash64": 16, "CityHash128": 32, "Sha256": 64}
 TIMEOUT = 100
+TRANSIENT_ERRORS = (ydb.Unavailable, ydb.Overloaded, ydb.Timeout, ydb.ConnectionLost,
+                    ydb.ConnectionFailure, ydb.DeadlineExceed)
 
 
-def wait_for(description, observe, ready, *, allow_missing=False):
+def wait_for(description, observe, ready=None, *, allow_missing=False):
     deadline = time.monotonic() + TIMEOUT
     last = None
     while time.monotonic() < deadline:
         try:
             last = observe()
-            if ready(last):
+            if ready is None or ready(last):
                 return last
         except (ydb.SchemeError, ydb.NotFound) as error:
             if not allow_missing:
                 raise
             last = error
-        except (ydb.Unavailable, ydb.Overloaded, ydb.Timeout, ydb.ConnectionLost,
-                ydb.ConnectionFailure, ydb.DeadlineExceed) as error:
+        except TRANSIENT_ERRORS as error:
             last = error
         time.sleep(0.2)
     raise AssertionError(f"Timed out waiting for {description}, last observation: {last}")
@@ -74,10 +75,10 @@ def checksum(pool, path, algorithm="CityHash64", feed=None):
     options = f"ALGORITHM = '{algorithm}'"
     if feed is not None:
         options += f", PUBLISH_TO_CHANGEFEEDS = ('{feed}')"
-    # A retry after a lost response could create another checkpoint.
+    # Local checksums are read-only. Retrying publication could create another checkpoint.
     result, = pool.execute_with_retries(
         f"CHECKSUM TABLE `{path}` WITH ({options})",
-        retry_settings=ydb.RetrySettings(max_retries=0, max_session_acquire_timeout=10),
+        retry_settings=ydb.RetrySettings(max_retries=0, max_session_acquire_timeout=10) if feed is not None else None,
         settings=ydb.BaseRequestSettings().with_timeout(TIMEOUT),
     )
     row, = result.rows
@@ -128,13 +129,13 @@ class ReplicationTarget:
         wait_for(self.destination, lambda: describe_table(self.driver, self.destination), bool, allow_missing=True)
 
     def status(self):
-        desc = self.describe()
+        desc = wait_for(self.replication, self.describe)
         item = self.item(desc)
         if item is None or item.source_changefeed_name != self.feed:
             raise AssertionError(f"Replication target changed for {self.source}: {desc}")
         return item.checksum_status
 
-    def publish(self, pool, algorithm):
+    def publish_checksum(self, pool, algorithm):
         if not self.feed:
             raise RuntimeError("Wait for the replication changefeed before publishing")
         return checksum(pool, self.source, algorithm, self.feed)
@@ -160,18 +161,24 @@ class ReplicationTarget:
         desc = wait_for(f"new checksum for {self.source}", self.describe, finished)
         return self.item(desc).checksum_status
 
-    def wait_result(self, previous, published, *, matches=True):
+    def wait_comparison(self, previous, algorithm, *, matches=True):
         status = self.wait_attempt(previous)
         if status.status != StatusIds.SUCCESS or status.issues:
             raise AssertionError(f"Checksum failed for {self.source}: {status}")
         result = status.last_results[0]
         if (result.matches != matches or (result.source == result.destination) != matches
-                or result.algorithm != published.algorithm or result.source.row_count != published.count
-                or result.source.hash != published.hash or not result.source_snapshot.plan_step
+                or result.algorithm != algorithm or not result.source_snapshot.plan_step
+                or not re.fullmatch(f"[0-9A-F]{{{HASH_LENGTHS[algorithm]}}}", result.source.hash)
                 or not result.destination_snapshot.plan_step or result.finished_at != status.finished_at):
-            raise AssertionError(f"Unexpected comparison for {self.source}, published {published}: {status}")
+            raise AssertionError(f"Unexpected {algorithm} comparison for {self.source}: {status}")
+        return result
+
+    def wait_result(self, previous, published, *, matches=True):
+        result = self.wait_comparison(previous, published.algorithm, matches=matches)
+        if result.source.row_count != published.count or result.source.hash != published.hash:
+            raise AssertionError(f"Unexpected source checksum for {self.source}, published {published}: {result}")
         return result
 
     def check(self, pool, algorithm="CityHash64", *, matches=True):
         previous = self.status()
-        return self.wait_result(previous, self.publish(pool, algorithm), matches=matches)
+        return self.wait_result(previous, self.publish_checksum(pool, algorithm), matches=matches)

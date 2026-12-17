@@ -91,7 +91,7 @@ class TestReplicationChecksum(MulticlusterTestBase):
         self.src.execute_with_retries(f"UPDATE `{self.source}` SET value = 'changed' WHERE id = 21")
         self.src.execute_with_retries(f"DELETE FROM `{self.source}` WHERE id = 2")
         previous = target.status()
-        published = target.publish(self.src, algorithm)
+        published = target.publish_checksum(self.src, algorithm)
         # These writes must reach the destination without entering the retained snapshot.
         self.src.execute_with_retries(f"UPSERT INTO `{self.source}` (id, value) VALUES (1, 'new'), (22, 'later')")
         result = target.wait_result(previous, published)
@@ -149,7 +149,7 @@ class TestReplicationChecksum(MulticlusterTestBase):
     def test_global_unsupported(self):
         target, = self.start(consistency="GLOBAL")
         previous = target.status()
-        target.publish(self.src, "CityHash64")
+        target.publish_checksum(self.src, "CityHash64")
         status = target.wait_attempt(previous)
         assert status.status == StatusIds.UNSUPPORTED, status
         assert "GLOBAL" in str(status.issues), status

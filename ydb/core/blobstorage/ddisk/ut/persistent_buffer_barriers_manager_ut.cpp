@@ -1012,15 +1012,38 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         std::vector<ui64> batch1 = {1, 2};
         auto r1 = mgr.Erase(tabletId, /*generation=*/1, batch1, alloc);
         UNIT_ASSERT(r1.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(r1->Header.Generation, 1u);
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetErasesCount(tabletId), 2u);
 
         // Now erase LSN 1 in generation 2 — must start fresh.
         std::vector<ui64> batch2 = {1, 2};
         auto r2 = mgr.Erase(tabletId, /*generation=*/2, batch2, alloc);
         UNIT_ASSERT(r2.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(r2->Header.Generation, 2u);
         // After generation bump, old LSNs are cleared; only the new batch (2 LSNs) counts.
         UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetErasesCount(tabletId), 2u,
             "LSN counter must reset when generation increases");
+
+        auto recovered = MakeManager();
+        auto recoveredAlloc = MakeAllocator();
+        UNIT_ASSERT(recovered.AddErase(&r2->Header.Header, r2->ChunkIdx, r2->SectorIdx));
+        UNIT_ASSERT(!recovered.AddErase(&r1->Header.Header, r1->ChunkIdx, r1->SectorIdx));
+
+        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
+        auto& oldRecords = buffers[{tabletId, 1}].Records;
+        oldRecords[1] = {};
+        oldRecords[2] = {};
+        auto& currentRecords = buffers[{tabletId, 2}].Records;
+        currentRecords[1] = {};
+        currentRecords[2] = {};
+        currentRecords[3] = {};
+
+        recovered.RestoreErases(buffers, recoveredAlloc);
+
+        UNIT_ASSERT_VALUES_EQUAL(buffers.at({tabletId, 1}).Records.size(), 2u);
+        const auto& survivingRecords = buffers.at({tabletId, 2}).Records;
+        UNIT_ASSERT_VALUES_EQUAL(survivingRecords.size(), 1u);
+        UNIT_ASSERT(survivingRecords.contains(3));
     }
 
     // MoveBarrier to a new generation must update the stored barrier generation.

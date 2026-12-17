@@ -47,13 +47,7 @@ ANALYZE orders SAMPLE 0.1;
 
 ## Сэмплированный сбор статистики {#sampling}
 
-{% if feature_flags.enable_analyze_sampling == false %}
-{% note warning "Экспериментальная функциональность" %}
-
-Функциональность находится в разработке и по умолчанию выключена флагом [`enable_analyze_sampling`](../../../reference/configuration/feature_flags.md). Её поведение может измениться без сохранения обратной совместимости, а сама функциональность может так и не стать общедоступной. Включение флага может привести к ошибкам, нестабильной работе кластера или невозможности сменить версию YDB. Не включайте флаг в production-кластерах.
-
-{% endnote %}
-{% endif %}
+{% include [analyze-sampling-experimental-warning](../../../_includes/analyze-sampling-experimental-warning.md) %}
 
 Чтобы собрать сэмплированную статистику, добавьте `SAMPLE` с долей меньше `1`.
 

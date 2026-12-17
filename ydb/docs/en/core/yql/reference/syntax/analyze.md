@@ -47,13 +47,7 @@ To collect multi-column statistics, add a `STATISTICS` clause to [CREATE TABLE](
 
 ## Sampled statistics collection {#sampling}
 
-{% if feature_flags.enable_analyze_sampling == false %}
-{% note warning "Experimental feature" %}
-
-This feature is under development and is disabled by default by the [`enable_analyze_sampling`](../../../reference/configuration/feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters.
-
-{% endnote %}
-{% endif %}
+{% include [analyze-sampling-experimental-warning](../../../_includes/analyze-sampling-experimental-warning.md) %}
 
 To collect sampled statistics, add `SAMPLE` with a rate below `1`.
 

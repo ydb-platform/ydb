@@ -17,6 +17,7 @@
 #include <util/system/mutex.h>
 
 #include <new>
+#include <optional>
 #include <utility>
 #include <variant>
 
@@ -395,15 +396,15 @@ namespace NKikimr {
             // Count first to allocate the final arrays directly and stop if they cannot fit.
             size_t records = 0;
             size_t highKeys = 0;
-            std::optional<NLogoBlobIndex::TLogoBlobIdHigh> previous;
+            std::optional<NLogoBlobIndex::TRecHigh> previous;
             for (it.SeekToFirst(); it.Valid(); it.Next()) {
                 if (it.GetLsn() > cutoff) {
                     continue;
                 }
                 ++records;
                 if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
-                    const NLogoBlobIndex::TLogoBlobIdHigh high(it.GetKey().LogoBlobID());
-                    if (NLogoBlobIndex::StartsHighRun(high, previous)) {
+                    const NLogoBlobIndex::TRecHigh high(it.GetKey().LogoBlobID());
+                    if (!previous || !previous->SameKey(high)) {
                         ++highKeys;
                         previous = high;
                     }

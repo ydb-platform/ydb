@@ -13455,9 +13455,15 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     Y_UNIT_TEST(TestMonSettingsUnsupportedFields) {
         TMonSettingsTest test;
         // These supported settings have no HTML controls; routing parameters remain accepted.
-        test.Update({{"MaxBootBatchSize", "77"}, {"StorageOvercommit", "1.5"}, {"RequestSequenceSize", "20"},
-            {"BalancerIgnoreTabletTypes", "Hive"}, {"DefaultTabletLimit", "DS:17"}, {"allowedMetrics", "DS:000"},
-            {"TabletID", ToString(test.Tablet)}, {"format", "json"}});
+        test.Update({
+            {"MaxBootBatchSize", "77"},
+            {"StorageOvercommit", "1.5"},
+            {"RequestSequenceSize", "20"},
+            {"BalancerIgnoreTabletTypes", "Hive"},
+            {"DefaultTabletLimit", "DS:17"},
+            {"allowedMetrics", "DS:000"},
+            {"TabletID", ToString(test.Tablet)},
+            {"format", "json"}});
         const TString original = NJson::WriteJson(test.Read(), false);
         auto operationsLog = [&]() {
             test.Runtime.SendToPipe(test.Tablet, test.Sender,
@@ -13470,8 +13476,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 for (bool mixed : {false, true}) {
                     TVector<std::pair<TString, TString>> params{{field, value}};
                     if (mixed) {
-                        params.insert(params.end(), {{"MaxBootBatchSize", "23"}, {"BalancerIgnoreTabletTypes", ""},
-                            {"DefaultTabletLimit", "DS:0"}, {"resetAllowedMetrics", "1"}, {"allowedMetrics", "DS:111"}});
+                        params.insert(params.end(), {
+                            {"MaxBootBatchSize", "23"},
+                            {"BalancerIgnoreTabletTypes", ""},
+                            {"DefaultTabletLimit", "DS:0"},
+                            {"resetAllowedMetrics", "1"},
+                            {"allowedMetrics", "DS:111"}});
                     }
                     const auto result = test.Update(params, true);
                     UNIT_ASSERT_STRING_CONTAINS(result["error"].GetString(), field);

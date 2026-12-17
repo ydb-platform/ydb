@@ -1,20 +1,22 @@
 # -*- coding: utf-8 -*-
 import ydb
+import time
 import threading
 
-from ydb.tests.stress.common.common import WorkloadBase, run_thread_workloads
+from ydb.tests.stress.common.common import WorkloadBase
+from ydb.tests.stress.common.instrumented_pools import maybe_extended_retry_settings
 
 
 class WorkloadCtas(WorkloadBase):
-    def __init__(self, client, prefix, stop, is_olap, max_table_rows=None):
+    def __init__(self, client, prefix, stop, is_olap):
         super().__init__(client, prefix, "ctas", stop)
         self.tables_count = 0
         self.total_rows = 0
         self.is_olap = is_olap
         self.table_name = "table_olap" if is_olap else "table_oltp"
         self.lock = threading.Lock()
+        self.active_query = None
 
-        self.max_table_rows = max_table_rows
         self.value_bytes = 1024
         self.prev_rows = (1, 0)
 
@@ -68,54 +70,73 @@ class WorkloadCtas(WorkloadBase):
             FROM `{prev_table_path2}`
         """
 
-    def prepare(self):
-        create_query = self.get_create_query()
-        self.client.query(
-            create_query,
-            True,
-        )
-        self.tables_count += 1
-        create_query = self.get_create_query()
-        self.client.query(
-            create_query,
-            True,
-        )
-        self.tables_count += 1
+    def cancel(self):
+        with self.lock:
+            if self.active_query is not None:
+                self.active_query.cancel()
+                self.active_query = None
 
-    def _drop_table(self, index):
-        path = self.get_table_path(self.table_name + str(index))
-        self.client.query(f"DROP TABLE IF EXISTS `{path}`", True)
+    def _execute(self, sql):
+        if self.is_stop_requested():
+            return None
+        with self.client.session_pool.checkout(timeout=5) as session:
+            with self.lock:
+                if self.is_stop_requested():
+                    return None
+                stream = session.execute(sql)
+                self.active_query = stream
+            try:
+                return list(stream)
+            except ydb.Cancelled:
+                # Only cancel() clears the active stream before this worker finishes.
+                with self.lock:
+                    if self.active_query is not None:
+                        raise
+                return None
+            finally:
+                with self.lock:
+                    self.active_query = None
+
+    def _query(self, sql, is_ddl):
+        metrics = self.client.metrics_collector
+        operation = 'ddl' if is_ddl else 'dml'
+        # Use the SDK retry policy, but wake up from backoff when the timer expires.
+        try:
+            for step in ydb.retry_operation_impl(self._execute, maybe_extended_retry_settings(), sql):
+                if isinstance(step, ydb.YdbRetryOperationSleepOpt):
+                    if self.stop.wait(step.timeout):
+                        return None
+                    continue
+                if metrics and step.result is not None:
+                    metrics.record_query(operation, True, stress_util_name=self.client.full_name)
+                return step.result
+        except Exception as error:
+            if metrics:
+                metrics.record_query(operation, False, type(error).__name__, self.client.full_name)
+            raise
+
+    def prepare(self):
+        for _ in range(2):
+            if self._query(self.get_create_query(), True) is None:
+                return
+            self.tables_count += 1
 
     def _loop(self):
         self.prepare()
 
         while not self.is_stop_requested():
-            if self.max_table_rows is not None and sum(self.prev_rows) > self.max_table_rows:
-                for index in (self.tables_count - 2, self.tables_count - 1):
-                    self._drop_table(index)
-                self.tables_count = 0
-                self.prev_rows = (1, 0)
-                self.prepare()
-                continue
-            ctas_query = self.get_ctas_query()
-            self.client.query(
-                ctas_query,
-                True,
-            )
+            if self._query(self.get_ctas_query(), True) is None:
+                return
 
             table_path = self.get_table_path(self.table_name + str(self.tables_count))
-            actual = self.client.query(
-                f"""
-                SELECT COUNT(*) as cnt FROM `{table_path}`
-            """,
-                False,
-            )[0].rows[0]['cnt']
+            result = self._query(f"SELECT COUNT(*) as cnt FROM `{table_path}`", False)
+            if result is None:
+                return
+            actual = result[0].rows[0]['cnt']
             expected = self.prev_rows[0] + self.prev_rows[1]
             if actual != expected:
                 raise Exception(f"Incorrect result: expected:{expected}, actual:{actual}")
 
-            if self.max_table_rows is not None:
-                self._drop_table(self.tables_count - 2)
             self.prev_rows = (actual, self.prev_rows[0])
             self.total_rows += actual
             self.tables_count += 1
@@ -125,12 +146,11 @@ class WorkloadCtas(WorkloadBase):
 
 
 class WorkloadRunner:
-    def __init__(self, client, path, duration, max_table_rows=None):
+    def __init__(self, client, path, duration):
         self.client = client
         self.name = path
         self.tables_prefix = "/".join([self.client.database, self.name])
         self.duration = duration
-        self.max_table_rows = max_table_rows
         ydb.interceptor.monkey_patch_event_handler()
 
     def __enter__(self):
@@ -148,7 +168,21 @@ class WorkloadRunner:
     def run(self):
         stop = threading.Event()
         workloads = [
-            WorkloadCtas(self.client, self.name, stop, True, self.max_table_rows),
-            WorkloadCtas(self.client, self.name, stop, False, self.max_table_rows),
+            WorkloadCtas(self.client, self.name, stop, True),
+            WorkloadCtas(self.client, self.name, stop, False),
         ]
-        run_thread_workloads(workloads, stop, self.duration)
+        started_at = time.monotonic()
+        for w in workloads:
+            w.start()
+        while (elapsed := time.monotonic() - started_at) < self.duration:
+            print(f"Elapsed {int(elapsed)} seconds, stat:")
+            for w in workloads:
+                print(f"\t{w.name}: {w.get_stat()}")
+            time.sleep(min(10, self.duration - elapsed))
+        stop.set()
+        for w in workloads:
+            w.cancel()
+        print("Waiting for stop...")
+        for w in workloads:
+            w.join()
+        print("Waiting for stop... stopped")

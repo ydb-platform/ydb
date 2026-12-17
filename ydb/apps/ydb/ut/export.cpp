@@ -888,6 +888,19 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         }
     }
 
+    Y_UNIT_TEST_F(RejectRootPathThatNormalizesToEmpty, TExportFixture) {
+        for (const TString root : {"/", "//", "/./"}) {
+            Service<TSchemeImpl>()
+                .ExpectListDirectory(GetDatabase())
+                .ExpectChild(GetDatabase(), "keep", Ydb::Scheme::Entry::TABLE)
+                .ExpectChild(GetDatabase(), "skip", Ydb::Scheme::Entry::TABLE);
+            Service<TExportImpl>().ExpectNoExportCall();
+            ExpectFail();
+
+            RunCli(ExportArgs({"--root-path", root, "--exclude", "^skip$"}));
+        }
+    }
+
     Y_UNIT_TEST_F(ExportWithTwoLeadingSlashesInRootPath, TExportFixture) {
         // Resolving a relative --item source uses the normalized root even without --exclude.
         const TString root = GetDatabase() + "/backup";
@@ -906,6 +919,31 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
             "--access-key", "test-key", "--secret-key", "test-access-key",
             "--root-path", "/" + root, "--item", "src=keep,dst=keep",
+        });
+    }
+
+    Y_UNIT_TEST_F(ExportWithRepeatedSlashesInDatabasePath, TExportFixture) {
+        const TString database = GetDatabase() + "//tenant";
+        const TString root = GetDatabase() + "/tenant/backup";
+        Service<TSchemeImpl>().ExpectedDatabase = database;
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root + "/keep", Ydb::Scheme::Entry::TABLE)
+            .ExpectListDirectory(root + "/other", Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>()
+            .ExpectBucket(TEST_BUCKET)
+            .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key")
+            .ExpectS3SecretKey("test-access-key")
+            .ExpectCommonSourcePrefix(root)
+            .ExpectItem(root + "/keep", "keep")
+            .ExpectItem(root + "/other", "other");
+
+        RunCli({
+            "-e", GetEndpoint(), "-d", database, "export", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+            "--access-key", "test-key", "--secret-key", "test-access-key",
+            "--root-path", "backup", "--item", "src=keep,dst=keep",
+            "--item", "src=" + database + "/backup/other,dst=other",
         });
     }
 

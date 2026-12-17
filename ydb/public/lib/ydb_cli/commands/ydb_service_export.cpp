@@ -382,6 +382,10 @@ void TCommandExportBase::ExtractParams(TConfig& config) {
         } else {
             NConsoleClient::AdjustPath(CommonSourcePath, config);
         }
+        if (CommonSourcePath.empty()) {
+            throw TMisuseException() << "--root-path must specify a path in the database. "
+                << "Omit --root-path to use the database root.";
+        }
     }
 
     for (auto& item : Items) {

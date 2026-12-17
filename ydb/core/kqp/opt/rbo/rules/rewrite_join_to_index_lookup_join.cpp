@@ -198,10 +198,28 @@ TIntrusivePtr<IOperator> PrepareLookupKeys(TIntrusivePtr<IOperator> leftInput, c
     return MakeIntrusive<TOpMap>(std::move(leftInput), pos, std::move(expressions));
 }
 
-bool KeyTypesMatch(const IOperator& leftInput, const IOperator& rightInput, const TKeyMatch& keys, bool allowCast, TExprContext& ctx) {
-    return KeyTypesMatch(leftInput, rightInput, keys.LookupKeys, allowCast, ctx)
-        && KeyTypesMatch(leftInput, rightInput, keys.PrefixKeys, allowCast, ctx)
-        && KeyTypesMatch(leftInput, rightInput, keys.ResidualKeys, allowCast, ctx);
+bool SelectLookupKeys(const IOperator& leftInput, const IOperator& rightInput, TKeyMatch& keys, bool allowCast, TExprContext& ctx) {
+    const auto typesMatch = [&](const TLookupKey& key, bool allowMixed) {
+        const auto* leftType = StripOptional(leftInput.GetIUType(key.LeftIU, ctx));
+        const auto* rightType = StripOptional(rightInput.GetIUType(key.RightIU, ctx));
+        return leftType && rightType && (allowMixed ? IsLookupKeyTypeCastable(leftType, rightType) : leftType == rightType);
+    };
+
+    // Prefer a probe that needs no cast. CmpEqual can check the other equality on the fetched row
+    // even at levels where we cannot cast the probe.
+    for (auto& residual : keys.ResidualKeys) {
+        auto probe = std::ranges::find(keys.LookupKeys, residual.Column, &TLookupKey::Column);
+        const bool repeated = probe != keys.LookupKeys.end();
+        if (repeated && !typesMatch(*probe, false) && typesMatch(residual, false)) {
+            std::swap(*probe, residual);
+        }
+        if (!typesMatch(residual, repeated || allowCast)) {
+            return false;
+        }
+    }
+
+    const auto valid = [&](const TLookupKey& key) { return typesMatch(key, allowCast); };
+    return std::ranges::all_of(keys.LookupKeys, valid) && std::ranges::all_of(keys.PrefixKeys, valid);
 }
 
 // Multiple equalities on the same lookup column can be checked on the left row alone.
@@ -559,12 +577,10 @@ TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join
     auto prefix = GetLookupPrefix(*target, ctx);
     const size_t pointPrefixLen = prefix ? prefix->Columns.size() : 0;
 
-    // The rule can prepare casts and repeated keys itself. Preserve level 3 CBO semantics for its chosen lookups.
-    const bool allowCastsAndRepeatedKeys = !join->Props.JoinAlgo || IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx);
-    auto keys = MatchKeyPrefix(join->JoinKeys, *read, tableMeta->KeyColumnNames, pointPrefixLen, props.InfoUnitRegistry, allowCastsAndRepeatedKeys);
+    auto keys = MatchKeyPrefix(join->JoinKeys, *read, tableMeta->KeyColumnNames, pointPrefixLen, props.InfoUnitRegistry, /*repeatedColumns=*/true);
     if (!keys && pointPrefixLen != 0) {
         prefix.reset();
-        keys = MatchKeyPrefix(join->JoinKeys, *read, tableMeta->KeyColumnNames, 0, props.InfoUnitRegistry, allowCastsAndRepeatedKeys);
+        keys = MatchKeyPrefix(join->JoinKeys, *read, tableMeta->KeyColumnNames, 0, props.InfoUnitRegistry, /*repeatedColumns=*/true);
     }
 
     if (!keys) {
@@ -573,7 +589,8 @@ TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join
 
     // Shuffle can send equal values of different types to different partitions.
     // Use a map join when the lookup cannot cast the keys safely.
-    if (!KeyTypesMatch(*join->GetLeftInput(), *read, *keys, allowCastsAndRepeatedKeys, ctx.ExprCtx)) {
+    const bool allowCast = !join->Props.JoinAlgo || IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx);
+    if (!SelectLookupKeys(*join->GetLeftInput(), *read, *keys, allowCast, ctx.ExprCtx)) {
         useMapJoin = true;
         return nullptr;
     }

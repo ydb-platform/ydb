@@ -1,11 +1,14 @@
 import datetime
 import json
 import time
+from collections import Counter
 from typing import Callable
 
 import pytest
+import ydb
 
 from ydb.tests.fq.streaming_common.common import Kikimr, StreamingTestBase, counter_nodes
+from ydb.tests.library.common.helpers import plain_or_under_sanitizer
 from ydb.tests.library.common.wait_for import wait_for
 
 
@@ -518,9 +521,15 @@ class TestRescaling(StreamingTestBase):
             self._wait_reader_count(kikimr, query_name, expected_readers_before)
             assert expected_readers_before == 1, expected_readers_before
             self._stop_query(kikimr, query_name)
-            client.driver.topic_client.alter_topic(
-                self.input_topic,
-                set_min_active_partitions=partitions_count,
+            # Discovery can still contain slots removed by a preceding rescaling test.
+            retry_settings = ydb.RetrySettings(idempotent=True)
+            retry_settings.retry_internal_error = False
+            ydb.retry_operation_sync(
+                lambda: client.driver.topic_client.alter_topic(
+                    self.input_topic,
+                    set_min_active_partitions=partitions_count,
+                ),
+                retry_settings=retry_settings,
             )
             self._resume_query(kikimr, query_name, expected_readers_before, expect_growth=True)
 
@@ -559,7 +568,25 @@ class TestRescaling(StreamingTestBase):
         )
         client = kikimr.ydb_client
 
-        def check_reading(phase: str) -> None:
+        def read_output(reader, count: int, timeout: int):
+            deadline = time.monotonic() + timeout
+            for _ in range(count):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    message = reader.receive_message(timeout=remaining)
+                except TimeoutError:
+                    break
+                reader.commit(message)
+                value = message.data.decode() if isinstance(message.data, bytes) else str(message.data)
+                yield value, message.partition_id, message.offset, message.producer_id, message.seqno
+
+        def end_offsets(topic: str) -> dict[int, int]:
+            description = client.driver.topic_client.describe_topic(topic, include_stats=True)
+            return {p.partition_id: p.partition_stats.partition_end for p in description.partitions}
+
+        def check_reading(phase: str, batches_written: int) -> None:
             # Excluded partitions must not even reach the JSON parser. This also
             # detects pruning being disabled while a residual filter hides it.
             for partition_id in range(partitions_count):
@@ -572,9 +599,54 @@ class TestRescaling(StreamingTestBase):
                     [json.dumps({"value": value})],
                     partition_id=partition_id,
                 )
-            actual = client.topic_read(self.output_topic, self.consumer_name, len(expected))
-            assert sorted(actual) == sorted(expected), (actual, expected)
-            self.wait_completed_checkpoints(kikimr, query_name)
+            expected_counts = Counter(expected)
+            expected_total = batches_written * len(expected)
+            output_ends = None
+            with client.driver.topic_client.reader(self.output_topic, consumer=self.consumer_name) as reader:
+                records = list(read_output(reader, len(expected), plain_or_under_sanitizer(30, 300)))
+                actual = Counter(record[0] for record in records)
+                if actual == expected_counts:
+                    self.wait_completed_checkpoints(kikimr, query_name)
+                    # Check for extra writes beyond the expected prefix in both phases.
+                    output_ends = end_offsets(self.output_topic)
+                    if sum(output_ends.values()) == expected_total:
+                        return
+
+                # Preserve the original mismatch even if missing values turn up later.
+                tail = []
+                try:
+                    tail.extend(read_output(reader, len(expected), timeout=5))
+                    tail_info = str(tail)
+                except Exception as error:
+                    tail_info = f"{tail}, read failed ({error})"
+
+            missing = expected_counts - actual
+            extra = actual - expected_counts
+            affected = set(missing) | set(extra) | {record[0] for record in tail}
+            # Two deliveries at the same partition and offset refer to a single stored message.
+            matches = [record for record in records if record[0] in affected]
+            details = [
+                f"phase={phase}, missing={missing}, extra={extra}, expected total={expected_total}",
+                f"affected records (value, partition, offset, producer, seqno)={matches}, tail={tail_info}",
+            ]
+            try:
+                if output_ends is None:
+                    output_ends = end_offsets(self.output_topic)
+                nonempty = {p: end for p, end in output_ends.items() if end}
+                details.append(f"output count={sum(output_ends.values())}, nonzero end offsets={nonempty}")
+                inputs = {
+                    p: end
+                    for p, end in end_offsets(self.input_topic).items()
+                    if end != batches_written or f"{phase}_{p}" in affected
+                }
+                details.append(f"affected or unexpected input end offsets={inputs}")
+            except Exception as error:
+                details.append(f"Failed to collect topic statistics ({error})")
+            try:
+                details.append(f"query={self.get_query_state(kikimr, query_name)}")
+            except Exception as error:
+                details.append(f"Failed to collect query state ({error})")
+            pytest.fail("\n".join(details))
 
         added_slots = []
         kikimr.ydb_client.query(f'''
@@ -592,10 +664,10 @@ class TestRescaling(StreamingTestBase):
             self._wait_started(kikimr, query_name)
             self._wait_reader_count(kikimr, query_name, expected_readers_before)
             assert 0 < expected_readers_before < (len(selected) + 4) // 5, expected_readers_before
-            check_reading("before")
+            check_reading("before", batches_written=1)
 
             self._restart_query(kikimr, query_name, expected_readers_before, scale_up, added_slots)
-            check_reading("after")
+            check_reading("after", batches_written=2)
         finally:
             self._cleanup_query(kikimr, query_name, added_slots)
 

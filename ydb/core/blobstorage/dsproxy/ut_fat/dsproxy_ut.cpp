@@ -3558,7 +3558,7 @@ class TTestBlobStorageProxyBatchedPutRequestDoesNotContainAHugeBlob : public TTe
                         .Stats = PerDiskStatsPtr,
                         .HandleClass = HandleClass,
                         .Tactic = Tactic,
-                        .EnableRequestMod3x3ForMinLatency = false,
+                        .Mirror3dcPutOptions = {},
                         .AccelerationParams = TAccelerationParams{},
                 }));
                 break;

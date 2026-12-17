@@ -3,7 +3,7 @@
 #include "syncer.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -179,13 +179,13 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         }
         if (group.Stage == EStage::CheckPromotion) {
             // Every placement allowed by the next E must include at least one confirmed VDisk.
-            return !TMirror3dcWriteQuorumChecker::CanHideEnsuredLayout(group.Next, uncertain);
+            return !TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(group.Next, uncertain);
         }
         TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::FromValue(groupId), group.Info.Generation);
         dynamic.Mirror3dcState = {*group.Info.GroupState, group.Info.States};
         dynamic.ServiceIdForOrderNumber.resize(topology->GetTotalVDisksNum());
         TBlobStorageGroupInfo info(group.Info.Topology, std::move(dynamic), TString(), {}, NPDisk::DEVICE_TYPE_UNKNOWN);
-        return TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(info, uncertain);
+        return info.CheckFailureModelForGroup(uncertain);
     }
 
     void StartRepair(ui32 groupId, TGroup* group) {

@@ -377,8 +377,8 @@ protected:
         TTableAliasMap* tableAliases = stats? stats->TableAliases.Get(): nullptr;
         auto opt = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(providerCtx, settings, ctx, enableShuffleElimination, KqpCtx.KqpStats.ShufflingsFSM, tableAliases));
         TExprBase output = KqpOptimizeEquiJoinWithCosts(node, ctx, TypesCtx, KqpCtx.KqpStats, optLevel,
-            *opt, [](auto& rels, auto label, auto node, auto stat) {
-                rels.emplace_back(std::make_shared<TKqpRelOptimizerNode>(TString(label), *stat, node));
+            *opt, [](TStringBuf label, const auto& input, const auto& inputStats) {
+                return std::make_shared<TKqpRelOptimizerNode>(TString(label), inputStats, input);
             },
             KqpCtx.EquiJoinsCount,
             KqpCtx.GetOptimizerHints(),
@@ -424,7 +424,7 @@ protected:
     }
 
     TMaybeNode<TExprBase> PushLimitOverFullText(TExprBase node, TExprContext& ctx) {
-        auto output = KqpPushLimitOverFullText(node, ctx);
+        auto output = KqpPushLimitOverFullText(node, ctx, KqpCtx);
         if (!output.IsValid()) {
             return {};
         }

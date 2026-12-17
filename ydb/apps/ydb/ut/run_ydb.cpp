@@ -127,7 +127,7 @@ TString RunYdb(const TList<TString>& args1, const TList<TString>& args2, bool ch
     return command.GetOutput();
 }
 
-TString RunYdbWithInput(const TList<TString>& args1, const TList<TString>& args2, const TString& input, bool checkExitCode, bool autoAddEndpointAndDatabase, const THashMap<TString, TString>& env, int expectedExitCode)
+TString RunYdbWithInput(const TList<TString>& args1, const TList<TString>& args2, const TString& input, bool checkExitCode, bool autoAddEndpointAndDatabase, const THashMap<TString, TString>& env, int expectedExitCode, TString* stderrOutput)
 {
     TShellCommandOptions options;
     TStringInput inputStream(input);
@@ -159,6 +159,9 @@ TString RunYdbWithInput(const TList<TString>& args1, const TList<TString>& args2
             "stderr: " << Endl << command.GetError() << Endl;
     }
 
+    if (stderrOutput) {
+        *stderrOutput = command.GetError();
+    }
     return command.GetOutput();
 }
 

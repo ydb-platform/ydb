@@ -108,6 +108,9 @@ TMaybe<TString> IsAttribute(const TExprBase& input);
 // False when the attribute expression goes through a SafeCast that can map distinct values to one
 bool PreservesDistinctValues(const TExprBase& input);
 
+// Precision and scale of a (possibly optional) Decimal type
+bool GetDecimalParams(const NYql::TTypeAnnotationNode* type, ui8& precision, ui8& scale);
+
 EInequalityPredicateType GetOppositePredicateType(EInequalityPredicateType predicate);
 
 EInequalityPredicateType GetOppositeRangeDirection(EInequalityPredicateType predicate);

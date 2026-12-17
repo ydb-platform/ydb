@@ -651,6 +651,8 @@ void TBatch::UnpackTo(TVector<TClientBlob> *blobs) const
 {
     YDB_LOG_ENSURE(PackedData.size());
     auto type = Header.GetFormat();
+    // The uncompressed decoder appends, while the compressed decoder fills from index zero.
+    const size_t firstBlob = type == NKikimrPQ::TBatchHeader::EUncompressed ? blobs->size() : 0;
     switch (type) {
         case NKikimrPQ::TBatchHeader::EUncompressed:
             TBatchDeserializer<NKikimrPQ::TBatchHeader::EUncompressed>(*this).Unpack(blobs);
@@ -663,6 +665,15 @@ void TBatch::UnpackTo(TVector<TClientBlob> *blobs) const
                 {"reason", "unknown type"},
                 {"format", static_cast<int>(type)});
     };
+
+    ui64 offsetFromBatchStart = 0;
+    for (size_t i = firstBlob; i < blobs->size(); ++i) {
+        auto& blob = (*blobs)[i];
+        blob.OffsetFromBatchStart = offsetFromBatchStart;
+        if (blob.IsLastPart()) {
+            offsetFromBatchStart += blob.LogicalMessageCount;
+        }
+    }
 }
 
 void Serialize(const TClientBlob& blob, TBuffer& res) {

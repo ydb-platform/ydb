@@ -53,6 +53,21 @@ ui64 CountRows(TSchemaSyncEnv& env, const TString& table, const TString& keyColu
     return result.GetValue().GetStruct(0).GetOptional().GetStruct(0).ListSize();
 }
 
+ui64 ReadSchemaObjectId(TSchemaSyncEnv& env, ui64 rid) {
+    const auto objects = env.LocalQuery(Sprintf(R"((
+        (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+        (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+    ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+    UNIT_ASSERT_VALUES_EQUAL(objects.ListSize(), 1);
+    return objects.GetList(0).GetStruct(0).GetOptional().GetUint64();
+}
+
+void WaitForNotReplicatedIndex(TSchemaSyncEnv& env) {
+    env.WaitFor([&] {
+        return JoinSeq(",", env.Describe().GetSchemaSync().GetNotReplicated()) == "/Root/src/table/by_async";
+    }, "the index in not_replicated");
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSync) {
@@ -65,14 +80,16 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         state.Objects[1] = TSchemaObject{.Id = 1, .SrcPath = "/Root/src/a", .DstPath = "/Root/dst/a",
             .SrcIdentity = "100", .State = ESchemaObjectState::Active, .TargetId = 5};
         state.Objects[2] = TSchemaObject{.Id = 2, .SrcPath = "/Root/src/b", .DstPath = "/Root/dst/b",
-            .SrcIdentity = "200", .State = ESchemaObjectState::Blocked, .Issue = "occupied"};
+            .SrcIdentity = "200", .State = ESchemaObjectState::Blocked, .Issue = "occupied",
+            .Kind = TReplication::ETargetKind::Topic};
+        state.Objects[3] = TSchemaObject{.Id = 3, .SrcPath = "/Root/src/c", .State = ESchemaObjectState::Pending};
         state.NotReplicated.push_back("/Root/src/topic");
 
         UNIT_ASSERT_VALUES_EQUAL(state.FindBySrcPath("/Root/src/b")->Id, 2);
         UNIT_ASSERT_VALUES_EQUAL(state.FindByDstPath("/Root/dst/a")->Id, 1);
         UNIT_ASSERT_VALUES_EQUAL(state.FindByTargetId(5)->Id, 1);
         UNIT_ASSERT(!state.FindByTargetId(0));
-        UNIT_ASSERT(!state.FindBySrcPath("/Root/src/c"));
+        UNIT_ASSERT(!state.FindBySrcPath("/Root/src/d"));
 
         NKikimrReplication::TSchemaSyncState out;
         state.Serialize(out);
@@ -83,12 +100,14 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT_VALUES_EQUAL(out.GetLastRoundTime().nanos(), 123456000);
         UNIT_ASSERT(!out.HasLastWalkTime());
         UNIT_ASSERT_VALUES_EQUAL(out.GetRoundIssue(), "round failed");
-        UNIT_ASSERT_VALUES_EQUAL(out.GetObjectCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(out.ObjectsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(out.GetObjectCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(out.ObjectsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(out.GetObjects(0).GetSrcPath(), "/Root/src/b");
         UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(0).GetState()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
         UNIT_ASSERT(!out.GetObjects(0).HasTargetId());
         UNIT_ASSERT_VALUES_EQUAL(out.GetObjects(0).GetIssue(), "occupied");
+        UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(0).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC));
+        UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(1).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE));
         UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedSize(), 1);
     }
 
@@ -144,7 +163,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         state.NextObjectId = 3;
         state.Objects[1] = TSchemaObject{.Id = 1, .SrcPath = "/Root/src/a", .DstPath = "/Root/dst/a",
             .SrcIdentity = "100", .State = ESchemaObjectState::Dropping, .TargetId = 5, .MissingCount = 2, .Issue = "gone",
-            .NotReplicatedIndexes = {"x", "y"}};
+            .NotReplicatedIndexes = {"x", "y"}, .Kind = TReplication::ETargetKind::Topic, .PartitionCount = 4};
         state.Objects[2] = TSchemaObject{.Id = 2, .SrcPath = "/Root/src/b", .DstPath = "/Root/dst/b"};
         run([&] {
             PersistSchemaSyncState(db, 7, state);
@@ -173,6 +192,13 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::MissingCount>(), 2);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::Issue>(), "gone");
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::NotReplicatedIndexes>(), "x/y");
+            UNIT_ASSERT(object.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Topic);
+            UNIT_ASSERT_VALUES_EQUAL(object.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 4);
+
+            auto table = db.Table<Schema::SchemaObjects>().Key(7, 2).Select();
+            UNIT_ASSERT(table.IsReady() && table.IsValid());
+            UNIT_ASSERT(table.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(table.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 0);
         });
 
         state.Version.reset();
@@ -194,6 +220,48 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             auto row = db.Table<Schema::SchemaSync>().Key(7).Select();
             UNIT_ASSERT(row.IsReady());
             UNIT_ASSERT(!row.IsValid());
+        });
+    }
+
+    Y_UNIT_TEST(RowWithoutKindLoadsAsTable) {
+        using Schema = TControllerSchema;
+        NTable::TDatabase database;
+        NIceDb::TNiceDb db(database);
+        ui64 stamp = 0;
+        auto run = [&](auto&& body) {
+            NTable::TDummyEnv env;
+            database.Begin(++stamp, env);
+            body();
+            database.Commit(stamp, true);
+        };
+
+        run([&] { db.Materialize<Schema>(); });
+        // the columns of a row written before Kind and PartitionCount existed
+        run([&] {
+            db.Table<Schema::SchemaObjects>().Key(7, 1).Update(
+                NIceDb::TUpdate<Schema::SchemaObjects::SrcPath>("/Root/src/a"),
+                NIceDb::TUpdate<Schema::SchemaObjects::DstPath>("/Root/dst/a"),
+                NIceDb::TUpdate<Schema::SchemaObjects::SrcIdentity>("100"),
+                NIceDb::TUpdate<Schema::SchemaObjects::State>(ESchemaObjectState::Active),
+                NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(3));
+        });
+        run([&] {
+            auto row = db.Table<Schema::SchemaObjects>().Key(7, 1).Select();
+            UNIT_ASSERT(row.IsReady() && row.IsValid());
+            UNIT_ASSERT(!row.HaveValue<Schema::SchemaObjects::Kind>());
+            UNIT_ASSERT(!row.HaveValue<Schema::SchemaObjects::PartitionCount>());
+            UNIT_ASSERT(row.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(row.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 0);
+        });
+
+        TSchemaObject object{.Id = 1, .SrcPath = "/Root/src/a", .DstPath = "/Root/dst/a", .SrcIdentity = "100",
+            .State = ESchemaObjectState::Active, .TargetId = 3, .Kind = TReplication::ETargetKind::Topic, .PartitionCount = 2};
+        run([&] { PersistSchemaObject(db, 7, object); });
+        run([&] {
+            auto row = db.Table<Schema::SchemaObjects>().Key(7, 1).Select();
+            UNIT_ASSERT(row.IsReady() && row.IsValid());
+            UNIT_ASSERT(row.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Topic);
+            UNIT_ASSERT_VALUES_EQUAL(row.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 2);
         });
     }
 
@@ -344,6 +412,17 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         const auto dst = env.Destination.GetDescription("/Root/dst/table");
         UNIT_ASSERT_C(dst.GetPathDescription().HasTable(), dst.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().TableIndexesSize(), 0);
+
+        // Persisted per object: listed right after a reboot, before any round.
+        env.RebootController();
+        const auto isListed = [&] {
+            const auto result = PublicDescribe(env);
+            const auto notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicated;
+            return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/table/by_async";
+        };
+        UNIT_ASSERT_C(isListed(), env.Describe().ShortDebugString());
+        env.WaitRound();
+        UNIT_ASSERT_C(isListed(), env.Describe().ShortDebugString());
     }
 
     Y_UNIT_TEST(IndexLeftOutAtJoinIsListed) {
@@ -373,6 +452,57 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         const auto rebooted = PublicDescribe(env);
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", rebooted.GetReplicationDescription().GetSchemaSync()->NotReplicated),
             "/Root/src/table/by_async");
+    }
+
+    Y_UNIT_TEST(ShouldWarnFromSchemaObjectWhenTargetHasNoNotReplicatedIndexes) {
+        // given
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {R"(
+            CREATE TABLE `/Root/src/table` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));
+        )"});
+        WaitForNotReplicatedIndex(env);
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets key '('('NotReplicatedIndexes (Null))))))
+        ))", env.GetReplicationId(), env.Describe().GetTargets(0).GetId()));
+
+        // when
+        env.RebootController();
+
+        // then
+        const auto record = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(record.TargetsSize(), 1, record.ShortDebugString());
+        const auto& target = record.GetTargets(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, target.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(target.GetIssues(0).severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+        UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "by_async");
+    }
+
+    Y_UNIT_TEST(ShouldNotWarnWhenSchemaObjectNoLongerListsIndex) {
+        // given
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        TSchemaSyncEnv env(true, flags, {R"(
+            CREATE TABLE `/Root/src/table` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));
+        )"});
+        WaitForNotReplicatedIndex(env);
+        const auto rid = env.GetReplicationId();
+        env.LocalQuery(Sprintf(R"((
+            (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (let target '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'SchemaObjects object '('('NotReplicatedIndexes (Utf8 '""))))
+                (UpdateRow 'Targets target '('('NotReplicatedIndexes (Utf8 '"by_async"))))))
+        ))", rid, ReadSchemaObjectId(env, rid), rid, env.Describe().GetTargets(0).GetId()));
+
+        // when
+        env.RebootController();
+
+        // then
+        const auto record = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(record.TargetsSize(), 1, record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetTargets(0).IssuesSize(), 0, record.ShortDebugString());
     }
 }
 

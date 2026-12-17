@@ -526,7 +526,7 @@ namespace NKikimr {
             }
         };
 
-        struct TEvTabletMetrics : public TEventPB<TEvTabletMetrics, NKikimrHive::TEvTabletMetrics, EvTabletMetrics> {
+        struct TEvTabletMetrics : public TEventPBWithArena<TEvTabletMetrics, NKikimrHive::TEvTabletMetrics, EvTabletMetrics> {
 
         };
 

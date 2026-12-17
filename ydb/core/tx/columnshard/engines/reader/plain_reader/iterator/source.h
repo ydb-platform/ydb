@@ -78,18 +78,6 @@ private:
         return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
     }
 
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const TFetchHeaderContext& /*fetchContext*/) override {
-        YDB_LOG_VERIFY(false);
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const TCheckHeaderContext& /*fetchContext*/) override {
-        YDB_LOG_VERIFY(false);
-        return NArrow::TColumnFilter::BuildAllowFilter();
-    }
-
 protected:
     TAtomic FilterStageFlag = 0;
     bool IsReadyFlag = false;

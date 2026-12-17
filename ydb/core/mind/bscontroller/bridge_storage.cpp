@@ -558,7 +558,7 @@ namespace NKikimr::NBsController {
                 const auto* group = FindGroup(it->second);
                 if (group && countBackupConfigs && group->IsBackupPileMember()) {
                     const auto* pile = BridgeInfo->FindPile(group->BridgePileId);
-                    if (pile && (!group->BlobDepotId || group->BackupAppliedRevision.GetOrElse(0) < pile->BackupConfigRevision)) {
+                    if (pile && (!group->BlobDepotId || group->BackupAppliedRevision.GetOrElse(0) < GetBackupConfigRevision(*pile, BackupPileS3Settings))) {
                         ++pendingBackupConfigs[group->BridgePileId];
                     }
                 }
@@ -619,7 +619,7 @@ namespace NKikimr::NBsController {
                         if (const auto* member = memberId && TGroupID(*memberId).ConfigurationType() == EGroupConfigurationType::Virtual
                                 ? FindGroup(TGroupId::FromValue(*memberId)) : nullptr; member && member->IsBackupPileMember()) {
                             row.BackupMember = NBridgeStorage::TBackupMember{*member->VirtualGroupState, member->BlobDepotId,
-                                pile ? MakeMaybe(pile->BackupConfigRevision) : Nothing(), member->BackupAppliedRevision,
+                                pile ? MakeMaybe(GetBackupConfigRevision(*pile, BackupPileS3Settings)) : Nothing(), member->BackupAppliedRevision,
                                 member->ErrorReason.Get()};
                         }
                         if (!NBridgeStorage::AppendGroup(row, budget, *report.MutableGroups())) {

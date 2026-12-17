@@ -982,7 +982,7 @@ public:
                     failed |= {Topology.get(), {(ui8)slot->RingIdx, (ui8)slot->FailDomainIdx, (ui8)slot->VDiskIdx}};
                 }
             }
-            if (Topology->QuorumChecker->CheckFailModelForGroupDomains(failed)) {
+            if (TBlobStorageGroupInfo::CheckGeometryFailModelForGroupDomains(failed)) {
                 SeenOperational = true;
             }
         }
@@ -1331,13 +1331,19 @@ public:
             TMaybe<Schema::BoxStoragePoolPDiskFilter::Kind::Type> Kind;
             TMaybe<TString> Location; // set only through SetLocation
             std::shared_ptr<const TNodeLocation> RequiredLocation; // parsed Location, kept for matching
+            // Authoritative protobuf for V2 filters; the fields above are its matching cache. On load, this is
+            // the exact stored key, not a reserialization. Only BoxId/StoragePoolId may change without reparsing.
+            TMaybe<TString> SerializedFilter;
+            bool IsUnsupported = false;
 
             void SetLocation(const TString& serialized) {
                 Location = serialized;
                 RequiredLocation = std::make_shared<const TNodeLocation>(TNodeLocation::FromSerialized, serialized);
             }
 
-            static TPDiskFilter Parse(ui64 boxId, ui64 storagePoolId, const NKikimrBlobStorage::TPDiskFilter& proto);
+            static TPDiskFilter ParseProperties(const NKikimrBlobStorage::TPDiskFilter& proto);
+            static TPDiskFilter Parse(ui64 boxId, ui64 storagePoolId, const NKikimrBlobStorage::TPDiskFilter& proto,
+                const TString* serialized = nullptr);
 
             template<typename TRowset>
             static TPDiskFilter CreateFromRowset(const TRowset &rowset) {
@@ -1347,6 +1353,9 @@ public:
                 result.StoragePoolId = rowset.template GetValue<T::StoragePoolId>();
                 if (rowset.template HaveValue<T::TypeCol>()) {
                     result.Type = rowset.template GetValue<T::TypeCol>();
+                    // A newer version may have stored a device type this binary does not know: the branch matches
+                    // no disk, but its row is kept and can still be deleted by its key.
+                    result.IsUnsupported = !NKikimrBlobStorage::EPDiskType_IsValid(*result.Type);
                 }
                 if (rowset.template HaveValue<T::SharedWithOs>()) {
                     result.SharedWithOs = rowset.template GetValue<T::SharedWithOs>();
@@ -1360,22 +1369,10 @@ public:
                 return result;
             }
 
+            bool MatchPDisk(NKikimrBlobStorage::EPDiskType type, ui64 kind, TMaybe<bool> sharedWithOs,
+                    TMaybe<bool> readCentric, const TNodeLocation& location) const;
             bool MatchPDisk(ui64 category, TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric,
-                    const TNodeLocation& location) const {
-                TPDiskCategory c(category);
-
-                // determine disk type in terms of configuration
-                Schema::BoxStoragePoolPDiskFilter::TypeCol::Type type = PDiskTypeToPDiskType(c.Type());
-
-                // obtain disk kind
-                Schema::BoxStoragePoolPDiskFilter::Kind::Type kind = c.Kind();
-
-                return (!Type || *Type == type)
-                    && (!SharedWithOs || *SharedWithOs == sharedWithOs)
-                    && (!ReadCentric || *ReadCentric == readCentric)
-                    && (!Kind || *Kind == kind)
-                    && (!RequiredLocation || MatchPDiskLocation(location, *RequiredLocation));
-            }
+                    const TNodeLocation& location) const;
 
             bool MatchPDisk(const TPDiskInfo& pdisk, const TNodeLocation& location) const {
                 return MatchPDisk(pdisk.Kind, pdisk.SharedWithOs, pdisk.ReadCentric, location);
@@ -1399,6 +1396,12 @@ public:
                 if (Location) {
                     s << comma() << "Location:" << TNodeLocation::ParseLocation(*Location).ShortDebugString();
                 }
+                if (IsUnsupported) {
+                    s << comma() << "UnsupportedFilter";
+                }
+                if (first) {
+                    s << "*";
+                }
             }
 
             static TString ToString(const TSet<TPDiskFilter>& filters) {
@@ -1417,7 +1420,7 @@ public:
             }
 
             auto GetKey() const {
-                return std::tuple_cat(GetLegacyKey(), std::tie(Location));
+                return std::tuple_cat(GetLegacyKey(), std::tie(Location, SerializedFilter));
             }
 
             friend bool operator <(const TPDiskFilter &x, const TPDiskFilter &y) {
@@ -1425,12 +1428,15 @@ public:
             }
 
             void Save(IOutputStream* s) const {
+                // Legacy sysview statistics format; unsupported filters are omitted by the producer.
                 ::SaveMany(s, Type, SharedWithOs, ReadCentric, Kind, Location);
             }
 
             void Load(IInputStream* s) {
                 TMaybe<TString> location;
                 ::LoadMany(s, Type, SharedWithOs, ReadCentric, Kind, location);
+                SerializedFilter.Clear();
+                IsUnsupported = false;
                 Location.Clear();
                 RequiredLocation.reset();
                 if (location) {
@@ -1479,6 +1485,12 @@ public:
         TMaybe<Table::VDiskFreshLogoBlobBTreeNumLeadingDisks::Type> VDiskFreshLogoBlobBTreeNumLeadingDisks;
         TMaybe<Table::TargetInvariant::Type> TargetInvariant;
         TMaybe<Table::MinHugeBlobSizeInBytes::Type> MinHugeBlobSizeInBytes;
+        std::optional<TString> SerializedAdditionalPDiskFilters;
+
+        NKikimrBlobStorage::TPDiskFilterLists GetAdditionalPDiskFilters() const;
+        bool UpdateAdditionalPDiskFilters(
+            const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilterList>& replacements,
+            const google::protobuf::RepeatedField<int>& resetPurposes = {});
 
         void FillVDiskOverrides(auto *pb) const {
             if (VDiskHeapAllocatorNumLeadingDisks) {
@@ -1574,6 +1586,30 @@ public:
         TUserIds UserIds;
         TPDiskFilters PDiskFilters;
 
+        struct TPlacementFilters {
+            TPDiskFilters Configured;
+            std::vector<TPDiskFilters> Additional;
+
+            bool Matches(NKikimrBlobStorage::EPDiskType type, ui64 kind, TMaybe<bool> sharedWithOs,
+                TMaybe<bool> readCentric, const TNodeLocation& location) const;
+            bool Matches(TPDiskCategory category, TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric,
+                const TNodeLocation& location) const;
+            TString ToString() const;
+            TString Serialize() const;
+            static TPlacementFilters Deserialize(const TString& data);
+        };
+
+        TPlacementFilters GetPlacementFilters() const;
+        using TFilterErrorHandler = std::function<void(const NKikimrBlobStorage::TPDiskFilter&, const yexception&)>;
+        static TPlacementFilters GetPlacementFilters(const NKikimrBlobStorage::TDefineStoragePool& pool,
+            const TFilterErrorHandler& onError = {});
+
+        // Matching identity excludes opaque OR branches and persisted protobuf encodings.
+        static TPDiskFilters GetMatchingFilters(const TPDiskFilters& filters);
+        TPDiskFilters GetMatchingFilters() const { return GetMatchingFilters(PDiskFilters); }
+        static TPDiskFilters ParsePDiskFilters(ui64 boxId, ui64 storagePoolId,
+            const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter>& filters,
+            const TPDiskFilters* previous);
         bool LoadPDiskFilters(NIceDb::TNiceDb& db, const TBoxStoragePoolId& id);
         static void UpdatePDiskFilters(NTable::TDatabase& db, const TPDiskFilters* previous,
             const TPDiskFilters* current);
@@ -1613,6 +1649,7 @@ public:
                     Table::PersistentBufferAllocationMode,
                     Table::TargetInvariant,
                     Table::MinHugeBlobSizeInBytes,
+                    Table::AdditionalPDiskFilters,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1647,6 +1684,7 @@ public:
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
                     &TStoragePoolInfo::TargetInvariant,
                     &TStoragePoolInfo::MinHugeBlobSizeInBytes,
+                    &TStoragePoolInfo::SerializedAdditionalPDiskFilters,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);
@@ -1730,6 +1768,44 @@ public:
         void OnCommit() {}
         void OnClone(const THolder<TDriveSerialInfo>&) {}
     };
+
+    struct TBackupPileS3Settings {
+        using Table = Schema::BackupPileS3Settings;
+        ui64 DefinitionGeneration = 0;
+        ui64 Revision = 0;
+        TString Settings;
+
+        bool MatchesDefinition(const TBridgeInfo::TPile& pile) const {
+            return DefinitionGeneration && DefinitionGeneration == pile.BackupDefinitionGeneration;
+        }
+
+        NKikimrBlobStorage::TBlobDepotS3Update GetUpdate() const {
+            NKikimrBlobStorage::TBlobDepotS3Update update;
+            Y_ABORT_UNLESS(update.ParseFromString(Settings));
+            return update;
+        }
+
+        template<typename T>
+        static void Apply(TBlobStorageController*, T&& callback) {
+            static TTableAdapter<Table, TBackupPileS3Settings, Table::DefinitionGeneration, Table::Revision, Table::Settings> adapter(
+                &TBackupPileS3Settings::DefinitionGeneration, &TBackupPileS3Settings::Revision, &TBackupPileS3Settings::Settings);
+            callback(&adapter);
+        }
+    };
+
+    using TBackupPileSettingsMap = TMap<TString, TBackupPileS3Settings>;
+    TBackupPileSettingsMap BackupPileS3Settings;
+
+    static const TBackupPileS3Settings* FindBackupPileS3Settings(const TBridgeInfo::TPile& pile, const TBackupPileSettingsMap& settings) {
+        const auto* row = settings.FindPtr(pile.Name);
+        return row && row->MatchesDefinition(pile) ? row : nullptr;
+    }
+
+    // Both the bridge profile and the BSC overrides have monotonically increasing revisions.
+    static ui64 GetBackupConfigRevision(const TBridgeInfo::TPile& pile, const TBackupPileSettingsMap& settings) {
+        const auto* row = FindBackupPileS3Settings(pile, settings);
+        return pile.BackupConfigRevision + (row ? row->Revision : 0);
+    }
 
     struct TBlobDepotDeleteQueueInfo {
         using Table = Schema::BlobDepotDeleteQueue;
@@ -1898,6 +1974,7 @@ private:
             EvRetryBridgePileOperation,
             EvRetryBridgeGroupModes,
             EvCheckBridgeGroupModes,
+            EvProcessSyncers,
             EvRetrySyncers,
             EvReconcileDataCenterStates,
         };
@@ -1971,7 +2048,7 @@ private:
     void FillInSelfHealGroups(TEvControllerUpdateSelfHealInfo& msg, TConfigState *state);
     void PushStaticGroupsToSelfHeal();
     THashSet<TGroupId> StaticGroupsInSelfHeal; // the ones last pushed, to delete them when they go away
-    void ProcessVDiskStatus(const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s);
+    void ProcessVDiskStatus(TNodeId nodeId, const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s);
 
     void UpdateSelfHealCounters();
 
@@ -2150,7 +2227,7 @@ private:
     void RenderFooter(IOutputStream& out);
     void RenderMonPage(IOutputStream& out);
     void RenderBridge(IOutputStream& out);
-    void RenderInternalTables(IOutputStream& out, const TString& table);
+    void RenderInternalTables(IOutputStream& out, const TCgiParameters& cgi);
     void RenderVirtualGroups(IOutputStream& out);
     void RenderGroupDetail(IOutputStream &out, TGroupId groupId);
     void RenderGroupsInStoragePool(IOutputStream &out, const TBoxStoragePoolId& id);
@@ -2492,6 +2569,7 @@ private:
     ui64 NextStaticSyncerCommitCookie = 0;
     std::set<std::tuple<TNodeId, TSyncerState*>> NodeToSyncerState;
     TIntrusiveList<TSyncerState, TSyncersRequiringAction> SyncersRequiringAction; // filled by EnqueueSyncer only
+    bool SyncersScheduled = false;
     TMonotonic SyncersRetryAt = TMonotonic::Max(); // when ProcessSyncers is scheduled to start the syncers that failed
     // syncers beyond this number wait for their turn, which comes after each stage; those of static groups only count, as
     // there are few of them and they matter the most; 0 means no limit
@@ -2546,6 +2624,26 @@ private:
     // stop relying on them when all their parts are synced, the ones of ordinary pools lose their other parts
     TRetriableStep BridgeGroupModesStep{TEvPrivate::EvRetryBridgeGroupModes};
     bool BridgeGroupModesCheckScheduled = false;
+    // local lease confirmations of the bridged group are retired by blocking BridgeGroupFenceTabletId in it up to its
+    // generation before its parts stop getting tablet blocks (see NBridge::MaxLocalLease)
+    struct TLocalLeaseFence {
+        ui32 Generation = 0;
+        ui32 Pending = 0; // replies awaited
+        bool Queued = false; // in LocalLeaseFenceQueue
+        bool Failed = false;
+        bool Done = false;
+        TMonotonic RetryAt; // of the failed one
+    };
+    THashMap<TGroupId, TLocalLeaseFence> LocalLeaseFences;
+    std::deque<TGroupId> LocalLeaseFenceQueue;
+    size_t LocalLeaseFencesInFlight = 0; // groups with Pending
+    bool LocalLeaseFencesDone = false; // some group has got its fence since the last check
+    static constexpr size_t MaxLocalLeaseFencesInFlight = 64;
+    bool AreLocalLeasesFenced(TConfigState& state, const TGroupInfo& group);
+    void SendQueuedLocalLeaseFences();
+    void ForgetLocalLeaseFences();
+    size_t SendLocalLeaseFence(TActorId sender, const TGroupInfo& group, ui64 cookie) const;
+    void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev);
     void CheckBridgeGroupModes();
     void OnBridgeGroupModesStepDone(bool failed, bool recheckLater);
     void HandleRetryBridgeGroupModes();
@@ -2661,6 +2759,7 @@ private:
         bool bridged) const;
     NKikimrBridge::ESynchronizationStatus GetBridgeSyncStatus(TGroupId groupId);
     void Handle(TEvBlobStorage::TEvControllerQueryBridgeStorage::TPtr& ev);
+    void Handle(TEvBlobStorage::TEvControllerSetBackupCredentials::TPtr ev);
     Ydb::StatusIds::StatusCode SelectBridgeStoragePools(const NKikimrBridge::TStorageQuery& query,
         std::set<TBoxStoragePoolId>& selected, NBridgeStorage::TReportBudget& budget, TString& error) const;
 
@@ -2690,6 +2789,8 @@ private:
     void CheckSyncerDisconnectedNodes();
 
     void EnqueueSyncer(TSyncerState& syncerState);
+    void ScheduleSyncers();
+    void HandleProcessSyncers();
     void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);
     void OnBackupPileMemberReady(TGroupId groupId, TBridgePileId pileId);
     void SendSyncersToNodes(const THashSet<TNodeId>& nodeIds);
@@ -2885,6 +2986,7 @@ public:
             hFunc(TEvBlobStorage::TEvControllerRegisterNode, Handle);
             hFunc(TEvBlobStorage::TEvControllerGetGroup, Handle);
             hFunc(TEvBlobStorage::TEvControllerQueryBridgeStorage, Handle);
+            hFunc(TEvBlobStorage::TEvControllerSetBackupCredentials, Handle);
             hFunc(TEvBlobStorage::TEvControllerSelectGroups, Handle);
             hFunc(TEvBlobStorage::TEvControllerUpdateDiskStatus, Handle);
             hFunc(TEvBlobStorage::TEvControllerUpdateGroupStat, Handle);
@@ -2943,6 +3045,7 @@ public:
         }
         Loaded = true;
         LoadedAt = TActivationContext::Monotonic();
+        ScheduleSyncers();
         UpdateBackupPileConfigs();
         UpdatePileOverrides();
         ApplyStorageConfig();
@@ -3366,8 +3469,7 @@ public:
 
     void SerializeSettings(NKikimrBlobStorage::TUpdateSettings *settings);
 
-    static NKikimrBlobStorage::TGroupStatus::E DeriveStatus(const TBlobStorageGroupInfo::TTopology *topology,
-        const TBlobStorageGroupInfo::TGroupVDisks& failed);
+    static NKikimrBlobStorage::TGroupStatus::E DeriveStatus(const TBlobStorageGroupInfo::TGroupVDisks& failed);
 
     static bool CompareMetrics(const NKikimrBlobStorage::TPDiskMetrics& prev, const NKikimrBlobStorage::TPDiskMetrics& cur,
         bool committedAtLeastOnce);

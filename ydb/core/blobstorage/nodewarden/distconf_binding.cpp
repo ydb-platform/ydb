@@ -484,7 +484,7 @@ namespace NKikimr::NStorage {
         }
 
         Y_ABORT_UNLESS(QuorumValid);
-        if (Scepter ? HasStaticGroupConfig() : !InvokeQ.empty() || GlobalQuorum) {
+        if (Scepter ? !NeedsRootProbe() : !InvokeQ.empty() || GlobalQuorum) {
             return;
         }
 
@@ -549,6 +549,9 @@ namespace NKikimr::NStorage {
         record.SetInitial(true);
         record.SetSubtreeHeight(GetSubtreeHeight());
         record.SetSupportsMetadataOnlyCollect(true);
+        if (VotingLayout.DisksSize()) {
+            *record.MutableVotingLayout() = VotingLayout;
+        }
         if (IsBridged() && StorageConfig->GetGeneration()
             && ((!LocalCommittedStorageConfig
                     || LocalCommittedStorageConfig->GetGeneration() < StorageConfig->GetGeneration())
@@ -579,6 +582,11 @@ namespace NKikimr::NStorage {
         }
     }
 
+    bool TDistributedConfigKeeper::NeedsRootProbe() const {
+        return !HasStaticGroupConfig() || (UsesConfigBallot(*StorageConfig) && ConfigRecoveryRequired
+            && InvokeQ.empty() && !CurrentProposition);
+    }
+
     void TDistributedConfigKeeper::StartRootProbe(ui32 nodeId) {
         Y_ABORT_UNLESS(Scepter && !Binding && !RootProbe);
         RootProbe.emplace(nodeId, ++BindingCookie);
@@ -592,7 +600,13 @@ namespace NKikimr::NStorage {
     void TDistributedConfigKeeper::SendRootProbe(TActorId sessionId) {
         RootProbe->SessionId = sessionId;
         auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
-        request->Record.MutableQueryWorkingRoot();
+        if (HasStaticGroupConfig()) {
+            // Only discover a newer root here. A fresh query would wait for disk
+            // votes and could outlive every probe. Binding delivers the actual checkpoint.
+            request->Record.MutableQueryConfig();
+        } else {
+            request->Record.MutableQueryWorkingRoot();
+        }
         SendEvent(*RootProbe, std::move(request));
     }
 
@@ -616,9 +630,15 @@ namespace NKikimr::NStorage {
         const auto& record = ev->Get()->Record;
         const ui32 nodeId = RootProbe->NodeId;
         const auto it = AllNodeIds.find(nodeId);
+        const auto& query = record.GetQueryConfig();
+        const auto& other = query.GetConfig();
+        const bool newer = UsesConfigBallot(*StorageConfig) && ConfigRecoveryRequired && query.HasConfig()
+            && other.GetGeneration() > StorageConfig->GetGeneration() && UsesConfigBallot(other)
+            && other.GetClusterUUID() == StorageConfig->GetClusterUUID()
+            && other.GetSelfAssemblyUUID() == StorageConfig->GetSelfAssemblyUUID();
         const bool join = record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK
-                          && record.HasScepter() && record.GetScepter().GetNodeId() == nodeId
-                          && Scepter && !HasStaticGroupConfig() && !Binding
+                          && record.HasScepter() && (newer || (!HasStaticGroupConfig() && record.GetScepter().GetNodeId() == nodeId))
+                          && Scepter && !Binding
                           && it != AllNodeIds.end() && !AllBoundNodes.contains(it->second);
         AbortRootProbe();
         if (join) {
@@ -1229,6 +1249,9 @@ namespace NKikimr::NStorage {
         }
 
         // process updates
+        if (record.HasVotingLayout() && UsesConfigBallot(*StorageConfig)) {
+            ObserveVotingLayout(record.GetVotingLayout());
+        }
         bool fanOutCommittedStorageConfig = false;
         for (const auto& item : record.GetBoundNodes()) {
             const auto& nodeId = item.GetNodeId();

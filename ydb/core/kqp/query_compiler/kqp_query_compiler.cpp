@@ -1279,14 +1279,23 @@ private:
             i.MutableProgram()->MutableSettings()->SetLevelDataPrediction(rPredictor.GetLevelDataVolume(i.GetProgram().GetSettings().GetStageLevel()));
         }
 
-        // A map needs its producer's partitioning. Walk backwards through any stream
-        // lookups so the original scan saves its shard-to-task mapping.
+        // A broadcast join accepts any probe layout. Defer marking its map producer
+        // so only downstream partitioning requirements propagate through lookups.
+        TVector<ui32> deferredBroadcastProbes;
         for (const auto& stage : Reversed(txProto.GetStages())) {
+            const bool broadcastJoin = stage.InputsSize() == 2 &&
+                (stage.GetInputs(0).HasBroadcast() || stage.GetInputs(1).HasBroadcast());
             for (const auto& input : stage.GetInputs()) {
-                if (input.HasMap() || (stage.GetIsShuffleEliminated() && input.HasStreamLookup())) {
+                if (input.HasMap() && broadcastJoin && !stage.GetIsShuffleEliminated()) {
+                    deferredBroadcastProbes.push_back(input.GetStageIndex());
+                } else if (input.HasMap() || (stage.GetIsShuffleEliminated() && input.HasStreamLookup())) {
                     txProto.MutableStages(input.GetStageIndex())->SetIsShuffleEliminated(true);
                 }
             }
+        }
+        // Preserve the existing task placement for every direct map producer.
+        for (ui32 stageIndex : deferredBroadcastProbes) {
+            txProto.MutableStages(stageIndex)->SetIsShuffleEliminated(true);
         }
 
         const bool enableShuffleElimination = Config->OptShuffleElimination.Get().GetOrElse(Config->GetDefaultEnableShuffleElimination());

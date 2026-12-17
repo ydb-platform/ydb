@@ -2721,6 +2721,77 @@ PRAGMA ydb.OptimizerHints = '
         )");
     }
 
+    Y_UNIT_TEST(BroadcastProbePlacementWithAndWithoutLookup) {
+        TKikimrRunner kikimr(MakeHashCompatibilitySettings({"a", "b", "c", "l"}));
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, {"a", "b", "c"});
+        const auto ddl = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (id Int32 NOT NULL, PRIMARY KEY (id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+
+        auto check = [&](const TString& sql, ui32 expectedLookups, ui32 expectedShuffles) {
+            const auto prepared = CompilePreparedQuery(kikimr, R"(
+                PRAGMA ydb.OptShuffleElimination = 'true';
+                PRAGMA ydb.ShuffleEliminationJoinNumCutoff = '0';
+            )" + sql);
+            ui32 lookups = 0;
+            ui32 maps = 0;
+            ui32 broadcasts = 0;
+            ui32 shuffles = 0;
+            for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    for (const auto& input : stage.GetInputs()) {
+                        if (input.HasMap()) {
+                            ++maps;
+                            UNIT_ASSERT_C(tx.GetStages(input.GetStageIndex()).GetIsShuffleEliminated(), sql);
+                        } else if (input.HasStreamLookup()) {
+                            ++lookups;
+                            const auto& scan = tx.GetStages(input.GetStageIndex());
+                            UNIT_ASSERT_VALUES_EQUAL_C(scan.GetIsShuffleEliminated(), expectedShuffles != 0, sql);
+                        } else if (input.HasBroadcast()) {
+                            ++broadcasts;
+                        } else if (input.HasHashShuffle()) {
+                            ++shuffles;
+                            UNIT_ASSERT_C(input.GetHashShuffle().HasColumnShardHashV1(), sql);
+                        }
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(lookups, expectedLookups, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(maps, 1u + expectedShuffles, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(broadcasts, 1u, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(shuffles, expectedShuffles, sql);
+        };
+
+        // A direct scan keeps the placement it had before lookup propagation.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a c Broadcast) JoinOrder(a c)';
+            SELECT a.id, c.payload
+            FROM `/Root/a` AS a
+            JOIN `/Root/c` AS c ON a.k = c.k
+        )", 0, 0);
+
+        // A broadcast alone does not require the scan behind the lookup to be fixed.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l c Broadcast) JoinOrder((a l) c)';
+            SELECT a.id, l.id, c.payload
+            FROM `/Root/a` AS a
+            JOIN `/Root/l` AS l ON a.id = l.id
+            JOIN `/Root/c` AS c ON a.k = c.k
+        )", 1, 0);
+
+        // A later shuffle join needs the original scan layout through both stages.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l c Broadcast) JoinType(a l c b Shuffle) JoinOrder(((a l) c) b)';
+            SELECT a.id, l.id, c.payload, b.k
+            FROM `/Root/a` AS a
+            JOIN `/Root/l` AS l ON a.id = l.id
+            JOIN `/Root/c` AS c ON a.k = c.k
+            JOIN `/Root/b` AS b ON a.id = b.k
+        )", 1, 1);
+    }
+
     Y_UNIT_TEST_TWIN(DistinctShuffleEliminationTPCHQ4, CompositePartitionKey) {
         NKikimrConfig::TAppConfig appConfig;
         auto* config = appConfig.MutableTableServiceConfig();

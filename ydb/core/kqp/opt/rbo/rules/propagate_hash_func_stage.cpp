@@ -17,7 +17,7 @@ void PropagateHashFuncs(TStageGraph& stageGraph, const TKikimrConfiguration::TPt
     THashMap<ui32, NDq::EHashShuffleFuncType> hashTypeByStageId;
     for (const auto* stage : stageGraph.TopologicalOrder()) {
         auto stageHashType = defaultHashType;
-        if (stage->IsSource()) {
+        if (stage->StorageType() == NYql::EStorageType::ColumnStorage) {
             stageHashType = columnShardHashType;
         } else {
             for (auto* edge : stageGraph.IncomingEdges(*stage)) {

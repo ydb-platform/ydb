@@ -1,8 +1,11 @@
 #include <ydb/core/tablet_flat/flat_executor_ut_common.h>
 #include <ydb/core/base/memory_controller_iface.h>
+#include <ydb/core/grpc_services/base/base.h>
+#include <ydb/core/mon/mon.h>
 #include <ydb/core/tablet/tablet_monitoring_proxy.h>
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/testlib/actors/wait_events.h>
+#include <ydb/library/actors/http/http_proxy.h>
 
 #include <library/cpp/monlib/service/mon_service_http_request.h>
 #include <util/string/cast.h>
@@ -500,6 +503,56 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         AssertRenderedWindow(env.Follow(exact, "First"), 0, 1);
         AssertRenderedWindow(env.Follow(env.Request("Key=7000&Lookup=Exact"), "First"), 0, 100);
         UNIT_ASSERT(!exact.Contains("> Next</button>"));
+    }
+
+    Y_UNIT_TEST(CookiePaging)
+    {
+        using THttp = NHttp::TEvHttpProxy;
+        // Capture the tablet HTTP handler registration without opening a listening socket.
+        struct TTestMon : NActors::TMon {
+            TTestMon(TActorSystem* system, TActorId edge)
+                : TMon(TConfig{})
+            {
+                UpdatePathNormalizer(nullptr);
+                ActorSystem = system;
+                HttpProxyActorId = edge;
+            }
+        };
+        TDbMonEnv env;
+        env.SendSync(TDbMonRowsModel::MakeRows(3, 1));
+        TTestMon mon(env.Env.SingleSys(), env.Edge);
+        env.Env.GetAppData().Mon = &mon;
+        env.StartProxy();
+        auto registration = env.GrabEdgeEvent<THttp::TEvRegisterHandler>();
+        UNIT_ASSERT_VALUES_EQUAL(registration->Get()->Path, "/tablets");
+        env.Env.RegisterService(NGRpcService::CreateGRpcRequestProxyId(), env.Edge);
+        auto request = [&](const TString& raw, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
+            NHttp::THttpIncomingRequestPtr req = new NHttp::THttpIncomingRequest(
+                raw, std::make_shared<NHttp::THttpEndpointInfo>(), std::make_shared<TSockAddrInet>("127.0.0.1", 12345));
+            env.Env.Send(registration->Get()->Handler, env.Edge, new THttp::TEvHttpIncomingRequest(req));
+            auto auth = env.GrabEdgeEvent<NGRpcService::TEvHttpRequestAuthAndCheck>();
+            UNIT_ASSERT_VALUES_EQUAL(auth->Get()->GetYdbToken().GetRef(), "Login session");
+            env.Env.Send(auth->Sender, env.Edge, new NGRpcService::TEvRequestAuthAndCheckResult(
+                status, {}, {}, NGRpcService::EHttpDatabaseAccessVerdict::Ok));
+            auto response = env.GrabEdgeEvent<THttp::TEvHttpOutgoingResponse>()->Get()->Response;
+            UNIT_ASSERT_VALUES_EQUAL(response->Status, status == Ydb::StatusIds::SUCCESS ? "200" : "403");
+            return response;
+        };
+        const auto first = request(TStringBuilder() << "GET /tablets/db?TabletID=" << env.Tablet
+            << "&TableID=101&MaxRows=1 HTTP/1.1\r\nHost: localhost\r\nCookie: ydb_session_id=session\r\n\r\n");
+        AssertRenderedWindow(TString(first->Body), 0, 1);
+        const NHttp::THeaders headers(first->Headers);
+        const auto cookie = headers["Set-Cookie"].Before(';');
+        UNIT_ASSERT(cookie.StartsWith("csrf_token=") && !cookie.After('=').empty());
+        const auto body = Attribute(first->Body, "data-query=\"", true);
+        const TString post = TStringBuilder() << "POST /tablets/db HTTP/1.1\r\nHost: localhost\r\n"
+            << "Cookie: ydb_session_id=session; " << cookie << "\r\nX-CSRF-Token: " << cookie.After('=') << "\r\n"
+            << "Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\nContent-Length: " << body.size() << "\r\n\r\n" << body;
+        AssertRenderedWindow(TString(request(post)->Body), 1, 1);
+        request(post, Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_STRING_CONTAINS(first->Body, "document.cookie.match");
+        UNIT_ASSERT_STRING_CONTAINS(first->Body, "'X-CSRF-Token': csrfToken");
+        env.Env.GetAppData().Mon = nullptr;
     }
 
     Y_UNIT_TEST(BrowseThroughProxy)

@@ -163,7 +163,10 @@ constexpr TStringBuf PageScript = R"js(
         let next;
         try {
             // A query-only tablet cannot interpret the POST. Never display its first row as a match.
-            const response = await fetch('db', { method: 'POST', body: params });
+            const csrfToken = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || '';
+            const response = await fetch('db', {
+                method: 'POST', headers: {'X-CSRF-Token': csrfToken}, body: params
+            });
             const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
             next = doc.querySelector('[data-db-page]');
             if (!response.ok || !next) throw new Error();

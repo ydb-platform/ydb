@@ -170,6 +170,8 @@ runs:
         GITHUB_EVENT_NAME: ${{ github.event_name }}
       run: |
         set -ex
+        # Temporary diagnostics for runner shutdowns; exits by itself when this step's shell is gone.
+        bash .github/scripts/mem_monitor.sh $$ 30 &
         echo "Artifacts will be uploaded [here](${PUBLIC_DIR_URL}/index.html)" | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py
 
         ORIGINAL_HEAD=$(git rev-parse HEAD)

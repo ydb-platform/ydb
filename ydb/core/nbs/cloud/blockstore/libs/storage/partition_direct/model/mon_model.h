@@ -60,6 +60,8 @@ struct TChaosConfig
             Disabled,   // Requests to the node are disabled.
             Enabled,    // Requests to the node are enabled.
             Partial,    // Only some requests to the node are disabled.
+            // PBuffer writes reach the node, their replies are lost.
+            WriteRepliesLost,
         };
 
         EChaosMode Mode = EChaosMode::Enabled;

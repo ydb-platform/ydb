@@ -11383,6 +11383,31 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertNoClientReplyBeforeSentinel(ctx, "each sync must reply exactly once");
     }
 
+    Y_UNIT_TEST(SyncReportsMissingPersistentBufferRecordWithoutSourceErrorReason) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(29, 1);
+        const auto creds = Connect(ctx, disk.ServiceId, 209, 1);
+        const auto source = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 90, 1), source);
+        auto sync = std::make_unique<NDDisk::TEvSync>(creds);
+        sync->AddSegmentFromPB(MakeSyncSourceId(90, 1), 42, {7, 0, BlockSize}, 10, 1);
+        SendToDDisk(ctx, disk.ServiceId, sync.release(), 701);
+
+        auto read = ctx.Runtime.WaitForEdgeActorEvent({source});
+        UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(), NDDisk::TEvReadPersistentBuffer::EventType);
+        ctx.Runtime.Send(new IEventHandle(read->Sender, source,
+            new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::MISSING_RECORD), 0, read->Cookie), NodeId);
+
+        auto result = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
+        AssertStatus(result, TReplyStatus::ERROR);
+        const auto& record = result->Get()->Record;
+        UNIT_ASSERT_STRING_CONTAINS(record.GetErrorReason(), "segment 0: MISSING_RECORD");
+        UNIT_ASSERT_VALUES_EQUAL(record.SegmentResultsSize(), 1);
+        const auto& segment = record.GetSegmentResults(0);
+        UNIT_ASSERT(segment.GetStatus() == TReplyStatus::MISSING_RECORD);
+        UNIT_ASSERT_VALUES_EQUAL(segment.GetErrorReason(), "");
+    }
+
     Y_UNIT_TEST(SyncSourceFailureMatrixKeepsLaterSegmentAndMappingCommitGate) {
         enum class EFailure { SourceError, Undelivered, ShortPayload, MissingChecksum, ExcessChecksum, BadChecksum };
         for (bool pb : {false, true}) for (bool waitingForCommit : {false, true})

@@ -355,7 +355,7 @@ const TKikimrTableMetadata& TKqlCompileContext::GetTableMeta(const TKqpTable& ta
 TTableId TKqlCompileContext::GetScanTableId(const TKqpTable& table) const {
     // The scan callable reads its task's input by callable ID. The physical stage
     // routes the scan. Preserve the legacy tuple ABI without baking a bound table into bytecode.
-    return TablesData_->HasFdwSlots() ? TTableId{} : MakeTableId(table);
+    return TablesData_->HasTableSlots() ? TTableId{} : MakeTableId(table);
 }
 
 TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext& ctx, TTypeAnnotationContext& typesCtx) {

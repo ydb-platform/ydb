@@ -9,7 +9,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/common/compilation/events.h>
-#include <ydb/core/kqp/common/simple/fdw_plan.h>
+#include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
@@ -463,25 +463,25 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_VALUES_EQUAL(stats.compilation().from_cache(), true);
     }
 
-    Y_UNIT_TEST(QueryCacheFdwTableSizeTolerance) {
-        const TFdwTableSize reference{100, 200};
+    Y_UNIT_TEST(GenericPlanTableStatsTolerance) {
+        const TGenericPlanTableStats reference{100, 200};
         UNIT_ASSERT(reference.Fits({50, 400}));
         UNIT_ASSERT(reference.Fits({200, 100}));
         UNIT_ASSERT(!reference.Fits({49, 200}));
         UNIT_ASSERT(!reference.Fits({100, 401}));
-        const TFdwTableSize withStatistics{100, 200, 8, {20.0, 60.0}};
+        const TGenericPlanTableStats withStatistics{100, 200, 8, {20.0, 60.0}};
         UNIT_ASSERT(withStatistics.Fits({100, 200, 4, {10.0, 120.0}}));
         UNIT_ASSERT(!withStatistics.Fits({100, 200, 3, {10.0, 120.0}}));
         UNIT_ASSERT(!withStatistics.Fits({100, 200, 8, {9.0, 60.0}}));
-        const TFdwTableSize empty{0, 0};
+        const TGenericPlanTableStats empty{0, 0};
         UNIT_ASSERT(empty.Fits({0, 0}));
         UNIT_ASSERT(!empty.Fits({1, 0}));
-        const TFdwTableSize largest{Max<ui64>(), 0};
+        const TGenericPlanTableStats largest{Max<ui64>(), 0};
         UNIT_ASSERT(largest.Fits({Max<ui64>() / 2 + 1, 0}));
         UNIT_ASSERT(!largest.Fits({Max<ui64>() / 2, 0}));
     }
 
-    Y_UNIT_TEST_TWIN(FdwJoinCacheWithTableStatistics, NewRbo) {
+    Y_UNIT_TEST_TWIN(GenericPlanJoinWithTableStatistics, NewRbo) {
         NStat::TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
             settings.FeatureFlags.SetEnableFdwTempTableCache(true);
             auto& tableService = *settings.AppConfig->MutableTableServiceConfig();
@@ -514,7 +514,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             NStat::WaitForRowCount(runtime, 1, NStat::ResolvePathId(runtime, path), rows, 60);
         }
 
-        std::shared_ptr<const TFdwGenericPlan> captured;
+        std::shared_ptr<const TGenericPlan> captured;
         auto observer = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
             if (const auto& plan = ev->Get()->CapturedGenericPlan) {
                 captured = plan;
@@ -577,7 +577,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_C(closed.IsSuccess(), closed.GetIssues().ToString());
     }
 
-    // Tables named tmp_* play the FDW pool tables; the PRAGMA binds them to `__ydb_bind/<n>` in the order
+    // Tables named tmp_* play the pool tables; the PRAGMA binds them to `__ydb_bind/<n>` in the order
     // of first use. Tables with other names stay fixed. Nothing in KQP depends on the tmp_ spelling.
     Y_UNIT_TEST_TWIN(QueryCacheWithBoundTables, NewRbo) {
         NKikimrConfig::TAppConfig config;
@@ -702,7 +702,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(single(poolD, padding), EHit::Miss, "[[44u]]", {poolD});
         checkQuery(single("tmp_2", padding), EHit::GenericPlan, "[[22u]]", {"tmp_2"});
         checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
-        checkQuery(single(poolC), EHit::Exact, "[[33u]]", {poolC});
+        checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
         // A whole executable can have multiple results reading the same bound table.
         auto twoResults = [&](const char* table, bool hit, const char* expected) {
             TText text;
@@ -732,7 +732,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         };
         checkQuery(qualified("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
         checkQuery(qualified(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
-        // A non-canonical spelling still binds its table, but skips the FDW lookup.
+        // A non-canonical spelling still binds its table, but skips the generic plan lookup.
         auto nonCanonical = single("tmp_2");
         SubstGlobal(nonCanonical, "PRAGMA ydb.TableBindings", "pragma ydb.TableBindings");
         checkQuery(nonCanonical, EHit::Miss, "[[22u]]", {"tmp_2"});
@@ -791,13 +791,13 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]");
         checkJoin(poolC, poolD, EHit::GenericPlan, "[[33u;44u]]");
         checkJoin(poolD, poolC, EHit::GenericPlan, "[[44u;33u]]");
-        // FDW assigns one slot per reference. The same text with two aliases of one table
+        // Use one slot per reference. The same text with two aliases of one table
         // must bypass the cached plan for two distinct physical tables.
         checkJoin("tmp_1", "tmp_1", EHit::Miss, "[[11u;11u]]");
         constexpr TStringBuf filter = " WHERE t1.v = $const_0";
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]", filter, 11);
         checkJoin(poolC, poolD, EHit::GenericPlan, "[[33u;44u]]", filter, 33);
-        checkJoin(poolC, poolD, EHit::Exact, "[]", filter, 11);
+        checkJoin(poolC, poolD, EHit::GenericPlan, "[]", filter, 11);
         constexpr TStringBuf secondKey = " AND t1.v = t2.v";
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[]", secondKey);
         checkJoin(poolC, poolD, EHit::GenericPlan, "[]", secondKey);
@@ -816,29 +816,29 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         };
         checkQuery(optionalParam("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
         checkQuery(optionalParam(poolC), EHit::GenericPlan, "[]");
-        checkQuery(optionalParam(poolC), EHit::Exact, "[]");
+        checkQuery(optionalParam(poolC), EHit::GenericPlan, "[]");
         {
-            // A Full statistics request collects diagnostics and skips the generic plan; served from the
-            // exact cache after a generic plan hit, it still gets the plans of the transactions.
+            // Full diagnostics compile privately, even after a generic hit on the same text.
             checkQuery(optionalParam(poolD), EHit::GenericPlan, "[]");
             const auto full = session.ExecuteQuery(optionalParam(poolD), tx,
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
             UNIT_ASSERT_C(full.IsSuccess(), full.GetIssues().ToString());
             const auto& fullStats = TProtoAccessor::GetProto(*full.GetStats());
-            UNIT_ASSERT(fullStats.compilation().from_cache());
+            UNIT_ASSERT(!fullStats.compilation().from_cache());
+            checkQuery(optionalParam(poolD), EHit::GenericPlan, "[]");
             // The JSON escapes slashes: look for the table name and for the execution statistics.
             UNIT_ASSERT_C(TString(fullStats.query_plan()).Contains(poolD), fullStats.query_plan());
             UNIT_ASSERT_C(TString(fullStats.query_plan()).Contains("\"Stats\""), fullStats.query_plan());
         }
         {
-            // A binding to a table the text also names directly is an ordinary query: no generic plan.
+            // An unsupported binding has no reusable plan and cannot populate the exact cache.
             TText text;
             const TString ref = text.Ref("tmp_1");
             TString query = TStringBuilder() << text.Header() << prelude << " SELECT a.v FROM " << ref
                 << " AS a JOIN `_temp/other_b` AS b ON a.id = b.id";
             SubstGlobal(query, "/Root/_temp/tmp_1", "/Root/_temp/other_b");
             checkQuery(query, EHit::Miss, "[[99u]]", {"other_b"});
-            checkQuery(query, EHit::Exact, "[[99u]]", {"other_b"});
+            checkQuery(query, EHit::Miss, "[[99u]]", {"other_b"});
         }
 
         ddl(R"(CREATE TABLE `/Root/_temp/register` (
@@ -883,8 +883,8 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         const auto conflict = session.ExecuteQuery(insertUnique("tmp_102"), tx).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(conflict.GetStatus(), EStatus::PRECONDITION_FAILED, conflict.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeConflict, 1);
-        checkQuery(readIndex("tmp_101"), EHit::Exact, "[[1u;30u];[3u;40u]]", {"tmp_101/by_v/indexImplTable"});
-        checkQuery(readIndex("tmp_102"), EHit::Exact, "[[2u;40u]]", {"tmp_102/by_v/indexImplTable"});
+        checkQuery(readIndex("tmp_101"), EHit::GenericPlan, "[[1u;30u];[3u;40u]]", {"tmp_101/by_v/indexImplTable"});
+        checkQuery(readIndex("tmp_102"), EHit::GenericPlan, "[[2u;40u]]", {"tmp_102/by_v/indexImplTable"});
 
         // Dropping an intermediate column changes the column ID without changing the visible schema.
         ddl("CREATE TABLE `/Root/_temp/tmp_8` (id Uint64 NOT NULL, spare Uint64, v Uint64 NOT NULL, PRIMARY KEY (id))");
@@ -917,7 +917,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         ddl("CREATE TABLE `/Root/_temp/tmp_5` (id Uint64 NOT NULL, v Uint64 NOT NULL, extra Bool, PRIMARY KEY (id))");
         write("UPSERT INTO `/Root/_temp/tmp_5` (id, v) VALUES (1ul, 77ul)");
         checkJoin("tmp_1", "tmp_5", EHit::Miss, "[[11u;77u]]");
-        checkJoin(poolC, poolD, EHit::Exact, "[[33u;44u]]");
+        checkJoin(poolC, poolD, EHit::GenericPlan, "[[33u;44u]]");
 
         auto checkWrite = [&](TStringBuf sql, const char* table, bool hit) {
             TText text;
@@ -978,7 +978,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UPSERT INTO `/Root/_temp/tmp_1` (id, v) VALUES (1ul, 55ul);
             UPSERT INTO `/Root/_temp/tmp_2` (id, v) VALUES (1ul, 66ul);
         )");
-        checkJoin("tmp_1", "tmp_2", EHit::Exact, "[[55u;66u]]");
+        checkJoin("tmp_1", "tmp_2", EHit::GenericPlan, "[[55u;66u]]");
 
         // The bindings pragma must come first; elsewhere the pragma still binds the names but no plan is shared.
         {
@@ -1002,7 +1002,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT(!kikimr.GetSchemeClient().DescribePath("/Root/__ydb_bind/0").GetValueSync().IsSuccess());
     }
 
-    Y_UNIT_TEST_TWIN(QueryCacheGenericPlanOutlivesFirstQuery, NewRbo) {
+    Y_UNIT_TEST_QUAD(GenericPlanUsesOneCacheEntry, NewRbo, CompileCacheV2) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetCompileQueryCacheSize(2);
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
@@ -1010,6 +1010,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         TKikimrSettings settings(config);
         settings.SetWithSampleTables(false);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
         TKikimrRunner kikimr(settings);
         auto scheme = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -1033,18 +1034,27 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT_VALUES_EQUAL(TProtoAccessor::GetProto(*result.GetStats()).compilation().from_cache(), expectedHits > 0);
             UNIT_ASSERT_VALUES_EQUAL(hits->Val() - before, expectedHits);
         };
+        auto plain = [&](bool hit) {
+            const auto result = session.ExecuteQuery("SELECT id FROM `/Root/_temp/tmp_2`", tx,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStats()->GetCompilation()->IsFromCache(), hit);
+        };
+        // One exact query and one generic plan fit in two slots, regardless of binding count.
+        plain(false);
         select("tmp_1", 0);
+        select("tmp_1", 1);
+        select("tmp_2", 1);
         select("tmp_2", 1);
         select("tmp_3", 1);
-        // Each generic hit promotes the plan in the shared two-entry LRU. Publishing the next
-        // exact result evicts the previous exact result, so tmp_1 must use the generic plan again.
-        select("tmp_1", 1);
+        plain(true);
 
-        // A physical path in the text is an ordinary query, whatever the table is used for elsewhere.
-        const auto before = hits->Val();
-        const auto plain = session.ExecuteQuery("SELECT id FROM `/Root/_temp/tmp_2`", tx).GetValueSync();
-        UNIT_ASSERT_C(plain.IsSuccess(), plain.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(hits->Val(), before);
+        // A prepared handle still owns an executable plan addressed by UID.
+        auto prepared = scheme.PrepareDataQuery(BindTables({"/Root/_temp/tmp_1"}) + "SELECT id FROM " + BoundTable(0)).GetValueSync();
+        UNIT_ASSERT_C(prepared.IsSuccess(), prepared.GetIssues().ToString());
+        auto handle = prepared.GetQuery();
+        const auto executed = handle.Execute(TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(executed.IsSuccess(), executed.GetIssues().ToString());
         // A logical name outside the bindings never resolves to a table.
         const auto invalid = session.ExecuteQuery(BindTables({"/Root/_temp/tmp_1"}) + "SELECT " + BoundTable(1) + ".id FROM " + BoundTable(0), tx).GetValueSync();
         UNIT_ASSERT(!invalid.IsSuccess());
@@ -1128,8 +1138,13 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         write(text({"tmp_1"}, "UPSERT INTO " + b0 + " (id, v) VALUES (1ul, 12ul)"));
         check(text({"tmp_1"}, "SELECT t.v FROM " + b0 + " AS t"), "[[12u]]", {"tmp_1"});
         check(text({"tmp_101"}, "SELECT id FROM " + b0), "[[1u]]", {"tmp_101"});
-        // A logical name inside a literal is data, not a table.
-        check(text({"tmp_2"}, "SELECT '__ydb_bind/0' AS s FROM " + b0 + " AS t"), R"([["__ydb_bind/0"]])", {"tmp_2"});
+        // Both the literal and the explicit output alias belong to the user.
+        const auto literal = session.ExecuteQuery(text({"tmp_2"},
+            "SELECT '__ydb_bind/0' AS `tag=__ydb_bind/0` FROM " + b0 + " AS t"), tx).GetValueSync();
+        UNIT_ASSERT_C(literal.IsSuccess(), literal.GetIssues().ToString());
+        const auto result = literal.GetResultSet(0);
+        CompareYsonUnordered(R"([["__ydb_bind/0"]])", FormatResultSetYson(result));
+        UNIT_ASSERT_VALUES_EQUAL(result.GetColumnsMeta().at(0).Name, "tag=__ydb_bind/0");
         // Columns qualified by implicit aliases are named after the physical tables.
         const auto counters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
         const auto hits = counters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");

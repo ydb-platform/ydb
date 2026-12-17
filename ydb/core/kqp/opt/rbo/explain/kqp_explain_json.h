@@ -4,6 +4,10 @@
 
 namespace NKikimr::NKqp {
 
+class TTableBindings;
+
+void BindRboPlanTables(NJson::TJsonValue& plan, const TTableBindings& bindings);
+
 template <typename TRange>
 NJson::TJsonValue MakeColumnsJson(const TRange& columns, const TInfoUnitRegistry& registry) {
     NJson::TJsonValue result(NJson::EJsonValueType::JSON_ARRAY);

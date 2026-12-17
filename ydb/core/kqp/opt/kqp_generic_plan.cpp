@@ -1,4 +1,4 @@
-#include "kqp_fdw_plan.h"
+#include "kqp_generic_plan.h"
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
@@ -50,7 +50,7 @@ struct TSlotTables {
 };
 
 bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable, bool compareStatistics,
-        TStringOutput& out, TVector<TFdwTableSize>& sizes, const TTypeAnnotationContext* types) {
+        TStringOutput& out, TVector<TGenericPlanTableStats>& sizes, const TTypeAnnotationContext* types) {
     if (!meta.DoesExist || meta.Kind != EKikimrTableKind::Datashard || meta.TableType != ETableType::Table
         || meta.StoreType != EStoreType::Row || meta.Temporary || !meta.SysView.empty()
         || !meta.Attributes.empty() || meta.WritesToTableAreDisabled) {
@@ -106,7 +106,7 @@ bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable,
 
 // Describes a bound table with its indexes: the schema part of the generic plan key for its slot.
 bool DescribeBoundTable(const TKikimrTableMetadata& root, bool compareStatistics, const TTypeAnnotationContext* types,
-        TStringOutput& out, TVector<TFdwTableSize>& sizes, const std::function<bool(const TKikimrTableMetadata&, const TString&)>& onTable) {
+        TStringOutput& out, TVector<TGenericPlanTableStats>& sizes, const std::function<bool(const TKikimrTableMetadata&, const TString&)>& onTable) {
     if (root.IsIndexImplTable || root.ImplTables.size() != root.Indexes.size()) {
         return false;
     }
@@ -137,16 +137,16 @@ bool DescribeBoundTable(const TKikimrTableMetadata& root, bool compareStatistics
 
 
 // Bound tables first, in the order of their logical names, then the fixed ones by path.
-bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& session, const TString& cluster,
+bool DescribeSlots(const TGenericPlanRequest& request, TKikimrSessionContext& session, const TString& cluster,
         TSlotTables& tables, TString& boundSignature, TString& fixedSignature,
-        TVector<TFdwTableSize>& sizes, TTypeAnnotationContext& types) {
+        TVector<TGenericPlanTableStats>& sizes, TTypeAnnotationContext& types) {
     const auto& loaded = session.Tables().GetTables();
     // At level 3 and above large changes in estimates can change the best join strategy.
     const bool compareStatistics = session.Config().CostBasedOptimizationLevel.Get()
         .GetOrElse(session.Config().GetDefaultCostBasedOptimizationLevel()) >= 3;
     TVector<TString> bound, fixed;
     for (const auto& path : request.Paths) {
-        (session.Tables().ResolveFdwSlotPath(path) == path ? fixed : bound).push_back(path);
+        (session.Tables().ResolveTableSlotPath(path) == path ? fixed : bound).push_back(path);
     }
     // Logical names sort the same way as the slot paths, which share one prefix.
     std::sort(bound.begin(), bound.end());
@@ -175,7 +175,7 @@ bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& sessio
         ::Save(&boundOut, *logical);
         const auto record = [&](const TKikimrTableMetadata& meta, const TString& indexName) {
             // A self-join with distinct slots for the same table must skip generic reuse.
-            const auto real = session.Tables().ResolveFdwSlotPath(meta.Name);
+            const auto real = session.Tables().ResolveTableSlotPath(meta.Name);
             tables.SlotByRealPath.emplace(real, meta.Name);
             return physicalIds.insert(meta.PathId.ToString()).second
                 && tables.ByPath.emplace(meta.Name, TSlotTables::TPhysicalTable{&meta, slot, indexName, real, false, meta.Name}).second;
@@ -240,7 +240,7 @@ TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TSlotTables& tables
                 && table.PathId().Value() == binding->Metadata->PathId.ToString()
                 && table.Version().Value() == ToString(binding->Metadata->SchemaVersion)) {
                 if (!binding->Fixed) {
-                    replace[node.Get()] = ctx.NewCallable(node->Pos(), "FdwTableSlot", {
+                    replace[node.Get()] = ctx.NewCallable(node->Pos(), "TableSlot", {
                         ctx.NewAtom(node->Pos(), ToString(binding->Owner)), ctx.NewAtom(node->Pos(), binding->IndexName)});
                 }
                 return false;
@@ -264,14 +264,14 @@ TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TSlotTables& tables
     return ctx.ReplaceNodes(std::move(graph), replace);
 }
 
-TExprNode::TPtr BindFdwGenericPlan(const TFdwGenericPlan& plan, const TSlotTables& tables, TPositionHandle pos, TExprContext& ctx) {
+TExprNode::TPtr BindGenericPlan(const TGenericPlan& plan, const TSlotTables& tables, TPositionHandle pos, TExprContext& ctx) {
     auto graph = DeserializeGraph(pos, plan.Graph, ctx);
     if (!graph) {
         return {};
     }
     TNodeOnNodeOwnedMap replace;
     VisitExpr(graph, [&](const TExprNode::TPtr& node) {
-        if (node->IsCallable("FdwTableSlot")) {
+        if (node->IsCallable("TableSlot")) {
             const size_t slot = FromString<size_t>(node->Head().Content());
             const auto& root = tables.Roots.at(slot);
             const auto indexName = node->Tail().Content();
@@ -342,11 +342,11 @@ bool BindPhysicalTables(google::protobuf::Message& message, const TPhysicalTable
     return true;
 }
 
-class TFdwPlanLookupTransformer final : public TGraphTransformerBase {
+class TGenericPlanLookupTransformer final : public TGraphTransformerBase {
 public:
-    using TLookup = std::function<TFdwPlanFuture(const TExprNode::TPtr&, TExprContext&)>;
+    using TLookup = std::function<TGenericPlanFuture(const TExprNode::TPtr&, TExprContext&)>;
 
-    TFdwPlanLookupTransformer(std::shared_ptr<TFdwPlanRequest> request, TLookup lookup)
+    TGenericPlanLookupTransformer(std::shared_ptr<TGenericPlanRequest> request, TLookup lookup)
         : Request(std::move(request))
         , Lookup(std::move(lookup))
     {}
@@ -384,17 +384,17 @@ public:
     }
 
 private:
-    std::shared_ptr<TFdwPlanRequest> Request;
+    std::shared_ptr<TGenericPlanRequest> Request;
     TLookup Lookup;
-    TFdwPlanFuture Pending;
+    TGenericPlanFuture Pending;
     bool LookedUp = false;
 };
 
 } // namespace
 
-bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& blocks, TExprContext& ctx) {
+bool CollectGenericPlanInputs(TKikimrQueryContext& query, const TKiDataQueryBlocks& blocks, TExprContext& ctx) {
     // The translator already saw slot names, including in implicit aliases.
-    auto program = std::move(query.FdwPlanProgram);
+    auto program = std::move(query.GenericPlanProgram);
     if (!program) {
         return false;
     }
@@ -420,23 +420,23 @@ bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& block
         return false;
     }
     Y_UNUSED(ctx);
-    query.FdwPlan->Paths = std::move(paths);
+    query.GenericPlan->Paths = std::move(paths);
     return true;
 }
 
-TAutoPtr<NYql::IGraphTransformer> CreateKqpBindFdwSlotsTransformer(TIntrusivePtr<TKikimrSessionContext> session) {
+TAutoPtr<NYql::IGraphTransformer> CreateKqpBindTableSlotsTransformer(TIntrusivePtr<TKikimrSessionContext> session) {
     return CreateSinglePassFunctorTransformer([session](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         output = input;
         auto& tables = session->Tables();
-        if (!tables.HasFdwSlots()) {
+        if (!tables.HasTableSlots()) {
             return IGraphTransformer::TStatus::Ok;
         }
-        tables.BindFdwSlots();
+        tables.BindTableSlots();
         TNodeOnNodeOwnedMap replace;
         VisitExpr(input, [&](const TExprNode::TPtr& node) {
             if (const auto table = TMaybeNode<TKqpTable>(node)) {
                 const auto path = table.Cast().Path();
-                const auto real = tables.ResolveFdwSlotPath(path.Value());
+                const auto real = tables.ResolveTableSlotPath(path.Value());
                 if (real != path.Value()) {
                     replace[node.Get()] = ctx.ChangeChild(*node, TKqpTable::idx_Path, ctx.NewAtom(path.Pos(), real, path.Ref().Flags()));
                 }
@@ -451,17 +451,17 @@ TAutoPtr<NYql::IGraphTransformer> CreateKqpBindFdwSlotsTransformer(TIntrusivePtr
     }).Release();
 }
 
-TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTransformer> prepare, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,
+TAutoPtr<NYql::IGraphTransformer> WrapGenericPlan(TAutoPtr<NYql::IGraphTransformer> prepare, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,
         TIntrusivePtr<TKikimrSessionContext> session, const TString& cluster, TTypeAnnotationContext& types,
         TKqlTransformContext& transform, bool newRbo) {
-    auto request = session->Query().FdwPlan;
+    auto request = session->Query().GenericPlan;
     struct TSlotState {
         TSlotTables Tables;
-        TVector<TFdwTableSize> Sizes;
-        std::optional<TFdwGenericPlanKey> Key;
+        TVector<TGenericPlanTableStats> Sizes;
+        std::optional<TGenericPlanKey> Key;
     };
     auto state = std::make_shared<TSlotState>();
-    auto lookup = [request, state, session, cluster, &types, newRbo](const TExprNode::TPtr& input, TExprContext& ctx) -> TFdwPlanFuture {
+    auto lookup = [request, state, session, cluster, &types, newRbo](const TExprNode::TPtr& input, TExprContext& ctx) -> TGenericPlanFuture {
         request->Candidate.reset();
         request->Captured.reset();
         request->Reused = false;
@@ -470,12 +470,12 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         TString boundSignature, fixedSignature;
         state->Key.reset();
         if (!DescribeSlots(*request, *session, cluster, state->Tables, boundSignature, fixedSignature, state->Sizes, types)) {
-            YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: unsupported table metadata";
+            YQL_CLOG(DEBUG, ProviderKqp) << "Generic plan skipped: unsupported table metadata";
             return {};
         }
         // Earlier passes may have folded input expressions. Reuse only the same optimizer input.
         if (!NormalizeTables(input, state->Tables, ctx)) {
-            YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: optimizer input has an unrecognized table reference";
+            YQL_CLOG(DEBUG, ProviderKqp) << "Generic plan skipped: optimizer input has an unrecognized table reference";
             return {};
         }
         TString key;
@@ -485,14 +485,14 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         if (!request->Lookup) {
             return {};
         }
-        TCompileTraceScope trace(session->Query().CompileTrace.Get(), TCompileTraceLevels::Step, "Lookup FDW plan");
+        TCompileTraceScope trace(session->Query().CompileTrace.Get(), TCompileTraceLevels::Step, "Lookup generic plan");
         auto result = request->Lookup(*state->Key, state->Sizes);
         trace.SetSuccess(true);
         return result;
     };
     auto bind = CreateSinglePassFunctorTransformer([request, state, session, cluster, &transform, newRbo](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         request->Reused = true;
-        session->Tables().BindFdwSlots();
+        session->Tables().BindTableSlots();
         auto& prepared = *transform.QueryCtx->PreparingQuery;
         auto& physical = *prepared.MutablePhysicalQuery();
         if (!physical.ParseFromString(request->Candidate->PhysicalQuery) || !BindPhysicalTables(physical, state->Tables, true)) {
@@ -505,7 +505,7 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
             }
         }
         prepared.SetVersion(NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
-        output = BindFdwGenericPlan(*request->Candidate, state->Tables, input->Pos(), ctx);
+        output = BindGenericPlan(*request->Candidate, state->Tables, input->Pos(), ctx);
         if (output && newRbo) {
             NJson::TJsonValue plan;
             if (!NJson::ReadJsonTree(request->Candidate->ExplainJson, &plan)) {
@@ -535,7 +535,7 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
             return IGraphTransformer::TStatus::Ok;
         }
         const auto& compiled = transform.QueryCtx->PreparingQuery->GetPhysicalQuery();
-        if (compiled.ByteSizeLong() > TFdwGenericPlan::MaxBytes) {
+        if (compiled.ByteSizeLong() > TGenericPlan::MaxBytes) {
             return IGraphTransformer::TStatus::Ok;
         }
         auto graphs = ctx.NewList(input->Pos(), {input, transform.ExplainTransformerInput});
@@ -543,7 +543,7 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         if (!normalized) {
             return IGraphTransformer::TStatus::Ok;
         }
-        auto plan = std::make_shared<TFdwGenericPlan>(TFdwGenericPlan{*state->Key,
+        auto plan = std::make_shared<TGenericPlan>(TGenericPlan{*state->Key,
             SerializeGraph(*normalized, ctx, TSerializedExprGraphComponents::Positions), state->Sizes, {}, {}});
         NKqpProto::TKqpPhyQuery physical(compiled);
         // The table operations and infos describe the tables of the request that reuses the plan.
@@ -566,7 +566,7 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
             writer.WriteJsonValue(&*transform.PlanJson, false, PREC_NDIGITS, 17);
             plan->ExplainJson = writer.Str();
         }
-        if (plan->ByteSize() <= TFdwGenericPlan::MaxBytes) {
+        if (plan->ByteSize() <= TGenericPlan::MaxBytes) {
             request->Captured = std::move(plan);
         }
         return IGraphTransformer::TStatus::Ok;
@@ -575,17 +575,17 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         return request->Candidate != nullptr;
     },
         TTransformStage(CreateCompositeGraphTransformer({
-            TTransformStage(bind.Release(), "BindFdwPhysicalPlan", TIssuesIds::DEFAULT_ERROR),
-            TTransformStage(annotateBoundPlan, "AnnotateFdwExplainGraphs", TIssuesIds::DEFAULT_ERROR),
-            TTransformStage(finish.Release(), "RestoreFdwExplainGraphs", TIssuesIds::DEFAULT_ERROR)
-        }, false), "ReuseFdwPhysicalPlan", TIssuesIds::DEFAULT_ERROR),
+            TTransformStage(bind.Release(), "BindGenericPlan", TIssuesIds::DEFAULT_ERROR),
+            TTransformStage(annotateBoundPlan, "AnnotateGenericExplainGraphs", TIssuesIds::DEFAULT_ERROR),
+            TTransformStage(finish.Release(), "RestoreGenericExplainGraphs", TIssuesIds::DEFAULT_ERROR)
+        }, false), "ReuseGenericPlan", TIssuesIds::DEFAULT_ERROR),
         TTransformStage(CreateCompositeGraphTransformer({
             TTransformStage(prepare, "PreparePhysicalQuery", TIssuesIds::DEFAULT_ERROR),
-            TTransformStage(capture.Release(), "CaptureFdwPhysicalPlan", TIssuesIds::DEFAULT_ERROR)
+            TTransformStage(capture.Release(), "CaptureGenericPlan", TIssuesIds::DEFAULT_ERROR)
         }, false), "PrepareAndCapture", TIssuesIds::DEFAULT_ERROR));
     return CreateCompositeGraphTransformer({
-        TTransformStage(new TFdwPlanLookupTransformer(request, std::move(lookup)), "LookupFdwPhysicalPlan", TIssuesIds::DEFAULT_ERROR),
-        TTransformStage(reuseOrPrepare, "ReuseOrPrepareFdwPlan", TIssuesIds::DEFAULT_ERROR)
+        TTransformStage(new TGenericPlanLookupTransformer(request, std::move(lookup)), "LookupGenericPlan", TIssuesIds::DEFAULT_ERROR),
+        TTransformStage(reuseOrPrepare, "ReuseOrPrepareGenericPlan", TIssuesIds::DEFAULT_ERROR)
     }, false);
 }
 

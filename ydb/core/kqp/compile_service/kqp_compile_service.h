@@ -2,7 +2,7 @@
 
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
-#include <ydb/core/kqp/common/simple/fdw_plan.h>
+#include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
@@ -197,17 +197,17 @@ private:
 };
 
 // A compilation owns its reservation until it publishes a plan or leaves without one.
-class TFdwPlanBuild {
+class TGenericPlanBuild {
 public:
-    TFdwPlanBuild() = default;
-    TFdwPlanBuild(const TFdwPlanBuild&) = delete;
-    TFdwPlanBuild& operator=(const TFdwPlanBuild&) = delete;
+    TGenericPlanBuild() = default;
+    TGenericPlanBuild(const TGenericPlanBuild&) = delete;
+    TGenericPlanBuild& operator=(const TGenericPlanBuild&) = delete;
 
-    ~TFdwPlanBuild() {
+    ~TGenericPlanBuild() {
         Finish({});
     }
 
-    void Finish(TFdwPlanPtr plan) {
+    void Finish(TGenericPlanPtr plan) {
         if (auto notify = std::exchange(OnFinish, {})) {
             notify(std::move(plan));
         }
@@ -215,11 +215,11 @@ public:
 
 private:
     friend class TKqpQueryCache;
-    std::function<void(TFdwPlanPtr)> OnFinish;
+    std::function<void(TGenericPlanPtr)> OnFinish;
 };
 
 // Only UID entries participate in text lookup, replay and the compile cache view.
-using TQueryCacheKey = std::variant<TString, TFdwGenericPlanKey>;
+using TQueryCacheKey = std::variant<TString, TGenericPlanKey>;
 
 // Node-wide cache of compiled queries, shared by the session actors, the compile service and the
 // KQP proxy. Thread-safe. Two implementations live behind this interface, selected once at node
@@ -240,9 +240,9 @@ public:
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
 
     // A compatible plan or a future of the current build. An empty future elects the caller to build.
-    virtual TFdwPlanFuture FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build) = 0;
-    virtual bool PublishFdwPlan(const TFdwPlanPtr& plan) = 0; // true on capacity eviction
-    virtual void EraseIfCurrent(const TFdwGenericPlan& candidate) = 0;
+    virtual TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) = 0;
+    virtual bool PublishGenericPlan(const TGenericPlanPtr& plan) = 0; // true on capacity eviction
+    virtual void EraseIfCurrent(const TGenericPlan& candidate) = 0;
 
     virtual void CountSourceAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
 
@@ -277,16 +277,16 @@ public:
 
 protected:
     // Called on a miss under the same lock as the lookup, so publication cannot pass a new waiter.
-    TFdwPlanFuture JoinOrStartFdwBuildLocked(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes,
-        TFdwPlanBuild& build, TAdaptiveLock& lock);
+    TGenericPlanFuture JoinOrStartGenericPlanBuildLocked(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes,
+        TGenericPlanBuild& build, TAdaptiveLock& lock);
 
 private:
-    struct TPendingFdwBuild {
-        TVector<TFdwTableSize> Sizes;
-        NThreading::TPromise<TFdwPlanPtr> Result;
+    struct TPendingGenericPlanBuild {
+        TVector<TGenericPlanTableStats> Sizes;
+        NThreading::TPromise<TGenericPlanPtr> Result;
     };
     // Config generation belongs to the key. Clear retires resident plans, owners finish their own waiters.
-    THashMap<TFdwGenericPlanKey, TVector<std::shared_ptr<TPendingFdwBuild>>> PendingFdwBuilds;
+    THashMap<TGenericPlanKey, TVector<std::shared_ptr<TPendingGenericPlanBuild>>> PendingGenericPlanBuilds;
 };
 
 // Cache is shared between query sessions, compile service and kqp proxy.
@@ -301,9 +301,9 @@ public:
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override;
 
-    TFdwPlanFuture FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build) override;
-    bool PublishFdwPlan(const TFdwPlanPtr& plan) override;
-    void EraseIfCurrent(const TFdwGenericPlan& candidate) override;
+    TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) override;
+    bool PublishGenericPlan(const TGenericPlanPtr& plan) override;
+    void EraseIfCurrent(const TGenericPlan& candidate) override;
 
     // Idempotent; no-op once the window is closed.
     void MarkWarmupInsert(const TString& uid) override;
@@ -380,7 +380,7 @@ private:
 
 private:
     struct TCacheEntry {
-        std::variant<TKqpCompileResult::TConstPtr, TFdwPlanPtr> Body;
+        std::variant<TKqpCompileResult::TConstPtr, TGenericPlanPtr> Body;
         TInstant ExpiredAt;
         TString ReplayMessage = "";
         TInstant LastReplayTime = TInstant::Zero();
@@ -475,7 +475,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
     bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {},
-    std::shared_ptr<TFdwPlanRequest> fdwPlan = {});
+    std::shared_ptr<TGenericPlanRequest> genericPlan = {});
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

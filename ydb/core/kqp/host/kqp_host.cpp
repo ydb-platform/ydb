@@ -484,6 +484,21 @@ public:
         YQL_ENSURE(QueryCtx->PrepareOnly);
         YQL_ENSURE(QueryCtx->PreparingQuery);
 
+        // The shared physical plan keeps its original member names and column order.
+        // Qualify public result columns only after the plan has been captured or restored.
+        if (const auto* bindings = TransformCtx->Tables->GetBindings()) {
+            auto& query = *QueryCtx->PreparingQuery->MutablePhysicalQuery();
+            for (auto& result : *query.MutableResultBindings()) {
+                for (auto& column : *result.MutableResultSetMeta()->Mutablecolumns()) {
+                    TStringBuf qualifier, field;
+                    if (TStringBuf(column.name()).TrySplit('.', qualifier, field)) {
+                        if (const auto* path = bindings->FindPhysical(qualifier)) {
+                            column.Setname(TString::Join(*path, ".", field));
+                        }
+                    }
+                }
+            }
+        }
         FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
 
         // TODO: it's a const function, why do we move from class members?
@@ -1627,7 +1642,7 @@ private:
                 if (SessionCtx->Config().GetEnableNewRBO() && SessionCtx->Query().PrepareOnly
                     && IsIn({EKikimrQueryType::Dml, EKikimrQueryType::Query, EKikimrQueryType::Scan}, SessionCtx->Query().Type)) {
                     NativeFrontendActive = true;
-                    if (SessionCtx->Query().FdwPlan && !NewParserAst->Statements.empty()) {
+                    if (SessionCtx->Query().GenericPlan && !NewParserAst->Statements.empty()) {
                         const auto* pragma = std::get_if<NNewYql::TPragmaStatement>(&NewParserAst->Statements.front().Value);
                         if (pragma && pragma->ValueForm == NNewYql::EPragmaValueForm::Assignment && pragma->Values.size() == 1) {
                             if (const auto* literal = std::get_if<NNewYql::TLiteral>(&pragma->Values.front().Value);
@@ -1642,8 +1657,8 @@ private:
                         LegacyFrontendRequested = true;
                         NativeFrontendActive = false;
                         auto result = CompileYqlQuery(TKqpQueryRef(text, parameters), true, context, version, builder);
-                        if (SessionCtx->Query().FdwPlan) {
-                            SessionCtx->Query().FdwPlanProgram = result.QueryExpr;
+                        if (SessionCtx->Query().GenericPlan) {
+                            SessionCtx->Query().GenericPlanProgram = result.QueryExpr;
                         }
                         TransformCtx->FrontendKeepInCache = result.KeepInCache;
                         TransformCtx->FrontendCommandTag = result.CommandTagName;
@@ -1683,7 +1698,7 @@ private:
             TCompileTraceScope traceScope(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Phase,
                 "Parse query");
             NSQLTranslation::TTranslationSettings effectiveSettings;
-            auto* literalBytes = SessionCtx->Query().FdwPlan ? &result.FirstPragmaLiteralBytes : nullptr;
+            auto* literalBytes = SessionCtx->Query().GenericPlan ? &result.FirstPragmaLiteralBytes : nullptr;
             auto astRes = ParseQuery(
                 query.Text,
                 isSql,
@@ -1992,8 +2007,8 @@ private:
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
                 .SetYqlSelect(GetYqlSelect(settings));
-            if (queryType == EKikimrQueryType::Query && settings.FdwPlan) {
-                SessionCtx->Query().FdwPlan = settings.FdwPlan;
+            if (queryType == EKikimrQueryType::Query && settings.GenericPlan) {
+                SessionCtx->Query().GenericPlan = settings.GenericPlan;
             }
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
@@ -2003,16 +2018,16 @@ private:
                 if (!compileResult.QueryExpr) {
                     return nullptr;
                 }
-                if (auto& fdwPlan = SessionCtx->Query().FdwPlan) {
+                if (auto& genericPlan = SessionCtx->Query().GenericPlan) {
                     // The prefix includes the opening quote. Both parsers preserve the literal's
                     // original byte spelling, including escapes and UTF-8 characters.
                     constexpr size_t offset = TTableBindings::PragmaPrefix.size() - 1;
                     const size_t bytes = compileResult.FirstPragmaLiteralBytes;
                     if (bytes && offset + bytes < query.Text.size()) {
-                        fdwPlan->LogicalText = query.Text.substr(offset + bytes);
-                        SessionCtx->Query().FdwPlanProgram = compileResult.QueryExpr;
+                        genericPlan->LogicalText = query.Text.substr(offset + bytes);
+                        SessionCtx->Query().GenericPlanProgram = compileResult.QueryExpr;
                     } else {
-                        fdwPlan.reset();
+                        genericPlan.reset();
                     }
                 }
                 auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()

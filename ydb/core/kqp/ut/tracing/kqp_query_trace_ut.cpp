@@ -925,7 +925,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         }
     }
 
-    Y_UNIT_TEST_QUAD(FdwHitSkipsStageProgramBuild, NewRbo, CompileCacheV2) {
+    Y_UNIT_TEST_QUAD(GenericPlanHitSkipsStageProgramBuild, NewRbo, CompileCacheV2) {
         auto settings = ExternalTracingSettings();
         settings.SetUseRealThreads(false);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
@@ -964,16 +964,25 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             return bool(ev->Get()->CapturedGenericPlan);
         });
         auto first = read(17, firstTrace);
-        runtime.WaitFor("captured FDW plan", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
+        runtime.WaitFor("captured generic plan", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
         const auto secondParent = NWilson::TTraceId::FromTraceparentHeader(secondTrace);
         const TString secondId(static_cast<const char*>(secondParent.GetTraceIdPtr()), secondParent.GetTraceIdSize());
         bool lookedUp = false;
         const auto observer = runtime.AddObserver<NWilson::TEvWilson>([&](auto& ev) {
             const auto& span = ev->Get()->Span;
-            lookedUp |= span.trace_id() == secondId && span.name() == "Lookup FDW plan";
+            lookedUp |= span.trace_id() == secondId && span.name() == "Lookup generic plan";
+        });
+        THashSet<TActorId> cacheRecipients;
+        const auto responses = runtime.AddObserver<NKqp::TEvKqp::TEvCompileResponse>([&](auto& ev) {
+            if (ev->Get()->Stats.FromCache) {
+                cacheRecipients.insert(ev->Recipient);
+            }
+        });
+        const auto navigates = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+            UNIT_ASSERT_C(!cacheRecipients.contains(ev->Sender), "Generic plan hit rechecked freshly loaded metadata");
         });
         auto second = read(93, secondTrace);
-        runtime.WaitFor("concurrent FDW lookup", [&] { return lookedUp; }, TDuration::Seconds(30));
+        runtime.WaitFor("concurrent generic plan lookup", [&] { return lookedUp; }, TDuration::Seconds(30));
         blocked.Stop().Unblock();
 
         auto check = [&](auto future, ui32 table, const TString& traceparent, bool reuse) {
@@ -996,6 +1005,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         // The second request found the plan under construction and waited for it inside the compiler.
         check(first, 17, firstTrace, false);
         check(second, 93, secondTrace, true);
+        UNIT_ASSERT(!cacheRecipients.empty());
 
         // A published plan is reused for the third table without the optimizer.
         const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(42) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",

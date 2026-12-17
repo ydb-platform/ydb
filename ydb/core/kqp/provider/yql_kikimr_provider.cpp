@@ -180,8 +180,8 @@ TKikimrQueryContext::TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegis
 TKikimrQueryContext::~TKikimrQueryContext() = default;
 
 void TKikimrQueryContext::Reset() {
-    FdwPlan.reset();
-    FdwPlanProgram.Reset();
+    GenericPlan.reset();
+    GenericPlanProgram.Reset();
     PrepareOnly = false;
     SuppressDdlChecks = false;
     StatsMode = EKikimrStatsMode::None;
@@ -206,7 +206,7 @@ void TKikimrQueryContext::Reset() {
 
 namespace {
 
-// tablePath is the key of the table in tables: temporary tables and FDW slots are already resolved.
+// tablePath is the key of the table in tables: temporary tables and table slots are already resolved.
 template <typename TTables>
 auto FindExistingTable(TTables& tables, const TString& cluster, const TString& tablePath, TPositionHandle pos, TExprContext& ctx,
     const NKikimr::NKqp::TTableBindings* bindings)
@@ -314,16 +314,16 @@ TString TKikimrTablesData::TableKey(TStringBuf table) const {
             return tempTableInfoIt->first;
         }
     }
-    if (!FdwSlots.empty()) {
+    if (!TableSlots.empty()) {
         // A table the query also names by its own path keeps its own entry.
         for (const auto& [key, _] : Tables) {
             if (key.second == table) {
                 return TString(table);
             }
         }
-        // After BindFdwSlots the graph names real tables while the entries keep their slot keys.
+        // After BindTableSlots the graph names real tables while the entries keep their slot keys.
         const auto canonical = NKikimr::CanonizePath(TString(table));
-        for (const auto& [realPath, slotPath] : FdwSlots) {
+        for (const auto& [realPath, slotPath] : TableSlots) {
             if (canonical == realPath) {
                 return slotPath;
             }
@@ -335,24 +335,26 @@ TString TKikimrTablesData::TableKey(TStringBuf table) const {
     return TString(table);
 }
 
-TString TKikimrTablesData::ResolveFdwSlotPath(TStringBuf path) const {
+TString TKikimrTablesData::ResolveTableSlotPath(TStringBuf path) const {
     if (!Bindings) {
         return TString(path);
     }
     return Bindings->Resolve(path);
 }
 
-void TKikimrTablesData::RecordFdwSlot(const TString& slotPath, const TString& realPath) {
-    FdwSlots[NKikimr::CanonizePath(realPath)] = slotPath;
+void TKikimrTablesData::RecordTableSlot(const TString& slotPath, const TString& realPath) {
+    TableSlots[NKikimr::CanonizePath(realPath)] = slotPath;
 }
 
-void TKikimrTablesData::BindFdwSlots() {
+void TKikimrTablesData::BindTableSlots() {
     if (!Bindings) {
         return;
     }
     for (auto& [key, desc] : Tables) {
-        if (desc.Metadata && Bindings->IsBound(desc.Metadata->Name)) {
-            desc.Metadata->Name = Bindings->Resolve(desc.Metadata->Name);
+        if (desc.Metadata && Bindings->IsBound(key.second)) {
+            desc.Metadata->Name = Bindings->Resolve(key.second);
+            // The old relative path still names the logical slot. EXPLAIN uses the bound path.
+            desc.RelativePath.Clear();
         }
     }
 }
@@ -968,8 +970,8 @@ void AddQueryTableAccess(NKqpProto::TKqpTableOp op, const TString& cluster, TKik
         NKqpProto::TKqpPhyQuery& query) {
     const auto& desc = tables.GetTable(cluster, op.GetTable());
     const auto operation = static_cast<TYdbOperation>(op.GetOperation());
-    if (tables.HasFdwSlots()) {
-        op.SetTable(tables.ResolveFdwSlotPath(op.GetTable()));
+    if (tables.HasTableSlots()) {
+        op.SetTable(tables.ResolveTableSlotPath(op.GetTable()));
     }
     *query.AddTableOps() = std::move(op);
     TableDescriptionToTableInfo(desc, operation, *query.MutableTableInfos());

@@ -333,8 +333,8 @@ private:
 };
 
 // Copies the metadata of a bound table and of its index tables under the logical name. The loaded
-// objects stay as they are; the copies get the real names back in TKikimrTablesData::BindFdwSlots.
-TIntrusivePtr<TKikimrTableMetadata> RenameFdwSlotTable(const TKikimrTableMetadata& loaded, const TString& slotPath) {
+// objects stay as they are; the copies get the real names back in TKikimrTablesData::BindTableSlots.
+TIntrusivePtr<TKikimrTableMetadata> RenameTableSlot(const TKikimrTableMetadata& loaded, const TString& slotPath) {
     auto table = MakeIntrusive<TKikimrTableMetadata>(loaded);
     const auto realPath = NKikimr::CanonizePath(loaded.Name);
     table->Name = slotPath;
@@ -422,7 +422,7 @@ public:
                         trace->Pop(dependency);
                     }
                 };
-                return Gateway->LoadTableMetadata(clusterName, SessionCtx->Tables().ResolveFdwSlotPath(tableName),
+                return Gateway->LoadTableMetadata(clusterName, SessionCtx->Tables().ResolveTableSlotPath(tableName),
                     IKikimrGateway::TLoadTableMetadataSettings()
                                 .WithTableStats(table.GetNeedsStats())
                                 .WithPrivateTables(IsInternalCall)
@@ -566,9 +566,9 @@ public:
                     tablePath = it.first.second;
                 }
                 // A bound table is loaded by its real path and compiled under its logical name.
-                if (const auto realPath = SessionCtx->Tables().ResolveFdwSlotPath(tablePath); realPath != tablePath) {
-                    res.Metadata = RenameFdwSlotTable(*res.Metadata, tablePath);
-                    SessionCtx->Tables().RecordFdwSlot(tablePath, realPath);
+                if (const auto realPath = SessionCtx->Tables().ResolveTableSlotPath(tablePath); realPath != tablePath) {
+                    res.Metadata = RenameTableSlot(*res.Metadata, tablePath);
+                    SessionCtx->Tables().RecordTableSlot(tablePath, realPath);
                 }
                 TKikimrTableDescription* tableDesc = &SessionCtx->Tables().GetTable(cluster, tablePath);
 

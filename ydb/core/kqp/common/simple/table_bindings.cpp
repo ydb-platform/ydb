@@ -15,23 +15,6 @@ bool IsNameChar(char c) {
     return IsAsciiAlnum(c) || c == '_' || c == '-';
 }
 
-// In free text a logical name starts after a character that cannot belong to a name: `a__ydb_bind/0`
-// does not count. A longer name (`__ydb_bind/01`) fails the lookup of its whole spelling.
-bool AtComponentStart(TStringBuf text, size_t pos) {
-    return pos == 0 || text[pos - 1] == '/' || !IsNameChar(text[pos - 1]);
-}
-
-TString EscapeSlashes(TStringBuf text) {
-    TString result;
-    for (const char c : text) {
-        if (c == '/') {
-            result += '\\';
-        }
-        result += c;
-    }
-    return result;
-}
-
 } // namespace
 
 TMaybe<TTableBindings> TTableBindings::Parse(TStringBuf json, TString& error) {
@@ -90,7 +73,7 @@ TMaybe<TTableBindings> TTableBindings::Parse(TStringBuf json, TString& error) {
             error = TStringBuilder() << "physical path " << physical.Quote() << " is not an absolute table path";
             return Nothing();
         }
-        // FDW assigns a name per reference, including both sides of a self-join.
+        // A client can bind both sides of a self-join to the same table.
         result.ByLogical.emplace(logical, physical);
     }
     return result;
@@ -102,13 +85,8 @@ TMaybe<TTableBindings::TLocation> TTableBindings::Locate(TStringBuf path) const 
         if (pos != 0 && path[pos - 1] != '/') {
             continue;
         }
-        size_t end = pos + Prefix.size();
-        while (end < path.size() && IsNameChar(path[end])) {
-            ++end;
-        }
-        if (end < path.size() && path[end] != '/') {
-            continue;
-        }
+        const auto name = path.Tail(pos + Prefix.size()).Before('/');
+        const size_t end = pos + Prefix.size() + name.size();
         if (const auto* physical = ByLogical.FindPtr(path.SubStr(pos, end - pos))) {
             return TLocation{pos, end, physical};
         }
@@ -123,48 +101,6 @@ TString TTableBindings::Resolve(TStringBuf path) const {
     }
     // The binding is absolute: it replaces the prefix the translator added to the logical name.
     return TString::Join(*location->Physical, path.Tail(location->End));
-}
-
-TString TTableBindings::Render(TStringBuf text) const {
-    TString result;
-    size_t done = 0;
-    for (size_t pos = text.find(Stem); pos != TStringBuf::npos; pos = text.find(Stem, pos + 1)) {
-        if (pos < done || !AtComponentStart(text, pos)) {
-            continue;
-        }
-        size_t end = pos + Stem.size();
-        bool escaped = false;
-        if (text.SubStr(end).StartsWith("/")) {
-            end += 1;
-        } else if (text.SubStr(end).StartsWith("\\/")) {
-            end += 2;
-            escaped = true;
-        } else {
-            continue;
-        }
-        const size_t nameBegin = end;
-        while (end < text.size() && IsNameChar(text[end])) {
-            ++end;
-        }
-        const auto* physical = ByLogical.FindPtr(TString::Join(Prefix, text.SubStr(nameBegin, end - nameBegin)));
-        if (!physical) {
-            continue;
-        }
-        // Drop the directory the text put in front of the logical name: the binding is absolute.
-        size_t begin = pos;
-        while (begin > done && text[begin - 1] != '"' && text[begin - 1] != '`' && text[begin - 1] != '\''
-            && !IsAsciiSpace(text[begin - 1])) {
-            --begin;
-        }
-        result.append(text.data() + done, begin - done);
-        result += escaped ? EscapeSlashes(*physical) : *physical;
-        done = end;
-    }
-    if (done == 0) {
-        return TString(text);
-    }
-    result.append(text.data() + done, text.size() - done);
-    return result;
 }
 
 TString TTableBindings::ToJson() const {

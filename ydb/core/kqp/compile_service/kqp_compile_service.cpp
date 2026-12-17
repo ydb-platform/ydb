@@ -103,7 +103,7 @@ struct TKqpCompileRequest {
     TGUCSettings::TPtr GUCSettings;
     TMaybe<TString> ApplicationName;
     TActorId CompileActor;
-    std::shared_ptr<TFdwPlanBuild> FdwBuild;
+    std::shared_ptr<TGenericPlanBuild> GenericPlanBuild;
 
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
     NLWTrace::TOrbit Orbit;
@@ -128,6 +128,7 @@ struct TKqpCompileRequest {
         bool RecompileByUid = false; // PG revalidation on a client compile request also requires the original UID.
         bool RevalidatePgCompatibility = false;
         bool HasExecutionSettingsOverride = false;
+        bool UseGenericPlan = false;
         bool EnablePreCboCache = false;
         bool StartedWithSourceGraph = false;
     };
@@ -488,7 +489,8 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             if (active.Attempt.RevalidatePgCompatibility) {
                 rule.WaitForUid = EWaitForUid::AllPrepares;
             }
-            rule.AttachReplayWithoutPublication = !stale && !(active.Attempt.RevalidatePgCompatibility && (!allowCache || tableClash));
+            rule.AttachReplayWithoutPublication = !stale && !active.Attempt.UseGenericPlan
+                && !(active.Attempt.RevalidatePgCompatibility && (!allowCache || tableClash));
         }
 
         if (allowCache && !active.Attempt.RevalidatePgCompatibility && insertOnMiss) {
@@ -1139,8 +1141,8 @@ private:
         auto compileRequest = RequestsQueue.FinishActiveRequest(*compileResult->Query);
         // Wake waiters even when this compilation timed out, split, or produced an uncacheable result.
         Y_DEFER {
-            if (compileRequest.FdwBuild) {
-                compileRequest.FdwBuild->Finish({});
+            if (compileRequest.GenericPlanBuild) {
+                compileRequest.GenericPlanBuild->Finish({});
             }
         };
         Y_ABORT_UNLESS(compileRequest.CompileActor == compileActorId);
@@ -1202,18 +1204,23 @@ private:
                             {"requestGeneration", compileRequest.ConfigGeneration},
                             {"currentGeneration", ConfigGeneration});
                     } else {
-                        if (compileRequest.FdwBuild && ev->Get()->CapturedGenericPlan && rule.OnMiss != ECacheMissPolicy::Skip) {
+                        if (compileRequest.GenericPlanBuild && ev->Get()->CapturedGenericPlan && rule.OnMiss != ECacheMissPolicy::Skip) {
                             const auto& plan = ev->Get()->CapturedGenericPlan;
-                            if (QueryCache->PublishFdwPlan(plan)) {
+                            if (QueryCache->PublishGenericPlan(plan)) {
                                 Counters->CompileQueryCacheEvicted->Inc();
                             }
-                            compileRequest.FdwBuild->Finish(plan);
+                            compileRequest.GenericPlanBuild->Finish(plan);
                         }
-                        auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
-                        if (compileRequest.Attempt.EnablePreCboCache && ev->Get()->PreCboSnapshot) {
-                            graph = std::make_shared<TPreCboGraph>(std::move(*ev->Get()->PreCboSnapshot));
+                        // A bound plan is private to this execution. A joined PREPARE still needs a UID.
+                        if (!compileRequest.Attempt.UseGenericPlan || AnyOf(waiting, [](auto it) {
+                            return it->CompileSettings.IsQueryActionPrepare;
+                        })) {
+                            auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
+                            if (compileRequest.Attempt.EnablePreCboCache && ev->Get()->PreCboSnapshot) {
+                                graph = std::make_shared<TPreCboGraph>(std::move(*ev->Get()->PreCboSnapshot));
+                            }
+                            published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);
                         }
-                        published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);
                     }
                 }
 
@@ -1539,7 +1546,13 @@ private:
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
         TOptimizerInput optimizerInput;
-        request.Attempt.EnablePreCboCache = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
+        request.Attempt.UseGenericPlan = request.CompileSettings.KeepInCache && !request.CompileSettings.IsQueryActionPrepare
+            && !request.Attempt.RecompileByUid && !request.Attempt.SourceEntry
+            && request.CompileSettings.Action == ECompileActorAction::COMPILE
+            && AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache()
+            && request.Query.Text().StartsWith(TTableBindings::PragmaPrefix);
+        request.Attempt.EnablePreCboCache = !request.Attempt.UseGenericPlan
+            && QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
             && !request.Query.Settings().IsAnalyze && request.CanShareCompilation()
             && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry)
             && request.CompileSettings.Action == ECompileActorAction::COMPILE;
@@ -1548,27 +1561,24 @@ private:
             optimizerInput.PreCboGraph = request.Attempt.SourceEntry->PreCboGraph;
             request.Attempt.StartedWithSourceGraph = true;
         }
-        std::shared_ptr<TFdwPlanRequest> fdwPlan;
-        if (request.CompileSettings.KeepInCache && !request.CompileSettings.IsQueryActionPrepare
-            && !request.Attempt.RecompileByUid && !request.Attempt.SourceEntry && !request.CollectDiagnostics
-            && AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache()
-            && request.Query.Text().StartsWith(TTableBindings::PragmaPrefix)) {
-            fdwPlan = std::make_shared<TFdwPlanRequest>();
-            fdwPlan->QueryContext = request.Query.CompilationContextKey();
-            fdwPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
-            fdwPlan->ConfigGeneration = ConfigGeneration;
-            request.FdwBuild = std::make_shared<TFdwPlanBuild>();
-            fdwPlan->Lookup = [cache = QueryCache, build = request.FdwBuild](const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
-                return cache->FindOrStartFdwBuild(key, sizes, *build);
+        std::shared_ptr<TGenericPlanRequest> genericPlan;
+        if (request.Attempt.UseGenericPlan && !request.CollectDiagnostics) {
+            genericPlan = std::make_shared<TGenericPlanRequest>();
+            genericPlan->QueryContext = request.Query.CompilationContextKey();
+            genericPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
+            genericPlan->ConfigGeneration = ConfigGeneration;
+            request.GenericPlanBuild = std::make_shared<TGenericPlanBuild>();
+            genericPlan->Lookup = [cache = QueryCache, build = request.GenericPlanBuild](const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes) {
+                return cache->FindOrStartGenericPlanBuild(key, sizes, *build);
             };
-            fdwPlan->Reject = [cache = QueryCache](const TFdwGenericPlan& candidate) {
+            genericPlan->Reject = [cache = QueryCache](const TGenericPlan& candidate) {
                 cache->EraseIfCurrent(candidate);
             };
         }
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
             request.CompileServiceSpan.GetTraceId(), request.TempTablesState, request.CompileSettings.Action, request.CollectDiagnostics,
-            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(optimizerInput), std::move(fdwPlan));
+            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(optimizerInput), std::move(genericPlan));
         auto compileActorId = ctx.Register(compileActor, TMailboxType::HTSwap,
             AppData(ctx)->UserPoolId);
         request.WaitSpan = request.CompileServiceSpan.CreateChild(
@@ -1630,7 +1640,8 @@ private:
         }
 
         LWTRACK(KqpCompileServiceReplyFromCache, orbit);
-        Reply(sender, compileResult, stats, ctx, cookie, std::move(orbit), std::move(span));
+        Reply(sender, compileResult, stats, ctx, cookie, std::move(orbit), std::move(span),
+            /*source=*/nullptr, /*checkTableVersions=*/true);
     }
 
     void ReplyError(const TActorId& sender, const TString& uid, Ydb::StatusIds::StatusCode status,
@@ -1779,7 +1790,7 @@ TQueryCachePublication TKqpQueryCacheV1::Publish(const TKqpCompileResult::TConst
     return {.Record = result, .Inserted = true, .Evicted = InsertLocked(result->Uid, {result, TAppData::TimeProvider->Now() + Ttl})};
 }
 
-bool TKqpQueryCacheV1::PublishFdwPlan(const TFdwPlanPtr& plan) {
+bool TKqpQueryCacheV1::PublishGenericPlan(const TGenericPlanPtr& plan) {
     const auto bytes = plan->ByteSize();
     const TQueryCacheKey key = plan->Key;
     TGuard<TAdaptiveLock> guard(Lock);
@@ -1794,27 +1805,27 @@ bool TKqpQueryCacheV1::PublishFdwPlan(const TFdwPlanPtr& plan) {
     return InsertLocked(key, {plan, TAppData::TimeProvider->Now() + Ttl});
 }
 
-TFdwPlanFuture TKqpQueryCacheV1::FindOrStartFdwBuild(const TFdwGenericPlanKey& key,
-    const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build)
+TGenericPlanFuture TKqpQueryCacheV1::FindOrStartGenericPlanBuild(const TGenericPlanKey& key,
+    const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build)
 {
     build.Finish({});
     TGuard<TAdaptiveLock> guard(Lock);
     if (auto it = Index.find(TQueryCacheKey(key)); it != Index.end()) {
         auto& item = const_cast<TItem&>(*it);
-        const auto& plan = std::get<TFdwPlanPtr>(item.Value.Body);
-        if (TFdwTableSize::Compatible(sizes, plan->Sizes)) {
+        const auto& plan = std::get<TGenericPlanPtr>(item.Value.Body);
+        if (TGenericPlanTableStats::Compatible(sizes, plan->Sizes)) {
             item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
             List.Promote(&item);
             return NThreading::MakeFuture(plan);
         }
     }
-    return JoinOrStartFdwBuildLocked(key, sizes, build, Lock);
+    return JoinOrStartGenericPlanBuildLocked(key, sizes, build, Lock);
 }
 
-void TKqpQueryCacheV1::EraseIfCurrent(const TFdwGenericPlan& candidate) {
+void TKqpQueryCacheV1::EraseIfCurrent(const TGenericPlan& candidate) {
     TGuard<TAdaptiveLock> guard(Lock);
     auto it = Index.find(TQueryCacheKey(candidate.Key));
-    if (it != Index.end() && std::get<TFdwPlanPtr>(it->Value.Body).get() == &candidate) {
+    if (it != Index.end() && std::get<TGenericPlanPtr>(it->Value.Body).get() == &candidate) {
         List.Erase(&const_cast<TItem&>(*it));
         ForgetLocked(*it);
     }
@@ -1832,7 +1843,7 @@ bool TKqpQueryCacheV1::InsertLocked(const TQueryCacheKey& key, TCacheEntry entry
 
 void TKqpQueryCacheV1::ForgetLocked(const TItem& unlinked) {
     const auto& entry = unlinked.Value;
-    if (auto* plan = std::get_if<TFdwPlanPtr>(&entry.Body)) {
+    if (auto* plan = std::get_if<TGenericPlanPtr>(&entry.Body)) {
         DecBytes((*plan)->ByteSize());
     } else {
         const auto& result = *std::get<TKqpCompileResult::TConstPtr>(entry.Body);

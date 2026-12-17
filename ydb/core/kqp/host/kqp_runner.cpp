@@ -10,7 +10,7 @@
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/opt/kqp_column_statistics_requester.h>
 #include <ydb/core/kqp/opt/kqp_constant_folding_transformer.h>
-#include <ydb/core/kqp/opt/kqp_fdw_plan.h>
+#include <ydb/core/kqp/opt/kqp_generic_plan.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
 #include <ydb/core/kqp/opt/kqp_opt_hash_func_propagate_transformer.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
@@ -354,10 +354,10 @@ private:
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
         const auto& user = OptimizeCtx->UserRequestContext;
-        const bool useFdwPlan = (!user || (!user->IsStreamingQuery && !user->StreamingDisposition))
-            && SessionCtx->Query().FdwPlan && SessionCtx->Tables().HasFdwSlots()
-            && !OptimizeCtx->GetOverrideStatistics() && BuildFdwPlanKey(SessionCtx->Query(), dataQueryBlocks, ctx);
-        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry, useFdwPlan);
+        const bool useGenericPlan = (!user || (!user->IsStreamingQuery && !user->StreamingDisposition))
+            && SessionCtx->Query().GenericPlan && SessionCtx->Tables().HasTableSlots()
+            && !OptimizeCtx->GetOverrideStatistics() && CollectGenericPlanInputs(SessionCtx->Query(), dataQueryBlocks, ctx);
+        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry, useGenericPlan);
 
         YQL_ENSURE(cluster == Cluster);
         YQL_ENSURE(!settings.CommitTx);
@@ -426,7 +426,7 @@ private:
     }
 
     void CreateGraphTransformer(const TIntrusivePtr<TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<TKikimrSessionContext>& sessionCtx,
-        const NMiniKQL::IFunctionRegistry& funcRegistry, bool useFdwPlan = false)
+        const NMiniKQL::IFunctionRegistry& funcRegistry, bool useGenericPlan = false)
     {
         TCompileTraceScope traceScope(sessionCtx->QueryPtr()->CompileTrace.Get(), TCompileTraceLevels::Step,
             "Create transformer pipelines");
@@ -437,18 +437,22 @@ private:
             return CreateCompileTraceTransformer(std::move(transformer), getTrace, verbosity, name);
         };
         sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
-        // A generic plan of a query over bound tables replaces the optimizer and the physical build when it fits.
-        const auto finish = [&](TAutoPtr<IGraphTransformer> prepare, TAutoPtr<IGraphTransformer> explain, bool newRbo) {
-            if (useFdwPlan && !OptimizeCtx->OptimizerInput.PreCboGraph && !OptimizeCtx->OptimizerInput.PeepholeLookup) {
-                auto annotate = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                    .AddTypeAnnotationTransformer()
-                    .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
-                    .Build(false);
-                prepare = WrapFdwPhysicalPlan(prepare, annotate, sessionCtx, Cluster, *typesCtx, *TransformCtx, newRbo);
+        const auto buildPipeline = [&](TVector<TTransformStage> stages, bool newRbo) {
+            if (!useGenericPlan || OptimizeCtx->OptimizerInput.PreCboGraph || OptimizeCtx->OptimizerInput.PeepholeLookup) {
+                return CreateCompositeGraphTransformer(stages, false);
             }
+            // Only generic plan hits skip physical preparation. Both paths explain the bound plan.
+            auto explain = stages.back();
+            stages.pop_back();
+            auto annotate = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
+                .AddTypeAnnotationTransformer()
+                .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
+                .Build(false);
+            auto prepare = WrapGenericPlan(CreateCompositeGraphTransformer(stages, false), annotate,
+                sessionCtx, Cluster, *typesCtx, *TransformCtx, newRbo);
             return CreateCompositeGraphTransformer({
                 TTransformStage{prepare, "PreparePhysicalQuery", TIssuesIds::DEFAULT_ERROR},
-                TTransformStage{explain, "ExplainQuery", TIssuesIds::DEFAULT_ERROR} // TODO(sk): only on stats mode or if explain-only
+                explain,
             }, false);
         };
         // Build only the optimizer pipeline selected for this compilation.
@@ -493,10 +497,12 @@ private:
                 .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery")
                 .Build(false));
 
-            auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                .AddServiceTransformers()
-                .Add(Log("PhysicalBuildTxs"), "LogPhysicalBuildTxs")
-                .Add(CreateKqpBindFdwSlotsTransformer(sessionCtx), "BindFdwSlots")
+            TTransformationPipeline buildTxs(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()));
+            buildTxs.AddServiceTransformers().Add(Log("PhysicalBuildTxs"), "LogPhysicalBuildTxs");
+            if (sessionCtx->Tables().HasTableSlots()) {
+                buildTxs.Add(CreateKqpBindTableSlotsTransformer(sessionCtx), "BindTableSlots");
+            }
+            auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(buildTxs
                 .AddTypeAnnotationTransformer()
                 .AddPostTypeAnnotation(/* forSubgraph */ true)
                 .Add(
@@ -537,7 +543,7 @@ private:
                 funcRegistry,
                 Config)), "Compile physical query");
 
-            Transformer = finish(CreateCompositeGraphTransformer(
+            Transformer = buildPipeline(
                 {
                     // Its logical and physical rules run in one restarting loop, which is one phase.
                     TTransformStage{ CreateCompileTraceBegin(getTrace, TCompileTraceLevels::Phase, "Optimize query", &oldRboPhases, oldRbo), "TraceBeginOptimizeQuery", TIssuesIds::DEFAULT_ERROR },
@@ -553,9 +559,8 @@ private:
                     LogStage("PhysicalPeephole"),
                     TTransformStage{ CreateCompileTraceEnd(getTrace, "Convert to physical plan", &oldRboPhases), "TraceEndConvertToPhysicalPlan", TIssuesIds::DEFAULT_ERROR },
                     TTransformStage{ compilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR },
-                },
-                false
-            ), preparedExplainTransformer, false);
+                    TTransformStage{ preparedExplainTransformer, "ExplainQuery", TIssuesIds::DEFAULT_ERROR },
+                }, /*newRbo=*/false);
 
         }
 
@@ -634,27 +639,22 @@ private:
                 funcRegistry,
                 Config)), "Compile physical query");
 
-            // Replaced atoms lose their type annotations, so the bound graph is annotated again.
-            auto newRBOBindFdwSlotsTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                .Add(CreateKqpBindFdwSlotsTransformer(sessionCtx), "BindFdwSlots")
-                .AddTypeAnnotationTransformer()
-                .Build(false);
-
-            NewRBOTransformer = finish(CreateCompositeGraphTransformer(
-                {
-                    TTransformStage{newRBOPhysicalOptimizeTransformer, "NewRBOPhysicalOptimize", TIssuesIds::DEFAULT_ERROR},
-                    LogStage("NewRBOPhysicalOptimize"),
-                    TTransformStage{newRBOBindFdwSlotsTransformer, "NewRBOBindFdwSlots", TIssuesIds::DEFAULT_ERROR},
-                    // TTransformStage{ newRBOPhysicalBuildTxsTransformer, "NewRBOPhysicalBuildTxs", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalBuildTxs"),
-                    // TTransformStage{ newRBOPhysicalBuildQueryTransformer, "NewRBOPhysicalBuildQuery", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalBuildQuery"),
-                    TTransformStage{CreateSaveExplainTransformerInput(*TransformCtx), "NewRBOSaveExplainTransformerInput", TIssuesIds::DEFAULT_ERROR},
-                    // TTransformStage{ newRBOPhysicalPeepholeTransformer, "NewRBOPhysicalPeephole", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalPeephole"),
-                    TTransformStage{newRBOCompilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR},
-                },
-                false), newRBOPreparedExplainTransformer, true);
+            TVector<TTransformStage> stages;
+            stages.reserve(6);
+            stages.emplace_back(newRBOPhysicalOptimizeTransformer, "NewRBOPhysicalOptimize", TIssuesIds::DEFAULT_ERROR);
+            stages.push_back(LogStage("NewRBOPhysicalOptimize"));
+            if (sessionCtx->Tables().HasTableSlots()) {
+                // Replacing table paths invalidates type annotations.
+                auto bindSlots = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
+                    .Add(CreateKqpBindTableSlotsTransformer(sessionCtx), "BindTableSlots")
+                    .AddTypeAnnotationTransformer()
+                    .Build(false);
+                stages.emplace_back(bindSlots, "NewRBOBindTableSlots", TIssuesIds::DEFAULT_ERROR);
+            }
+            stages.emplace_back(CreateSaveExplainTransformerInput(*TransformCtx), "NewRBOSaveExplainTransformerInput", TIssuesIds::DEFAULT_ERROR);
+            stages.emplace_back(newRBOCompilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR);
+            stages.emplace_back(newRBOPreparedExplainTransformer, "NewRBOExplainQuery", TIssuesIds::DEFAULT_ERROR);
+            NewRBOTransformer = buildPipeline(std::move(stages), /*newRbo=*/true);
         }
     }
 

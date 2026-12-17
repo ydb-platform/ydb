@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/kqp/common/simple/fdw_plan.h>
+#include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
 
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
@@ -56,7 +56,7 @@ public:
     };
 
     struct TPrepareSettings: public TExecSettings {
-        std::shared_ptr<TFdwPlanRequest> FdwPlan;
+        std::shared_ptr<TGenericPlanRequest> GenericPlan;
         TMaybe<bool> IsInternalCall;
         TMaybe<bool> ConcurrentResults;
         bool UsePessimisticLocks = false;

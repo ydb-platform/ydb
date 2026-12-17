@@ -11,7 +11,7 @@ namespace NKikimr::NKqp {
 
 // Logical table names that a client binds to physical paths for one request. The SQL text names
 // the logical tables, so queries that differ only in the bound tables share one text and one plan.
-// FDW sends the map as the first pragma, followed by the remaining settings and SQL.
+// A client sends the map as the first pragma, followed by the remaining settings and SQL.
 //
 //   PRAGMA ydb.TableBindings = '{"version":1,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_17","__ydb_bind/1":"/Root/_temp/_pool_93"}}';
 //
@@ -21,10 +21,9 @@ namespace NKikimr::NKqp {
 // A physical path replaces the whole translated path, including TablePathPrefix.
 class TTableBindings {
 public:
-    // Only the canonical FDW spelling opts into generic plan reuse.
+    // Only the canonical spelling opts into generic plan reuse.
     static constexpr TStringBuf PragmaPrefix = "PRAGMA ydb.TableBindings = '";
     static constexpr TStringBuf Prefix = "__ydb_bind/";
-    static constexpr TStringBuf Stem = "__ydb_bind"; // the prefix without its slash: what a JSON text with escaped slashes contains
     static constexpr size_t MaxBytes = 16 * 1024;
     static constexpr size_t MaxEntries = 256;
     static constexpr long long Version = 1;
@@ -65,11 +64,6 @@ public:
     // The physical path of a bound path or of a path under it; any other path unchanged.
     // `<prefix>/__ydb_bind/0/by_v/indexImplTable` becomes `/Root/_temp/_pool_17/by_v/indexImplTable`.
     TString Resolve(TStringBuf path) const;
-
-    // Replaces every logical name in a free text (an EXPLAIN plan, a result column name) with its
-    // physical path. Display only: the physical path keeps the spelling of the bindings. JSON text
-    // with escaped slashes (`__ydb_bind\/0`) is handled, the replacement is escaped the same way.
-    TString Render(TStringBuf text) const;
 
     // Canonical JSON in the pragma format, with the entries in the order of the logical names.
     TString ToJson() const;

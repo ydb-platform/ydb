@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/host/kqp_transform.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/opt/rbo/explain/kqp_explain_json.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
 
 namespace NKikimr::NKqp {
@@ -69,29 +70,6 @@ public:
 
         SetPlans(input, query, TKqpPhysicalQuery(TransformCtx->ExplainTransformerInput), TKqpPhysicalQuery(input), std::move(TxResults), 
             ctx, Gateway->GetDatabase(), Cluster, TransformCtx->Tables, TransformCtx->Config, TypeCtx, OptimizeCtx);
-
-        if (const auto* bindings = TransformCtx->Tables->GetBindings()) {
-            // ColumnHints and ItemType describe the compiled row layout. Only public
-            // result names and diagnostic text use the current request's table names.
-            const auto render = [&](TString* text) {
-                if (text->Contains(TTableBindings::Stem)) {
-                    *text = bindings->Render(*text);
-                }
-            };
-            for (auto& binding : *query.MutableResultBindings()) {
-                for (auto& column : *binding.MutableResultSetMeta()->Mutablecolumns()) {
-                    render(column.Mutablename());
-                }
-            }
-            render(query.MutableQueryAst());
-            render(query.MutableQueryPlan());
-            for (auto& tx : *query.MutableTransactions()) {
-                render(tx.MutablePlan());
-                for (auto& stage : *tx.MutableStages()) {
-                    render(stage.MutableProgramAst());
-                }
-            }
-        }
 
         return TStatus::Ok;
     }
@@ -202,6 +180,9 @@ public:
             const bool enableCompilerOptimizations = config->GetEnableCompilerOptimizations();
             auto copiedPlan = enableCompilerOptimizations ? NJson::TJsonValue() : TransformCtx->PlanJson.value();
             auto& plan = enableCompilerOptimizations ? TransformCtx->PlanJson.value() : copiedPlan;
+            if (const auto* bindings = tablesData->GetBindings()) {
+                BindRboPlanTables(plan, *bindings);
+            }
             plan["tables"] = PhyQueryGetTableSummary(queryProto, query, peepHoleOptimizedQuery,
                 std::move(pureTxResults), ctx, database, cluster, tablesData, config, typeCtx, optCtx);
             NJsonWriter::TBuf txWriter;

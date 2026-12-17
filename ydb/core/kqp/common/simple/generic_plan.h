@@ -15,7 +15,7 @@ namespace NKikimr::NKqp {
 
 // The query cache also holds short UIDs. Keep its key small and share the immutable
 // signature between the plan, the LRU and the in-flight compilation.
-class TFdwGenericPlanKey {
+class TGenericPlanKey {
     struct TData {
         size_t Hash;
         ui64 ConfigGeneration;
@@ -27,13 +27,13 @@ class TFdwGenericPlanKey {
     };
 
 public:
-    TFdwGenericPlanKey(const TString& queryContext, bool disablePgCompatibility, ui64 configGeneration, TString normalizedPlan)
+    TGenericPlanKey(const TString& queryContext, bool disablePgCompatibility, ui64 configGeneration, TString normalizedPlan)
         : Data_(std::make_shared<const TData>(TData{
             MultiHash(queryContext, disablePgCompatibility, configGeneration, normalizedPlan),
             configGeneration, queryContext, disablePgCompatibility, std::move(normalizedPlan)}))
     {}
 
-    bool operator==(const TFdwGenericPlanKey& other) const {
+    bool operator==(const TGenericPlanKey& other) const {
         return Data_ == other.Data_ || *Data_ == *other.Data_;
     }
 
@@ -44,21 +44,21 @@ private:
     std::shared_ptr<const TData> Data_;
 };
 
-struct TFdwTableSize {
+struct TGenericPlanTableStats {
     ui64 Rows;
     ui64 Bytes;
     ui64 Shards = 0;
     TVector<double> ColumnEstimates = {};
 
-    static bool Compatible(const TVector<TFdwTableSize>& a, const TVector<TFdwTableSize>& b) {
-        return std::ranges::equal(a, b, &TFdwTableSize::Fits);
+    static bool Compatible(const TVector<TGenericPlanTableStats>& a, const TVector<TGenericPlanTableStats>& b) {
+        return std::ranges::equal(a, b, &TGenericPlanTableStats::Fits);
     }
 
     // Called after schema and statistic kinds match. CBO levels 0-2 skip this check.
     // At higher levels, row count, byte size, shard count and each corresponding column
     // estimate must be within a factor of two, inclusive. Zero matches only zero.
     // Column estimates must be finite and non-negative.
-    bool Fits(const TFdwTableSize& other) const {
+    bool Fits(const TGenericPlanTableStats& other) const {
         const auto withinFactorTwo = [](ui64 a, ui64 b) {
             return a < b ? b - a <= a : a - b <= b;
         };
@@ -76,19 +76,19 @@ struct TFdwTableSize {
     }
 };
 
-struct TFdwGenericPlan {
+struct TGenericPlan {
     // Identity of the entry: the optimizer choice, the query text after the bindings pragma and the
     // signatures of the bound and the fixed tables.
-    TFdwGenericPlanKey Key;
+    TGenericPlanKey Key;
     TString Graph;
-    TVector<TFdwTableSize> Sizes;
+    TVector<TGenericPlanTableStats> Sizes;
     TString PhysicalQuery; // Serialized TKqpPhyQuery with logical table references.
     TString ExplainJson; // NewRBO emits its explain plan together with the physical graph.
 
     static constexpr size_t MaxBytes = 256 * 1024;
 
     size_t ByteSize() const {
-        size_t bytes = Key.ByteSize() + Graph.size() + PhysicalQuery.size() + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize);
+        size_t bytes = Key.ByteSize() + Graph.size() + PhysicalQuery.size() + ExplainJson.size() + Sizes.size() * sizeof(TGenericPlanTableStats);
         for (const auto& size : Sizes) {
             bytes += size.ColumnEstimates.size() * sizeof(double);
         }
@@ -96,13 +96,13 @@ struct TFdwGenericPlan {
     }
 };
 
-using TFdwPlanPtr = std::shared_ptr<const TFdwGenericPlan>;
-using TFdwPlanFuture = NThreading::TFuture<TFdwPlanPtr>;
+using TGenericPlanPtr = std::shared_ptr<const TGenericPlan>;
+using TGenericPlanFuture = NThreading::TFuture<TGenericPlanPtr>;
 
 // One instance belongs to a compilation attempt and its retry.
-struct TFdwPlanRequest {
-    std::function<TFdwPlanFuture(const TFdwGenericPlanKey&, const TVector<TFdwTableSize>&)> Lookup;
-    std::function<void(const TFdwGenericPlan&)> Reject;
+struct TGenericPlanRequest {
+    std::function<TGenericPlanFuture(const TGenericPlanKey&, const TVector<TGenericPlanTableStats>&)> Lookup;
+    std::function<void(const TGenericPlan&)> Reject;
     TString QueryContext;
     bool DisablePgCompatibility = false;
     ui64 ConfigGeneration = 0;
@@ -110,16 +110,16 @@ struct TFdwPlanRequest {
     TString LogicalText;
     // Canonical paths of the tables of the query, logical names included, in operation order.
     TVector<TString> Paths;
-    std::shared_ptr<const TFdwGenericPlan> Candidate;
-    std::shared_ptr<const TFdwGenericPlan> Captured;
+    std::shared_ptr<const TGenericPlan> Candidate;
+    std::shared_ptr<const TGenericPlan> Captured;
     bool Reused = false;
 };
 
 } // namespace NKikimr::NKqp
 
 template <>
-struct THash<NKikimr::NKqp::TFdwGenericPlanKey> {
-    size_t operator()(const NKikimr::NKqp::TFdwGenericPlanKey& key) const noexcept {
+struct THash<NKikimr::NKqp::TGenericPlanKey> {
+    size_t operator()(const NKikimr::NKqp::TGenericPlanKey& key) const noexcept {
         return key.GetHash();
     }
 };

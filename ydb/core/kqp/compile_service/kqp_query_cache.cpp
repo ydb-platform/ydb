@@ -14,25 +14,25 @@
 
 namespace NKikimr::NKqp {
 
-TFdwPlanFuture TKqpQueryCache::JoinOrStartFdwBuildLocked(const TFdwGenericPlanKey& key,
-    const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build, TAdaptiveLock& lock)
+TGenericPlanFuture TKqpQueryCache::JoinOrStartGenericPlanBuildLocked(const TGenericPlanKey& key,
+    const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build, TAdaptiveLock& lock)
 {
-    auto& builds = PendingFdwBuilds[key];
+    auto& builds = PendingGenericPlanBuilds[key];
     for (const auto& pending : builds) {
-        if (TFdwTableSize::Compatible(sizes, pending->Sizes)) {
+        if (TGenericPlanTableStats::Compatible(sizes, pending->Sizes)) {
             return pending->Result.GetFuture();
         }
     }
 
-    auto pending = std::make_shared<TPendingFdwBuild>(TPendingFdwBuild{sizes, NThreading::NewPromise<TFdwPlanPtr>()});
+    auto pending = std::make_shared<TPendingGenericPlanBuild>(TPendingGenericPlanBuild{sizes, NThreading::NewPromise<TGenericPlanPtr>()});
     // The intrusive reference keeps the concrete cache and its lock alive until completion.
-    build.OnFinish = [cache = TKqpQueryCachePtr(this), &lock, key, pending](TFdwPlanPtr plan) {
+    build.OnFinish = [cache = TKqpQueryCachePtr(this), &lock, key, pending](TGenericPlanPtr plan) {
         {
             TGuard<TAdaptiveLock> guard(lock);
-            auto it = cache->PendingFdwBuilds.find(key);
+            auto it = cache->PendingGenericPlanBuilds.find(key);
             Erase(it->second, pending);
             if (it->second.empty()) {
-                cache->PendingFdwBuilds.erase(it);
+                cache->PendingGenericPlanBuilds.erase(it);
             }
         }
         // Subscribers can enter the compiler again.
@@ -60,7 +60,7 @@ struct TQueryCacheEntryV2 {
     ui64 PreCboGraphBytes() const { return Record.GetPreCboEntry() ? BodyBytes : 0; }
 };
 
-using TCacheEntry = std::variant<TQueryCacheEntryV2, TFdwPlanPtr>;
+using TCacheEntry = std::variant<TQueryCacheEntryV2, TGenericPlanPtr>;
 
 class TKqpQueryCacheV2 final
     : public TKqpQueryCache
@@ -156,7 +156,7 @@ public:
         return {.Record = entry->Record, .Inserted = inserted, .Evicted = evicted};
     }
 
-    bool PublishFdwPlan(const TFdwPlanPtr& plan) override {
+    bool PublishGenericPlan(const TGenericPlanPtr& plan) override {
         if (!Enabled) {
             return false;
         }
@@ -169,17 +169,17 @@ public:
         return stored.Evicted != 0;
     }
 
-    TFdwPlanFuture FindOrStartFdwBuild(const TFdwGenericPlanKey& key,
-        const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build) override
+    TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key,
+        const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) override
     {
         build.Finish({});
         const auto now = Now();
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
-        TFdwPlanPtr hit;
+        TGenericPlanPtr hit;
         FindEntryLocked(key, [&](const TCacheEntry& entry) {
-            const auto& plan = std::get<TFdwPlanPtr>(entry);
-            if (TFdwTableSize::Compatible(sizes, plan->Sizes)) {
+            const auto& plan = std::get<TGenericPlanPtr>(entry);
+            if (TGenericPlanTableStats::Compatible(sizes, plan->Sizes)) {
                 hit = plan;
             }
             return bool(hit);
@@ -187,15 +187,15 @@ public:
         if (hit) {
             return NThreading::MakeFuture(std::move(hit));
         }
-        return JoinOrStartFdwBuildLocked(key, sizes, build, Lock);
+        return JoinOrStartGenericPlanBuildLocked(key, sizes, build, Lock);
     }
 
-    void EraseIfCurrent(const TFdwGenericPlan& candidate) override {
+    void EraseIfCurrent(const TGenericPlan& candidate) override {
         const auto now = NowFor(false);
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
         auto* entry = FindEntryLocked(candidate.Key, false, now, dropped);
-        if (entry && std::get<TFdwPlanPtr>(*entry).get() == &candidate) {
+        if (entry && std::get<TGenericPlanPtr>(*entry).get() == &candidate) {
             EraseLocked(candidate.Key, dropped);
         }
     }
@@ -367,7 +367,7 @@ private:
     }
 
     void OnDropped(const TEvicted& evicted) {
-        if (const auto* plan = std::get_if<TFdwPlanPtr>(&evicted.Value)) {
+        if (const auto* plan = std::get_if<TGenericPlanPtr>(&evicted.Value)) {
             CacheBytes -= (*plan)->ByteSize();
             return;
         }

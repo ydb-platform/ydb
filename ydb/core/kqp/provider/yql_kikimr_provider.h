@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/kqp/common/simple/fdw_plan.h>
+#include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/common/simple/table_bindings.h>
 
 #include "yql_kikimr_gateway.h"
@@ -160,8 +160,8 @@ struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const TKikimrQueryContext&) = delete;
     TKikimrQueryContext& operator=(const TKikimrQueryContext&) = delete;
 
-    std::shared_ptr<NKikimr::NKqp::TFdwPlanRequest> FdwPlan;
-    TExprNode::TPtr FdwPlanProgram;
+    std::shared_ptr<NKikimr::NKqp::TGenericPlanRequest> GenericPlan;
+    TExprNode::TPtr GenericPlanProgram;
     bool PrepareOnly = false;
 
     /*
@@ -287,7 +287,7 @@ public:
         Tables.clear();
         Bindings.reset();
         BindingsDeclaredAt.Clear();
-        FdwSlots.clear();
+        TableSlots.clear();
     }
 
     void SetTempTables(NKikimr::NKqp::TKqpTempTablesState::TConstPtr tempTablesState) {
@@ -295,7 +295,7 @@ public:
     }
 
     // Bound tables are compiled under their logical names (TTableBindings). The loader fetches the
-    // physical table and stores it under the logical name, BindFdwSlots renames the metadata back
+    // physical table and stores it under the logical name, BindTableSlots renames the metadata back
     // before the physical build, and lookups by physical path keep finding the logical entries.
     // The configuration transformer may visit the same pragma again; a second declaration is another position.
     bool SetBindings(NKikimr::NKqp::TTableBindings::TPtr bindings, const TPosition& declaredAt) {
@@ -309,17 +309,17 @@ public:
     const NKikimr::NKqp::TTableBindings* GetBindings() const {
         return Bindings.get();
     }
-    bool HasFdwSlots() const {
-        return !FdwSlots.empty();
+    bool HasTableSlots() const {
+        return !TableSlots.empty();
     }
     // True for a logical name or a path under it.
     bool IsBoundPath(TStringBuf path) const {
         return Bindings && Bindings->IsBound(path);
     }
     // Physical path of a logical name or of a table under it; any other path unchanged.
-    TString ResolveFdwSlotPath(TStringBuf path) const;
-    void RecordFdwSlot(const TString& slotPath, const TString& realPath);
-    void BindFdwSlots();
+    TString ResolveTableSlotPath(TStringBuf path) const;
+    void RecordTableSlot(const TString& slotPath, const TString& realPath);
+    void BindTableSlots();
 
 private:
     TString TableKey(TStringBuf table) const;
@@ -328,7 +328,7 @@ private:
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
     NKikimr::NKqp::TTableBindings::TPtr Bindings;
     TMaybe<std::pair<ui32, ui32>> BindingsDeclaredAt; // row, column of the pragma
-    THashMap<TString, TString> FdwSlots; // canonical physical path -> logical key
+    THashMap<TString, TString> TableSlots; // canonical physical path -> logical key
 
     THashMap<TString, TString> IndexTableToMainTable;
 };

@@ -103,7 +103,7 @@ protected:
     void ReportCompileRequestRejected();
     void ReportCompileRequestTimeout();
     void ReportCompileDurations(TDuration duration, TDuration cpuTime);
-    void ReportFdwTempTablePlanHit();
+    void ReportGenericPlanHit();
     void ReportCompileNewRBOSuccess();
     void ReportCompileNewRBOFailed();
     void ReportRecompileRequestGet();
@@ -202,7 +202,7 @@ protected:
 
     // Compile service
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheHits;
-    ::NMonitoring::TDynamicCounters::TCounterPtr FdwTempTablePlanHits;
+    ::NMonitoring::TDynamicCounters::TCounterPtr GenericPlanHits;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheMisses;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileRequestsCompile;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileRequestsGet;
@@ -342,7 +342,7 @@ public:
     void ReportCompileRequestRejected(TKqpDbCountersPtr dbCounters);
     void ReportCompileRequestTimeout(TKqpDbCountersPtr dbCounters);
     void ReportCompileDurations(TKqpDbCountersPtr dbCounters, TDuration duration, TDuration cpuTime);
-    void ReportFdwTempTablePlanHit(TKqpDbCountersPtr dbCounters);
+    void ReportGenericPlanHit(TKqpDbCountersPtr dbCounters);
     void ReportCompileNewRBOSuccess(TKqpDbCountersPtr dbCounters);
     void ReportCompileNewRBOFailed(TKqpDbCountersPtr dbCounters);
     void ReportRecompileRequestGet(TKqpDbCountersPtr dbCounters);

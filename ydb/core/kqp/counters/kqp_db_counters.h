@@ -92,7 +92,7 @@ namespace NKqp {
     XX(DB_KQP_QUERIES_WITH_FULL_SCAN, QueriesWithFullScan) \
     XX(DB_KQP_YDB_RESPONSE_BYTES, YdbResponseBytes) \
     XX(DB_KQP_CREATE_SESSION_REQ, CreateSessionRequests) \
-    XX(DB_KQP_FDW_TEMP_TABLE_PLAN_HITS, FdwTempTablePlanHits)
+    XX(DB_KQP_GENERIC_PLAN_HITS, GenericPlanHits)
 
 #define DB_KQP_HISTOGRAM_COUNTERS_MAP(XX) \
     XX(DB_KQP_QUERY_LATENCY_EXECUTE, QueryLatencies[NKikimrKqp::QUERY_ACTION_EXECUTE]) \

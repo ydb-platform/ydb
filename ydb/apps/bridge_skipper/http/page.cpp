@@ -364,12 +364,14 @@ constexpr TStringBuf Javascript = R"js(
                 available:false,reason:'Assessment unavailable'
             };
             // Rejoin uses current participant evidence, not the disconnected target's retained health.
-            const expired=a.available&&(evidenceExpired(card.state_evidence)
-                ||b.dataset.action!=='rejoin'&&evidenceExpired(e));
-            b.disabled=!a.available||expired;
+            const stateExpired=evidenceExpired(card.state_evidence);
+            const targetExpired=b.dataset.action!=='rejoin'&&evidenceExpired(e);
+            b.disabled=!a.available||stateExpired||targetExpired;
             text(b,a.label||'');
             const reason=b.parentNode.querySelector('.action-reason');
-            text(reason,b.disabled?(expired?'Fresh coherent observations required':a.reason):'');
+            const expiredReason=!stateExpired&&b.dataset.action==='switchover'
+                ?'Fresh target assessment required':'Fresh coherent observations required';
+            text(reason,b.disabled?(a.available?expiredReason:a.reason):'');
             b.parentNode.title=b.disabled?reason.textContent:'';
             if(b.disabled)b.parentNode.tabIndex=0;
             else b.parentNode.removeAttribute('tabindex')

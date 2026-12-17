@@ -654,7 +654,7 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         UNIT_ASSERT_VALUES_EQUAL(unknown.field_count(), 1);
         const auto& field = unknown.field(0);
         UNIT_ASSERT_VALUES_EQUAL(field.number(), 100);
-        UNIT_ASSERT_VALUES_EQUAL(field.type(), google::protobuf::UnknownField::TYPE_VARINT);
+        UNIT_ASSERT(field.type() == google::protobuf::UnknownField::TYPE_VARINT);
         UNIT_ASSERT_VALUES_EQUAL(field.varint(), 1);
 
         TOperation rejected;

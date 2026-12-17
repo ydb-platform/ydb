@@ -2024,7 +2024,7 @@ Y_UNIT_TEST_SUITE(KqpIndexes) {
         }
     }
 
-    static TKikimrSettings IndexOrderSettings(bool newRbo) {
+    static TKikimrSettings IndexReadSettings(bool newRbo) {
         TKikimrSettings settings;
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(newRbo);
@@ -2034,7 +2034,7 @@ Y_UNIT_TEST_SUITE(KqpIndexes) {
     }
 
     Y_UNIT_TEST_TWIN(SecondaryIndexOrderBy, NewRbo) {
-        TKikimrRunner kikimr(IndexOrderSettings(NewRbo));
+        TKikimrRunner kikimr(IndexReadSettings(NewRbo));
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
 
@@ -2409,7 +2409,7 @@ Y_UNIT_TEST_SUITE(KqpIndexes) {
     }
 
     Y_UNIT_TEST_TWIN(SecondaryIndexOrderBy2, NewRbo) {
-        TKikimrRunner kikimr(IndexOrderSettings(NewRbo));
+        TKikimrRunner kikimr(IndexReadSettings(NewRbo));
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
 
@@ -4374,9 +4374,8 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         CreateTableWithIndexSQL(EIndexTypeSql::GlobalAsync);
     }
 
-    void SelectFromAsyncIndexedTable() {
-        auto settings = TKikimrSettings();
-        TKikimrRunner kikimr(settings);
+    Y_UNIT_TEST_TWIN(SelectFromAsyncIndexedTable, NewRbo) {
+        TKikimrRunner kikimr(IndexReadSettings(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -4420,10 +4419,14 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                     << ", issues# " << result.GetIssues().ToString());
             }
         }
-    }
 
-    Y_UNIT_TEST(SelectFromAsyncIndexedTable) {
-        SelectFromAsyncIndexedTable();
+        const auto limited = Q_("SELECT Value FROM `/Root/TestTable` VIEW SecondaryIndex WHERE Index == 1 LIMIT 1;");
+        const auto explain = session.ExplainDataQuery(limited).GetValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        UNIT_ASSERT_C(explain.GetAst().contains("KqpCnStreamLookup"), explain.GetAst());
+        UNIT_ASSERT_C(explain.GetAst().contains("ItemsLimit"), explain.GetAst());
+        const auto result = session.ExecuteDataQuery(limited, TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(SelectFromIndexesAndFreeSpaceLogicDoesntTimeout) {
@@ -5143,8 +5146,8 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         CompareYson(R"([[[1];[1];["Payload1"]];[[5];[5];["Payload5"]]])", FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST(IndexFilterPushDown) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(IndexFilterPushDown, NewRbo) {
+        TKikimrRunner kikimr(IndexReadSettings(NewRbo));
 
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -5221,6 +5224,23 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         AssertTableStats(result, "/Root/SecondaryKeys/Index/indexImplTable", {
             .ExpectedReads = 1
         });
+
+        // The first key fails the predicate on the main table. Limiting the keys would lose Value1.
+        result = session.ExecuteDataQuery(Q1_(R"(
+            SELECT Value FROM `/Root/SecondaryKeys` VIEW Index
+            WHERE Fk = 0 AND Value = "Value1" LIMIT 1;
+        )"), TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(R"([[["Value1"]]])", FormatResultSetYson(result.GetResultSet(0)));
+
+        // A whole-index read also skips keys before fetching the main rows.
+        result = session.ExecuteDataQuery(Q1_(R"(
+            SELECT Value FROM `/Root/SecondaryKeys` VIEW Index LIMIT 1 OFFSET 1;
+        )"), TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 1);
+        AssertTableReads(result, "/Root/SecondaryKeys/Index/indexImplTable", 2);
+        AssertTableReads(result, "/Root/SecondaryKeys", 1);
     }
     Y_UNIT_TEST(IndexTopSortPushDown) {
         TKikimrRunner kikimr;
@@ -6652,10 +6672,8 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         }
     }
 
-    Y_UNIT_TEST(TakePushedBeforeLookupOnCoveringIndex) {
-        auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
-        TKikimrRunner kikimr(serverSettings);
+    Y_UNIT_TEST_TWIN(TakePushedBeforeLookupOnCoveringIndex, NewRbo) {
+        TKikimrRunner kikimr(IndexReadSettings(NewRbo));
 
         auto queryClient = kikimr.GetQueryClient();
 
@@ -6779,6 +6797,21 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 "Column rename of a non-covered column should not prevent Take pushdown. "
                 "Got index reads: " << indexTableReads << ", main table reads: " << mainTableReads);
         }
+
+        // d3 fails the index filter. The third qualifying key is d6, beyond the first limit + offset entries.
+        auto result = queryClient.ExecuteQuery(query + " OFFSET 1",
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx(),
+            NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Basic)).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        TResultSetParser parser(result.GetResultSet(0));
+        TSet<TString> ids;
+        while (parser.TryNextRow()) {
+            ids.insert(TString(parser.ColumnParser(0).GetUtf8()));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ids.size(), 2u);
+        UNIT_ASSERT(ids.contains("d2"));
+        UNIT_ASSERT(ids.contains("d6"));
+        AssertTableStats(result, "/Root/MainTable", {.ExpectedReads = 2});
     }
 
     Y_UNIT_TEST(SimpleViewAutoSelectIndex) {
@@ -7264,8 +7297,8 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         }
     }
 
-    Y_UNIT_TEST(AutoSelectIndexWithParameterizedLimitOffset) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+    Y_UNIT_TEST_TWIN(AutoSelectIndexWithParameterizedLimitOffset, NewRbo) {
+        TKikimrRunner kikimr(IndexReadSettings(NewRbo).SetWithSampleTables(false));
         auto queryClient = kikimr.GetQueryClient();
 
         {
@@ -7309,6 +7342,31 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         auto explainSettings = NYdb::NQuery::TExecuteQuerySettings()
             .ExecMode(NYdb::NQuery::EExecMode::Explain);
 
+        const auto execSettings = NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Basic);
+        auto checkPlan = [&](const TString& query, bool expectReadLimit) {
+            auto result = queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), explainSettings).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(result.GetStats());
+            const auto ast = result.GetStats()->GetAst();
+            UNIT_ASSERT(ast);
+            UNIT_ASSERT_C(ast->contains("ix_exec_dt/indexImplTable"), *ast);
+            UNIT_ASSERT_C(ast->contains("KqpCnStreamLookup"), *ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast->contains("ItemsLimit"), expectReadLimit, *ast);
+
+            const auto plan = result.GetStats()->GetPlan();
+            UNIT_ASSERT(plan);
+            NJson::TJsonValue planJson;
+            NJson::ReadJsonTree(*plan, &planJson, true);
+            UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable"), 1, *plan);
+            UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(planJson, "Table", NewRbo ? "/Root/documents" : "documents"), 1, *plan);
+            // Only the legacy JSON includes parameterized read limits. Both ASTs expose ItemsLimit.
+            if (!NewRbo) {
+                const auto scan = FindPlanNodeByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable");
+                UNIT_ASSERT_C(scan.IsDefined(), *plan);
+                UNIT_ASSERT_VALUES_EQUAL_C(!FindPlanNodes(scan, "ReadLimit").empty(), expectReadLimit, *plan);
+            }
+        };
+
         // No ORDER BY, LIMIT only: ReadLimit must be pushed to index scan
         {
             TString query = R"(
@@ -7320,40 +7378,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 LIMIT $limit;
             )";
 
-            auto explainResult = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::NoTx(), explainSettings).ExtractValueSync();
-            UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
-
-            UNIT_ASSERT(explainResult.GetStats());
-            auto ast = explainResult.GetStats()->GetAst();
-            UNIT_ASSERT(ast);
-            Cerr << "AST (no ORDER BY, LIMIT only): " << *ast << Endl;
-
-            UNIT_ASSERT_C(ast->contains("ix_exec_dt/indexImplTable"),
-                "Expected index auto-select on ix_exec_dt in AST: " << *ast);
-            UNIT_ASSERT_C(ast->contains("ItemsLimit"),
-                "Expected limit pushed to index read (ItemsLimit in KqpRowsSourceSettings): " << *ast);
-            UNIT_ASSERT_C(ast->contains("KqpCnStreamLookup"),
-                "Expected stream lookup to main table for uncovered columns: " << *ast);
-
-            auto plan = explainResult.GetStats()->GetPlan();
-            UNIT_ASSERT(plan);
-            Cerr << "Plan (no ORDER BY, LIMIT only): " << *plan << Endl;
-
-            NJson::TJsonValue planJson;
-            NJson::ReadJsonTree(*plan, &planJson, true);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable"), 1,
-                "Expected index auto-select on ix_exec_dt, plan: " << *plan);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents"), 1,
-                "Expected main table lookup for uncovered columns, plan: " << *plan);
-
-            auto indexScan = FindPlanNodeByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable");
-            UNIT_ASSERT_C(indexScan.IsDefined(), "Index scan node not found in plan");
-            auto readLimits = FindPlanNodes(indexScan, "ReadLimit");
-            UNIT_ASSERT_C(!readLimits.empty(),
-                "Expected ReadLimit pushed to index scan with LIMIT only, plan: " << *plan);
+            checkPlan(query, /*expectReadLimit=*/true);
 
             auto params = TParamsBuilder()
                 .AddParam("$dt").Timestamp(TInstant::ParseIso8601("2025-03-01T00:00:00Z")).Build()
@@ -7361,9 +7386,11 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 .Build();
 
             auto result = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
+                query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params, execSettings).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 3);
+            AssertTableStats(result, "/Root/documents/ix_exec_dt/indexImplTable", {.ExpectedReads = 3});
+            AssertTableStats(result, "/Root/documents", {.ExpectedReads = 3});
         }
 
         // No ORDER BY, LIMIT + OFFSET: ReadLimit must also be pushed to index scan
@@ -7378,40 +7405,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 LIMIT $limit OFFSET $offset;
             )";
 
-            auto explainResult = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::NoTx(), explainSettings).ExtractValueSync();
-            UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
-
-            UNIT_ASSERT(explainResult.GetStats());
-            auto ast = explainResult.GetStats()->GetAst();
-            UNIT_ASSERT(ast);
-            Cerr << "AST (no ORDER BY, LIMIT+OFFSET): " << *ast << Endl;
-
-            UNIT_ASSERT_C(ast->contains("ix_exec_dt/indexImplTable"),
-                "Expected index auto-select on ix_exec_dt in AST: " << *ast);
-            UNIT_ASSERT_C(ast->contains("ItemsLimit"),
-                "Expected limit pushed to index read (ItemsLimit in KqpRowsSourceSettings): " << *ast);
-            UNIT_ASSERT_C(ast->contains("KqpCnStreamLookup"),
-                "Expected stream lookup to main table for uncovered columns: " << *ast);
-
-            auto plan = explainResult.GetStats()->GetPlan();
-            UNIT_ASSERT(plan);
-            Cerr << "Plan (no ORDER BY, LIMIT+OFFSET): " << *plan << Endl;
-
-            NJson::TJsonValue planJson;
-            NJson::ReadJsonTree(*plan, &planJson, true);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable"), 1,
-                "Expected index auto-select on ix_exec_dt, plan: " << *plan);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents"), 1,
-                "Expected main table lookup for uncovered columns, plan: " << *plan);
-
-            auto indexScan = FindPlanNodeByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable");
-            UNIT_ASSERT_C(indexScan.IsDefined(), "Index scan node not found in plan");
-            auto readLimits = FindPlanNodes(indexScan, "ReadLimit");
-            UNIT_ASSERT_C(!readLimits.empty(),
-                "Expected ReadLimit pushed to index scan with LIMIT+OFFSET, plan: " << *plan);
+            checkPlan(query, /*expectReadLimit=*/true);
 
             auto params = TParamsBuilder()
                 .AddParam("$dt").Timestamp(TInstant::ParseIso8601("2025-03-01T00:00:00Z")).Build()
@@ -7420,9 +7414,11 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 .Build();
 
             auto result = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
+                query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params, execSettings).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 2);
+            AssertTableStats(result, "/Root/documents/ix_exec_dt/indexImplTable", {.ExpectedReads = 4});
+            AssertTableStats(result, "/Root/documents", {.ExpectedReads = 2});
         }
 
         // ORDER BY id (aligned with index sort) with parameterized LIMIT
@@ -7441,40 +7437,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 LIMIT $limit;
             )";
 
-            auto explainResult = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::NoTx(), explainSettings).ExtractValueSync();
-            UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
-
-            UNIT_ASSERT(explainResult.GetStats());
-            auto ast = explainResult.GetStats()->GetAst();
-            UNIT_ASSERT(ast);
-            Cerr << "AST (ORDER BY id, LIMIT only): " << *ast << Endl;
-
-            UNIT_ASSERT_C(ast->contains("ix_exec_dt/indexImplTable"),
-                "Expected index auto-select on ix_exec_dt in AST: " << *ast);
-            UNIT_ASSERT_C(ast->contains("ItemsLimit"),
-                "Expected limit pushed to index read (ItemsLimit in KqpRowsSourceSettings): " << *ast);
-            UNIT_ASSERT_C(ast->contains("KqpCnStreamLookup"),
-                "Expected stream lookup to main table for uncovered columns: " << *ast);
-
-            auto plan = explainResult.GetStats()->GetPlan();
-            UNIT_ASSERT(plan);
-            Cerr << "Plan (ORDER BY id, LIMIT only): " << *plan << Endl;
-
-            NJson::TJsonValue planJson;
-            NJson::ReadJsonTree(*plan, &planJson, true);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable"), 1,
-                "Expected index auto-select on ix_exec_dt, plan: " << *plan);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents"), 1,
-                "Expected main table lookup for uncovered columns, plan: " << *plan);
-
-            auto indexScan = FindPlanNodeByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable");
-            UNIT_ASSERT_C(indexScan.IsDefined(), "Index scan node not found in plan");
-            auto readLimits = FindPlanNodes(indexScan, "ReadLimit");
-            UNIT_ASSERT_C(!readLimits.empty(),
-                "Expected ReadLimit pushed to index scan with LIMIT only, plan: " << *plan);
+            checkPlan(query, /*expectReadLimit=*/true);
 
             auto params = TParamsBuilder()
                 .AddParam("$dt").Timestamp(TInstant::ParseIso8601("2025-03-01T00:00:00Z")).Build()
@@ -7507,40 +7470,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 LIMIT $limit OFFSET $offset;
             )";
 
-            auto explainResult = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::NoTx(), explainSettings).ExtractValueSync();
-            UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
-
-            UNIT_ASSERT(explainResult.GetStats());
-            auto ast = explainResult.GetStats()->GetAst();
-            UNIT_ASSERT(ast);
-            Cerr << "AST (ORDER BY id, LIMIT+OFFSET): " << *ast << Endl;
-
-            UNIT_ASSERT_C(ast->contains("ix_exec_dt/indexImplTable"),
-                "Expected index auto-select on ix_exec_dt in AST: " << *ast);
-            UNIT_ASSERT_C(ast->contains("ItemsLimit"),
-                "Expected limit pushed to index read (ItemsLimit in KqpRowsSourceSettings): " << *ast);
-            UNIT_ASSERT_C(ast->contains("KqpCnStreamLookup"),
-                "Expected stream lookup to main table for uncovered columns: " << *ast);
-
-            auto plan = explainResult.GetStats()->GetPlan();
-            UNIT_ASSERT(plan);
-            Cerr << "Plan (ORDER BY id, LIMIT+OFFSET): " << *plan << Endl;
-
-            NJson::TJsonValue planJson;
-            NJson::ReadJsonTree(*plan, &planJson, true);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable"), 1,
-                "Expected index auto-select on ix_exec_dt, plan: " << *plan);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents"), 1,
-                "Expected main table lookup for uncovered columns, plan: " << *plan);
-
-            auto indexScan = FindPlanNodeByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable");
-            UNIT_ASSERT_C(indexScan.IsDefined(), "Index scan node not found in plan");
-            auto readLimits = FindPlanNodes(indexScan, "ReadLimit");
-            UNIT_ASSERT_C(!readLimits.empty(),
-                "Expected ReadLimit pushed to index scan with LIMIT+OFFSET, plan: " << *plan);
+            checkPlan(query, /*expectReadLimit=*/true);
 
             auto params = TParamsBuilder()
                 .AddParam("$dt").Timestamp(TInstant::ParseIso8601("2025-03-01T00:00:00Z")).Build()
@@ -7572,30 +7502,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 LIMIT $limit;
             )";
 
-            auto explainResult = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::NoTx(), explainSettings).ExtractValueSync();
-            UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
-
-            UNIT_ASSERT(explainResult.GetStats());
-            auto ast = explainResult.GetStats()->GetAst();
-            UNIT_ASSERT(ast);
-            Cerr << "AST (ORDER BY num DESC, LIMIT): " << *ast << Endl;
-
-            auto plan = explainResult.GetStats()->GetPlan();
-            UNIT_ASSERT(plan);
-            Cerr << "Plan (ORDER BY num DESC, LIMIT): " << *plan << Endl;
-
-            NJson::TJsonValue planJson;
-            NJson::ReadJsonTree(*plan, &planJson, true);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable"), 1,
-                "Expected index auto-select on ix_exec_dt, plan: " << *plan);
-
-            auto indexScan = FindPlanNodeByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable");
-            UNIT_ASSERT_C(indexScan.IsDefined(), "Index scan node not found in plan");
-            auto readLimits = FindPlanNodes(indexScan, "ReadLimit");
-            UNIT_ASSERT_C(readLimits.empty(),
-                "ReadLimit should NOT be pushed when ORDER BY doesn't align with index, plan: " << *plan);
+            checkPlan(query, /*expectReadLimit=*/false);
 
             auto params = TParamsBuilder()
                 .AddParam("$dt").Timestamp(TInstant::ParseIso8601("2025-03-01T00:00:00Z")).Build()
@@ -7625,30 +7532,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 LIMIT $limit OFFSET $offset;
             )";
 
-            auto explainResult = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::NoTx(), explainSettings).ExtractValueSync();
-            UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
-
-            UNIT_ASSERT(explainResult.GetStats());
-            auto ast = explainResult.GetStats()->GetAst();
-            UNIT_ASSERT(ast);
-            Cerr << "AST (ORDER BY num DESC, LIMIT+OFFSET): " << *ast << Endl;
-
-            auto plan = explainResult.GetStats()->GetPlan();
-            UNIT_ASSERT(plan);
-            Cerr << "Plan (ORDER BY num DESC, LIMIT+OFFSET): " << *plan << Endl;
-
-            NJson::TJsonValue planJson;
-            NJson::ReadJsonTree(*plan, &planJson, true);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable"), 1,
-                "Expected index auto-select on ix_exec_dt, plan: " << *plan);
-
-            auto indexScan = FindPlanNodeByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable");
-            UNIT_ASSERT_C(indexScan.IsDefined(), "Index scan node not found in plan");
-            auto readLimits = FindPlanNodes(indexScan, "ReadLimit");
-            UNIT_ASSERT_C(readLimits.empty(),
-                "ReadLimit should NOT be pushed when ORDER BY doesn't align with index, plan: " << *plan);
+            checkPlan(query, /*expectReadLimit=*/false);
 
             auto params = TParamsBuilder()
                 .AddParam("$dt").Timestamp(TInstant::ParseIso8601("2025-03-01T00:00:00Z")).Build()
@@ -7682,27 +7566,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
                 LIMIT $limit OFFSET $offset;
             )";
 
-            auto explainResult = queryClient.ExecuteQuery(
-                query, NYdb::NQuery::TTxControl::NoTx(), explainSettings).ExtractValueSync();
-            UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
-
-            UNIT_ASSERT(explainResult.GetStats());
-            auto ast = explainResult.GetStats()->GetAst();
-            UNIT_ASSERT(ast);
-            Cerr << "AST (WHERE exec_dt + sys_state, ORDER BY id, LIMIT+OFFSET): " << *ast << Endl;
-
-            UNIT_ASSERT_C(ast->contains("ix_exec_dt/indexImplTable"),
-                "Expected index auto-select on ix_exec_dt in AST: " << *ast);
-
-            auto plan = explainResult.GetStats()->GetPlan();
-            UNIT_ASSERT(plan);
-            Cerr << "Plan (WHERE exec_dt + sys_state, ORDER BY id, LIMIT+OFFSET): " << *plan << Endl;
-
-            NJson::TJsonValue planJson;
-            NJson::ReadJsonTree(*plan, &planJson, true);
-            UNIT_ASSERT_VALUES_EQUAL_C(
-                CountPlanNodesByKv(planJson, "Table", "documents/ix_exec_dt/indexImplTable"), 1,
-                "Expected index auto-select on ix_exec_dt, plan: " << *plan);
+            checkPlan(query, /*expectReadLimit=*/false);
 
             auto params = TParamsBuilder()
                 .AddParam("$dt").Timestamp(TInstant::ParseIso8601("2025-03-01T00:00:00Z")).Build()

@@ -1309,8 +1309,11 @@ Y_UNIT_TEST_SUITE(TLifecyclePlanning) {
             c.Confirmations, stable, {}, c.Endpoints).Plan);
         selection.View->Pending.reset();
         selection.View->Piles["d"] = EPileState::NotSynchronized;
-        UNIT_ASSERT(!PlanLifecycle(EOperationKind::Rejoin, "d", selection, c.Health,
-            c.Confirmations, stable, {}, c.Endpoints).Plan);
+        c.Health.Piles["d"] = Verdict(EPileVerdict::Replicating);
+        const auto repeated = PlanLifecycle(EOperationKind::Rejoin, "d", selection, c.Health,
+            c.Confirmations, stable, {}, c.Endpoints);
+        UNIT_ASSERT(!repeated.Plan);
+        UNIT_ASSERT_VALUES_EQUAL(repeated.Reason, "Rejoin requires DISCONNECTED; repeating it resets synchronization");
     }
 }
 

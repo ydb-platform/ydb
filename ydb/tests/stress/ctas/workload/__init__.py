@@ -4,7 +4,6 @@ import time
 import threading
 
 from ydb.tests.stress.common.common import WorkloadBase, run_thread_workloads
-from ydb.tests.stress.common.instrumented_pools import maybe_extended_retry_settings
 
 
 class WorkloadCtas(WorkloadBase):
@@ -70,49 +69,18 @@ class WorkloadCtas(WorkloadBase):
             FROM `{prev_table_path2}`
         """
 
-    def _execute(self, sql):
-        with self.client.session_pool.checkout(timeout=5) as session:
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            settings = ydb.BaseRequestSettings().with_timeout(remaining)
-            return list(session.execute(sql, settings=settings))
-
-    def _query(self, sql, is_ddl):
-        metrics = self.client.metrics_collector
-        operation = 'ddl' if is_ddl else 'dml'
-        # Use the SDK retry policy, but wake up from backoff when the timer expires.
-        try:
-            for step in ydb.retry_operation_impl(self._execute, maybe_extended_retry_settings(), sql):
-                if isinstance(step, ydb.YdbRetryOperationSleepOpt):
-                    if self.stop.wait(step.timeout):
-                        return None
-                    continue
-                if metrics and step.result is not None:
-                    metrics.record_query(operation, True, stress_util_name=self.client.full_name)
-                return step.result
-        except Exception as error:
-            if isinstance(error, ydb.DeadlineExceed) and time.monotonic() >= self.deadline:
-                return None
-            if metrics:
-                metrics.record_query(operation, False, type(error).__name__, self.client.full_name)
-            raise
-
-    def prepare(self):
+    def _loop(self):
         for _ in range(2):
-            if self._query(self.get_create_query(), True) is None:
+            if self.client.query(self.get_create_query(), True, deadline=self.deadline) is None:
                 return
             self.tables_count += 1
 
-    def _loop(self):
-        self.prepare()
-
         while not self.is_stop_requested():
-            if self._query(self.get_ctas_query(), True) is None:
+            if self.client.query(self.get_ctas_query(), True, deadline=self.deadline) is None:
                 return
 
             table_path = self.get_table_path(self.table_name + str(self.tables_count))
-            result = self._query(f"SELECT COUNT(*) as cnt FROM `{table_path}`", False)
+            result = self.client.query(f"SELECT COUNT(*) as cnt FROM `{table_path}`", False, deadline=self.deadline)
             if result is None:
                 return
             actual = result[0].rows[0]['cnt']

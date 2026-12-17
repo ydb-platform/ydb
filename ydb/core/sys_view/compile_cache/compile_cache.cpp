@@ -511,8 +511,7 @@ private:
             ++NodesSucceeded;
         }
 
-        LastResponse = std::move(record);
-        ProcessRows();
+        ProcessRows(record);
     }
 
     void HandleNodeRequestTimeout(TEvPrivate::TEvNodeRequestTimeout::TPtr& ev) {
@@ -564,11 +563,13 @@ private:
         ReplyErrorAndDie(Ydb::StatusIds::UNSUPPORTED, issues);
     }
 
-    void ProcessRows() {
+    // The response lives only for this call: between pages the scanner keeps the
+    // continuation token, not the protobuf page.
+    void ProcessRows(NKikimrKqp::TEvListCompileCacheQueriesResponse& response) {
         auto batch = MakeHolder<NKqp::TEvKqpCompute::TEvScanData>(ScanId);
-        auto nodeId = LastResponse.GetNodeId();
+        auto nodeId = response.GetNodeId();
 
-        for (auto& entry : *LastResponse.MutableCacheCacheQueries()) {
+        for (auto& entry : *response.MutableCacheCacheQueries()) {
             if (!CanAccessEntry(entry)) {
                 continue;
             }
@@ -593,12 +594,12 @@ private:
             cells.clear();
         }
 
-        if (LastResponse.GetFinished()) {
+        if (response.GetFinished()) {
             PendingNodes.pop_front();
             ContinuationToken = TString();
             batch->Finished = PendingNodes.empty();
         } else {
-            ContinuationToken = LastResponse.GetContinuationToken();
+            ContinuationToken = response.GetContinuationToken();
         }
 
         PendingRequest = false;
@@ -634,7 +635,6 @@ private:
     bool PendingNodesInitialized = false;
     std::vector<TExtractor> ColumnsExtractors;
     std::vector<ui32> ColumnsToRead;
-    NKikimrKqp::TEvListCompileCacheQueriesResponse LastResponse;
 
     TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
     bool IsAdmin = false;

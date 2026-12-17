@@ -6,6 +6,8 @@ inputs:
     description: "limit build and test to specific target"
   build_preset:
     type: string
+    required: true
+    description: Required for status names, test policy and S3 paths even when build_profile is set.
   build_profile:
     description: Optional named build profile
     default: ""
@@ -75,6 +77,16 @@ defaults:
 runs:
   using: "composite"
   steps:
+    - name: Validate build preset
+      shell: bash
+      env:
+        BUILD_PRESET: ${{ inputs.build_preset }}
+      run: |
+        if [[ -z "${BUILD_PRESET//[[:space:]]/}" ]]; then
+          echo "::error::build_preset is required even when build_profile is set"
+          exit 1
+        fi
+
     - name: Configure runner limits
       shell: bash
       run: |

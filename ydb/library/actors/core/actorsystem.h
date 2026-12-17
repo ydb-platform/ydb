@@ -14,6 +14,7 @@
 
 #include <util/generic/vector.h>
 #include <util/datetime/base.h>
+#include <util/system/condvar.h>
 #include <util/system/mutex.h>
 
 #include <memory>
@@ -168,7 +169,8 @@ namespace NActors {
     public:
         const ui32 NodeId;
 
-        // May outlive the actor system. Sends are disabled before its pools stop.
+        // May outlive the actor system. Accepts sends once dispatch is ready and
+        // until shutdown begins.
         class TSafeSender {
         public:
             bool Send(std::unique_ptr<IEventHandle> event) const;
@@ -176,6 +178,8 @@ namespace NActors {
         private:
             friend class TSafeSenderSubSystem;
             mutable TMutex Lock;
+            mutable TCondVar SendsDrained;
+            mutable size_t ActiveSends = 0;
             TActorSystem* System = nullptr;
         };
 

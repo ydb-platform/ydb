@@ -2,6 +2,7 @@
 
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -459,6 +460,67 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 0, 0, 0);
     }
 
+    Y_UNIT_TEST(ExpiredStrictHeadInAnotherQueueCannotDelayGrantPastRelease) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto client = runtime.AllocateEdgeActor();
+        auto config = MakeTestConfig();
+        config.MutableResourceLimit()->SetCpu(100);
+        config.MutableResourceLimit()->SetMemory(100);
+        auto* scan = config.MutableQueues(3);
+        scan->SetWeight(40);
+        scan->SetStrictMemoryLimit(true);
+        scan->MutableLimit()->SetMemory(100);
+        auto* holdingQueue = config.AddQueues();
+        holdingQueue->SetName("holding");
+        holdingQueue->SetWeight(1);
+        auto* holdingTask = config.AddTasks();
+        holdingTask->SetName("holding");
+        holdingTask->SetQueueName("holding");
+        holdingTask->SetDefaultDuration(TDuration::Seconds(10).GetValue());
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        const auto broker = runtime.Register(CreateResourceBrokerActor(config, counters));
+        WaitForBootstrap(runtime);
+
+        SubmitTask(runtime, broker, client, 1, 100, 60, "holding", 0);
+        WaitForResourceAllocation(runtime, 1);
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(2, "strict", TResourceValues{{1, 80}}, "scan", 0, nullptr);
+        auto reservation = submit->MakeReservation(*runtime.GetActorSystem(0), client, broker);
+        const auto lease = *submit->Task.OwnerLease;
+        runtime.Send(new IEventHandle(broker, client, submit.Release()));
+        SubmitTask(runtime, broker, client, 3, 1, 0, "compaction1", 0);
+        SubmitTask(runtime, broker, client, 4, 99, 20, "compaction0", 0);
+        SubmitTask(runtime, broker, client, 5, 99, 0, "unknown", 0);
+        const auto instant = GetInstantResourceBroker(runtime, broker, client);
+        CheckCounters(counters, "queue", "total", 100, 60, 0, 4, 1);
+
+        TVector<ui64> granted;
+        size_t releases = 0;
+        auto filter = runtime.SetEventFilter([&](auto&, auto& event) {
+            if (event->GetTypeRewrite() == TEvResourceBroker::TEvResourceAllocated::EventType) {
+                auto id = event->template Get<TEvResourceBroker::TEvResourceAllocated>()->TaskId;
+                granted.push_back(id);
+                if (id == 3) {
+                    reservation = {};
+                }
+            } else if (event->GetTypeRewrite() == TEvResourceBroker::TEvReleaseReservation::EventType) {
+                if (event->template Get<TEvResourceBroker::TEvReleaseReservation>()->TaskId == 2) {
+                    ++releases;
+                }
+            }
+            return false;
+        });
+        UNIT_ASSERT(instant->ReduceTaskResourcesInstant(1, {100, 0}, client));
+        UNIT_ASSERT(lease.expired());
+        UNIT_ASSERT_VALUES_EQUAL(releases, 1);
+        GetInstantResourceBroker(runtime, broker, client, true);
+        runtime.SetEventFilter(std::move(filter));
+        CheckCounters(counters, "queue", "queue_scan", 0, 0, 0, 0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(granted, (TVector<ui64>{3, 4}));
+        CheckCounters(counters, "queue", "queue_compaction0", 99, 20, 0, 0, 1);
+        CheckCounters(counters, "queue", "queue_default", 0, 0, 0, 1, 0);
+    }
+
     Y_UNIT_TEST(QueuedManagedReservationCancelsBeforeAllocation) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);
@@ -572,12 +634,22 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         GetInstantResourceBroker(runtime, broker, client, true);
         CheckCounters(counters, "queue", "queue_scan", 400, 100, 1, 0, 1);
 
-        releases.Stop();
         replacement = {};
-        runtime.WaitFor("replacement finished", [&] {
-            return counters->GetSubgroup("queue", "queue_scan")->GetCounter("InFlyTasks")->Val() == 0;
-        }, TDuration::Seconds(10));
+        runtime.WaitFor("replacement finish held", [&] { return !releases.empty(); }, TDuration::Seconds(10));
+        releases.Unblock();
+        GetInstantResourceBroker(runtime, broker, client, true);
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 2, 0, 0);
+
+        auto replacedByLegacy = submit();
+        WaitForResourceAllocation(runtime, 1);
+        replacedByLegacy = {};
+        runtime.WaitFor("finish held before legacy replacement", [&] { return !releases.empty(); }, TDuration::Seconds(10));
+        FinishTask(runtime, broker, client, 1);
+        SubmitTask(runtime, broker, client, 1, 400, 100, "scan", 0);
+        WaitForResourceAllocation(runtime, 1);
+        releases.Stop().Unblock();
+        GetInstantResourceBroker(runtime, broker, client, true);
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 3, 0, 1);
     }
 
     Y_UNIT_TEST(SuccessfulReservationFinishesAtTheOriginalBroker) {
@@ -640,6 +712,37 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         UNIT_ASSERT(!sender->Send(std::make_unique<IEventHandle>(MakeResourceBrokerID(), client,
             new TEvResourceBroker::TEvFinishTask(1, true))));
         reservation = {};
+    }
+
+    Y_UNIT_TEST(ManagedSubmissionRejectsCookiesBeforeAdmission) {
+        struct TCookie : public TThrRefBase {
+            TResourceReservation Reservation;
+        };
+
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto client = runtime.AllocateEdgeActor();
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        const auto broker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), counters));
+        WaitForBootstrap(runtime);
+        auto& system = *runtime.GetActorSystem(0);
+        const auto instant = GetInstantResourceBroker(runtime, broker, client);
+
+        auto cookie = MakeIntrusive<TCookie>();
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(1, "managed", TResourceValues{{1, 100}}, "scan", 0, cookie);
+        UNIT_ASSERT_EXCEPTION(submit->MakeReservation(system, client, broker), yexception);
+
+        submit->Task.Cookie.Reset();
+        auto reservation = submit->MakeReservation(system, client, broker);
+        cookie->Reservation = reservation;
+        submit->Task.Cookie = cookie;
+        UNIT_ASSERT(!instant->SubmitTaskInstant(*submit, client));
+        CheckCounters(counters, "queue", "queue_scan", 0, 0, 0, 0, 0);
+
+        runtime.Send(new IEventHandle(broker, client, submit.Release()));
+        WaitForError(runtime, 1, TEvResourceBroker::TStatus::INVALID_COOKIE);
+        CheckCounters(counters, "queue", "queue_scan", 0, 0, 0, 0, 0);
+        reservation.Disarm();
     }
 
     Y_UNIT_TEST(ManagedReservationRejectsOwningCookies) {
@@ -1564,7 +1667,139 @@ Y_UNIT_TEST_SUITE(TResourceBrokerScheduler) {
         CheckCounters(counters, "queue", "queue_scan", 2, 60, 0, 1, 2);
     }
 
-    Y_UNIT_TEST(SuccessfulReservationContributesToDurationEstimate) {
+    Y_UNIT_TEST(ExpiredStrictHeadReleasesItsGlobalMemoryClaim) {
+        auto setup = MakeHolder<TActorSystemSetup>();
+        setup->NodeId = 1;
+        const TActorSystem system(setup);
+        const TActorId client(1, 0, 1, 0);
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        TScheduler scheduler(counters);
+        scheduler.UpdateTime(TInstant::Seconds(1));
+        auto config = MakeTestConfig();
+        config.MutableResourceLimit()->SetMemory(100);
+        // Give compaction priority once the memoryless task adds usage to scan.
+        config.MutableTasks(1)->SetDefaultDuration(TDuration::MilliSeconds(1).GetValue());
+        auto* scan = config.MutableQueues(3);
+        scan->SetStrictMemoryLimit(true);
+        scan->MutableLimit()->SetMemory(100);
+        scheduler.Configure(config, system);
+
+        UNIT_ASSERT(scheduler.SubmitTask({1, "running", {1, 60}, "compaction0", 0, nullptr}, client, system));
+        scheduler.ScheduleTasks(system, [](const TTask&) {});
+        auto owner = std::make_shared<int>(0);
+        TEvResourceBroker::TTask head{2, "strict head", {1, 80}, "scan", 0, nullptr};
+        head.OwnerLease = owner;
+        UNIT_ASSERT(scheduler.SubmitTask(head, client, system));
+        UNIT_ASSERT(scheduler.SubmitTask({3, "memoryless", {1, 0}, "scan", 1, nullptr}, client, system));
+        UNIT_ASSERT(scheduler.SubmitTask({4, "smaller", {1, 20}, "compaction0", 0, nullptr}, client, system));
+
+        TVector<ui64> granted;
+        scheduler.ScheduleTasks(system, [&](const TTask& task) {
+            granted.push_back(task.TaskId);
+            if (task.TaskId == 3) {
+                owner.reset();
+            }
+        });
+
+        UNIT_ASSERT_VALUES_EQUAL(granted, (TVector<ui64>{3, 4}));
+        UNIT_ASSERT(!scheduler.FindTask(2, client));
+        CheckCounters(counters, "queue", "queue_scan", 1, 0, 0, 0, 1);
+        CheckCounters(counters, "queue", "queue_compaction0", 2, 80, 0, 0, 2);
+        CheckCounters(counters, "queue", "total", 3, 80, 0, 0, 3);
+    }
+
+    Y_UNIT_TEST(ExpiredStrictHeadRequeuesWaitersAfterLastPendingGrant) {
+        auto setup = MakeHolder<TActorSystemSetup>();
+        setup->NodeId = 1;
+        const TActorSystem system(setup);
+        const TActorId client(1, 0, 1, 0);
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        TScheduler scheduler(counters);
+        scheduler.UpdateTime(TInstant::Seconds(1));
+        auto config = MakeTestConfig();
+        config.MutableResourceLimit()->SetMemory(100);
+        auto* scan = config.MutableQueues(3);
+        scan->SetStrictMemoryLimit(true);
+        scan->MutableLimit()->SetMemory(100);
+        scheduler.Configure(config, system);
+
+        UNIT_ASSERT(scheduler.SubmitTask({1, "running", {1, 60}, "compaction1", 0, nullptr}, client, system));
+        scheduler.ScheduleTasks(system, [](const TTask&) {});
+        auto owner = std::make_shared<int>(0);
+        TEvResourceBroker::TTask head{2, "strict head", {1, 80}, "scan", 0, nullptr};
+        head.OwnerLease = owner;
+        UNIT_ASSERT(scheduler.SubmitTask(head, client, system));
+        UNIT_ASSERT(scheduler.SubmitTask({3, "strict successor", {1, 10}, "scan", 1, nullptr}, client, system));
+        UNIT_ASSERT(scheduler.SubmitTask({4, "smaller", {1, 20}, "compaction0", 0, nullptr}, client, system));
+        UNIT_ASSERT(scheduler.SubmitTask({5, "memoryless", {1, 0}, "unknown", 0, nullptr}, client, system));
+
+        // Scan and compaction0 both leave pending before the memoryless grant.
+        TVector<ui64> granted;
+        scheduler.ScheduleTasks(system, [&](const TTask& task) {
+            granted.push_back(task.TaskId);
+            if (task.TaskId == 5) {
+                owner.reset();
+            }
+        });
+
+        UNIT_ASSERT_VALUES_EQUAL(granted, (TVector<ui64>{5, 3, 4}));
+        UNIT_ASSERT(!scheduler.FindTask(2, client));
+        CheckCounters(counters, "queue", "queue_scan", 1, 10, 0, 0, 1);
+        CheckCounters(counters, "queue", "total", 4, 90, 0, 0, 4);
+    }
+
+    Y_UNIT_TEST(ExpiredStrictHeadPreservesAnotherLiveStrictMemoryClaim) {
+        for (bool leaseSecondHead : {false, true}) {
+            auto setup = MakeHolder<TActorSystemSetup>();
+            setup->NodeId = 1;
+            const TActorSystem system(setup);
+            const TActorId client(1, 0, 1, 0);
+            const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+            TScheduler scheduler(counters);
+            scheduler.UpdateTime(TInstant::Seconds(1));
+            auto config = MakeTestConfig();
+            config.MutableResourceLimit()->SetMemory(100);
+            config.MutableTasks(1)->SetDefaultDuration(TDuration::MilliSeconds(25).GetValue());
+            auto* first = config.MutableQueues(3);
+            first->SetWeight(40);
+            first->SetStrictMemoryLimit(true);
+            first->MutableLimit()->SetMemory(100);
+            auto* second = config.MutableQueues(2);
+            second->SetStrictMemoryLimit(true);
+            second->MutableLimit()->SetMemory(100);
+            scheduler.Configure(config, system);
+
+            UNIT_ASSERT(scheduler.SubmitTask({1, "running", {1, 60}, "compaction0", 0, nullptr}, client, system));
+            scheduler.ScheduleTasks(system, [](const TTask&) {});
+            auto owner = std::make_shared<int>(0);
+            TEvResourceBroker::TTask head{2, "first strict head", {1, 80}, "scan", 0, nullptr};
+            head.OwnerLease = owner;
+            UNIT_ASSERT(scheduler.SubmitTask(head, client, system));
+            UNIT_ASSERT(scheduler.SubmitTask({3, "memoryless", {1, 0}, "scan", 1, nullptr}, client, system));
+            auto secondOwner = std::make_shared<int>(0);
+            TEvResourceBroker::TTask secondHead{4, "second strict head", {1, 80}, "compaction1", 0, nullptr};
+            if (leaseSecondHead) {
+                secondHead.OwnerLease = secondOwner;
+            }
+            UNIT_ASSERT(scheduler.SubmitTask(secondHead, client, system));
+            UNIT_ASSERT(scheduler.SubmitTask({5, "memoryless", {1, 0}, "compaction1", 1, nullptr}, client, system));
+            UNIT_ASSERT(scheduler.SubmitTask({6, "smaller", {1, 20}, "compaction0", 0, nullptr}, client, system));
+            // Both strict heads establish their claims before the smaller task's queue
+            // is selected. Their memoryless grants then put their queues behind it.
+            TVector<ui64> granted;
+            scheduler.ScheduleTasks(system, [&](const TTask& task) {
+                granted.push_back(task.TaskId);
+                if (task.TaskId == 5) {
+                    owner.reset();
+                }
+            });
+            UNIT_ASSERT(!!scheduler.FindTask(4, client));
+            UNIT_ASSERT(!scheduler.FindTask(2, client));
+            UNIT_ASSERT_VALUES_EQUAL(granted, (TVector<ui64>{3, 5}));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ReservationOutcomeControlsDurationEstimate, Cancel) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);
         const auto& system = *runtime.GetActorSystem(0);
@@ -1582,12 +1817,18 @@ Y_UNIT_TEST_SUITE(TResourceBrokerScheduler) {
         UNIT_ASSERT_GT(originalEstimate, TDuration::Seconds(2));
         owner.reset();
         scheduler.UpdateTime(start + TDuration::Seconds(2));
-        UNIT_ASSERT(scheduler.FinishTask(1, client, false, system, completed.OwnerLease).Success);
+        UNIT_ASSERT(scheduler.FinishTask(1, client, Cancel, system, completed.OwnerLease).Success);
 
         UNIT_ASSERT(scheduler.SubmitTask({2, "next", {1, 100}, "scan", 0, nullptr}, client, system));
-        TDuration nextEstimate = originalEstimate;
-        scheduler.ScheduleTasks(system, [&](const TTask& task) { nextEstimate = task.FinishTime - task.StartTime; });
-        UNIT_ASSERT_LT(nextEstimate, originalEstimate);
+        scheduler.ScheduleTasks(system, [](const TTask&) {});
+        const auto* nextTask = scheduler.FindTask(2, client);
+        UNIT_ASSERT(nextTask && nextTask->InFly);
+        const auto nextEstimate = nextTask->FinishTime - nextTask->StartTime;
+        if (Cancel) {
+            UNIT_ASSERT_VALUES_EQUAL(nextEstimate, originalEstimate);
+        } else {
+            UNIT_ASSERT_LT(nextEstimate, originalEstimate);
+        }
     }
 
     Y_UNIT_TEST(TestRemoveTasksIsolation) {

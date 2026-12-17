@@ -751,8 +751,47 @@ void TScheduler::ScheduleTasks(const TActorSystem &as,
             pending.insert(queue);
     }
 
+    constexpr ui64 MemoryMask = ui64(1) << NKikimrResourceBroker::MEMORY;
     ui64 blockedResources = 0;
-    while (!pending.empty()) {
+    THashSet<TTaskPtr> leasedMemoryBlockers;
+    THashSet<TTaskQueuePtr> memoryBlockedQueues;
+    const auto requeue = [&](const TTaskQueuePtr& queue) {
+        if (!queue->Empty()) {
+            pending.insert(queue);
+        }
+    };
+    const auto eraseExpiredTask = [&](const TTaskPtr& task) {
+        auto queue = task->Queue;
+        EraseTask(task, false, as);
+        if (queue->Empty()) {
+            pending.erase(queue);
+        } else {
+            pending.insert(queue);
+        }
+    };
+
+    for (;;) {
+        // A grant can expire a strict head in a queue already removed from pending.
+        for (auto it = leasedMemoryBlockers.begin(); it != leasedMemoryBlockers.end();) {
+            if ((*it)->OwnerLease->expired()) {
+                eraseExpiredTask(*it);
+                leasedMemoryBlockers.erase(it++);
+            } else {
+                ++it;
+            }
+        }
+        if (leasedMemoryBlockers.empty() && !memoryBlockedQueues.empty()) {
+            if (!(blockedResources & MemoryMask)) {
+                for (const auto& queue : memoryBlockedQueues) {
+                    requeue(queue);
+                }
+            }
+            memoryBlockedQueues.clear();
+        }
+        if (pending.empty()) {
+            break;
+        }
+
         auto queue = *pending.begin();
         pending.erase(pending.begin());
 
@@ -767,23 +806,30 @@ void TScheduler::ScheduleTasks(const TActorSystem &as,
             if (owner.use_count()) {
                 return true;
             }
-            EraseTask(candidate, false, as);
-            if (!queue->Empty()) {
-                pending.insert(queue);
-            }
+            leasedMemoryBlockers.erase(candidate);
+            eraseExpiredTask(candidate);
             return false;
         };
         if (!pinOwner(task)) {
             continue;
         }
-        bool blocked = task->GetRequiredResourcesMask() & blockedResources;
-        if (queue->StrictMemoryLimit && task->RequiredResources[NKikimrResourceBroker::MEMORY]) {
-            const TResourceValues memory{{0, task->RequiredResources[NKikimrResourceBroker::MEMORY]}};
+        const ui64 requiredMemory = task->RequiredResources[NKikimrResourceBroker::MEMORY];
+        const bool blockedByLeasedMemory = requiredMemory && !leasedMemoryBlockers.empty();
+        if (blockedByLeasedMemory && !(blockedResources & MemoryMask)) {
+            memoryBlockedQueues.insert(queue);
+        }
+        bool blocked = blockedByLeasedMemory || (task->GetRequiredResourcesMask() & blockedResources);
+        if (queue->StrictMemoryLimit && requiredMemory) {
+            const TResourceValues memory{{0, requiredMemory}};
             if (!queue->QueueLimit.HasResources(memory)) {
                 blocked = true;
             } else if (!ResourceLimit->HasResources(memory)) {
                 // Let global memory accumulate for this reservation before later queues use it.
-                blockedResources |= ui64(1) << NKikimrResourceBroker::MEMORY;
+                if (task->OwnerLease) {
+                    leasedMemoryBlockers.insert(task);
+                } else {
+                    blockedResources |= MemoryMask;
+                }
                 blocked = true;
             }
             if (blocked) {
@@ -835,8 +881,7 @@ void TScheduler::ScheduleTasks(const TActorSystem &as,
 
         onTaskSchedule(*task);
 
-        if (!queue->Empty())
-            pending.insert(queue);
+        requeue(queue);
     }
 }
 

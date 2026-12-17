@@ -278,6 +278,8 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         test.Request("action=tablets&" + test.PBParam() + "&page=2&pageSize=7&tabletId=" + ToString(Max<ui64>()));
         test.ListBuffers();
         auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
+        UNIT_ASSERT_VALUES_EQUAL(request->Recipient, test.PB);
+        UNIT_ASSERT(request->Get()->DescribeTablets);
         UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsLimit, 7);
         UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsOffset, 14);
         UNIT_ASSERT(request->Get()->TabletIdFilter);

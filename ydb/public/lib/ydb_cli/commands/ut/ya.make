@@ -2,6 +2,7 @@ UNITTEST_FOR(ydb/public/lib/ydb_cli/commands)
 
 PEERDIR(
     library/cpp/json
+    ydb/public/api/grpc
     ydb/public/api/grpc/draft
 )
 
@@ -9,8 +10,10 @@ SRCS(
     bridge_list_ut.cpp
     bridge_ut.cpp
     cluster_ut.cpp
+    scheme_ut.cpp
     oidc_credentials_ut.cpp
     completion_ut.cpp
+    embedded_client_ut.cpp
 )
 
 END()

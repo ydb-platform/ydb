@@ -1,7 +1,7 @@
 YQL_LIBRARY()
 
 SRCS(
-    add_keyless_left_join_keys.cpp
+    add_keyless_join_keys.cpp
     eliminate_zero_limit.cpp
     expand_insert_revert.cpp
     expand_replicate.cpp

@@ -216,7 +216,11 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  const params=new URLSearchParams(location.search);
  let field=params.get('metric')||'harmonizer.budget', lines=[], series=[], common=[], hidden=new Set(), fixed=null, begin=0,end=0,controller,timer,version=0,sort='name',direction=1,lastToggle=null,limited=false;
  const text=(tag,value,cls)=>{const n=document.createElement(tag);n.textContent=value;if(cls)n.className=cls;return n;};
- const numeric=v=>v===null||v===undefined?null:Number.isFinite(Number(v))?Number(v):null;
+ function numeric(v){
+  if(v==null)return null;
+  if(typeof v==='string'&&/^-?\d+$/.test(v))return BigInt(v);
+  return Number.isFinite(Number(v))?Number(v):null;
+ }
  const visible=()=>series.map(s=>({...s,...lineSettings.get(s.key)})).map(s=>({...s,display:formatSeriesName(s,s.format??settingsFor(s.queryId).format)})).filter(s=>(s.display+' '+s.metric+' '+s.name+' '+s.labels).toLowerCase().includes($('filter').value.toLowerCase()));
  const client=createInMemoryMetricsClient({endpoint:location.pathname});
  const cursorGroup=createMetricChartCursorGroup();
@@ -305,7 +309,12 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  function legend(){
   const list=visible().filter(s=>settingsFor(s.queryId).legend).map(s=>({...s,stat:stats(s)}));
   $('legend-panel').hidden=!list.length;$('toggle-legend').setAttribute('aria-pressed',String(list.length>0));
-  list.sort((a,b)=>{if(sort==='name')return direction*a.display.localeCompare(b.display);const x=numeric(a.stat[sort]),y=numeric(b.stat[sort]);return x===null?y===null?0:1:y===null?-1:direction*(x-y);});
+  list.sort((a,b)=>{
+   if(sort==='name')return direction*a.display.localeCompare(b.display);
+   const x=numeric(a.stat[sort]),y=numeric(b.stat[sort]);
+   if(x===null||y===null)return Number(x===null)-Number(y===null);
+   return x<y?-direction:x>y?direction:0;
+  });
   $('legend').replaceChildren();$('count').textContent=list.length+' / '+series.length+' series'+(limited?' (matching series limited)':'');
   list.forEach((s,index)=>{const r=document.createElement('tr');if(hidden.has(s.key))r.className='imm-legend-hidden';const c=document.createElement('td'),check=document.createElement('input');check.type='checkbox';check.checked=!hidden.has(s.key);check.setAttribute('aria-label','Show '+(s.display));
    check.addEventListener('click',e=>{const anchor=list.findIndex(line=>line.key===lastToggle);if(e.shiftKey&&anchor!==-1){for(let i=Math.min(index,anchor);i<=Math.max(index,anchor);i++)check.checked?hidden.delete(list[i].key):hidden.add(list[i].key);}else check.checked?hidden.delete(s.key):hidden.add(s.key);lastToggle=s.key;draw();});c.append(check);r.append(c);

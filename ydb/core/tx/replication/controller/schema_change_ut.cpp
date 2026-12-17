@@ -690,11 +690,11 @@ typename TEvent::TPtr GrabEdgeEventWithin(TTestEnv& env, TDuration timeout) {
     for (;;) {
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvents<TEvent, TEvents::TEvWakeup>(handle);
-        if (handle->GetTypeRewrite() == TEvent::EventType) {
-            return IEventHandle::Downcast<TEvent>(std::move(handle));
-        }
         if (handle->Recipient == deadline) {
             return nullptr;
+        }
+        if (handle->GetTypeRewrite() == TEvent::EventType) {
+            return IEventHandle::Downcast<TEvent>(std::move(handle));
         }
     }
 }
@@ -8674,7 +8674,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
         // then
         env.WaitForDeferredDropIndex();
-        UNIT_ASSERT_C(!env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(3)),
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvents::TEvWakeup>(env, TDuration::Seconds(3)),
             "DROP INDEX was proposed before the cancellation result");
         env.AssertBuildPhase(env.Worker, NKikimrReplication::TIndexBuildState::CANCELLING);
     }
@@ -8716,7 +8716,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         env.AlterReplication(MakeDoneRequest(env.Info, 1109));
 
         // then
-        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(3)),
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvents::TEvWakeup>(env, TDuration::Seconds(3)),
             "DONE proposed the index build cancellation while DROP INDEX was in flight");
         UNIT_ASSERT(ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
             != NKikimrReplication::TIndexBuildState::CANCELLING);
@@ -8773,9 +8773,10 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             TDuration::Seconds(30));
         UNIT_ASSERT_C(dropped, "DROP did not remove the replication");
         UNIT_ASSERT(dropped->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS);
-        UNIT_ASSERT_C(WaitFor([&] {
-            return !runtime.FindActor(env.Cancel->Sender);
-        }), "Index build cancellation outlived its removed target");
+        runtime.Send(new IEventHandle(env.Cancel->Sender, env.GetSender(), new TEvents::TEvPoison(),
+            IEventHandle::FlagTrackDelivery));
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(env.GetSender(), TDuration::Seconds(30)),
+            "Index build cancellation outlived its removed target");
     }
 
     void CheckSourceAddSyncIndex(bool globalConsistency) {

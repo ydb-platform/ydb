@@ -62,54 +62,7 @@ feature_flags:
   enable_topic_autopartitioning_for_cdc: true
 ```
 
-<<<<<<< HEAD
-{% note warning %}
-
-Change the `feature_flags` settings only if you are sure of the consequences. Incorrect configuration may disrupt the cluster.
-
-{% endnote %}
-
-## Experimental features {#experimental}
-
-Some YDB features are included in releases before they are ready for production use. Such features are disabled by default by the flags in this configuration section, and their documentation pages contain the "Experimental feature" warning.
-
-Not every flag that is disabled by default relates to an experimental feature. Some flags control stable capabilities that not everyone needs. Only features whose documentation contains this warning are considered experimental.
-
-### Why experimental features are included in releases
-
-YDB is developed openly, and all changes go into a shared codebase. A feature the team is working on is included in the release along with the rest of the code but stays disabled and does not affect the cluster.
-
-A feature being included in a release does not mean that it is ready or that its release is planned. An experimental feature may:
-
-- change significantly: its syntax, API, or data storage format may change;
-- remain experimental for a long time;
-- be removed without ever becoming generally available.
-
-### Risks of enabling
-
-Stability, performance, and backward compatibility are not guaranteed for experimental features. Enabling the flag may cause:
-
-- errors and cluster instability;
-- performance degradation;
-- data being written in a format that other YDB versions do not support. After that, rolling back to a previous version or upgrading may become impossible.
-
-Enable an experimental feature flag only if you understand the consequences and are ready for them. Do not enable such flags in production clusters.
-
-### If you want to try
-
-- Use a test cluster with data you can afford to lose.
-- Set the same flag value on all cluster nodes.
-- Read the release notes before upgrading YDB: the feature's behavior may have changed.
-- Report bugs and leave feedback in [GitHub Issues](https://github.com/ydb-platform/ydb/issues), specifying the flag name.
-
-### How a feature becomes generally available
-
-When a feature is ready, its flag is enabled by default, the warning disappears from the documentation for that version, and a corresponding entry appears in the release notes. Later, the flag may be removed from the configuration.
-
-## Feature flags
-=======
 ## Feature Flags {#functional-flags}
->>>>>>> ce647aaa590 ([docs] Document feature flags and experimental functionality (#55293))
 
 | Flag | Function |
 | --- | --- |
@@ -142,11 +95,7 @@ When a feature is ready, its flag is enabled by default, the warning disappears 
 | `enable_fs_backups` | Enabling [backup and restore operations to a network file system](../../concepts/backup.md#nfs) |
 | `switch_to_config_v2` | Switching from configuration V1 to [configuration V2](../../devops/configuration-management/migration/migration-to-v2.md) |
 | `enable_streaming_queries` | Enabling [streaming queries](../../concepts/streaming-query/streaming-query.md) |
-<<<<<<< HEAD
 | `enable_user_attributes_in_topic_query` | [User-defined message attributes](../../concepts/query_execution/topics.md#system-metadata) in topic queries via `__ydb_user_attributes` |
 | `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |
 | `enable_alter_database` | [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md) statement: changing the owner and settings of a database |
-=======
-| `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |
->>>>>>> ce647aaa590 ([docs] Document feature flags and experimental functionality (#55293))
 | `enable_alter_database_create_hive_first` | Creating a dedicated Hive for a database's system tablets when the database is created |

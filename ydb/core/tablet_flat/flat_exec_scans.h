@@ -83,7 +83,6 @@ namespace NTabletFlatExecutor {
             THolder<TScanSnapshot> Snapshot;
             EState State = EState::None;
             TActorId Actor;     /* Valid just after EState::Scan*/
-            NResourceBroker::TResourceReservation Reservation; // Outlives a cancelled queued scan.
             TAutoPtr<IScan> Scan;   /* Valid before EState::Scan    */
             ui64 Cookie = Max<ui64>();
             ui64 TaskId = 0;    /* Task number in res. broker   */
@@ -123,12 +122,11 @@ namespace NTabletFlatExecutor {
          * since executor learns its follower id only during boot.
          */
         TScans(NUtil::ILogger *logger, IOps *ops, TIntrusivePtr<TIdEmitter> emitter,
-                    ITablet *owner, const TActorId& ownerActorId, const TActorId& executorId, const ui32& followerId)
+                    ITablet *owner, const TActorId& ownerActorId, const ui32& followerId)
             : Logger(logger)
             , Ops(ops)
             , Owner(owner)
             , OwnerActorId(ownerActorId)
-            , ExecutorId(executorId)
             , Tablet(Owner->TabletID())
             , FollowerId(followerId)
             , Emitter(std::move(emitter))
@@ -178,45 +176,17 @@ namespace NTabletFlatExecutor {
 
                 const auto* overrides = std::get_if<TScanOptions::TResourceBrokerOptions>(&options.ResourceBroker);
 
-                const auto* managed = dynamic_cast<NTable::IScanResourceReservation*>(one.Scan.Get());
-                const ui64 memory = managed ? managed->GetScanMemory() : 0;
                 auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(
                             one.TaskId, MakeLabelFor(one),
-                            NResourceBroker::TResourceValues{{ 1, memory }},
+                            NResourceBroker::TResourceValues{{ 1, 0 }},
                             overrides ? overrides->Type : Tables[table].Type,
                             overrides ? overrides->Prio : Tables[table].Prio,
-                            memory ? nullptr : new TCookie(one.Serial));
-                if (memory) {
-                    one.Reservation = submit->MakeReservation(*TActivationContext::ActorSystem(), ExecutorId);
-                    PendingReservations.emplace(one.TaskId, &one);
-                }
+                            new TCookie(one.Serial));
                 submit->SetOwner(Tablet, FollowerId);
                 ToBroker(submit.Release());
             }
 
             return one.Serial;
-        }
-
-        void ResolveReservation(ui64 task, const TEvResourceBroker::TStatus* error)
-        {
-            auto pending = PendingReservations.find(task);
-            if (pending == PendingReservations.end()) {
-                return;
-            }
-
-            auto& one = *pending->second;
-            PendingReservations.erase(pending);
-            one.TaskId = 0;
-            auto& managed = dynamic_cast<NTable::IScanResourceReservation&>(*one.Scan);
-            if (error) {
-                one.Reservation.Disarm();
-                one.Reservation = {};
-                managed.RejectScanReservation(error->Message);
-            } else {
-                managed.SetScanReservation(std::move(one.Reservation));
-            }
-            one.State = EState::Ready;
-            Start(one, {});
         }
 
         TAcquired Acquired(ui64 task, TResource *cookie)
@@ -419,9 +389,7 @@ namespace NTabletFlatExecutor {
         TScanOutcome Throw(TOne &one, EState last, EStatus status, TAutoPtr<IDestructable> &result)
         {
             if (auto task = std::exchange(one.TaskId, 0)) {
-                if (one.Reservation) {
-                    PendingReservations.erase(task);
-                } else if (one.State == EState::Task) {
+                if (one.State == EState::Task) {
                     ToBroker(new TEvResourceBroker::TEvRemoveTask(task));
                 } else if (one.State > EState::Task) {
                     ToBroker(new TEvResourceBroker::TEvFinishTask(task));
@@ -482,7 +450,6 @@ namespace NTabletFlatExecutor {
         IOps * const Ops;
         ITablet * const Owner;
         const TActorId OwnerActorId;
-        const TActorId ExecutorId;
         const ui64 Tablet;
         const ui32& FollowerId;
 
@@ -490,7 +457,6 @@ namespace NTabletFlatExecutor {
 
         const TIntrusivePtr<TIdEmitter> Emitter;
         ui32 CounterAlive = 0;
-        THashMap<ui64, TOne*> PendingReservations;
         THashMap<ui64, TOne> Scans;
         THashMap<ui32, TTable> Tables;  /* only alive scans */
     };

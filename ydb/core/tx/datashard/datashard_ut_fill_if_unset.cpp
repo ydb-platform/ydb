@@ -1,7 +1,6 @@
 #include "datashard_ut_common_kqp.h"
 
 #include <ydb/core/base/blobstorage.h>
-#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
@@ -130,9 +129,7 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
     }
 
-    TActorId StartFillWithUploadActor(std::initializer_list<ui32> keys, ui32 value,
-            TIntrusivePtr<NTxProxy::TUploadRowsRequestLimiter> limiter = {})
-    {
+    TActorId StartFillWithUploadActor(std::initializer_list<ui32> keys, ui32 value) {
         Ydb::Type type;
         type.set_type_id(Ydb::Type::UINT32);
         auto types = std::make_shared<NTxProxy::TUploadTypes>(NTxProxy::TUploadTypes{{"key", type}, {"value", type}});
@@ -143,7 +140,7 @@ public:
         }
 
         return Runtime.Register(NTxProxy::CreateUploadColumnBuild(Uploader, "/Root", "/Root/Table", std::move(types), std::move(rows),
-            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn}, 0, TBackoff(0), std::move(limiter)));
+            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn}));
     }
 
     void FillWithUploadActor(std::initializer_list<ui32> keys, ui32 value) {
@@ -165,18 +162,10 @@ public:
         UNIT_ASSERT(sentFill);
     }
 
-    void CheckOverloadRetriesShareAttempt() {
-        using NResourceBroker::TEvResourceBroker;
-        constexpr ui64 taskId = 1;
-        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(taskId, "overload test",
-            NResourceBroker::TResourceValues{{1, 4096}}, "build_index", 0, nullptr);
-        auto reservation = submit->MakeReservation(*Runtime.GetActorSystem(0), Uploader);
-        Runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), Uploader, submit.Release()));
-        UNIT_ASSERT_VALUES_EQUAL(Runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvResourceAllocated>(Uploader)->Get()->TaskId, taskId);
-        auto limiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(std::move(reservation));
+    void CheckOverloadRetriesAcrossShards() {
         TBlockEvents<TUpload> uploads(Runtime);
         constexpr ui32 secondKey = 1u << 31;
-        const auto uploader = StartFillWithUploadActor({1, secondKey}, 100, std::move(limiter));
+        const auto uploader = StartFillWithUploadActor({1, secondKey}, 100);
         Runtime.EnableScheduleForActor(uploader);
         Runtime.WaitFor("two initial requests", [&] { return uploads.size() == 2; }, TDuration::Seconds(10));
 
@@ -184,7 +173,9 @@ public:
         auto observeReady = Runtime.AddObserver<TEvDataShard::TEvOverloadReady>([&](const auto& event) {
             overloadReady += event->GetRecipientRewrite() == uploader;
         });
-        for (const auto& upload : uploads) {
+        std::deque<TUpload::TPtr> originals;
+        originals.swap(uploads);
+        for (const auto& upload : originals) {
             const auto& record = upload->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), 1);
             const TSerializedCellVec key(record.GetRows(0).GetKeyColumns());
@@ -198,11 +189,8 @@ public:
             Runtime.Send(new IEventHandle(uploader, shardActor, new TEvDataShard::TEvOverloadReady(tablet, seqNo)), 0, true);
         }
         Runtime.WaitFor("both overload notifications dispatched", [&] { return overloadReady == 2; });
-        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 2u);
 
-        // Keep both replacement requests blocked. Each shard must make progress
-        // while the other still owns its share of the replacement attempt.
-        uploads.clear();
+        // Both shards can retry while the original requests are still retained.
         Runtime.WaitFor("both overload retries", [&] { return uploads.size() == 2; }, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_UNEQUAL(uploads[0]->GetRecipientRewrite(), uploads[1]->GetRecipientRewrite());
         for (const auto& upload : uploads) {
@@ -538,7 +526,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
     Y_UNIT_TEST(UploadActorRetriesAllOverloadedShardsTogether) {
         TFillIfUnsetTest test(2);
-        test.CheckOverloadRetriesShareAttempt();
+        test.CheckOverloadRetriesAcrossShards();
     }
 
     Y_UNIT_TEST(ReplayPreservesLaterWrites) {

@@ -1,9 +1,8 @@
 #pragma once
 #include "defs.h"
 
-#include <ydb/core/tablet/resource_broker_reservation.h>
+#include <ydb/core/base/scan_admission.h>
 #include <ydb/core/util/backoff.h>
-#include <ydb/library/actors/core/actorsystem.h>
 
 #include <mutex>
 
@@ -40,19 +39,16 @@ using TUploadRows = TVector<std::pair<TSerializedCellVec, TString>>;
 // keeps that reservation and the slot until its last payload is destroyed.
 class TUploadRowsRequestLimiter final : public TThrRefBase {
 public:
-    explicit TUploadRowsRequestLimiter(NResourceBroker::TResourceReservation memoryReservation);
+    explicit TUploadRowsRequestLimiter(std::shared_ptr<TScanAdmissionControl::TActiveLease> memoryLease);
 
-    TIntrusivePtr<TThrRefBase> TryAcquire(const NActors::TActorContext& ctx, ui64 wakeupTag);
+    TIntrusivePtr<TThrRefBase> TryAcquire();
 
 private:
     class TAttempt;
 
-    const NResourceBroker::TResourceReservation MemoryReservation;
+    const std::shared_ptr<TScanAdmissionControl::TActiveLease> MemoryLease;
     std::mutex Lock;
     bool Busy = false;
-    std::shared_ptr<const NActors::TActorSystem::TSafeSender> Sender;
-    TActorId Waiter;
-    ui64 WakeupTag = 0;
 };
 
 IActor* CreateUploadRowsInternal(const TActorId& sender,

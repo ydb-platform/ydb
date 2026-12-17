@@ -14,37 +14,23 @@ public:
     {}
 
     ~TAttempt() override {
-        std::shared_ptr<const TActorSystem::TSafeSender> sender;
-        TActorId waiter;
-        ui64 tag;
-        {
-            std::lock_guard lock(Limiter->Lock);
-            Limiter->Busy = false;
-            sender = std::move(Limiter->Sender);
-            waiter = std::exchange(Limiter->Waiter, {});
-            tag = Limiter->WakeupTag;
-        }
-        if (waiter) {
-            sender->Send(std::make_unique<IEventHandle>(waiter, TActorId(), new TEvents::TEvWakeup(tag)));
-        }
+        std::lock_guard lock(Limiter->Lock);
+        Limiter->Busy = false;
     }
 
 private:
     const TIntrusivePtr<TUploadRowsRequestLimiter> Limiter;
 };
 
-TUploadRowsRequestLimiter::TUploadRowsRequestLimiter(NResourceBroker::TResourceReservation memoryReservation)
-    : MemoryReservation(std::move(memoryReservation))
+TUploadRowsRequestLimiter::TUploadRowsRequestLimiter(std::shared_ptr<TScanAdmissionControl::TActiveLease> memoryLease)
+    : MemoryLease(std::move(memoryLease))
 {
-    Y_ABORT_UNLESS(MemoryReservation);
+    Y_ABORT_UNLESS(MemoryLease);
 }
 
-TIntrusivePtr<TThrRefBase> TUploadRowsRequestLimiter::TryAcquire(const TActorContext& ctx, ui64 wakeupTag) {
+TIntrusivePtr<TThrRefBase> TUploadRowsRequestLimiter::TryAcquire() {
     std::lock_guard lock(Lock);
     if (Busy) {
-        Sender = ctx.ActorSystem()->GetSafeSender();
-        Waiter = ctx.SelfID;
-        WakeupTag = wakeupTag;
         return {};
     }
     auto attempt = MakeIntrusive<TAttempt>(this);

@@ -3,6 +3,42 @@
 
 namespace NKikimr {
 Y_UNIT_TEST_SUITE(TScanAdmission) {
+    Y_UNIT_TEST(ActiveBackfillHasItsOwnBudget) {
+        using EAdmission = TScanAdmissionControl::EActiveAdmission;
+        TScanAdmissionControl quota;
+        auto pending = quota.TryAcquire(64_MB, 2, TScanAdmissionControl::DefaultPendingByteLimit);
+        UNIT_ASSERT(pending);
+        auto active = quota.TryAcquireActive(448_MB);
+        UNIT_ASSERT(active.Status == EAdmission::Acquired);
+        UNIT_ASSERT(quota.TryAcquireActive(1).Status == EAdmission::Busy);
+        UNIT_ASSERT(quota.TryAcquireActive(448_MB + 1).Status == EAdmission::TooLarge);
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetActiveUsage().Bytes, 448_MB);
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetUsage().Bytes, 64_MB);
+
+        auto transportOwner = active.Lease;
+        active.Lease.reset();
+        pending.reset();
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetActiveUsage().Count, 1);
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetUsage().Count, 0);
+        transportOwner.reset();
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetActiveUsage().Count, 0);
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetActiveUsage().Bytes, 0);
+        UNIT_ASSERT(quota.TryAcquireActive(448_MB).Status == EAdmission::Acquired);
+    }
+
+    Y_UNIT_TEST(ActiveBackfillLimitsCanShrinkWithOwnersOutstanding) {
+        using EAdmission = TScanAdmissionControl::EActiveAdmission;
+        TScanAdmissionControl quota;
+        auto old = quota.TryAcquireActive(200_MB).Lease;
+        UNIT_ASSERT(old);
+        quota.SetTotalLimit(128_MB, 64_MB);
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetActiveUsage().Bytes, 200_MB);
+        UNIT_ASSERT(quota.TryAcquireActive(64_MB + 1).Status == EAdmission::TooLarge);
+        UNIT_ASSERT(quota.TryAcquireActive(1).Status == EAdmission::Busy);
+        old.reset();
+        UNIT_ASSERT(quota.TryAcquireActive(64_MB).Status == EAdmission::Acquired);
+    }
+
     Y_UNIT_TEST(CountAndByteLimitsAreIndependent) {
         TScanAdmissionControl quota;
         auto first = quota.TryAcquire(40, 2, 100);

@@ -10,6 +10,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/scan_admission.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/generated_column.pb.h>
@@ -117,6 +118,8 @@ class TBuildScanUpload: public NActors::TActorWithExceptionHandler<TActor<TBuild
     using TBase = NActors::TActorWithExceptionHandler<TActor<TThis>>;
 
 protected:
+    // The pending charge covers the scan descriptor until active memory is acquired.
+    std::shared_ptr<TScanAdmissionControl::TLease> PendingLease;
     const TIndexBuildScanSettings ScanSettings;
 
     const ui64 BuildIndexId;
@@ -141,7 +144,6 @@ protected:
 
     // Retained before the buffers so their payloads are destroyed before the reservation.
     // Upload events may retain their own copy after the scan has stopped.
-    NResourceBroker::TResourceReservation MemoryReservation;
     TIntrusivePtr<NTxProxy::TUploadRowsRequestLimiter> UploadRequestLimiter;
     TBufferData ReadBuf;
     TBufferData WriteBuf;
@@ -438,11 +440,10 @@ protected:
             return;
         }
 
-        if (RetryCount < ScanSettings.GetMaxBatchRetries() && UploadStatus.IsRetriable()) {
+        if (UploadStatus.IsRetriable() && ScheduleRetry(ctx)) {
             YDB_LOG_NOTICE("Row upload failed with retriable error",
                 {"debug", Debug()});
 
-            ctx.Schedule(GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
             return;
         }
 
@@ -450,6 +451,14 @@ protected:
             {"debug", Debug()});
 
         Driver->Touch(EScan::Final);
+    }
+
+    bool ScheduleRetry(const TActorContext& ctx) {
+        if (RetryCount >= ScanSettings.GetMaxBatchRetries()) {
+            return false;
+        }
+        ctx.Schedule(GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
+        return true;
     }
 
     void RetryUpload() {
@@ -524,7 +533,6 @@ public:
 
 class TGeneratedColumnScan final
     : public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR>
-    , public NTable::IScanResourceReservation
 {
     struct TInputColumn {
         size_t Position;
@@ -560,7 +568,6 @@ public:
         , Config(AppData()->DataShardConfig.GetGeneratedColumnBuild())
         , ColumnBuild{buildIndexId, columnBuildSettings.column(0).GetColumnId(), dataShardId} {
         Y_ENSURE(columnBuildSettings.columnSize() == 1);
-        UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
         const auto& column = columnBuildSettings.column(0);
         const auto bytecodeBytes = column.GetGeneratedProgram().size();
@@ -578,6 +585,24 @@ public:
             SetBuildError("Generated column program lists too many dependencies");
             return;
         }
+        MaxSerializedKeyBytes = NLimits::MaxWriteKeySize + sizeof(ui16) + KeyColumnIds.size() * sizeof(ui32);
+        if (!CalculateWorkingMemory(bytecodeBytes, tableInfo.Columns.size())) {
+            SetBuildError("Generated column memory reservation overflows");
+            return;
+        }
+
+        // Charge the owned bytecode and copied descriptor metadata while waiting
+        // for the stock scan scheduler. The descriptor has no evaluator or rows.
+        const ui64 descriptorBytes = 4096 + bytecodeBytes + databaseName.size() + target.size()
+            + TableRange.From.GetBuffer().size() + TableRange.To.GetBuffer().size()
+            + RequestedRange.From.GetBuffer().size() + RequestedRange.To.GetBuffer().size()
+            + 1024 * (static_cast<ui64>(dependencies.size()) + KeyColumnIds.size());
+        PendingLease = AppData()->BuildIndexScanAdmission->TryAcquire(descriptorBytes, Max<ui64>(), TScanAdmissionControl::DefaultPendingByteLimit);
+        if (!PendingLease) {
+            SetBuildError("Generated column backfill pending descriptor budget is exhausted", Ydb::StatusIds::OVERLOADED);
+            return;
+        }
+
         for (const auto& name : dependencies) {
             const auto* id = tags.FindPtr(name);
             if (!id) {
@@ -589,41 +614,60 @@ public:
             InputColumnIds.push_back(*id);
         }
         OutputSchema = MakeColumnSchema(tableInfo.Columns.at(ColumnBuild.ColumnId));
-        MaxSerializedKeyBytes = NLimits::MaxWriteKeySize + sizeof(ui16) + KeyColumnIds.size() * sizeof(ui32);
-        if (!CalculateWorkingMemory(bytecodeBytes, tableInfo.Columns.size())) {
-            SetBuildError("Generated column memory reservation overflows");
-            return;
-        }
+        UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         Bytecode = column.GetGeneratedProgram();
     }
 
-    ui64 GetScanMemory() const override {
-        return UploadStatus.IsNone() ? WorkingMemory : 0;
-    }
-
-    void SetScanReservation(NResourceBroker::TResourceReservation reservation) override {
-        MemoryReservation = std::move(reservation);
-    }
-
-    void RejectScanReservation(const TString& message) override {
-        SetBuildError(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << message);
-    }
-
-    TAutoPtr<IDestructable> Finish(EStatus status) override {
-        if (status == EStatus::Done && UploadStatus.IsSuccess()) {
-            MemoryReservation.MarkSuccessful();
+    EScan Seek(TLead& lead, ui64 seq) override {
+        if (!Program) {
+            if (!UploadStatus.IsNone()) {
+                return EScan::Final;
+            }
+            auto admission = AppData()->BuildIndexScanAdmission->TryAcquireActive(WorkingMemory);
+            using EAdmission = TScanAdmissionControl::EActiveAdmission;
+            if (admission.Status == EAdmission::TooLarge) {
+                SetBuildError("Cannot reserve memory for generated column backfill: scan exceeds the node limit");
+                return EScan::Final;
+            }
+            if (admission.Status == EAdmission::Busy) {
+                // Keep the ordinary scan grant while waiting. The existing
+                // bounded backoff resumes Seek without creating a row iterator.
+                if (ScheduleRetry(TActivationContext::ActorContextFor(SelfId()))) {
+                    ++RetryCount;
+                    return EScan::Sleep;
+                }
+                SetBuildError("Generated column backfill memory is still busy", Ydb::StatusIds::OVERLOADED);
+                return EScan::Final;
+            }
+            UploadRequestLimiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(std::move(admission.Lease));
+            PendingLease.reset();
+            RetryCount = 0;
+            if (!PrepareProgram()) {
+                return EScan::Final;
+            }
         }
-        return TBuildScanUpload::Finish(status);
+        return TBuildScanUpload::Seek(lead, seq);
     }
 
-    TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {
-        auto initial = TBuildScanUpload::Prepare(driver, scheme);
-        if (!UploadStatus.IsNone()) {
-            initial.Scan = EScan::Final;
-            return initial;
+    bool ReportPreparationError(NKikimrTxDataShard::TEvBuildIndexProgressResponse& response) {
+        if (UploadStatus.IsNone()) {
+            return false;
         }
+        response.SetStatus(NKikimrIndexBuilder::BUILD_ERROR);
+        UploadStatusToMessage(response);
+        return true;
+    }
 
-        Y_ENSURE(MemoryReservation);
+private:
+    void HandleWakeup(const TActorContext& ctx) override {
+        if (!Program) {
+            Driver->Touch(EScan::Feed);
+            return;
+        }
+        TBuildScanUpload::HandleWakeup(ctx);
+    }
+
+    bool PrepareProgram() {
         for (ui32 id : std::exchange(InputColumnIds, {})) {
             const size_t keyPosition = FindIndex(KeyColumnIds, id);
             if (keyPosition < KeyColumnIds.size()) {
@@ -641,18 +685,16 @@ public:
         if (!result.Program) {
             UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
             UploadStatus.Issues.AddIssues(result.Issues);
-            initial.Scan = EScan::Final;
-            return initial;
+            return false;
         }
         Program = std::move(result.Program);
         InputCells.reserve(InputColumns.size());
 
-        UploadRequestLimiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(MemoryReservation);
         const auto countersGroup = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
         const auto bufferBytes = countersGroup->GetCounter("UploadBufferBytes");
         ReadBuf.TrackBufferBytes(bufferBytes);
         WriteBuf.TrackBufferBytes(bufferBytes);
-        return initial;
+        return true;
     }
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
@@ -719,7 +761,8 @@ private:
         // ReadBuf and WriteBuf each retain the row that crosses the batch limit.
         // TxProxy may duplicate the write buffer in retry state. One request can own a
         // protobuf and serialized rope, or an inner rope, flattened bytes and the legacy
-        // pipe envelope. Retries await destruction of the previous request.
+        // pipe envelope. A retained request keeps the slot and prevents another
+        // request allocation until a bounded retry can acquire that slot.
         constexpr ui64 BatchCopies = 2 + 1 + 3;
         // The two buffer vectors and the uploader's retry vector may each have spare capacity
         // and a retiring allocation while growing. Parsed key cells are owned by each row.
@@ -760,8 +803,8 @@ private:
         return &ColumnBuild;
     }
 
-    void SetBuildError(const TString& issue) {
-        UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+    void SetBuildError(const TString& issue, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::BAD_REQUEST) {
+        UploadStatus.StatusCode = status;
         UploadStatus.Issues.AddIssue(issue);
     }
 };
@@ -1030,14 +1073,8 @@ TAutoPtr<NTable::IScan> CreateBuildIndexScan(
     TProtoColumnsCRef targetDataColumns,
     const NKikimrIndexBuilder::TColumnBuildSettings& columnsToBuild,
     const TUserTable& tableInfo,
-    const TColumnsTags& tags,
     const TIndexBuildScanSettings& scanSettings) {
     if (columnsToBuild.columnSize() > 0) {
-        if (columnsToBuild.column(0).has_default_from_expression()) {
-            return new TGeneratedColumnScan(
-                buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId,
-                range, columnsToBuild, tableInfo, tags, scanSettings);
-        }
         return new TBuildColumnsScan(
             buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, columnsToBuild, tableInfo, scanSettings);
     }
@@ -1231,7 +1268,9 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
 
         // 2. Validating request fields
-        if (generated) {
+        if (columns.columnSize() > 1 && columns.column(0).has_default_from_expression()) {
+            badRequest("Generated-column builds require exactly one column");
+        } else if (generated) {
             const auto& columnSetting = columns.column(0);
             const ui32 columnId = columnSetting.GetColumnId();
             const auto* column = userTable.Columns.FindPtr(columnId);
@@ -1281,6 +1320,21 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         }
 
         // 3. Creating scan
+        if (generated) {
+            if (const auto* active = GetScanManager().Get(buildIndexId); active && active->SeqNo == seqNo) {
+                return;
+            }
+            auto scan = MakeHolder<TGeneratedColumnScan>(buildIndexId, request.GetDatabaseName(),
+                request.GetTargetName(), seqNo, request.GetTabletId(), SelfId(),
+                requestedRange, columns, userTable, tags, request.GetScanSettings());
+            if (scan->ReportPreparationError(response->Record)) {
+                ctx.Send(ev->Sender, std::move(response));
+                return;
+            }
+            StartScan(this, TAutoPtr<NTable::IScan>(scan.Release()), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
+            return;
+        }
+
         TAutoPtr<NTable::IScan> scan = CreateBuildIndexScan(buildIndexId,
             request.GetDatabaseName(),
             request.GetTargetName(),
@@ -1292,7 +1346,6 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             request.GetDataColumns(),
             request.GetColumnBuildSettings(),
             userTable,
-            tags,
             request.GetScanSettings());
 
         StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid);

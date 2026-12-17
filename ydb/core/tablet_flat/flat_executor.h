@@ -653,7 +653,6 @@ class TExecutor
     void HandlePageCacheEvent(NActors::IEventHandle& ev);
     void HandlePageCacheResult(NActors::IEventHandle& ev);
     void Handle(NResourceBroker::TEvResourceBroker::TEvResourceAllocated::TPtr&);
-    void Handle(NResourceBroker::TEvResourceBroker::TEvTaskOperationError::TPtr&);
     void Handle(NOps::TEvScanStat::TPtr &ev, const TActorContext &ctx);
     void Handle(NOps::TEvResult::TPtr &ev);
     void ProcessIoStats(

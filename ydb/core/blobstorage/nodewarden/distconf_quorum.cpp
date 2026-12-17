@@ -74,6 +74,10 @@ namespace NKikimr::NStorage {
             && TNodeIdentifier(lhs.GetNodeId()) == TNodeIdentifier(rhs.GetNodeId());
     }
 
+    bool SameConfigVoters(const NKikimrBlobStorage::TConfigVoters& lhs, const NKikimrBlobStorage::TConfigVoters& rhs) {
+        return std::ranges::is_permutation(lhs.GetDisks(), rhs.GetDisks(), SameConfigVoter);
+    }
+
     bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks,
             IOutputStream *out) {
         const size_t count = std::ranges::count_if(voters.GetDisks(), [&](const auto& voter) {
@@ -86,9 +90,9 @@ namespace NKikimr::NStorage {
         return majority;
     }
 
-    bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> disks,
-            const TNodeWardenConfig& nwConfig, IOutputStream *out) {
-        return HasVoterMajority(GetConfigVoters(config), disks, out)
+    bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TConfigVoters& voters,
+            std::span<TSuccessfulDisk> disks, const TNodeWardenConfig& nwConfig, IOutputStream *out) {
+        return HasVoterMajority(voters, disks, out)
             && HasStorageQuorum(config, disks, TBridgePileId(), nwConfig, false, out, "commit").value_or(false);
     }
 
@@ -476,14 +480,18 @@ namespace NKikimr::NStorage {
         }
         const TConfig& checkpoint = *checkpoints.rbegin()->second;
         const TStorageConfigMeta head(checkpoint);
-        if (head != baseMeta && (base.GetGeneration() >= head.GetGeneration() || !UsesConfigBallot(checkpoint)
+        const auto voters = GetConfigVoters(checkpoint);
+        // A peer may have sent us the active configuration before its first checkpoint.
+        // Replaying it requires the same electorate and the exact value selected by Prepare below.
+        const bool replayBase = base.GetGeneration() > head.GetGeneration();
+        if (head != baseMeta && (base.GetGeneration() == head.GetGeneration() || !UsesConfigBallot(checkpoint)
+                || (replayBase && !SameConfigVoters(initial, voters))
                 || checkpoint.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID() || checkpoint.GetClusterUUID() != base.GetClusterUUID()
                 || ValidateConfig(checkpoint))) {
             return {.Error = "Prepared checkpoint conflicts with the active configuration"};
         }
-        const auto voters = GetConfigVoters(checkpoint);
         if (!HasVoterMajority(voters, promises)) {
-            if (head != baseMeta && voters.DisksSize()) {
+            if (head.GetGeneration() > base.GetGeneration() && voters.DisksSize()) {
                 return {.Checkpoint = std::make_shared<const TConfig>(checkpoint), .RetryPrepare = true};
             }
             return {.Error = "No quorum for prepare"};
@@ -514,8 +522,12 @@ namespace NKikimr::NStorage {
                 return {.Error = "Different configurations accepted in the same ballot"};
             }
         }
+        const auto* selected = accepted.empty() ? nullptr : accepted.rbegin()->second;
+        if (replayBase && (!selected || TStorageConfigMeta(*selected) != baseMeta)) {
+            return {.Error = "Prepared votes do not confirm the active configuration"};
+        }
         return {.Checkpoint = std::make_shared<const TConfig>(checkpoint),
-            .Accepted = accepted.empty() ? nullptr : std::make_shared<const TConfig>(*accepted.rbegin()->second),
+            .Accepted = selected ? std::make_shared<const TConfig>(*selected) : nullptr,
             .NeedsCheckpointSync = oldestReported < checkpoint.GetGeneration(),
             .CheckpointPublished = publishedLocally || HasVoterMajority(voters, publishedPromises)};
     }

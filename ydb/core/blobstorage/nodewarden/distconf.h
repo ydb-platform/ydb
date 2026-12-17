@@ -69,6 +69,12 @@ namespace NKikimr::NStorage {
 
     using TStorageConfigPtr = std::shared_ptr<const NKikimrBlobStorage::TStorageConfig>;
 
+    inline bool MatchesConfigOrParent(const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig& value) {
+        const TStorageConfigMeta meta(value);
+        return meta == TStorageConfigMeta(config) || meta == TStorageConfigMeta(config.GetPrevConfig());
+    }
+
     inline bool RequiresCommitBarrier(const NKikimrBlobStorage::TStorageConfig& config) {
         return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }

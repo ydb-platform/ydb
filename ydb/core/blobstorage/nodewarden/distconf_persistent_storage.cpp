@@ -219,8 +219,7 @@ namespace NKikimr::NStorage {
                     && base.GetSelfAssemblyUUID() == published.GetSelfAssemblyUUID() && base.GetClusterUUID() == published.GetClusterUUID());
         }
         return TStorageConfigMeta(base) == TStorageConfigMeta(published)
-            && (TStorageConfigMeta(update.GetProposedStorageConfig().GetPrevConfig()) == TStorageConfigMeta(base)
-                || TStorageConfigMeta(update.GetProposedStorageConfig()) == TStorageConfigMeta(base));
+            && MatchesConfigOrParent(update.GetProposedStorageConfig(), base);
     }
 
     bool IsValidConfigBallot(const NKikimrBlobStorage::TConfigBallot& ballot) {
@@ -234,12 +233,6 @@ namespace NKikimr::NStorage {
             const auto& parent = next.GetPrevConfig();
             return !parent.GetFingerprint().empty() && parent.GetGeneration() < next.GetGeneration()
                 && (parent.GetGeneration() > base.GetGeneration() || TStorageConfigMeta(parent) == TStorageConfigMeta(base));
-        }
-
-        bool ConfirmsAcceptedValue(const NKikimrBlobStorage::TStorageConfig& checkpoint,
-                const NKikimrBlobStorage::TStorageConfig& accepted) {
-            const TStorageConfigMeta value(accepted);
-            return value == TStorageConfigMeta(checkpoint) || value == TStorageConfigMeta(checkpoint.GetPrevConfig());
         }
     }
 
@@ -351,7 +344,7 @@ namespace NKikimr::NStorage {
         if (!CanAdvanceCheckpoint(config, base)) {
             return false;
         }
-        if (record.HasAcceptedBallot() && !ConfirmsAcceptedValue(config, record.GetProposedStorageConfig())) {
+        if (record.HasAcceptedBallot() && !MatchesConfigOrParent(config, record.GetProposedStorageConfig())) {
             return false;
         }
         record.MutableCommittedStorageConfig()->CopyFrom(config);
@@ -402,7 +395,7 @@ namespace NKikimr::NStorage {
         }
         if (Metadata->HasAcceptedBallot()) {
             const auto& accepted = Metadata->GetProposedStorageConfig();
-            if (ConfirmsAcceptedValue(current, accepted) && !ConfirmsAcceptedValue(latest, accepted)) {
+            if (MatchesConfigOrParent(current, accepted) && !MatchesConfigOrParent(latest, accepted)) {
                 return false;
             }
         }
@@ -518,7 +511,7 @@ namespace NKikimr::NStorage {
             passed = Max(passed, TDuration::Seconds(queue.front().Timer.Passed()));
             const auto& metadata = *queue.front().Metadata;
             const bool confirmsVote = queue.front().Retrying || queue.front().MayConfirmAccept || (metadata.HasAcceptedBallot() &&
-                ConfirmsAcceptedValue(metadata.GetCommittedStorageConfig(), metadata.GetProposedStorageConfig()));
+                MatchesConfigOrParent(metadata.GetCommittedStorageConfig(), metadata.GetProposedStorageConfig()));
             if (!ev->Cookie && !result.Ok && !result.Rejected && (result.CheckpointRetry == ECheckpointRetry::RetryAccepted ||
                     (result.CheckpointRetry == ECheckpointRetry::Uncertain && confirmsVote))) {
                 queue.front().Retrying = true;

@@ -35,8 +35,7 @@ namespace NKikimr::NStorage {
         const bool accept = proposed && !commit;
         if (!SelfManagementEnabled || !LocalCommittedStorageConfig || !UsesConfigBallot(*LocalCommittedStorageConfig)
                 || (accept && proposed->GetPrevConfig().GetGeneration() <= LocalCommittedStorageConfig->GetGeneration()
-                    && TStorageConfigMeta(proposed->GetPrevConfig()) != TStorageConfigMeta(*LocalCommittedStorageConfig)
-                    && TStorageConfigMeta(*proposed) != TStorageConfigMeta(*LocalCommittedStorageConfig))) {
+                    && !MatchesConfigOrParent(*proposed, *LocalCommittedStorageConfig))) {
             return;
         }
 

@@ -23,7 +23,7 @@
 #define GROUP(v) ((v) == MOVE_TWICE -> CDE : ((v) == MOVE || (v) == EXPAND_MOVE || (v) == MOVE_EXPAND -> BCD : ABC))
 #define QUORUM(q,v) (((q) & GROUP(v)) == (q) && ((q) & ((q)-1)) != 0)
 #define STABLE(v) (GROUP(v) == GROUP(PARENT(v)))
-#define DIRECT(r) (r.phase == ACCEPT && STABLE(r.value))
+#define CONFIRMING_PHASE(r) (r.phase == COMMIT || (r.phase == ACCEPT && STABLE(r.value)))
 
 mtype = { PREPARE, ACCEPT, COMMIT, DONE };
 typedef Round {
@@ -49,7 +49,7 @@ byte installed[5];
 /* Snapshots taken at the new root's Prepare writes. */
 byte latest, inherited, highest;
 
-/* Only the assertions consult these witnesses. */
+/* lastOK also enables background checkpoints after publication. */
 byte chosen[3];
 byte confirmed, lastOK;
 #ifdef WITNESS_TRANSFER
@@ -162,7 +162,7 @@ inline deliver(r, d, live) {
         :: live ->
             r.acks = r.acks | BIT(d);
             if
-            :: (r.phase == COMMIT || DIRECT(r)) && QUORUM(r.acks, r.value) ->
+            :: CONFIRMING_PHASE(r) && QUORUM(r.acks, r.value) ->
                 confirmed = confirmed | BIT(r.value)
             :: else -> skip
             fi
@@ -195,7 +195,6 @@ inline advance_old() {
         :: !old.value -> send_phase(old, ACCEPT, first, AC)
         :: !old.value -> send_phase(old, ACCEPT, first, BC)
         :: old.value == MOVE -> send_phase(old, ACCEPT, MOVE_TWICE, BC)
-        :: else -> send_phase(old, ACCEPT, EXPAND_MOVE, BC)
         fi
     :: old.phase == ACCEPT && !STABLE(old.value) ->
 #ifdef EARLY_APPLY
@@ -206,7 +205,7 @@ inline advance_old() {
         :: old.value == MOVE_TWICE -> send_phase(old, COMMIT, old.value, DE)
         :: else -> send_phase(old, COMMIT, old.value, CD)
         fi
-    :: old.phase == COMMIT || DIRECT(old) ->
+    :: CONFIRMING_PHASE(old) ->
         publish(old.value);
         if
         :: old.value == MOVE -> send_phase(old, PREPARE, old.value, BC)
@@ -270,7 +269,7 @@ inline advance_new() {
         :: fresh.value == MOVE_TWICE -> send_phase(fresh, COMMIT, fresh.value, CD)
         :: else -> send_phase(fresh, COMMIT, fresh.value, BC)
         fi
-    :: fresh.phase == COMMIT || DIRECT(fresh) ->
+    :: CONFIRMING_PHASE(fresh) ->
         if
         :: SLOT(fresh.value) == 1 ->
 #ifdef BLIND_FRESH

@@ -219,7 +219,7 @@ namespace NKikimr::NStorage {
                     return CompletePrepare(ballot, *checkpoint);
                 }
                 auto acks = Self->GetProposalAcks(response, true);
-                if (acks.empty() || !HasCommitQuorum(*checkpoint, acks, *Self->Cfg)) {
+                if (acks.empty() || !HasCommitQuorum(*checkpoint, GetConfigVoters(*checkpoint), acks, *Self->Cfg)) {
                     throw TExNoQuorum() << "No quorum for the recovered checkpoint";
                 }
                 if (prepared.RetryPrepare) {

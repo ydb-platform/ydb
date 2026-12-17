@@ -6067,7 +6067,12 @@ public:
         out << "<tbody>";
 
         NIceDb::TNiceDb db(txc.DB);
-        auto tabletChannelGenRowset = db.Table<Schema::TabletChannelGen>().Range().Select();
+        const bool hasTabletFilter = params.contains("tablet_id");
+        const TTabletId firstTabletId = hasTabletFilter ? filterTabletId : 0;
+        const TTabletId lastTabletId = hasTabletFilter ? filterTabletId : Max<TTabletId>();
+        // Equal inclusive Tablet prefixes include every channel and generation of that tablet.
+        auto tabletChannelGenRowset = db.Table<Schema::TabletChannelGen>()
+            .GreaterOrEqual(firstTabletId).LessOrEqual(lastTabletId).Select();
         if (!tabletChannelGenRowset.IsReady())
             return false;
         while (!tabletChannelGenRowset.EndOfSet()) {

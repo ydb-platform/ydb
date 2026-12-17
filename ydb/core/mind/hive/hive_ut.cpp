@@ -17603,6 +17603,149 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     };
 
+    struct TMonGroupsTest {
+        struct TRow {
+            ui64 Tablet;
+            ui64 Channel;
+            ui64 Generation;
+            ui64 Group;
+        };
+
+        static const std::vector<TRow>& Rows() {
+            static const std::vector<TRow> rows = {
+                {0, 0, 1, 100},
+                {9, 0, 1, 100},
+                {10, 0, 1, 100},
+                {10, 0, 5, 200},
+                {10, 1, 2, 100},
+                {10, 1, 7, 300},
+                {11, 0, 1, 100},
+                {Max<ui64>(), 0, 1, 100},
+            };
+            return rows;
+        }
+
+        class THive : public NHive::TTestHive {
+            class TTxSeed : public NTabletFlatExecutor::TTransactionBase<THive> {
+                const TActorId ReplyTo;
+            public:
+                TTxSeed(THive* hive, TActorId replyTo)
+                    : TTransactionBase(hive)
+                    , ReplyTo(replyTo)
+                {}
+
+                bool Execute(TTransactionContext& txc, const TActorContext&) override {
+                    NIceDb::TNiceDb db(txc.DB);
+                    for (const auto& row : Rows()) {
+                        db.Table<NHive::Schema::TabletChannelGen>().Key(row.Tablet, row.Channel, row.Generation)
+                            .Update(NIceDb::TUpdate<NHive::Schema::TabletChannelGen::Group>(row.Group));
+                    }
+                    db.Table<NHive::Schema::TabletChannelGen>().Key(10, 0, 5).Update(
+                        NIceDb::TUpdate<NHive::Schema::TabletChannelGen::Version>(42),
+                        NIceDb::TUpdate<NHive::Schema::TabletChannelGen::Timestamp>(123456));
+                    return true;
+                }
+
+                void Complete(const TActorContext& ctx) override {
+                    ctx.Send(ReplyTo, new TEvents::TEvWakeup());
+                }
+            };
+
+            STATEFN(StateSeed) {
+                if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
+                    Execute(new TTxSeed(this, ev->Sender));
+                } else {
+                    NHive::THive::StateWork(ev);
+                }
+            }
+
+        public:
+            using TTestHive::TTestHive;
+
+            void Seed(TTestActorRuntime& runtime) {
+                auto& tablet = Tablets.emplace(std::piecewise_construct,
+                    std::tuple<ui64>(10), std::tuple<ui64, NHive::THive&>(10, *this)).first->second;
+                tablet.TabletStorageInfo = new TTabletStorageInfo(10, TTabletTypes::Dummy);
+                tablet.TabletStorageInfo->Channels.resize(2);
+                tablet.TabletStorageInfo->Channels[0].History.emplace_back(1, 100);
+                tablet.TabletStorageInfo->Channels[0].History.emplace_back(5, 200);
+                tablet.TabletStorageInfo->Channels[1].History.emplace_back(2, 100);
+                tablet.TabletStorageInfo->Channels[1].History.emplace_back(7, 300);
+                tablet.BoundChannels.resize(2);
+                tablet.BoundChannels[0].SetStoragePoolName("current-pool");
+                Become(&THive::StateSeed);
+                const auto sender = runtime.AllocateEdgeActor();
+                runtime.Send(new IEventHandle(SelfId(), sender, new TEvents::TEvWakeup()));
+                runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
+            }
+        };
+
+        TTestBasicRuntime Runtime{1, false};
+        const ui64 HiveTablet = MakeDefaultHiveID();
+        TActorId Sender;
+
+        TMonGroupsTest() {
+            Setup(Runtime, false, 1);
+            THive* hive = nullptr;
+            CreateTestBootstrapper(Runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive),
+                [&](const TActorId& actor, TTabletStorageInfo* info) -> IActor* {
+                    hive = new THive(info, actor);
+                    return hive;
+                });
+            MakeSureTabletIsUp(Runtime, HiveTablet, 0);
+            Sender = Runtime.AllocateEdgeActor();
+            hive->Seed(Runtime);
+        }
+
+        TString Check(const TString& filters, const std::vector<size_t>& expectedRows) {
+            Runtime.SendToPipe(HiveTablet, Sender, new NMon::TEvRemoteHttpInfo("/app?page=Groups" + filters),
+                0, GetPipeConfigWithRetries());
+            const TString html = Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(Sender)->Get()->Html;
+            const auto bodyStart = html.find("<tbody>");
+            const auto bodyEnd = html.find("</tbody>", bodyStart);
+            UNIT_ASSERT(bodyStart != TString::npos && bodyEnd != TString::npos);
+            const TString body = html.substr(bodyStart, bodyEnd - bodyStart);
+            size_t rowCount = 0;
+            for (size_t pos = 0; (pos = body.find("<tr", pos)) != TString::npos; pos += 3) {
+                ++rowCount;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(rowCount, expectedRows.size(), filters);
+            for (size_t index : expectedRows) {
+                const auto& row = Rows().at(index);
+                const TString cells = TStringBuilder() << "'>" << row.Tablet << "</a></td><td>" << row.Channel
+                    << "</td><td>" << row.Group << "</td><td>" << row.Generation << "</td>";
+                UNIT_ASSERT_STRING_CONTAINS(body, cells);
+                const size_t rowStart = body.rfind("<tr", body.find(cells));
+                const size_t rowTagEnd = body.find('>', rowStart);
+                const TString rowTag = body.substr(rowStart, rowTagEnd - rowStart + 1);
+                const TString expectedTag = (index == 3 || index == 5) ? "<tr style='font-weight:bold'>" : "<tr>";
+                UNIT_ASSERT_VALUES_EQUAL_C(rowTag, expectedTag, cells);
+            }
+            return body;
+        }
+    };
+
+    Y_UNIT_TEST(TestMonGroupsTabletHistory) {
+        TMonGroupsTest test;
+        const auto body = test.Check("&tablet_id=10", {2, 3, 4, 5});
+        UNIT_ASSERT_STRING_CONTAINS(body, "<td>5</td><td>42</td><td>" + TInstant::MilliSeconds(123456).ToString() + "</td>");
+        UNIT_ASSERT_STRING_CONTAINS(body, "<td>1</td><td></td><td></td>");
+        UNIT_ASSERT_STRING_CONTAINS(body, "current-pool");
+        test.Check("&tablet_id=10&group_id=100", {2, 4});
+        test.Check("&tablet_id=10&group_id=999", {});
+        test.Check("&group_id=100", {0, 1, 2, 4, 6, 7});
+        test.Check("", {0, 1, 2, 3, 4, 5, 6, 7});
+    }
+
+    Y_UNIT_TEST(TestMonGroupsTabletIdBoundaries) {
+        TMonGroupsTest test;
+        test.Check("&tablet_id=0", {0});
+        test.Check("&tablet_id=" + ToString(Max<ui64>()), {7});
+        test.Check("&tablet_id=8", {});
+        test.Check("&tablet_id=12", {});
+        test.Check("&tablet_id=" + ToString(Max<ui64>() - 1), {});
+    }
+
     Y_UNIT_TEST(TestMonLandingEmptyHive) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, false, 1);

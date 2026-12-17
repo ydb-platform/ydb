@@ -10,4 +10,4 @@ namespace NKikimr::NDataShard {
         ui64 dstTabletId,
         const NKikimrTxDataShard::TLockChangeRecordsCursor& cursor);
 
-} // namespace NKikimr::NDataShard
+}

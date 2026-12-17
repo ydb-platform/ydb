@@ -7,8 +7,6 @@
 
 namespace NKikimr::NDataShard {
 
-    namespace {
-
     class TLockChangeRecordsClient
         : public TActorBootstrapped<TLockChangeRecordsClient>
     {
@@ -98,8 +96,6 @@ namespace NKikimr::NDataShard {
         ui64 CurrentReadId = 0;
     };
 
-    }
-
     IActor* CreateLockChangeRecordsClient(
             TActorId owner,
             ui64 srcTabletId,
@@ -109,6 +105,6 @@ namespace NKikimr::NDataShard {
         return new TLockChangeRecordsClient(owner, srcTabletId, dstTabletId, cursor);
     }
 
-} // namespace NKikimr::NDataShard
+}
 
 #undef YDB_LOG_THIS_FILE_COMPONENT

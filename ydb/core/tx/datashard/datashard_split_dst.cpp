@@ -942,16 +942,16 @@ void TDataShard::Handle(TEvDataShard::TEvInitSplitMergeDestination::TPtr& ev, co
 
 void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const TActorContext& ctx) {
     const ui64 srcTabletId = ev->Get()->Record.GetSrcTabletId();
-    if (!ShouldTransferLockChangeRecords(*ev->Get())) {
-        ApplySplitSnapshot(std::move(ev), ctx);
-    } else if (IsLockChangeRecordsTransferRunning(srcTabletId)) {
+    if (IsLockChangeRecordsTransferRunning(srcTabletId)) {
         auto& snapshot = LockChangeRecordsTransfers[srcTabletId].Snapshot;
         if (ev->Get()->Record.GetSrcTabletGeneration() >= snapshot->Get()->Record.GetSrcTabletGeneration()) {
             snapshot = std::move(ev);
         }
-    } else {
+    } else if (ShouldTransferLockChangeRecords(*ev->Get())) {
         LockChangeRecordsTransfers[srcTabletId].Snapshot = std::move(ev);
         RequestLockChangeRecords(srcTabletId);
+    } else {
+        ApplySplitSnapshot(std::move(ev), ctx);
     }
 }
 

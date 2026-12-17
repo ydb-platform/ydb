@@ -204,6 +204,7 @@ class TDataShard
     class TTxSplitReplicationSourceOffsets;
     class TTxReadLockChangeRecordsPage;
     class TTxSaveLockChangeRecordsPage;
+    struct TLockChangeRecordsTransfersTable;
     class TTxSplitTransferSnapshot;
     class TTxSplitLastSnapshotReceived;
     class TTxSplitTransferSnapshotAck;
@@ -327,6 +328,7 @@ class TDataShard
     friend class TBuildIndexScanManager;
     friend class TReplicationSourceOffsetsClient;
     friend class TReplicationSourceOffsetsServer;
+    friend class TLockChangeRecordsClient;
     friend class TMultiTxIdManager;
 
     template <class TPageCache>

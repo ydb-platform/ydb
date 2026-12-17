@@ -1,6 +1,7 @@
 #include "datashard_impl.h"
 
 #include <ydb/core/protos/change_exchange.pb.h>
+#include <ydb/core/scheme/scheme_borders.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 
 #include <util/generic/algorithm.h>
@@ -14,42 +15,10 @@ namespace {
 
 constexpr ui64 MaxLockChangeRecordsPageBytes = 8 * 1024 * 1024;
 
-using TRecords = TDataShard::Schema::LockChangeRecords;
-using TDetails = TDataShard::Schema::LockChangeRecordDetails;
-
 struct TSelectedLockChangeRecords {
     TVector<NKikimrTxDataShard::TLockChangeRecord> Records;
     std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor> Cursor;
 };
-
-template <typename TRecordsRowset, typename TDetailsRowset>
-NKikimrTxDataShard::TLockChangeRecord BuildLockChangeRecord(TRecordsRowset& records, TDetailsRowset& details) {
-    const ui64 writeTxId = records.template GetValue<TRecords::LockId>();
-    const ui64 recordIndex = records.template GetValue<TRecords::LockOffset>();
-    Y_ENSURE(!details.EndOfSet()
-        && details.template GetValue<TDetails::LockId>() == writeTxId
-        && details.template GetValue<TDetails::LockOffset>() == recordIndex);
-
-    NKikimrTxDataShard::TLockChangeRecord record;
-    record.SetWriteTxId(writeTxId);
-    record.SetRecordIndex(recordIndex);
-    record.SetKind(static_cast<ui32>(details.template GetValue<TDetails::Kind>()));
-    TPathId(records.template GetValue<TRecords::PathOwnerId>(), records.template GetValue<TRecords::LocalPathId>())
-        .ToProto(record.MutablePathId());
-    TPathId(records.template GetValue<TRecords::TableOwnerId>(), records.template GetValue<TRecords::TablePathId>())
-        .ToProto(record.MutableTableId());
-    record.SetSchemaVersion(records.template GetValue<TRecords::SchemaVersion>());
-    record.SetBody(details.template GetValue<TDetails::Body>());
-    return record;
-}
-
-template <typename TRecordsRowset>
-NKikimrTxDataShard::TLockChangeRecordsCursor BuildNextCursor(TRecordsRowset& records) {
-    NKikimrTxDataShard::TLockChangeRecordsCursor cursor;
-    cursor.SetWriteTxId(records.template GetValue<TRecords::LockId>());
-    cursor.SetRecordIndex(records.template GetValue<TRecords::LockOffset>());
-    return cursor;
-}
 
 ui64 RecordBytes(const NKikimrTxDataShard::TLockChangeRecord& record) {
     return record.GetBody().size() + sizeof(IDataShardChangeCollector::TChange);
@@ -82,41 +51,17 @@ bool IsKeyInRange(
         Y_ENSURE(it != tags.end());
         primaryKey.push_back(cells.GetCells()[it - tags.begin()]);
     }
-    return ComparePointAndRange(primaryKey, range.ToTableRange(), table.KeyColumnTypes, table.KeyColumnTypes) == 0;
-}
 
-std::optional<TSelectedLockChangeRecords> SelectLockChangeRecordsForRange(
-        const TDataShard& self,
-        NTable::TDatabase& txDb,
-        const TSerializedTableRange& range,
-        const NKikimrTxDataShard::TLockChangeRecordsCursor& cursor,
-        ui64 maxBytes)
-{
-    const auto& table = *self.GetUserTables().begin()->second;
-    NIceDb::TNiceDb db(txDb);
-    auto records = db.Table<TRecords>().GreaterOrEqual(cursor.GetWriteTxId(), cursor.GetRecordIndex()).Select();
-    auto details = db.Table<TDetails>().GreaterOrEqual(cursor.GetWriteTxId(), cursor.GetRecordIndex())
-        .Select<TDetails::LockId, TDetails::LockOffset, TDetails::Kind, TDetails::Body>();
-    if (!records.IsReady() || !details.IsReady()) {
-        return std::nullopt;
+    if (ComparePrefixBorders(table.KeyColumnTypes,
+            primaryKey, PrefixModeLeftBorderInclusive,
+            range.From.GetCells(), PrefixModeLeftBorderInclusive) < 0)
+    {
+        return false;
     }
-
-    TSelectedLockChangeRecords selected;
-    ui64 bytes = 0;
-    while (!records.EndOfSet() && bytes < maxBytes) {
-        auto record = BuildLockChangeRecord(records, details);
-        bytes += RecordBytes(record);
-        if (IsWriteTxOpen(self, txDb, table, record) && IsKeyInRange(record, range, table)) {
-            selected.Records.push_back(std::move(record));
-        }
-        if (!records.Next() || !details.Next()) {
-            return std::nullopt;
-        }
-    }
-    if (!records.EndOfSet()) {
-        selected.Cursor = BuildNextCursor(records);
-    }
-    return selected;
+    return !range.To.GetCells()
+        || ComparePrefixBorders(table.KeyColumnTypes,
+            primaryKey, PrefixModeLeftBorderInclusive,
+            range.To.GetCells(), PrefixModeRightBorderNonInclusive) < 0;
 }
 
 NKikimrTxDataShard::TLockChangeRecordsPage BuildLockChangeRecordsPage(TSelectedLockChangeRecords selected) {
@@ -133,6 +78,9 @@ NKikimrTxDataShard::TLockChangeRecordsPage BuildLockChangeRecordsPage(TSelectedL
 }
 
 class TDataShard::TTxReadLockChangeRecordsPage : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
+    using TRecords = Schema::LockChangeRecords;
+    using TDetails = Schema::LockChangeRecordDetails;
+
     TEvDataShard::TEvGetLockChangeRecords::TPtr Ev;
     const TSerializedTableRange Range;
     THolder<TEvDataShard::TEvLockChangeRecords> Reply;
@@ -174,6 +122,70 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         ctx.Send(Ev->Sender, Reply.Release(), 0, Ev->Cookie);
+    }
+
+private:
+    static std::optional<TSelectedLockChangeRecords> SelectLockChangeRecordsForRange(
+            const TDataShard& self,
+            NTable::TDatabase& txDb,
+            const TSerializedTableRange& range,
+            const NKikimrTxDataShard::TLockChangeRecordsCursor& cursor,
+            ui64 maxBytes)
+    {
+        const auto& table = *self.GetUserTables().begin()->second;
+        NIceDb::TNiceDb db(txDb);
+        auto records = db.Table<TRecords>().GreaterOrEqual(cursor.GetWriteTxId(), cursor.GetRecordIndex()).Select();
+        auto details = db.Table<TDetails>().GreaterOrEqual(cursor.GetWriteTxId(), cursor.GetRecordIndex())
+            .Select<TDetails::LockId, TDetails::LockOffset, TDetails::Kind, TDetails::Body>();
+        if (!records.IsReady() || !details.IsReady()) {
+            return std::nullopt;
+        }
+
+        TSelectedLockChangeRecords selected;
+        ui64 bytes = 0;
+        while (!records.EndOfSet() && bytes < maxBytes) {
+            auto record = BuildLockChangeRecord(records, details);
+            bytes += RecordBytes(record);
+            if (IsWriteTxOpen(self, txDb, table, record) && IsKeyInRange(record, range, table)) {
+                selected.Records.push_back(std::move(record));
+            }
+            if (!records.Next() || !details.Next()) {
+                return std::nullopt;
+            }
+        }
+        if (!records.EndOfSet()) {
+            selected.Cursor = BuildNextCursor(records);
+        }
+        return selected;
+    }
+
+    template <typename TRecordsRowset, typename TDetailsRowset>
+    static NKikimrTxDataShard::TLockChangeRecord BuildLockChangeRecord(TRecordsRowset& records, TDetailsRowset& details) {
+        const ui64 writeTxId = records.template GetValue<TRecords::LockId>();
+        const ui64 recordIndex = records.template GetValue<TRecords::LockOffset>();
+        Y_ENSURE(!details.EndOfSet()
+            && details.template GetValue<TDetails::LockId>() == writeTxId
+            && details.template GetValue<TDetails::LockOffset>() == recordIndex);
+
+        NKikimrTxDataShard::TLockChangeRecord record;
+        record.SetWriteTxId(writeTxId);
+        record.SetRecordIndex(recordIndex);
+        record.SetKind(static_cast<ui32>(details.template GetValue<TDetails::Kind>()));
+        TPathId(records.template GetValue<TRecords::PathOwnerId>(), records.template GetValue<TRecords::LocalPathId>())
+            .ToProto(record.MutablePathId());
+        TPathId(records.template GetValue<TRecords::TableOwnerId>(), records.template GetValue<TRecords::TablePathId>())
+            .ToProto(record.MutableTableId());
+        record.SetSchemaVersion(records.template GetValue<TRecords::SchemaVersion>());
+        record.SetBody(details.template GetValue<TDetails::Body>());
+        return record;
+    }
+
+    template <typename TRecordsRowset>
+    static NKikimrTxDataShard::TLockChangeRecordsCursor BuildNextCursor(TRecordsRowset& records) {
+        NKikimrTxDataShard::TLockChangeRecordsCursor cursor;
+        cursor.SetWriteTxId(records.template GetValue<TRecords::LockId>());
+        cursor.SetRecordIndex(records.template GetValue<TRecords::LockOffset>());
+        return cursor;
     }
 };
 

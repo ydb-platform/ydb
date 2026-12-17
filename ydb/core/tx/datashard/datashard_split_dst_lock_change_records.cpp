@@ -8,41 +8,60 @@
 namespace NKikimr {
 namespace NDataShard {
 
-namespace {
+struct TDataShard::TLockChangeRecordsTransfersTable {
+    using TTable = Schema::LockChangeRecordsTransfers;
+    using TCursors = THashMap<ui64, std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>>;
 
-using TTransfers = TDataShard::Schema::LockChangeRecordsTransfers;
-using TTransferCursors = THashMap<ui64, std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>>;
-
-template <typename TRowset>
-std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor> ReadTransferCursor(TRowset& rows) {
-    if (!rows.template HaveValue<TTransfers::CursorWriteTxId>()) {
-        return std::nullopt;
-    }
-    NKikimrTxDataShard::TLockChangeRecordsCursor cursor;
-    cursor.SetWriteTxId(rows.template GetValue<TTransfers::CursorWriteTxId>());
-    cursor.SetRecordIndex(rows.template GetValue<TTransfers::CursorRecordIndex>());
-    return cursor;
-}
-
-std::optional<TTransferCursors> SelectTransferCursors(NIceDb::TNiceDb& db) {
-    TTransferCursors cursors;
-    if (!db.HaveTable<TTransfers>()) {
-        return cursors;
-    }
-    auto rows = db.Table<TTransfers>().Select();
-    if (!rows.IsReady()) {
-        return std::nullopt;
-    }
-    while (!rows.EndOfSet()) {
-        cursors[rows.GetValue<TTransfers::SrcTabletId>()] = ReadTransferCursor(rows);
-        if (!rows.Next()) {
+    static std::optional<TCursors> Select(NIceDb::TNiceDb& db) {
+        TCursors cursors;
+        if (!db.HaveTable<TTable>()) {
+            return cursors;
+        }
+        auto rows = db.Table<TTable>().Select();
+        if (!rows.IsReady()) {
             return std::nullopt;
         }
+        while (!rows.EndOfSet()) {
+            cursors[rows.GetValue<TTable::SrcTabletId>()] = ReadCursor(rows);
+            if (!rows.Next()) {
+                return std::nullopt;
+            }
+        }
+        return cursors;
     }
-    return cursors;
-}
 
-}
+    static void WriteCursor(
+            NIceDb::TNiceDb& db,
+            ui64 srcTabletId,
+            const std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>& cursor)
+    {
+        if (cursor) {
+            db.Table<TTable>().Key(srcTabletId).Update(
+                NIceDb::TUpdate<TTable::CursorWriteTxId>(cursor->GetWriteTxId()),
+                NIceDb::TUpdate<TTable::CursorRecordIndex>(cursor->GetRecordIndex()));
+        } else {
+            db.Table<TTable>().Key(srcTabletId).Update(
+                NIceDb::TNull<TTable::CursorWriteTxId>(),
+                NIceDb::TNull<TTable::CursorRecordIndex>());
+        }
+    }
+
+    static void Delete(NIceDb::TNiceDb& db, ui64 srcTabletId) {
+        db.Table<TTable>().Key(srcTabletId).Delete();
+    }
+
+private:
+    template <typename TRowset>
+    static std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor> ReadCursor(TRowset& rows) {
+        if (!rows.template HaveValue<TTable::CursorWriteTxId>()) {
+            return std::nullopt;
+        }
+        NKikimrTxDataShard::TLockChangeRecordsCursor cursor;
+        cursor.SetWriteTxId(rows.template GetValue<TTable::CursorWriteTxId>());
+        cursor.SetRecordIndex(rows.template GetValue<TTable::CursorRecordIndex>());
+        return cursor;
+    }
+};
 
 bool TDataShard::ShouldTransferLockChangeRecords(const TEvDataShard::TEvSplitTransferSnapshot& snapshot) const {
     const ui64 srcTabletId = snapshot.Record.GetSrcTabletId();
@@ -145,26 +164,18 @@ void TDataShard::SaveLockChangeRecordsCursor(
         ui64 srcTabletId,
         const std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>& cursor)
 {
-    if (cursor) {
-        db.Table<TTransfers>().Key(srcTabletId).Update(
-            NIceDb::TUpdate<TTransfers::CursorWriteTxId>(cursor->GetWriteTxId()),
-            NIceDb::TUpdate<TTransfers::CursorRecordIndex>(cursor->GetRecordIndex()));
-    } else {
-        db.Table<TTransfers>().Key(srcTabletId).Update(
-            NIceDb::TNull<TTransfers::CursorWriteTxId>(),
-            NIceDb::TNull<TTransfers::CursorRecordIndex>());
-    }
+    TLockChangeRecordsTransfersTable::WriteCursor(db, srcTabletId, cursor);
     LockChangeRecordsTransfers[srcTabletId].Cursor = cursor;
 }
 
 void TDataShard::RemoveLockChangeRecordsTransfer(NIceDb::TNiceDb& db, ui64 srcTabletId) {
     if (LockChangeRecordsTransfers.erase(srcTabletId)) {
-        db.Table<Schema::LockChangeRecordsTransfers>().Key(srcTabletId).Delete();
+        TLockChangeRecordsTransfersTable::Delete(db, srcTabletId);
     }
 }
 
 bool TDataShard::LoadLockChangeRecordsTransfers(NIceDb::TNiceDb& db) {
-    auto cursors = SelectTransferCursors(db);
+    auto cursors = TLockChangeRecordsTransfersTable::Select(db);
     if (!cursors) {
         return false;
     }

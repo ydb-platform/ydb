@@ -125,10 +125,13 @@ public:
 
         const auto& runtimeType = description->TransformType.empty() ? transformType : description->TransformType;
         auto dqTransform = Build<TDqTransform>(ctx, node.Pos())
-                               .Index()
-                               .Build("0") .DataSink(transformSink)
-                                       .Type<TCoAtom>()
-                                       .Build(runtimeType) .InputType(inputType).OutputType(outputType).Settings(settings).Done();
+                .Index().Build("0")
+                .DataSink(transformSink)
+                .Type<TCoAtom>().Build(runtimeType)
+                .InputType(inputType)
+                .OutputType(outputType)
+                .Settings(settings)
+                .Done();
 
         auto transformStage = Build<TDqStage>(ctx, node.Pos())
                 .Inputs()

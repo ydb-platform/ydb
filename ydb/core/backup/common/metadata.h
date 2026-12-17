@@ -9,6 +9,10 @@
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
 
+namespace Ydb::Export {
+    class ExportToS3Settings;
+}
+
 namespace NKikimr::NBackup {
 
 using TVirtualTimestamp = TRowVersion;
@@ -177,5 +181,9 @@ public:
 public:
     std::vector<TItem> Items;
 };
+
+inline constexpr TStringBuf ExportCompleteFileName = "export_complete.json";
+
+TString GetExportCompletionPrefix(const Ydb::Export::ExportToS3Settings& settings);
 
 } // namespace NKikimr::NBackup

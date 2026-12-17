@@ -4,15 +4,27 @@ namespace {
 
 using namespace NKikimr::NKqp;
 
-bool CheckNonNullKeys(const TIntrusivePtr<IOperator> &input, const TOrderedIUs<>& columns) {
-    auto itemType = input->Type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
-    for (const auto & column : columns.Items()) {
+TOrderedIUs<> MakeNonNullKeys(TIntrusivePtr<IOperator>& input, const TOrderedIUs<>& columns,
+                            TPositionHandle pos, TRBOContext& ctx, TPlanProps& props) {
+    const auto* itemType = input->Type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+    TOrderedIUs<> keys;
+    TMapIUs pickles;
+    for (const auto column : columns.Items()) {
         const auto* columnType = itemType->FindItemType(ToString(column));
-        if (!columnType || columnType->IsOptionalOrNull()) {
-            return false;
+        Y_ENSURE(columnType, "Missing key column type when inlining join filter");
+        if (columnType->IsOptionalOrNull()) {
+            const auto key = props.InfoUnitRegistry.AddGenerated("join_filter_key");
+            // A row with a NULL key must match its own copy when restoring rows.
+            pickles.Add(key, MakeUnaryCallable("StablePickle", MakeColumnAccess(column, pos, &ctx.ExprCtx, &props)));
+            keys.Append(key);
+        } else {
+            keys.Append(column);
         }
     }
-    return true;
+    if (!pickles.Keys().Empty()) {
+        input = MakeIntrusive<TOpMap>(input, pos, std::move(pickles));
+    }
+    return keys;
 }
 
 }
@@ -88,34 +100,39 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
         return input;
     }
 
-    // Joining the matches back to the left input needs a non-null unique key.
-    // If forced expansion cannot do that, keep native filters when supported.
-    const auto keyColumns = join->GetLeftInput()->Props.Metadata->KeyColumns;
-    const bool hasNonNullKeys = !keyColumns.Items().empty() && CheckNonNullKeys(join->GetLeftInput(), keyColumns);
-    if (supportsNativeFilters && !hasNonNullKeys) {
+    // Joining the matches back to the left input needs a unique key.
+    // If none is available, keep native filters when supported.
+    auto keyColumns = join->GetLeftInput()->Props.Metadata->KeyColumns;
+    if (supportsNativeFilters && keyColumns.Items().empty()) {
         return input;
     }
     Y_ENSURE(!keyColumns.Items().empty(), "No key columns when inlining join filter");
-    Y_ENSURE(hasNonNullKeys, "During join filter inlining the keys on the left side cannot be null");
 
     TOrderedIUs<> rightKeyColumns;
     if (isFullJoin) {
         rightKeyColumns = join->GetRightInput()->Props.Metadata->KeyColumns;
         Y_ENSURE(!rightKeyColumns.Items().empty(), "No right key columns when inlining full join filter");
-        Y_ENSURE(CheckNonNullKeys(join->GetRightInput(), rightKeyColumns),
-            "During full join filter inlining the keys on the right side cannot be null");
+    }
+
+    // Encode nullable identity keys before replication, leaving the original
+    // columns and ON conditions intact. FULL JOIN restores rows from both inputs.
+    auto leftInput = join->GetLeftInput();
+    auto rightInput = join->GetRightInput();
+    keyColumns = MakeNonNullKeys(leftInput, keyColumns, join->Pos, ctx, props);
+    if (isFullJoin) {
+        rightKeyColumns = MakeNonNullKeys(rightInput, rightKeyColumns, join->Pos, ctx, props);
     }
 
     // The inner join reads the left input again: a Replicate port gives it its own IDs,
     // so we can join on the same columns again without conflicts
-    auto hub = TReplicate::Create(join->GetLeftInput(), join->Pos, props.InfoUnitRegistry);
+    auto hub = TReplicate::Create(leftInput, join->Pos, props.InfoUnitRegistry);
     auto outerLeftInput = hub->AddOutput();
     auto innerLeftInput = hub->AddOutput();
     auto renameMap = innerLeftInput->GetRebindings();
-    TIntrusivePtr<IOperator> innerRightInput = join->GetRightInput();
+    TIntrusivePtr<IOperator> innerRightInput = rightInput;
     TIntrusivePtr<IOperator> outerRightInput;
     if (isFullJoin) {
-        auto rightHub = TReplicate::Create(join->GetRightInput(), join->Pos, props.InfoUnitRegistry);
+        auto rightHub = TReplicate::Create(rightInput, join->Pos, props.InfoUnitRegistry);
         outerRightInput = rightHub->AddOutput();
         auto rightPort = rightHub->AddOutput();
         for (const auto& [source, target] : rightPort->GetRebindings().Items()) {

@@ -20,6 +20,7 @@
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
+#include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/base/path.h>
 
 #include <util/generic/algorithm.h>
@@ -1069,7 +1070,7 @@ private:
         Ydb::Export::ExportToS3Settings settings;
         Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
         const auto prefix = itemIdx == Max<ui32>()
-            ? TConclusion<TString>(GetExportCompletionPrefix(settings))
+            ? TConclusion<TString>(NBackup::GetExportCompletionPrefix(settings))
             : ExportItemDestinationPrefix(Self, exportInfo, itemIdx);
         if (!prefix) {
             return prefix.GetError();

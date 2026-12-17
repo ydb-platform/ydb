@@ -25,7 +25,7 @@ namespace NKikimr {
             const NKikimrTxDataShard::TKqpReadRangesSourceSettings* settings,
             TIntrusivePtr<NActors::TProtoArenaHolder> arena,
             const NActors::TActorId& parentId,
-            TVector<TSerializedCellVec>&& keyPoints)>;
+            TVector<TSerializedCellVec>&& keyPoints, bool expandToFullShards)>;
 
         std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateKqpVectorSearchActor(
             NKikimrTxDataShard::TKqpVectorSearchSettings&& settings,

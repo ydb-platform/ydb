@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_stream_lookup_ut_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_plan_helpers.h>
 #include <ydb/public/lib/ydb_cli/common/format.h>
@@ -913,6 +914,110 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
              << ", main table lookups: " << StreamLookupsInto(ast, "/Root/t1").size()
              << ", lookup joins: " << lookupJoins << Endl;
         Cerr << "REVIEW-CHECK ast:\n" << ast << Endl;
+    }
+
+    Y_UNIT_TEST_TWIN(ReverseSemiJoinTableSource, StreamLookup) {
+        TKikimrRunner kikimr(StreamLookupSettings(StreamLookup));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+
+        auto params = TParamsBuilder().AddParam("$in").BeginList()
+            .AddListItem().BeginStruct().AddMember("k").Uint32(1).EndStruct()
+            .AddListItem().BeginStruct().AddMember("k").Uint32(1).EndStruct()
+            .AddListItem().BeginStruct().AddMember("k").Uint32(5).EndStruct()
+            .EndList().Build().Build();
+        auto result = ExecQueryAndTestResult(session, R"(
+            DECLARE $in AS List<Struct<k: Uint32>>;
+            SELECT Value1 FROM `/Root/TwoShard` WHERE Key IN (SELECT k FROM AS_TABLE($in));
+        )", params, R"([[["One"]]])");
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(FindPlanNodeByKv(plan, "Name", "TableLookup").IsDefined(), StreamLookup, result.GetQueryPlan());
+        if (StreamLookup) {
+            AssertTableReads(result, "/Root/TwoShard", 1);
+        }
+    }
+
+    Y_UNIT_TEST(ReverseSemiJoinMultipleResults) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE EightShard (Key Uint64, Text String, Data Int32, PRIMARY KEY (Key))
+                WITH (PARTITION_AT_KEYS = (100, 200, 300, 400, 500, 600, 700));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO EightShard (Key, Text) VALUES
+                (1ul, "First"), (2ul, "Second"), (101ul, "Value1"), (801ul, "Value2");
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        // One transaction materializes two independent key lists and a parameterized range.
+        auto params = TParamsBuilder().AddParam("$keys").BeginList().AddListItem().Uint64(1).EndList().Build().Build();
+        auto result = session.ExecuteDataQuery(R"(
+            DECLARE $keys AS List<Uint64>;
+            SELECT Key FROM `/Root/TwoShard` WHERE Key IN (SELECT Key FROM `/Root/KeyValue`) ORDER BY Key;
+            SELECT Text FROM `/Root/EightShard` WHERE Key IN $keys;
+            SELECT Value FROM `/Root/KeyValue` WHERE Key IN (SELECT Key FROM `/Root/EightShard`) ORDER BY Key;
+        )", TTxControl::BeginTx().CommitTx(), params, TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 3);
+        CompareYson("[[[1u]];[[2u]]]", FormatResultSetYson(result.GetResultSet(0)));
+        CompareYson(R"([[["First"]]])", FormatResultSetYson(result.GetResultSet(1)));
+        CompareYson(R"([[["One"]];[["Two"]]])", FormatResultSetYson(result.GetResultSet(2)));
+        AssertTableReads(result, "/Root/TwoShard", 2);
+    }
+
+    Y_UNIT_TEST_QUAD(ReverseSemiJoinDistinctKeys, StreamLookup, PhysicalStagePeephole) {
+        auto settings = StreamLookupSettings(StreamLookup);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (id Uint32, a Uint64, b Uint32, PRIMARY KEY (id)) WITH (PARTITION_AT_KEYS = (100));
+            CREATE TABLE empty_keys (id Uint32, a Uint64, PRIMARY KEY (id));
+            CREATE TABLE dst (k Uint32, v Uint32, PRIMARY KEY (k));
+            CREATE TABLE pairs (a Uint64, b Uint32, v Uint32, PRIMARY KEY (a, b));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        // (1, 2) occurs on both shards. An overflowing cast of 2^32 + 3 must find neither key 3 nor NULL.
+        auto data = session.ExecuteDataQuery(R"(
+            REPLACE INTO src (id, a, b) VALUES
+                (1u, 1ul, 2u), (2u, 1ul, 3u), (3u, NULL, 2u),
+                (101u, 1ul, 2u), (102u, 2ul, 3u), (103u, 4294967299ul, 2u), (104u, 2ul, NULL);
+            REPLACE INTO dst (k, v) VALUES (NULL, 0u), (1u, 10u), (2u, 20u), (3u, 30u);
+            REPLACE INTO pairs (a, b, v) VALUES
+                (1ul, 2u, 1u), (1ul, 3u, 2u), (2ul, 3u, 3u), (2ul, 2u, 4u), (2ul, NULL, 5u), (NULL, 2u, 6u);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(data.IsSuccess(), data.GetIssues().ToString());
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto check = [&](const TString& query, const TString& expected, const TString& table = {}, ui64 reads = 0) {
+            auto result = querySession.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            if (!table.empty()) {
+                AssertTableStats(result, table, {.ExpectedReads = reads});
+            }
+        };
+        check("SELECT v FROM dst WHERE k IN (SELECT a FROM src) ORDER BY v",
+              "[[[10u]];[[20u]]]", "/Root/dst", 2);
+        // The lookup must still emit one row per match when no fetched columns are used.
+        check("SELECT COUNT(*) FROM dst WHERE k IN (SELECT a FROM src)", "[[2u]]", "/Root/dst", 2);
+        check("SELECT v FROM dst WHERE k IN (SELECT a FROM src WHERE b = 2u)", "[[[10u]]]", "/Root/dst", 1);
+        check("SELECT v FROM dst WHERE k IN (SELECT a FROM empty_keys)", "[]", "/Root/dst", 0);
+        check("SELECT p.v FROM pairs AS p WHERE EXISTS (SELECT 1 FROM src AS s WHERE p.b = s.b AND p.a = s.a) ORDER BY p.v",
+              "[[[1u]];[[2u]];[[3u]]]", "/Root/pairs", 3);
+        // A primary key lookup alone cannot enforce the extra equality on v.
+        check("SELECT p.v FROM pairs AS p WHERE EXISTS (SELECT 1 FROM src AS s "
+              "WHERE p.a = s.a AND p.b = s.b AND p.v = s.b) ORDER BY p.v", "[[[3u]]]");
+        check("SELECT p.v FROM pairs AS p WHERE NOT EXISTS (SELECT 1 FROM src AS s WHERE p.a = s.a AND p.b = s.b) ORDER BY p.v",
+              "[[[4u]];[[5u]];[[6u]]]");
+        // Streaming probes src by id. With streaming disabled, materialize the ids and probe dst.
+        check("SELECT v FROM dst WHERE k IN (SELECT id FROM src) ORDER BY v",
+              "[[[10u]];[[20u]];[[30u]]]", StreamLookup ? "/Root/src" : "/Root/dst", 3);
     }
 
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an

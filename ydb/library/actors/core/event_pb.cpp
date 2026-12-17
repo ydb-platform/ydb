@@ -1,4 +1,5 @@
 #include "event_pb.h"
+#include "event_payload_budget.h"
 
 #include <ydb/library/actors/interconnect/rdma/mem_pool.h>
 #include <ydb/library/actors/protos/interconnect.pb.h>
@@ -424,7 +425,8 @@ namespace NActors {
         return true;
     }
 
-    std::optional<TRope> SerializeToRopeImpl(const google::protobuf::MessageLite& msg, const TVector<TRope>& payload, IRcBufAllocator* allocator) {
+    std::optional<TRope> SerializeToRopeImpl(const google::protobuf::MessageLite& msg, const TVector<TRope>& payload,
+        IRcBufAllocator* allocator, TStringBuf preSerializedData) {
         TRope result;
         auto sz = CalculateSerializedHeaderSizeImpl(payload);
         if (sz) {
@@ -448,11 +450,16 @@ namespace NActors {
 
         {
             ui32 size = msg.ByteSizeLong();
-            TRcBuf recordsSerializedBuf = allocator->AllocRcBuf(size, 0, 0);
+            TRcBuf recordsSerializedBuf = allocator->AllocRcBuf(preSerializedData.size() + size, 0, 0);
             if (!recordsSerializedBuf) {
                 return {};
             }
-            bool serializationDone = msg.SerializePartialToArray(recordsSerializedBuf.GetDataMut(), size);
+            char* data = recordsSerializedBuf.GetDataMut();
+            if (!preSerializedData.empty()) {
+                std::memcpy(data, preSerializedData.data(), preSerializedData.size());
+                data += preSerializedData.size();
+            }
+            bool serializationDone = msg.SerializePartialToArray(data, size);
             Y_ABORT_UNLESS(serializationDone);
             result.Insert(result.End(), std::move(recordsSerializedBuf));
         }
@@ -482,22 +489,24 @@ namespace NActors {
         --size;
         // parse number of payload ropes
         size_t numRopes = DeserializeNumber(iter, size);
-        if (numRopes == Max<size_t>()) {
+        // Each remaining length needs at least one byte in the header.
+        if (numRopes == Max<size_t>() || numRopes > size) {
             Y_ENSURE(false, "invalid event");
         }
         TStackVec<size_t, 16> ropeLens;
+        size_t pendingBytes = 0;
         if (dataIsSeparate) {
             ropeLens.reserve(numRopes);
-
         }
         while (numRopes--) {
             // parse length of the rope
             const size_t len = DeserializeNumber(iter, size);
-            if (len == Max<size_t>() || size < len) {
+            if (len == Max<size_t>() || !NPrivate::PayloadBytesFit(size, pendingBytes, len)) {
                 Y_ENSURE(false, "invalid event len# " << len << " size# " << size);
             }
             // extract the rope
             if (dataIsSeparate) {
+                pendingBytes += len;
                 ropeLens.push_back(len);
             } else {
                 fetchRope(len);

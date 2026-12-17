@@ -1477,6 +1477,7 @@ async function freshEvidenceExpiresOnClock(browser) {
   const data = fixtures(await (await fetch(url + '/api/state')).json(), 2);
   const card = data.cards[1];
   card.evidence = { ...card.evidence, age_ms: 29500, ttl_ms: 30000, expired: false, expired_for_ms: 0 };
+  card.state_evidence = { ...card.evidence, age_ms: 1000 };
   card.assessment = 'available';
   card.verdict = 'HEALTHY';
   card.health_text = 'Healthy';
@@ -1499,6 +1500,8 @@ async function freshEvidenceExpiresOnClock(browser) {
   await page.clock.runFor(1000);
   assert.match(await target.locator('.health').textContent(), /Health unknown.*Expired just now/);
   assert.equal(await target.locator('[data-action="switchover"]').first().isDisabled(), true);
+  assert.equal(await target.locator('[data-action="switchover"]').first().locator('..')
+    .locator('.action-reason').textContent(), 'Fresh target assessment required');
   await page.clock.fastForward(60000);
   assert.match(await target.locator('.health').textContent(), /Health unknown.*expired 1 min ago/);
   await context.close();
@@ -1508,7 +1511,7 @@ async function stage1ExclusionExpiresOnClock(browser) {
   const original = await (await fetch(url + '/api/state')).json();
   const html = await (await fetch(url)).text();
   for (const expiring of ['state_evidence', 'participation_evidence']) {
-    const data = fixtures(original, 4);
+    const data = fixtures(original, 5);
     data.incident = { active: false, piles: [] };
     const primary = data.cards[0];
     primary.verdict = primary.last_known_verdict = 'HEALTHY';
@@ -1522,7 +1525,7 @@ async function stage1ExclusionExpiresOnClock(browser) {
     data.view.age_ms = stateEvidence.age_ms;
     data.view.evidence = structuredClone(stateEvidence);
     primary.state_evidence = structuredClone(stateEvidence);
-    for (const [index, state] of [[1, 'NOT_SYNCHRONIZED'], [2, 'DISCONNECTED'], [3, 'INACTIVE']]) {
+    for (const [index, state] of [[1, 'NOT_SYNCHRONIZED'], [2, 'NOT_SYNCHRONIZED'], [3, 'DISCONNECTED'], [4, 'INACTIVE']]) {
       const card = data.cards[index];
       card.state = state;
       card.state_current = true;
@@ -1536,8 +1539,9 @@ async function stage1ExclusionExpiresOnClock(browser) {
       card.evidence = { ...evidence(40000), source: 'controller_assessment' };
       card.last_known_assessment = { ...card.last_known_assessment, verdict: 'FAILED',
         assessment: 'expired', evidence: structuredClone(card.evidence), confirmed: false };
-      card.state_evidence = structuredClone(stateEvidence);
-      card.participation_evidence = { ...evidence(index === 1 && expiring !== 'participation_evidence' ? 1000 : 29500),
+      const localAge = index === 1 ? 28500 : 29500;
+      card.state_evidence = evidence(expiring === 'state_evidence' ? localAge : 1000);
+      card.participation_evidence = { ...evidence(expiring === 'participation_evidence' ? localAge : 1000),
         source: 'controller_participation' };
       card.context_action = state === 'DISCONNECTED' ? 'rejoin' : null;
     }
@@ -1557,7 +1561,7 @@ async function stage1ExclusionExpiresOnClock(browser) {
     await page.route('**/api/state', route => route.abort());
     await page.route('**/api/logs*', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data.logs) }));
     await page.goto(url);
-    const target = byId(page, 'pile-card').nth(1);
+    const target = byId(page, 'pile-card').nth(2);
     assert.equal(await target.locator('.health').textContent(), 'Not assessed');
     assert.equal(await target.evaluate(card => card.classList.contains('failed')), false);
     assert.equal(await target.locator('.alert-icon').isVisible(), false);
@@ -1569,7 +1573,7 @@ async function stage1ExclusionExpiresOnClock(browser) {
     assert.equal(await byId(page, 'pile-card').first().locator('.last-known').textContent(),
       expiring === 'state_evidence' ? 'Last known: HEALTHY' : '',
       'state expiry retains the last known health');
-    for (const index of [2, 3]) {
+    for (const index of [3, 4]) {
       const excluded = byId(page, 'pile-card').nth(index);
       assert.equal(await excluded.locator('.health').textContent(), 'Not assessed', 'lifecycle exclusion survives local TTL');
       assert.equal(await excluded.evaluate(card => card.classList.contains('failed')), false);
@@ -1579,7 +1583,15 @@ async function stage1ExclusionExpiresOnClock(browser) {
     assert.equal(await target.evaluate(card => card.classList.contains('failed')), true, 'retained failure restores the incident border');
     assert.equal(await target.locator('.alert-icon').isVisible(), true, 'retained failure restores the incident icon');
     assert.equal(await page.locator('#incident-strip').evaluate(strip => strip.classList.contains('incident')), true);
-    assert.equal(await page.locator('#incident-piles').textContent(), 'Affected piles: ' + data.cards[1].name);
+    const incidentPiles = page.locator('#incident-piles');
+    assert.equal(await incidentPiles.textContent(), 'Affected piles: ' + data.cards[2].name);
+    await page.clock.runFor(999);
+    assert.equal(await incidentPiles.textContent(), 'Affected piles: ' + data.cards[2].name);
+    await page.locator('#view-evidence').dispatchEvent('click');
+    assert.equal(await page.locator('#evidence-content h2').textContent(), data.cards[2].name,
+      'the drawer follows the displayed pile until the next banner refresh');
+    await page.clock.runFor(1);
+    assert.equal(await incidentPiles.textContent(), 'Affected piles: ' + data.cards[1].name + ', ' + data.cards[2].name);
     await context.close();
   }
 }

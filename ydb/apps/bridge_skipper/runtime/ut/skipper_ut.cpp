@@ -11,6 +11,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/folder/tempdir.h>
+#include <util/string/cast.h>
 
 #include <algorithm>
 
@@ -2177,6 +2178,32 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(f.Clients->Updates.empty());
     }
 
+    Y_UNIT_TEST(ReviewExpiryAccountsForTimeSpentPreparingThePlan) {
+        THarness f(EMode::Manual);
+        f.Run(22);
+        f.BreakWrites();
+        UNIT_ASSERT_VALUES_EQUAL(f.Mode(EMode::Manual, "failed-save").Status, 503);
+        f.RestoreWrites();
+
+        // The command retries the pending write before planning. Recovery
+        // advances the snapshot revision once, and the write takes three seconds.
+        const auto blocked = f.Store->Read();
+        const auto separator = blocked->SnapshotRevision.rfind(':');
+        const auto revision = FromString<ui64>(blocked->SnapshotRevision.substr(separator + 1));
+        TControllerCommand command;
+        command.Action = EOperationKind::Failover;
+        command.SnapshotRevision = blocked->SnapshotRevision.substr(0, separator + 1) + ::ToString(revision + 1);
+        const auto startedAt = f.Runtime.GetCurrentTime();
+        f.AfterWrite = [&](const TPersistentState&) {
+            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(3));
+        };
+
+        const auto review = f.Command(command);
+        UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(f.Runtime.GetCurrentTime(), startedAt + TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(review.Body["expires_at"].GetString(), (startedAt + TDuration::Seconds(120)).ToString());
+    }
+
     Y_UNIT_TEST(ExecuteExpiresEvidenceWithoutAnInterveningTickAndConsumesPlan) {
         THarness f(EMode::Manual);
         f.Run(22);
@@ -2189,7 +2216,9 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "PLAN_CHANGED");
         UNIT_ASSERT(f.Clients->Updates.empty());
         UNIT_ASSERT(!f.File->GetState().PendingMutation);
-        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "another").Status, 409);
+        const auto retry = f.Execute(plan, "another");
+        UNIT_ASSERT_VALUES_EQUAL(retry.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(retry.Body["error"].GetString(), "PLAN_CONSUMED");
     }
 
     Y_UNIT_TEST(ModeRevisionIsConsumedOnRefusalAndOffSaveFailureStopsDispatch) {
@@ -2451,6 +2480,30 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(f.Store->Read()->PersistentState.PendingMutation);
         UNIT_ASSERT(f.Store->Read()->MayApplyElsewhere);
         UNIT_ASSERT_VALUES_EQUAL(f.Review().Body["error"].GetString(), "REJECTED_AT_GENERATION");
+    }
+
+    Y_UNIT_TEST(EvictedReviewIsUnknownAndCannotDispatch) {
+        THarness f(EMode::Manual);
+        f.Run(22);
+        const auto first = f.Review();
+        UNIT_ASSERT_VALUES_EQUAL(first.Status, 200);
+        const auto evicted = first.Body["plan_id"].GetString();
+
+        TString newest;
+        for (ui64 n = 0; n < 256; ++n) {
+            const auto review = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+            newest = review.Body["plan_id"].GetString();
+        }
+
+        const auto refused = f.Execute(evicted, "evicted");
+        UNIT_ASSERT_VALUES_EQUAL(refused.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "PLAN_UNKNOWN");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(newest, "retained").Status, 202);
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(newest, "retained-again").Body["error"].GetString(), "PLAN_CONSUMED");
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
     }
 
     Y_UNIT_TEST(ReceiptEvictionCannotReviveConsumedPlanAndConflictingPayloadIsRejected) {
@@ -2900,6 +2953,13 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
         review = f.Review(EOperationKind::TakeOffline, TString("b"));
         UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(review.Body["plan"]["endpoint"].GetString(), A2);
+        const auto& pending = review.Body["pending_mutation"];
+        UNIT_ASSERT(!pending.Has("endpoint"));
+        UNIT_ASSERT_VALUES_EQUAL(pending["expected_generation"].GetString(), ::ToString(f.Clients->Updates[0].Plan.ExpectedGeneration));
+        UNIT_ASSERT_VALUES_EQUAL(pending["update"]["b"].GetString(), "SUSPENDED");
+        UNIT_ASSERT_VALUES_EQUAL(pending["kind"].GetString(), "take_offline");
+        UNIT_ASSERT_VALUES_EQUAL(pending["origin"].GetString(), "manual");
         UNIT_ASSERT_VALUES_EQUAL(f.Execute(review.Body["plan_id"].GetString(), "alternative").Status, 202);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates[1].Plan.Endpoint, A2);
         f.Outcome(1, NYdb::EStatus::PRECONDITION_FAILED);

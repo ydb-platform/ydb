@@ -39,7 +39,7 @@ TString CheckDiagnostic(const std::function<TConclusionStatus()>& fail) {
     // The entire client message must consist of the safe description and a generated ID.
     TStringBuf errorId(error);
     UNIT_ASSERT_C(errorId.SkipPrefix("Internal data processing error (error_id: "), error);
-    UNIT_ASSERT_C(errorId.SkipSuffix(")"), error);
+    UNIT_ASSERT_C(errorId.ChopSuffix(")"), error);
     TGUID guid;
     UNIT_ASSERT_C(GetGuid(errorId, guid), error);
     UNIT_ASSERT(guid);

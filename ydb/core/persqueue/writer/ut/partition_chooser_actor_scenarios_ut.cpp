@@ -1322,7 +1322,9 @@ Y_UNIT_TEST(MigrationPhase1_ExistingLocalTableWaitsForAclBeforeSelect) {
     TEnv env(false, true, settings);
     SetupMigration(env);
     env.Acl->Hold = true;
-    env.StartOld("source");
+    auto actor = env.Runtime.Register(CreatePartitionChooserActor<TPipeMock>(
+        env.Edge, env.Config, env.Chooser, env.Graph, env.Converter, "source", std::nullopt, {}));
+    env.Runtime.EnableScheduleForActor(actor);
     TDispatchOptions options;
     options.CustomFinalCondition = [&]() { return env.Acl->Requests.size() == 1; };
     env.Runtime.DispatchEvents(options, TDuration::Seconds(1));

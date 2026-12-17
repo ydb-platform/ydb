@@ -407,7 +407,7 @@ namespace NKikimr::NGRpcService {
             using namespace NYdb::NTopic;
             auto writer = client.CreateWriteSession(TWriteSessionSettings()
                 .Path(path).PartitionId(0).ProducerId("producer").MessageGroupId("producer")
-                .Codec(ECodec::RAW).RetryPolicy(IRetryPolicy::GetNoRetryPolicy()));
+                .Codec(ECodec::RAW).RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
             bool sent = false;
             for (;;) {
                 UNIT_ASSERT(writer->WaitEvent().Wait(TDuration::Seconds(10)));
@@ -2269,7 +2269,7 @@ namespace NKikimr::NGRpcService {
             stale->Record.MutableState()->SetReadOnly(true);
             env.Runtime.SendToPipe(tabletId, env.Sender, stale.Release(), 0, GetPipeConfigWithRetries());
             const auto rejected = env.Runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvSetDatabaseReadOnlyResult>(env.Sender);
-            UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::ABORTED);
+            UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::ABORTED));
             UNIT_ASSERT(env.Kikimr.RunCall([&] { return WriteTopic(client, topic, 2); }));
         }
 

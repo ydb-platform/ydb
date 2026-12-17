@@ -5567,7 +5567,7 @@ bool TPQTabletFixture::RequestDatabaseReadOnly()
     const auto& result = response->Get()->Record;
     UNIT_ASSERT_VALUES_EQUAL(result.GetTabletId(), Ctx->TabletId);
     UNIT_ASSERT_VALUES_EQUAL(result.GetEpoch(), 1);
-    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS, result.DebugString());
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), result.DebugString());
     return result.GetReady();
 }
 

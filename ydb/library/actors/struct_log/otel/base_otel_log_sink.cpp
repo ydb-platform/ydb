@@ -498,15 +498,22 @@ void TBaseOtelLogSink::Stop() {
             ActiveRequests.clear();
         }
 
+        ui64 droppedAwaitingRetry = 0;
         for (const TRequestSPtr& request : active) {
             auto retryAlarm = request->RetryAlarm.GetAtomic();
             if (retryAlarm != nullptr) {
+                droppedAwaitingRetry += GetLogRecordsCount(request->Request);
                 {
                     TGuard<TAdaptiveLock> retryLock(request->RetryAlarmLock);
                     retryAlarm->Cancel();
                 }
                 request->RetryAlarm.ResetAtomic();
             }
+        }
+
+        if (droppedAwaitingRetry != 0) {
+            SkipedRecords.fetch_add(droppedAwaitingRetry, std::memory_order_relaxed);
+            RecordsInFly.fetch_sub(droppedAwaitingRetry, std::memory_order_acq_rel);
         }
 
         FlushAlarm.ResetAtomic();

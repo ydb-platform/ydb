@@ -17626,6 +17626,92 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT(json["Nodes"].GetArraySafe().empty());
     }
 
+    Y_UNIT_TEST(TestMonLandingNodeTypes) {
+        TTestBasicRuntime runtime(3, false);
+        Setup(runtime, true);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        const TActorId sender = runtime.AllocateEdgeActor();
+        NHive::TTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& actor, TTabletStorageInfo* info) -> IActor* {
+                hive = new NHive::TTestHive(info, actor);
+                return hive;
+            });
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 0, TTabletTypes::Dummy, BINDED_CHANNELS);
+        auto* followers = create->Record.AddFollowerGroups();
+        followers->SetFollowerCount(2);
+        followers->SetRequireDifferentNodes(true);
+        const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(create), 0, true);
+        runtime.WaitFor("leader and followers are running", [&] {
+            auto* tablet = hive->FindTablet(tabletId);
+            if (!tablet || !tablet->IsRunning() || tablet->Followers.size() != 2) {
+                return false;
+            }
+            for (const auto& follower : tablet->Followers) {
+                if (!follower.IsRunning()) {
+                    return false;
+                }
+            }
+            return true;
+        });
+
+        auto external = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 1, TTabletTypes::Mediator, BINDED_CHANNELS);
+        external->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+        SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(external), 0, false);
+
+        auto request = [&](const TString& params) {
+            runtime.SendToPipe(hiveTablet, sender,
+                new NMon::TEvRemoteHttpInfo("/app?page=LandingData" + params), 0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &json));
+            return json;
+        };
+        auto check = [&](bool restricted) {
+            const auto summary = request("");
+            const auto details = request("&nodes=1");
+            UNIT_ASSERT(!summary.Has("Nodes"));
+            for (const TString key : {"TotalTablets", "RunningTablets", "TotalNodes", "AliveNodes"}) {
+                UNIT_ASSERT_VALUES_EQUAL(summary[key].GetUIntegerSafe(), key == "TotalTablets" ? 4 : 3);
+                UNIT_ASSERT_VALUES_EQUAL(details[key], summary[key]);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(details["Types"], summary["Types"]);
+            UNIT_ASSERT_VALUES_EQUAL(details["ReassignTabletTypes"], summary["ReassignTabletTypes"]);
+            UNIT_ASSERT_VALUES_EQUAL(summary["ReassignTabletTypes"].GetArraySafe().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(summary["ReassignTabletTypes"][0]["type"].GetUIntegerSafe(), ui32(TTabletTypes::Mediator));
+            UNIT_ASSERT_VALUES_EQUAL(summary["ReassignTabletTypes"][1]["type"].GetUIntegerSafe(), ui32(TTabletTypes::Dummy));
+            const auto& nodes = details["Nodes"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(nodes.size(), 3);
+            for (ui32 i = 0; i < nodes.size(); ++i) {
+                const auto nodeId = runtime.GetNodeId(i);
+                UNIT_ASSERT_VALUES_EQUAL(nodes[i]["Id"].GetUIntegerSafe(), nodeId);
+                const auto& types = nodes[i]["Types"].GetStringSafe();
+                const auto& node = hive->Node(nodeId);
+                const auto* leader = hive->FindTablet(tabletId);
+                const bool hasLeader = leader->NodeId == nodeId;
+                UNIT_ASSERT_VALUES_EQUAL(nodes[i]["Running"].GetUIntegerSafe(), 1);
+                UNIT_ASSERT_STRING_CONTAINS(types, TStringBuilder() << ">" << NHive::GetTabletTypeShortName(TTabletTypes::Dummy)
+                    << (hasLeader ? " 1</span>" : " 0 (1)</span>"));
+                const bool explicitLimit = restricted && i == 0;
+                UNIT_ASSERT_STRING_CONTAINS(types, explicitLimit ? "Dummy (set on node)" : "Dummy (default)");
+                UNIT_ASSERT_STRING_CONTAINS(types, TStringBuilder() << "data-type-state='"
+                    << node.GetMaxCountForTabletType(TTabletTypes::Dummy) << ":" << explicitLimit << "'");
+                if (explicitLimit) {
+                    UNIT_ASSERT_STRING_CONTAINS(types, "class='box box-disabled'");
+                    UNIT_ASSERT_STRING_CONTAINS(types, "color: red;font-weight: bold;");
+                }
+                UNIT_ASSERT_STRING_CONTAINS(types, TStringBuilder() << ">" << NHive::GetTabletTypeShortName(TTabletTypes::Mediator) << " 0</span>");
+                const TString dummyType = TStringBuilder() << "data-tablet-type='" << ui32(TTabletTypes::Dummy) << "'";
+                const TString mediatorType = TStringBuilder() << "data-tablet-type='" << ui32(TTabletTypes::Mediator) << "'";
+                UNIT_ASSERT(types.find(mediatorType) < types.find(dummyType));
+            }
+        };
+        check(false);
+        hive->Node(runtime.GetNodeId(0)).SetTabletAvailabilityRestriction(TTabletTypes::Dummy, 0);
+        check(true);
+    }
+
     Y_UNIT_TEST(TestMonLandingCountsLockedTablet) {
         for (bool metricsEnabled : {false, true}) {
             TLockedTabletAccountingTest test(metricsEnabled);

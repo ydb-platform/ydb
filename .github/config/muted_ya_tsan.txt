@@ -853,6 +853,10 @@ ydb/tests/stress/reconfig_state_storage_workload/tests test_state_storage_worklo
 ydb/tests/stress/result_set_format/tests py3test.sole chunk
 ydb/tests/stress/result_set_format/tests test_arrow_workload.py.TestResultSetArrowWorkload.test
 ydb/tests/stress/result_set_format/tests test_value_workload.py.TestResultSetValueWorkload.test
+<<<<<<< HEAD
+=======
+ydb/tests/stress/s3_backups/tests py3test.[test_workload.py] chunk
+>>>>>>> 354a6530b73 (KIKIMR-27634 Table checksum validation E2E tests and SDK/CLI updates (#63230))
 ydb/tests/stress/s3_backups/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/simple_queue/tests py3test.sole chunk
 ydb/tests/stress/simple_queue/tests test_workload.py.TestYdbWorkload.test[heavy-column]

@@ -416,19 +416,23 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 {"path", req->SrcPath},
                 {"reason", error});
             auto& topic = Result->Objects[req->ObjectIdx];
-            if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                topic.Issue = error;
+            const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
+            if (!known && !Request.LegacyTopics.contains(topic.SrcPath)) {
+                if (KnownKinds.contains(topic.SrcPath)) {
+                    // A replacement of a known object: the known one is gone, whatever now stands at its path.
+                    ReplacedPaths.insert(topic.SrcPath);
+                }
+                // A known path is still checked: a topic where a table was is the table gone.
+                Ineligible.insert(req->ObjectIdx);
+                SeenObjects.erase(req->SrcPath);
+                Result->NotReplicated.push_back(req->SrcPath);
                 return MaybeDone();
             }
-            if (KnownKinds.contains(topic.SrcPath)) {
-                // A replacement of a known object: the known one is gone, whatever now stands at its path.
-                ReplacedPaths.insert(topic.SrcPath);
+            topic.Issue = error;
+            if (known) {
+                return MaybeDone();
             }
-            // A known path is still checked: a topic where a table was is the table gone.
-            Ineligible.insert(req->ObjectIdx);
-            SeenObjects.erase(req->SrcPath);
-            Result->NotReplicated.push_back(req->SrcPath);
-            return MaybeDone();
+            // A legacy mirror: described in full so that adoption can classify it.
         }
 
         auto& topic = Result->Objects[req->ObjectIdx];

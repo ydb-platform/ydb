@@ -429,7 +429,10 @@ private:
     {
         if (TryAdopt(row, seen, ctx)) {
             if (row.Kind == TReplication::ETargetKind::Topic && row.TargetId && row.SrcIdentity) {
-                FollowPartitions(db, row, seen, ctx);
+                UpdateTopicIssue(db, row, seen.Issue, ctx);
+                if (!seen.Issue) {
+                    FollowPartitions(db, row, seen, ctx);
+                }
             }
             return;
         }
@@ -437,8 +440,8 @@ private:
             row.Issue = "Destination path is held by an earlier object";
         } else if (row.State == ESchemaObjectState::Blocked && !IsBlockedRetryDue(row, Now)) {
             return;
-        } else if (!seen.Targets && seen.Issue) {
-            row.Issue = seen.Issue;
+        } else if (seen.Issue && (!seen.Targets || row.Kind == TReplication::ETargetKind::Topic)) {
+            row.Issue = seen.Issue; // a topic described only for adoption must not join
         } else if (CanJoin(state) && seen.Targets) {
             Join(db, row, seen, ctx);
         }

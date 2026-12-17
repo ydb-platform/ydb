@@ -2,6 +2,7 @@
 #include "schema_sync_ut_env.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -98,6 +99,38 @@ std::optional<ui64> DstEndOffset(TSchemaSyncEnv& env, ui32 partition = 0) {
 size_t DstPartitions(TSchemaSyncEnv& env) {
     const auto desc = env.DescribeTopic(env.Destination, DstTopic);
     return desc ? desc->GetPartitions().size() : 0;
+}
+
+size_t SrcPartitions(TSchemaSyncEnv& env) {
+    const auto desc = env.DescribeTopic(env.Source, SrcTopic);
+    return desc ? desc->GetPartitions().size() : 0;
+}
+
+void SplitSrcPartition(TSchemaSyncEnv& env, ui32 partition) {
+    env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
+        .BeginAlterPartitioningSettings()
+            .MaxActivePartitions(4)
+            .BeginAlterAutoPartitioningSettings()
+                .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+            .EndAlterAutoPartitioningSettings()
+        .EndAlterTopicPartitioningSettings());
+    const ui64 balancer = env.Source.GetDescription(SrcTopic).GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
+    env.Source.GetRuntime().SendToPipe(balancer, env.Source.GetSender(),
+        new TEvPQ::TEvPartitionScaleStatusChanged(partition, NKikimrPQ::EScaleStatus::NEED_SPLIT));
+    env.WaitFor([&] { return SrcPartitions(env) > 1; }, "source partition split");
+}
+
+bool HasTargetIssue(const NKikimrReplication::TEvDescribeReplicationResult& desc, const TString& srcPath, TStringBuf reason) {
+    for (const auto& target : desc.GetTargets()) {
+        if (target.GetSrcPath() == srcPath) {
+            for (const auto& issue : target.GetIssues()) {
+                if (TStringBuf(issue.message()).Contains(reason)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 THashSet<ui64> TargetIds(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
@@ -984,6 +1017,25 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
         env.WriteTopic(env.Source, SrcTopic, {"b"});
         env.WaitFor([&] { return DstEndOffset(env) == 2u; }, "mirror still running");
+    }
+
+    // CheckTopic rejects the split graph: the poller still describes the legacy topic so adoption applies the split policy.
+    Y_UNIT_TEST(LegacyTopicSplitBeforeAdoptionReportsIssue) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+        SplitSrcPartition(env, 0);
+
+        StartCatalog(env, true);
+        env.WaitFor([&] { return HasTargetIssue(env.Describe(), SrcTopic, "unsplit contiguous partitions"); }, "split issue");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
+        UNIT_ASSERT_C(HasTargetIssue(desc, SrcTopic, "Source topic cannot be followed"), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
     }
 
     Y_UNIT_TEST(LegacyTopicPartitionGrowthFollowedOnAdoption) {

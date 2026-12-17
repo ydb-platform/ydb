@@ -54,6 +54,7 @@ struct TSchemaRoundRequest {
     TString Database;
     TVector<TString> LegacyDstPaths;
     THashSet<ui64> LegacyReadyStreams;
+    THashSet<TString> LegacyTopics; // canonical src paths: described even when not replicable, for adoption to classify
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

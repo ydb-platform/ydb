@@ -1778,6 +1778,94 @@ void RunDqAggregateZeroWidthTest(TDqSetup<UseLLVM, Spilling>& setup, const bool 
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
+    Y_UNIT_TEST_QUAD(TestAggregationSubmaps, UseLLVM, UseFlow) {
+        constexpr size_t splitRowCount = 256;
+        for (const size_t groups : {0ULL, 1ULL, 255ULL, 256ULL, 257ULL, 300000ULL}) {
+            TDqSetup<UseLLVM> setup(GetHashCombineNodeFactory());
+            std::vector<TType*> columnTypes;
+            auto graph = BuildWideGraph(setup, UseFlow, true, 0, columnTypes, 1);
+            ApplyTestPoint(graph, [&](TDqHashCombineTestPoints& points) {
+                points.SetAggregationSplitRowCount(splitRowCount);
+            });
+            TDqHashCombineTestState finalState;
+            SetTestStateCallback(graph, [&](const TDqHashCombineTestState& state) { finalState = state; });
+            graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(
+                new TGeneratedWideStream(groups * 3, [groups](size_t row) {
+                    const TString key = ToString(row % groups);
+                    return std::vector<NUdf::TUnboxedValue>{
+                        NUdf::TUnboxedValuePod::Embedded(key), NUdf::TUnboxedValuePod(ui64(row / groups + 1))};
+                })));
+            auto stream = graph->GetValue();
+            std::unordered_map<std::string, std::vector<ui64>> result;
+            UNIT_ASSERT_VALUES_EQUAL(CollectStreamOutputs(stream, 2, 1, result, false, true), groups);
+            for (size_t group = 0; group < groups; ++group) {
+                UNIT_ASSERT_VALUES_EQUAL(result.at(std::to_string(group) + "//").at(0), 6);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(finalState.MapsSplit, groups >= splitRowCount);
+            size_t totalSize = 0;
+            size_t allocatedMaps = 0;
+            for (const auto& map : finalState.Maps) {
+                totalSize += map.Size;
+                allocatedMaps += map.Capacity != 0;
+                UNIT_ASSERT(map.Size * 2 < map.Capacity || !map.Capacity);
+                if (finalState.MapsSplit) {
+                    UNIT_ASSERT(map.Size < groups);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(totalSize, groups);
+            UNIT_ASSERT_VALUES_EQUAL(allocatedMaps, finalState.MapsSplit ? finalState.Maps.size() : size_t(groups != 0));
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(TestAggregationSubmapsWithIndependentSpilling, UseLLVM, UseFlow) {
+        for (const size_t spillAfter : {1023ULL, 1024ULL, 16383ULL}) {
+            TDqSetup<UseLLVM, true> setup(GetHashCombineNodeFactory());
+            setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
+            std::vector<TType*> columnTypes;
+            auto graph = BuildWideGraph(setup, UseFlow, true, 0, columnTypes, 1);
+            ApplyTestPoint(graph, [&](TDqHashCombineTestPoints& points) {
+                points.SetAggregationSplitRowCount(spillAfter == 1023 ? 1024 : 128);
+            });
+            graph->GetContext().SpillerFactory = CreateSpillerFactory();
+            size_t bucketsRead = 0;
+            bool replayedIntoMultipleMaps = false;
+            bool replayedIntoSingleMap = false;
+            SetTestStateCallback(graph, [&](const TDqHashCombineTestState& state) {
+                bucketsRead = state.SpillingBucketsRead;
+                if (bucketsRead) {
+                    size_t nonemptyMaps = 0;
+                    for (const auto& map : state.Maps) {
+                        nonemptyMaps += map.Size != 0;
+                    }
+                    replayedIntoMultipleMaps |= nonemptyMaps > 1;
+                    replayedIntoSingleMap |= nonemptyMaps == 1;
+                    UNIT_ASSERT_VALUES_EQUAL(state.MapsSplit, nonemptyMaps > 1);
+                }
+            });
+            constexpr size_t groups = 16384;
+            graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(
+                new TGeneratedWideStream(groups * 3, [&](size_t row) {
+                    if (row == spillAfter) {
+                        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+                    }
+                    const TString key = ToString(row % groups);
+                    return std::vector<NUdf::TUnboxedValue>{
+                        NUdf::TUnboxedValuePod::Embedded(key), NUdf::TUnboxedValuePod(ui64(row / groups + 1))};
+                })));
+            auto stream = graph->GetValue();
+            std::unordered_map<std::string, std::vector<ui64>> result;
+            const size_t outputRows = CollectStreamOutputs(stream, 2, 1, result, false, true);
+            setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
+            UNIT_ASSERT_VALUES_EQUAL(outputRows, groups);
+            for (size_t group = 0; group < groups; ++group) {
+                UNIT_ASSERT_VALUES_EQUAL(result.at(std::to_string(group) + "//").at(0), 6);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(bucketsRead, 128);
+            UNIT_ASSERT_VALUES_EQUAL(replayedIntoMultipleMaps, spillAfter != 1023);
+            UNIT_ASSERT(replayedIntoSingleMap);
+        }
+    }
+
     Y_UNIT_TEST_QUAD(TestSampledRowLimit, UseLLVM, UseFlow) {
         for (const bool structure : {false, true}) {
             TDqSetup<UseLLVM> setup(GetDqNodeFactory());

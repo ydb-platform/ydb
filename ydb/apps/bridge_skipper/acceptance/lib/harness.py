@@ -63,7 +63,7 @@ def http_request(url, method="GET", body=None, headers=None):
             body = json.loads(raw)
         except ValueError:
             body = raw
-        return response.status, body, dict(response.headers)
+        return response.status, body, response.headers
 
 
 class Controller:

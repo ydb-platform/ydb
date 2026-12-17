@@ -5141,7 +5141,6 @@ selector_config: []
             UNIT_ASSERT(NStorage::ApplyConfigBallot(record, ballot, &accepted));
         }
 
-        // A peer in the implicit pile can send the new configuration before any checkpoint reaches disk.
         auto peer = accepted;
         if (!matches) {
             peer.MutableSelfManagementConfig()->SetAutomaticBootstrap(!accepted.GetSelfManagementConfig().GetAutomaticBootstrap());
@@ -7515,7 +7514,6 @@ selector_config: []
             if (ev->GetTypeRewrite() == TWriteResult::EventType) {
                 auto& result = *ev->Get<TWriteResult>();
                 if (!result.VotePath.empty() && result.Record && result.Record->GetProposedStorageConfig().GetGeneration() == 2) {
-                    // Five votes choose G2, but block-4-2 needs six confirmations for publication.
                     const bool commit = !result.Record->GetCommitPendingFingerprint().empty();
                     if (nodeId > (commit ? 6u : 5u)) {
                         result.Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;

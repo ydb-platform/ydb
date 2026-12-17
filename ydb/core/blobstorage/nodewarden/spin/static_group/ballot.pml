@@ -49,7 +49,6 @@ byte installed[5];
 /* Snapshots taken at the new root's Prepare writes. */
 byte latest, inherited, highest;
 
-/* lastOK also enables background checkpoints after publication. */
 byte chosen[3];
 byte confirmed, lastOK;
 #ifdef WITNESS_TRANSFER
@@ -178,7 +177,6 @@ inline publish(body) {
     lastOK = body
 }
 
-/* A published value can still exist only as an Accept on some disks. */
 inline checkpoint(d) {
     atomic {
         lastOK == EXPAND && accepted[d] == EXPAND ->
@@ -209,7 +207,6 @@ inline advance_old() {
         publish(old.value);
         if
         :: old.value == MOVE -> send_phase(old, PREPARE, old.value, BC)
-        /* Reuse the ballot before any checkpoint write. */
         :: old.value == EXPAND -> send_phase(old, ACCEPT, EXPAND_MOVE, old.targets)
         :: old.value == EXPAND -> send_phase(old, ACCEPT, EXPAND_TWICE, old.targets)
         :: else -> old.phase = DONE

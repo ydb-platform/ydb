@@ -481,8 +481,6 @@ namespace NKikimr::NStorage {
         const TConfig& checkpoint = *checkpoints.rbegin()->second;
         const TStorageConfigMeta head(checkpoint);
         const auto voters = GetConfigVoters(checkpoint);
-        // A peer may have sent us the active configuration before its first checkpoint.
-        // Replaying it requires the same electorate and the exact value selected by Prepare below.
         const bool replayBase = base.GetGeneration() > head.GetGeneration();
         if (head != baseMeta && (base.GetGeneration() == head.GetGeneration() || !UsesConfigBallot(checkpoint)
                 || (replayBase && !SameConfigVoters(initial, voters))

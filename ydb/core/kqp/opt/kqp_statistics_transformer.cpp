@@ -1593,6 +1593,17 @@ bool TKqpStatisticsTransformer::BeforeLambdas(const TExprNode::TPtr& input, TExp
     }
     else if (auto aggregateBase = TMaybeNode<TCoAggregateBase>(input.Get())) {
         InferStatisticsForAggregateBase(input, KqpStats);
+        // The grouping shuffle replaces the scan's partitioning. Keep its output
+        // names so a later projection can invalidate the shuffle when it casts a key.
+        if (auto stats = KqpStats->GetStats(input.Get()); stats && stats->LogicalOrderings.HasState()) {
+            const auto keys = aggregateBase.Cast().Keys();
+            TVector<TJoinColumn> columns;
+            columns.reserve(keys.Size());
+            for (const auto& key : keys) {
+                columns.emplace_back("", key.StringValue());
+            }
+            stats->ShuffledByColumns = MakeIntrusive<TOptimizerStatistics::TShuffledByColumns>(std::move(columns));
+        }
     }
     else if (TCoAggregateMergeFinalize::Match(input.Get())) {
         InferStatisticsForAggregateMergeFinalize(input, KqpStats);

@@ -1048,6 +1048,13 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
               "JOIN `/Root/decimals` AS b ON a.id = b.k", twoTables, 2);
         check("(SELECT CAST(id AS Decimal(22,2)) AS id FROM `/Root/ints`) AS a "
               "JOIN `/Root/probe` AS b ON a.id = b.k", twoTables, 2);
+        // A join can reuse the grouping shuffle on k only while k keeps its type.
+        check("(SELECT k FROM `/Root/ints` GROUP BY k) AS a "
+              "JOIN `/Root/probe` AS b ON a.k = b.k", twoTables, 2);
+        check("(SELECT CAST(k AS Decimal(22,2)) AS k FROM (SELECT k FROM `/Root/ints` GROUP BY k)) AS a "
+              "JOIN `/Root/probe` AS b ON a.k = b.k", twoTables, 3);
+        check("(SELECT CAST(k AS Decimal(22,2)) AS k FROM (SELECT DISTINCT k FROM `/Root/ints`)) AS a "
+              "JOIN `/Root/probe` AS b ON a.k = b.k", twoTables, 3);
         // The pruned partition key must not be confused with the generated cast of k.
         check("`/Root/shadow` AS a JOIN `/Root/decimals` AS b ON a.k = b.k", twoTables, 2);
         // A filter and a cast of a different column preserve the partitioning by id.

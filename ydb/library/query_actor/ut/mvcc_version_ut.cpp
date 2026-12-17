@@ -463,8 +463,8 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
         const auto reader = StreamLookup ? "KQP_STREAM_LOOKUP_ACTOR" : "KQP_SOURCE_READ_ACTOR";
         bool injected = false;
         auto observer = env.Runtime().AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
-            if (!injected && ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS
-                    && env.Runtime().FindActorName(ev->GetRecipientRewrite()) == reader) {
+            if (!injected && ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS &&
+                env.Runtime().FindActorName(ev->GetRecipientRewrite()) == reader) {
                 auto* status = ev->Get()->Record.MutableStatus();
                 status->SetCode(expected);
                 auto* issue = status->AddIssues();

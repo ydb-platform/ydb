@@ -275,10 +275,12 @@ constexpr TStringBuf Javascript = R"js(
     function cardIncident(card){
         return !!card.incident||exclusionExpired(card)&&['FAILED','LOST'].includes(card.last_known_verdict);
     }
+    let displayedIncidentPiles=[];
     function refreshIncident(){
         const restored=(state.cards||[]).filter(card=>exclusionExpired(card)&&cardIncident(card));
         const active=!!state.incident?.active||restored.length>0;
         const piles=[...new Set([...(state.incident?.piles||[]),...restored.map(card=>card.name)])];
+        displayedIncidentPiles=active?piles:[];
         $('#incident-strip').classList.toggle('incident',active);
         text($('#incident-piles'),active?'Affected piles: '+piles.map(titleName).join(', '):'');
     }
@@ -1157,8 +1159,7 @@ constexpr TStringBuf Javascript = R"js(
     $('#review-failover').addEventListener('click',()=>createReview('failover'));
     $('#inspect-plan').addEventListener('click',inspectPlan);
     $('#view-evidence').addEventListener('click',()=>{
-        const names=state.incident?.piles||[];
-        const name=names.length?names[0]:(state.cards||[])[0]?.name;
+        const name=displayedIncidentPiles[0]??state.cards?.[0]?.name;
         if(name!=null)showDetails(name)
     });
     $('#copy-snapshot').addEventListener('click',()=>copyText(jsonText(state)));

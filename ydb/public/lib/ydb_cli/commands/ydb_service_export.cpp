@@ -109,25 +109,21 @@ namespace {
     }
 
     template <typename TSettings>
-    void ExpandItems(
+    void AppendExpandedItems(
         NScheme::TSchemeClient& schemeClient,
         NTable::TTableClient tableClient,
         TSettings& settings,
+        const TExportItem& item,
         const TVector<TRegExMatch>& exclusionPatterns,
         const TFilterOp& filter,
-        TStringBuf relativeRoot,
-        size_t itemOptionCount)
+        TStringBuf exportRoot)
     {
-        auto items(std::move(settings.Item_));
-        const size_t includeCount = items.size() - itemOptionCount;
-        for (size_t i = 0; i < items.size(); ++i) {
-            const auto& item = items[i];
-            const TStringBuf matchRoot = i < includeCount ? relativeRoot : TStringBuf{};
-            for (const auto& [src, dst] : ExpandItem(schemeClient, tableClient, item.Src, item.Dst, filter)) {
-                typename TSettings::TItem expanded{src, dst};
-                if (!IsItemExcluded(expanded, exclusionPatterns, matchRoot)) {
-                    settings.AppendItem(std::move(expanded));
-                }
+        const TStringBuf relativeExclusionRoot = item.SelectionSource == TExportItem::ESelectionSource::ItemOption
+            ? TStringBuf{} : exportRoot;
+        for (const auto& [src, dst] : ExpandItem(schemeClient, tableClient, item.Source, item.Destination, filter)) {
+            typename TSettings::TItem expanded{src, dst};
+            if (!IsItemExcluded(expanded, exclusionPatterns, relativeExclusionRoot)) {
+                settings.AppendItem(std::move(expanded));
             }
         }
     }
@@ -239,10 +235,6 @@ int TCommandExportToYt::Run(TConfig& config) {
     settings.Port(YtPort);
     settings.Token(YtToken);
 
-    for (const auto& item : Items) {
-        settings.AppendItem({item.Source, item.Destination});
-    }
-
     if (Description) {
         settings.Description(Description);
     }
@@ -254,8 +246,9 @@ int TCommandExportToYt::Run(TConfig& config) {
 
     TSchemeClient schemeClient(driver);
     TTableClient tableClient(driver);
-    ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns, FilterTables,
-        /* relativeRoot */ "", /* itemOptionCount */ 0);
+    for (const auto& item : Items) {
+        AppendExpandedItems(schemeClient, tableClient, settings, item, ExclusionPatterns, FilterTables, /* exportRoot */ "");
+    }
 
     TExportClient client(driver);
     TExportToYtResponse response = client.ExportToYt(std::move(settings)).GetValueSync();
@@ -286,6 +279,7 @@ void TCommandExportBase::Config(TConfig& config) {
         .RequiredArgument("PATH").Handler([this](const TString& arg) {
             TItem item;
             item.Source = arg;
+            item.SelectionSource = TExportItem::ESelectionSource::IncludeOption;
             Items.emplace_back(std::move(item));
         });
 
@@ -363,11 +357,10 @@ void TCommandExportBase::Config(TConfig& config) {
 }
 
 void TCommandExportBase::ParseItems(TConfig& config, const TString& optionName) {
-    auto items = TItem::Parse(config, "item");
-    // Items already contains the --include entries. ExpandItems uses this count
-    // to apply full-path matching to the --item entries appended below.
-    ItemOptionCount = items.size();
-    Items.insert(Items.end(), items.begin(), items.end());
+    for (auto& item : TItem::Parse(config, "item")) {
+        item.SelectionSource = TExportItem::ESelectionSource::ItemOption;
+        Items.emplace_back(std::move(item));
+    }
     if (Items.empty() && !CommonDestinationPrefix) {
         throw TMisuseException() << "No " << optionName << " was provided";
     }
@@ -446,10 +439,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
         return EXIT_FAILURE;
     }
 
-    for (const auto& item : Items) {
-        settings.AppendItem({item.Source, item.Destination});
-    }
-
     if (Description) {
         settings.Description(Description);
     }
@@ -477,11 +466,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
     const TString sourceRoot = CommonSourcePath ? CommonSourcePath
         : (relativeDatabase ? TString(".") : NormalizePath(config.Database));
-    if (expandItems && settings.Item_.empty()) {
-        constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
-        settings.AppendItem(typename TSettings::TItem{.Src = sourceRoot, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
-    }
-
     const auto driver = CreateDriver(config);
 
     using namespace NExport;
@@ -493,9 +477,24 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TTableClient tableClient(driver);
 
     if (expandItems) {
-        const TStringBuf relativeRoot = relativeDatabase || ExclusionPatterns.empty() ? TStringBuf{} : TStringBuf(sourceRoot);
-        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns,
-            FilterAllSupportedSchemeObjects, relativeRoot, ItemOptionCount);
+        const TStringBuf exportRootForExclusions = relativeDatabase || ExclusionPatterns.empty() ? TStringBuf{} : TStringBuf(sourceRoot);
+        static const TVector<TRegExMatch> noExclusions;
+        const auto& exclusionPatterns = relativeDatabase ? noExclusions : ExclusionPatterns;
+        if (Items.empty()) {
+            constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
+            const TExportItem defaultRoot{
+                .Source = sourceRoot,
+                .Destination = !encryption && !isFs ? CommonDestinationPrefix : TString{},
+                .SelectionSource = TExportItem::ESelectionSource::DefaultRoot,
+            };
+            AppendExpandedItems(schemeClient, tableClient, settings, defaultRoot, exclusionPatterns,
+                FilterAllSupportedSchemeObjects, exportRootForExclusions);
+        } else {
+            for (const auto& item : Items) {
+                AppendExpandedItems(schemeClient, tableClient, settings, item, exclusionPatterns,
+                    FilterAllSupportedSchemeObjects, exportRootForExclusions);
+            }
+        }
         if (relativeDatabase) {
             TStringBuf sourcePrefix(sourceRoot);
             while (sourcePrefix.ChopSuffix("/")) {
@@ -530,6 +529,10 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
                 Cerr << "No items to export" << Endl;
             }
             return EXIT_FAILURE;
+        }
+    } else {
+        for (const auto& item : Items) {
+            settings.AppendItem({item.Source, item.Destination});
         }
     }
 

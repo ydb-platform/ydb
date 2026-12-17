@@ -1,4 +1,5 @@
 #include "dnsresolver.h"
+#include "dnsresolver_logging.h"
 
 #include <ydb/library/actors/core/hfunc.h>
 #include <util/generic/intrlist.h>
@@ -139,6 +140,10 @@ namespace NDnsResolver {
             auto waitingIt = WaitingRequests.find(ev->Cookie);
             Y_ABORT_UNLESS(waitingIt != WaitingRequests.end(), "Unexpected reply, reqId=%" PRIu64, ev->Cookie);
             auto waitingInfo = waitingIt->second;
+            LOG_NAMESERVICE_DEBUG_S(*TlsActivationContext,
+                "DNS cache received backend reply: cacheActor# " << SelfId() << ", requestId# " << ev->Cookie
+                << ", status# " << ev->Get()->Status
+                << ", elapsed# " << (TActivationContext::Monotonic() - waitingInfo.StartedAt));
             WaitingRequests.erase(waitingIt);
 
             switch (waitingInfo.Family) {
@@ -250,9 +255,16 @@ namespace NDnsResolver {
             }
 
             auto& state = fullState.StateByFamily(family);
+            const bool alreadyPending = state.Waiting;
             EnsureRequest(state, req->Name, family, now);
 
-            if (state.IsHardExpired(now)) {
+            const bool cacheMiss = state.IsHardExpired(now);
+            LOG_NAMESERVICE_DEBUG_S(*TlsActivationContext,
+                "DNS cache lookup: host# " << req->Name << ", family# " << family
+                << ", requester# " << req->Sender << ", cacheActor# " << SelfId()
+                << ", path# " << (cacheMiss ? (alreadyPending ? "join_pending" : "start_backend") : "cache_hit")
+                << ", pendingRequestId# " << (state.Waiting ? state.RequestId : 0));
+            if (cacheMiss) {
                 Y_ABORT_UNLESS(state.Waiting);
                 if (MonCounters) {
                     ++*MonCounters->CacheMisses;
@@ -286,6 +298,7 @@ namespace NDnsResolver {
             bool InSoftHeap = false;
             bool InHardHeap = false;
             bool Waiting = false;
+            ui64 RequestId = 0;
 
             bool Needed() const {
                 return InSoftHeap || InHardHeap || Waiting;
@@ -375,6 +388,7 @@ namespace NDnsResolver {
         struct TWaitingInfo {
             TNameToState::iterator Position;
             int Family;
+            TMonotonic StartedAt;
         };
 
     private:
@@ -396,6 +410,8 @@ namespace NDnsResolver {
             auto& req = WaitingRequests[reqId];
             req.Position = NameToState.find(name);
             req.Family = family;
+            req.StartedAt = TActivationContext::Monotonic();
+            state.RequestId = reqId;
             Y_ABORT_UNLESS(req.Position != NameToState.end());
 
             Send(Upstream, new TEvDns::TEvGetHostByName(name, family), IEventHandle::FlagTrackDelivery, reqId);

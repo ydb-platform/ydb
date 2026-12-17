@@ -703,6 +703,7 @@ typename TEvent::TPtr GrabEdgeEventWithin(TTestEnv& env, TDuration timeout) {
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvents<TEvent, TEvents::TEvWakeup>(handle);
 <<<<<<< HEAD
+<<<<<<< HEAD
         if (handle->Recipient == deadline) {
             return nullptr;
         }
@@ -717,6 +718,14 @@ typename TEvent::TPtr GrabEdgeEventWithin(TTestEnv& env, TDuration timeout) {
             return nullptr;
         }
 >>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
+=======
+        if (handle->Recipient == deadline) {
+            return nullptr;
+        }
+        if (handle->GetTypeRewrite() == TEvent::EventType) {
+            return IEventHandle::Downcast<TEvent>(std::move(handle));
+        }
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
     }
 }
 
@@ -9398,6 +9407,9 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
     Y_UNIT_TEST(ShouldFinishDoneWhenColumnBarrierWaitsForStalledIndexJoin) {
         // given
         constexpr ui32 AppliedPhase = 3;
@@ -9722,8 +9734,11 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             "Index build cancellation outlived its removed target");
     }
 
+<<<<<<< HEAD
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
 =======
+=======
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
     void CheckSourceAddSyncIndex(bool globalConsistency) {
 >>>>>>> 97d5dee8c3f (feat: join a sync index added later under ROW by an initial scan (#62011))
         TEnv env(MakeIndexReplicationFlags());

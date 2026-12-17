@@ -26,6 +26,14 @@ THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, 
     return retained;
 }
 
+THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, const NKikimrReplication::TSchemaChange& schema) {
+    THashSet<TString> retained;
+    for (const auto& index : schema.GetIndexes().GetItems()) {
+        retained.insert(CanonizePath(ChildPath(SplitPath(table.GetSrcPath()), index.GetName())));
+    }
+    return retained;
+}
+
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
     if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
@@ -371,6 +379,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
         auto it = Self->SchemaBarriers.find(key);
         const bool canReplace = it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema);
+<<<<<<< HEAD
         const auto replication = Self->Find(key.first);
         if ((canReplace || it == Self->SchemaBarriers.end()) && Self->DeferredAlters.contains(key.first)
             && replication && replication->GetDesiredState() == TReplication::EState::Done
@@ -381,6 +390,8 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 {"worker", id});
             return nullptr;
         }
+=======
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
         if ((canReplace || it == Self->SchemaBarriers.end()) && DropsCancellingIndex(key, schema)) {
             YDB_LOG_NOTICE_CTX(ctx, "Defer schema report that drops an index until its build cancellation completes",
                 {"worker", id});

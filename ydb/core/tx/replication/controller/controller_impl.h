@@ -497,9 +497,13 @@ private:
     THashSet<TWorkerId> StoppingWorkers;
     THashSet<std::pair<ui64, ui64>> TargetsWithStoppedIndexedTable;
 <<<<<<< HEAD
+<<<<<<< HEAD
     THashSet<std::pair<ui64, ui64>> TargetsWithDeferredSchemaReport;
 =======
 >>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
+=======
+    THashSet<std::pair<ui64, ui64>> TargetsWithDeferredSchemaReport;
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
     static constexpr TDuration WorkerLagTimeout = TDuration::Seconds(60);
     THashSet<std::pair<ui64, ui64>> CompleteWorkerSets;
     TMap<std::pair<ui64, ui64>, TSchemaBarrier> SchemaBarriers;

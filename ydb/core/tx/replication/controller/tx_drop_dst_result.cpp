@@ -171,6 +171,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     auto* removed = replication.FindTarget(targetId);
     // Members are rows of this target only; nothing else erases them once it is gone.
     EraseSchemaBarrier(db, {rid, targetId});
+    TargetsWithDeferredSchemaReport.erase({rid, targetId});
     const auto* removedObject = FindSchemaObject(replication, *removed);
     if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
         && HasIndexTargets(replication, *removed))

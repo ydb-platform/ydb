@@ -264,13 +264,20 @@ class TController::TTxIndexBuild: public TTxBase {
 
     void Progress(NIceDb::TNiceDb& db) {
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
         const auto isBaseTableAlterPending = [this](const TReplication& replication, const TReplication::ITarget& target) {
             const auto* base = replication.FindBaseTableTarget(target);
             const auto* barrier = base
                 ? Self->SchemaBarriers.FindPtr(std::make_pair(replication.GetId(), base->GetId()))
                 : nullptr;
             return barrier && barrier->IsInProgress() && !barrier->IsDestinationSchemaReady();
+<<<<<<< HEAD
 =======
+=======
+        };
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
         // Without a GLOBAL replication nothing commits the write txs of a join left by an older controller.
         const bool hasGlobal = AnyOf(Self->Replications, [](const auto& item) {
             return item.second->GetConfig().GetConsistencySettings().HasGlobal();
@@ -549,6 +556,17 @@ class TController::TTxIndexReady: public TTxBase {
         indexes.push_back(name);
         Sort(indexes);
         Self->SaveNotReplicatedIndexes(db, Replication->GetId(), *base, indexes, ctx);
+<<<<<<< HEAD
+=======
+        if (!IsSchemaSync(Replication->GetConfig())) {
+            return;
+        }
+
+        auto* object = Self->FindSchemaObject(*Replication, *base);
+        if (object && SetNotReplicatedIndexes(*object, indexes)) {
+            PersistSchemaObject(db, Replication->GetId(), *object);
+        }
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
     }
 
 public:

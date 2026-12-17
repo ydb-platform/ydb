@@ -240,9 +240,13 @@ void TController::Reset() {
     StoppingWorkers.clear();
     TargetsWithStoppedIndexedTable.clear();
 <<<<<<< HEAD
+<<<<<<< HEAD
     TargetsWithDeferredSchemaReport.clear();
 =======
 >>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
+=======
+    TargetsWithDeferredSchemaReport.clear();
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();

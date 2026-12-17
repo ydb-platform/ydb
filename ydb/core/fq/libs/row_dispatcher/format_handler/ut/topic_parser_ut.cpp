@@ -391,6 +391,25 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
         PushToParser(FIRST_OFFSET, R"({"n":123,"b":true,"s":"long escaped \"string\" that survives replay","tail":99})");
     }
 
+    Y_UNIT_TEST_F(AlternativeDuplicateDoesNotGrowReplay, TJsonParserFixture) {
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(16_MB, 16_MB);
+        Config.MemoryQuotaManager = manager;
+        CheckSuccess(MakeParser({ { "a", "[OptionalType; [DataType; String]]" }, { "a", "[DataType; Json]" }, { "tail", "[DataType; Int64]" } },
+            [](ui64 rows, auto result) {
+                UNIT_ASSERT_VALUES_EQUAL(rows, 1);
+                UNIT_ASSERT(!result[0][0]);
+                UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), "null");
+                UNIT_ASSERT_VALUES_EQUAL(result[2][0].template Get<i64>(), 7);
+            }));
+        const auto replayMemory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota")->GetCounter("JsonReplayParserMemory");
+        PushToParser(FIRST_OFFSET, R"({"a":null,"tail":7})");
+        const auto reserved = replayMemory->Val();
+        UNIT_ASSERT_GT(reserved, 0);
+        const TString duplicate(256_KB, 'x');
+        PushToParser(FIRST_OFFSET + 1, TStringBuilder() << R"({"a":null,"a":")" << duplicate << R"(","tail":7})");
+        UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), reserved);
+    }
+
     Y_UNIT_TEST_F(AlternativeValuesReplayMemory, TJsonParserFixture) {
         auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(8_MB, 8_MB);
         Config.MemoryQuotaManager = manager;

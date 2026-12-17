@@ -124,7 +124,14 @@ TConfig ParseConfig(const TString& yaml, const TConfigOverrides& overrides) {
     Y_ENSURE(result.Tables || result.Topics ||
         (result.ListConcurrency && !result.CreateConcurrency && !result.AlterConcurrency && !result.DescribeConcurrency),
         "At least one of tables or topics is required unless only list is enabled");
+    if (overrides.InitMaxInFlight) {
+        result.InitMaxInFlight = Integer(YAML::Node(std::string(*overrides.InitMaxInFlight)), "--max-in-flight", 1, MAX_IN_FLIGHT_OPERATIONS);
+    }
     return result;
+}
+
+ui32 TConfig::InitConcurrency() const {
+    return InitMaxInFlight.value_or(std::max(1u, CreateConcurrency));
 }
 
 ui64 TConfig::TotalConcurrency() const {

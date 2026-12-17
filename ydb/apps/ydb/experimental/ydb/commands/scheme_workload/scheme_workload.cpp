@@ -46,7 +46,7 @@ public:
             .DefaultValue(NYdbWorkload::NScheme::DEFAULT_WORKLOAD_THREADS).StoreResult(&Threads_);
         if (Init_) {
             config.Opts->AddLongOption("max-in-flight", "Maximum concurrent CREATE operations across tables and topics (default: YAML CREATE limit or 1).")
-                .RequiredArgument("N").StoreResult(&Overrides_.CreateMaxInFlight);
+                .RequiredArgument("N").StoreResult(&Overrides_.InitMaxInFlight);
         } else {
             config.Opts->AddLongOption("create-max-in-flight", "Maximum concurrent table and topic creations.")
                 .RequiredArgument("N").StoreResult(&Overrides_.CreateMaxInFlight);
@@ -86,7 +86,7 @@ public:
         SetInterruptHandlers();
         Y_DEFER { ResetInterrupted(); };
         auto driver = CreateDriver(config);
-        const ui64 concurrency = Init_ ? std::max(1u, WorkloadConfig_.CreateConcurrency) : WorkloadConfig_.TotalConcurrency();
+        const ui64 concurrency = Init_ ? WorkloadConfig_.InitConcurrency() : WorkloadConfig_.TotalConcurrency();
         auto client = CreateSchemeWorkloadClient(driver, config.Database, std::max<ui64>(1, std::min<ui64>(concurrency, WorkloadConfig_.ObjectCount())));
         NYdbWorkload::NScheme::TRunner runner(WorkloadConfig_, *client, [] { return IsInterrupted(); }, Threads_);
         const auto started = TMonotonic::Now();

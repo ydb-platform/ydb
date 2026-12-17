@@ -405,6 +405,21 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         }
     }
 
+    Y_UNIT_TEST(InitLimitPreservesListOnlyConfiguration) {
+        {
+            TOFStream out(ConfigPath);
+            out << "path: " << Path << "\noperations: {list: 1}\n";
+        }
+        const auto output = RunYdb({"workload", "scheme", "init"}, {"-f", ConfigPath, "--max-in-flight", "1"});
+        UNIT_ASSERT_STRING_CONTAINS(output, "CreateTable\t0\n");
+        UNIT_ASSERT_STRING_CONTAINS(output, "CreateTopic\t0\n");
+        auto driver = Driver();
+        NYdb::NScheme::TSchemeClient scheme(driver);
+        const auto listing = scheme.ListDirectory(std::string(Database() + "/" + Path)).GetValueSync();
+        UNIT_ASSERT_C(listing.IsSuccess(), listing.GetIssues().ToString());
+        UNIT_ASSERT(listing.GetChildren().empty());
+    }
+
     Y_UNIT_TEST(YamlOperationsAndInitForReadOnlyWorkload) {
         {
             TOFStream out(ConfigPath);
@@ -482,7 +497,7 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
             {"--path", Path, "--topic-count", "1", "--max-in-flight", "1"}), yexception, "unknown option");
         for (const TString& value : {"0", "257"}) {
             UNIT_ASSERT_EXCEPTION_CONTAINS(RunYdb({"workload", "scheme", "init"},
-                {"--path", Path, "--topic-count", "1", "--max-in-flight", value}), yexception, "operations.create must be in [1, 256]");
+                {"--path", Path, "--topic-count", "1", "--max-in-flight", value}), yexception, "--max-in-flight must be in [1, 256]");
         }
     }
 

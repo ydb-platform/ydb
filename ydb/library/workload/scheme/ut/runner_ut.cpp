@@ -399,6 +399,15 @@ topics: {count: 3, partitions: 1}
         UNIT_ASSERT_VALUES_EQUAL(client.Creates, config.InitialObjectCount());
     }
 
+    Y_UNIT_TEST(InitLimitOverridesCreateConcurrency) {
+        auto config = Config();
+        config.InitMaxInFlight = 1;
+        TClient client;
+        TRunner(config, client).Init();
+        UNIT_ASSERT_VALUES_EQUAL(client.Creates, config.InitialObjectCount());
+        UNIT_ASSERT_VALUES_EQUAL(client.MaxCreates, 1);
+    }
+
     Y_UNIT_TEST(CreateConcurrencyAndBothTypes) {
         const auto config = Config();
         TClient client;

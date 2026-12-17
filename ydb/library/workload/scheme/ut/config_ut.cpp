@@ -26,6 +26,18 @@ topics: {count: 3, partitions: 16, alter_batch_size: 4}
         UNIT_ASSERT_EXCEPTION(config.Object(5), yexception);
     }
 
+    Y_UNIT_TEST(InitLimitIsIndependentOfRunOperations) {
+        const TString yaml = "path: load\noperations: {list: 256}";
+        UNIT_ASSERT_VALUES_EQUAL(ParseConfig(yaml).InitConcurrency(), 1);
+        TConfigOverrides overrides;
+        overrides.InitMaxInFlight = "256";
+        const auto config = ParseConfig(yaml, overrides);
+        UNIT_ASSERT_VALUES_EQUAL(config.InitConcurrency(), 256);
+        UNIT_ASSERT_VALUES_EQUAL(config.CreateConcurrency, 0);
+        UNIT_ASSERT_VALUES_EQUAL(config.ListConcurrency, 256);
+        UNIT_ASSERT_VALUES_EQUAL(config.TotalConcurrency(), 256);
+    }
+
     Y_UNIT_TEST(SingleGroupAndDefaults) {
         const auto config = ParseConfig("path: load\ntopics: {count: 1, partitions: 2}\n");
         UNIT_ASSERT(!config.Tables);

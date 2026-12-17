@@ -197,12 +197,14 @@ void TRunner::PrepareDirectory(bool create) {
 
 void TRunner::Init() {
     Y_ENSURE(!Cancelled_(), "Scheme workload interrupted");
+    const auto maxInFlight = Config_.InitConcurrency();
+    Y_ENSURE(maxInFlight > 0 && maxInFlight <= MAX_IN_FLIGHT_OPERATIONS, "Invalid scheme init concurrency");
     TThreadPool pool;
     pool.Start(std::min<ui64>(Threads_, Config_.InitialObjectCount()));
     PrepareDirectory(true);
     ui64 next = 0;
     Execute(pool, Cancelled_, [&](TPendingOperations& pending) {
-        if (next == Config_.InitialObjectCount() || pending.Size() >= std::max(1u, Config_.CreateConcurrency)) {
+        if (next == Config_.InitialObjectCount() || pending.Size() >= maxInFlight) {
             return false;
         }
         const auto object = Config_.InitialObject(next++);

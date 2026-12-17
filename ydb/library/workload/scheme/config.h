@@ -34,7 +34,9 @@ struct TConfig {
     ui32 ListConcurrency = 0;
     std::optional<TGroupConfig> Tables;
     std::optional<TGroupConfig> Topics;
+    std::optional<ui32> InitMaxInFlight;
 
+    ui32 InitConcurrency() const;
     ui64 TotalConcurrency() const;
     ui64 ObjectCount() const;
     ui64 InitialObjectCount() const;
@@ -49,6 +51,7 @@ struct TConfigOverrides {
     std::optional<TString> TopicCount;
     std::optional<TString> TablePartitions;
     std::optional<TString> TopicPartitions;
+    std::optional<TString> InitMaxInFlight;
     std::optional<TString> CreateMaxInFlight;
     std::optional<TString> AlterMaxInFlight;
     std::optional<TString> DescribeMaxInFlight;

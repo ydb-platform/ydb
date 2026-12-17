@@ -89,6 +89,7 @@ Set `initial_count` and `alter_batch_size` in YAML.
 `init` creates each group's `initial_count` objects, even for a read-only run configuration.
 `--max-in-flight N` limits concurrent CREATE operations across tables and topics (1 to 256).
 If omitted, the limit comes from `operations.create` or the legacy `create_concurrency`, defaulting to 1.
+With only LIST enabled and no object groups, `init` prepares the directory regardless of the limit.
 
 ### Run
 

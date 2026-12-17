@@ -69,7 +69,8 @@ for arg in args:
   fi
 fi
 
-if [[ "$DASHBOARD_SANITIZER" == thread || "$DASHBOARD_SANITIZER" == memory ]]; then
+# A checkout profile may change compiler flags, but not the required test policy.
+if [[ "$BUILD_PRESET" == release-tsan || "$BUILD_PRESET" == release-msan ]]; then
   if [ -z "$TEST_RETRY_COUNT" ]; then
     TEST_RETRY_COUNT=1
   fi

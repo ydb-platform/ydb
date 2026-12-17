@@ -307,7 +307,7 @@ jobs:
             await github.rest.repos.createCommitStatus({
               ...context.repo,
               sha: context.payload.pull_request.head.sha,
-              state: 'error',
+              state: 'failure',
               context: 'checks_integrated',
               description: 'Build profile resolution failed',
               target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`,

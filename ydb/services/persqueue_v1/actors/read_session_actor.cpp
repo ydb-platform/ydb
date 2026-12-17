@@ -15,6 +15,7 @@
 #include <util/string/strip.h>
 
 #include <cstdlib>
+#include <optional>
 #include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
@@ -1117,10 +1118,23 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuthResultOk
                 SLIBigLatency.Inc();
             }
         }
+        const bool skipRestrictedTopics = AppData(ctx)->FeatureFlags.GetEnableSkipReadTopicsWithRestrictedWriteMode();
+        std::optional<NPQ::TWriteModeError> firstWriteModeError;
         for (const auto& [name, t] : ev->Get()->TopicAndTablets) { // TODO: return something from Init and Auth Actor (Full Path - ?)
-            if (const auto error = NPQ::GetWriteModeError(t.WriteMode)) {
-                CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
-                return;
+            if (auto error = NPQ::GetWriteModeError(t.WriteMode)) {
+                if (!skipRestrictedTopics) {
+                    return CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
+                }
+                YDB_LOG_INFO_CTX(ctx, "Skipping topic with restricted write mode",
+                    {"PQLOGPREFIX", PQ_LOG_PREFIX},
+                    {"topic", t.TopicNameConverter->GetPrimaryPath()},
+                    {"reason", error->Reason});
+                if (!firstWriteModeError) {
+                    firstWriteModeError = std::move(error);
+                }
+                // Future ACL checks describe only topics admitted to this session.
+                TopicsList.Topics.erase(name);
+                continue;
             }
 
             auto internalName = t.TopicNameConverter->GetInternalName();
@@ -1180,6 +1194,10 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuthResultOk
                 return CloseSession(PersQueue::ErrorCode::BAD_REQUEST,
                     "cannot read from topics with different metering modes", ctx);
             }
+        }
+
+        if (Topics.empty() && firstWriteModeError) {
+            return CloseSession(ConvertOldCode(firstWriteModeError->Code), firstWriteModeError->Reason, ctx);
         }
 
         if (IsQuotaRequired()) {

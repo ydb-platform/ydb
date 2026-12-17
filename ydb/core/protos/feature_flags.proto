@@ -377,4 +377,6 @@ message TFeatureFlags {
     optional bool EnableBalancerNodeSplit = 411 [default = false];
     // Check cluster/account write policy through cluster tracker during federated write-session init.
     optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
+    // Skip topics with restricted write mode when starting a read session with eligible topics.
+    optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
 }

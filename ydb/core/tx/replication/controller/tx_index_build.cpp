@@ -3,6 +3,8 @@
 
 #include <ydb/core/base/path.h>
 
+#include <util/generic/algorithm.h>
+
 #include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -522,6 +524,32 @@ class TController::TTxIndexReady: public TTxBase {
     bool Finished = false;
     TReplication::TPtr Replication;
 
+    void AddNotReplicatedIndex(NIceDb::TNiceDb& db, const TReplication::ITarget& index, const TActorContext& ctx) {
+        const auto* found = Replication->FindBaseTableTarget(index);
+        auto* base = found ? Replication->FindTarget(found->GetId()) : nullptr;
+        if (!base) {
+            return;
+        }
+
+        const TString name(ExtractBase(index.GetSrcIndexPath()));
+        auto indexes = base->GetNotReplicatedIndexes();
+        if (IsIn(indexes, name)) {
+            return;
+        }
+
+        indexes.push_back(name);
+        Sort(indexes);
+        Self->SaveNotReplicatedIndexes(db, Replication->GetId(), *base, indexes, ctx);
+        if (!IsSchemaSync(Replication->GetConfig())) {
+            return;
+        }
+
+        auto* object = Self->FindSchemaObject(*Replication, *base);
+        if (object && SetNotReplicatedIndexes(*object, indexes)) {
+            PersistSchemaObject(db, Replication->GetId(), *object);
+        }
+    }
+
 public:
     TTxIndexReady(TController* self, TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev)
         : TTxBase("TxIndexReadyTxId", self)
@@ -537,7 +565,7 @@ public:
         return TXTYPE_SCHEMA_CHANGE_REPORT;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto key = TxIdEvent
             ? std::make_pair(TxIdEvent->Get()->ReplicationId, TxIdEvent->Get()->TargetId)
             : std::make_pair(ResultEvent->Get()->ReplicationId, ResultEvent->Get()->TargetId);
@@ -583,6 +611,7 @@ public:
                         NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
                         NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId)
                     );
+                    AddNotReplicatedIndex(db, *target, ctx);
                     for (auto progress = Self->IndexBuildProgress.begin(); progress != Self->IndexBuildProgress.end();) {
                         const auto& id = progress->first;
                         if (id.ReplicationId() == key.first && id.TargetId() == key.second) {

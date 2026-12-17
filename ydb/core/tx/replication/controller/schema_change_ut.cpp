@@ -8784,6 +8784,29 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         AssertEventuallyDone(env, env.Info);
     }
 
+    Y_UNIT_TEST(ShouldWarnAboutIndexRemovedByCancellation) {
+        // given
+        TIndexCancellationInFlightEnv env;
+
+        // when
+        env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+
+        // then
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, env.Worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+        const auto description = DescribeReplication(env, env.Info);
+        const auto& targets = description->Get()->Record.GetTargets();
+        const auto base = FindIf(targets, [&](const auto& target) {
+            return target.GetId() == env.Base.TargetId();
+        });
+        UNIT_ASSERT(base != targets.end());
+        UNIT_ASSERT_C(AnyOf(base->GetIssues(), [](const auto& issue) {
+            return issue.message() == "Source index was left out of the destination: by_value";
+        }), base->ShortDebugString());
+    }
+
     Y_UNIT_TEST(ShouldStopIndexBuildCancellationWhenDropRemovesIndexTarget) {
         // given
         TIndexCancellationInFlightEnv env;

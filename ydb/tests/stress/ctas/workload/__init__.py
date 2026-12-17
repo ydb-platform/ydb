@@ -3,19 +3,19 @@ import ydb
 import time
 import threading
 
-from ydb.tests.stress.common.common import WorkloadBase
+from ydb.tests.stress.common.common import WorkloadBase, run_thread_workloads
 from ydb.tests.stress.common.instrumented_pools import maybe_extended_retry_settings
 
 
 class WorkloadCtas(WorkloadBase):
-    def __init__(self, client, prefix, stop, is_olap):
+    def __init__(self, client, prefix, stop, is_olap, deadline):
         super().__init__(client, prefix, "ctas", stop)
         self.tables_count = 0
         self.total_rows = 0
         self.is_olap = is_olap
         self.table_name = "table_olap" if is_olap else "table_oltp"
         self.lock = threading.Lock()
-        self.active_query = None
+        self.deadline = deadline
 
         self.value_bytes = 1024
         self.prev_rows = (1, 0)
@@ -70,32 +70,13 @@ class WorkloadCtas(WorkloadBase):
             FROM `{prev_table_path2}`
         """
 
-    def cancel(self):
-        with self.lock:
-            if self.active_query is not None:
-                self.active_query.cancel()
-                self.active_query = None
-
     def _execute(self, sql):
-        if self.is_stop_requested():
-            return None
         with self.client.session_pool.checkout(timeout=5) as session:
-            with self.lock:
-                if self.is_stop_requested():
-                    return None
-                stream = session.execute(sql)
-                self.active_query = stream
-            try:
-                return list(stream)
-            except ydb.Cancelled:
-                # Only cancel() clears the active stream before this worker finishes.
-                with self.lock:
-                    if self.active_query is not None:
-                        raise
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
                 return None
-            finally:
-                with self.lock:
-                    self.active_query = None
+            settings = ydb.BaseRequestSettings().with_timeout(remaining)
+            return list(session.execute(sql, settings=settings))
 
     def _query(self, sql, is_ddl):
         metrics = self.client.metrics_collector
@@ -111,6 +92,8 @@ class WorkloadCtas(WorkloadBase):
                     metrics.record_query(operation, True, stress_util_name=self.client.full_name)
                 return step.result
         except Exception as error:
+            if isinstance(error, ydb.DeadlineExceed) and time.monotonic() >= self.deadline:
+                return None
             if metrics:
                 metrics.record_query(operation, False, type(error).__name__, self.client.full_name)
             raise
@@ -167,22 +150,9 @@ class WorkloadRunner:
 
     def run(self):
         stop = threading.Event()
+        deadline = time.monotonic() + self.duration
         workloads = [
-            WorkloadCtas(self.client, self.name, stop, True),
-            WorkloadCtas(self.client, self.name, stop, False),
+            WorkloadCtas(self.client, self.name, stop, True, deadline),
+            WorkloadCtas(self.client, self.name, stop, False, deadline),
         ]
-        started_at = time.monotonic()
-        for w in workloads:
-            w.start()
-        while (elapsed := time.monotonic() - started_at) < self.duration:
-            print(f"Elapsed {int(elapsed)} seconds, stat:")
-            for w in workloads:
-                print(f"\t{w.name}: {w.get_stat()}")
-            time.sleep(min(10, self.duration - elapsed))
-        stop.set()
-        for w in workloads:
-            w.cancel()
-        print("Waiting for stop...")
-        for w in workloads:
-            w.join()
-        print("Waiting for stop... stopped")
+        run_thread_workloads(workloads, stop, self.duration)

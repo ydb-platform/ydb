@@ -9,7 +9,6 @@ namespace NKikimr {
             constexpr ui64 capacity = 32_GB;
             ui64 records = 0;
             ui64 lastLsn = 0;
-            bool full = false;
             constexpr ui32 window = 256;
             NDDisk::TPersistentBufferFormat format;
             format.MaxChunks = capacity / ChunkSize;
@@ -39,8 +38,10 @@ namespace NKikimr {
 
             const TString payload(MinBlockSize, '\0');
             const auto writeStart = TMonotonic::Now();
-            for (ui64 base = 0; !full; base += window) {
-                for (ui64 i = base; i < base + window; ++i) {
+            bool fillingSerially = false;
+            for (ui64 base = 0;;) {
+                const ui64 end = base + (fillingSerially ? 1 : window);
+                for (ui64 i = base; i < end; ++i) {
                     auto request = std::make_unique<NDDisk::TEvWritePersistentBuffer>(creds,
                                                                                       NDDisk::TBlockSelector(i / (ChunkSize / MinBlockSize),
                                                                                                              (i % (ChunkSize / MinBlockSize)) * MinBlockSize, MinBlockSize),
@@ -48,18 +49,28 @@ namespace NKikimr {
                     request->AddPayloadThenChecksum(MakeAlignedRope(payload));
                     ctx.Send(request.release(), i + 1);
                 }
-                for (ui64 i = base; i < base + window; ++i) {
+                bool overfill = false;
+                for (ui64 i = base; i < end; ++i) {
                     auto result = ctx.Grab<NDDisk::TEvWritePersistentBufferResult>();
+                    UNIT_ASSERT(result->Cookie > base && result->Cookie <= end);
                     if (result->Get()->Record.GetStatus() == TReplyStatus::OVERFILL) {
-                        full = true;
+                        overfill = true;
                     } else {
                         AssertStatus<NDDisk::TEvWritePersistentBufferResult>(result, TReplyStatus::OK);
-                        UNIT_ASSERT(result->Cookie > base && result->Cookie <= base + window);
                         ++records;
                         lastLsn = std::max(lastLsn, result->Cookie);
                     }
                 }
-                if ((base + window) % (1_GB / MinBlockSize) == 0) {
+                if (overfill) {
+                    if (fillingSerially) {
+                        break;
+                    }
+                    // An open batch can reserve sectors that its completion returns.
+                    // Finish filling with one write in flight at a time.
+                    fillingSerially = true;
+                }
+                base = end;
+                if (base % (1_GB / MinBlockSize) == 0) {
                     Cerr << "PB written bytes=" << records * MinBlockSize
                          << " elapsed=" << TMonotonic::Now() - writeStart << Endl;
                 }

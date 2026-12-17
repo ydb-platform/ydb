@@ -1159,9 +1159,12 @@ TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
     });
     const bool simpleProjection = !flatMap || (flatMap.Cast().Lambda().Body().Maybe<TCoJust>()
         && (distanceInProjection || passthroughProjection));
+    const bool cosine = NKikimr::NKMeans::IsCosineMetric(settings);
     const bool ranked = indexDesc.Type == TIndexDescription::EType::GlobalSyncHnsw
         && (settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN
-            || settings.metric() == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT)
+            || settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_MANHATTAN
+            || settings.metric() == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT
+            || cosine)
         && settings.vector_type() == Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT
         && covered && simpleProjection
         && !kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, match.Table().Path()).Metadata->Columns.contains(scoreColumn)
@@ -1177,8 +1180,16 @@ TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
             .TopK(top.Count()).TargetVector(TExprBase{targetVector})
             .PrefixRows<TCoVoid>().Build().ScoreColumn().Build(scoreColumn)
             .Done().Ptr();
-        const auto score = Build<TCoMember>(ctx, pos)
+        TExprBase score = Build<TCoMember>(ctx, pos)
             .Struct(TExprBase{lambdaArgs.Ref().ChildPtr(0)}).Name().Build(scoreColumn).Done();
+        // Both cosine index metrics accept distance ASC and similarity DESC.
+        // The transported SQL score is similarity, independent of the index definition.
+        if (cosine && top.SortDirections().Cast<TCoBool>().Literal().Value() == "true") {
+            score = Build<TCoSub>(ctx, pos)
+                .Left<TCoFloat>().Literal().Build("1").Build()
+                .Right(score)
+                .Done();
+        }
         if (flatMap && distanceInProjection) {
             read = ctx.NewCallable(flatMap.Cast().Pos(), "FlatMap", {
                 read, ctx.ReplaceNode(flatMap.Cast().Lambda().Ptr(), lambdaBody.Ref(), score.Ptr())});

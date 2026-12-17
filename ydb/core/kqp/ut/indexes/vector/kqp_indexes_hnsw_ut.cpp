@@ -27,7 +27,9 @@ TDataQueryResult ExecuteDataQuery(TSession& session, const TString& query) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
-    void CheckRankedScoreTransport(bool innerProduct) {
+    void CheckRankedScoreTransport(TStringBuf metricDDL, TStringBuf metricFunction, bool ascending) {
+        const bool innerProduct = metricFunction == "Knn::InnerProductSimilarity";
+        const bool cosine = metricFunction == "Knn::CosineDistance" || metricFunction == "Knn::CosineSimilarity";
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
             .SetUseRealThreads(false);
         TKikimrRunner kikimr(settings);
@@ -47,18 +49,24 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UPSERT INTO `/Root/RankedVectors` (pk, emb, payload) VALUES
             (1, Untag(Knn::ToBinaryStringFloat([0.0f, 0.0f]), "FloatVector"), "one"),
             (2, Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector"), "two"),
-            (3, Untag(Knn::ToBinaryStringFloat([3.0f, 0.0f]), "FloatVector"), "three"),
+            (3, Untag(Knn::ToBinaryStringFloat([3.0f, 0.5f]), "FloatVector"), "three"),
             (4, Untag(Knn::ToBinaryStringFloat([4.0f, 0.0f]), "FloatVector"), "four");
         )");
-        if (innerProduct) {
+        if (cosine) {
+            write(R"(
+                UPSERT INTO `/Root/RankedVectors` (pk, emb) VALUES
+                (1, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector")),
+                (2, Untag(Knn::ToBinaryStringFloat([3.0f, 1.0f]), "FloatVector")),
+                (3, Untag(Knn::ToBinaryStringFloat([1e-20f, 1.0f]), "FloatVector")),
+                (4, Untag(Knn::ToBinaryStringFloat([-3.0f, 1.0f]), "FloatVector"));
+            )");
+        } else if (innerProduct) {
             write(R"(UPSERT INTO `/Root/RankedVectors` (pk,emb,payload) VALUES
                 (1,Untag(Knn::ToBinaryStringFloat([1.0f,-0.5f]),"FloatVector"),"one"),
                 (5,Untag(Knn::ToBinaryStringFloat([-2.0f,1.0f]),"FloatVector"),"five"),
                 (6,Untag(Knn::ToBinaryStringFloat([-3.0f,-0.5f]),"FloatVector"),"six"),
                 (7,NULL,"null-vector");)");
         }
-        const TString metricDDL = innerProduct ? "similarity=inner_product" : "distance=euclidean";
-        const TString metricFunction = innerProduct ? "Knn::InnerProductSimilarity" : "Knn::EuclideanDistance";
         scheme(TStringBuilder() << "ALTER TABLE `/Root/RankedVectors` ADD INDEX idx GLOBAL USING hnsw ON (emb) WITH ("
             << metricDDL << ",vector_type=\"float\",vector_dimension=2,levels=1,clusters=1,min_rows=1)");
         scheme(TStringBuilder() << "ALTER TABLE `/Root/RankedVectors` ADD INDEX covered_idx GLOBAL USING hnsw ON (emb) COVER (payload) WITH ("
@@ -73,7 +81,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 auto* read = ev->Get<TEvDataShard::TEvRead>();
                 if (read->Record.HasVectorTopK()) {
                     read->Record.MutableVectorTopK()->ClearReturnScores();
-                    read->Record.MutableVectorTopK()->ClearOmitVectorPayload();
+                    read->Record.MutableVectorTopK()->ClearReturnCosineSimilarity();
                 }
             }
             if (ev->GetTypeRewrite() == TEvDataShard::TEvReadResult::EventType) {
@@ -81,6 +89,8 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 if (result->Record.GetHasVectorScores()) {
                     ++scoredResults;
                     UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorScoresSize(), result->GetRowsCount());
+                    UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorCosineSimilaritiesSize(),
+                        cosine ? result->Record.VectorScoresSize() : 0);
                     for (double distance : result->Record.GetVectorScores()) {
                         sawPositiveDistance |= distance > 0;
                         sawNegativeDistance |= distance < 0;
@@ -102,7 +112,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             return NYdb::FormatResultSetYson(result.GetResultSet(0));
         };
         const TString orderBy = TStringBuilder() << " ORDER BY " << metricFunction
-            << "(emb,$q)" << (innerProduct ? " DESC" : " ASC") << " LIMIT 4;";
+            << "(emb,$q)" << (ascending ? " ASC" : " DESC") << " LIMIT 4;";
         auto compare = [&] {
             const ui64 queryKey = innerProduct ? 5 : 1;
             for (bool snapshot : {false, true}) {
@@ -131,8 +141,8 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         UNIT_ASSERT_VALUES_EQUAL(scoredResults, scoredBeforeLegacy);
         emulateLegacyShard = false;
         write("DELETE FROM `/Root/RankedVectors` WHERE pk=2;");
-        write(R"(UPSERT INTO `/Root/RankedVectors` (pk,emb) VALUES
-            (3,Untag(Knn::ToBinaryStringFloat([1.0f,0.0f]),"FloatVector"));)");
+        write(TStringBuilder() << R"(UPSERT INTO `/Root/RankedVectors` (pk,emb) VALUES
+            (3,Untag(Knn::ToBinaryStringFloat([1.0f,)" << (cosine ? "1.0f" : "0.0f") << R"(]),"FloatVector"));)");
         compare();
         UNIT_ASSERT_C(scoredResults > 0, "No reads exercised ranked score transport");
         UNIT_ASSERT_C(omittedVectors > 0, "No reads exercised vector payload omission");
@@ -166,11 +176,20 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
     }
 
     Y_UNIT_TEST(HnswRankedScoreTransportMatchesGenericReads) {
-        CheckRankedScoreTransport(false);
+        CheckRankedScoreTransport("distance=euclidean", "Knn::EuclideanDistance", true);
     }
 
     Y_UNIT_TEST(HnswRankedInnerProductScoreTransportMatchesGenericReads) {
-        CheckRankedScoreTransport(true);
+        CheckRankedScoreTransport("similarity=inner_product", "Knn::InnerProductSimilarity", false);
+    }
+
+    Y_UNIT_TEST(HnswRankedManhattanScoreTransportMatchesGenericReads) {
+        CheckRankedScoreTransport("distance=manhattan", "Knn::ManhattanDistance", true);
+    }
+
+    Y_UNIT_TEST_QUAD(HnswRankedCosineScoreTransportMatchesGenericReads, SimilarityIndex, SimilarityOrder) {
+        CheckRankedScoreTransport(SimilarityIndex ? "similarity=cosine" : "distance=cosine",
+            SimilarityOrder ? "Knn::CosineSimilarity" : "Knn::CosineDistance", !SimilarityOrder);
     }
 
     Y_UNIT_TEST(HnswMetadataRoundTrip) {

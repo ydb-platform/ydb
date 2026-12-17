@@ -2958,10 +2958,12 @@ message TEvReadResult {
 
     optional TReadSamplingStats SamplingStats = 18;
 
-    // Negotiated by VectorTopK.ReturnScores. Parallel to the rows in this result;
-    // values use the SQL-compatible ranking calculation, not HNSW's float score.
+    // Canonical lower-is-better distances parallel to the rows in this result.
     repeated double VectorScores = 19 [packed = true];
     optional bool HasVectorScores = 20 [default = false];
+    // With VectorTopK.ReturnCosineSimilarity, also return cosine similarity
+    // evaluated at SQL Float precision.
+    repeated float VectorCosineSimilarities = 21 [packed = true];
 
     // Data for the possibly partial result
     oneof ReadResult {

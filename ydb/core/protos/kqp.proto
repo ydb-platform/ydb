@@ -982,6 +982,9 @@ message TReadVectorTopK {
     optional bool ReturnScores = 8 [default = false];
     // The corresponding result cell may be NULL when HasVectorScores is set.
     optional bool OmitVectorPayload = 9 [default = false];
+    // Request both canonical ranking distances and SQL cosine similarities.
+    // Use this in place of ReturnScores so older shards return the embedding.
+    optional bool ReturnCosineSimilarity = 10 [default = false];
 }
 
 message TKqpStreamLookupSettings {

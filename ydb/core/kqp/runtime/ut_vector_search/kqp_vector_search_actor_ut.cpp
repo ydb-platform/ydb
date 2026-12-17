@@ -88,8 +88,7 @@ namespace NKikimr::NKqp {
         // Rejected by IClusters::IsExpectedFormat: 0xff is not a valid format byte.
         const TString BrokenVec = "\xff\xff\xff";
 
-        // One cell of a fake read row: Uint64 keys, String embeddings, or a null embedding.
-        using TFakeCell = std::variant<ui64, TString, float, std::monostate>;
+        using TFakeCell = std::variant<ui64, TString, float, double, std::monostate>;
         using TFakeRow = TVector<TFakeCell>;
 
         // A null cell: an unranked row, which AddCandidate scores as distance = max().
@@ -101,6 +100,9 @@ namespace NKikimr::NKqp {
             }
             if (const float* score = std::get_if<float>(&cell)) {
                 return NUdf::TUnboxedValuePod(*score);
+            }
+            if (const double* distance = std::get_if<double>(&cell)) {
+                return NUdf::TUnboxedValuePod(*distance);
             }
             if (const TString* text = std::get_if<TString>(&cell)) {
                 return MakeString(*text);
@@ -1732,6 +1734,31 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT(keys[1] == "4" || keys[1] == "5");
             UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0][1], "3");
             UNIT_ASSERT_VALUES_EQUAL(env.Rows()[1][1], "2");
+        }
+
+        Y_UNIT_TEST(CosineScoresPreserveCanonicalRanking) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).Build();
+            settings.MutableOutputColumns()->RemoveLast();
+            settings.MutablePostingOutputColumnIds()->RemoveLast();
+            settings.SetScoreColumnIndex(1);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+
+            const auto& top = env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK();
+            UNIT_ASSERT(top.GetReturnCosineSimilarity());
+            UNIT_ASSERT(!top.GetReturnScores());
+            UNIT_ASSERT(top.GetOmitVectorPayload());
+            auto& posting = env.Read(EReadKind::Posting);
+            // SQL can round distinct cosine similarities to the same float.
+            posting.Push({{ui64(7), NullCell, 1.0f, 1e-8}, {ui64(8), NullCell, 1.0f, 1e-9}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT(env.Finished());
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0], (TVector<TString>{"8", "1"}));
         }
 
         Y_UNIT_TEST(CoveredScoreFirstUsesCanonicalOutputPositions) {

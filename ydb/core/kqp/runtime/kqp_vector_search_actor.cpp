@@ -849,7 +849,9 @@ namespace NKikimr {
                     const bool returnScores = Settings.HasScoreColumnIndex();
                     auto* topK = SetVectorTopK(src, returnScores ? CoveredEmbeddingPosition : Settings.GetVectorColumnIndex(), TopK);
                     if (returnScores) {
-                        topK->SetReturnScores(true);
+                        const bool cosine = NKMeans::IsCosineMetric(Settings.GetIndexSettings());
+                        topK->SetReturnScores(!cosine);
+                        topK->SetReturnCosineSimilarity(cosine);
                         topK->SetOmitVectorPayload(CoveredNeedsEmbedding
                             && !IsIn(CoveredPkPositions, CoveredEmbeddingPosition));
                     }
@@ -1251,7 +1253,10 @@ namespace NKikimr {
             // whose first OutputColumns elements are the output columns in order.
             void AddCandidate(NUdf::TUnboxedValue& value) {
                 double distance = std::numeric_limits<double>::max();
-                if (Settings.HasScoreColumnIndex()) {
+                if (Settings.HasScoreColumnIndex() && NKMeans::IsCosineMetric(Settings.GetIndexSettings())) {
+                    // The SQL cosine similarity and the canonical distance use different precision.
+                    distance = value.GetElement(CoveredScorePosition + 1).Get<double>();
+                } else if (Settings.HasScoreColumnIndex()) {
                     const float score = value.GetElement(CoveredScorePosition).Get<float>();
                     // Output rows hold SQL similarity, while the candidate
                     // heap consistently keeps the smallest canonical distance.

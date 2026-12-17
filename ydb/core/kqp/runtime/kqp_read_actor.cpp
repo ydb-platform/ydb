@@ -30,6 +30,8 @@
 #include <util/generic/scope.h>
 #include <util/string/vector.h>
 
+#include <limits>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace {
@@ -1383,8 +1385,12 @@ public:
         if (ResultColumns.empty()) {
             rowStats.AddStatistics({sizeof(ui64), sizeof(ui64)});
         }
-        if (Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores()) {
+        const auto& top = Settings->GetVectorTopK();
+        if (top.GetReturnScores() || top.GetReturnCosineSimilarity()) {
             rowStats.AddStatistics({sizeof(float), sizeof(NUdf::TUnboxedValue)});
+        }
+        if (top.GetReturnCosineSimilarity()) {
+            rowStats.AddStatistics({sizeof(double), sizeof(NUdf::TUnboxedValue)});
         }
         return rowStats;
     }
@@ -1478,6 +1484,18 @@ public:
     NMiniKQL::TBytesStatistics PackCells(TResult& handle, i64& freeSpace) {
         auto& [shardId, result, batch, processedRows, packed, readId, seqNo] = handle;
         NMiniKQL::TBytesStatistics stats;
+        const auto& top = Settings->GetVectorTopK();
+        const auto& record = result->Get()->Record;
+        const bool returnCosineSimilarity = top.GetReturnCosineSimilarity();
+        const bool returnScores = top.GetReturnScores() || returnCosineSimilarity;
+        const bool hasScores = returnScores && record.GetHasVectorScores();
+        const size_t scorePosition = Settings->ColumnsSize();
+        const size_t rowColumns = scorePosition + returnScores + returnCosineSimilarity;
+        if (hasScores) {
+            YQL_ENSURE(record.VectorScoresSize() == result->Get()->GetRowsCount(), "Invalid vector score count");
+            YQL_ENSURE(!returnCosineSimilarity || record.VectorCosineSimilaritiesSize() == record.VectorScoresSize(),
+                "Invalid cosine similarity count");
+        }
         ui64 scoreRows = 0;
         ui64 scoreVectorBytes = 0;
         ui64 omittedScoreRows = 0;
@@ -1499,7 +1517,7 @@ public:
         for (size_t rowIndex = packed; rowIndex < result->Get()->GetRowsCount(); ++rowIndex) {
             const auto& row = result->Get()->GetCells(rowIndex);
             NUdf::TUnboxedValue* rowItems = nullptr;
-            batch->emplace_back(HolderFactory.CreateDirectArrayHolder(Settings->ColumnsSize() + (Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores() ? 1 : 0), rowItems));
+            batch->emplace_back(HolderFactory.CreateDirectArrayHolder(rowColumns, rowItems));
 
             i64 rowSize = 0;
             size_t columnIndex = 0;
@@ -1518,11 +1536,9 @@ public:
                 if (column.IsSystem) {
                     NMiniKQL::FillSystemColumn(rowItems[resultColumnIndex], shardId, column.Tag, column.TypeInfo);
                 } else {
-                    const bool omittedVector = Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores()
-                        && Settings->GetVectorTopK().GetOmitVectorPayload() && result->Get()->Record.GetHasVectorScores()
-                        && resultColumnIndex == Settings->GetVectorTopK().GetColumn();
-                    if (Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores()
-                            && resultColumnIndex == Settings->GetVectorTopK().GetColumn()) {
+                    const bool scoreVector = returnScores && resultColumnIndex == top.GetColumn();
+                    const bool omittedVector = scoreVector && top.GetOmitVectorPayload() && hasScores;
+                    if (scoreVector) {
                         scoreVectorBytes += row[columnIndex].Size();
                         omittedScoreRows += omittedVector && row[columnIndex].IsNull();
                     }
@@ -1535,15 +1551,13 @@ public:
                 }
             }
 
-            if (Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores()) {
+            if (returnScores) {
                 ++scoreRows;
-                const auto& record = result->Get()->Record;
-                double score;
-                if (record.GetHasVectorScores()) {
-                    YQL_ENSURE(record.VectorScoresSize() == result->Get()->GetRowsCount(), "Invalid vector score count");
-                    score = record.GetVectorScores(rowIndex);
+                const auto& embedding = rowItems[top.GetColumn()];
+                double distance;
+                if (hasScores) {
+                    distance = record.GetVectorScores(rowIndex);
                 } else {
-                    const auto& top = Settings->GetVectorTopK();
                     if (!VectorScoreClusters) {
                         TString error;
                         auto distanceSettings = NKMeans::MakeDistanceSettings(top.GetSettings());
@@ -1552,17 +1566,23 @@ public:
                             : NKMeans::CreateClustersAutoDetect(std::move(distanceSettings), top.GetTargetVector(), 0, error);
                         YQL_ENSURE(VectorScoreClusters, "Invalid vector score settings: " << error);
                     }
-                    const auto embedding = rowItems[top.GetColumn()];
-                    score = embedding ? VectorScoreClusters->CalcDistance(top.GetTargetVector(), embedding.AsStringRef()) : Max<double>();
+                    distance = embedding ? VectorScoreClusters->CalcDistance(embedding.AsStringRef(), top.GetTargetVector()) : Max<double>();
                 }
-                // Shards transport canonical lower-is-better distances. SQL
-                // inner-product similarity exposes the opposite sign.
-                if (Settings->GetVectorTopK().GetSettings().metric()
-                        == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT) {
-                    score = -score;
-                }
-                rowItems[Settings->ColumnsSize()] = NUdf::TUnboxedValuePod(static_cast<float>(score));
                 rowSize += sizeof(double);
+                if (returnCosineSimilarity) {
+                    float similarity = -std::numeric_limits<float>::infinity();
+                    if (hasScores) {
+                        similarity = record.GetVectorCosineSimilarities(rowIndex);
+                    } else if (embedding) {
+                        similarity = NKMeans::CalcCosineSimilarity(embedding.AsStringRef(), top.GetTargetVector());
+                    }
+                    rowItems[scorePosition] = NUdf::TUnboxedValuePod(similarity);
+                    rowItems[scorePosition + 1] = NUdf::TUnboxedValuePod(distance);
+                    rowSize += sizeof(float);
+                } else {
+                    const bool innerProduct = top.GetSettings().metric() == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT;
+                    rowItems[scorePosition] = NUdf::TUnboxedValuePod(static_cast<float>(innerProduct ? -distance : distance));
+                }
             }
             stats.DataBytes += rowSize;
             stats.AllocatedBytes += GetRowSize(rowItems).AllocatedBytes;

@@ -61,11 +61,13 @@ bool CanUseHnsw(const TDataShard& shard, const TReadIteratorState& state, TPathI
 struct TReadIteratorVectorTopItem {
     TOwnedCellVec Row;
     double Distance = 0;
+    float CosineSimilarity = 0;
     TString UniqueKey;
 
-    TReadIteratorVectorTopItem(TArrayRef<const TCell> cells, double distance, TString&& uniqueKey):
+    TReadIteratorVectorTopItem(TArrayRef<const TCell> cells, double distance, float cosineSimilarity, TString&& uniqueKey):
         Row(TOwnedCellVec(cells)),
         Distance(distance),
+        CosineSimilarity(cosineSimilarity),
         UniqueKey(std::move(uniqueKey)) {
     }
 
@@ -89,6 +91,7 @@ struct TReadIteratorVectorTop {
     std::vector<ui32> DistinctColumns;
     ui32 HnswEfSearch = NKMeans::DefaultHnswEfSearch;
     bool ReturnScores = false;
+    bool ReturnCosineSimilarity = false;
     bool OmitVectorPayload = false;
 
     // Set when a ready in-memory HNSW index is available for this table/column;
@@ -122,7 +125,11 @@ struct TReadIteratorVectorTop {
         if (!KMeans->IsExpectedFormat(embedding)) {
             return;
         }
-        double distance = KMeans->CalcDistance(embedding, Target);
+        const double distance = KMeans->CalcDistance(embedding, Target);
+        if (Rows.size() == Limit && !(distance < Rows.front().Distance)) {
+            return;
+        }
+        const float cosineSimilarity = ReturnCosineSimilarity ? NKMeans::CalcCosineSimilarity(embedding, Target) : 0;
         if (OmitVectorPayload) {
             // Keep the ranking score and keys, without retaining another copy
             // of each embedding. Logical read-byte accounting above is unchanged.
@@ -130,20 +137,14 @@ struct TReadIteratorVectorTop {
             CompactRowScratch[Column] = TCell();
             cells = TConstArrayRef<TCell>(CompactRowScratch);
         }
-        if (Rows.size() < Limit) {
-            if (DistinctColumns.size()) {
-                UniqueKeys.insert(serializedKey);
-            }
-            Rows.emplace_back(cells, distance, std::move(serializedKey));
-            std::push_heap(Rows.begin(), Rows.end());
-        } else if (distance < Rows.front().Distance) {
-            if (DistinctColumns.size()) {
-                UniqueKeys.insert(serializedKey);
-            }
-            Rows.emplace_back(cells, distance, std::move(serializedKey));
-            std::push_heap(Rows.begin(), Rows.end());
+        if (!DistinctColumns.empty()) {
+            UniqueKeys.insert(serializedKey);
+        }
+        Rows.emplace_back(cells, distance, cosineSimilarity, std::move(serializedKey));
+        std::push_heap(Rows.begin(), Rows.end());
+        if (Rows.size() > Limit) {
             std::pop_heap(Rows.begin(), Rows.end());
-            if (DistinctColumns.size()) {
+            if (!DistinctColumns.empty()) {
                 UniqueKeys.erase(Rows.back().UniqueKey);
             }
             Rows.pop_back();
@@ -163,6 +164,9 @@ struct TReadIteratorVectorTop {
         for (auto& item: Rows) {
             if (ReturnScores) {
                 record.AddVectorScores(item.Distance);
+            }
+            if (ReturnCosineSimilarity) {
+                record.AddVectorCosineSimilarities(item.CosineSimilarity);
             }
             blockBuilder.AddRow(TDbTupleRef(), TDbTupleRef(columnTypes, item.Row.data(), item.Row.size()));
         }
@@ -2984,8 +2988,10 @@ public:
             topState->Column = topK.GetColumn();
             topState->Limit = topK.GetLimit();
             topState->Target = topK.GetTargetVector();
-            topState->ReturnScores = topK.GetReturnScores()
-                && record.GetResultFormat() == NKikimrDataEvents::FORMAT_CELLVEC;
+            const bool cellVec = record.GetResultFormat() == NKikimrDataEvents::FORMAT_CELLVEC;
+            topState->ReturnCosineSimilarity = cellVec && topK.GetReturnCosineSimilarity()
+                && NKMeans::IsCosineMetric(topK.GetSettings());
+            topState->ReturnScores = cellVec && (topK.GetReturnScores() || topState->ReturnCosineSimilarity);
             topState->OmitVectorPayload = topState->ReturnScores && topK.GetOmitVectorPayload()
                 && !IsIn(topState->DistinctColumns, topState->Column);
 

@@ -4488,7 +4488,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
     Y_UNIT_TEST(GeneratedUploadPreservesCommittedShardWrites) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto mediator = AdvanceFakeMediatorSteps(runtime);
         EnableStoredGeneratedBackfill(runtime);
         ui64 txId = 100;
@@ -4537,9 +4537,23 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
             build.DebugString());
-        const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g"});
+
+        Ydb::TypedValue defaultValue;
+        defaultValue.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        defaultValue.mutable_value()->set_uint64_value(1111);
+        TestBuildColumn(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table",
+            "default_value", defaultValue, Ydb::StatusIds::SUCCESS);
+        env.TestWaitNotification(runtime, txId);
+        const auto defaultBuild = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(defaultBuild.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
+            defaultBuild.DebugString());
+
+        const auto data = ReadTable(runtime, shard, "Table", {"key"}, {"key", "a", "g", "default_value"});
         const auto rows = NClient::TValue::Create(data)["Result"]["List"];
         UNIT_ASSERT_VALUES_EQUAL_C(rows.Size(), 3u, data.DebugString());
+        for (size_t i = 0; i < rows.Size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["default_value"]), 1111);
+        }
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["key"]), 1);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["a"]), 99);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[0]["g"]), 100);

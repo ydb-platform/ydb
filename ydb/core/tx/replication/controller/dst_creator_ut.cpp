@@ -869,7 +869,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     using TReplicationConfig = NKikimrReplication::TReplicationConfig;
 
     TActorId StartBloomCreator(TEnv<>& env, const TActorId& proxy, TReplicationConfig::EBootstrapMode mode,
-            const TString& streamName = {}) {
+            const TString& streamName = {})
+    {
         const auto pathId = env.GetPathId("/Root");
         return env.GetRuntime().Register(CreateDstCreator({
             .Parent = env.GetSender(),
@@ -891,7 +892,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     }
 
     TEvPrivate::TEvCreateDstResult::TPtr RunBloomCreator(TEnv<>& env,
-            TReplicationConfig::EBootstrapMode mode, const TString& streamName = {}) {
+            TReplicationConfig::EBootstrapMode mode, const TString& streamName = {})
+    {
         StartBloomCreator(env, env.GetYdbProxy(), mode, streamName);
         return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
     }
@@ -952,7 +954,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
     // Reproduce a named index created before CreateTable started installing physical filters.
     void CreateLegacyBloomTable(TEnv<>& env, const NKikimrSchemeOp::TTableDescription& table,
-            const TString& indexName, const TString& column, std::optional<double> fpp = 0.01) {
+            const TString& indexName, const TString& column, std::optional<double> fpp = 0.01)
+    {
         const auto schemeShardId = env.GetSchemeshardId("/Root");
         constexpr ui64 txId = 300700;
         auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShardId);

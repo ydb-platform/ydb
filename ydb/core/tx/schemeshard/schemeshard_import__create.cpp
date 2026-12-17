@@ -2083,14 +2083,21 @@ private:
                 Self->PersistImportItemDstPathId(db, *importInfo, msg.ItemIdx);
             }
 
+            const bool rowTableWithBloom = !IsColumnTable(item)
+                && AnyOf(item.Table->indexes(), [](const auto& index) {
+                    return index.has_local_bloom_filter_index();
+                });
+
+            // Older versions convert all indexes when creating the table unless
+            // indexes are rebuilt later. With EnableLocalIndexAsSchemeObject enabled,
+            // the regular import path already performs this conversion.
+            const bool needsLegacyIndexConversion = !NeedToBuildIndexes(*importInfo, msg.ItemIdx)
+                && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+
             TString error;
-            // An older SchemeShard resuming this import must be able to convert the saved
-            // indexes, including skipped Bloom objects. In AUTO the downloaded impl tables
-            // become ChildItems only after this check.
-            if (!IsColumnTable(item) && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()
-                && (!NeedToBuildIndexes(*importInfo, msg.ItemIdx) || !item.MaterializedIndexes.empty())
-                && AnyOf(item.Table->indexes(), [](const auto& index) { return index.has_local_bloom_filter_index(); }))
-            {
+            // After a downgrade, an older SchemeShard must be able to convert
+            // the saved indexes when resuming the import.
+            if (rowTableWithBloom && needsLegacyIndexConversion) {
                 NKikimrSchemeOp::TIndexedTableCreationConfig legacy;
                 Ydb::StatusIds::StatusCode status;
                 if (!FillIndexDescription(legacy, *item.Table, Self->EnableCompactFulltextIndex, status, error)) {

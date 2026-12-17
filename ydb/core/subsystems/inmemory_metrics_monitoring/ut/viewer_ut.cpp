@@ -75,7 +75,7 @@ struct TViewerRuntime {
             config.RegisterPage = [&](TActorSystem&, const TActorId& actor) { Viewer = actor; };
             setup->RegisterSubSystem(MakeInMemoryMetricsMonitoring(std::move(config)));
         };
-        Runtime.SetScheduledEventFilter([&](auto&, auto& ev, TDuration, TInstant&) {
+        Runtime.SetScheduledEventFilter([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev, TDuration, TInstant&) {
             return ev->Recipient != Viewer;
         });
         Runtime.Initialize();
@@ -87,7 +87,7 @@ struct TViewerRuntime {
     }
 
     void CheckReply(ui64 cookie, TStringBuf status) {
-        auto reply = Runtime.GrabEdgeEvent<NMon::IEvHttpInfoRes>(Client, TDuration::Seconds(11));
+        NMon::IEvHttpInfoRes::TPtr reply = Runtime.GrabEdgeEvent<NMon::IEvHttpInfoRes>(Client, TDuration::Seconds(11));
         UNIT_ASSERT(reply);
         UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
         TStringStream response;
@@ -185,11 +185,12 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
     Y_UNIT_TEST(CompletedSnapshotsDoNotWakeViewerPerRequest) {
         TViewerRuntime env;
         ui32 wakeups = 0;
-        auto observer = env.Runtime.AddObserver<TEvents::TEvWakeup>([&](auto& ev) {
-            if (ev->Recipient == env.Viewer) {
-                ++wakeups;
-            }
-        });
+        TTestActorRuntimeBase::TEventObserverHolder observer = env.Runtime.AddObserver<TEvents::TEvWakeup>(
+            [&](TEvents::TEvWakeup::TPtr& ev) {
+                if (ev->Recipient == env.Viewer) {
+                    ++wakeups;
+                }
+            });
         for (ui64 cookie = 1; cookie <= 16; ++cookie) {
             env.SendRequest(cookie);
             env.CheckReply(cookie, "HTTP/1.1 200 OK");
@@ -202,13 +203,14 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         TViewerRuntime env;
         env.SendRequest(1);
         env.CheckReply(1, "HTTP/1.1 200 OK");
-        auto observer = env.Runtime.AddObserver<TEvInMemoryMetricsSnapshot>([&](auto& ev) {
-            if (ev->Recipient == env.Viewer) {
-                ev.Reset();
-            }
-        });
+        TTestActorRuntimeBase::TEventObserverHolder observer = env.Runtime.AddObserver<TEvInMemoryMetricsSnapshot>(
+            [&](TEvInMemoryMetricsSnapshot::TPtr& ev) {
+                if (ev->Recipient == env.Viewer) {
+                    ev.Reset();
+                }
+            });
         env.Runtime.SimulateSleep(TDuration::Seconds(1));
-        const auto first = env.Runtime.GetCurrentTime();
+        TInstant first = env.Runtime.GetCurrentTime();
         env.SendRequest(2);
         env.Runtime.SimulateSleep(TDuration::Seconds(1));
         env.SendRequest(3);

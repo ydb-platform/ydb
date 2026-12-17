@@ -101,9 +101,9 @@ class TViewer : public TActorBootstrapped<TViewer> {
     }
 
     void Handle(TEvents::TEvWakeup::TPtr) {
-        const auto now = TActivationContext::Monotonic();
-        auto next = TMonotonic::Max();
-        for (auto it = Pending.begin(); it != Pending.end();) {
+        TMonotonic now = TActivationContext::Monotonic();
+        TMonotonic next = TMonotonic::Max();
+        for (THashMap<ui64, TRequest>::iterator it = Pending.begin(); it != Pending.end();) {
             if (it->second.Deadline <= now) {
                 Error(it->second, "504 Gateway Timeout", "Metrics snapshot timed out");
                 Pending.erase(it++);

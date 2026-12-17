@@ -1052,7 +1052,10 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             const auto& pbId = wr.GetPersistentBufferId();
             const auto expected = expectedStatuses.find({pbId.GetNodeId(), pbId.GetPDiskId(), pbId.GetDDiskSlotId()});
             UNIT_ASSERT_C(expected != expectedStatuses.end(), "Unexpected or repeated PB response: " << pbId.ShortDebugString());
-            UNIT_ASSERT_VALUES_EQUAL(wr.GetResult().GetStatus(), expected->second);
+            const auto status = wr.GetResult().GetStatus();
+            UNIT_ASSERT_C(status == expected->second,
+                "PB " << pbId.ShortDebugString() << " returned " << TReplyStatus::E_Name(status)
+                << ", expected " << TReplyStatus::E_Name(expected->second));
             expectedStatuses.erase(expected);
         }
         UNIT_ASSERT_C(expectedStatuses.empty(), "Missing PB responses: " << expectedStatuses.size());

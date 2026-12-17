@@ -31,7 +31,7 @@ TDumpResult TDumpClient::Dump(const TString& dbPath, const TString& fsPath, cons
                 database = TString(Driver.GetConfig().GetDatabase());
                 source = "/";
                 exclusionPath = NBackup::EExclusionPath::DotRelative;
-            } else if (!legacySource.StartsWith('/')) {
+            } else if (database.empty() && !legacySource.StartsWith('/')) {
                 exclusionPath = NBackup::EExclusionPath::Slashless;
             }
         } else if (dbPath == "/") {

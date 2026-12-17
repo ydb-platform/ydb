@@ -2494,12 +2494,17 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         UNIT_ASSERT_C(acl.IsSuccess(), acl.GetIssues().ToString());
 
         NDump::TClient client(driver);
-        for (const bool throughAlias : {false, true}) {
+        for (const TString& source : TVector<TString>{"/Root/orders", "/orders", "orders", "./orders"}) {
             TTempDir dump;
-            const TString source = throughAlias ? "/orders" : "/Root/orders";
-            const auto result = client.Dump(source, dump.Path(), NDump::TDumpSettings().SchemaOnly(true)
-                .ExclusionPatterns({TRegExMatch("^" + source + "$")}));
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const bool throughAlias = source == "/orders";
+            NDump::TDumpSettings settings;
+            if (source.StartsWith('/')) {
+                settings.ExclusionPatterns({TRegExMatch("^" + source + "$")});
+            } else {
+                settings.Database("/");
+            }
+            const auto result = client.Dump(source, dump.Path(), settings.SchemaOnly(true));
+            UNIT_ASSERT_C(result.IsSuccess(), source << ": " << result.GetIssues().ToString());
 
             const auto table = dump.Path().Child("orders");
             Ydb::Table::CreateTableRequest schema;
@@ -2522,6 +2527,9 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         TTempDir direct;
         NBackup::BackupFolder(driver, "", "/Root/orders", direct.Path(), {TRegExMatch("^/Root/orders$")}, true, false);
         UNIT_ASSERT(!direct.Path().Child("orders").Exists());
+        TTempDir directRoot;
+        NBackup::BackupFolder(driver, "/", "/orders", directRoot.Path(), {TRegExMatch("^orders$")}, true, false);
+        UNIT_ASSERT(!directRoot.Path().Child("orders").Exists());
 
         TTempDir dotted;
         const auto result = client.Dump("/./", dotted.Path(), NDump::TDumpSettings().AvoidCopy(true)

@@ -1771,12 +1771,18 @@ void BackupFolder(const TDriver& driver, const TString& database, const TString&
     const TString canonicalDatabase = database.empty() || database.StartsWith('/')
         ? database
         : JoinDatabasePath(FindClusterRootPath(driver), database);
-    TString dbPrefix = JoinDatabasePath(canonicalDatabase,
+    const TString pathBase = canonicalDatabase == "/" ? TString() : canonicalDatabase;
+    TString dbPrefix = JoinDatabasePath(pathBase,
         !canonicalDatabase.empty() && relDbPath.StartsWith('/') && relDbPath != "/"
             ? RelPathFromAbsolute(canonicalDatabase, relDbPath)
             : relDbPath);
     const TString normalizedPrefix = NConsoleClient::NormalizePath(dbPrefix);
     dbPrefix = normalizedPrefix.empty() && dbPrefix.StartsWith('/') ? "/" : normalizedPrefix;
+    if (canonicalDatabase == "/" && relDbPath.StartsWith('/') && !dbPrefix.StartsWith('/') && dbPrefix != ".") {
+        // Keep absolute lookup without changing the historical exclusion spelling.
+        dbPrefix = NConsoleClient::NormalizePath(relDbPath);
+        exclusionPath = EExclusionPath::Slashless;
+    }
 
     TString temporalBackupPostfix = CreateTemporalBackupName();
     if (!folderPath) {
@@ -1791,7 +1797,7 @@ void BackupFolder(const TDriver& driver, const TString& database, const TString&
     try {
         if (!schemaOnly && !avoidCopy) {
             // Create temporal folder in database's root directory
-            tmpDbFolder = JoinDatabasePath(canonicalDatabase == "/" ? TString() : canonicalDatabase, "~" + temporalBackupPostfix);
+            tmpDbFolder = JoinDatabasePath(pathBase, "~" + temporalBackupPostfix);
             CreateClusterDirectory(driver, tmpDbFolder, true);
         }
 

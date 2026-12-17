@@ -3414,20 +3414,102 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             td.LeftKeyColmns = td.RightKeyColmns = {0, 1};
             const TString prefix(100, 'x');
             TVector<TString> first, second;
-            for (int i = 0; i < 8192; ++i) {
-                first.push_back(prefix + ToString(i % 2));
-                second.push_back(prefix + ToString(i % 3));
+            constexpr int keyCount = 32 * 63;
+            for (int i = 0; i < keyCount * 4; ++i) {
+                first.push_back(prefix + ToString(i % 32));
+                second.push_back(prefix + ToString(i % 63));
             }
             td.Left = ConvertVectorsToTuples(setup, first, second);
             td.Right = ConvertVectorsToTuples(setup, first, second);
-            first.resize(6);
-            second.resize(6);
+            first.resize(keyCount);
+            second.resize(keyCount);
             td.Result = ConvertVectorsToTuples(setup, first, second, first, second);
             if (spill) {
                 td.JoinMemoryConstraint = 1_MB;
                 td.ExpectsSpilling = true;
             }
             Test(std::move(td), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(TestAnyJoinSpillsProbeWithTinyBuild, BlockJoin, SlowSpiller) {
+        TJoinTestData td;
+        td.Kind = EJoinKind::LeftOnly;
+        td.JoinSettings.Any = EAnyJoinSettings::Left;
+        td.JoinMemoryConstraint = 1_MB;
+        td.ExpectsSpilling = true;
+        // A single build row cannot trigger regular join spilling. Every other
+        // key is unmatched and appears twice, with a different payload.
+        constexpr ui64 keyCount = 8192;
+        TVector<ui64> keys, values;
+        for (ui64 i = 0; i < 2 * keyCount; ++i) {
+            keys.push_back(i % keyCount);
+            values.push_back(i);
+        }
+        td.Left = ConvertVectorsToTuples(*td.Setup, keys, values);
+        td.Right = ConvertVectorsToTuples(*td.Setup, TVector<ui64>{0}, TVector<ui64>{0});
+        keys.resize(keyCount);
+        keys.erase(keys.begin());
+        td.Result = ConvertVectorsToTuples(*td.Setup, keys, keys);
+        if (SlowSpiller) {
+            TestWithSlowSpiller(std::move(td), BlockJoin);
+        } else {
+            Test(std::move(td), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST(TestAnyJoinSpillsPreviouslyEmittedKeys) {
+        TScopedAlloc alloc(__LOCATION__);
+        const auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
+        struct TSource {
+            TMKQLDeque<TPackResult> Pages;
+            FetchResult<TPackResult> FetchRow() {
+                if (auto page = GetFrontOrNull(Pages)) {
+                    return One<TPackResult>{std::move(*page)};
+                }
+                return Finish{};
+            }
+        } source;
+        for (ui32 count : {32u, 64u}) {
+            TVector<ui64> keys(count);
+            std::iota(keys.begin(), keys.end(), 0);
+            const ui8* columns[] = {reinterpret_cast<const ui8*>(keys.data())};
+            const ui8* valid[] = {nullptr};
+            auto& page = source.Pages.emplace_back();
+            page.NTuples = count;
+            page.PackedTuples.resize(count * layout->TotalRowSize);
+            layout->Pack(columns, valid, page.PackedTuples.data(), page.Overflow, 0, count);
+            // Force repeated splits of the same bucket, including hash collisions.
+            for (ui32 i = 0; i < count; ++i) {
+                WriteUnaligned<ui32>(page.PackedTuples.data() + i * layout->TotalRowSize, 0);
+            }
+        }
+        auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
+        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
+        NJoinPackedTuples::TAnyJoin<settings> distinct(spiller, layout.Get());
+        TVector<ui64> result;
+        alloc.Ref().ForcefullySetMemoryYellowZone(false);
+        for (;;) {
+            auto page = distinct.FetchRow(source);
+            if (std::holds_alternative<Finish>(page)) {
+                break;
+            }
+            if (std::holds_alternative<Yield>(page)) {
+                spiller->CompletePendingPuts();
+                continue;
+            }
+            for (auto row : GetPayload(page)) {
+                result.push_back(ReadUnaligned<ui64>(row.PackedData + layout->KeyColumnsOffset));
+            }
+            alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        }
+        UNIT_ASSERT_GT(spiller->TotalPuts(), 0u);
+        UNIT_ASSERT_LE(spiller->MaxPendingPuts(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), 64u);
+        Sort(result);
+        for (ui64 i = 0; i < result.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result[i], i);
         }
     }
 

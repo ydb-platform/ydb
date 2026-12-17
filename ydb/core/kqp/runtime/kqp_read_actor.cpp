@@ -371,10 +371,11 @@ public:
         std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc,
         const NWilson::TTraceId& traceId,
         TIntrusivePtr<TKqpCounters> counters,
-        TVector<TSerializedCellVec> keyPoints)
+        TVector<TSerializedCellVec> keyPoints, bool expandToFullShards)
         : Settings(settings)
         , Arena(arena)
         , DirectKeyPoints(std::move(keyPoints))
+        , ExpandToFullShards(expandToFullShards)
         , LogPrefix(TStringBuilder() << "TxId: " << txId << ", task: " << taskId << ", CA Id " << computeActorId << ". ")
         , ComputeActorId(computeActorId)
         , InputIndex(inputIndex)
@@ -459,7 +460,19 @@ public:
         PendingShards.PushBack(stateHolder.Get());
         auto& state = *stateHolder.Release();
 
-        if (!DirectKeyPoints.empty()) {
+        if (ExpandToFullShards) {
+            YQL_ENSURE(Settings->HasVectorTopK() && Settings->HasRanges() && !Settings->HasFullRange()
+                && Settings->GetRanges().KeyRangesSize() > 0
+                && Settings->GetRanges().KeyPointsSize() == 0
+                && DirectKeyPoints.empty() && !Settings->HasShardIdHint()
+                && !Settings->HasSampling());
+            // Resolve the complete layout to obtain both borders of every
+            // selected shard. Keep the original cluster ranges for selection;
+            // retries retain the selected shard's complete range and use the
+            // ordinary split/re-resolution path below.
+            const TVector<TCell> from(KeyColumnTypes.size());
+            state.AddRange(TSerializedTableRange(from, true, {}, false));
+        } else if (!DirectKeyPoints.empty()) {
             // Points handed over pre-parsed by an in-process parent actor; consume
             // them as-is instead of copying and re-parsing the settings' KeyPoints.
             YQL_ENSURE(!Settings->HasFullRange() && !Settings->HasRanges());
@@ -689,6 +702,26 @@ public:
             state->FillUnprocessedPoints(points, Settings->GetReverse());
         }
 
+        const bool routeHnswShards = state->IsFake && ExpandToFullShards;
+        TVector<TSerializedTableRange> hnswRoutingRanges;
+        if (routeHnswShards) {
+            for (const auto& range : Settings->GetRanges().GetKeyRanges()) {
+                const TSerializedTableRange clusterRange(range);
+                const auto parent = clusterRange.To.GetCells();
+                YQL_ENSURE(parent.size() == 1 && !parent.front().IsNull()
+                    && clusterRange.ToInclusive && KeyColumnTypes.size() > 1);
+                // The scan's (parent-1, parent] prefix range is correct for
+                // rows, but its empty gap before (parent, NULL, ...) also
+                // intersects the preceding partition's conservative bounds.
+                // Start at the selected parent's actual minimum key when
+                // choosing complete graphs. NULL is the minimum of every
+                // suffix key type, including nullable and composite keys.
+                TVector<TCell> from(KeyColumnTypes.size());
+                from.front() = parent.front();
+                hnswRoutingRanges.emplace_back(from, true, parent, true);
+            }
+        }
+
         for (ui64 idx = 0; idx < keyDesc->GetPartitions().size(); ++idx) {
             const auto& partition = keyDesc->GetPartitions()[idx];
 
@@ -708,6 +741,29 @@ public:
                 {"pointsCount", points.size()});
 
             auto newShard = MakeHolder<TShardState>(partition.ShardId);
+
+            if (routeHnswShards) {
+                // Both partitions and centroid ranges are sorted by key.
+                for (; rangeIndex < hnswRoutingRanges.size(); ++rangeIndex) {
+                    const auto& clusterRange = hnswRoutingRanges[rangeIndex];
+                    if (partitionRange.From.size() == 1
+                            && CompareTypedCells(partitionRange.From.front(), clusterRange.To.GetCells().front(),
+                                KeyColumnTypes.front()) == 0) {
+                        // This short lower bound is after the entire parent subtree.
+                        continue;
+                    }
+                    const int comparison = CompareRanges(partitionRange, clusterRange.ToTableRange(), KeyColumnTypes);
+                    if (comparison > 0) {
+                        continue;
+                    }
+                    if (comparison == 0) {
+                        newShard->AddRange(TSerializedTableRange(partitionRange));
+                        newShards.push_back(std::move(newShard));
+                    }
+                    break;
+                }
+                continue;
+            }
 
             if (state->HasRanges()) {
                 for (ui64 j = rangeIndex; j < ranges.size(); ++j) {
@@ -1756,6 +1812,7 @@ private:
     // Pre-parsed point lookups passed in-process (see CreateKqpReadActor); moved
     // into the initial shard state by StartTableScan, empty afterwards.
     TVector<TSerializedCellVec> DirectKeyPoints;
+    const bool ExpandToFullShards;
 
     TVector<TResultColumn> ResultColumns;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
@@ -1832,8 +1889,8 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateKqpReadActor(con
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc,
     const NWilson::TTraceId& traceId,
     TIntrusivePtr<TKqpCounters> counters,
-    TVector<TSerializedCellVec> keyPoints) {
-    auto* actor = new TKqpReadActor(settings, arena, computeActorId, inputIndex, statsLevel, txId, taskId, typeEnv, holderFactory, alloc, traceId, counters, std::move(keyPoints));
+    TVector<TSerializedCellVec> keyPoints, bool expandToFullShards) {
+    auto* actor = new TKqpReadActor(settings, arena, computeActorId, inputIndex, statsLevel, txId, taskId, typeEnv, holderFactory, alloc, traceId, counters, std::move(keyPoints), expandToFullShards);
     return std::make_pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*>(actor, actor);
 }
 

@@ -1195,6 +1195,9 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     viewIndexRules.emplace_back(std::make_unique<TExpandViewIndexReadRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Expand view index reads", std::move(viewIndexRules)));
 
+    // Cast the final join keys on their producers before deriving input distributions.
+    RBO.AddStage(std::make_unique<TMaterializeJoinKeyCastsStage>());
+
     // Assign physical stages.
     RBO.AddStage(std::make_unique<TAssignStagesStage>());
 

@@ -455,7 +455,7 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::YieldToQueuedFailover() const {
-        if (Self->ShouldYieldToFailover(SelfId())) {
+        if (Self->ShouldYieldToBridgeFailover(SelfId())) {
             throw TExRace() << "Interrupted by bridge failover (outcome unknown)";
         }
     }
@@ -887,11 +887,11 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::WaitOutPileLeases(TMonotonic until, std::function<void()> callback) {
         // nothing has been proposed yet, so the failover queued meanwhile interrupts the wait (see HandleFailoverQueued)
-        if (Self->IsFailoverQueuedBehind(SelfId())) {
+        if (Self->QueuedFailover(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
             throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
         }
         OnLeasesRetired = [this, callback = std::move(callback)] {
-            if (Self->IsFailoverQueuedBehind(SelfId())) {
+            if (Self->QueuedFailover(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
                 // the end of the wait may come before the notification of the failover queued meanwhile
                 throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
             }
@@ -1033,7 +1033,7 @@ namespace NKikimr::NStorage {
             },
             [&](TProposeConfig&) {
                 if (status != TResult::OK && InvokePipelineGeneration == Self->InvokePipelineGeneration &&
-                        !Self->ShouldYieldToFailover(SelfId())) {
+                        !Self->ShouldYieldToBridgeFailover(SelfId())) {
                     // we were asked to commit config, but error has occured
                     Y_ABORT_UNLESS(errorReason);
                     switchToError.emplace(*errorReason);
@@ -1392,10 +1392,13 @@ namespace NKikimr::NStorage {
             if (op->Command.HasReplaceStorageConfig()) {
                 return EKind::ConfigUpdate;
             }
+            if (op->Command.HasChangeDataCenterState() && CanPrioritizeDataCenterChange(op->Command.GetChangeDataCenterState())) {
+                return EKind::DataCenterFailover;
+            }
             if (op->Command.HasSwitchBridgeClusterState() && Self->IsBridged() && Self->StorageConfig->GetGeneration()) {
                 try {
                     BridgeFailover = ValidateBridgeSwitch(op->Command.GetSwitchBridgeClusterState());
-                    return BridgeFailover ? EKind::Failover : EKind::Regular;
+                    return BridgeFailover ? EKind::BridgeFailover : EKind::Regular;
                 } catch (const TExError&) {
                     return EKind::Regular;
                 }
@@ -1449,20 +1452,18 @@ namespace NKikimr::NStorage {
         if (group) {
             group->ActorId = actorId;
         }
-        using EKind = TInvokeOperation::EKind;
-        const EKind kind = handler->ClassifyForQueue();
+        const TInvokeOperation operation{actorId, handler->ClassifyForQueue()};
         const bool start = !deferExecution && queue.empty();
         auto pos = queue.end();
-        if (kind == EKind::Failover && !queue.empty()) {
+        if (operation.IsFailover() && !queue.empty()) {
             pos = std::find_if(deferExecution ? queue.begin() : std::next(queue.begin()), queue.end(),
-                [](const auto& item) { return item.Kind != EKind::Failover; });
+                [](const auto& item) { return !item.IsFailover(); });
         }
-        queue.insert(pos, TInvokeOperation{actorId, kind});
+        queue.insert(pos, operation);
         if (start) {
             TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
-        } else if (!deferExecution && kind == EKind::Failover && IsFailoverQueuedBehind(queue.front().ActorId) &&
-                queue[1].ActorId == actorId) {
-            if (CurrentProposition && ShouldYieldToFailover(queue.front().ActorId)) {
+        } else if (!deferExecution && operation.IsFailover() && !queue.front().IsFailover() && queue[1].ActorId == actorId) {
+            if (CurrentProposition && ShouldYieldToBridgeFailover(queue.front().ActorId)) {
                 const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
                 ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());
             } else {

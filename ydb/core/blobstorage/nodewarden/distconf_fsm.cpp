@@ -1031,7 +1031,7 @@ namespace NKikimr::NStorage {
         CurrentProposition.reset();
         Y_ABORT_UNLESS(proposition.ActorId);
         auto finishWithError = [&](TString error, bool noQuorum = false) {
-            if (ShouldYieldToFailover(proposition.ActorId)) {
+            if (ShouldYieldToBridgeFailover(proposition.ActorId)) {
                 MaxObservedConfigGeneration = Max(MaxObservedConfigGeneration, proposition.StorageConfig.GetGeneration());
             }
             if (proposition.Ballot) {
@@ -1059,7 +1059,7 @@ namespace NKikimr::NStorage {
                 || TStorageConfigMeta(*StorageConfig) != TStorageConfigMeta(*proposition.RootConfigAtStart)))) {
             finishWithError("Configuration changed while proposing; configuration recovery is required");
             ScheduleConfigRecovery();
-        } else if (startCommit && ShouldYieldToFailover(proposition.ActorId)) {
+        } else if (startCommit && ShouldYieldToBridgeFailover(proposition.ActorId)) {
             finishWithError("Configuration change interrupted by queued failover");
         } else if (TStringStream err; hasQuorum(err)
                 && (proposition.Committing || HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err))) {

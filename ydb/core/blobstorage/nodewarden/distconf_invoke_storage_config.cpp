@@ -679,11 +679,11 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfigExecute() {
         Y_ABORT_UNLESS(!LifetimeToken.expired());
-        WaitingForConfigValidation = false;
-
         if (IsDryRun) {
             return Finish(TResult::OK, std::nullopt);
         }
+        HandleFailoverQueued();
+        WaitingForConfigValidation = false;
 
         if (!Self->StorageConfig->GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
             for (const auto& actorId : Self->DetachedQueries) {
@@ -874,12 +874,21 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
-        if (OnLeasesRetired && Self->IsFailoverQueuedBehind(SelfId())) {
+        using EKind = TInvokeOperation::EKind;
+        const auto failover = Self->QueuedFailover(SelfId());
+        if (!failover) {
+            return;
+        }
+        if (OnLeasesRetired && failover == EKind::BridgeFailover) {
             // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
             throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
-        } else if (Self->ShouldYieldToFailover(SelfId()) && WaitingForConfigValidation &&
-                ControllerOp == EControllerOp::OTHER) {
-            throw TExRace() << "Config validation interrupted by bridge failover";
+        }
+        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER) {
+            const char *kind = failover == EKind::BridgeFailover ? "bridge" : "data center";
+            throw TExRace() << "Config validation interrupted by " << kind << " failover";
+        }
+        if (WaitingForReassignInputs && failover == EKind::DataCenterFailover) {
+            throw TExRace() << "Disk reassignment interrupted by data center failover";
         }
     }
 

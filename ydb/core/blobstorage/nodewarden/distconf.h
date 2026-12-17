@@ -962,23 +962,29 @@ namespace NKikimr::NStorage {
         >;
 
         struct TInvokeOperation {
-            enum class EKind { Regular, ConfigUpdate, Failover };
+            enum class EKind { Regular, ConfigUpdate, BridgeFailover, DataCenterFailover };
             TActorId ActorId; // originating actor id or empty if this was triggered by system
             EKind Kind = EKind::Regular;
+
+            bool IsFailover() const {
+                return Kind == EKind::BridgeFailover || Kind == EKind::DataCenterFailover;
+            }
         };
         std::deque<TInvokeOperation> InvokeQ; // operations queue; first is always the being executed one
         std::deque<TInvokeOperation> InvokePending; // collected while in ERROR_TIMEOUT state
         std::deque<TEvNodeConfigInvokeOnRoot::TPtr> InvokeOnRootPending;
         bool DeadActorWaitingForProposition = false;
 
-        bool IsFailoverQueuedBehind(TActorId actor) const {
-            return InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor &&
-                InvokeQ.front().Kind != TInvokeOperation::EKind::Failover &&
-                InvokeQ[1].Kind == TInvokeOperation::EKind::Failover;
+        std::optional<TInvokeOperation::EKind> QueuedFailover(TActorId actor) const {
+            if (InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor && !InvokeQ.front().IsFailover() && InvokeQ[1].IsFailover()) {
+                return InvokeQ[1].Kind;
+            }
+            return std::nullopt;
         }
 
-        bool ShouldYieldToFailover(TActorId actor) const {
-            return IsFailoverQueuedBehind(actor) && InvokeQ.front().Kind == TInvokeOperation::EKind::ConfigUpdate;
+        bool ShouldYieldToBridgeFailover(TActorId actor) const {
+            using EKind = TInvokeOperation::EKind;
+            return QueuedFailover(actor) == EKind::BridgeFailover && InvokeQ.front().Kind == EKind::ConfigUpdate;
         }
 
         class TInvokeRequestHandlerActor;

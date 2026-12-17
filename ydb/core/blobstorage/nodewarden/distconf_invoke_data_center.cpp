@@ -56,6 +56,18 @@ namespace NKikimr::NStorage {
         }
     }
 
+    bool TInvokeRequestHandlerActor::CanPrioritizeDataCenterChange(const TChange& command) const {
+        if (!command.HasFailed() || !Self->SelfManagementEnabled || Self->IsBridged() || !Self->StorageConfig) {
+            return false;
+        }
+        try {
+            MakeDataCenterChange(*Self->StorageConfig, command);
+            return true;
+        } catch (const yexception&) {
+            return false;
+        }
+    }
+
     void TInvokeRequestHandlerActor::CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected,
             const TChange& command, const TStorageConfig& next, const THashSet<TString>& activeDataCenters) const {
         THashSet<TNodeIdentifier> capable;

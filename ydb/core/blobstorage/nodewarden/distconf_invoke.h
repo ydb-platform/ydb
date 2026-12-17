@@ -120,6 +120,7 @@ namespace NKikimr::NStorage {
         THashMap<TActorId, TVDiskID> ActorToVDisk;
         THashMap<ui32, TVector<std::pair<TActorId, TVDiskID>>> VStatusQueriesAwaitingConnection;
         std::optional<NKikimrBlobStorage::TBaseConfig> BaseConfig;
+        bool WaitingForReassignInputs = false;
         THashSet<TVDiskID> PendingVDiskIds;
         TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         std::optional<TBlobStorageGroupInfo::TGroupVDisks> SuccessfulVDisks;
@@ -275,6 +276,7 @@ namespace NKikimr::NStorage {
         // Configuration proposition
 
         void AdvanceGeneration();
+        bool CanPrioritizeDataCenterChange(const TQuery::TChangeDataCenterState& command) const;
         void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
         void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,
             const NKikimrBlobStorage::TStorageConfig& next, const THashSet<TString>& activeDataCenters) const;

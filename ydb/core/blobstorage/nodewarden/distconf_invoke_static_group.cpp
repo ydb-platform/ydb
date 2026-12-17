@@ -369,6 +369,8 @@ namespace NKikimr::NStorage {
             throw TExError() << "GroupId# " << vdiskId.GroupID << " not found";
         }
 
+        WaitingForReassignInputs = true;
+        HandleFailoverQueued();
         Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryBaseConfig);
     }
 
@@ -497,6 +499,8 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::CheckReassignGroupDisk() {
         if (BaseConfig && PendingVDiskIds.empty()) {
+            HandleFailoverQueued();
+            WaitingForReassignInputs = false;
             ReassignGroupDiskExecute();
         }
     }

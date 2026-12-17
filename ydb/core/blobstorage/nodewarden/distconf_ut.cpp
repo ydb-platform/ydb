@@ -6164,6 +6164,14 @@ selector_config: []
         fixture.Start();
     }
 
+    auto MakeDataCenterRequest(const char *name, bool failed) {
+        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        auto *change = request->Record.MutableChangeDataCenterState();
+        change->SetName(name);
+        change->SetFailed(failed);
+        return request;
+    }
+
     NKikimrBlobStorage::TStorageConfig MakeTwoDataCenterConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         auto prepared = MakeNextConfig(config);
         NKikimrBlobStorage::TDataCenterStates states;
@@ -6251,11 +6259,7 @@ selector_config: []
         Y_DEFER { runtime.FilterFunction = nullptr; };
 
         auto change = [&](const char *name, bool failed) {
-            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-            auto *cmd = request->Record.MutableChangeDataCenterState();
-            cmd->SetName(name);
-            cmd->SetFailed(failed);
-            const auto response = InvokeKeeper(runtime, root, std::move(request));
+            const auto response = InvokeKeeper(runtime, root, MakeDataCenterRequest(name, failed));
             const auto config = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
             UNIT_ASSERT(response->Get()->Record.HasCommittedDataCenterStates());
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetCommittedDataCenterStates().SerializeAsString(),
@@ -6432,11 +6436,7 @@ selector_config: []
         Y_DEFER { runtime.FilterFunction = nullptr; };
         const auto failSecondDc = [&] {
             result.reset();
-            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-            auto *change = request->Record.MutableChangeDataCenterState();
-            change->SetName("dc-2");
-            change->SetFailed(true);
-            runtime.Send(new IEventHandle(keeper, edge, request.release()), 1);
+            runtime.Send(new IEventHandle(keeper, edge, MakeDataCenterRequest("dc-2", true).release()), 1);
         };
         if (interruptWriteAck || afterPublication) {
             failSecondDc();
@@ -6663,11 +6663,7 @@ selector_config: []
         };
         Y_DEFER { runtime.FilterFunction = nullptr; };
         auto change = [&](TActorId sender, bool failed) {
-            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-            auto *dc = request->Record.MutableChangeDataCenterState();
-            dc->SetName("dc-3");
-            dc->SetFailed(failed);
-            runtime.Send(new IEventHandle(root, sender, request.release()), root.NodeId());
+            runtime.Send(new IEventHandle(root, sender, MakeDataCenterRequest("dc-3", failed).release()), root.NodeId());
         };
         change(client, true);
         UNIT_ASSERT(SimUntil(runtime, [&] { return !heldWrites.empty(); }));
@@ -6709,6 +6705,120 @@ selector_config: []
         UNIT_ASSERT(!response->HasCommittedDataCenterStates());
         CheckDurableConfigConverges(fixture, newer);
         UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(runtime, root).GetQueryConfig().GetConfig().GetFingerprint(), newer.GetFingerprint());
+    }
+
+    Y_UNIT_TEST_TWIN(DataCenterChangesPreemptWaitingReassignInOrder, waitForVStatus) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        enum ERequest : ui64 { Reassign, Query, UnknownDc, Exclude, Rejoin, Count };
+        TCommitConfirmationFixture fixture;
+        StartDataCenterFixture(fixture);
+        auto& runtime = fixture.Runtime;
+        RegisterStaticTestVDisks(runtime, fixture.Config);
+        const auto root = fixture.Root();
+        const auto client = runtime.AllocateEdgeActor(root.NodeId());
+        std::array<std::optional<TResult>, Count> replies;
+        bool requestedBase = false;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(node, *ev);
+            if (ev->GetTypeRewrite() == NStorage::TEvNodeWardenQueryBaseConfig::EventType) {
+                requestedBase = true;
+                if constexpr (waitForVStatus) {
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new NStorage::TEvNodeWardenBaseConfig), node);
+                }
+                return false;
+            }
+            if (ev->GetRecipientRewrite() == client && ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType) {
+                UNIT_ASSERT(ev->Cookie < Count && !replies[ev->Cookie]);
+                replies[ev->Cookie].emplace(ev->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record);
+                return false;
+            }
+            return true;
+        };
+        Y_DEFER { runtime.FilterFunction = nullptr; };
+
+        auto change = [&](ERequest id, const char *name, bool failed) {
+            runtime.Send(new IEventHandle(root, client, MakeDataCenterRequest(name, failed).release(), 0, id), root.NodeId());
+        };
+        auto reassign = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        auto *cmd = reassign->Record.MutableReassignGroupDisk();
+        VDiskIDFromVDiskID(TVDiskID(TGroupId::Zero(), 1, 0, 0, 0), cmd->MutableVDiskId());
+        cmd->SetIgnoreGroupFailModelChecks(!waitForVStatus);
+        runtime.Send(new IEventHandle(root, client, reassign.release(), 0, Reassign), root.NodeId());
+        UNIT_ASSERT(SimUntil(runtime, [&] { return requestedBase; }));
+
+        auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        query->Record.MutableQueryConfig();
+        runtime.Send(new IEventHandle(root, client, query.release(), 0, Query), root.NodeId());
+        change(UnknownDc, "dc-4", true);
+        UNIT_ASSERT(!SimUntil(runtime, [&] { return replies[Reassign] || replies[Query]; }, TDuration::Seconds(1)));
+        change(Exclude, "dc-3", true);
+        change(Rejoin, "dc-3", false);
+        UNIT_ASSERT(SimUntil(runtime, [&] {
+            return std::ranges::all_of(replies, [](const auto& reply) { return reply.has_value(); });
+        }, TDuration::Seconds(10)));
+
+        UNIT_ASSERT_C(replies[Reassign]->GetStatus() == TResult::RACE, replies[Reassign]->DebugString());
+        UNIT_ASSERT_C(replies[UnknownDc]->GetStatus() == TResult::ERROR, replies[UnknownDc]->DebugString());
+        UNIT_ASSERT_C(replies[Exclude]->GetStatus() == TResult::OK, replies[Exclude]->DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(replies[Exclude]->GetCommittedDataCenterStates().DataCenterSize(), 1);
+        UNIT_ASSERT_C(replies[Rejoin]->GetStatus() == TResult::OK, replies[Rejoin]->DebugString());
+        UNIT_ASSERT(replies[Rejoin]->HasCommittedDataCenterStates());
+        UNIT_ASSERT_VALUES_EQUAL(replies[Rejoin]->GetCommittedDataCenterStates().DataCenterSize(), 0);
+        UNIT_ASSERT_C(replies[Query]->GetStatus() == TResult::OK, replies[Query]->DebugString());
+        const auto& config = replies[Query]->GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetGeneration(), fixture.Config.GetGeneration() + 2);
+        UNIT_ASSERT(!NStorage::HasExcludedDataCenters(config));
+    }
+
+    Y_UNIT_TEST_TWIN(DataCenterFailoverDuringReplace, proposalStarted) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        using TWrite = NStorage::TEvNodeWardenWriteMetadata;
+        TCommitConfirmationFixture fixture;
+        StartDataCenterFixture(fixture);
+        auto& runtime = fixture.Runtime;
+        RegisterStaticTestVDisks(runtime, fixture.Config);
+        const auto root = fixture.Root();
+        const auto replace = runtime.AllocateEdgeActor(root.NodeId());
+        const auto failover = runtime.AllocateEdgeActor(root.NodeId());
+        std::optional<TResult> replaceResult, failoverResult;
+        std::vector<std::unique_ptr<IEventHandle>> delayed;
+        bool hold = true;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(node, *ev);
+            const auto type = ev->GetTypeRewrite();
+            if (hold && (proposalStarted
+                    ? type == TWrite::EventType && ev->Get<TWrite>()->Record.HasProposedStorageConfig()
+                    : type == TEvBlobStorage::TEvControllerDistconfResponse::EventType && ev->Sender == replace)) {
+                delayed.push_back(std::move(ev));
+                return false;
+            }
+            return !ReplyToReplaceController(runtime, node, *ev, replace) && !CaptureInvokeResult(*ev, replace, replaceResult)
+                && !CaptureInvokeResult(*ev, failover, failoverResult);
+        };
+        Y_DEFER { runtime.FilterFunction = nullptr; };
+
+        auto request = fixture.MakeReplaceRequest(0, "mirror-3-dc");
+        runtime.Send(new IEventHandle(root, replace, request.release()), root.NodeId());
+        UNIT_ASSERT(SimUntil(runtime, [&] { return !delayed.empty() || replaceResult; }));
+        UNIT_ASSERT_C(!replaceResult, replaceResult->DebugString());
+
+        runtime.Send(new IEventHandle(root, failover, MakeDataCenterRequest("dc-3", true).release()), root.NodeId());
+        if (proposalStarted) {
+            UNIT_ASSERT(!SimUntil(runtime, [&] { return replaceResult || failoverResult; }, TDuration::Seconds(1)));
+            hold = false;
+            ReplayDelayedEvents(runtime, delayed);
+        }
+        UNIT_ASSERT(SimUntil(runtime, [&] { return replaceResult && failoverResult; }, TDuration::Seconds(5)));
+        UNIT_ASSERT_C(replaceResult->GetStatus() == (proposalStarted ? TResult::OK : TResult::RACE), replaceResult->DebugString());
+        UNIT_ASSERT_C(failoverResult->GetStatus() == TResult::OK, failoverResult->DebugString());
+        const auto committed = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig();
+        UNIT_ASSERT_VALUES_EQUAL(committed.GetGeneration(), fixture.Config.GetGeneration() + (proposalStarted ? 2 : 1));
+        UNIT_ASSERT(NStorage::HasExcludedDataCenters(committed));
+        if (!proposalStarted) {
+            hold = false;
+            ReplayDelayedEvents(runtime, delayed);
+        }
+        CheckDurableConfigConverges(fixture, committed);
     }
 
     Y_UNIT_TEST_TWIN(UpdateConfigCannotPromoteStaticMirror3dcGroup, voting) {

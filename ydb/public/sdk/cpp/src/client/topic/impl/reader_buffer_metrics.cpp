@@ -4,6 +4,7 @@
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <algorithm>
+#include <map>
 #include <string>
 #include <utility>
 
@@ -11,9 +12,81 @@ namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
 
+// Shared by every reader state that writes through one registry, whichever driver exports it, so generations order the
+// writers of a series across drivers. It holds generations only; the values and instruments stay with each state.
+struct TReaderBufferMetrics::TSeriesOwners {
+    // Any thread. The record of `registry` while a state that writes through it lives.
+    static std::shared_ptr<TSeriesOwners> Of(const NMetrics::IMetricRegistry* registry);
+
+    // Under WriteLock, before a write of `generation` to a series. False when a newer generation has written the series
+    // and has not released it; otherwise the series is the writer's from now on.
+    bool Claim(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation);
+    // Forgets the series unless a newer generation has written it.
+    void Release(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) noexcept;
+
+    std::atomic<std::uint64_t> LastGeneration = 0;
+    // Held across a claim and its Set: drivers export on threads of their own, and a newer write must not come between
+    // the two. Taken on export threads only, never under Lock.
+    std::mutex WriteLock;
+    std::mutex Lock; // leaf
+    // Under Lock: the newest generation that wrote each series and has not released it, by name and labels.
+    std::map<std::string, std::map<NMetrics::TLabels, std::uint64_t>, std::less<>> Writers;
+};
+
+std::shared_ptr<TReaderBufferMetrics::TSeriesOwners> TReaderBufferMetrics::TSeriesOwners::Of(
+    const NMetrics::IMetricRegistry* registry)
+{
+    struct TByRegistry {
+        std::mutex Lock;
+        std::map<const NMetrics::IMetricRegistry*, std::weak_ptr<TSeriesOwners>> Owners;
+    };
+    // Reader states owned by static objects can be destroyed during process shutdown.
+    static auto* const byRegistry = new TByRegistry;
+    // Made before the lock is taken, so that it is dropped after the lock is released when the registry has a record.
+    std::shared_ptr<TSeriesOwners> owners(new TSeriesOwners, [registry](TSeriesOwners* self) {
+        delete self;
+        std::lock_guard guard(byRegistry->Lock);
+        // A record made since for a registry at the same address stays.
+        if (const auto it = byRegistry->Owners.find(registry); it != byRegistry->Owners.end() && it->second.expired()) {
+            byRegistry->Owners.erase(it);
+        }
+    });
+    std::lock_guard guard(byRegistry->Lock);
+    auto& entry = byRegistry->Owners[registry];
+    if (auto existing = entry.lock()) {
+        return existing;
+    }
+    entry = owners;
+    return owners;
+}
+
+bool TReaderBufferMetrics::TSeriesOwners::Claim(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) {
+    std::lock_guard guard(Lock);
+    auto series = Writers.find(name);
+    if (series == Writers.end()) {
+        series = Writers.try_emplace(std::string(name)).first;
+    }
+    auto& writer = series->second.try_emplace(labels, generation).first->second;
+    if (writer > generation) {
+        return false;
+    }
+    writer = generation;
+    return true;
+}
+
+void TReaderBufferMetrics::TSeriesOwners::Release(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) noexcept {
+    std::lock_guard guard(Lock);
+    if (const auto series = Writers.find(name); series != Writers.end()) {
+        if (const auto writer = series->second.find(labels); writer != series->second.end() && writer->second == generation) {
+            series->second.erase(writer);
+        }
+    }
+}
+
 TReaderBufferMetrics::TReaderBufferMetrics(TReaderMetrics& owner)
     : TNode(owner)
-    , SeriesGeneration(owner.GetExporter().NewGeneration())
+    , SeriesOwners(TSeriesOwners::Of(owner.Registry.get()))
+    , SeriesGeneration(++SeriesOwners->LastGeneration)
 {
     Enlist();
 }
@@ -21,10 +94,10 @@ TReaderBufferMetrics::TReaderBufferMetrics(TReaderMetrics& owner)
 TReaderBufferMetrics::~TReaderBufferMetrics() {
     // A series this reader never sent was never claimed by it.
     if (CountGauge_.Sent) {
-        Owner.GetExporter().ReleaseSeries(NObs::MetricName::kTopicReaderLocalBufferMessages, Owner.Labels, SeriesGeneration);
+        SeriesOwners->Release(NObs::MetricName::kTopicReaderLocalBufferMessages, Owner.Labels, SeriesGeneration);
     }
     if (CreditGauge_.Sent) {
-        Owner.GetExporter().ReleaseSeries(NObs::MetricName::kTopicReaderCreditBalanceBytes, Owner.Labels, SeriesGeneration);
+        SeriesOwners->Release(NObs::MetricName::kTopicReaderCreditBalanceBytes, Owner.Labels, SeriesGeneration);
     }
 }
 
@@ -234,11 +307,12 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
     if (!budget) {
         return false;
     }
-    // While a reader created later with the same labels lives and has written this series, what is left here would only
-    // write over its values. Claimed by a write, not before: a successor that never writes it leaves it to this zero.
-    // Once that successor is destroyed this reader may write again; its session was closed, which cleared its buffer
-    // and credit, so it writes a zero.
-    if (!Owner.GetExporter().ClaimSeries(name, Owner.Labels, SeriesGeneration)) {
+    // While a reader created later with the same labels lives and has written this series, on any driver of this registry,
+    // what is left here would only write over its values. Claimed by a write, not before: a successor that never writes
+    // it leaves it to this zero. Once that successor is destroyed this reader may write again; its session was closed,
+    // which cleared its buffer and credit, so it writes a zero.
+    std::lock_guard writing(SeriesOwners->WriteLock);
+    if (!SeriesOwners->Claim(name, Owner.Labels, SeriesGeneration)) {
         return true;
     }
     --budget;

@@ -355,7 +355,7 @@ public:
     void RecordSessionError(ESessionErrorRetryDecision decision, EStatus status) noexcept;
 
 private:
-    friend class TReaderBufferMetrics; // Registry, Labels, GaugeRegistry, GaugesRefused, GetExporter()
+    friend class TReaderBufferMetrics; // Registry, Labels, GaugeRegistry, GaugesRefused
 
     class TReceivedBytes final : public TNode {
     public:

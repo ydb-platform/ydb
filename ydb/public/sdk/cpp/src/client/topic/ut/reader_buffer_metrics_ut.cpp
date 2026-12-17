@@ -607,6 +607,44 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         state.Exporter->Stop();
     }
 
+    Y_UNIT_TEST(OldReaderOnAnotherDriverDoesNotOverwriteItsSuccessor) {
+        const auto registry = std::make_shared<TSetLogRegistry>();
+        auto entered = NThreading::NewPromise();
+        auto release = NThreading::NewPromise();
+        // The old reader's export thread waits in the registration of its credit, after its count is published.
+        registry->OnGaugeRequest = [entered, resume = release.GetFuture()](const std::string& name) mutable {
+            if (name == CreditName && !entered.HasValue()) {
+                entered.SetValue();
+                resume.Wait(Wait);
+            }
+        };
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderState state(registry, labels);
+        const int first = 0;
+        const int second = 0;
+        state.Metrics->GetBufferMetrics().Receive(&first, 3, TClock::now());
+        state.Exporter->Start();
+        UNIT_ASSERT(entered.GetFuture().Wait(Wait));
+        UNIT_ASSERT(Published(*registry, CountName, labels) == 3);
+        // The old session closes: its final zero is left to its driver's next passes, and the first attempt fails.
+        registry->FailNextSets(CountName, 0, 1);
+        state.Metrics->GetBufferMetrics().Clear();
+        state.Metrics.reset();
+        // A reader with the same name starts on another driver with the same registry.
+        const auto otherDriver = std::make_shared<NObservability::TMetricExporter>(
+            NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
+        const auto successor = TReaderMetrics::Create(otherDriver, registry, labels);
+        successor->GetBufferMetrics().Receive(&second, 5, TClock::now());
+        otherDriver->Start();
+        UNIT_ASSERT(registry->WaitUntil([&] { return Published(*registry, CountName, labels) == 5; }));
+        release.SetValue();
+        // The old state lets go of the registry once it has nothing left to publish.
+        state.WaitRegistryReleased();
+
+        UNIT_ASSERT(Published(*registry, CountName, labels) == 5);
+        otherDriver->Stop();
+    }
+
     Y_UNIT_TEST(GaugeRegistrationAndItsSetAreChargedSeparately) {
         const auto registry = std::make_shared<TSetLogRegistry>();
         const NMetrics::TLabels first{{"reader.name", "first"}};

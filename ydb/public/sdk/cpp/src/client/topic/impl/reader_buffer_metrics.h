@@ -68,6 +68,7 @@ private:
         bool Sent = false; // a Set was called after the series was claimed, so the series may have a point
         bool Refused = false; // Gauge() returned null, so it is never asked again
     };
+    struct TSeriesOwners; // who may write each up-down series of one registry
 
     bool TakeLocked(TReceipt& receipt, std::uint64_t records) noexcept;
     void EraseLocked(TReceipts::iterator receipt) noexcept; // a receipt that is not in Ages_
@@ -92,6 +93,7 @@ private:
     const std::shared_ptr<TOldest> Oldest_ = std::make_shared<TOldest>(TClock::time_point::max());
 
     // Export thread only.
+    const std::shared_ptr<TSeriesOwners> SeriesOwners; // of Owner's registry, whichever driver exports this state
     const std::uint64_t SeriesGeneration; // taken at creation: readers that write the same series are ordered by it
     TGauge CountGauge_;
     TGauge CreditGauge_;

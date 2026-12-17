@@ -24,6 +24,111 @@
 
 namespace NKikimr::NReplication::NController {
 
+<<<<<<< HEAD
+=======
+TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
+    const TString& dstPath, const NYdb::NTable::TTableDescription& desc)
+{
+    TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> result;
+
+    const auto& target = result.emplace_back(TReplication::ETargetKind::Table,
+        std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath));
+    YDB_LOG_INFO("Add target",
+        {"srcPath", target.Config->GetSrcPath()},
+        {"dstPath", target.Config->GetDstPath()},
+        {"kind", target.Kind});
+
+    for (const auto& index : desc.GetIndexDescriptions()) {
+        const auto indexSrcPath = CanonizePath(ChildPath(SplitPath(srcPath),
+            TString{index.GetIndexName()}));
+        const auto indexDstPath = CanonizePath(ChildPath(SplitPath(dstPath),
+            TString{index.GetIndexName()}));
+
+        if (index.GetIndexType() != NYdb::NTable::EIndexType::GlobalAsync) {
+            // Async indexes are maintained by the destination's own change exchange.
+            // Other index types (fulltext, vector, json) are replicated as their impl
+            // tables: their names are defined by the index type and its keys.
+            const auto indexType = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+                AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+            if (!indexType || !NTableIndex::HasReplicatedImplTables(*indexType)) {
+                YDB_LOG_DEBUG("Skip target for local index",
+                    {"path", indexSrcPath},
+                    {"type", index.GetIndexType()});
+                continue;
+            }
+
+            TVector<TString> indexColumns;
+            for (const auto& column : index.GetIndexColumns()) {
+                indexColumns.emplace_back(column.data(), column.size());
+            }
+
+            if (*indexType == NKikimrSchemeOp::EIndexTypeGlobal
+                || *indexType == NKikimrSchemeOp::EIndexTypeGlobalUnique)
+            {
+                // Secondary indexes use the legacy scheme: src is the index, dst is its impl table.
+                const auto& target = result.emplace_back(
+                    TReplication::ETargetKind::IndexTable,
+                    std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+                        indexSrcPath,
+                        CanonizePath(TStringBuilder() << indexDstPath << '/' << NTableIndex::ImplTable),
+                        false));
+                YDB_LOG_INFO("Add target",
+                    {"srcPath", target.Config->GetSrcPath()},
+                    {"dstPath", target.Config->GetDstPath()},
+                    {"kind", target.Kind});
+                continue;
+            }
+
+            for (const auto implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
+                const auto& target = result.emplace_back(
+                    TReplication::ETargetKind::IndexTable,
+                    std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+                        CanonizePath(TStringBuilder() << indexSrcPath << '/' << implTable),
+                        CanonizePath(TStringBuilder() << indexDstPath << '/' << implTable),
+                        true));
+                YDB_LOG_INFO("Add target",
+                    {"srcPath", target.Config->GetSrcPath()},
+                    {"dstPath", target.Config->GetDstPath()},
+                    {"kind", target.Kind});
+            }
+        }
+    }
+
+    return result;
+}
+
+TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc) {
+    THashSet<TString> building;
+    for (const auto& index : NYdb::TProtoAccessor::GetProto(desc).indexes()) {
+        if (index.status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING) {
+            building.insert(TString{index.name()});
+        }
+    }
+    for (const auto& index : desc.GetIndexDescriptions()) {
+        const TString name{index.GetIndexName()};
+        if (!building.contains(name) || index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+            continue;
+        }
+        const auto indexType = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+            AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+        if (indexType && NTableIndex::HasReplicatedImplTables(*indexType)) {
+            return name;
+        }
+    }
+    return {};
+}
+
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description) {
+    if (!rowConsistency) {
+        return "Topic replication supports row consistency only";
+    }
+    if (description.GetPartitions().empty()) {
+        return "Source topic has no partitions";
+    }
+    return {};
+}
+
+>>>>>>> ce59b8f6af3 (remove check for already splitted topics)
 class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     void DescribePath(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
@@ -252,8 +357,14 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"path", path.first});
 
             if (IsReplication()) {
+<<<<<<< HEAD
                 TString error;
                 if (!CheckTopic(result.GetTopicDescription(), error)) {
+=======
+                const bool row = Config.GetConsistencySettings().GetLevelCase()
+                    == NKikimrReplication::TConsistencySettings::kRow;
+                if (auto error = CheckTopic(row, result.GetTopicDescription())) {
+>>>>>>> ce59b8f6af3 (remove check for already splitted topics)
                     return RejectTarget(ev->Cookie, error);
                 }
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,

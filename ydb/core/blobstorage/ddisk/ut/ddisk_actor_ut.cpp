@@ -11978,13 +11978,17 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto readRaw = ctx.WaitPDiskRequest<NPDisk::TEvChunkReadRaw>(disk);
             ctx.SendPDiskResponse(disk, *readRaw, new NPDisk::TEvChunkReadRawResult(TRope(payload)));
 
+            std::set<ui64> remainingCookies{0, 1, 2};
             for (auto _ : xrange(3)) {
                 auto readResult = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
                 AssertStatus(readResult, TReplyStatus::OK);
+                const ui64 cookie = readResult->Cookie;
+                UNIT_ASSERT_C(remainingCookies.erase(cookie) == 1, "Unexpected or repeated read cookie: " << cookie);
                 auto actual = readResult->Get()->GetPayload(0).ConvertToString();
-                auto expected = payload.substr(BlockSize * (readResult->Cookie + 1), BlockSize * (readResult->Cookie + 10));
+                auto expected = payload.substr(BlockSize * (cookie + 1), BlockSize * (cookie + 10));
                 UNIT_ASSERT_VALUES_EQUAL(actual, expected);
             }
+            UNIT_ASSERT(remainingCookies.empty());
         }
     }
 

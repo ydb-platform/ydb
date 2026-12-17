@@ -1833,6 +1833,57 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    Y_UNIT_TEST_FLAG(ShouldRejectDropTableUntilGlobalReplicationStreamIsRemoved, KeyRange) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(KeyRange));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, KeyRange).DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table",
+            {{NKikimrScheme::StatusPreconditionFailed, "GLOBAL replication"}});
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl"), {NLs::PathExist});
+        TestDropCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamName: "Stream"
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldDropTableWithRowReplicationAndUnrelatedResolvedStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+        auto row = ReplicationStream(false);
+        row.SetTableName("Table");
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", row.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        auto stream = GlobalReplicationStream(false, false);
+        stream.MutableStreamDescription()->SetName("Resolved");
+        stream.MutableStreamDescription()->ClearUserAttributes();
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", stream.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
     Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenReplicationSupportsKeyRange) {
         // given
         TTestBasicRuntime runtime;

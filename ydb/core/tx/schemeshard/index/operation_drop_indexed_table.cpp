@@ -425,6 +425,19 @@ TVector<ISubOperation::TPtr> CreateDropIndexedTable(TOperationId nextId, const T
         }
     }
 
+    if (!table.Parent()->IsTableIndex()) {
+        for (const auto& [_, childId] : table->GetChildren()) {
+            const auto& child = context.SS->PathsById.at(childId);
+            if (!child->IsCdcStream() || child->Dropped() || !child->AsyncReplication.IsDefined()) {
+                continue;
+            }
+            if (context.SS->CdcStreams.at(childId)->ResolvedTimestamps) {
+                return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot drop table '" << table.PathString() << "' while it is a source for GLOBAL replication")};
+            }
+        }
+    }
+
     TVector<ISubOperation::TPtr> result;
     result.push_back(CreateDropTable(NextPartId(nextId, result), tx));
     if (auto reject = CascadeDropTableChildren(result, nextId, table)) {

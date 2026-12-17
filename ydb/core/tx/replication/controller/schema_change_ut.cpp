@@ -6087,7 +6087,10 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             .DiscoveryEndpoint(env.GetEndpoint())
             .Database(env.GetDatabase()));
         auto session = client.CreateSession().GetValueSync().GetSession();
-        const auto drop = session.ExecuteSchemeQuery("DROP TABLE `/Root/table1`;").GetValueSync();
+        const auto table = env.GetDescription("/Root/table1").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+        const auto drop = session.ExecuteSchemeQuery(TStringBuilder() << "ALTER TABLE `/Root/table1` DROP CHANGEFEED `"
+            << table.GetCdcStreams(0).GetName() << "`;").GetValueSync();
         UNIT_ASSERT_C(drop.IsSuccess(), drop.GetIssues().ToString());
 
         RestartController(env, info.ControllerId);

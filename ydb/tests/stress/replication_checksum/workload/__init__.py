@@ -19,12 +19,16 @@ from ydb.tests.stress.common.common import WorkloadBase, run_thread_workloads
 logger = logging.getLogger(__name__)
 ROWS = 50_000
 WRITERS = 2
-SCHEMA_ERRORS = (
-    "Checksum table schema changed",
-    "Checksum table changed",
-    "Table schema is changing",
-    "Checksum target changed before result publication",
-)
+SCHEMA_ERRORS = {
+    StatusIds.PRECONDITION_FAILED: (
+        "Checksum table schema changed",
+        "Checksum table changed",
+        "Table schema is changing",
+        "Checksum target changed before result publication",
+    ),
+    # A shard can reject the scan itself before the publisher revalidates the schema.
+    StatusIds.ABORTED: ("Wrong schemaversion", "schema version changed at"),
+}
 
 
 class Workload(WorkloadBase):
@@ -59,7 +63,7 @@ class Workload(WorkloadBase):
         rng = random.Random(worker)
         while not self.is_stop_requested():
             # Keep key zero for writes to the optional column. Each writer owns disjoint keys.
-            params = {"$id": rng.randrange(worker + 1, ROWS, WRITERS)}
+            params = {"$id": (rng.randrange(worker + 1, ROWS, WRITERS), ydb.PrimitiveType.Uint64)}
             statement = rng.choice(statements)
             declarations = "DECLARE $id AS Uint64;"
             if "$value" in statement:
@@ -102,13 +106,14 @@ class Workload(WorkloadBase):
         self.alters += 1
         try:
             published = future.result()
-        except ydb.PreconditionFailed as error:
-            # After a checkpoint the source must publish a terminal failure too.
-            if not any(reason in str(error) for reason in SCHEMA_ERRORS):
+        except (ydb.PreconditionFailed, ydb.Aborted) as error:
+            # The shard diagnostic can be nested. Replication only keeps top-level messages.
+            reason = next((issue.message for issue in error.issues
+                           if any(text in str(issue) for text in SCHEMA_ERRORS[error.status])), None)
+            if not reason:
                 raise
             failed = self.target.wait_attempt(previous)
-            if (failed.status != StatusIds.PRECONDITION_FAILED
-                    or not any(reason in str(failed.issues) for reason in SCHEMA_ERRORS)
+            if (failed.status != error.status or reason not in [issue.message for issue in failed.issues]
                     or failed.last_results != previous.last_results):
                 raise AssertionError(f"Unexpected result after {alter}: {failed}") from error
             self.conflicts += 1
@@ -150,7 +155,7 @@ class Workload(WorkloadBase):
                 raise AssertionError("Wrong initial row count")
 
             run_thread_workloads([self], self.stop, duration)
-            if not all(self.writes) or self.alters < 2:
+            if not all(self.writes) or self.alters < 2 or not self.pending:
                 raise AssertionError(f"Insufficient progress: {self.get_stat()}")
             final = self.stable_check()
             src = checksum(self.src.session_pool, target.source, final.algorithm)

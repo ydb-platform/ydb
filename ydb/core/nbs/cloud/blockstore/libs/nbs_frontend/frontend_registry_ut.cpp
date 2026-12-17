@@ -407,6 +407,9 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         invalid.back().SetVolumeAccessMode(
             NCompatProto::VOLUME_ACCESS_USER_READ_ONLY);
         invalid.push_back(MakeTestMountRequest());
+        invalid.back().SetVolumeAccessMode(
+            static_cast<NCompatProto::EVolumeAccessMode>(42));
+        invalid.push_back(MakeTestMountRequest());
         invalid.back().SetVolumeMountMode(
             static_cast<NCompatProto::EVolumeMountMode>(42));
         invalid.push_back(MakeTestMountRequest());

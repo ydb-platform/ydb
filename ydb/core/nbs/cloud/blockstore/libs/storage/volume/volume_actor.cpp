@@ -2,6 +2,7 @@
 
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/core/request_info.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/classic_volume.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/mount_validation.h>
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
@@ -466,6 +467,9 @@ void TVolumeActor::HandleAddClient(
     auto error = CheckVolume(record.GetDiskId());
     if (clientId.empty()) {
         error = MakeError(E_ARGUMENT, "AddClient requires ClientId");
+    }
+    if (!HasError(error)) {
+        error = NBlockStore::ValidateMountParameters(record);
     }
     auto response = std::make_unique<TNbs1Volume::TEvAddClientResponse>(error);
     if (!HasError(error)) {

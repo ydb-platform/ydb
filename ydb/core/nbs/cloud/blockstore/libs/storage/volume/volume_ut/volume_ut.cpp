@@ -6,6 +6,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/vector.h>
 #include <util/system/hostname.h>
 
 namespace NYdb::NBS::NStorage {
@@ -260,6 +261,7 @@ private:
 
 using TNbs1Volume = NNbs1CompatApi::NBlockStore::TEvVolume;
 using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
+namespace NCompatProto = NNbs1CompatApi::NBlockStore::NProto;
 
 // Uses one explicit pipe per service host, preserving the response cookie.
 template <typename TResponse, typename TRequest>
@@ -345,6 +347,121 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
             UNIT_ASSERT_VALUES_EQUAL(
                 S_ALREADY,
                 repeatResponse.GetError().GetCode());
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRejectUnsupportedMountParameters)
+    {
+        TVector<NCompatProto::TAddClientRequest> invalid;
+        for (const auto accessMode:
+             {NCompatProto::VOLUME_ACCESS_READ_ONLY,
+              NCompatProto::VOLUME_ACCESS_REPAIR,
+              NCompatProto::VOLUME_ACCESS_USER_READ_ONLY,
+              static_cast<NCompatProto::EVolumeAccessMode>(42)})
+        {
+            invalid.emplace_back().SetVolumeAccessMode(accessMode);
+        }
+        invalid.emplace_back().SetVolumeMountMode(
+            static_cast<NCompatProto::EVolumeMountMode>(42));
+        invalid.emplace_back().SetMountSeqNumber(1);
+        invalid.emplace_back().SetFillSeqNumber(1);
+        invalid.emplace_back().SetFillGeneration(1);
+        invalid.emplace_back().SetMountFlags(1);
+        invalid.emplace_back().SetThrottlingDisabled(true);
+
+        TVolumeTestEnv env;
+        env.GrabResponse(env.SendUpdate(1));
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const auto registeredPipe = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+        const auto rejectedPipe = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+
+        for (const auto& record: invalid) {
+            for (const bool hasClient: {false, true}) {
+                if (hasClient) {
+                    auto request =
+                        std::make_unique<TNbs1Volume::TEvAddClientRequest>();
+                    request->Record.SetDiskId("test-volume");
+                    request->Record.MutableHeaders()->SetClientId("client");
+                    const auto response =
+                        SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
+                            env,
+                            edge,
+                            registeredPipe,
+                            std::move(request));
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        S_OK,
+                        response.GetError().GetCode());
+                }
+
+                auto request =
+                    std::make_unique<TNbs1Volume::TEvAddClientRequest>();
+                request->Record = record;
+                request->Record.SetDiskId("test-volume");
+                request->Record.MutableHeaders()->SetClientId("client");
+                const auto response =
+                    SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
+                        env,
+                        edge,
+                        rejectedPipe,
+                        std::move(request));
+                UNIT_ASSERT_VALUES_EQUAL(
+                    E_NOT_IMPLEMENTED,
+                    response.GetError().GetCode());
+
+                for (const auto& pipe: {rejectedPipe, registeredPipe}) {
+                    auto remove =
+                        std::make_unique<TNbs1Volume::TEvRemoveClientRequest>();
+                    remove->Record.SetDiskId("test-volume");
+                    remove->Record.MutableHeaders()->SetClientId("client");
+                    const auto removed =
+                        SendVolumeRequest<TNbs1Volume::TEvRemoveClientResponse>(
+                            env,
+                            edge,
+                            pipe,
+                            std::move(remove));
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        hasClient && pipe == registeredPipe ? S_OK : S_ALREADY,
+                        removed.GetError().GetCode());
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ShouldAcceptSupportedMountModes)
+    {
+        TVolumeTestEnv env;
+        env.GrabResponse(env.SendUpdate(1));
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const auto pipe = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+        for (const auto mountMode:
+             {NCompatProto::VOLUME_MOUNT_LOCAL,
+              NCompatProto::VOLUME_MOUNT_REMOTE})
+        {
+            auto request = std::make_unique<TNbs1Volume::TEvAddClientRequest>();
+            request->Record.SetDiskId("test-volume");
+            request->Record.MutableHeaders()->SetClientId("client");
+            request->Record.SetVolumeAccessMode(
+                NCompatProto::VOLUME_ACCESS_READ_WRITE);
+            request->Record.SetVolumeMountMode(mountMode);
+            const auto response =
+                SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
+                    env,
+                    edge,
+                    pipe,
+                    std::move(request));
+            UNIT_ASSERT_VALUES_EQUAL(S_OK, response.GetError().GetCode());
         }
     }
 

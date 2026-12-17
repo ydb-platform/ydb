@@ -106,6 +106,7 @@ Y_UNIT_TEST_F(DumpPreservesEmptyDatabaseSourceAndExclusions, TCliTestFixture) {
     };
     for (const TCase& c : TVector<TCase>{
         {table, table, "^" + TString(TStringBuf(table).SubStr(1)) + "$"},
+        {TEST_DATABASE, TEST_DATABASE, "^" + TString(TStringBuf(table).SubStr(1)) + "$"},
         {"/" + table, table, "^" + table + "$"},
         {"/./orders", "/orders", "^orders$"},
         {"/./", TEST_DATABASE, R"(^\./orders$)"},

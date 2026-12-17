@@ -37,12 +37,6 @@ public:
     void LogToStderr() const;
 };
 
-enum class EExclusionPath {
-    Full,
-    Slashless,
-    DotRelative,
-};
-
 void BackupFolder(
     const TDriver& driver,
     const TString& database,
@@ -54,8 +48,7 @@ void BackupFolder(
     bool avoidCopy = false,
     bool savePartialResult = false,
     bool preservePoolKinds = false,
-    bool ordered = false,
-    EExclusionPath exclusionPath = EExclusionPath::Full);
+    bool ordered = false);
 
 void BackupCluster(const TDriver& driver, TFsPath folderPath);
 void BackupDatabase(const TDriver& driver, const TString& database, TFsPath folderPath);

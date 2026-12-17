@@ -557,6 +557,38 @@ TKikimrTableMetadataPtr FindTableMetadata(const NOpt::TKqpOptimizeContext& kqpCt
     return it != tables.end() ? it->second.Metadata : nullptr;
 }
 
+// Match the primary keys read from a secondary index of this table, excluding joins and arbitrary lookup inputs.
+bool IsIndexRowLookup(const TOpTableLookup& lookup, const NOpt::TKqpOptimizeContext& kqpCtx, const TInfoUnitRegistry& registry) {
+    if (lookup.Strategy != ELookupStrategy::LookupRows) {
+        return false;
+    }
+    auto keys = lookup.GetInput();
+    if (keys->Kind == EOperator::Filter) {
+        keys = CastOperator<TOpFilter>(keys)->GetInput();
+    }
+    if (keys->Kind != EOperator::Source) {
+        return false;
+    }
+
+    const auto main = FindTableMetadata(kqpCtx, TKqpTable(lookup.Table).Path().StringValue());
+    const auto& columns = lookup.LookupKeys.Items();
+    if (!main || columns.size() != main->KeyColumnNames.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto& [id, name] = columns[i];
+        if (name != main->KeyColumnNames[i] || registry.Get(id).GetColumnName() != name) {
+            return false;
+        }
+    }
+
+    // As in the legacy rule, VIEW can name an asynchronous index for a stale read.
+    const auto indexTable = CastOperator<TOpRead>(keys)->GetTable();
+    const auto* index = FindIndexByImplTable(*main, TKqpTable(indexTable).Path().StringValue());
+    return index && index->State == TIndexDescription::EIndexState::Ready
+        && (IsSyncSecondaryIndex(*index) || index->Type == TIndexDescription::EType::GlobalAsync);
+}
+
 // Prefer an index that can return all columns. Otherwise the top sort can bound a lookup into the main table.
 TKikimrTableMetadataPtr FindIndexInSortOrder(const TKikimrTableMetadata& mainMeta, const TVector<TString>& sortColumns, const TOpRead& read,
                                              const NOpt::TKqpOptimizeContext& kqpCtx, const TInfoUnitRegistry& registry) {
@@ -1230,5 +1262,38 @@ TIntrusivePtr<IOperator> TExpandViewIndexReadRule::SimpleMatchAndApply(const TIn
     }
 
     return BuildIndexLookup(*read, *mainMeta, *indexMeta, indexTable, props.InfoUnitRegistry);
+}
+
+bool TPushLimitThroughIndexLookupRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
+    return input->Kind == EOperator::Limit && !CastOperator<TOpLimit>(input)->OrderedInput;
+}
+
+TIntrusivePtr<IOperator> TPushLimitThroughIndexLookupRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input,
+                                                                            TRBOContext& ctx, TPlanProps& props) {
+    const auto limit = CastOperator<TOpLimit>(input);
+
+    // Projections preserve the row count. A filter above the lookup can still discard a fetched row.
+    auto current = limit->GetInput();
+    while (current->Kind == EOperator::Map && current->Parents.size() == 1) {
+        current = CastOperator<TOpMap>(current)->GetInput();
+    }
+    if (current->Kind != EOperator::TableLookup || current->Parents.size() != 1) {
+        return input;
+    }
+
+    const auto lookup = CastOperator<TOpTableLookup>(current);
+    const auto offset = limit->GetOffsetCond();
+    if (!IsIndexRowLookup(*lookup, ctx.KqpCtx, props.InfoUnitRegistry) || !CanEvaluateRowReadLimit(limit->GetLimitCond())
+        || (offset && !CanEvaluateRowReadLimit(*offset))) {
+        return input;
+    }
+
+    // Like KqpRewriteTakeOverIndexRead, skip and take the keys after any index filter. Stage propagation
+    // bounds the read by limit + offset when no filter intervenes.
+    auto keyLimit = MakeIntrusive<TOpLimit>(lookup->GetInput(), limit->Pos, TPhysicalOpProps{}, limit->GetLimitCond(), offset,
+                                           limit->GetLimitPhase());
+    keyLimit->OrderedInput = false;
+    lookup->SetChild(0, std::move(keyLimit));
+    return limit->GetInput();
 }
 } // namespace NKikimr::NKqp

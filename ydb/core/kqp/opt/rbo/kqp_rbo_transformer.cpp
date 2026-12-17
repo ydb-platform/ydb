@@ -1193,6 +1193,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     // index, so both know which index to read. Otherwise the read reads the whole index.
     TVector<std::unique_ptr<IRule>> viewIndexRules;
     viewIndexRules.emplace_back(std::make_unique<TExpandViewIndexReadRule>());
+    viewIndexRules.emplace_back(std::make_unique<TPushLimitThroughIndexLookupRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Expand view index reads", std::move(viewIndexRules)));
 
     // Cast the final join keys on their producers before deriving input distributions.

@@ -643,12 +643,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WaitFor([&] { return env.AllocateHeldCount->load() > held; }, "detach held");
 
         env.SplitSourcePartition(srcTopic, 0);
-        const auto split = TInstant::Now();
-        // A walk that read the topic before the split may finish after it: wait for the next one too.
-        env.WaitFor([&] { return env.WalkedAfter(split); }, "post-split walk");
-        const auto walked = TInstant::Now();
-        env.WaitFor([&] { return env.WalkedAfter(walked); }, "walk started after the split");
-        UNIT_ASSERT_C(!env.TargetIssue(DstTopic).Contains("Source topic cannot be followed"), env.TargetIssue(DstTopic));
+        env.WaitFor([&] { return env.TargetIssue(DstTopic).Contains("unsplit contiguous partitions"); }, "split issue");
 
         env.HoldAllocateTxId(false);
         env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");

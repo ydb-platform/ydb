@@ -285,6 +285,35 @@ private:
         }
     }
 
+    // Strict policy only. Never Block: that would drop the destination topic.
+    void FailTopicTarget(NIceDb::TNiceDb& db, const TSchemaObject& object, const TActorContext& ctx) {
+        auto* target = Replication->FindTarget(object.TargetId);
+        if (!target || target->GetDstState() == TReplication::EDstState::Error
+            || target->GetDstState() == TReplication::EDstState::Removing)
+        {
+            return;
+        }
+        if (target->GetDstState() == TReplication::EDstState::Creating
+            || target->GetDstState() == TReplication::EDstState::Alter)
+        {
+            // Stopping a create or alter orphans the mirror or cancels a detach: decide after it ends.
+            WalkAgain = true;
+            return;
+        }
+        const auto rid = Replication->GetId();
+        target->SetDstState(TReplication::EDstState::Error);
+        target->SetIssue(object.Issue);
+        Self->SetReplicationError(*Replication, *target);
+        db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+            NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+        db.Table<Schema::Replications>().Key(rid).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+        YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed: replication failed", {"rid", rid},
+            {"tid", target->GetId()}, {"srcPath", object.SrcPath});
+    }
+
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
         if (seen.PartitionCount <= object.PartitionCount || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
@@ -523,6 +552,8 @@ private:
                     UpdateTopicIssue(db, object, seen->Issue, ctx);
                     if (!seen->Issue) {
                         FollowPartitions(db, object, *seen, ctx);
+                    } else if (FailsReplicationOnObjectError()) {
+                        FailTopicTarget(db, object, ctx);
                     }
                 }
                 continue;

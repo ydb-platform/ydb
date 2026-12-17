@@ -157,6 +157,12 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
     RemoteAddress = ExtractRemoteAddress(request.Get());
     Method = TString(request->Method);
     Url = TString(request->URL.Before('?'));
+    // Tablet viewer queries and forms carry reversible row keys, including on ordinary paging.
+    if (Url.EndsWith("/tablets/db")) {
+        Params.clear();
+        Body.clear();
+        return;
+    }
     Params = ToString(request->URL.After('?'));
     Body = ExtractAuditBody(*request);
 }

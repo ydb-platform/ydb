@@ -200,6 +200,24 @@ Y_UNIT_TEST_SUITE(MonitoringAudit) {
         env.AssertAuditIdentity("reason=200 Ok", "{none}", "{none}");
     }
 
+    Y_UNIT_TEST(TabletViewerOmitsRowKeys) {
+        THttpMonAuditTestEnv env;
+
+        TStringStream responseStream;
+        const auto status = env.GetHttpClient().DoRequest(
+            "POST", "/audit-no-auth/tablets/db?Key=private-query",
+            "After=private-next&Before=private-prev&KeyPart=private-part&At=private-cell", &responseStream);
+        UNIT_ASSERT_VALUES_EQUAL(status, HTTP_OK);
+
+        for (const TString& reason : {TString("reason=Execute"), TString("reason=200 Ok")}) {
+            const auto line = env.GetAuditLine(reason);
+            UNIT_ASSERT_STRING_CONTAINS(line, "operation=HTTP REQUEST");
+            UNIT_ASSERT_STRING_CONTAINS(line, "method=POST");
+            UNIT_ASSERT_STRING_CONTAINS(line, "url=/audit-no-auth/tablets/db");
+            UNIT_ASSERT(line.find("private-") == std::string::npos);
+        }
+    }
+
     Y_UNIT_TEST(AuditLogContainsRequestFieldsWithoutAuthorizer) {
         THttpMonAuditTestEnv env;
 

@@ -16,7 +16,10 @@ class TestReplicationChecksum(MulticlusterTestBase):
 
     @classmethod
     def get_extra_feature_flags(cls):
-        return super().get_extra_feature_flags() + FEATURE_FLAGS + ["enable_async_replication_schema_changes"]
+        return super().get_extra_feature_flags() + FEATURE_FLAGS + [
+            "enable_async_replication_schema_changes",
+            "enable_cdc_key_range_partitioning",  # Required for GLOBAL replication.
+        ]
 
     @classmethod
     def get_extra_grpc_services(cls):

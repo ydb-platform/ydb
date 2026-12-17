@@ -202,6 +202,7 @@ JOIN_SRCS(
 
 JOIN_SRCS(
     all_datashard_split.cpp
+    datashard_lock_change_records_client.cpp
     datashard_split_dst.cpp
     datashard_split_dst_lock_change_records.cpp
     datashard_split_src.cpp

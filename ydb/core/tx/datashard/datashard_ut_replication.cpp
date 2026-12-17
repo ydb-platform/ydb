@@ -1686,7 +1686,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         auto responses = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
             const auto dstTabletId = clientToDstTabletId.find(ev->Recipient);
             UNIT_ASSERT(dstTabletId != clientToDstTabletId.end());
-            for (const auto& record : ev->Get()->Record.GetRecords()) {
+            for (const auto& record : ev->Get()->Record.GetPage().GetRecords()) {
                 dstTabletIdToKeys[dstTabletId->second].insert(readPrimaryKey(record.GetBody()));
             }
         });

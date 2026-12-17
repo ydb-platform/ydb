@@ -119,9 +119,8 @@ std::optional<TSelectedLockChangeRecords> SelectLockChangeRecordsForRange(
     return selected;
 }
 
-NKikimrTxDataShard::TEvLockChangeRecords BuildLockChangeRecordsPage(TSelectedLockChangeRecords selected) {
-    NKikimrTxDataShard::TEvLockChangeRecords page;
-    page.SetStatus(NKikimrTxDataShard::TEvLockChangeRecords::OK);
+NKikimrTxDataShard::TLockChangeRecordsPage BuildLockChangeRecordsPage(TSelectedLockChangeRecords selected) {
+    NKikimrTxDataShard::TLockChangeRecordsPage page;
     for (auto& record : selected.Records) {
         *page.AddRecords() = std::move(record);
     }
@@ -162,13 +161,14 @@ public:
         }
 
         Reply = MakeHolder<TEvDataShard::TEvLockChangeRecords>();
-        Reply->Record = BuildLockChangeRecordsPage(std::move(*selected));
         Reply->Record.SetReadId(request.GetReadId());
+        Reply->Record.SetStatus(NKikimrTxDataShard::TEvLockChangeRecords::OK);
+        *Reply->Record.MutablePage() = BuildLockChangeRecordsPage(std::move(*selected));
         YDB_LOG_DEBUG_CTX(ctx, "Sending lock change records to dstTablet",
             {"tabletId", Self->TabletID()},
             {"dstTabletId", request.GetDstTabletId()},
-            {"records", Reply->Record.RecordsSize()},
-            {"finished", !Reply->Record.HasCursor()});
+            {"records", Reply->Record.GetPage().RecordsSize()},
+            {"finished", !Reply->Record.GetPage().HasCursor()});
         return true;
     }
 

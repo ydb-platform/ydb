@@ -616,13 +616,13 @@ class TDataShard
         };
 
         struct TEvLockChangeRecordsPage : public TEventLocal<TEvLockChangeRecordsPage, EvLockChangeRecordsPage> {
-            TEvLockChangeRecordsPage(ui64 srcTabletId, NKikimrTxDataShard::TEvLockChangeRecords&& page)
+            TEvLockChangeRecordsPage(ui64 srcTabletId, NKikimrTxDataShard::TLockChangeRecordsPage&& page)
                 : SrcTabletId(srcTabletId)
                 , Page(std::move(page))
             { }
 
             const ui64 SrcTabletId;
-            const NKikimrTxDataShard::TEvLockChangeRecords Page;
+            const NKikimrTxDataShard::TLockChangeRecordsPage Page;
         };
 
         struct TEvMediatorRestoreBackup : public TEventLocal<TEvMediatorRestoreBackup, EvMediatorRestoreBackup> {};

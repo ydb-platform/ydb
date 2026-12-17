@@ -924,6 +924,19 @@ public:
     static constexpr ui64 NUMBER_ROWS_LIMIT = 1000;
     static_assert(NUMBER_ROWS_LIMIT <= Max<uint16_t>());
 
+    struct TReplayState {
+        TReplayState(const NYql::NDq::IMemoryQuotaManager::TPtr& manager, const NMonitoring::TDynamicCounterPtr& counters)
+            : Memory(manager, "JsonReplayParserMemory", counters)
+        {
+            Parser.threaded = false;
+        }
+
+        // Destroy the buffer and parser before returning their quota.
+        TMemoryQuota Memory;
+        simdjson::ondemand::parser Parser;
+        TParserString Buffer;
+    };
+
 public:
     TJsonParser(IParsedDataConsumer::TPtr consumer, const TJsonParserConfig& config, const TCountersDesc& counters)
         : TBase(std::move(consumer), __LOCATION__, config.FunctionRegistry, counters, config.MemoryQuotaManager, "JsonParserAlloc")
@@ -932,14 +945,13 @@ public:
         , LogPrefix("TJsonParser: ")
         , ColumnIndexMemory(config.MemoryQuotaManager, "ColumnIndexMemory", counters.ReadGroupSubgroup)
         , SimdJsonMemory(config.MemoryQuotaManager, "SimdJsonMemory", counters.ReadGroupSubgroup)
-        , ReplayParserMemory(config.MemoryQuotaManager, "JsonReplayParserMemory", counters.ReadGroupSubgroup)
         , Buffer(Alloc)
         , Counters(counters.CountersSubgroup)
+        , ReadGroupCounters(counters.ReadGroupSubgroup)
         , PartitionParsingErrors(Counters->GetCounter("ParsingErrors", true))
         , ReadGroupParsingErrors(counters.ReadGroupSubgroup->GetCounter("JsonParsingErrors", true))
     {
         Parser.threaded = false;
-        ReplayParser.threaded = false;
     }
 
     TStatus Init() {
@@ -963,7 +975,7 @@ public:
         with_lock(Alloc) {
             // Release capacities here: member destructors run after this guard.
             ColumnsIndex.clear();
-            decltype(ReplayBuffer)().swap(ReplayBuffer);
+            Replay.reset();
             decltype(Columns)().swap(Columns);
             decltype(ParsedValues)().swap(ParsedValues);
             decltype(ParsedValuesBuffer)().swap(ParsedValuesBuffer);
@@ -1280,12 +1292,15 @@ private:
                         if (const auto error = item.value().raw_json().get(rawJson); error) {
                             return replayError(error);
                         }
+                        if (!Replay) {
+                            Replay = std::make_unique<TReplayState>(Config.MemoryQuotaManager, ReadGroupCounters);
+                        }
                         const size_t replaySize = rawJson.size() + 2;
-                        ReplayParserMemory.Reserve(12 * std::max(replaySize, simdjson::ondemand::MINIMAL_BATCH_SIZE) + 64_KB);
-                        ReplayBuffer.resize(replaySize + simdjson::SIMDJSON_PADDING);
-                        ReplayBuffer[0] = '[';
-                        std::copy(rawJson.begin(), rawJson.end(), ReplayBuffer.begin() + 1);
-                        ReplayBuffer[replaySize - 1] = ']';
+                        Replay->Memory.Reserve(12 * std::max(replaySize, simdjson::ondemand::MINIMAL_BATCH_SIZE) + 64_KB);
+                        Replay->Buffer.resize(replaySize + simdjson::SIMDJSON_PADDING);
+                        Replay->Buffer[0] = '[';
+                        std::copy(rawJson.begin(), rawJson.end(), Replay->Buffer.begin() + 1);
+                        Replay->Buffer[replaySize - 1] = ']';
                         simdjson::ondemand::document replayDocument;
                         bool indexed = false;
                         for (const size_t columnId : columnIds) {
@@ -1297,7 +1312,7 @@ private:
                                 // A fatal projection error may abandon the iterator. Re-index
                                 // only in that case, so later projections still get a fresh view.
                                 if (const auto error =
-                                        ReplayParser.iterate(ReplayBuffer.data(), replaySize, ReplayBuffer.size()).get(replayDocument);
+                                        Replay->Parser.iterate(Replay->Buffer.data(), replaySize, Replay->Buffer.size()).get(replayDocument);
                                     error) {
                                     return replayError(error);
                                 }
@@ -1426,6 +1441,12 @@ private:
             ColumnsIndex[std::string_view(consumerColumns[i].Name)].push_back(i);
         }
 
+        if (std::none_of(ColumnsIndex.begin(), ColumnsIndex.end(), [](const auto& group) {
+                return group.second.size() > 1;
+            })) {
+            Replay.reset();
+        }
+
         const auto columns = consumerColumns.size();
         RowCapacity = MaxNumberRows;
         const auto cells = columns * RowCapacity;
@@ -1455,7 +1476,6 @@ private:
 
     TMemoryQuota ColumnIndexMemory;
     TMemoryQuota SimdJsonMemory;
-    TMemoryQuota ReplayParserMemory;
     TParserVector<ui64> OutputOffsets = {};
     TParserVector<TColumnParser> Columns;
     TParserVector<size_t> ParsedRowsIdxBuffer;
@@ -1463,11 +1483,11 @@ private:
 
     TJsonParserBuffer Buffer;
     simdjson::ondemand::parser Parser;
-    simdjson::ondemand::parser ReplayParser;
-    TParserString ReplayBuffer;
+    std::unique_ptr<TReplayState> Replay;
     TParserVector<NYql::NUdf::TUnboxedValue> ParsedValuesBuffer;
     TParserVector<std::span<NYql::NUdf::TUnboxedValue>> ParsedValues;
     NMonitoring::TDynamicCounterPtr Counters;
+    NMonitoring::TDynamicCounterPtr ReadGroupCounters;
     NMonitoring::TDynamicCounters::TCounterPtr PartitionParsingErrors;
     NMonitoring::TDynamicCounters::TCounterPtr ReadGroupParsingErrors;
     ui64 ParsingFailedRowCount = 0;

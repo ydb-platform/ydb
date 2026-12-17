@@ -426,6 +426,17 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
         UNIT_ASSERT_GT(replayQuota, initialQuota);
         PushToParser(FIRST_OFFSET + 1, input);
         UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), replayQuota);
+        const auto replayMemory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota")->GetCounter("JsonReplayParserMemory");
+        UNIT_ASSERT_GT(replayMemory->Val(), 0);
+        CheckSuccess(Parser->ChangeConsumer(
+            MakeIntrusive<TParsedDataConsumer>(*this, TVector<TSchemaColumn>{ { "a", "[DataType; String]" } }, [](auto, auto) {
+            })));
+        UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), 0);
+        UNIT_ASSERT_LT(manager->GetCurrentQuota(), replayQuota);
+        CheckSuccess(Parser->ChangeConsumer(ParserHandler));
+        UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), 0);
+        PushToParser(FIRST_OFFSET + 2, input);
+        UNIT_ASSERT_GT(replayMemory->Val(), 0);
         Parser.Reset();
         UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
     }

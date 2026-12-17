@@ -22,16 +22,12 @@ FORK_TEST_FILES()
 
 DEPENDS(
     ydb/tests/stress/s3_backups
+    ydb/tests/stress/s3_backups/table_checksums
 )
 
 PEERDIR(
-    contrib/python/grpcio
     ydb/tests/library
-    ydb/tests/library/backup
-    ydb/tests/oss/ydb_sdk_import
-    ydb/tests/stress/common
     ydb/tests/library/stress
-    ydb/tests/stress/s3_backups/workload
 )
 
 END()

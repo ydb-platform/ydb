@@ -31,7 +31,10 @@ def checksum_metadata(row):
 
 
 class BackupStorage:
-    def __init__(self, kind, directory, channel, database):
+    def __init__(
+        self, kind, directory, channel, database, *,
+        s3_endpoint=None, s3_bucket=None, s3_access_key=None, s3_secret_key=None,
+    ):
         self.kind = kind
         self.directory = directory
         self.metadata = (("x-ydb-database", database),)
@@ -39,16 +42,19 @@ class BackupStorage:
         self.importer = ydb_import_v1_pb2_grpc.ImportServiceStub(channel)
         self.operations = ydb_operation_v1_pb2_grpc.OperationServiceStub(channel)
         if kind == "s3":
-            self.endpoint = os.environ["S3_ENDPOINT"]
-            self.bucket = f"backup-table-checksum-{uuid.uuid4().hex}"
+            self.endpoint = s3_endpoint if s3_endpoint is not None else os.environ["S3_ENDPOINT"]
+            self.bucket = s3_bucket if s3_bucket is not None else f"backup-table-checksum-{uuid.uuid4().hex}"
+            self.access_key = s3_access_key if s3_access_key is not None else "minio"
+            self.secret_key = s3_secret_key if s3_secret_key is not None else "minio123"
             self.s3 = boto3.client(
-                "s3", endpoint_url=self.endpoint, aws_access_key_id="minio", aws_secret_access_key="minio123"
+                "s3", endpoint_url=self.endpoint, aws_access_key_id=self.access_key, aws_secret_access_key=self.secret_key
             )
-            self.s3.create_bucket(Bucket=self.bucket)
+            if s3_bucket is None:
+                self.s3.create_bucket(Bucket=self.bucket)
 
-    def get_operation(self, operation_id):
+    def get_operation(self, operation_id, *, timeout=60):
         return self.operations.GetOperation(
-            ydb_operation_pb2.GetOperationRequest(id=operation_id), metadata=self.metadata, timeout=60
+            ydb_operation_pb2.GetOperationRequest(id=operation_id), metadata=self.metadata, timeout=timeout
         ).operation
 
     def _poll_operation(self, operation_id, previous_operation):
@@ -76,12 +82,17 @@ class BackupStorage:
         return operation
 
     def s3_settings(self):
+        endpoint = urlsplit(self.endpoint)
         return dict(
-            endpoint=urlsplit(self.endpoint).netloc,
-            scheme=ydb_export_pb2.ExportToS3Settings.HTTP,
+            endpoint=endpoint.netloc,
+            scheme=(
+                ydb_export_pb2.ExportToS3Settings.HTTPS
+                if endpoint.scheme == "https"
+                else ydb_export_pb2.ExportToS3Settings.HTTP
+            ),
             bucket=self.bucket,
-            access_key="minio",
-            secret_key="minio123",
+            access_key=self.access_key,
+            secret_key=self.secret_key,
         )
 
     def wait_for_transfer(self, response):

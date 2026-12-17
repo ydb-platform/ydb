@@ -5,6 +5,7 @@
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/ymq/actor/metering.h>
 #include <ydb/core/ymq/base/limits.h>
+#include <ydb/services/sqs_topic/limits.h>
 #include <ydb/library/testlib/service_mocks/access_service_mock.h>
 #include <ydb/library/testlib/service_mocks/iam_token_service_mock.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
@@ -367,6 +368,39 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
                 {"MessageBody", "MessageBody-0"}
             }, 400);
             UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(json1, "__type"), "AWS.SimpleQueueService.NonExistentQueue");
+        }
+
+        // AWS Java SDK v1 posts operations that carry QueueUrl to the path of that absolute URL.
+        Y_UNIT_TEST_F(TestAwsSdkSendMessageUsesQueueUrlPath, TFixture) {
+            const TString queueName = "SdkQueueUrlXml";
+            auto created = CreateQueueXml({{"QueueName", queueName}});
+            const TString queueUrl = GetByPath<TString>(created, "QueueUrl");
+            const TString queuePath = GetPathFromFullQueueUrl(queueUrl);
+            UNIT_ASSERT(queuePath.StartsWith("/v1/"));
+            UNIT_ASSERT(queuePath.Contains("//"));
+
+            auto ok = SendMessageXml({
+                {"QueueUrl", queueUrl},
+                {"MessageBody", "via-database-endpoint"},
+            });
+            UNIT_ASSERT(!GetByPath<TString>(ok, "MessageId").empty());
+
+            // Java SDK 1.12.500 puts the queue URL in the request target, percent-encodes
+            // the database slash, and omits QueueUrl from the form.
+            const TString encodedPath = EncodeJavaSdkQueueTarget(queuePath);
+            UNIT_ASSERT_C(encodedPath.Contains("%2F"), encodedPath);
+            const TString body = EncodeSqsXmlRequest("SendMessage", {
+                {"Version", "2012-11-05"},
+                {"MessageBody", "via-queue-url-path"},
+            });
+            UNIT_ASSERT(!body.Contains("QueueUrl"));
+            auto res = SendHttpRequestXmlRaw(
+                encodedPath,
+                {body.data(), body.size()},
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, res.Body);
+            NJson::TJsonMap json = ParseSqsXmlResponse(res.Body);
+            UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
         }
 
         Y_UNIT_TEST_F(TestSendMessageTooBig, TFixture) {
@@ -1087,6 +1121,7 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
         auto consumerName = [](int i) { return std::format("ydb-sqs-consumer-{}", i); };
         auto queueUrlForConsumer = [&](int i) { return std::format("/v1/{}/{}/{}/{}/{}/{}", database.size(), database.c_str(), topicName.size(), topicName.c_str(), consumerName(i).size(), consumerName(i).c_str()); };
         const TDuration retentionPeriod = TDuration::Hours(10);
+        const TDuration expectedRetention = params.RetentionPeriod != TDuration::Zero() ? params.RetentionPeriod : retentionPeriod;
         if (params.Dlq) {
             UNIT_ASSERT(CreateDlqTopic(driver));
         }
@@ -1186,7 +1221,7 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
             UNIT_ASSERT_VALUES_EQUAL(json["Attributes"]["DelaySeconds"], "1");
             UNIT_ASSERT_VALUES_EQUAL(json["Attributes"]["ReceiveMessageWaitTimeSeconds"], "10");
             UNIT_ASSERT_VALUES_EQUAL(json["Attributes"]["VisibilityTimeout"], "25");
-            UNIT_ASSERT_VALUES_EQUAL(json["Attributes"]["MessageRetentionPeriod"], ToString(Max(retentionPeriod, params.RetentionPeriod).Seconds()));
+            UNIT_ASSERT_VALUES_EQUAL(json["Attributes"]["MessageRetentionPeriod"], ToString(expectedRetention.Seconds()));
             UNIT_ASSERT_GT(json["Attributes"].GetMapSafe().size(), 5);
             checkFifo(json);
             checkDlq(json);
@@ -1250,7 +1285,7 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
                 }}
             });
             UNIT_ASSERT_VALUES_EQUAL(json["Attributes"]["VisibilityTimeout"], "25");
-            UNIT_ASSERT_VALUES_EQUAL(json["Attributes"]["MessageRetentionPeriod"], ToString(Max(retentionPeriod, params.RetentionPeriod).Seconds()));
+            UNIT_ASSERT_VALUES_EQUAL(json["Attributes"]["MessageRetentionPeriod"], ToString(expectedRetention.Seconds()));
             UNIT_ASSERT_GT(json["Attributes"].GetMapSafe().size(), 5);
             checkFifo(json);
             checkDlq(json);
@@ -1335,6 +1370,11 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
             description.GetPartitionWriteBurstMessages(),
             NPQ::DEFAULT_PARTITION_WRITE_SPEED_MESSAGES_PER_SECOND
         );
+        UNIT_ASSERT_VALUES_EQUAL(description.GetRetentionPeriod(), NKikimr::NSqsTopic::V1::TOPIC_RETENTION_PERIOD);
+        UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            description.GetConsumers()[0].GetAvailabilityPeriod(),
+            NKikimr::NSqsTopic::V1::DEFAULT_MESSAGE_RETENTION_PERIOD);
 
         driver.Stop(true);
     }
@@ -1804,16 +1844,39 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
         });
         TString queueUrl = GetPathFromQueueUrlMap(json);
 
+        auto driver = MakeDriver(*this);
+        auto client = TTopicClient(driver);
+        auto describe = [&]() -> NYdb::NTopic::TTopicDescription {
+            auto desc = client.DescribeTopic("TestSetAttrsRetention").GetValueSync();
+            UNIT_ASSERT_C(desc.IsSuccess(), desc.GetIssues().ToString());
+            return desc.GetTopicDescription();
+        };
+
+        {
+            auto description = describe();
+            UNIT_ASSERT_VALUES_EQUAL(description.GetRetentionPeriod(), NKikimr::NSqsTopic::V1::TOPIC_RETENTION_PERIOD);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers()[0].GetAvailabilityPeriod(), TDuration::Seconds(3600));
+        }
+
         SetQueueAttributesXml({
             {"QueueUrl", queueUrl},
             {"Attributes", NJson::TJsonMap{{"MessageRetentionPeriod", "7200"}}}
         });
+
+        {
+            auto description = describe();
+            UNIT_ASSERT_VALUES_EQUAL(description.GetRetentionPeriod(), NKikimr::NSqsTopic::V1::TOPIC_RETENTION_PERIOD);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers()[0].GetAvailabilityPeriod(), TDuration::Seconds(7200));
+        }
 
         auto attrJson = GetQueueAttributesXml({
             {"QueueUrl", queueUrl},
             {"AttributeNames", NJson::TJsonArray{"MessageRetentionPeriod"}}
         });
         UNIT_ASSERT_VALUES_EQUAL(attrJson["Attributes"]["MessageRetentionPeriod"], "7200");
+        driver.Stop(true);
     }
 
     Y_UNIT_TEST_F(TestPurgeQueueInvalid, TFixture) {

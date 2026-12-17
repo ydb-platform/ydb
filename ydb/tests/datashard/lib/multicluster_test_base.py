@@ -30,6 +30,9 @@ class MulticlusterTestBase():
     def build_cluster(cls):
         cluster = KiKiMR(KikimrConfigGenerator(erasure=cls.get_cluster_configuration(),
                                                extra_feature_flags=cls.get_extra_feature_flags(),
+                                               disabled_feature_flags=cls.get_disabled_feature_flags(),
+                                               extra_grpc_services=cls.get_extra_grpc_services(),
+                                               replication_config=cls.get_replication_config(),
                                                column_shard_config={
             'disabled_on_scheme_shard': False,
             'lag_for_compaction_before_tierings_ms': 0,
@@ -38,7 +41,7 @@ class MulticlusterTestBase():
             'small_portion_detect_size_limit': 0,
         },
             additional_log_configs={
-            'TX_TIERING': LogLevels.DEBUG}))
+            'TX_TIERING': LogLevels.DEBUG, **cls.get_additional_log_configs()}))
         cluster.start()
         return cluster
 
@@ -63,6 +66,22 @@ class MulticlusterTestBase():
             "enable_external_data_sources",
             "enable_tiering_in_column_shard",
         ]
+
+    @classmethod
+    def get_disabled_feature_flags(cls):
+        return []
+
+    @classmethod
+    def get_extra_grpc_services(cls):
+        return []
+
+    @classmethod
+    def get_replication_config(cls):
+        return None
+
+    @classmethod
+    def get_additional_log_configs(cls):
+        return {}
 
     @classmethod
     def teardown_class(cls):

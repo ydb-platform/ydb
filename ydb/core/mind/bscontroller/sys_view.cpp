@@ -6,6 +6,7 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/blobstorage/base/utility.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
 
 #include <ydb/core/protos/whiteboard_flags.pb.h>
 #include <ydb/core/protos/whiteboard_disk_states.pb.h>
@@ -56,7 +57,7 @@ void CalculateGroupUsageStats(NKikimrSysView::TGroupInfo *info, const std::vecto
         return;
     }
     ui64 allocatedSize = 0;
-    ui64 totalSize = 0;
+    std::optional<ui64> totalSize;
     for (const TGroupDiskInfo& disk : disks) {
         const auto& metrics = *disk.VDiskMetrics;
         if (metrics.HasAllocatedSize()) {
@@ -65,25 +66,26 @@ void CalculateGroupUsageStats(NKikimrSysView::TGroupInfo *info, const std::vecto
 
         const auto& pdiskMetrics = *disk.PDiskMetrics;
         ui64 slotSize = 0;
-        if (disk.ExpectedSlotSize) {
-            slotSize = disk.ExpectedSlotSize;
-        } else if (pdiskMetrics.HasEnforcedDynamicSlotSize()) {
+        if (pdiskMetrics.HasEnforcedDynamicSlotSize()) {
             slotSize = pdiskMetrics.GetEnforcedDynamicSlotSize();
+        } else if (disk.ExpectedSlotSize) {
+            slotSize = disk.ExpectedSlotSize;
         } else if (pdiskMetrics.GetTotalSize() && disk.ExpectedSlotCount) {
             slotSize = pdiskMetrics.GetTotalSize() / disk.ExpectedSlotCount;
         }
 
-        slotSize *= disk.ExpectedSlotSize
-            ? 1
-            : TPDiskConfig::GetOwnerWeight(groupSizeInUnits, pdiskMetrics.GetSlotSizeInUnits());
-        if (slotSize) {
-            totalSize = Min(totalSize ? totalSize : Max<ui64>(), slotSize);
+        slotSize = TPDiskConfig::GetOwnerQuota(
+            slotSize, groupSizeInUnits, pdiskMetrics.GetSlotSizeInUnits(), disk.ExpectedSlotSize,
+            pdiskMetrics.HasUserChunkPoolSize() ? std::make_optional(pdiskMetrics.GetUserChunkPoolSize()) : std::nullopt);
+        if (slotSize || (disk.ExpectedSlotSize && pdiskMetrics.HasUserChunkPoolSize())) {
+            totalSize = Min(totalSize.value_or(Max<ui64>()), slotSize);
         }
     }
-    const ui64 a = totalSize * disks.size() * type.DataParts() / type.TotalPartCount();
-    const ui64 b = allocatedSize * disks.size() * type.DataParts() / type.TotalPartCount();
-    info->SetAllocatedSize(b);
-    info->SetAvailableSize(b < a ? a - b : 0);
+    const unsigned __int128 scaledTotalSize = TBlobStorageController::TGroupInfo::ScaleGroupResource(totalSize.value_or(0), disks.size(), type);
+    const unsigned __int128 scaledAllocatedSize = TBlobStorageController::TGroupInfo::ScaleGroupResource(allocatedSize, disks.size(), type);
+    const unsigned __int128 scaledAvailableSize = scaledAllocatedSize < scaledTotalSize ? scaledTotalSize - scaledAllocatedSize : 0;
+    info->SetAllocatedSize(static_cast<ui64>(Min<unsigned __int128>(scaledAllocatedSize, Max<ui64>())));
+    info->SetAvailableSize(static_cast<ui64>(Min<unsigned __int128>(scaledAvailableSize, Max<ui64>())));
 }
 
 class TSystemViewsCollector : public TActorBootstrapped<TSystemViewsCollector> {
@@ -102,6 +104,7 @@ class TSystemViewsCollector : public TActorBootstrapped<TSystemViewsCollector> {
     std::vector<NKikimrSysView::TStorageStatsEntry> StorageStats;
     TActorId StorageStatsCalculatorId;
     bool InitialCalculation = true;
+    bool StorageStatsCalculationPending = false;
     static constexpr TDuration StorageStatsUpdatePeriod = TDuration::Minutes(10);
 
 public:
@@ -128,7 +131,7 @@ public:
         hFunc(TEvSysView::TEvGetGroupsRequest, Handle);
         hFunc(TEvSysView::TEvGetStoragePoolsRequest, Handle);
         hFunc(TEvSysView::TEvGetStorageStatsRequest, Handle);
-        cFunc(NSysView::TEvSysView::EvCalculateStorageStatsRequest, RunStorageStatsCalculator);
+        hFunc(TEvCalculateStorageStatsRequest, Handle);
         hFunc(TEvCalculateStorageStatsResponse, Handle);
         cFunc(TEvents::TSystem::Poison, PassAway);
     )
@@ -136,22 +139,27 @@ public:
     void Handle(TEvControllerUpdateSystemViews::TPtr& ev) {
         auto *msg = ev->Get();
         auto& newState = msg->State;
-        Merge(State.PDisks, newState.PDisks, msg->DeletedPDisks, PDiskIndex);
+
+        // Recalculate promptly when a PDisk, a group or a storage pool is added or removed, so that a cluster
+        // that is being set up or extended does not show stale stats until the periodic recalculation.
+        // Changes within existing entities, such as metrics or statuses, wait for the periodic recalculation.
+        // So do VSlot changes on their own: the slots of a new group arrive together with the group, and a slot
+        // that moves between PDisks affects the stats too little to recalculate for.
+        bool entitiesChanged = Merge(State.PDisks, newState.PDisks, msg->DeletedPDisks, PDiskIndex);
         Merge(State.VSlots, newState.VSlots, msg->DeletedVSlots, VSlotIndex);
-        Merge(State.Groups, newState.Groups, msg->DeletedGroups, GroupIndex);
-        Merge(State.StoragePools, newState.StoragePools, msg->DeletedStoragePools, StoragePoolIndex);
+        entitiesChanged |= Merge(State.Groups, newState.Groups, msg->DeletedGroups, GroupIndex);
+        entitiesChanged |= Merge(State.StoragePools, newState.StoragePools, msg->DeletedStoragePools, StoragePoolIndex);
         HostRecords = std::move(msg->HostRecords);
         GroupReserveMin = msg->GroupReserveMin;
         GroupReservePart = msg->GroupReservePart;
 
-        if (InitialCalculation) {
-            if (State && HostRecords) {
-                // First time we receive complete BSC state, we need to run storage stats calculator.
-                // We do it here to avoid running it before we have all the data.
-                // Consecutive runs will be scheduled by TEvCalculateStorageStatsRequest event.
+        if (HostRecords && (InitialCalculation || entitiesChanged)) {
+            // Empty collections are valid, so the first calculation does not wait for them to be filled.
+            if (InitialCalculation) {
                 InitialCalculation = false;
-                RunStorageStatsCalculator();
+                Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
             }
+            RunStorageStatsCalculator();
         }
     }
 
@@ -163,8 +171,12 @@ public:
         TActorBootstrapped::PassAway();
     }
 
+    // Returns true if the number of entities has changed. Sizes are compared instead of tracking keys because
+    // static entities are reported as deleted and added in the same update. An update that adds and removes
+    // the same number of entities is not detected and is left to the periodic recalculation.
     template<typename TDest, typename TSrc, typename TDeleted, typename TIndex>
-    void Merge(TDest& dest, TSrc& src, const TDeleted& deleted, TIndex& index) {
+    bool Merge(TDest& dest, TSrc& src, const TDeleted& deleted, TIndex& index) {
+        const size_t sizeBefore = dest.size();
         for (const auto& key : deleted) {
             dest.erase(key);
             index.erase(key);
@@ -181,11 +193,11 @@ public:
         }
         Y_DEBUG_ABORT_UNLESS(index.size() == dest.size());
 #endif
+        return dest.size() != sizeBefore;
     }
 
     template <typename TResponse, typename TRequest, typename TIndex>
-    void Reply(TRequest& request, TIndex& index) {
-        const auto& record = request->Get()->Record;
+    THolder<TResponse> BuildResponse(const TRequest& record, const TIndex& index) {
         auto response = MakeHolder<TResponse>();
 
         auto begin = index.begin();
@@ -207,29 +219,50 @@ public:
             }
         }
 
-        for (; begin != end; ++begin) {
+        for (; begin != index.end(); ++begin) {
+            if (end != index.end() && !(begin->first < end->first)) {
+                break;
+            }
             auto* entry = response->Record.AddEntries();
             FillKey(entry->MutableKey(), begin->first);
             entry->MutableInfo()->CopyFrom(*begin->second);
         }
 
-        Send(request->Sender, response.Release());
+        return response;
     }
 
     void Handle(TEvSysView::TEvGetPDisksRequest::TPtr& ev) {
-        Reply<TEvSysView::TEvGetPDisksResponse>(ev, PDiskIndex);
+        Send(ev->Sender, BuildResponse<TEvSysView::TEvGetPDisksResponse>(ev->Get()->Record, PDiskIndex).Release());
     }
 
     void Handle(TEvSysView::TEvGetVSlotsRequest::TPtr& ev) {
-        Reply<TEvSysView::TEvGetVSlotsResponse>(ev, VSlotIndex);
+        const auto& request = ev->Get()->Record;
+        auto response = BuildResponse<TEvSysView::TEvGetVSlotsResponse>(request, VSlotIndex);
+        if (request.GetIncludeDDiskPoolNames()) {
+            for (auto& entry : *response->Record.MutableEntries()) {
+                auto* slot = entry.MutableInfo();
+                if (!slot->GetDDisk()) {
+                    continue;
+                }
+                const auto group = GroupIndex.find(TGroupId::FromValue(slot->GetGroupId()));
+                if (group == GroupIndex.end()) {
+                    continue;
+                }
+                const TBoxStoragePoolId poolId(group->second->GetBoxId(), group->second->GetStoragePoolId());
+                if (const auto pool = StoragePoolIndex.find(poolId); pool != StoragePoolIndex.end() && pool->second->HasName()) {
+                    slot->SetStoragePoolName(pool->second->GetName());
+                }
+            }
+        }
+        Send(ev->Sender, response.Release());
     }
 
     void Handle(TEvSysView::TEvGetGroupsRequest::TPtr& ev) {
-        Reply<TEvSysView::TEvGetGroupsResponse>(ev, GroupIndex);
+        Send(ev->Sender, BuildResponse<TEvSysView::TEvGetGroupsResponse>(ev->Get()->Record, GroupIndex).Release());
     }
 
     void Handle(TEvSysView::TEvGetStoragePoolsRequest::TPtr& ev) {
-        Reply<TEvSysView::TEvGetStoragePoolsResponse>(ev, StoragePoolIndex);
+        Send(ev->Sender, BuildResponse<TEvSysView::TEvGetStoragePoolsResponse>(ev->Get()->Record, StoragePoolIndex).Release());
     }
 
     void Handle(TEvSysView::TEvGetStorageStatsRequest::TPtr& ev) {
@@ -242,8 +275,20 @@ public:
         Send(ev->Sender, response.release());
     }
 
+    void Handle(TEvCalculateStorageStatsRequest::TPtr&) {
+        // A calculation in progress works on a copy of the state taken when it started, which may be stale by now,
+        // so RunStorageStatsCalculator() requests a rerun right after it. The request is a flag: however many
+        // ticks and updates arrive meanwhile, there is at most one calculation running and one pending.
+        RunStorageStatsCalculator();
+        Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
+    }
+
     void RunStorageStatsCalculator() {
+        if (!HostRecords) {
+            return; // The calculator needs host records to place PDisks; the periodic recalculation retries.
+        }
         if (StorageStatsCalculatorId) {
+            StorageStatsCalculationPending = true;
             return;
         }
 
@@ -255,8 +300,6 @@ public:
             GroupReservePart);
 
         StorageStatsCalculatorId = RunInBatchPool(ctx, actor.release());
-
-        Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
     }
 
     void Handle(TEvCalculateStorageStatsResponse::TPtr& ev) {
@@ -264,6 +307,9 @@ public:
         StorageStats = std::move(response.StorageStats);
         UpdateStorageStatsCounters(StorageStats);
         StorageStatsCalculatorId = TActorId();
+        if (std::exchange(StorageStatsCalculationPending, false)) {
+            RunStorageStatsCalculator();
+        }
     }
 
     void UpdateStorageStatsCounters(const std::vector<NKikimrSysView::TStorageStatsEntry>& storageStats) {
@@ -308,11 +354,24 @@ public:
     }
 };
 
+IActor* CreateSystemViewsCollector(::NMonitoring::TDynamicCounterPtr counters) {
+    return new TSystemViewsCollector(std::move(counters));
+}
+
 IActor* TBlobStorageController::CreateSystemViewsCollector() {
-    return new TSystemViewsCollector(GetServiceCounters(AppData()->Counters, "storage_pool_stat"));
+    return NBsController::CreateSystemViewsCollector(GetServiceCounters(AppData()->Counters, "storage_pool_stat"));
 }
 
 void TBlobStorageController::ForwardToSystemViewsCollector(STATEFN_SIG) {
+    if (ev->GetTypeRewrite() == TEvSysView::EvGetStoragePoolsRequest &&
+            ev->Get<TEvSysView::TEvGetStoragePoolsRequest>()->Record.GetNbsDiscoveryOnly()) {
+        auto response = std::make_unique<TEvSysView::TEvGetStoragePoolsResponse>();
+        response->Record.SetHasDDiskPools(std::ranges::any_of(StoragePools, [](const auto& entry) {
+            return entry.second.DDisk;
+        }));
+        Send(ev->Sender, response.release(), 0, ev->Cookie);
+        return;
+    }
     TActivationContext::Forward(ev, SystemViewsCollectorId);
 }
 
@@ -347,12 +406,16 @@ void CopyInfo(NKikimrSysView::TPDiskInfo* info, const THolder<TBlobStorageContro
     if (pDiskInfo->Metrics.HasEnforcedDynamicSlotSize()) {
         info->SetEnforcedDynamicSlotSize(pDiskInfo->Metrics.GetEnforcedDynamicSlotSize());
     }
+    if (pDiskInfo->Metrics.HasUserChunkPoolSize()) {
+        info->SetUserChunkPoolSize(pDiskInfo->Metrics.GetUserChunkPoolSize());
+    }
     ui32 expectedSlotCount = 0;
     ui32 slotSizeInUnits = 0;
     pDiskInfo->ExtractInferredPDiskSettings(expectedSlotCount, slotSizeInUnits);
     info->SetExpectedSlotCount(expectedSlotCount);
     info->SetExpectedSlotSize(pDiskInfo->GetEffectiveExpectedSlotSize());
     info->SetNumActiveSlots(pDiskInfo->NumActiveDynamicSlots + pDiskInfo->StaticSlotUsage);
+    info->SetStaticSlotUsage(pDiskInfo->StaticSlotUsage);
     info->SetDecommitStatus(NKikimrBlobStorage::EDecommitStatus_Name(pDiskInfo->DecommitStatus));
     info->SetMaintenanceStatus(NKikimrBlobStorage::TMaintenanceStatus::E_Name(pDiskInfo->MaintenanceStatus));
     info->SetSlotSizeInUnits(slotSizeInUnits);
@@ -374,7 +437,9 @@ void SerializeVSlotInfo(NKikimrSysView::TVSlotInfo *pb, const TVDiskID& vdiskId,
         pb->SetAvailableSize(m.GetAvailableSize());
     }
     if (status) {
-        pb->SetStatusV2(NKikimrBlobStorage::EVDiskStatus_Name(*status));
+        // PhantomOnly is still reported, so the real state of the VDisk is visible anyway
+        const bool reportAsReady = phantomOnly && AppData()->FeatureFlags.GetReportPhantomsOnlyVDisksAsReady();
+        pb->SetStatusV2(NKikimrBlobStorage::EVDiskStatus_Name(reportAsReady ? NKikimrBlobStorage::READY : *status));
     }
     if (m.HasState()) {
         pb->SetState(NKikimrWhiteboard::EVDiskState_Name(m.GetState()));
@@ -399,14 +464,26 @@ void SerializeVSlotInfo(NKikimrSysView::TVSlotInfo *pb, const TVDiskID& vdiskId,
 }
 
 void CopyInfo(NKikimrSysView::TVSlotInfo* info, const THolder<TBlobStorageController::TVSlotInfo>& vSlotInfo,
-        const TBlobStorageController::TGroupInfo::TGroupFinder& /*finder*/, const TBridgeInfo* /*bridgeInfo*/) {
+        const TBlobStorageController::TGroupInfo::TGroupFinder& finder, const TBridgeInfo* /*bridgeInfo*/) {
     SerializeVSlotInfo(info, vSlotInfo->GetVDiskId(), vSlotInfo->Metrics, vSlotInfo->VDiskStatus,
         vSlotInfo->Kind, vSlotInfo->IsBeingDeleted(), vSlotInfo->IsReplicatingWithPhantomsOnly());
+    if (const auto* group = finder(vSlotInfo->GroupId)) {
+        info->SetDDisk(group->DDisk);
+    }
+}
+
+static void SetSpaceColor(NKikimrSysView::TGroupInfo *info, TStorageStatusFlags flags) {
+    // flags are merged over VDisks of the group, so this is the color of the worst one
+    if (const auto color = StatusFlagToValidSpaceColor(flags.Raw)) {
+        info->SetSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(*color));
+    }
 }
 
 void CopyInfo(NKikimrSysView::TGroupInfo* info, const THolder<TBlobStorageController::TGroupInfo>& groupInfo,
         const TBlobStorageController::TGroupInfo::TGroupFinder& finder, const TBridgeInfo *bridgeInfo) {
     info->SetGeneration(groupInfo->Generation);
+    info->SetDDisk(groupInfo->DDisk);
+    SetSpaceColor(info, groupInfo->StatusFlags);
     info->SetErasureSpeciesV2(TErasureType::ErasureSpeciesName(groupInfo->ErasureSpecies));
     info->SetBoxId(std::get<0>(groupInfo->StoragePoolId));
     info->SetStoragePoolId(std::get<1>(groupInfo->StoragePoolId));
@@ -442,7 +519,7 @@ void CopyInfo(NKikimrSysView::TGroupInfo* info, const THolder<TBlobStorageContro
 
     groupInfo->BridgePileId.CopyToProto(info, &std::decay_t<decltype(*info)>::SetBridgePileId);
 
-    if (groupInfo->BridgeProxyGroupId) {
+    if (groupInfo->BridgeProxyGroupId && !groupInfo->IsInlinePile()) { // inline pile is shown as an ordinary group
         groupInfo->BridgeProxyGroupId->CopyToProto(info, &std::decay_t<decltype(*info)>::SetProxyGroupId);
     }
 
@@ -462,6 +539,7 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
     info->SetErasureSpeciesV2(TErasureType::ErasureSpeciesName(poolInfo.ErasureSpecies));
     info->SetVDiskKindV2(NKikimrBlobStorage::TVDiskKind::EVDiskKind_Name(poolInfo.VDiskKind));
     info->SetKind(poolInfo.Kind);
+    info->SetBridgeMode(poolInfo.BridgeMode);
     info->SetNumGroups(poolInfo.NumGroups);
     if (poolInfo.EncryptionMode) {
         info->SetEncryptionMode(*poolInfo.EncryptionMode);
@@ -473,11 +551,24 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
         info->SetPathId(*poolInfo.PathItemId);
     }
 
-    info->SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(poolInfo.PDiskFilters));
-
-    TStringStream pdiskFilterData;
-    Save(&pdiskFilterData, poolInfo.PDiskFilters);
-    info->SetPDiskFilterData(pdiskFilterData.Str());
+    // StorageStats groups pools by the effective disk filter, including a dedicated pool's ownership constraint.
+    using TPool = TBlobStorageController::TStoragePoolInfo;
+    TPool::TPlacementFilters filters = poolInfo.GetPlacementFilters();
+    if (poolInfo.BackupPileName) {
+        TPool::TPDiskFilters dedicatedFilters;
+        for (TPool::TPDiskFilter filter : filters.Configured) {
+            NActorsInterconnect::TNodeLocation location;
+            if (filter.RequiredLocation) {
+                filter.RequiredLocation->Serialize(&location, false);
+            }
+            location.SetBridgePileName(*poolInfo.BackupPileName);
+            filter.SetLocation(TNodeLocation(location).GetSerializedLocation());
+            dedicatedFilters.insert(std::move(filter));
+        }
+        filters.Configured.swap(dedicatedFilters);
+    }
+    info->SetPDiskFilter(filters.ToString());
+    info->SetPDiskFilterData(filters.Serialize());
     info->SetDefaultGroupSizeInUnits(poolInfo.DefaultGroupSizeInUnits);
 }
 
@@ -550,9 +641,10 @@ void TBlobStorageController::UpdateSystemViews() {
                     SysViewChangedGroups.insert(*group->BridgeProxyGroupId);
                 }
                 if (group->BridgeGroupInfo) {
-                    for (const auto& pile : group->BridgeGroupInfo->GetBridgeGroupState().GetPile()) {
+                    NBridge::ForEachGroupPile(group->BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId,
+                            const NKikimrBridge::TGroupState::TPile& pile) {
                         SysViewChangedGroups.insert(TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId));
-                    }
+                    });
                 }
             }
         }
@@ -563,6 +655,17 @@ void TBlobStorageController::UpdateSystemViews() {
         CopyInfo(state.Groups, update->DeletedGroups, GroupMap, SysViewChangedGroups, finder, BridgeInfo.get());
         CopyInfo(state.StoragePools, update->DeletedStoragePools, StoragePools, SysViewChangedStoragePools, finder,
             BridgeInfo.get());
+        for (auto& [poolId, pb] : state.StoragePools) {
+            if (const auto poolState = DatabaseSpace.GetPoolState(poolId)) {
+                if (poolState->BestColor) {
+                    pb.SetBestSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(*poolState->BestColor));
+                }
+                if (poolState->WorstColor) {
+                    pb.SetWorstSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(*poolState->WorstColor));
+                }
+                pb.SetSpaceExhausted(poolState->Exhausted);
+            }
+        }
 
         // process static slots and static groups
         for (const auto& [pdiskId, pdisk] : StaticPDisks) {
@@ -581,6 +684,9 @@ void TBlobStorageController::UpdateSystemViews() {
                     if (pdisk.PDiskMetrics->HasEnforcedDynamicSlotSize()) {
                         pb->SetEnforcedDynamicSlotSize(pdisk.PDiskMetrics->GetEnforcedDynamicSlotSize());
                     }
+                    if (pdisk.PDiskMetrics->HasUserChunkPoolSize()) {
+                        pb->SetUserChunkPoolSize(pdisk.PDiskMetrics->GetUserChunkPoolSize());
+                    }
                 }
                 pb->SetStatusV2(NKikimrBlobStorage::EDriveStatus_Name(NKikimrBlobStorage::EDriveStatus::ACTIVE));
                 pb->SetDecommitStatus(NKikimrBlobStorage::EDecommitStatus_Name(NKikimrBlobStorage::EDecommitStatus::DECOMMIT_NONE));
@@ -595,6 +701,7 @@ void TBlobStorageController::UpdateSystemViews() {
                 pb->SetExpectedSlotSize(pdisk.GetEffectiveExpectedSlotSize());
                 pb->SetSlotSizeInUnits(slotSizeInUnits);
                 pb->SetNumActiveSlots(pdisk.StaticSlotUsage);
+                pb->SetStaticSlotUsage(pdisk.StaticSlotUsage);
             }
         }
         for (const auto& [vslotId, vslot] : StaticVSlots) {
@@ -624,12 +731,16 @@ void TBlobStorageController::UpdateSystemViews() {
                 const NKikimrBlobStorage::TVDiskMetrics zero;
                 std::vector<TGroupDiskInfo> disks;
                 std::vector<TPDiskId> pdiskIds;
+                TStorageStatusFlags statusFlags;
                 for (TActorId actorId : info->GetDynamicInfo().ServiceIdForOrderNumber) {
                     const auto& [nodeId, pdiskId, vdiskSlotId] = DecomposeVDiskServiceId(actorId);
                     const TVSlotId vslotId(nodeId, pdiskId, vdiskSlotId);
                     TGroupDiskInfo disk{nullptr, nullptr, 0, 0};
                     if (const auto it = StaticVSlots.find(vslotId); it != StaticVSlots.end()) {
                         disk.VDiskMetrics = it->second.VDiskMetrics ? &*it->second.VDiskMetrics : &zero;
+                        if (disk.VDiskMetrics->HasStatusFlags()) {
+                            statusFlags.Merge(disk.VDiskMetrics->GetStatusFlags());
+                        }
                     }
                     if (const auto it = PDisks.find(vslotId.ComprisingPDiskId()); it != PDisks.end()) {
                         disk.PDiskMetrics = &it->second->Metrics;
@@ -642,6 +753,7 @@ void TBlobStorageController::UpdateSystemViews() {
                     pdiskIds.emplace_back(nodeId, pdiskId);
                 }
                 CalculateGroupUsageStats(pb, disks, info->Type.GetErasure(), info->GroupSizeInUnits);
+                SetSpaceColor(pb, statusFlags);
 
                 pb->SetLayoutCorrect(group.IsLayoutCorrect(staticFinder));
 
@@ -651,7 +763,7 @@ void TBlobStorageController::UpdateSystemViews() {
 
                 info->GetBridgePileId().CopyToProto(pb, &NKikimrSysView::TGroupInfo::SetBridgePileId);
 
-                if (const auto& proxyGroupId = info->GetBridgeProxyGroupId()) {
+                if (const auto& proxyGroupId = info->GetBridgeProxyGroupId(); proxyGroupId && !info->IsInlinePile()) {
                     proxyGroupId->CopyToProto(pb, &NKikimrSysView::TGroupInfo::SetProxyGroupId);
                 }
             }
@@ -681,56 +793,46 @@ void TBlobStorageController::UpdateSystemViews() {
 
         for (auto& [groupId, g] : state.Groups) {
             if (const TGroupInfo *group = FindGroup(groupId); group && group->BridgeGroupInfo) {
-                aggr(g, group->BridgeGroupInfo->GetBridgeGroupState().GetPile() | std::views::transform([](const auto& pile) {
-                    return TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
-                }));
+                std::vector<TGroupId> pileGroupIds;
+                NBridge::ForEachGroupPile(group->BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId,
+                        const NKikimrBridge::TGroupState::TPile& pile) {
+                    pileGroupIds.push_back(TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId));
+                });
+                aggr(g, pileGroupIds);
             } else if (const auto it = StaticGroups.find(groupId); it != StaticGroups.end()) {
                 aggr(g, it->second.Info->GetBridgeGroupIds());
             }
         }
 
         for (auto& [groupId, g] : state.Groups) {
-            if (const auto it = BridgeSyncState.find(groupId); it != BridgeSyncState.end()) {
+            g.SetBridgeSyncStatus(GetBridgeSyncStatus(groupId));
+            if (const auto timestamp = GetBridgeSyncLastProgressTimestamp(groupId)) {
+                g.SetBridgeSyncLastProgressTimestamp(timestamp->GetValue());
+            }
+            if (const auto it = BridgeSyncState.find(groupId); it != BridgeSyncState.end() && it->second.ErrorCount) {
                 TBridgeSyncState& state = it->second;
                 g.SetBridgeSyncLastError(state.LastError);
                 g.SetBridgeSyncLastErrorTimestamp(state.LastErrorTimestamp.GetValue());
                 g.SetBridgeSyncFirstErrorTimestamp(state.FirstErrorTimestamp.GetValue());
                 g.SetBridgeSyncErrorCount(state.ErrorCount);
             }
-            if (const TGroupInfo *group = FindGroup(groupId); group && group->BridgeProxyGroupId && group->BridgePileId) {
-                if (const TGroupInfo *proxyGroup = FindGroup(*group->BridgeProxyGroupId); proxyGroup && proxyGroup->BridgeGroupInfo) {
-                    const auto& bridgeGroupState = proxyGroup->BridgeGroupInfo->GetBridgeGroupState();
-                    if (group->BridgePileId.GetPileIndex() < bridgeGroupState.PileSize()) {
-                        const auto& pile = bridgeGroupState.GetPile(group->BridgePileId.GetPileIndex());
-                        g.SetBridgeSyncStage(NKikimrBridge::TGroupState::EStage_Name(pile.GetStage()));
-                    }
-                }
-            } else if (const auto it = StaticGroups.find(groupId); it != StaticGroups.end() &&
-                    it->second.Info &&
-                    it->second.Info->Group &&
-                    it->second.Info->Group->HasBridgeProxyGroupId() &&
-                    it->second.Info->Group->HasBridgePileId()) {
-                if (const auto proxyIt = StaticGroups.find(TGroupId::FromProto(&it->second.Info->Group.value(),
-                            &NKikimrBlobStorage::TGroupInfo::GetBridgeProxyGroupId));
-                        proxyIt != StaticGroups.end() &&
-                        proxyIt->second.Info &&
-                        proxyIt->second.Info->Group &&
-                        proxyIt->second.Info->Group->HasBridgeGroupState()) {
-                    const auto& bridgeGroupState = proxyIt->second.Info->Group->GetBridgeGroupState();
-                    const auto bridgePileId = TBridgePileId::FromProto(&it->second.Info->Group.value(),
-                        &NKikimrBlobStorage::TGroupInfo::GetBridgePileId);
-                    if (bridgePileId.GetPileIndex() < bridgeGroupState.PileSize()) {
-                        const auto& pile = bridgeGroupState.GetPile(bridgePileId.GetPileIndex());
-                        g.SetBridgeSyncStage(NKikimrBridge::TGroupState::EStage_Name(pile.GetStage()));
+            ui64 currentRound = 0;
+            if (const auto* pile = FindBridgeSyncPile(groupId, &currentRound)) {
+                g.SetBridgeSyncStage(NKikimrBridge::TGroupState::EStage_Name(pile->GetStage()));
+                if (pile->GetStage() != NKikimrBridge::TGroupState::SYNCED && pile->GetBecameUnsyncedGeneration() == currentRound) {
+                    if (const auto remaining = GetBridgeSyncRemaining(*pile)) {
+                        g.SetBridgeSyncRemainingBytes(remaining->Bytes);
+                        g.SetBridgeSyncRemainingBytesComplete(remaining->Complete);
                     }
                 }
             }
             if (const auto it = TargetGroupToSyncerState.find(groupId); it != TargetGroupToSyncerState.end()) {
                 TSyncerState& syncerState = it->second;
+                g.SetBridgeSyncCopyBytesPerSecond(syncerState.CopyRate);
                 for (const auto& perNodeInfo : syncerState.NodeIds | std::views::values) {
                     if (perNodeInfo.Progress.BytesTotal) {
-                        const double progress = intmax_t(perNodeInfo.Progress.BytesDone) * 1'000'000 /
-                            perNodeInfo.Progress.BytesTotal * 1e-6;
+                        const auto bytesDone = Min(perNodeInfo.Progress.BytesDone, perNodeInfo.Progress.BytesTotal);
+                        const double progress = static_cast<double>(bytesDone) / perNodeInfo.Progress.BytesTotal;
                         if (!g.HasBridgeDataSyncProgress() || g.GetBridgeDataSyncProgress() < progress) {
                             g.SetBridgeDataSyncProgress(progress);
                         }

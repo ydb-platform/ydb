@@ -4,12 +4,15 @@
 IF (OS_EMSCRIPTEN)
     RECURSE(
         bridge_dict
+        echo
         log_parsing
         md5
+        profile
         sdk
         text
         trie
         types
+        yexception
     )
 ELSE()
     # Guest-side code that is plain C++ and worth testing on the host. The

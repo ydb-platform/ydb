@@ -11,7 +11,7 @@ namespace NSkiff {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-inline bool IsSimpleType(EWireType type)
+inline ESchemaKind GetSchemaKind(EWireType type)
 {
     switch (type) {
         case EWireType::Nothing:
@@ -34,10 +34,12 @@ inline bool IsSimpleType(EWireType type)
         case EWireType::Double:
         case EWireType::String32:
         case EWireType::StringVar:
+        case EWireType::Utf8Var:
         case EWireType::Yson32:
-            return true;
+            return ESchemaKind::Simple;
 
         case EWireType::StringFixed:
+            return ESchemaKind::StringFixed;
 
         case EWireType::Tuple:
         case EWireType::Variant8:
@@ -46,7 +48,7 @@ inline bool IsSimpleType(EWireType type)
         case EWireType::RepeatedVariant8:
         case EWireType::RepeatedVariant16:
         case EWireType::RepeatedBlockVar:
-            return false;
+            return ESchemaKind::Complex;
     }
     Y_ABORT();
 }
@@ -63,6 +65,13 @@ template <EWireType WireType>
 const TSkiffSchemaList& TComplexSchema<WireType>::GetChildren() const
 {
     return Elements_;
+}
+
+// Clones only this schema: the children are shared.
+template <EWireType WireType>
+TSkiffSchemaPtr TComplexSchema<WireType>::Clone() const
+{
+    return std::make_shared<TComplexSchema<WireType>>(*this);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

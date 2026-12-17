@@ -1,12 +1,14 @@
 #include "kqp_rm_service.h"
 
-#include <ydb/core/kqp/compile_service/kqp_warmup_compile_actor.h>
+#include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/domain.h>
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/statestorage.h>
-#include <ydb/core/cms/console/configs_dispatcher.h>
-#include <ydb/core/cms/console/console.h>
+#include <ydb/core/base/path.h>
+#include <ydb/core/cms/console/events/configs_dispatcher.h>
+#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/mon/mon.h>
@@ -142,15 +144,13 @@ public:
         return Available() >= amount;
     }
 
-    bool AcquireIfAvailable(ui64 value) {
-        if (!Has(value)) {
-            return false;
-        }
-        ForceAcquire(value);
-        return true;
+    // Whether a request of `value` may be charged: within the limit and, for an optional one, also within the
+    // spilling threshold (see GetMemoryAvailability). Has() goes first, a huge value must not reach the signed check.
+    bool Admits(ui64 value, bool optional) const {
+        return Has(value) && (!optional || GetMemoryAvailability() >= static_cast<i64>(value));
     }
 
-    // The unconditional counterpart of AcquireIfAvailable, for the memory arena: Used may go past Limit, which
+    // The charge itself, after Admits() or unconditionally for the memory arena: Used may go past Limit, which
     // Available() reads as 0 and the cookies as a negative availability.
     void ForceAcquire(ui64 value) {
         Used += value;
@@ -411,21 +411,49 @@ public:
                 return result;
             }
 
-            hasScanQueryMemory = TotalMemoryResource->AcquireIfAvailable(resources.Memory);
+            hasScanQueryMemory = TotalMemoryResource->Admits(resources.Memory, resources.Optional);
 
+            TIntrusivePtr<TMemoryResource> poolMemory;
             if (hasScanQueryMemory && tx.HasMemoryPoolLimit()) {
-                auto poolMemory = GetOrCreatePoolMemoryResource(tx.MakePoolId(), tx.MemoryPoolPercent);
+                poolMemory = GetOrCreatePoolMemoryResource(tx.MakePoolId(), tx.MemoryPoolPercent);
                 // the pool limit follows the latest tx that allocates from the pool
                 poolMemory->SetNewLimit(TotalMemoryResource->GetLimit(), tx.MemoryPoolPercent, TotalMemoryResource->GetOverPercent());
                 if (!poolMemory->HasSensors() && PoolSensorsEnabled()) {
                     poolMemory->AttachSensors(MakePoolSensors(Counters, tx.Database, tx.PoolId));
                 }
-                if (!poolMemory->AcquireIfAvailable(resources.Memory)) {
+                if (!poolMemory->Admits(resources.Memory, resources.Optional)) {
                     hasScanQueryMemory = false;
-                    TotalMemoryResource->Release(resources.Memory);
-                    poolMemory->RecordDenied();
+                    if (!resources.Optional) {
+                        poolMemory->RecordDenied();
+                    }
                 }
             }
+
+            // charged once both have admitted it, so that a refusal does not charge and release the node total: that would
+            // dip its cookie for a moment
+            if (hasScanQueryMemory) {
+                TotalMemoryResource->ForceAcquire(resources.Memory);
+                if (poolMemory) {
+                    poolMemory->ForceAcquire(resources.Memory);
+                }
+            }
+        }
+
+        // an optional request refused at the spilling threshold is the spilling signal of its caller, not a failure:
+        // not counted as one and not recorded in the tx (its last failed allocation is reported on OOM)
+        if (!hasScanQueryMemory && resources.Optional) {
+            Counters->RmOptionalMemoryRefused->Inc();
+            if (ActorSystem) {
+                YDB_LOG_DEBUG_CTX(*ActorSystem, "Optional memory refused at the spilling threshold",
+                    {"txId", txId},
+                    {"taskId", taskId},
+                    {"memory", resources.Memory});
+            }
+            TStringBuilder reason;
+            reason << "TxId: " << txId << ", taskId: " << taskId << ". Optional memory refused at the spilling threshold, requested: "
+                << resources.Memory;
+            result.SetError(NKikimrKqp::TEvStartKqpTasksResponse::NOT_ENOUGH_MEMORY, reason);
+            return result;
         }
 
         if (!hasScanQueryMemory) {
@@ -588,16 +616,40 @@ public:
         }
     }
 
+    ui32 GetAvailableExecutionUnits() const {
+        // Lowering the limit can leave more slots in use than it allows.
+        return std::max<i32>(0, ExecutionUnitsResource.load());
+    }
+
     TKqpLocalNodeResources GetLocalResources() const override {
         TKqpLocalNodeResources result;
 
         with_lock (Lock) {
-            result.ExecutionUnits = ExecutionUnitsResource.load();
-            result.Memory = TotalMemoryResource->Available();
+            result.ExecutionUnits = GetAvailableExecutionUnits();
+            result.Memory = HasQueryMemoryState.load() ? GetQueryMemoryAvailable() : TotalMemoryResource->Available();
             result.ExternalMemory = ArenaExternalMemory.load();
         }
 
         return result;
+    }
+
+    // The memory of the queries in the compute scheduler, see TEvQueryMemoryState. Returns true when it's changed.
+    bool SetQueryMemoryState(ui64 limit, ui64 usage) {
+        // all three are exchanged unconditionally - no short circuit
+        const bool firstState = !HasQueryMemoryState.exchange(true);
+        const bool limitChanged = PushedQueryMemoryLimit.exchange(limit) != limit;
+        const bool usageChanged = PushedQueryMemoryUsage.exchange(usage) != usage;
+        return firstState || limitChanged || usageChanged;
+    }
+
+    ui64 GetQueryMemoryLimit() const {
+        return PushedQueryMemoryLimit.load();
+    }
+
+    ui64 GetQueryMemoryAvailable() const {
+        const ui64 limit = PushedQueryMemoryLimit.load();
+        const ui64 usage = PushedQueryMemoryUsage.load();
+        return limit > usage ? limit - usage : 0;
     }
 
     std::shared_ptr<NMiniKQL::TComputationPatternLRUCache> GetPatternCache() override {
@@ -653,7 +705,7 @@ public:
         MaxNonParallelTasksExecutionLimit.store(config.GetMaxNonParallelTasksExecutionLimit());
         PreferLocalDatacenterExecution.store(config.GetPreferLocalDatacenterExecution());
         MaxNonParallelDataQueryTasksLimit.store(config.GetMaxNonParallelDataQueryTasksLimit());
-        EnableMemoryArena.store(config.GetEnableMemoryArena());
+        EnableMemoryArena.store(config.GetEnableMemoryArena() && !QueryMemoryScheduled.load());
         ExecutionUnitMemory.store(config.GetExecutionUnitMemory());
         // the thresholds are compared and summed as signed values, and a max below the min would make the arena
         // oscillate between growing and shrinking
@@ -977,6 +1029,10 @@ public:
     TActorId SelfId;
 
     std::atomic<ui64> QueryMemoryLimit;
+    // Pushed by the compute scheduler, see TEvQueryMemoryState
+    std::atomic<bool> HasQueryMemoryState = false;
+    std::atomic<ui64> PushedQueryMemoryLimit = 0;
+    std::atomic<ui64> PushedQueryMemoryUsage = 0;
     std::atomic<ui64> MkqlHeavyProgramMemoryLimit;
     std::atomic<ui64> MkqlLightProgramMemoryLimit;
     std::atomic<ui64> ChannelBufferSize;
@@ -1027,6 +1083,9 @@ public:
     };
     TMemoryArena Arena;
     std::atomic<bool> EnableMemoryArena = true;
+    // FeatureFlags.EnableComputeSchedulerMemory (with EnableResourcePoolsScheduler) as of the start: the memory of the
+    // queries and of their execution units is in the compute scheduler, so the arena has nothing to back and is disabled
+    std::atomic<bool> QueryMemoryScheduled = false;
     std::atomic<ui64> ExecutionUnitMemory = 0;
     std::atomic<ui64> MemoryArenaMinFreeSize = 0;
     std::atomic<ui64> MemoryArenaMaxFreeSize = 0;
@@ -1099,6 +1158,13 @@ public:
         YDB_LOG_DEBUG("Start KqpResourceManagerActor at with ResourceBroker",
             {"selfId", SelfId()},
             {"resourceBrokerId", ResourceBrokerId});
+
+        // The same decision as the compute scheduler makes on its start (see TComputeScheduler::IsMemoryEnabled)
+        const auto& featureFlags = AppData()->FeatureFlags;
+        if (featureFlags.GetEnableResourcePoolsScheduler() && featureFlags.GetEnableComputeSchedulerMemory()) {
+            ResourceManager->QueryMemoryScheduled.store(true);
+            ResourceManager->EnableMemoryArena.store(false);
+        }
 
         // Subscribe for tenant changes
         Send(MakeTenantPoolRootID(), new TEvents::TEvSubscribe);
@@ -1173,6 +1239,7 @@ private:
             hFunc(NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse, Handle);
             hFunc(TEvKqp::TEvKqpProxyPublishRequest, HandleWork);
             hFunc(TEvResourceBroker::TEvConfigResponse, HandleWork);
+            hFunc(TEvQueryMemoryState, HandleWork);
             hFunc(TEvResourceBroker::TEvResourceBrokerResponse, HandleWork);
             hFunc(TEvTenantPool::TEvTenantPoolStatus, HandleWork);
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleWork);
@@ -1229,6 +1296,12 @@ private:
             ResourceManager->SetTotalMemoryLimit(queueConfig.GetLimit().GetMemory());
             YDB_LOG_INFO("Total node memory for scan bytes",
                 {"queries", queueConfig.GetLimit().GetMemory()});
+        }
+    }
+
+    void HandleWork(TEvQueryMemoryState::TPtr& ev) {
+        if (ResourceManager->SetQueryMemoryState(ev->Get()->Limit, ev->Get()->Usage)) {
+            ResourceManager->FireResourcesPublishing();
         }
     }
 
@@ -1364,6 +1437,10 @@ private:
                         << (ResourceManager->EnableMemoryArena.load() ? "" : ", disabled")
                         << Endl;
                     str << "ExecutionUnits resource: " << ResourceManager->ExecutionUnitsResource.load() << Endl;
+                    if (ResourceManager->HasQueryMemoryState.load()) {
+                        str << "Query memory (compute scheduler): available " << ResourceManager->GetQueryMemoryAvailable()
+                            << " of " << ResourceManager->GetQueryMemoryLimit() << Endl;
+                    }
                 }
                 str << "Last resource broker task id: " << ResourceManager->LastResourceBrokerTaskId.load() << Endl;
                 if (WbState.LastPublishTime) {
@@ -1518,14 +1595,25 @@ private:
             pool->SetAvailable(0);
         } else {
             with_lock (ResourceManager->Lock) {
-                payload.SetAvailableComputeActors(ResourceManager->ExecutionUnitsResource.load()); // legacy
-                payload.SetTotalMemory(ResourceManager->TotalMemoryResource->GetLimit()); // legacy
-                payload.SetUsedMemory(ResourceManager->TotalMemoryResource->GetLimit() - ResourceManager->TotalMemoryResource->Available()); // legacy
+                // The memory of the queries: of the compute scheduler, once it pushes its state, otherwise of the
+                // resource manager itself
+                const bool fromScheduler = ResourceManager->HasQueryMemoryState.load();
+                const ui64 memoryLimit = fromScheduler
+                    ? ResourceManager->GetQueryMemoryLimit()
+                    : ResourceManager->TotalMemoryResource->GetLimit();
+                const ui64 memoryAvailable = fromScheduler
+                    ? ResourceManager->GetQueryMemoryAvailable()
+                    : ResourceManager->TotalMemoryResource->Available();
 
-                payload.SetExecutionUnits(ResourceManager->ExecutionUnitsResource.load());
+                const ui32 executionUnits = ResourceManager->GetAvailableExecutionUnits();
+                payload.SetAvailableComputeActors(executionUnits); // legacy
+                payload.SetTotalMemory(memoryLimit); // legacy
+                payload.SetUsedMemory(memoryLimit - memoryAvailable); // legacy
+
+                payload.SetExecutionUnits(executionUnits);
                 auto* pool = payload.MutableMemory()->Add();
                 pool->SetPool(1); // legacy ScanQuery pool id
-                pool->SetAvailable(ResourceManager->TotalMemoryResource->Available());
+                pool->SetAvailable(memoryAvailable);
             }
         }
 

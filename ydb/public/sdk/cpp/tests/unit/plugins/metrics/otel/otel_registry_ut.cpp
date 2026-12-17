@@ -119,6 +119,12 @@ TEST(OtelRegistryCaching, CounterAndHistogramAreAlsoCached) {
     EXPECT_EQ(h1.get(), h2.get());
 }
 
+TEST(OtelRegistryCaching, OtelCounterIsADeltaCounter) {
+    auto f = MakeFixture();
+
+    EXPECT_NE(std::dynamic_pointer_cast<IDeltaCounter>(f.Registry->Counter("test.counter", {}, "d", "1")), nullptr);
+}
+
 
 TEST(OtelRegistryGaugeBehaviour, RepeatedSetReplacesUnderlyingValue) {
     auto f = MakeFixture();

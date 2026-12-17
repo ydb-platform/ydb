@@ -3,6 +3,7 @@
 #include "events.h"
 #include "nbs_dbg_like_alloc_helper.h"
 #include "nbs_dbg_like_load_defs.h"
+#include "nbs_dbg_like_range_coordinator.h"
 
 #include "service_actor.h"
 
@@ -33,7 +34,6 @@
 #include <ydb/library/wilson_ids/wilson.h>
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
-#include <library/cpp/containers/absl/flat_hash_set.h>
 #include <library/cpp/http/fetch/httpheader.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <library/cpp/monlib/dynamic_counters/percentile/percentile_lg.h>
@@ -51,18 +51,13 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
-#include <deque>
 #include <expected>
 #include <map>
 #include <set>
 #include <tuple>
 #include <utility>
 
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-#define LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
-#define LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] " << stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
 
 namespace NKikimr::NNbsDbgLike {
 
@@ -79,6 +74,15 @@ constexpr ui32 kBscRetryLimit = 5;
 constexpr TDuration kBscRetryInitialBackoff = TDuration::MilliSeconds(500);
 constexpr TDuration kBscRetryMaxBackoff = TDuration::Seconds(10);
 constexpr ui64 kInitialDDiskSessionSeqNo = 1;
+
+TString DDiskStatusText(NKikimrBlobStorage::NDDisk::TReplyStatus::E status, TStringBuf reason) {
+    TStringBuilder out;
+    out << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(status);
+    if (reason) {
+        out << ": " << reason;
+    }
+    return TString(out);
+}
 
 // Auto-disable per-peer counters at this many DBGs (10 wires per DBG quickly
 // blows up Solomon scrape size). Honour an explicit user setting first.
@@ -97,7 +101,9 @@ using TPeerBitset = std::bitset<kHostsPerDbgMax>;
 // Mask with bits [0, kPrimaryHostsPerDbg) set.
 static const TPeerBitset kAllPrimaryHostsMask = [] {
     TPeerBitset mask;
-    mask.set(0, kPrimaryHostsPerDbg);
+    for (ui32 k = 0; k < kPrimaryHostsPerDbg; ++k) {
+        mask.set(k);
+    }
     return mask;
 }();
 
@@ -112,6 +118,8 @@ struct TWriteInfo {
     NActors::TMonotonic WriteStart;
 
     TPeerBitset WriteRequested;
+    TPeerBitset WriteResponded;
+    TPeerBitset WriteAmbiguous;
     TPeerBitset WriteConfirmed;
     TPeerBitset FlushDesired;
     TPeerBitset FlushRequested;
@@ -126,6 +134,10 @@ struct TWriteInfo {
     NActors::TActorId OriginActor;
     ui64              OriginCookie = 0;
     bool              ReplySent = false;
+    bool WriteFailed = false;
+    bool WriteFinalized = false;
+    TActorId WriteReplyActor;
+    TString WriteError;
 
     NWilson::TSpan Span;
 };
@@ -285,16 +297,22 @@ struct TPerDbgState {
     absl::flat_hash_map<NKikimrBlobStorage::NDDisk::TDDiskId, ui32, TDDiskIdHash, TDDiskIdEqual> PbIndexById;
 
     absl::flat_hash_map<ui64, TWriteInfo> Lsns;
-    absl::flat_hash_set<ui64> ReadyToErase;
 
-    // FIFO work queues so DoFlush/DoErase touch only actionable LSNs (O(batch))
-    // instead of scanning all of Lsns / ReadyToErase on every completion.
-    std::deque<ui64> PendingFlush;
-    std::deque<ui64> PendingErase;
-
-    // Per-vChunk slot tracking; slot = offsetInVChunk / IoSizeBytes.
-    std::vector<absl::flat_hash_map<ui32, ui64>> InflightLsnAtSlot;
+    // Acceptance order, visible versions, read pins, and cohort admission.
+    // Actionable queues contain only the oldest eligible version of a slot.
+    TSlotIoCoordinator Slots;
+    TMaintenanceScheduler Scheduler;
     std::vector<TDynBitMap> FlushedSlots;
+
+    struct TVChunkActivity {
+        ui64 IncompleteWrites = 0;
+        ui64 SyncSegments = 0;
+
+        bool IsIdle() const {
+            return !IncompleteWrites && !SyncSegments;
+        }
+    };
+    std::vector<TVChunkActivity> VChunkActivity;
 
     std::array<ui32, kPrimaryHostsPerDbg> InFlightTo = {};
     ui32 WritesInFlight = 0;
@@ -333,6 +351,7 @@ struct TFlushBatch {
     ui8  Sink = 0;            // k in [0..kPrimaryHostsPerDbg)
     std::vector<ui64> Lsns;
     NActors::TMonotonic SentAt;
+    TActorId ReplyActor;
 };
 
 struct TEraseBatch {
@@ -340,6 +359,7 @@ struct TEraseBatch {
     ui8  Sink = 0;            // k in [0..kHostsPerDbgMax)
     std::vector<ui64> Lsns;
     NActors::TMonotonic SentAt;
+    TActorId ReplyActor;
 };
 
 struct TReadInflight {
@@ -348,6 +368,9 @@ struct TReadInflight {
     bool IsPb = true;
     ui32 Size = 0;
     NActors::TMonotonic SentAt;
+    TActorId ReplyActor;
+    TSlotIoCoordinator::TSlot Slot;
+    ui64 Lsn = 0;
 
     // v2: load-actor origin so the worker can hand the TNbsReadResult back.
     // Zero TActorId means "internal read" (none today; reserved for future).
@@ -361,6 +384,48 @@ struct TDecodedAddress {
     ui32 DbgIndex = 0;
     ui32 VChunkIndex = 0;
     ui32 OffsetInVChunk = 0;
+};
+
+// Tablet-local drain protocol. Configuration generations identify installation
+// acknowledgements; drain epochs identify the accepted work being retired.
+struct TEvDbgDrain {
+    enum EEv {
+        EvDrain = EventSpaceBegin(TEvents::ES_PRIVATE) + 100,
+        EvDrained,
+        EvTick,
+        EvContinue,
+        EvIdleCleanup,
+    };
+
+    struct TEvDrain : TEventLocal<TEvDrain, EvDrain> {
+        ui64 Epoch;
+        bool Stop;
+
+        TEvDrain(ui64 epoch, bool stop)
+            : Epoch(epoch)
+            , Stop(stop)
+        {}
+    };
+
+    struct TEvDrained : TEventLocal<TEvDrained, EvDrained> {
+        ui64 Epoch;
+
+        explicit TEvDrained(ui64 epoch)
+            : Epoch(epoch)
+        {}
+    };
+
+    struct TEvTick : TEventLocal<TEvTick, EvTick> {};
+
+    struct TEvContinue : TEventLocal<TEvContinue, EvContinue> {};
+
+    struct TEvIdleCleanup : TEventLocal<TEvIdleCleanup, EvIdleCleanup> {
+        ui64 Generation;
+
+        explicit TEvIdleCleanup(ui64 generation)
+            : Generation(generation) {
+        }
+    };
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -495,6 +560,10 @@ public:
             HFunc(NDDisk::TEvReadResult, HandleDDiskReadResult);
             HFunc(NKikimr::TEvUpdateMonitoring, HandleUpdateMonitoring);
 
+            hFunc(TEvDbgDrain::TEvDrain, HandleDrain);
+            hFunc(TEvDbgDrain::TEvTick, HandleDrainTick);
+            hFunc(TEvDbgDrain::TEvContinue, HandleMaintenance);
+            hFunc(TEvDbgDrain::TEvIdleCleanup, HandleIdleCleanup);
             cFunc(TEvents::TEvPoison::EventType, HandlePoison);
         }
     }
@@ -520,6 +589,16 @@ private:
     ui64 TotalLsns() const;
 
     void HandlePoison();
+    void HandleDrain(TEvDbgDrain::TEvDrain::TPtr& ev);
+    void HandleDrainTick(TEvDbgDrain::TEvTick::TPtr& ev);
+    void HandleMaintenance(TEvDbgDrain::TEvContinue::TPtr& ev);
+    void ScheduleDrainTick();
+    void ScheduleIdleCleanup();
+    void InvalidateIdleCleanup();
+    void HandleIdleCleanup(TEvDbgDrain::TEvIdleCleanup::TPtr& ev);
+    void ScheduleMaintenanceContinuation();
+    void CheckDrained();
+    void FinishStop();
 
     // ---- Peer connect (the worker's own 10 peers) -------------------------
     void KickOffPeerConnect();
@@ -529,7 +608,9 @@ private:
     void HandlePeerRegistration(NDDisk::TEvRegisterPersistentBufferResult::TPtr& ev);
     void HandlePeerRegistrationProbe(NDDisk::TEvListPersistentBufferResult::TPtr& ev);
     void HandlePeerRegistrationRetry(TEvents::TEvWakeup::TPtr& ev) {
-        ConnectPeer(ev->Get()->Tag, true);
+        if (!Stopping) {
+            ConnectPeer(ev->Get()->Tag, true);
+        }
     }
     void PeerConnected(ui32 k, bool isPb);
     void HandlePeerDisconnect(NDDisk::TEvDisconnectResult::TPtr& ev);
@@ -567,9 +648,16 @@ private:
     void EnterState(TPerDbgState& dbg, EPBufferState s, int delta = +1);
     void UpdateLsnsTotal(TPerDbgState& dbg);
     void UpdateAvgPbFreeSpacePct(TPerDbgState& dbg);
-    void DoFlush(TPerDbgState& dbg);
-    void DoErase(TPerDbgState& dbg);
-    void BestEffortEraseAll(TPerDbgState& dbg);
+    TSlotIoCoordinator::TSlot SlotOf(const TWriteInfo& info) const;
+    void DriveFlushAdmission(TPerDbgState& dbg);
+    void DriveEraseAdmission(TPerDbgState& dbg);
+    void WakeFlush(TPerDbgState& dbg, TSlotIoCoordinator::TSlot slot);
+    void WakeErase(TPerDbgState& dbg, TSlotIoCoordinator::TSlot slot);
+    bool PumpFlush(TPerDbgState& dbg);
+    bool PumpErase(TPerDbgState& dbg);
+    void AccountFlushGate(const TPerDbgState& dbg, bool scheduled);
+    void AccountEraseGate(const TPerDbgState& dbg, bool scheduled);
+    void ReleaseErasedLsn(TPerDbgState& dbg, ui64 lsn);
     void AccountReadRequest(TPerDbgState& dbg, EOp op, ui32 size);
     bool SendPbRead(TPerDbgState& dbg, ui32 dbgIndex, ui64 lsn,
         const TWriteInfo& info, const TActorId& origin, ui64 originCookie,
@@ -586,8 +674,6 @@ private:
 
     static ui32 LocateInPbIds(const TPerDbgState& dbg,
         const NKikimrBlobStorage::NDDisk::TDDiskId& id);
-    static void ClearInflightSlotIfMatches(TPerDbgState& dbg,
-        const TWriteInfo& info, ui64 lsn);
     static void RegisterPeerOpCounters(TPeerCounters& pc,
         const TIntrusivePtr<::NMonitoring::TDynamicCounters>& peerGroup, EOp op);
     static void BumpPeerRequest(TPerDbgState& dbg, ui32 peerIndex, EOp op);
@@ -608,6 +694,8 @@ private:
         std::optional<NDDisk::TConnectionToken> Token;
         bool Connected = false;
         bool ConnectInFlight = false;
+        bool DisconnectInFlight = false;
+        TActorId RuntimeActor;
     };
     std::array<TPeerConnState, kHostsPerDbgMax> DD;
     std::array<TPeerConnState, kHostsPerDbgMax> PB;
@@ -624,6 +712,17 @@ private:
 
     ui64 LsnsTotalAll = 0;   // == Dbg.Lsns.size() for this worker
     ui64 SequenceGenerator = 0;
+
+    bool Draining = false;
+    bool Stopping = false;
+    bool Disconnecting = false;
+    bool DrainTickScheduled = false;
+    bool ContinuationQueued = false;
+    bool DrainAcknowledged = false;
+    bool NotifyDrained = false;
+    ui64 DrainEpoch = 0;
+    ui64 IdleCleanupGeneration = 0;
+    bool IdleCleanupScheduled = false;
 
     ui64 NextBatchCookie = 1;
     std::map<ui64, TFlushBatch> FlushInflight;
@@ -673,21 +772,24 @@ public:
     }
 
     bool HandleHook(STFUNC_SIG) override {
-        LOG_D("HandleHook ev type# " << ev->GetTypeRewrite()
-            << " name# " << ev->GetTypeName()
-            << " Sender# " << ev->Sender
-            << " Cookie# " << ev->Cookie);
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleHook ev",
+            {"type", ev->GetTypeRewrite()},
+            {"name", ev->GetTypeName()},
+            {"sender", ev->Sender},
+            {"cookie", ev->Cookie});
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvLoad::TEvNbsLoadTabletAllocateGroups, Handle);
             HFunc(TEvLoad::TEvNbsLoadTabletDelete, Handle);
             HFunc(TEvLoad::TEvNbsLoadTabletGetSummary, Handle);
             HFunc(TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult, Handle);
             HFunc(TEvLoad::TEvNbsDbgActorReady, Handle);
+            HFunc(TEvDbgDrain::TEvDrained, HandleWorkerDrained);
 
             // Proxy: route the per-request work to the per-DBG worker actors.
             HFunc(TEvLoad::TEvNbsWrite, HandleNbsWrite);
             HFunc(TEvLoad::TEvNbsRead, HandleNbsRead);
             HFunc(TEvLoad::TEvConfigureTablet, HandleConfigureTablet);
+            HFunc(TEvLoad::TEvConfigureTabletResult, HandleConfigurationResult);
 
             case TEvents::TEvWakeup::EventType: {
                 auto* msg = ev->Get<TEvents::TEvWakeup>();
@@ -772,29 +874,30 @@ public:
             NTabletPipe::CloseClient(SelfId(), BscPipeClient);
             BscPipeClient = TActorId();
         }
-        if (Counters) {
-            Counters->ResetCounters();
-        }
+        // Workers retain their counters until their accepted I/O retires.
     }
 
     void OnDetach(const TActorContext& ctx) override {
-        LOG_N("OnDetach TabletId# " << TabletID()
-            << " Generation# " << Generation());
+        YDB_LOG_NOTICE("[NbsLoadTablet] OnDetach",
+            {"tabletId", TabletID()},
+            {"generation", Generation()});
         Cleanup();
         NKeyValue::TKeyValueFlat::OnDetach(ctx);
     }
 
     void OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActorContext& ctx) override {
-        LOG_N("OnTabletDead TabletId# " << TabletID()
-            << " Generation# " << Generation()
-            << " Reason# " << ev->Get()->Reason);
+        YDB_LOG_NOTICE("[NbsLoadTablet] OnTabletDead",
+            {"tabletId", TabletID()},
+            {"generation", Generation()},
+            {"reason", ev->Get()->Reason});
         Cleanup();
         NKeyValue::TKeyValueFlat::OnTabletDead(ev, ctx);
     }
 
     void PassAway() override {
-        LOG_N("PassAway TabletId# " << TabletID()
-            << " Generation# " << Generation());
+        YDB_LOG_NOTICE("[NbsLoadTablet] PassAway",
+            {"tabletId", TabletID()},
+            {"generation", Generation()});
         Cleanup();
         NKeyValue::TKeyValueFlat::PassAway();
     }
@@ -825,9 +928,10 @@ private:
     // TEvConnect from KickOffPeerConnect) gets its reply routed to the
     // executor, which has no handler for it and silently drops it.
     void OnLoadComplete(const TActorContext& ctx) {
-        LOG_I("Load complete TabletId# " << TabletID()
-            << " Phase# " << Phase
-            << " Dbgs# " << Dbgs.size());
+        YDB_LOG_INFO("[NbsLoadTablet] Load complete",
+            {"tabletId", TabletID()},
+            {"phase", Phase},
+            {"dbgs", Dbgs.size()});
         SignalTabletActive(SelfId());
         EmitPhaseGauge();
         if (Phase == ETabletPhase::Ready) {
@@ -873,6 +977,51 @@ private:
 
     void HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TActorContext& ctx);
     void HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev, const TActorContext& ctx);
+    TActorId ConfigurationRequester;
+    ui64 ConfigurationCookie = 0;
+    ui64 ConfigurationId = 0;
+    ui64 ConfigurationGeneration = 0;
+    THashSet<TActorId> ConfigurationPending;
+    THashSet<TActorId> DrainPending;
+    ui64 DrainEpoch = 0;
+    bool Reconfiguring = false;
+    bool BscDeallocAuthorized = false;
+    std::optional<NKikimr::TEvLoadTestRequest::TNbsDbgLikeLoad::TConfigureTablet> PendingConfiguration;
+
+    void BeginWorkerDrain(const TActorContext& ctx);
+    void HandleWorkerDrained(TEvDbgDrain::TEvDrained::TPtr& ev, const TActorContext& ctx);
+    void FinishWorkerDrain(const TActorContext& ctx);
+    void InstallConfiguration(const TActorContext& ctx);
+
+    void ReplyConfiguration(bool success, const TString& error, const TActorContext& ctx) {
+        if (ConfigurationRequester) {
+            auto reply = std::make_unique<TEvLoad::TEvConfigureTabletResult>();
+            reply->Record.SetConfigurationId(ConfigurationId);
+            reply->Record.SetSuccess(success);
+            reply->Record.SetError(error);
+            ctx.Send(ConfigurationRequester, reply.release(), 0, ConfigurationCookie);
+            ConfigurationRequester = {};
+        }
+    }
+
+    void HandleConfigurationResult(TEvLoad::TEvConfigureTabletResult::TPtr& ev, const TActorContext& ctx) {
+        if (!Reconfiguring || !PendingConfiguration || !DrainPending.empty()
+                || ev->Cookie != ConfigurationGeneration
+                || ev->Get()->Record.GetConfigurationId() != PendingConfiguration->GetConfigurationId()
+                || !ConfigurationPending.erase(ev->Sender)) {
+            return;
+        }
+        if (!ev->Get()->Record.GetSuccess()) {
+            ReplyConfiguration(false, "DBG rejected configuration", ctx);
+            ConfigurationPending.clear();
+        } else if (ConfigurationPending.empty()) {
+            RecomputeRouting(*PendingConfiguration);
+            Reconfiguring = false;
+            PendingConfiguration.reset();
+            ReplyConfiguration(true, {}, ctx);
+        }
+    }
+
     void HandleConfigureTablet(TEvLoad::TEvConfigureTablet::TPtr& ev, const TActorContext& ctx);
 
     void SendBscAllocate(const TActorContext& ctx, bool dealloc);
@@ -911,6 +1060,7 @@ private:
     TActorId BscPipeClient;
     bool BscRetryScheduled = false;
     ui32 BscRetryAttempts = 0;
+    ui64 BscRequestGeneration = 0;
     bool BscDeallocInFlight = false;  // distinguishes alloc vs dealloc in retry
     TInstant BscRequestSentAt;
 
@@ -1026,17 +1176,16 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (!DroppedDbgIndices.empty()) {
-            LOG_E("Dropped " << DroppedDbgIndices.size()
-                << " malformed Dbgs row(s) at boot — first index "
-                << DroppedDbgIndices.front()
-                << "; tablet rolls back to UNINITIALIZED so the user can re-Create.");
+            YDB_LOG_ERROR("[NbsLoadTablet] Dropped malformed Dbgs row(s) at boot — first index tablet rolls back to UNINITIALIZED so the user can re-Create",
+                {"droppedDbgIndicesSize", DroppedDbgIndices.size()},
+                {"droppedDbgIndicesFront", DroppedDbgIndices.front()});
         }
         Self->AllocConfigSerialized = std::move(AllocConfigSerialized);
 
         bool malformedConfig = false;
         if (!Self->AllocConfigSerialized.empty()) {
             if (!Self->AllocConfig.ParseFromString(Self->AllocConfigSerialized)) {
-                LOG_E("Malformed AllocConfig blob in tablet schema; rolling back to UNINITIALIZED");
+                YDB_LOG_ERROR("[NbsLoadTablet] Malformed AllocConfig blob in tablet schema; rolling back to UNINITIALIZED");
                 malformedConfig = true;
             }
         }
@@ -1049,9 +1198,9 @@ public:
         bool hasGap = false;
         for (ui32 i = 0; i < Dbgs.size(); ++i) {
             if (Dbgs[i].DbgIndex != i) {
-                LOG_E("Gap in loaded Dbgs at position " << i
-                    << " (DbgIndex=" << Dbgs[i].DbgIndex
-                    << "); rolling back to UNINITIALIZED so the user can re-Create.");
+                YDB_LOG_ERROR("[NbsLoadTablet] Gap in loaded Dbgs at position rolling back to UNINITIALIZED so the user can re-Create",
+                    {"i", i},
+                    {"dbgIndex", Dbgs[i].DbgIndex});
                 hasGap = true;
                 break;
             }
@@ -1193,6 +1342,11 @@ public:
         // credentials are derived from the BSC alloc state we just cleared)
         // and reset all tablet-side state.
         Self->PoisonDbgActors();
+        Self->Reconfiguring = false;
+        Self->PendingConfiguration.reset();
+        Self->ConfigurationPending.clear();
+        Self->DrainPending.clear();
+        Self->BscDeallocAuthorized = false;
         Self->ActiveDbgs = 0;
         Self->IoSizeBytes = 0;
         Self->BytesPerDbg = 0;
@@ -1235,6 +1389,10 @@ void TNbsDbgLikeLoadTablet::EmitPhaseGauge() {
     if (PhaseGauge) {
         PhaseGauge->Set(static_cast<ui32>(Phase));
     }
+    if (Counters) {
+        auto life = Counters->GetSubgroup("subsystem", "lifecycle_worker");
+        life->GetCounter("DbgsAllocated", false)->Set(Dbgs.size());
+    }
 }
 
 // ---- TEvCreate -----------------------------------------------------------
@@ -1243,9 +1401,10 @@ void TNbsDbgLikeLoadTablet::Handle(TEvLoad::TEvNbsLoadTabletAllocateGroups::TPtr
     const TActorContext& ctx)
 {
     EnsureCounters(ctx);
-    LOG_N("Create request TabletId# " << TabletID()
-        << " Sender# " << ev->Sender
-        << " Phase# " << Phase);
+    YDB_LOG_NOTICE("[NbsLoadTablet] Create request",
+        {"tabletId", TabletID()},
+        {"sender", ev->Sender},
+        {"phase", Phase});
 
     auto reply = [&](NKikimr::ENbsLoadTabletStatus s, const TString& err = {}) {
         auto r = std::make_unique<TEvLoad::TEvNbsLoadTabletAllocateGroupsResult>();
@@ -1309,23 +1468,25 @@ void TNbsDbgLikeLoadTablet::SendBscAllocate(const TActorContext& ctx, bool deall
     if (!BscPipeClient) {
         BscPipeClient = ctx.Register(NTabletPipe::CreateClient(
             ctx.SelfID, MakeBSControllerID()));
-        LOG_D("Created BSC pipe client TabletId# " << TabletID()
-            << " BscPipeClient# " << BscPipeClient);
+        YDB_LOG_DEBUG("[NbsLoadTablet] Created BSC pipe client",
+            {"tabletId", TabletID()},
+            {"bscPipeClient", BscPipeClient});
     }
 
-    LOG_D("Send BSC " << (dealloc ? "deallocate" : "allocate")
-        << " request TabletId# " << TabletID()
-        << " NumDirectBlockGroups# " << AllocConfig.GetNumDirectBlockGroups()
-        << " Attempt# " << (BscRetryAttempts + 1));
+    YDB_LOG_DEBUG("[NbsLoadTablet] Send BSC request",
+        {"dealloc", dealloc},
+        {"tabletId", TabletID()},
+        {"numDirectBlockGroups", AllocConfig.GetNumDirectBlockGroups()},
+        {"attempt", (BscRetryAttempts + 1)});
     auto request = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
     BuildAllocateRequest(request->Record, AllocConfig, dealloc);
     BscRequestSentAt = ctx.Now();
-    NTabletPipe::SendData(ctx, BscPipeClient, request.release());
+    NTabletPipe::SendData(ctx, BscPipeClient, request.release(), ++BscRequestGeneration);
 }
 
 void TNbsDbgLikeLoadTablet::OnBscPipeBroken(const TActorContext& ctx) {
     BscPipeClient = TActorId();
-    if (Phase != ETabletPhase::Allocating && Phase != ETabletPhase::Deleting) {
+    if (Phase != ETabletPhase::Allocating && !(Phase == ETabletPhase::Deleting && BscDeallocAuthorized)) {
         return;
     }
     ScheduleBscRetry(ctx);
@@ -1349,19 +1510,22 @@ void TNbsDbgLikeLoadTablet::ScheduleBscRetry(const TActorContext& ctx) {
     if (backoff > kBscRetryMaxBackoff) {
         backoff = kBscRetryMaxBackoff;
     }
-    LOG_N("BSC retry " << BscRetryAttempts << " in " << backoff);
+    YDB_LOG_NOTICE("[NbsLoadTablet] BSC retry",
+        {"bscRetryAttempts", BscRetryAttempts},
+        {"backoff", backoff});
     BscRetryScheduled = true;
     ctx.Schedule(backoff, new TEvents::TEvWakeup(kWakeupBscRetry));
 }
 
 void TNbsDbgLikeLoadTablet::RetryBscOperation(const TActorContext& ctx) {
     BscRetryScheduled = false;
-    LOG_D("Retry BSC operation TabletId# " << TabletID()
-        << " Phase# " << Phase
-        << " Attempt# " << BscRetryAttempts);
+    YDB_LOG_DEBUG("[NbsLoadTablet] Retry BSC operation",
+        {"tabletId", TabletID()},
+        {"phase", Phase},
+        {"attempt", BscRetryAttempts});
     if (Phase == ETabletPhase::Allocating) {
         SendBscAllocate(ctx, /*dealloc=*/false);
-    } else if (Phase == ETabletPhase::Deleting) {
+    } else if (Phase == ETabletPhase::Deleting && BscDeallocAuthorized) {
         SendBscAllocate(ctx, /*dealloc=*/true);
     }
 }
@@ -1395,8 +1559,14 @@ void TNbsDbgLikeLoadTablet::FailPendingDelete(const TActorContext& ctx, const TS
         PendingDeleteReplyTo = TActorId();
         PendingDeleteCookie = 0;
     }
+    // Drained delete workers have disconnected and exited. A new run must
+    // configure replacement workers before the tablet admits more I/O.
+    BscDeallocAuthorized = false;
+    IoSizeBytes = 0;
+    BytesPerDbg = 0;
     // Roll back to READY so user can retry Delete.
     Phase = ETabletPhase::Ready;
+    SpawnDbgActors(ctx);
     EmitPhaseGauge();
     BscRetryAttempts = 0;
 }
@@ -1405,13 +1575,18 @@ void TNbsDbgLikeLoadTablet::Handle(
     TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult::TPtr& ev,
     const TActorContext& ctx)
 {
+    if (ev->Cookie != BscRequestGeneration
+            || (Phase == ETabletPhase::Deleting && !BscDeallocAuthorized)) {
+        return;
+    }
     const auto& rec = ev->Get()->Record;
 
     if (Phase == ETabletPhase::Deleting) {
         const auto status = rec.GetStatus();
         const bool ok = (status == NKikimrProto::OK || status == NKikimrProto::ALREADY);
-        LOG_D("BSC dealloc reply TabletId# " << TabletID()
-            << " Status# " << NKikimrProto::EReplyStatus_Name(status));
+        YDB_LOG_DEBUG("[NbsLoadTablet] BSC dealloc reply",
+            {"tabletId", TabletID()},
+            {"status", NKikimrProto::EReplyStatus_Name(status)});
         if (ok) {
             if (BscDeallocOk) {
                 BscDeallocOk->Inc();
@@ -1422,8 +1597,9 @@ void TNbsDbgLikeLoadTablet::Handle(
             }
             // Continue and clear local state anyway — the user can re-run if BSC
             // still has a phantom DBG (BSC tolerates re-dealloc).
-            LOG_E("BSC dealloc returned " << NKikimrProto::EReplyStatus_Name(status)
-                << " " << rec.GetErrorReason() << "; clearing local state regardless.");
+            YDB_LOG_ERROR("[NbsLoadTablet] BSC dealloc returned clearing local state regardless",
+                {"status", NKikimrProto::EReplyStatus_Name(status)},
+                {"errorReason", rec.GetErrorReason()});
         }
         Execute(CreateTxClearAll(), ctx);
         return;
@@ -1439,8 +1615,9 @@ void TNbsDbgLikeLoadTablet::Handle(
         return;
     }
 
-    LOG_D("BSC alloc parsed TabletId# " << TabletID()
-        << " Dbgs# " << parsed->size());
+    YDB_LOG_DEBUG("[NbsLoadTablet] BSC alloc parsed",
+        {"tabletId", TabletID()},
+        {"dbgs", parsed->size()});
     Execute(CreateTxStoreDbgs(std::move(*parsed)), ctx);
 }
 
@@ -1450,9 +1627,10 @@ void TNbsDbgLikeLoadTablet::Handle(TEvLoad::TEvNbsLoadTabletDelete::TPtr& ev,
     const TActorContext& ctx)
 {
     EnsureCounters(ctx);
-    LOG_N("Delete request TabletId# " << TabletID()
-        << " Sender# " << ev->Sender
-        << " Phase# " << Phase);
+    YDB_LOG_NOTICE("[NbsLoadTablet] Delete request",
+        {"tabletId", TabletID()},
+        {"sender", ev->Sender},
+        {"phase", Phase});
     auto reply = [&](NKikimr::ENbsLoadTabletStatus s, const TString& err = {}) {
         auto r = std::make_unique<TEvLoad::TEvNbsLoadTabletDeleteResult>();
         r->Record.SetStatus(s);
@@ -1465,23 +1643,32 @@ void TNbsDbgLikeLoadTablet::Handle(TEvLoad::TEvNbsLoadTabletDelete::TPtr& ev,
     if (Phase == ETabletPhase::Allocating || Phase == ETabletPhase::Deleting) {
         return reply(NBSLT_BUSY);
     }
-    if (Phase == ETabletPhase::Uninitialized) {
+    if (Phase == ETabletPhase::Uninitialized && AllocConfigSerialized.empty()) {
         return reply(NBSLT_OK);
     }
-    Y_DEBUG_ABORT_UNLESS(Phase == ETabletPhase::Ready);
+    Y_DEBUG_ABORT_UNLESS(Phase == ETabletPhase::Ready || Phase == ETabletPhase::Uninitialized);
 
     PendingDeleteReplyTo = ev->Sender;
     PendingDeleteCookie  = ev->Cookie;
+    ReplyConfiguration(false, "tablet is deleting", ctx);
+    ++ConfigurationGeneration;
+    ConfigurationPending.clear();
+    PendingConfiguration.reset();
+    Reconfiguring = false;
     Phase = ETabletPhase::Deleting;
+    BscDeallocAuthorized = false;
+    ++BscRequestGeneration;
     EmitPhaseGauge();
     BscRetryAttempts = 0;
-    SendBscAllocate(ctx, /*dealloc=*/true);
+    BeginWorkerDrain(ctx);
 }
 
 void TNbsDbgLikeLoadTablet::Handle(TEvLoad::TEvNbsLoadTabletGetSummary::TPtr& ev,
     const TActorContext& ctx)
 {
     auto r = std::make_unique<TEvLoad::TEvNbsLoadTabletGetSummaryResult>();
+    r->Record.SetAutomationProtocolVersion(1);
+    if (!AllocConfigSerialized.empty()) { *r->Record.MutableAllocation() = AllocConfig; }
     if (Phase == ETabletPhase::Uninitialized) {
         r->Record.SetStatus(NBSLT_NOT_INITIALIZED);
         r->Record.SetErrorReason("not initialized");
@@ -1541,9 +1728,10 @@ void TNbsDbgLikeLoadTablet::SpawnDbgActors(const TActorContext& ctx) {
     PoisonDbgActors();
     DbgActors.resize(Dbgs.size());
     DbgPbConnected.assign(Dbgs.size(), 0);
-    LOG_D("Spawn per-DBG worker actors TabletId# " << TabletID()
-        << " Generation# " << Generation()
-        << " Dbgs# " << Dbgs.size());
+    YDB_LOG_DEBUG("[NbsLoadTablet] Spawn per-DBG worker actors",
+        {"tabletId", TabletID()},
+        {"generation", Generation()},
+        {"dbgs", Dbgs.size()});
     for (ui32 i = 0; i < Dbgs.size(); ++i) {
         // Routing maps address -> position in DbgActors[], while workers identify
         // themselves by logical DbgIndex and GetSummary indexes DbgPbConnected by it.
@@ -1595,9 +1783,11 @@ void TNbsDbgLikeLoadTablet::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    LOG_T("Route NbsWrite Cookie# " << cookie << " Addr# " << msg.GetAddress()
-        << " Size# " << msg.GetSizeBytes());
-    if (Phase != ETabletPhase::Ready || IoSizeBytes == 0 || BytesPerDbg == 0) {
+    YDB_LOG_TRACE("[NbsLoadTablet] Route NbsWrite",
+        {"cookie", cookie},
+        {"addr", msg.GetAddress()},
+        {"size", msg.GetSizeBytes()});
+    if (Phase != ETabletPhase::Ready || Reconfiguring || IoSizeBytes == 0 || BytesPerDbg == 0) {
         Send(origin, new TEvLoad::TEvNbsWriteResult(NBSIO_TABLET_NOT_READY,
             "Phase not Ready or IoSizeBytes/BytesPerDbg not set"), 0, cookie);
         return;
@@ -1622,9 +1812,11 @@ void TNbsDbgLikeLoadTablet::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    LOG_T("Route NbsRead Cookie# " << cookie << " Addr# " << msg.GetAddress()
-        << " Size# " << msg.GetSizeBytes());
-    if (Phase != ETabletPhase::Ready || IoSizeBytes == 0 || BytesPerDbg == 0) {
+    YDB_LOG_TRACE("[NbsLoadTablet] Route NbsRead",
+        {"cookie", cookie},
+        {"addr", msg.GetAddress()},
+        {"size", msg.GetSizeBytes()});
+    if (Phase != ETabletPhase::Ready || Reconfiguring || IoSizeBytes == 0 || BytesPerDbg == 0) {
         Send(origin, new TEvLoad::TEvNbsReadResult(NBSIO_TABLET_NOT_READY,
             "Phase not Ready or IoSizeBytes/BytesPerDbg not set"), 0, cookie);
         return;
@@ -1641,38 +1833,104 @@ void TNbsDbgLikeLoadTablet::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
     TActivationContext::Send(ev->Forward(DbgActors[dbgIndex]));
 }
 
+void TNbsDbgLikeLoadTablet::BeginWorkerDrain(const TActorContext& ctx) {
+    ++DrainEpoch;
+    DrainPending.clear();
+    ConfigurationPending.clear();
+    for (const auto& actor : DbgActors) {
+        if (actor) {
+            DrainPending.insert(actor);
+            ctx.Send(actor, new TEvDbgDrain::TEvDrain(DrainEpoch, Phase == ETabletPhase::Deleting));
+        }
+    }
+    if (DrainPending.empty()) {
+        FinishWorkerDrain(ctx);
+    }
+}
+
+void TNbsDbgLikeLoadTablet::HandleWorkerDrained(
+    TEvDbgDrain::TEvDrained::TPtr& ev, const TActorContext& ctx)
+{
+    if ((!Reconfiguring && Phase != ETabletPhase::Deleting)
+            || ev->Get()->Epoch != DrainEpoch || !DrainPending.erase(ev->Sender)) {
+        return;
+    }
+    if (DrainPending.empty()) {
+        FinishWorkerDrain(ctx);
+    }
+}
+
+void TNbsDbgLikeLoadTablet::FinishWorkerDrain(const TActorContext& ctx) {
+    if (Phase == ETabletPhase::Deleting && !BscDeallocAuthorized) {
+        BscDeallocAuthorized = true;
+        SendBscAllocate(ctx, true);
+    } else if (Reconfiguring && PendingConfiguration) {
+        InstallConfiguration(ctx);
+    }
+}
+
+void TNbsDbgLikeLoadTablet::InstallConfiguration(const TActorContext& ctx) {
+    Y_ABORT_UNLESS(PendingConfiguration && DrainPending.empty());
+    for (const auto& actor : DbgActors) {
+        if (actor) {
+            ConfigurationPending.insert(actor);
+            auto event = std::make_unique<TEvLoad::TEvConfigureTablet>();
+            event->Record = *PendingConfiguration;
+            ctx.Send(actor, event.release(), 0, ConfigurationGeneration);
+        }
+    }
+    if (Counters) {
+        auto lsns = Counters->GetSubgroup("subsystem", "lsns");
+        lsns->GetCounter("MaxLsns", false)->Set(PendingConfiguration->GetMaxInflightLsns());
+        lsns->GetCounter("SyncGateThreshold", false)->Set(
+            Max<ui32>(1, PendingConfiguration->GetSyncRequestsBatchSize()));
+    }
+}
+
 void TNbsDbgLikeLoadTablet::HandleConfigureTablet(
     TEvLoad::TEvConfigureTablet::TPtr& ev, const TActorContext& ctx)
 {
     const auto& cfg = ev->Get()->Record;
-    LOG_I("Proxy HandleConfigureTablet TabletId# " << TabletID()
-        << " NumDirectBlockGroupsToUse# " << cfg.GetNumDirectBlockGroupsToUse()
-        << " IoSizeBytes# " << cfg.GetIoSizeBytes()
-        << " Dbgs# " << Dbgs.size());
-
-    EnsureCounters(ctx);
-    RecomputeRouting(cfg);
-
-    // Forward the run config to every worker; each worker installs its own
-    // knobs and initialises its per-DBG counters.
-    for (const auto& actorId : DbgActors) {
-        if (!actorId) {
-            continue;
+    auto reject = [&](const TString& reason) {
+        if (cfg.GetConfigurationId()) {
+            auto reply = std::make_unique<TEvLoad::TEvConfigureTabletResult>();
+            reply->Record.SetConfigurationId(cfg.GetConfigurationId());
+            reply->Record.SetSuccess(false);
+            reply->Record.SetError(reason);
+            ctx.Send(ev->Sender, reply.release(), 0, ev->Cookie);
         }
-        auto fwd = std::make_unique<TEvLoad::TEvConfigureTablet>();
-        fwd->Record = cfg;
-        ctx.Send(actorId, fwd.release());
+    };
+    const ui32 count = cfg.GetNumDirectBlockGroupsToUse();
+    if (Phase != ETabletPhase::Ready) {
+        reject("tablet is not ready");
+        return;
     }
-
-    // Tablet owns the aggregate (shared) root gauges that are constant across
-    // workers; the workers only touch the additive root counters.
-    if (Counters) {
-        auto life = Counters->GetSubgroup("subsystem", "lifecycle_worker");
-        life->GetCounter("DbgsAllocated", false)->Set(Dbgs.size());
-        auto lsns = Counters->GetSubgroup("subsystem", "lsns");
-        lsns->GetCounter("MaxLsns", false)->Set(cfg.GetMaxInflightLsns());
-        lsns->GetCounter("SyncGateThreshold", false)->Set(
-            Max<ui32>(1, cfg.GetSyncRequestsBatchSize()));
+    if ((cfg.GetConfigurationId() && (!count || count > DbgActors.size()))
+            || DbgActors.empty() || !ComputeRoutingParams(cfg, AllocConfig, Dbgs.size()).IoValid) {
+        reject("invalid configuration");
+        return;
+    }
+    for (const auto& actor : DbgActors) {
+        if (!actor) {
+            reject("DBG actor is unavailable");
+            return;
+        }
+    }
+    ReplyConfiguration(false, "configuration superseded", ctx);
+    ++ConfigurationGeneration;
+    ConfigurationPending.clear();
+    if (cfg.GetConfigurationId()) {
+        ConfigurationRequester = ev->Sender;
+        ConfigurationCookie = ev->Cookie;
+        ConfigurationId = cfg.GetConfigurationId();
+    }
+    PendingConfiguration = cfg;
+    Reconfiguring = true;
+    EnsureCounters(ctx);
+    // Supersession during the same drain replaces only the pending config.
+    // Supersession during installation starts a fresh drain of those workers.
+    if (DrainPending.empty()) {
+        BeginWorkerDrain(ctx);
     }
 }
 
@@ -1749,15 +2007,135 @@ void TNbsDbgLikeLoadTablet::RenderHtml(IOutputStream& out) const {
 
 void TNbsDbgLikeActor::Bootstrap() {
     Become(&TNbsDbgLikeActor::StateWork);
-    LOG_D("Worker Bootstrap DBG# " << MyDbgIndex
-        << " Generation# " << Generation()
-        << " HostsPerDbg# " << HostsPerDbg());
+    YDB_LOG_DEBUG("[NbsLoadTablet] Worker Bootstrap",
+        {"DBG", MyDbgIndex},
+        {"generation", Generation()},
+        {"hostsPerDbg", HostsPerDbg()});
     KickOffPeerConnect();
 }
 
+void TNbsDbgLikeActor::ScheduleDrainTick() {
+    if (!DrainTickScheduled && !DrainAcknowledged) {
+        DrainTickScheduled = true;
+        Schedule(TDuration::MilliSeconds(50), new TEvDbgDrain::TEvTick);
+    }
+}
+
+void TNbsDbgLikeActor::ScheduleIdleCleanup() {
+    if (!Draining && !Stopping && !IdleCleanupScheduled) {
+        IdleCleanupScheduled = true;
+        Schedule(TDuration::Seconds(1), new TEvDbgDrain::TEvIdleCleanup(++IdleCleanupGeneration));
+    }
+}
+
+void TNbsDbgLikeActor::InvalidateIdleCleanup() {
+    ++IdleCleanupGeneration;
+    IdleCleanupScheduled = false;
+}
+
+void TNbsDbgLikeActor::HandleIdleCleanup(TEvDbgDrain::TEvIdleCleanup::TPtr& ev) {
+    if (ev->Get()->Generation != IdleCleanupGeneration || !IdleCleanupScheduled || Draining || Stopping) {
+        return;
+    }
+    IdleCleanupScheduled = false;
+    const auto idle = [&](ui32 vChunk) {
+        return Dbg.VChunkActivity[vChunk].IsIdle();
+    };
+    // Both admission passes see the same activity: pumping flush may send Sync.
+    Dbg.Scheduler.AdmitIdleFlush(Dbg.Slots, idle);
+    Dbg.Scheduler.AdmitIdleErase(Dbg.Slots, idle);
+    PumpFlush(Dbg);
+    PumpErase(Dbg);
+    // Completions request the next pass; busy or pinned work does not poll.
+}
+
 void TNbsDbgLikeActor::HandlePoison() {
-    LOG_N("Worker poison DBG# " << MyDbgIndex);
-    DisconnectAllPeers();
+    if (Stopping) {
+        return;
+    }
+    Stopping = true;
+    Draining = true;
+    InvalidateIdleCleanup();
+    DrainAcknowledged = false;
+    DriveFlushAdmission(Dbg);
+    DriveEraseAdmission(Dbg);
+    CheckDrained();
+    ScheduleDrainTick();
+}
+
+void TNbsDbgLikeActor::HandleDrain(TEvDbgDrain::TEvDrain::TPtr& ev) {
+    if (ev->Sender != TabletActorId || ev->Get()->Epoch <= DrainEpoch || Stopping) {
+        return;
+    }
+    DrainEpoch = ev->Get()->Epoch;
+    Draining = true;
+    InvalidateIdleCleanup();
+    Stopping = ev->Get()->Stop;
+    NotifyDrained = true;
+    DrainAcknowledged = false;
+    DriveFlushAdmission(Dbg);
+    DriveEraseAdmission(Dbg);
+    CheckDrained();
+    ScheduleDrainTick();
+}
+
+void TNbsDbgLikeActor::HandleDrainTick(TEvDbgDrain::TEvTick::TPtr&) {
+    DrainTickScheduled = false;
+    if (!Draining) {
+        return;
+    }
+    DriveFlushAdmission(Dbg);
+    DriveEraseAdmission(Dbg);
+    CheckDrained();
+    ScheduleDrainTick();
+}
+
+void TNbsDbgLikeActor::HandleMaintenance(TEvDbgDrain::TEvContinue::TPtr&) {
+    ContinuationQueued = false;
+    PumpFlush(Dbg);
+    PumpErase(Dbg);
+}
+
+void TNbsDbgLikeActor::ScheduleMaintenanceContinuation() {
+    if (ContinuationQueued || (!Dbg.Scheduler.HasFlushWork() && !Dbg.Scheduler.HasEraseWork())) {
+        return;
+    }
+    ContinuationQueued = true;
+    Send(SelfId(), new TEvDbgDrain::TEvContinue);
+}
+
+void TNbsDbgLikeActor::CheckDrained() {
+    if (!Draining || DrainAcknowledged || Dbg.WritesInFlight || Dbg.ReadsInFlight
+            || !Dbg.Lsns.empty() || !FlushInflight.empty() || !EraseInflight.empty()
+            || !ReadInflight.empty()) {
+        return;
+    }
+    if (Stopping) {
+        for (ui32 k = 0; k < HostsPerDbg(); ++k) {
+            if (PB[k].ConnectInFlight || DD[k].ConnectInFlight) {
+                return;
+            }
+        }
+        if (!Disconnecting) {
+            Disconnecting = true;
+            DisconnectAllPeers();
+        }
+        for (ui32 k = 0; k < HostsPerDbg(); ++k) {
+            if (PB[k].DisconnectInFlight || DD[k].DisconnectInFlight) {
+                return;
+            }
+        }
+    }
+    DrainAcknowledged = true;
+    if (NotifyDrained) {
+        Send(TabletActorId, new TEvDbgDrain::TEvDrained(DrainEpoch));
+    }
+    if (Stopping) {
+        FinishStop();
+    }
+}
+
+void TNbsDbgLikeActor::FinishStop() {
     // Reconcile the shared root up/down gauges: subtract whatever this worker
     // still has in flight so a poisoned worker cannot leak Pending/BytesInFlight
     // across Create/Delete cycles. The per-DBG gauges hold the exact remainder.
@@ -1792,9 +2170,10 @@ void TNbsDbgLikeActor::ReportReadiness() {
 
 void TNbsDbgLikeActor::KickOffPeerConnect() {
     const ui32 hostsPerDbg = HostsPerDbg();
-    LOG_D("Worker peer pre-connect DBG# " << MyDbgIndex
-        << " Generation# " << Generation()
-        << " Peers# " << (2 * hostsPerDbg));
+    YDB_LOG_DEBUG("[NbsLoadTablet] Worker peer pre-connect",
+        {"DBG", MyDbgIndex},
+        {"generation", Generation()},
+        {"peers", (2 * hostsPerDbg)});
     for (ui32 k = 0; k < hostsPerDbg; ++k) {
         ConnectPeer(k, /*isPb=*/true);
         ConnectPeer(k, /*isPb=*/false);
@@ -1831,13 +2210,16 @@ void TNbsDbgLikeActor::HandlePeerConnect(NDDisk::TEvConnectResult::TPtr& ev) {
     auto& st = isPb ? PB[k] : DD[k];
     st.ConnectInFlight = false;
     const auto& rec = ev->Get()->Record;
-    LOG_D("Worker HandlePeerConnect DBG# " << MyDbgIndex
-        << " " << (isPb ? "PB" : "DD") << k
-        << " Status# " << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(rec.GetStatus()));
+    YDB_LOG_DEBUG("[NbsLoadTablet] Worker HandlePeerConnect",
+        {"DBG", MyDbgIndex},
+        {"isPb", isPb},
+        {"k", k},
+        {"status", NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(rec.GetStatus())});
     if (rec.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
         st.Guid = rec.GetDDiskInstanceGuid();
+        st.RuntimeActor = ev->Sender;
         st.Token.emplace(rec.GetConnectionToken());
-        if (isPb) {
+        if (isPb && !Stopping) {
             st.ConnectInFlight = true;
             auto creds = NDDisk::TQueryCredentials::ToPersistentBuffer(
                 AllocConfig.GetTabletId(), Generation(), st.Guid, MyDbgIndex);
@@ -1860,10 +2242,12 @@ void TNbsDbgLikeActor::HandlePeerConnect(NDDisk::TEvConnectResult::TPtr& ev) {
             Dbg.DDConnected.reset(k);
         }
         ReportReadiness();
-        LOG_D("Worker pre-connect failed DBG " << DbgInfo.DirectBlockGroupId
-            << " " << (isPb ? "PB" : "DD") << k << ": "
-            << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(rec.GetStatus())
-            << " " << rec.GetErrorReason());
+        YDB_LOG_ERROR("[NbsLoadTablet] Connect failed",
+            {"DBG", MyDbgIndex},
+            {"isPb", isPb},
+            {"k", k},
+            {"directBlockGroupId", DbgInfo.DirectBlockGroupId},
+            {"status", DDiskStatusText(rec.GetStatus(), rec.GetErrorReason())});
     }
 }
 
@@ -1882,7 +2266,8 @@ void TNbsDbgLikeActor::PeerConnected(ui32 k, bool isPb) {
         }
     }
     if (allConnected) {
-        LOG_D("Worker AllConnected DBG# " << MyDbgIndex << " — populating DbgState");
+        YDB_LOG_DEBUG("[NbsLoadTablet] Worker AllConnected — populating DbgState",
+            {"DBG", MyDbgIndex});
         PopulateDbgState();
     }
     ReportReadiness();
@@ -1900,6 +2285,11 @@ void TNbsDbgLikeActor::HandlePeerRegistrationToken(NDDisk::TEvGetPersistentBuffe
         if (RootCnt.ConnectErr) {
             RootCnt.ConnectErr->Inc();
         }
+        const auto& rec = ev->Get()->Record;
+        YDB_LOG_ERROR("[NbsLoadTablet] PB registration token failed PB",
+            {"DBG", MyDbgIndex},
+            {"k", k},
+            {"status", DDiskStatusText(rec.GetStatus(), rec.GetErrorReason())});
         ReportReadiness();
         return;
     }
@@ -1942,6 +2332,10 @@ void TNbsDbgLikeActor::HandlePeerRegistrationProbe(NDDisk::TEvListPersistentBuff
                 || status == TStatus::INCORRECT_REQUEST) {
             Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup(k));
         }
+        YDB_LOG_ERROR("[NbsLoadTablet] PB registration probe failed PB",
+            {"DBG", MyDbgIndex},
+            {"k", k},
+            {"status", DDiskStatusText(status, ev->Get()->Record.GetErrorReason())});
         if (RootCnt.ConnectErr) {
             RootCnt.ConnectErr->Inc();
         }
@@ -1953,53 +2347,53 @@ void TNbsDbgLikeActor::HandlePeerDisconnect(NDDisk::TEvDisconnectResult::TPtr& e
     ui32 k = 0;
     bool isPb = false;
     UnpackPeerCookie(ev->Cookie, k, isPb);
-    if (k >= HostsPerDbg()) {
+    if (!Disconnecting || k >= HostsPerDbg()) {
         return;
     }
-    auto& st = isPb ? PB[k] : DD[k];
-    st.Connected = false;
-    st.ConnectInFlight = false;
-    st.Guid = 0;
-    st.Token.reset();
-    if (RootCnt.DisconnectOk) {
-        RootCnt.DisconnectOk->Inc();
+    auto& peer = isPb ? PB[k] : DD[k];
+    if (!peer.DisconnectInFlight || ev->Sender != peer.RuntimeActor
+            || ev->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN) {
+        return;
+    }
+    peer.DisconnectInFlight = false;
+    peer.Connected = false;
+    peer.ConnectInFlight = false;
+    peer.Token.reset();
+    peer.Guid = 0;
+    const auto& record = ev->Get()->Record;
+    if (record.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
+        YDB_LOG_ERROR("[NbsLoadTablet] Disconnect failed",
+            {"DBG", MyDbgIndex},
+            {"isPb", isPb},
+            {"k", k},
+            {"status", DDiskStatusText(record.GetStatus(), record.GetErrorReason())});
     }
     if (isPb) {
         Dbg.PBConnected.reset(k);
+        Dbg.PBToken[k].reset();
     } else {
         Dbg.DDConnected.reset(k);
+        Dbg.DDToken[k].reset();
     }
-    ReportReadiness();
+    if (RootCnt.DisconnectOk) {
+        RootCnt.DisconnectOk->Inc();
+    }
 }
 
 void TNbsDbgLikeActor::DisconnectAllPeers() {
-    const ui32 hostsPerDbg = HostsPerDbg();
-    for (ui32 k = 0; k < hostsPerDbg; ++k) {
-        if (PB[k].Connected) {
-            Y_ABORT_UNLESS(PB[k].Token);
-            auto creds = NDDisk::TQueryCredentials::ToPersistentBuffer(*PB[k].Token);
-            auto ev = std::make_unique<NDDisk::TEvDisconnect>();
-            creds.SerializeForRequest(ev->Record.MutableCredentials());
-            const auto& id = DbgInfo.PBIds[k];
-            Send(MakeBlobStoragePersistentBufferId(id.GetNodeId(), id.GetPDiskId(),
-                    id.GetDDiskSlotId()),
-                ev.release());
-            PB[k].Connected = false;
-            PB[k].Guid = 0;
-            PB[k].Token.reset();
-        }
-        if (DD[k].Connected) {
-            Y_ABORT_UNLESS(DD[k].Token);
-            auto creds = NDDisk::TQueryCredentials::ToDDisk(*DD[k].Token);
-            auto ev = std::make_unique<NDDisk::TEvDisconnect>();
-            creds.SerializeForRequest(ev->Record.MutableCredentials());
-            const auto& id = DbgInfo.DDiskIds[k];
-            Send(MakeBlobStorageDDiskId(id.GetNodeId(), id.GetPDiskId(),
-                    id.GetDDiskSlotId()),
-                ev.release());
-            DD[k].Connected = false;
-            DD[k].Guid = 0;
-            DD[k].Token.reset();
+    for (ui32 k = 0; k < HostsPerDbg(); ++k) {
+        for (bool isPb : {true, false}) {
+            auto& peer = isPb ? PB[k] : DD[k];
+            if (!peer.Token) {
+                continue;
+            }
+            auto credentials = isPb
+                ? NDDisk::TQueryCredentials::ToPersistentBuffer(*peer.Token)
+                : NDDisk::TQueryCredentials::ToDDisk(*peer.Token);
+            auto event = std::make_unique<NDDisk::TEvDisconnect>();
+            credentials.SerializeForRequest(event->Record.MutableCredentials());
+            peer.DisconnectInFlight = true;
+            Send(peer.RuntimeActor, event.release(), 0, PackPeerCookie(k, isPb));
         }
     }
 }
@@ -2016,11 +2410,13 @@ void TNbsDbgLikeActor::PopulateDbgState() {
             ? static_cast<size_t>(maxInflight)
             : static_cast<size_t>(maxInflight / NumDbgsTotal + 1);
         dst.Lsns.reserve(perDbg);
-        dst.ReadyToErase.reserve(perDbg);
+        dst.Slots.Reserve(perDbg);
+        dst.Scheduler.Reserve(perDbg);
     }
-    LOG_D("Worker PopulateDbgState DBG# " << MyDbgIndex
-        << " PBConnected_before# " << dst.PBConnected.count()
-        << " DDConnected_before# " << dst.DDConnected.count());
+    YDB_LOG_DEBUG("[NbsLoadTablet] Worker PopulateDbgState",
+        {"DBG", MyDbgIndex},
+        {"PBConnectedBefore", dst.PBConnected.count()},
+        {"DDConnectedBefore", dst.DDConnected.count()});
     const auto& src = DbgInfo;
     const ui32 hostsPerDbg = HostsPerDbg();
     dst.DbgIndex = src.DbgIndex;
@@ -2048,7 +2444,6 @@ void TNbsDbgLikeActor::PopulateDbgState() {
         }
     }
     if (AllocConfig.GetTargetNumVChunks() > 0) {
-        dst.InflightLsnAtSlot.resize(AllocConfig.GetTargetNumVChunks());
         dst.FlushedSlots.resize(AllocConfig.GetTargetNumVChunks());
         if (IoSizeBytes != 0 && AllocConfig.GetVChunkSizeBytes() != 0) {
             const ui32 slotsPerVChunk = AllocConfig.GetVChunkSizeBytes() / IoSizeBytes;
@@ -2084,6 +2479,9 @@ std::expected<TDecodedAddress, EDecodeAddressError> TNbsDbgLikeActor::DecodeAddr
         return std::unexpected(EDecodeAddressError::VChunkOutOfRange);
     }
 
+    if (offset % IoSizeBytes != 0) {
+        return std::unexpected(EDecodeAddressError::InvalidIoSize);
+    }
     if (offset + sizeBytes > vChunkSizeBytes) {
         return std::unexpected(EDecodeAddressError::CrossesVChunkBoundary);
     }
@@ -2103,6 +2501,10 @@ ui32 TNbsDbgLikeActor::ChooseCoordinator(const TPerDbgState& dbg) const {
 void TNbsDbgLikeActor::ReplyWriteErr(const TActorId& origin, ui64 cookie,
     ENbsIoResultStatus status, TString reason)
 {
+    YDB_LOG_ERROR("[NbsLoadTablet] NbsWrite failed",
+        {"cookie", cookie},
+        {"status", ENbsIoResultStatus_Name(status)},
+        {"reason", reason});
     if (origin) {
         Send(origin, new TEvLoad::TEvNbsWriteResult(status, std::move(reason)), 0, cookie);
     }
@@ -2111,6 +2513,10 @@ void TNbsDbgLikeActor::ReplyWriteErr(const TActorId& origin, ui64 cookie,
 void TNbsDbgLikeActor::ReplyReadErr(const TActorId& origin, ui64 cookie,
     ENbsIoResultStatus status, TString reason)
 {
+    YDB_LOG_ERROR("[NbsLoadTablet] NbsRead failed",
+        {"cookie", cookie},
+        {"status", ENbsIoResultStatus_Name(status)},
+        {"reason", reason});
     if (origin) {
         Send(origin, new TEvLoad::TEvNbsReadResult(status, std::move(reason)), 0, cookie);
     }
@@ -2120,20 +2526,6 @@ ui32 TNbsDbgLikeActor::LocateInPbIds(const TPerDbgState& dbg, const NKikimrBlobS
 {
     auto it = dbg.PbIndexById.find(id);
     return it == dbg.PbIndexById.end() ? kHostsPerDbgMax : it->second;
-}
-
-void TNbsDbgLikeActor::ClearInflightSlotIfMatches(TPerDbgState& dbg, const TWriteInfo& info, ui64 lsn)
-{
-    const ui32 v = info.VChunkIndex;
-    if (v >= dbg.InflightLsnAtSlot.size() || info.Size == 0) {
-        return;
-    }
-    const ui32 slot = static_cast<ui32>(info.OffsetInVChunk / info.Size);
-    auto& slots = dbg.InflightLsnAtSlot[v];
-    auto sit = slots.find(slot);
-    if (sit != slots.end() && sit->second == lsn) {
-        slots.erase(sit);
-    }
 }
 
 void TNbsDbgLikeActor::RegisterPeerOpCounters(TPeerCounters& pc,
@@ -2246,7 +2638,10 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    LOG_T("HandleNbsWrite Cookie# " << cookie << " Addr# " << msg.GetAddress() << " Size# " << msg.GetSizeBytes());
+    YDB_LOG_TRACE("[NbsLoadTablet] HandleNbsWrite",
+        {"cookie", cookie},
+        {"addr", msg.GetAddress()},
+        {"size", msg.GetSizeBytes()});
 
     auto span = NWilson::TSpan(
         TWilsonNbs::NbsBasic,
@@ -2258,6 +2653,11 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
         .Attribute("addr", static_cast<i64>(msg.GetAddress()))
         .Attribute("size", static_cast<i64>(msg.GetSizeBytes()));
 
+    if (Draining || Stopping) {
+        span.EndError("DBG is draining");
+        ReplyWriteErr(origin, cookie, NBSIO_TABLET_NOT_READY, "DBG is draining");
+        return;
+    }
     if (IoSizeBytes == 0) {
         span.EndError("IoSizeBytes not set");
         ReplyWriteErr(origin, cookie, NBSIO_NOT_CONFIGURED, "IoSizeBytes not set");
@@ -2272,10 +2672,11 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
 
     const auto decoded = DecodeAddress(msg.GetAddress(), msg.GetSizeBytes());
     if (!decoded || decoded->DbgIndex != MyDbgIndex) {
-        LOG_D("HandleNbsWrite invalid Address# " << msg.GetAddress()
-            << " SizeBytes# " << msg.GetSizeBytes()
-            << " IoSizeBytes# " << IoSizeBytes
-            << " ActiveDbgs# " << ActiveDbgs);
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleNbsWrite invalid",
+            {"address", msg.GetAddress()},
+            {"sizeBytes", msg.GetSizeBytes()},
+            {"ioSizeBytes", IoSizeBytes},
+            {"activeDbgs", ActiveDbgs});
         const TString reason = TStringBuilder() << "decode failed Addr# " << msg.GetAddress()
             << " SizeBytes# " << msg.GetSizeBytes()
             << " IoSizeBytes# " << IoSizeBytes;
@@ -2289,11 +2690,11 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
 
     const ui32 pbConnectedCount = static_cast<ui32>(Dbg.PBConnected.count());
     if (pbConnectedCount < kPrimaryHostsPerDbg) {
-        LOG_D("HandleNbsWrite peers not ready DBG# " << dbgIndex
-            << " Cookie# " << cookie
-            << " PBConnected# " << pbConnectedCount
-            << " need# " << kPrimaryHostsPerDbg
-            << "; replying TABLET_NOT_READY");
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleNbsWrite peers not ready replying TABLET_NOT_READY",
+            {"DBG", dbgIndex},
+            {"cookie", cookie},
+            {"PBConnected", pbConnectedCount},
+            {"need", kPrimaryHostsPerDbg});
         const TString reason = TStringBuilder() << "PB peers not ready: " << pbConnectedCount
             << "/" << kPrimaryHostsPerDbg;
         span.EndError(reason);
@@ -2348,11 +2749,13 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
     // below is success path until the end of func
 
     ++LsnsTotalAll;
-    dbg.InflightLsnAtSlot[vChunkIndex][offset / IoSizeBytes] = lsn;
+    dbg.Slots.Accept({vChunkIndex, offset / IoSizeBytes}, lsn);
+    ++dbg.VChunkActivity[vChunkIndex].IncompleteWrites;
 
     Y_ABORT_UNLESS(dbg.PBToken[coord]);
     auto creds = NDDisk::TQueryCredentials::ToPersistentBuffer(*dbg.PBToken[coord]);
-    NDDisk::TBlockSelector selector(vChunkIndex, offset, IoSizeBytes);
+    NDDisk::TBlockSelector selector(
+        WireVChunkIndex(MyDbgIndex, AllocConfig.GetTargetNumVChunks(), vChunkIndex), offset, IoSizeBytes);
     std::vector<NKikimrBlobStorage::NDDisk::TDDiskId> pbIds;
     if (TabletConfig.GetDisableReplication()) {
         pbIds.push_back(dbg.PBIdsPb[coord]);
@@ -2417,7 +2820,7 @@ bool TNbsDbgLikeActor::SendPbRead(TPerDbgState& dbg, ui32 dbgIndex, ui64 lsn,
     const ui32 k = PickRandomSetBit(info.WriteConfirmed, Rng.GenRand());
     Y_ABORT_UNLESS(dbg.PBToken[k]);
     auto creds = NDDisk::TQueryCredentials::ToPersistentBuffer(*dbg.PBToken[k]);
-    NDDisk::TBlockSelector selector(info.VChunkIndex,
+    NDDisk::TBlockSelector selector(WireVChunkIndex(MyDbgIndex, AllocConfig.GetTargetNumVChunks(), info.VChunkIndex),
         static_cast<ui32>(info.OffsetInVChunk), info.Size);
     auto ev = std::make_unique<NDDisk::TEvReadPersistentBuffer>(
         creds, selector, lsn, Generation_, NDDisk::TReadInstruction(true));
@@ -2426,6 +2829,10 @@ bool TNbsDbgLikeActor::SendPbRead(TPerDbgState& dbg, ui32 dbgIndex, ui64 lsn,
     ri.DbgIndex = dbgIndex;
     ri.PeerK = k;
     ri.IsPb = true;
+    ri.ReplyActor = PB[k].RuntimeActor;
+    ri.Slot = {info.VChunkIndex, static_cast<ui32>(info.OffsetInVChunk / info.Size)};
+    ri.Lsn = lsn;
+    dbg.Slots.PinPBRead(ri.Slot, lsn);
     ri.Size = info.Size;
     ri.SentAt = MonotonicNow();
     ri.OriginActor = origin;
@@ -2450,7 +2857,8 @@ bool TNbsDbgLikeActor::SendDDiskRead(TPerDbgState& dbg, ui32 dbgIndex,
     const ui32 k = PickRandomSetBit(effectiveMask, Rng.GenRand());
     Y_ABORT_UNLESS(dbg.DDToken[k]);
     auto creds = NDDisk::TQueryCredentials::ToDDisk(*dbg.DDToken[k]);
-    NDDisk::TBlockSelector selector(vChunkIndex, static_cast<ui32>(offset), size);
+    NDDisk::TBlockSelector selector(
+        WireVChunkIndex(MyDbgIndex, AllocConfig.GetTargetNumVChunks(), vChunkIndex), static_cast<ui32>(offset), size);
     auto ev = std::make_unique<NDDisk::TEvRead>(
         creds, selector, NDDisk::TReadInstruction(true));
     const ui64 cookie = NextBatchCookie++;
@@ -2458,6 +2866,9 @@ bool TNbsDbgLikeActor::SendDDiskRead(TPerDbgState& dbg, ui32 dbgIndex,
     ri.DbgIndex = dbgIndex;
     ri.PeerK = k;
     ri.IsPb = false;
+    ri.ReplyActor = DD[k].RuntimeActor;
+    ri.Slot = {vChunkIndex, static_cast<ui32>(offset / size)};
+    dbg.Slots.PinDDiskRead(ri.Slot);
     ri.Size = size;
     ri.SentAt = MonotonicNow();
     ri.OriginActor = origin;
@@ -2479,7 +2890,10 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    LOG_T("HandleNbsRead Cookie# " << cookie << " Addr# " << msg.GetAddress() << " Size# " << msg.GetSizeBytes());
+    YDB_LOG_TRACE("[NbsLoadTablet] HandleNbsRead",
+        {"cookie", cookie},
+        {"addr", msg.GetAddress()},
+        {"size", msg.GetSizeBytes()});
 
     auto span = NWilson::TSpan(
         TWilsonNbs::NbsBasic,
@@ -2491,6 +2905,11 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
         .Attribute("addr", static_cast<i64>(msg.GetAddress()))
         .Attribute("size", static_cast<i64>(msg.GetSizeBytes()));
 
+    if (Draining || Stopping) {
+        span.EndError("DBG is draining");
+        ReplyReadErr(origin, cookie, NBSIO_TABLET_NOT_READY, "DBG is draining");
+        return;
+    }
     if (IoSizeBytes == 0) {
         span.EndError("IoSizeBytes not set");
         ReplyReadErr(origin, cookie, NBSIO_NOT_CONFIGURED, "IoSizeBytes not set");
@@ -2505,8 +2924,9 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
 
     const auto decoded = DecodeAddress(msg.GetAddress(), msg.GetSizeBytes());
     if (!decoded || decoded->DbgIndex != MyDbgIndex) {
-        LOG_D("HandleNbsRead invalid Address# " << msg.GetAddress()
-            << " SizeBytes# " << msg.GetSizeBytes());
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleNbsRead invalid",
+            {"address", msg.GetAddress()},
+            {"sizeBytes", msg.GetSizeBytes()});
         const TString reason = TStringBuilder() << "decode failed Addr# " << msg.GetAddress()
             << " SizeBytes# " << msg.GetSizeBytes();
         span.EndError(reason);
@@ -2519,11 +2939,11 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
 
     const ui32 ddConnectedCount = static_cast<ui32>(Dbg.DDConnected.count());
     if (ddConnectedCount < kPrimaryHostsPerDbg) {
-        LOG_D("HandleNbsRead peers not ready DBG# " << dbgIndex
-            << " Cookie# " << cookie
-            << " DDConnected# " << ddConnectedCount
-            << " need# " << kPrimaryHostsPerDbg
-            << "; replying TABLET_NOT_READY");
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleNbsRead peers not ready replying TABLET_NOT_READY",
+            {"DBG", dbgIndex},
+            {"cookie", cookie},
+            {"DDConnected", ddConnectedCount},
+            {"need", kPrimaryHostsPerDbg});
         const TString reason = TStringBuilder() << "DDisk peers not ready: " << ddConnectedCount
             << "/" << kPrimaryHostsPerDbg;
         span.EndError(reason);
@@ -2534,30 +2954,15 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
     auto& dbg = Dbg;
     const ui32 slot = offset / IoSizeBytes;
 
-    auto& inflightSlots = dbg.InflightLsnAtSlot[vChunkIndex];
-    auto it = inflightSlots.find(slot);
-    if (it != inflightSlots.end()) {
-        const ui64 lsn = it->second;
-        auto lit = dbg.Lsns.find(lsn);
-        if (lit == dbg.Lsns.end()) {
-            inflightSlots.erase(it);
-        } else {
-            const auto& info = lit->second;
-            if (ShouldReadFromPBuffer(info.State)) {
-                if (SendPbRead(dbg, dbgIndex, lsn, info, origin, cookie, span)) {
-                    return;
-                }
-            }
-            if (SendDDiskRead(dbg, dbgIndex, vChunkIndex, info.OffsetInVChunk,
-                              info.Size, info.FlushConfirmed, origin, cookie, span)) {
-                return;
-            }
-            const TString reason = TStringBuilder() << "no PB or DDisk peer for in-flight slot vChunk# "
-                << vChunkIndex << " slot# " << slot;
-            span.EndError(reason);
-            ReplyReadErr(origin, cookie, NBSIO_READ_DISPATCH_FAILED, reason);
+    const ui64 lsn = dbg.Slots.VisibleLsn({vChunkIndex, slot});
+    auto lit = dbg.Lsns.find(lsn);
+    if (lit != dbg.Lsns.end() && ShouldReadFromPBuffer(lit->second.State)) {
+        if (SendPbRead(dbg, dbgIndex, lsn, lit->second, origin, cookie, span)) {
             return;
         }
+        span.EndError("visible PB version has no source");
+        ReplyReadErr(origin, cookie, NBSIO_READ_DISPATCH_FAILED, "visible PB version has no source");
+        return;
     }
     if (!SendDDiskRead(dbg, dbgIndex, vChunkIndex, offset, IoSizeBytes,
                        /*flushMask=*/{}, origin, cookie, span)) {
@@ -2576,63 +2981,150 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
     auto& dbg = Dbg;
     auto it = dbg.Lsns.find(lsn);
     if (it == dbg.Lsns.end()) {
+        for (const auto& sub : ev->Get()->Record.GetResult()) {
+            if (sub.GetResult().GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
+                const auto& pbId = sub.GetPersistentBufferId();
+                YDB_LOG_ERROR("[NbsLoadTablet] PB write result for unknown",
+                    {"LSN", lsn},
+                    {"DBG", MyDbgIndex},
+                    {"nodeId", pbId.GetNodeId()},
+                    {"PDiskId", pbId.GetPDiskId()},
+                    {"DDiskSlotId", pbId.GetDDiskSlotId()},
+                    {"status", DDiskStatusText(                         sub.GetResult().GetStatus(), sub.GetResult().GetErrorReason())});
+            }
+        }
         return;
     }
-    TWriteInfo& info = it->second;
-    const NActors::TMonotonic now = ctx.Monotonic();
-
+    if (it->second.WriteFinalized) {
+        return;
+    }
+    auto& info = it->second;
+    // Plural-write replies come from the coordinator's private fan-out actor,
+    // not the connected PB actor. Bind that incarnation on its first result.
+    if (ev->Sender.NodeId() != dbg.PBActor[info.CoordinatorIndex].NodeId()
+            || (info.WriteReplyActor && info.WriteReplyActor != ev->Sender)) {
+        return;
+    }
     const auto& msg = ev->Get()->Record;
-    bool overallOk = true;
-    std::bitset<kHostsPerDbgMax> respondedThisReply;
-    for (ui32 i = 0; i < msg.ResultSize(); ++i) {
-        const auto& sub = msg.GetResult(i);
-        const auto& pbId = sub.GetPersistentBufferId();
-        ui32 k = LocateInPbIds(dbg, pbId);
-        const bool ok = (sub.GetResult().GetStatus() ==
-            NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
-        if (k < HostsPerDbg()) {
-            respondedThisReply.set(k);
-            if (ok) {
-                info.WriteConfirmed.set(k);
-            }
-            if (sub.GetResult().HasFreeSpace()) {
-                dbg.LastFreeSpace[k] = sub.GetResult().GetFreeSpace();
-            }
-            if (dbg.Counters.PerPeerEnabled && dbg.Counters.Peers[k].FreeSpacePct
-                && sub.GetResult().HasFreeSpace()) {
+    for (const auto& sub : msg.GetResult()) {
+        const ui32 k = LocateInPbIds(dbg, sub.GetPersistentBufferId());
+        if (k >= HostsPerDbg() || !info.WriteRequested.test(k)) {
+            return;
+        }
+    }
+    info.WriteReplyActor = ev->Sender;
+    using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+    for (const auto& sub : msg.GetResult()) {
+        const ui32 k = LocateInPbIds(dbg, sub.GetPersistentBufferId());
+        if (info.WriteResponded.test(k) && !info.WriteAmbiguous.test(k)) {
+            continue;
+        }
+        const auto status = sub.GetResult().GetStatus();
+        const bool ok = status == TStatus::OK;
+        // ERROR/session loss can be synthesized while a remote write remains
+        // live. Such a result cannot authorize erasing its source or draining.
+        const bool ambiguous = status == TStatus::UNKNOWN || status == TStatus::ERROR
+            || status == TStatus::SESSION_MISMATCH;
+        info.WriteResponded.set(k);
+        info.WriteAmbiguous.set(k, ambiguous);
+        if (ok) {
+            info.WriteConfirmed.set(k);
+        }
+        if (sub.GetResult().HasFreeSpace()) {
+            dbg.LastFreeSpace[k] = sub.GetResult().GetFreeSpace();
+            if (dbg.Counters.PerPeerEnabled && dbg.Counters.Peers[k].FreeSpacePct) {
                 dbg.Counters.Peers[k].FreeSpacePct->Set(
                     static_cast<i64>(100.0 * (1.0 - sub.GetResult().GetFreeSpace())));
             }
-            BumpPeerReply(dbg, k, EOp::Write, ok);
-        }
-        if (auto& c = RootCnt.Op[static_cast<size_t>(EOp::Write)]; c.SubReplyOk) {
-            if (ok) {
-                c.SubReplyOk->Inc();
-            } else {
-                c.SubReplyErr->Inc();
-            }
-        }
-        if (auto& c = dbg.Counters.Op[static_cast<size_t>(EOp::Write)]; c.SubReplyOk) {
-            if (ok) {
-                c.SubReplyOk->Inc();
-            } else {
-                c.SubReplyErr->Inc();
-            }
         }
         if (!ok) {
-            overallOk = false;
-            LOG_D("HandleWritePbsResult PB error DBG# " << MyDbgIndex
-                << " LSN# " << lsn
-                << " PeerK# " << k
-                << " NodeId# " << pbId.GetNodeId()
-                << " PDiskId# " << pbId.GetPDiskId()
-                << " DDiskSlotId# " << pbId.GetDDiskSlotId()
-                << " Status# " << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(
-                    sub.GetResult().GetStatus())
-                << " ErrorReason# " << sub.GetResult().GetErrorReason());
+            const auto& pbId = sub.GetPersistentBufferId();
+            const TString statusText = DDiskStatusText(status, sub.GetResult().GetErrorReason());
+            YDB_LOG_ERROR("[NbsLoadTablet] PB write failed",
+                {"DBG", MyDbgIndex},
+                {"LSN", lsn},
+                {"VChunk", info.VChunkIndex},
+                {"offset", info.OffsetInVChunk},
+                {"peerK", k},
+                {"nodeId", pbId.GetNodeId()},
+                {"PDiskId", pbId.GetPDiskId()},
+                {"DDiskSlotId", pbId.GetDDiskSlotId()},
+                {"status", statusText});
+            if (info.WriteError.empty()) {
+                info.WriteError = TStringBuilder() << "PB" << k
+                    << " " << pbId.GetNodeId() << ":" << pbId.GetPDiskId()
+                    << ":" << pbId.GetDDiskSlotId() << " " << statusText;
+            }
+        }
+        BumpPeerReply(dbg, k, EOp::Write, ok);
+        for (auto* counters : {&RootCnt.Op[static_cast<size_t>(EOp::Write)],
+                              &dbg.Counters.Op[static_cast<size_t>(EOp::Write)]}) {
+            if (ok && counters->SubReplyOk) {
+                counters->SubReplyOk->Inc();
+            } else if (!ok && counters->SubReplyErr) {
+                counters->SubReplyErr->Inc();
+            }
         }
     }
-
+    const ui32 quorum = TabletConfig.GetDisableReplication() ? 1u : kPrimaryHostsPerDbg;
+    const ui32 remaining = (info.WriteRequested & ~info.WriteResponded).count();
+    const bool overallOk = !info.WriteFailed && info.WriteConfirmed.count() >= quorum;
+    const auto now = ctx.Monotonic();
+    if (!info.ReplySent && (overallOk || info.WriteConfirmed.count() + remaining < quorum)) {
+        info.ReplySent = true;
+        info.WriteFailed = !overallOk;
+        if (!overallOk) {
+            TStringBuilder reason;
+            reason << "confirmed# " << info.WriteConfirmed.count() << " need# " << quorum;
+            if (info.WriteError) {
+                reason << " " << info.WriteError;
+            }
+            info.WriteError = TString(reason);
+            YDB_LOG_ERROR("[NbsLoadTablet] PB write quorum lost",
+                {"DBG", MyDbgIndex},
+                {"LSN", lsn},
+                {"cookie", info.OriginCookie},
+                {"VChunk", info.VChunkIndex},
+                {"offset", info.OffsetInVChunk},
+                {"infoWriteError", info.WriteError});
+        }
+        if (info.OriginActor) {
+            if (overallOk) {
+                info.Span.EndOk();
+            } else {
+                info.Span.EndError(info.WriteError);
+            }
+            Send(info.OriginActor, new TEvLoad::TEvNbsWriteResult(
+                overallOk ? NBSIO_OK : NBSIO_QUORUM_LOST, info.WriteError), 0, info.OriginCookie);
+        }
+        if (overallOk) {
+            dbg.Slots.MakeVisible(
+                {info.VChunkIndex, static_cast<ui32>(info.OffsetInVChunk / info.Size)}, lsn);
+            const ui64 quorumMs = (now - info.WriteStart).MilliSeconds();
+            if (RootCnt.Request.WriteQuorumMs) {
+                RootCnt.Request.WriteQuorumMs->Collect(quorumMs);
+            }
+            if (dbg.Counters.Request.WriteQuorumMs) {
+                dbg.Counters.Request.WriteQuorumMs->Collect(quorumMs);
+            }
+        } else {
+            if (RootCnt.Request.Failed) {
+                RootCnt.Request.Failed->Inc();
+            }
+            if (dbg.Counters.Request.Failed) {
+                dbg.Counters.Request.Failed->Inc();
+            }
+        }
+    }
+    if (remaining || info.WriteAmbiguous.any()) {
+        UpdateAvgPbFreeSpacePct(dbg);
+        return;
+    }
+    info.WriteFinalized = true;
+    auto& activity = dbg.VChunkActivity[info.VChunkIndex];
+    Y_ABORT_UNLESS(activity.IncompleteWrites);
+    --activity.IncompleteWrites;
+    ScheduleIdleCleanup();
     --dbg.WritesInFlight;
     const ui8 coord = info.CoordinatorIndex;
     if (coord < kPrimaryHostsPerDbg && dbg.InFlightTo[coord] > 0) {
@@ -2679,178 +3171,222 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
         }
     }
 
-    const ui32 writeQuorum = TabletConfig.GetDisableReplication() ? 1u : kPrimaryHostsPerDbg;
-    if (info.WriteConfirmed.count() >= writeQuorum) {
-        EnterState(dbg, EPBufferState::PBufferIncompleteWrite, /*delta=*/-1);
-        if (TabletConfig.GetDisableReplication()) {
-            // Skip flush: jump directly to PBufferFlushed so DoErase can
-            // reclaim PB space without sending TEvSync.
-            info.State = EPBufferState::PBufferFlushed;
-            EnterState(dbg, EPBufferState::PBufferFlushed, /*delta=*/+1);
-            if (dbg.ReadyToErase.insert(lsn).second) {
-                dbg.PendingErase.push_back(lsn);
-            }
-        } else {
-            info.State = EPBufferState::PBufferWritten;
-            EnterState(dbg, EPBufferState::PBufferWritten, /*delta=*/+1);
-            dbg.PendingFlush.push_back(lsn);
-        }
-        const ui64 quorumMs = (now - info.WriteStart).MilliSeconds();
-        if (RootCnt.Request.WriteQuorumMs) {
-            RootCnt.Request.WriteQuorumMs->Collect(quorumMs);
-        }
-        if (dbg.Counters.Request.WriteQuorumMs) {
-            dbg.Counters.Request.WriteQuorumMs->Collect(quorumMs);
-        }
-        if (!info.ReplySent && info.OriginActor) {
-            info.Span.EndOk();
-            Send(info.OriginActor, new TEvLoad::TEvNbsWriteResult(NBSIO_OK),
-                0, info.OriginCookie);
-            info.ReplySent = true;
-        }
-    } else {
-        std::bitset<kHostsPerDbgMax> failedThisReply = respondedThisReply
-            & ~info.WriteConfirmed;
-        std::bitset<kHostsPerDbgMax> stillPending = info.WriteRequested
-            & ~info.WriteConfirmed
-            & ~failedThisReply;
-        const ui32 needed = writeQuorum > static_cast<ui32>(info.WriteConfirmed.count())
-            ? writeQuorum - static_cast<ui32>(info.WriteConfirmed.count()) : 0;
-        if (needed > stillPending.count()) {
-            EnterState(dbg, info.State, /*delta=*/-1);
-            if (!info.ReplySent && info.OriginActor) {
-                const TString reason = TStringBuilder() << "confirmed# " << info.WriteConfirmed.count()
-                    << " need# " << writeQuorum;
-                info.Span.EndError(reason);
-                Send(info.OriginActor, new TEvLoad::TEvNbsWriteResult(NBSIO_QUORUM_LOST, reason),
-                    0, info.OriginCookie);
-                info.ReplySent = true;
-            }
-            ClearInflightSlotIfMatches(dbg, info, lsn);
-            dbg.Lsns.erase(it);
-            --LsnsTotalAll;
-            if (RootCnt.Request.Failed) {
-                RootCnt.Request.Failed->Inc();
-            }
-            if (dbg.Counters.Request.Failed) {
-                dbg.Counters.Request.Failed->Inc();
-            }
-            UpdateLsnsTotal(dbg);
-            DoFlush(dbg);
-            DoErase(dbg);
-            return;
-        }
-        (void)overallOk;
-    }
 
-    UpdateAvgPbFreeSpacePct(dbg);
-    DoFlush(dbg);
-    DoErase(dbg);
-}
-
-void TNbsDbgLikeActor::DoFlush(TPerDbgState& dbg) {
-    const ui32 syncGate = SyncGateThreshold();
-    if (dbg.StateCount[static_cast<ui32>(EPBufferState::PBufferWritten)] < syncGate) {
-        if (RootCnt.Lsns.SyncGateFlushBlocked) {
-            RootCnt.Lsns.SyncGateFlushBlocked->Inc();
-        }
-        if (dbg.Counters.Lsns.SyncGateFlushBlocked) {
-            dbg.Counters.Lsns.SyncGateFlushBlocked->Inc();
-        }
+    EnterState(dbg, EPBufferState::PBufferIncompleteWrite, -1);
+    const TSlotIoCoordinator::TSlot slot = SlotOf(info);
+    if (info.WriteFailed) {
+        info.State = EPBufferState::PBufferFlushed;
+        EnterState(dbg, EPBufferState::PBufferFlushed);
+        dbg.Slots.MarkFlushed(slot, lsn);
+        dbg.Scheduler.BypassEraseGate(dbg.Slots, lsn, slot);
+        dbg.Scheduler.ConsiderFlush(dbg.Slots, slot);
+        UpdateAvgPbFreeSpacePct(dbg);
+        PumpErase(dbg);
+        PumpFlush(dbg);
         return;
     }
+    if (TabletConfig.GetDisableReplication()) {
+        info.State = EPBufferState::PBufferFlushed;
+        EnterState(dbg, EPBufferState::PBufferFlushed);
+        dbg.Slots.MarkFlushed(slot, lsn);
+        dbg.Scheduler.NoteEraseReady(lsn, slot);
+        UpdateAvgPbFreeSpacePct(dbg);
+        DriveEraseAdmission(dbg);
+        PumpFlush(dbg);
+        return;
+    }
+    info.State = EPBufferState::PBufferWritten;
+    EnterState(dbg, EPBufferState::PBufferWritten);
+    info.FlushDesired = info.WriteConfirmed & kAllPrimaryHostsMask;
+    dbg.Scheduler.NoteFlushReady(lsn, slot);
+    UpdateAvgPbFreeSpacePct(dbg);
+    DriveFlushAdmission(dbg);
+}
+
+TSlotIoCoordinator::TSlot TNbsDbgLikeActor::SlotOf(const TWriteInfo& info) const {
+    const ui32 index = info.Size == 0 ? 0 : static_cast<ui32>(info.OffsetInVChunk / info.Size);
+    return {info.VChunkIndex, index};
+}
+
+void TNbsDbgLikeActor::AccountFlushGate(const TPerDbgState& dbg, bool scheduled) {
+    if (Draining || scheduled) {
+        return;
+    }
+    const ui32 ready = dbg.Scheduler.UnadmittedFlushCount();
+    if (ready == 0 || ready >= SyncGateThreshold()) {
+        return;
+    }
+    if (RootCnt.Lsns.SyncGateFlushBlocked) {
+        RootCnt.Lsns.SyncGateFlushBlocked->Inc();
+    }
+    if (dbg.Counters.Lsns.SyncGateFlushBlocked) {
+        dbg.Counters.Lsns.SyncGateFlushBlocked->Inc();
+    }
+}
+
+void TNbsDbgLikeActor::AccountEraseGate(const TPerDbgState& dbg, bool scheduled) {
+    if (Draining || scheduled) {
+        return;
+    }
+    const ui32 ready = dbg.Scheduler.UnadmittedEraseCount();
+    if (ready == 0 || ready >= SyncGateThreshold()) {
+        return;
+    }
+    if (RootCnt.Lsns.SyncGateEraseBlocked) {
+        RootCnt.Lsns.SyncGateEraseBlocked->Inc();
+    }
+    if (dbg.Counters.Lsns.SyncGateEraseBlocked) {
+        dbg.Counters.Lsns.SyncGateEraseBlocked->Inc();
+    }
+}
+
+void TNbsDbgLikeActor::DriveFlushAdmission(TPerDbgState& dbg) {
+    dbg.Scheduler.AdmitFlush(dbg.Slots, SyncGateThreshold(), Draining);
+    const bool scheduled = PumpFlush(dbg);
+    AccountFlushGate(dbg, scheduled);
+}
+
+void TNbsDbgLikeActor::DriveEraseAdmission(TPerDbgState& dbg) {
+    dbg.Scheduler.AdmitErase(dbg.Slots, SyncGateThreshold(), Draining);
+    const bool scheduled = PumpErase(dbg);
+    AccountEraseGate(dbg, scheduled);
+}
+
+void TNbsDbgLikeActor::WakeFlush(TPerDbgState& dbg, TSlotIoCoordinator::TSlot slot) {
+    dbg.Scheduler.ConsiderFlush(dbg.Slots, slot);
+    PumpFlush(dbg);
+}
+
+void TNbsDbgLikeActor::WakeErase(TPerDbgState& dbg, TSlotIoCoordinator::TSlot slot) {
+    dbg.Scheduler.ConsiderErase(dbg.Slots, slot);
+    PumpErase(dbg);
+}
+
+void TNbsDbgLikeActor::ReleaseErasedLsn(TPerDbgState& dbg, ui64 lsn) {
+    auto it = dbg.Lsns.find(lsn);
+    if (it == dbg.Lsns.end()) {
+        return;
+    }
+    const auto slot = SlotOf(it->second);
+    EnterState(dbg, it->second.State, -1);
+    dbg.Slots.Retire(slot, lsn);
+    dbg.Scheduler.Forget(lsn);
+    dbg.Lsns.erase(it);
+    --LsnsTotalAll;
+    dbg.Scheduler.ConsiderErase(dbg.Slots, slot);
+}
+
+bool TNbsDbgLikeActor::PumpFlush(TPerDbgState& dbg) {
     const ui32 batch = Max<ui32>(1, TabletConfig.GetFlushBatchSize());
-    std::array<std::vector<std::tuple<ui64, NDDisk::TBlockSelector>>, kPrimaryHostsPerDbg> pending;
+    using TPending = std::array<std::vector<std::tuple<ui64, NDDisk::TBlockSelector>>, kPrimaryHostsPerDbg>;
+    TPending pending;
+    std::optional<ui32> firstVChunk;
+    absl::flat_hash_map<ui32, TPending> otherVChunks;
     std::array<ui32, kPrimaryHostsPerDbg> count = {};
     ui32 saturated = 0;
+    bool scheduled = false;
 
-    // Consume only actionable LSNs from the FIFO work queue instead of scanning
-    // all of dbg.Lsns. An LSN stays at the front until every confirmed host has
-    // been flush-requested, then it transitions to PBufferFlushing and is popped.
-    while (!dbg.PendingFlush.empty() && saturated < kPrimaryHostsPerDbg) {
-        const ui64 lsn = dbg.PendingFlush.front();
+    while (dbg.Scheduler.HasFlushWork() && saturated < kPrimaryHostsPerDbg) {
+        const ui64 lsn = dbg.Scheduler.PeekFlush();
         auto it = dbg.Lsns.find(lsn);
-        if (it == dbg.Lsns.end()
-            || it->second.State != EPBufferState::PBufferWritten) {
-            dbg.PendingFlush.pop_front();
+        if (it == dbg.Lsns.end() || it->second.State != EPBufferState::PBufferWritten) {
+            dbg.Scheduler.PopFlush();
             continue;
         }
-        TWriteInfo& info = it->second;
+        auto& info = it->second;
+        if (!dbg.Slots.CanFlush(SlotOf(info), lsn)) {
+            dbg.Scheduler.PopFlush();
+            continue;
+        }
+        // A Sync can name only one vChunk. Keep the common single-vChunk
+        // pass in the original vectors and group other vChunks on demand.
+        if (!firstVChunk) {
+            firstVChunk = info.VChunkIndex;
+        }
+        auto& chunkPending = info.VChunkIndex == *firstVChunk ? pending : otherVChunks[info.VChunkIndex];
         bool fullyScheduled = true;
         for (ui32 k = 0; k < kPrimaryHostsPerDbg; ++k) {
-            if (!info.WriteConfirmed.test(k)) {
-                continue;
-            }
-            if (info.FlushRequested.test(k)) {
+            if (!info.FlushDesired.test(k) || info.FlushRequested.test(k)) {
                 continue;
             }
             if (count[k] >= batch) {
                 fullyScheduled = false;
                 continue;
             }
-            info.FlushDesired.set(k);
             info.FlushRequested.set(k);
             if (++count[k] == batch) {
                 ++saturated;
             }
-            pending[k].push_back({lsn, NDDisk::TBlockSelector(
-                info.VChunkIndex,
+            chunkPending[k].push_back({lsn, NDDisk::TBlockSelector(
+                WireVChunkIndex(MyDbgIndex, AllocConfig.GetTargetNumVChunks(), info.VChunkIndex),
                 static_cast<ui32>(info.OffsetInVChunk), info.Size)});
         }
         if (!fullyScheduled) {
-            // A host batch filled mid-LSN; resume this LSN on the next call.
             break;
         }
-        EnterState(dbg, EPBufferState::PBufferWritten, /*delta=*/-1);
+        dbg.Scheduler.PopFlush();
+        EnterState(dbg, EPBufferState::PBufferWritten, -1);
         info.State = EPBufferState::PBufferFlushing;
-        EnterState(dbg, EPBufferState::PBufferFlushing, /*delta=*/+1);
-        dbg.PendingFlush.pop_front();
+        EnterState(dbg, EPBufferState::PBufferFlushing);
     }
 
-    for (ui32 k = 0; k < kPrimaryHostsPerDbg; ++k) {
-        if (pending[k].empty()) {
-            continue;
-        }
-        Y_ABORT_UNLESS(dbg.DDToken[k]);
-        auto creds = NDDisk::TQueryCredentials::ToDDisk(*dbg.DDToken[k]);
-        std::tuple<ui32, ui32, ui32> srcId{
-            dbg.PBIdsPb[k].GetNodeId(),
-            dbg.PBIdsPb[k].GetPDiskId(),
-            dbg.PBIdsPb[k].GetDDiskSlotId()};
-        auto ev = std::make_unique<NDDisk::TEvSync>(creds);
-        TFlushBatch batchInfo;
-        batchInfo.DbgIndex = dbg.DbgIndex;
-        batchInfo.Sink = static_cast<ui8>(k);
-        batchInfo.Lsns.reserve(pending[k].size());
-        batchInfo.SentAt = MonotonicNow();
-        for (auto& [lsn, sel] : pending[k]) {
-            ev->AddSegmentFromPB(srcId, dbg.PBGuid[k], sel, lsn, Generation_);
-            batchInfo.Lsns.push_back(lsn);
-        }
-        const ui64 cookie = NextBatchCookie++;
-        FlushInflight.emplace(cookie, std::move(batchInfo));
-        Send(dbg.DDiskActor[k], ev.release(), 0, cookie);
+    const auto sendBatches = [&](TPending& pending) {
+        for (ui32 k = 0; k < kPrimaryHostsPerDbg; ++k) {
+            if (pending[k].empty()) {
+                continue;
+            }
+            scheduled = true;
+            Y_ABORT_UNLESS(dbg.DDToken[k]);
+            auto creds = NDDisk::TQueryCredentials::ToDDisk(*dbg.DDToken[k]);
+            std::tuple<ui32, ui32, ui32> srcId{
+                dbg.PBIdsPb[k].GetNodeId(),
+                dbg.PBIdsPb[k].GetPDiskId(),
+                dbg.PBIdsPb[k].GetDDiskSlotId()};
+            auto ev = std::make_unique<NDDisk::TEvSync>(creds);
+            TFlushBatch batchInfo;
+            batchInfo.DbgIndex = dbg.DbgIndex;
+            batchInfo.Sink = static_cast<ui8>(k);
+            batchInfo.Lsns.reserve(pending[k].size());
+            batchInfo.SentAt = MonotonicNow();
+            batchInfo.ReplyActor = DD[k].RuntimeActor;
+            for (auto& [lsn, sel] : pending[k]) {
+                ev->AddSegmentFromPB(srcId, dbg.PBGuid[k], sel, lsn, Generation_);
+                batchInfo.Lsns.push_back(lsn);
+                ++dbg.VChunkActivity[dbg.Lsns.at(lsn).VChunkIndex].SyncSegments;
+            }
+            const ui64 cookie = NextBatchCookie++;
+            FlushInflight.emplace(cookie, std::move(batchInfo));
+            Send(dbg.DDiskActor[k], ev.release(), 0, cookie);
 
-        // Root Pending maintained in lockstep with per-DBG gauge (see
-        // AccountReadRequest); HandlePoison reconciles in-flight ops.
-        if (auto& c = RootCnt.Op[static_cast<size_t>(EOp::Flush)]; c.Requests) {
-            c.Requests->Inc();
-            if (c.Pending) {
+            // Root Pending maintained in lockstep with per-DBG gauge (see
+            // AccountReadRequest); HandlePoison reconciles in-flight ops.
+            if (auto& c = RootCnt.Op[static_cast<size_t>(EOp::Flush)]; c.Requests) {
+                c.Requests->Inc();
+                if (c.Pending) {
+                    c.Pending->Inc();
+                }
+                if (c.BatchSize) {
+                    c.BatchSize->Collect(pending[k].size());
+                }
+            }
+            if (auto& c = dbg.Counters.Op[static_cast<size_t>(EOp::Flush)]; c.Requests) {
+                c.Requests->Inc();
                 c.Pending->Inc();
+                if (c.BatchSize) {
+                    c.BatchSize->Collect(pending[k].size());
+                }
             }
-            if (c.BatchSize) {
-                c.BatchSize->Collect(pending[k].size());
-            }
+            BumpPeerRequest(dbg, kHostsPerDbgMax + k, EOp::Flush);
         }
-        if (auto& c = dbg.Counters.Op[static_cast<size_t>(EOp::Flush)]; c.Requests) {
-            c.Requests->Inc();
-            c.Pending->Inc();
-            if (c.BatchSize) {
-                c.BatchSize->Collect(pending[k].size());
-            }
-        }
-        BumpPeerRequest(dbg, kHostsPerDbgMax + k, EOp::Flush);
+    };
+    sendBatches(pending);
+    for (auto& [vChunk, batches] : otherVChunks) {
+        sendBatches(batches);
     }
+    if (dbg.Scheduler.HasFlushWork()) {
+        ScheduleMaintenanceContinuation();
+    }
+    return scheduled;
 }
 
 void TNbsDbgLikeActor::HandleSyncResult(
@@ -2860,6 +3396,28 @@ void TNbsDbgLikeActor::HandleSyncResult(
     const ui64 cookie = ev->Cookie;
     auto bIt = FlushInflight.find(cookie);
     if (bIt == FlushInflight.end()) {
+        const auto& msg = ev->Get()->Record;
+        if (msg.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
+            YDB_LOG_ERROR("[NbsLoadTablet] DDisk sync result for unknown",
+                {"cookie", cookie},
+                {"DBG", MyDbgIndex},
+                {"status", DDiskStatusText(msg.GetStatus(), msg.GetErrorReason())});
+        }
+        return;
+    }
+    if (ev->Sender != bIt->second.ReplyActor) {
+        return;
+    }
+    const auto& result = ev->Get()->Record;
+    if (result.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN) {
+        return;
+    }
+    const bool success = result.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
+    // Whole-request rejection has no segment results. A successful reply must
+    // name every segment; incomplete success cannot release a reservation.
+    if ((success && result.SegmentResultsSize() != bIt->second.Lsns.size())
+            || (!success && result.SegmentResultsSize() != 0
+                && result.SegmentResultsSize() != bIt->second.Lsns.size())) {
         return;
     }
     TFlushBatch batchInfo = std::move(bIt->second);
@@ -2876,6 +3434,8 @@ void TNbsDbgLikeActor::HandleSyncResult(
     const auto outerStatus = msg.GetStatus();
     const bool outerOk = outerStatus == NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
 
+    ScheduleIdleCleanup();
+    bool notedErase = false;
     std::vector<std::pair<ui64, bool>> perLsn;
     perLsn.reserve(batchInfo.Lsns.size());
     for (ui32 i = 0; i < batchInfo.Lsns.size(); ++i) {
@@ -2884,7 +3444,7 @@ void TNbsDbgLikeActor::HandleSyncResult(
             ok = msg.GetSegmentResults(i).GetStatus() ==
                 NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
         } else {
-            ok = outerOk;
+            ok = false;
         }
         perLsn.emplace_back(batchInfo.Lsns[i], ok);
     }
@@ -2895,6 +3455,9 @@ void TNbsDbgLikeActor::HandleSyncResult(
             continue;
         }
         TWriteInfo& info = it->second;
+        auto& activity = dbg.VChunkActivity[info.VChunkIndex];
+        Y_ABORT_UNLESS(activity.SyncSegments);
+        --activity.SyncSegments;
         if (auto& c = RootCnt.Op[static_cast<size_t>(EOp::Flush)]; c.SubReplyOk) {
             if (ok) {
                 c.SubReplyOk->Inc();
@@ -2913,29 +3476,28 @@ void TNbsDbgLikeActor::HandleSyncResult(
             info.FlushConfirmed.set(k);
             if (info.FlushConfirmed == info.FlushDesired
                 && info.State == EPBufferState::PBufferFlushing) {
+                const auto slot = SlotOf(info);
                 EnterState(dbg, EPBufferState::PBufferFlushing, /*delta=*/-1);
                 info.State = EPBufferState::PBufferFlushed;
                 EnterState(dbg, EPBufferState::PBufferFlushed, /*delta=*/+1);
+                dbg.Slots.MarkFlushed(slot, lsn);
                 if (info.VChunkIndex < dbg.FlushedSlots.size() && info.Size != 0) {
                     dbg.FlushedSlots[info.VChunkIndex].Set(info.OffsetInVChunk / info.Size);
                 }
-                if (dbg.ReadyToErase.insert(lsn).second) {
-                    dbg.PendingErase.push_back(lsn);
-                }
+                dbg.Scheduler.NoteEraseReady(lsn, slot);
+                notedErase = true;
+                dbg.Scheduler.ConsiderFlush(dbg.Slots, slot);
             }
         } else {
             info.FlushRequested.reset(k);
-            // Reopen this host's flush and requeue so DoFlush retries it. The
-            // LSN was moved to PBufferFlushing and popped from PendingFlush when
-            // fully requested; move it back to PBufferWritten so DoFlush (which
-            // only processes PBufferWritten) picks it up again. The guard makes
-            // repeated per-host failures idempotent.
+            // This destination's Sync failed. The LSN stays flush-admitted and
+            // returns to PBufferWritten so the actionable queue can retry it.
             if (info.State == EPBufferState::PBufferFlushing) {
                 EnterState(dbg, EPBufferState::PBufferFlushing, /*delta=*/-1);
                 info.State = EPBufferState::PBufferWritten;
                 EnterState(dbg, EPBufferState::PBufferWritten, /*delta=*/+1);
             }
-            dbg.PendingFlush.push_back(lsn);
+            dbg.Scheduler.ConsiderFlush(dbg.Slots, SlotOf(info));
             if (auto& c = RootCnt.Op[static_cast<size_t>(EOp::Flush)]; c.Retries) {
                 c.Retries->Inc();
             }
@@ -2987,55 +3549,73 @@ void TNbsDbgLikeActor::HandleSyncResult(
     }
     BumpPeerReply(dbg, kHostsPerDbgMax + k, EOp::Flush, outerOk);
 
-    DoFlush(dbg);
-    DoErase(dbg);
+    ui32 failedSegments = 0;
+    TString firstSegment;
+    for (ui32 i = 0; i < msg.SegmentResultsSize(); ++i) {
+        const auto& segment = msg.GetSegmentResults(i);
+        if (segment.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
+            continue;
+        }
+        if (!failedSegments) {
+            firstSegment = DDiskStatusText(segment.GetStatus(), segment.GetErrorReason());
+        }
+        ++failedSegments;
+    }
+    if (!outerOk || failedSegments) {
+        const auto& id = dbg.DDiskIdsPb[k];
+        YDB_LOG_ERROR("[NbsLoadTablet] DDisk sync failed",
+            {"DBG", MyDbgIndex},
+            {"sink", k},
+            {"nodeId", id.GetNodeId()},
+            {"PDiskId", id.GetPDiskId()},
+            {"DDiskSlotId", id.GetDDiskSlotId()},
+            {"cookie", cookie},
+            {"lsns", batchInfo.Lsns.size()},
+            {"status", DDiskStatusText(outerStatus, msg.GetErrorReason())},
+            {"failedSegments", failedSegments},
+            {"firstSegment", firstSegment});
+    }
+
+    PumpFlush(dbg);
+    if (notedErase) {
+        DriveEraseAdmission(dbg);
+    } else {
+        PumpErase(dbg);
+    }
 }
 
-void TNbsDbgLikeActor::DoErase(TPerDbgState& dbg) {
-    const ui32 syncGate = SyncGateThreshold();
-    // Drain-at-schedule gate: count LSNs flushed but not yet erase-requested
-    // (decremented at the Flushed->Erasing transition below), mirroring the
-    // flush gate (StateCount[PBufferWritten]) and the partition's MakeEraseHint
-    // which swaps ReadyToErase empty at schedule. ReadyToErase stays sticky
-    // until erase completes, so using it here keeps the gate open under high
-    // inflight and erases degrade to 1:1 with quorums.
-    if (dbg.StateCount[static_cast<ui32>(EPBufferState::PBufferFlushed)] < syncGate) {
-        if (RootCnt.Lsns.SyncGateEraseBlocked) {
-            RootCnt.Lsns.SyncGateEraseBlocked->Inc();
-        }
-        if (dbg.Counters.Lsns.SyncGateEraseBlocked) {
-            dbg.Counters.Lsns.SyncGateEraseBlocked->Inc();
-        }
-        return;
-    }
+bool TNbsDbgLikeActor::PumpErase(TPerDbgState& dbg) {
     const ui32 batch = Max<ui32>(1, TabletConfig.GetEraseBatchSize());
     std::array<std::vector<ui64>, kHostsPerDbgMax> pending;
     std::array<ui32, kHostsPerDbgMax> count = {};
-
     const ui32 hostsPerDbg = HostsPerDbg();
     ui32 saturated = 0;
+    bool scheduled = false;
+    bool retiredWithoutErase = false;
 
-    // Consume only actionable LSNs from the FIFO work queue instead of scanning
-    // all of ReadyToErase. An LSN stays at the front until every erase-target
-    // host has been erase-requested, then it transitions to PBufferErasing and
-    // is popped. It is dropped from ReadyToErase later, once erases confirm.
-    while (!dbg.PendingErase.empty() && saturated < hostsPerDbg) {
-        const ui64 lsn = dbg.PendingErase.front();
+    while (dbg.Scheduler.HasEraseWork() && saturated < hostsPerDbg) {
+        const ui64 lsn = dbg.Scheduler.PeekErase();
         auto it = dbg.Lsns.find(lsn);
-        if (it == dbg.Lsns.end()) {
-            dbg.PendingErase.pop_front();
+        if (it == dbg.Lsns.end() || it->second.State != EPBufferState::PBufferFlushed) {
+            dbg.Scheduler.PopErase();
             continue;
         }
         TWriteInfo& info = it->second;
+        const auto slot = SlotOf(info);
+        if (!dbg.Slots.CanErase(slot, lsn)) {
+            dbg.Scheduler.PopErase();
+            continue;
+        }
+        info.EraseTarget = info.WriteConfirmed;
         if (!info.EraseTarget.any()) {
-            info.EraseTarget |= info.WriteConfirmed;
+            dbg.Scheduler.PopErase();
+            ReleaseErasedLsn(dbg, lsn);
+            retiredWithoutErase = true;
+            continue;
         }
         bool fullyScheduled = true;
         for (ui32 k = 0; k < hostsPerDbg; ++k) {
-            if (!info.EraseTarget.test(k)) {
-                continue;
-            }
-            if (info.EraseRequested.test(k)) {
+            if (!info.EraseTarget.test(k) || info.EraseRequested.test(k)) {
                 continue;
             }
             if (count[k] >= batch) {
@@ -3049,9 +3629,9 @@ void TNbsDbgLikeActor::DoErase(TPerDbgState& dbg) {
             pending[k].push_back(lsn);
         }
         if (!fullyScheduled) {
-            // A host batch filled mid-LSN; resume this LSN on the next call.
             break;
         }
+        dbg.Scheduler.PopErase();
         if (info.State == EPBufferState::PBufferFlushed
             && info.EraseTarget.any()
             && (info.EraseRequested & info.EraseTarget) == info.EraseTarget)
@@ -3060,13 +3640,13 @@ void TNbsDbgLikeActor::DoErase(TPerDbgState& dbg) {
             info.State = EPBufferState::PBufferErasing;
             EnterState(dbg, EPBufferState::PBufferErasing, /*delta=*/+1);
         }
-        dbg.PendingErase.pop_front();
     }
 
     for (ui32 k = 0; k < hostsPerDbg; ++k) {
         if (pending[k].empty()) {
             continue;
         }
+        scheduled = true;
         Y_ABORT_UNLESS(dbg.PBToken[k]);
         auto creds = NDDisk::TQueryCredentials::ToPersistentBuffer(*dbg.PBToken[k]);
         auto ev = std::make_unique<NDDisk::TEvBatchErasePersistentBuffer>(creds);
@@ -3075,6 +3655,7 @@ void TNbsDbgLikeActor::DoErase(TPerDbgState& dbg) {
         batchInfo.Sink = static_cast<ui8>(k);
         batchInfo.Lsns.reserve(pending[k].size());
         batchInfo.SentAt = MonotonicNow();
+        batchInfo.ReplyActor = PB[k].RuntimeActor;
         for (ui64 lsn : pending[k]) {
             ev->AddErase(lsn, Generation_);
             batchInfo.Lsns.push_back(lsn);
@@ -3103,6 +3684,13 @@ void TNbsDbgLikeActor::DoErase(TPerDbgState& dbg) {
         }
         BumpPeerRequest(dbg, k, EOp::Erase);
     }
+    if (retiredWithoutErase) {
+        UpdateLsnsTotal(dbg);
+    }
+    if (dbg.Scheduler.HasEraseWork()) {
+        ScheduleMaintenanceContinuation();
+    }
+    return scheduled;
 }
 
 void TNbsDbgLikeActor::HandleEraseResult(
@@ -3112,6 +3700,17 @@ void TNbsDbgLikeActor::HandleEraseResult(
     const ui64 cookie = ev->Cookie;
     auto bIt = EraseInflight.find(cookie);
     if (bIt == EraseInflight.end()) {
+        const auto& msg = ev->Get()->Record;
+        if (msg.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
+            YDB_LOG_ERROR("[NbsLoadTablet] PB erase result for unknown",
+                {"cookie", cookie},
+                {"DBG", MyDbgIndex},
+                {"status", DDiskStatusText(msg.GetStatus(), msg.GetErrorReason())});
+        }
+        return;
+    }
+    if (ev->Sender != bIt->second.ReplyActor
+            || ev->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN) {
         return;
     }
     TEraseBatch batchInfo = std::move(bIt->second);
@@ -3154,19 +3753,14 @@ void TNbsDbgLikeActor::HandleEraseResult(
             }
         } else {
             info.EraseRequested.reset(k);
-            // Reopen erase work for this host and re-queue so DoErase retries
-            // it (the LSN was popped from PendingErase once fully requested).
-            // The LSN was moved to PBufferErasing and decremented out of the
-            // PBufferFlushed gate count when fully requested; move it back to
-            // PBufferFlushed so the DoErase gate (StateCount[PBufferFlushed])
-            // sees the retry even when no new flushes are arriving. Mirrors the
-            // flush retry path; the guard makes repeated failures idempotent.
+            // This destination's erase failed. Keep the LSN erase-admitted and
+            // return it to PBufferFlushed so the actionable queue can retry it.
             if (info.State == EPBufferState::PBufferErasing) {
                 EnterState(dbg, EPBufferState::PBufferErasing, /*delta=*/-1);
                 info.State = EPBufferState::PBufferFlushed;
                 EnterState(dbg, EPBufferState::PBufferFlushed, /*delta=*/+1);
             }
-            dbg.PendingErase.push_back(lsn);
+            dbg.Scheduler.ConsiderErase(dbg.Slots, SlotOf(info));
             if (auto& c = RootCnt.Op[static_cast<size_t>(EOp::Erase)]; c.SubReplyErr) {
                 c.SubReplyErr->Inc();
             }
@@ -3181,17 +3775,13 @@ void TNbsDbgLikeActor::HandleEraseResult(
             }
         }
         if (CanDropErasedLsn(info.EraseTarget, info.EraseConfirmed)) {
-            EnterState(dbg, info.State, /*delta=*/-1);
-            const NActors::TMonotonic ws = info.WriteStart;
-            const ui64 fullMs = (now - ws).MilliSeconds();
-            ClearInflightSlotIfMatches(dbg, info, lsn);
-            dbg.Lsns.erase(it);
-            --LsnsTotalAll;
-            dbg.ReadyToErase.erase(lsn);
-            if (RootCnt.Request.Completed) {
+            const bool failedWrite = info.WriteFailed;
+            const ui64 fullMs = (now - info.WriteStart).MilliSeconds();
+            ReleaseErasedLsn(dbg, lsn);
+            if (!failedWrite && RootCnt.Request.Completed) {
                 RootCnt.Request.Completed->Inc();
             }
-            if (dbg.Counters.Request.Completed) {
+            if (!failedWrite && dbg.Counters.Request.Completed) {
                 dbg.Counters.Request.Completed->Inc();
             }
             if (RootCnt.Request.LatencyMs) {
@@ -3239,67 +3829,20 @@ void TNbsDbgLikeActor::HandleEraseResult(
         }
     }
     BumpPeerReply(dbg, k, EOp::Erase, outerOk);
+    if (!outerOk) {
+        const auto& id = dbg.PBIdsPb[k];
+        YDB_LOG_ERROR("[NbsLoadTablet] PB erase failed PB",
+            {"DBG", MyDbgIndex},
+            {"k", k},
+            {"nodeId", id.GetNodeId()},
+            {"PDiskId", id.GetPDiskId()},
+            {"DDiskSlotId", id.GetDDiskSlotId()},
+            {"cookie", cookie},
+            {"lsns", lsns.size()},
+            {"status", DDiskStatusText(msg.GetStatus(), msg.GetErrorReason())});
+    }
     UpdateLsnsTotal(dbg);
-
-    DoFlush(dbg);
-    DoErase(dbg);
-}
-
-void TNbsDbgLikeActor::BestEffortEraseAll(TPerDbgState& dbg) {
-    std::array<std::vector<ui64>, kHostsPerDbgMax> pending;
-    const ui32 hostsPerDbg = HostsPerDbg();
-    for (auto& [lsn, info] : dbg.Lsns) {
-        // Never erase an LSN whose write reply has not been sent yet: erasing
-        // it here would drop it from dbg.Lsns, causing HandleWritePbsResult
-        // to find no LSN and silently skip the reply — permanently leaking the
-        // load actor's in-flight counter. Un-replied LSNs will reach
-        // quorum/failure via the normal path and be erased by DoErase.
-        if (!info.ReplySent) {
-            continue;
-        }
-        if (!info.EraseTarget.any()) {
-            info.EraseTarget |= info.WriteConfirmed;
-        }
-        for (ui32 k = 0; k < hostsPerDbg; ++k) {
-            if (!info.EraseTarget.test(k)) {
-                continue;
-            }
-            if (info.EraseRequested.test(k)) {
-                continue;
-            }
-            info.EraseRequested.set(k);
-            pending[k].push_back(lsn);
-        }
-    }
-    for (ui32 k = 0; k < hostsPerDbg; ++k) {
-        if (pending[k].empty()) {
-            continue;
-        }
-        Y_ABORT_UNLESS(dbg.PBToken[k]);
-        auto creds = NDDisk::TQueryCredentials::ToPersistentBuffer(*dbg.PBToken[k]);
-        auto ev = std::make_unique<NDDisk::TEvBatchErasePersistentBuffer>(creds);
-        TEraseBatch batchInfo;
-        batchInfo.DbgIndex = dbg.DbgIndex;
-        batchInfo.Sink = static_cast<ui8>(k);
-        batchInfo.Lsns = pending[k];
-        batchInfo.SentAt = MonotonicNow();
-        for (ui64 lsn : pending[k]) ev->AddErase(lsn, Generation_);
-        const ui64 cookie = NextBatchCookie++;
-        EraseInflight.emplace(cookie, std::move(batchInfo));
-        Send(dbg.PBActor[k], ev.release(), 0, cookie);
-        // Root Pending maintained in lockstep with per-DBG gauge (see
-        // AccountReadRequest); HandlePoison reconciles in-flight ops.
-        if (auto& c = RootCnt.Op[static_cast<size_t>(EOp::Erase)]; c.Requests) {
-            c.Requests->Inc();
-            if (c.Pending) {
-                c.Pending->Inc();
-            }
-        }
-        if (auto& c = dbg.Counters.Op[static_cast<size_t>(EOp::Erase)]; c.Requests) {
-            c.Requests->Inc(); c.Pending->Inc();
-        }
-        BumpPeerRequest(dbg, k, EOp::Erase);
-    }
+    PumpErase(dbg);
 }
 
 bool TNbsDbgLikeActor::CompleteRead(ui64 cookie, bool ok, TActorId& origin,
@@ -3323,6 +3866,13 @@ bool TNbsDbgLikeActor::CompleteRead(ui64 cookie, bool ok, TActorId& origin,
     size = read.Size;
 
     auto& dbg = Dbg;
+    bool wakeErase = false;
+    bool wakeFlush = false;
+    if (read.IsPb) {
+        wakeErase = dbg.Slots.UnpinPBRead(read.Slot, read.Lsn);
+    } else {
+        wakeFlush = dbg.Slots.UnpinDDiskRead(read.Slot);
+    }
     if (dbg.ReadsInFlight > 0) {
         --dbg.ReadsInFlight;
     }
@@ -3376,6 +3926,11 @@ bool TNbsDbgLikeActor::CompleteRead(ui64 cookie, bool ok, TActorId& origin,
     } else {
         BumpPeerReply(dbg, kHostsPerDbgMax + read.PeerK, EOp::ReadDDisk, ok);
     }
+    if (wakeErase) {
+        WakeErase(dbg, read.Slot);
+    } else if (wakeFlush) {
+        WakeFlush(dbg, read.Slot);
+    }
     return true;
 }
 
@@ -3384,7 +3939,15 @@ void TNbsDbgLikeActor::HandlePbReadResult(
     const TActorContext& /*ctx*/)
 {
     const ui64 cookie = ev->Cookie;
+    const auto pending = ReadInflight.find(cookie);
+    if (pending == ReadInflight.end() || !pending->second.IsPb
+            || pending->second.ReplyActor != ev->Sender) {
+        return;
+    }
     const auto& msg = ev->Get()->Record;
+    if (msg.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN) {
+        return;
+    }
     const bool ok = msg.GetStatus() ==
         NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
     TActorId origin;
@@ -3393,8 +3956,14 @@ void TNbsDbgLikeActor::HandlePbReadResult(
     TString errorReason;
     if (!ok) {
         errorReason = TStringBuilder() << "PbRead: "
-            << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus())
-            << ": " << msg.GetErrorReason();
+            << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason());
+        YDB_LOG_ERROR("[NbsLoadTablet] PB read failed",
+            {"DBG", MyDbgIndex},
+            {"cookie", cookie},
+            {"VChunk", msg.GetVChunkIndex()},
+            {"offset", msg.GetOffsetInBytes()},
+            {"size", msg.GetSizeInBytes()},
+            {"status", DDiskStatusText(msg.GetStatus(), msg.GetErrorReason())});
     }
     if (CompleteRead(cookie, ok, origin, originCookie, size, errorReason) && origin) {
         TString reason;
@@ -3415,7 +3984,15 @@ void TNbsDbgLikeActor::HandleDDiskReadResult(
     NDDisk::TEvReadResult::TPtr& ev, const TActorContext& /*ctx*/)
 {
     const ui64 cookie = ev->Cookie;
+    const auto pending = ReadInflight.find(cookie);
+    if (pending == ReadInflight.end() || pending->second.IsPb
+            || pending->second.ReplyActor != ev->Sender) {
+        return;
+    }
     const auto& msg = ev->Get()->Record;
+    if (msg.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN) {
+        return;
+    }
     const bool ok = msg.GetStatus() ==
         NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
     TActorId origin;
@@ -3424,8 +4001,11 @@ void TNbsDbgLikeActor::HandleDDiskReadResult(
     TString errorReason;
     if (!ok) {
         errorReason = TStringBuilder() << "DDiskRead: "
-            << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus())
-            << ": " << msg.GetErrorReason();
+            << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason());
+        YDB_LOG_ERROR("[NbsLoadTablet] DDisk read failed",
+            {"DBG", MyDbgIndex},
+            {"cookie", cookie},
+            {"status", DDiskStatusText(msg.GetStatus(), msg.GetErrorReason())});
     }
     if (CompleteRead(cookie, ok, origin, originCookie, size, errorReason) && origin) {
         TString reason;
@@ -3441,25 +4021,33 @@ void TNbsDbgLikeActor::HandleDDiskReadResult(
         Send(origin, resp.release(), 0, originCookie);
     }
 }
+
 void TNbsDbgLikeActor::HandleConfigureTablet(
-    TEvLoad::TEvConfigureTablet::TPtr& ev, const TActorContext& /*ctx*/)
+    TEvLoad::TEvConfigureTablet::TPtr& ev, const TActorContext& ctx)
 {
+    if (ev->Sender != TabletActorId || Stopping || !Draining || !DrainAcknowledged) {
+        return;
+    }
     const auto& cfg = ev->Get()->Record;
-    LOG_I("Worker HandleConfigureTablet DBG# " << MyDbgIndex
-        << " MaxInflightLsns# " << cfg.GetMaxInflightLsns()
-        << " FlushBatchSize# " << cfg.GetFlushBatchSize()
-        << " EraseBatchSize# " << cfg.GetEraseBatchSize()
-        << " SyncRequestsBatchSize# " << cfg.GetSyncRequestsBatchSize()
-        << " NumDirectBlockGroupsToUse# " << cfg.GetNumDirectBlockGroupsToUse()
-        << " IoSizeBytes# " << cfg.GetIoSizeBytes()
-        << " EnableChecksums# " << cfg.GetEnableChecksums());
+    YDB_LOG_INFO("[NbsLoadTablet] Worker HandleConfigureTablet",
+        {"DBG", MyDbgIndex},
+        {"maxInflightLsns", cfg.GetMaxInflightLsns()},
+        {"flushBatchSize", cfg.GetFlushBatchSize()},
+        {"eraseBatchSize", cfg.GetEraseBatchSize()},
+        {"syncRequestsBatchSize", cfg.GetSyncRequestsBatchSize()},
+        {"numDirectBlockGroupsToUse", cfg.GetNumDirectBlockGroupsToUse()},
+        {"ioSizeBytes", cfg.GetIoSizeBytes()},
+        {"enableChecksums", cfg.GetEnableChecksums()});
 
     InitWorkerCounters();
 
-    // Drain anything left over from a previous run before installing new knobs.
-    // No Phase guard is needed (unlike the old single-tablet code): workers are
-    // spawned only while the tablet is Ready and poisoned when it leaves Ready.
-    BestEffortEraseAll(Dbg);
+    Y_ABORT_UNLESS(Dbg.Lsns.empty() && ReadInflight.empty() && FlushInflight.empty() && EraseInflight.empty());
+    Dbg.Slots.Clear();
+    Dbg.Scheduler.Clear();
+    Dbg.VChunkActivity.assign(AllocConfig.GetTargetNumVChunks(), {});
+    Draining = false;
+    DrainAcknowledged = false;
+    NotifyDrained = false;
 
     TabletConfig = cfg;
 
@@ -3472,21 +4060,20 @@ void TNbsDbgLikeActor::HandleConfigureTablet(
     const ui64 vChunkSizeBytes = AllocConfig.GetVChunkSizeBytes();
     if (!params.IoValid && wantIo != 0) {
         if (wantIo > vChunkSizeBytes) {
-            LOG_E("Worker HandleConfigureTablet IoSizeBytes=" << wantIo
-                << " > VChunkSizeBytes=" << vChunkSizeBytes
-                << "; keeping previous IoSizeBytes=" << IoSizeBytes);
+            YDB_LOG_ERROR("[NbsLoadTablet] Worker > keeping",
+                {"handleConfigureTabletIoSizeBytes", wantIo},
+                {"VChunkSizeBytes", vChunkSizeBytes},
+                {"previousIoSizeBytes", IoSizeBytes});
         } else {
-            LOG_E("Worker HandleConfigureTablet IoSizeBytes=" << wantIo
-                << " does not divide VChunkSizeBytes=" << vChunkSizeBytes
-                << "; keeping previous IoSizeBytes=" << IoSizeBytes);
+            YDB_LOG_ERROR("[NbsLoadTablet] Worker does not divide keeping",
+                {"handleConfigureTabletIoSizeBytes", wantIo},
+                {"VChunkSizeBytes", vChunkSizeBytes},
+                {"previousIoSizeBytes", IoSizeBytes});
         }
     } else if (params.IoValid && params.IoSizeBytes != IoSizeBytes) {
         IoSizeBytes = params.IoSizeBytes;
         BytesPerDbg = params.BytesPerDbg;
         const ui32 slotsPerVChunk = vChunkSizeBytes / IoSizeBytes;
-        if (Dbg.InflightLsnAtSlot.size() != AllocConfig.GetTargetNumVChunks()) {
-            Dbg.InflightLsnAtSlot.resize(AllocConfig.GetTargetNumVChunks());
-        }
         if (Dbg.FlushedSlots.size() != AllocConfig.GetTargetNumVChunks()) {
             Dbg.FlushedSlots.resize(AllocConfig.GetTargetNumVChunks());
         }
@@ -3499,6 +4086,10 @@ void TNbsDbgLikeActor::HandleConfigureTablet(
     if (Dbg.Counters.Lsns.SyncGateThreshold) {
         Dbg.Counters.Lsns.SyncGateThreshold->Set(SyncGateThreshold());
     }
+    auto reply = std::make_unique<TEvLoad::TEvConfigureTabletResult>();
+    reply->Record.SetConfigurationId(cfg.GetConfigurationId());
+    reply->Record.SetSuccess(params.IoValid);
+    ctx.Send(ev->Sender, reply.release(), 0, ev->Cookie);
 }
 
 void TNbsDbgLikeActor::HandleUpdateMonitoring(

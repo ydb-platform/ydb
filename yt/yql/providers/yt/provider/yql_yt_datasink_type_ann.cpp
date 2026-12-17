@@ -19,6 +19,9 @@
 
 #include <util/generic/xrange.h>
 
+#include <string_view>
+#include <unordered_set>
+
 namespace NYql {
 
 namespace {
@@ -85,6 +88,13 @@ const TTypeAnnotationNode* MakeInputType(const TTypeAnnotationNode* itemType, co
     return ctx.MakeType<TFlowExprType>(itemType);
 }
 
+TStringBuf GetExistingObjectKind(const TYtTableMetaInfo& meta) {
+    if (meta.IsLink) {
+        return "Symlink";
+    }
+    return meta.SqlView.empty() ? "Table" : "View";
+}
+
 using namespace NNodes;
 
 class TYtDataSinkTypeAnnotationTransformer : public TVisitorTransformerBase {
@@ -98,6 +108,7 @@ public:
         AddHandler({TYtSort::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleSort));
         AddHandler({TYtCopy::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleCopy));
         AddHandler({TYtMerge::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleMerge));
+        AddHandler({TYtAlter::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleAlter));
         AddHandler({TYtMap::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleMap));
         AddHandler({TYtReduce::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleReduce));
         AddHandler({TYtMapReduce::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleMapReduce));
@@ -108,6 +119,7 @@ public:
         AddHandler({TYtCreateSymlink::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleCreateSymlink));
         AddHandler({TYtDropTable::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleDrop));
         AddHandler({TYtDropSymlink::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleDrop));
+        AddHandler({TYtAlterTable::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleAlterTable));
         AddHandler({TYtCreateView::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleCreateView));
         AddHandler({TYtDropView::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleDrop));
         AddHandler({TCoCommit::CallableName()}, Hndl(&TYtDataSinkTypeAnnotationTransformer::HandleCommit));
@@ -561,16 +573,16 @@ private:
             }
         }
 
-        if (content && TCoPgSelect::Match(content.Get())) {
-            auto pgSelect = TCoPgSelect(content);
-            if (NCommon::NeedToRenamePgSelectColumns(pgSelect)) {
+        if (content && content->IsCallable({"PgSelect", "YqlSelect"})) {
+            auto sqlSelect = TExprBase(content);
+            if (NCommon::NeedToRenameSqlSelectColumns(sqlSelect)) {
                 TExprNode::TPtr output;
 
                 const auto& columnOrder = (outTableInfo.RowSpec)
                     ? outTableInfo.RowSpec->GetColumnOrder()
                     : contentColumnOrder;
 
-                bool result = NCommon::RenamePgSelectColumns(pgSelect, output, columnOrder, ctx, *State_->Types);
+                bool result = NCommon::RenameSqlSelectColumns(sqlSelect, output, columnOrder, ctx, *State_->Types);
                 if (!result) {
                     return TStatus::Error;
                 }
@@ -618,7 +630,7 @@ private:
 
             const TTypeAnnotationNode* targetRowType = description.RowType;
             if (State_->Types->EngineType == EEngineType::Ytflow) {
-                targetRowType = MakeTypeForDynamicTableWrite(description, ctx);
+                targetRowType = MakeTypeForYtflowTableWrite(description.RowType, description.RowSpec->ExpressionColumns, ctx);
             }
 
             if (!IsSameAnnotation(*targetRowType, *itemType)) {
@@ -634,6 +646,15 @@ private:
                     << "Table " << outTableInfo.Name.Quote() << " row type differs from the written row type: "
                     << GetTypeDiff(*targetRowType, *itemType)));
                 return TStatus::Error;
+            }
+        } else if (State_->Types->EngineType == EEngineType::Ytflow) {
+            const auto* targetRowType = MakeTypeForYtflowTableWrite(itemType, Nothing(), ctx);
+            if (!IsSameAnnotation(*targetRowType, *itemType)) {
+                YQL_ENSURE(content, "Expected content to remove read-only columns from table write");
+                auto expectedType = ctx.MakeType<TListExprType>(targetRowType);
+                auto status = TryConvertTo(content, *expectedType, ctx, *State_->Types);
+                YQL_ENSURE(status.Level != TStatus::Error, "Failed to remove read-only columns from table write");
+                return status;
             }
         }
 
@@ -697,7 +718,7 @@ private:
             else {
                 const TTypeAnnotationNode* targetRowType = nextDescription.RowType;
                 if (State_->Types->EngineType == EEngineType::Ytflow) {
-                    targetRowType = MakeTypeForDynamicTableWrite(nextDescription, ctx);
+                    targetRowType = MakeTypeForYtflowTableWrite(nextDescription.RowType, nextDescription.RowSpec->ExpressionColumns, ctx);
                 }
 
                 if (!IsSameAnnotation(*targetRowType, *itemType)) {
@@ -939,7 +960,7 @@ private:
         }
 
         auto status = ValidateAndUpdateTransientOpBase(input, output, ctx, false,
-            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip);
+            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::NonUnique);
         if (status.Level != TStatus::Ok) {
             return status;
         }
@@ -1031,6 +1052,46 @@ private:
         return TStatus::Ok;
     }
 
+    bool ValidateGroup(const TYtTransientOpBase& op, TExprContext& ctx) {
+        TStringBuf outGroup;
+        if (auto setting = NYql::GetSetting(op.Output().Item(0).Settings().Ref(), EYtSettingType::ColumnGroups)) {
+            outGroup = setting->Tail().Content();
+        }
+
+        bool diffGroups = false;
+        const auto& path = op.Input().Item(0).Paths().Item(0);
+        if (const auto table = path.Table().Maybe<TYtTable>()) {
+            if (const auto tableDesc = State_->TablesData->FindTable(op.DataSink().Cluster().StringValue(), TString{TYtTableInfo::GetTableLabel(table.Cast())}, TEpochInfo::Parse(table.Cast().Epoch().Ref()))) {
+                diffGroups = tableDesc->ColumnGroupSpecAlts.empty() != outGroup.empty() || (!outGroup.empty() && !tableDesc->ColumnGroupSpecAlts.contains(outGroup));
+                if (diffGroups && !outGroup.empty() && !tableDesc->ColumnGroupSpecAlts.empty()) {
+                    TString expanded;
+                    if (ExpandDefaultColumnGroup(outGroup, *GetSeqItemType(*op.Output().Item(0).Ref().GetTypeAnn()).Cast<TStructExprType>(), expanded)) {
+                        diffGroups = !tableDesc->ColumnGroupSpecAlts.contains(expanded);
+                    }
+                }
+            }
+        } else if (const auto out = path.Table().Maybe<TYtOutput>()) {
+            TStringBuf inGroup;
+            if (const auto setting = NYql::GetSetting(GetOutputOp(out.Cast()).Output().Item(FromString<ui32>(out.Cast().OutIndex().Value())).Settings().Ref(), EYtSettingType::ColumnGroups)) {
+                inGroup = setting->Tail().Content();
+            }
+            diffGroups = inGroup != outGroup;
+        } else if (const auto outTable = path.Table().Maybe<TYtOutTable>()) {
+            TStringBuf inGroup;
+            if (const auto setting = NYql::GetSetting(outTable.Cast().Settings().Ref(), EYtSettingType::ColumnGroups)) {
+                inGroup = setting->Tail().Content();
+            }
+            diffGroups = inGroup != outGroup;
+        }
+
+        if (diffGroups) {
+            ctx.AddError(TIssue(ctx.GetPosition(op.Output().Item(0).Settings().Pos()), TStringBuilder() << op.Ref().Content()
+            << " has input/output tables with different " << EYtSettingType::ColumnGroups << " values"));
+            return false;
+        }
+        return true;
+    }
+
     TStatus HandleCopy(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         if (!EnsureArgsCount(*input, 5, ctx)) {
             return TStatus::Error;
@@ -1102,40 +1163,7 @@ private:
             return TStatus::Error;
         }
 
-        TStringBuf outGroup;
-        if (auto setting = NYql::GetSetting(copy.Output().Item(0).Settings().Ref(), EYtSettingType::ColumnGroups)) {
-            outGroup = setting->Tail().Content();
-        }
-
-        bool diffGroups = false;
-        const auto& path = copy.Input().Item(0).Paths().Item(0);
-        if (auto table = path.Table().Maybe<TYtTable>()) {
-            if (auto tableDesc = State_->TablesData->FindTable(copy.DataSink().Cluster().StringValue(), TString{TYtTableInfo::GetTableLabel(table.Cast())}, TEpochInfo::Parse(table.Cast().Epoch().Ref()))) {
-                diffGroups = tableDesc->ColumnGroupSpecAlts.empty() != outGroup.empty() || (!outGroup.empty() && !tableDesc->ColumnGroupSpecAlts.contains(outGroup));
-                if (diffGroups && !outGroup.empty() && !tableDesc->ColumnGroupSpecAlts.empty()) {
-                    TString expanded;
-                    if (ExpandDefaultColumnGroup(outGroup, *GetSeqItemType(*copy.Output().Item(0).Ref().GetTypeAnn()).Cast<TStructExprType>(), expanded)) {
-                        diffGroups = !tableDesc->ColumnGroupSpecAlts.contains(expanded);
-                    }
-                }
-            }
-        } else if (auto out = path.Table().Maybe<TYtOutput>()) {
-            TStringBuf inGroup;
-            if (auto setting = NYql::GetSetting(GetOutputOp(out.Cast()).Output().Item(FromString<ui32>(out.Cast().OutIndex().Value())).Settings().Ref(), EYtSettingType::ColumnGroups)) {
-                inGroup = setting->Tail().Content();
-            }
-            diffGroups = inGroup != outGroup;
-        } else if (auto outTable = path.Table().Maybe<TYtOutTable>()) {
-            TStringBuf inGroup;
-            if (auto setting = NYql::GetSetting(outTable.Cast().Settings().Ref(), EYtSettingType::ColumnGroups)) {
-                inGroup = setting->Tail().Content();
-            }
-            diffGroups = inGroup != outGroup;
-        }
-
-        if (diffGroups) {
-            ctx.AddError(TIssue(ctx.GetPosition(copy.Output().Item(0).Settings().Pos()), TStringBuilder() << TYtCopy::CallableName()
-                << " has input/output tables with different " << EYtSettingType::ColumnGroups << " values"));
+        if (!ValidateGroup(copy, ctx)) {
             return TStatus::Error;
         }
 
@@ -1149,7 +1177,7 @@ private:
         }
 
         auto status = ValidateAndUpdateTransientOpBase(input, output, ctx, false,
-            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::Sample);
+            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::Sample | EYtSettingType::NonUnique);
         if (status.Level != TStatus::Ok) {
             return status;
         }
@@ -1215,13 +1243,73 @@ private:
         return TStatus::Ok;
     }
 
+    TStatus HandleAlter(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        if (!EnsureArgsCount(*input, 5U, ctx)) {
+            return TStatus::Error;
+        }
+
+        if (const auto status = ValidateAndUpdateTransientOpBase(input, output, ctx, false, {}); status.Level != TStatus::Ok) {
+            return status;
+        }
+
+        const TYtAlter alter(input);
+        const TYqlRowSpecInfo outRowSpec(alter.Output().Item(0).RowSpec());
+
+        for (const auto section: alter.Input()) {
+            for (const auto path: section.Paths()) {
+                if (!path.Ranges().Maybe<TCoVoid>()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(path.Pos()), TStringBuilder() << TYtAlter::CallableName() << " cannot be used with range selection"));
+                    return TStatus::Error;
+                }
+                if (!path.QLFilter().Maybe<TCoVoid>()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(path.Pos()), TStringBuilder() << TYtAlter::CallableName() << " cannot be used with QLFilter"));
+                    return TStatus::Error;
+                }
+                const auto tableInfo = TYtTableBaseInfo::Parse(path.Table());
+                if (tableInfo->Meta->IsDynamic) {
+                    ctx.AddError(TIssue(ctx.GetPosition(path.Pos()), TStringBuilder() << TYtAlter::CallableName() << " cannot be used with dynamic tables"));
+                    return TStatus::Error;
+                }
+                const auto tableColumnsSize = tableInfo->RowSpec ? tableInfo->RowSpec->GetType()->GetSize() : YAMR_FIELDS.size();
+                if (!path.Columns().Maybe<TCoVoid>() && path.Columns().Cast<TExprList>().Size() != tableColumnsSize) {
+                    ctx.AddError(TIssue(ctx.GetPosition(path.Pos()), TStringBuilder() << TYtAlter::CallableName() << " cannot be used with column selection"));
+                    return TStatus::Error;
+                }
+                if (tableInfo->RequiresRemap()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(path.Pos()), TStringBuilder() << TYtAlter::CallableName()
+                    << " cannot be applied to tables with QB2 premapper, inferred, yamred_dsv, or non-strict schemas"));
+                    return TStatus::Error;
+                }
+            }
+        }
+
+        if (const auto inputRowSpec = TYtTableBaseInfo::GetRowSpec(alter.Input().Item(0).Paths().Item(0).Table());
+            (inputRowSpec && !inputRowSpec->CompareSortness(outRowSpec)) || (!inputRowSpec && outRowSpec.IsSorted())) {
+            ctx.AddError(TIssue(ctx.GetPosition(alter.Output().Item(0).Pos()), TStringBuilder()
+            << "Input/output tables have different sort order"));
+            return TStatus::Error;
+        }
+
+        // YtAlter! has no settings
+        if (!EnsureTupleSize(alter.Settings().MutableRef(), 0, ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!ValidateGroup(alter, ctx)) {
+            return TStatus::Error;
+        }
+
+        input->SetTypeAnn(MakeOutputOperationType(alter, ctx));
+        return TStatus::Ok;
+    }
+
     TStatus HandleMap(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         if (!EnsureArgsCount(*input, 6, ctx)) {
             return TStatus::Error;
         }
 
         auto status = ValidateAndUpdateTransientOpBase(input, output, ctx, true,
-            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::Sample | EYtSettingType::SysColumns);
+            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::Sample | EYtSettingType::SysColumns | EYtSettingType::NonUnique);
         if (status.Level != TStatus::Ok) {
             return status;
         }
@@ -1303,7 +1391,7 @@ private:
         }
 
         auto status = ValidateAndUpdateTransientOpBase(input, output, ctx, true,
-            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::Sample | EYtSettingType::SysColumns);
+            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::Sample | EYtSettingType::SysColumns | EYtSettingType::NonUnique);
         if (status.Level != TStatus::Ok) {
             return status;
         }
@@ -1419,7 +1507,7 @@ private:
         }
 
         const bool hasMapLambda = !TCoVoid::Match(input->Child(TYtMapReduce::idx_Mapper));
-        EYtSettingTypes sectionSettings = EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::Sample;
+        EYtSettingTypes sectionSettings = EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::Sample | EYtSettingType::NonUnique;
         if (hasMapLambda) {
             sectionSettings |= EYtSettingType::SysColumns;
         }
@@ -1692,7 +1780,7 @@ private:
             return TStatus::Error;
         }
 
-        if (!ValidateSettings(*settings, EYtSettingType::Mode
+        auto acceptedSettings = EYtSettingType::Mode
             | EYtSettingType::Initial
             | EYtSettingType::CompressionCodec
             | EYtSettingType::ErasureCodec
@@ -1705,8 +1793,14 @@ private:
             | EYtSettingType::MutationId
             | EYtSettingType::ColumnGroups
             | EYtSettingType::SecurityTags
-            | EYtSettingType::Columns
-            , ctx))
+            | EYtSettingType::Columns;
+
+        if (State_->Types->EngineType == EEngineType::Ytflow) {
+            acceptedSettings |= EYtSettingType::PrimaryKey
+                | EYtSettingType::Producer;
+        }
+
+        if (!ValidateSettings(*settings, acceptedSettings, ctx))
         {
             return TStatus::Error;
         }
@@ -1884,7 +1978,8 @@ private:
         YQL_ENSURE(targetInfo.Meta);
 
         const bool initial = NYql::HasSetting(create.Settings().Ref(), EYtSettingType::Initial);
-        if (linkInfo.Meta->DoesExist || linkInfo.Meta->IsLink || !initial) {
+        const bool objectExists = linkInfo.Meta->DoesExist || linkInfo.Meta->IsLink;
+        if (objectExists || !initial) {
             if (const auto mode = NYql::GetSetting(*settings, EYtSettingType::Mode);
                 mode && EYtWriteMode::CreateSymlinkIfNotExists == FromString<EYtWriteMode>(mode->Tail().Content())) {
                 YQL_CLOG(INFO, ProviderYt) << linkInfo.Name
@@ -1893,8 +1988,13 @@ private:
                 return TStatus::Repeat;
             }
 
-            ctx.AddError(TIssue(ctx.GetPosition(create.Table().Pos()), TStringBuilder()
-                << linkInfo.Name.Quote() << " already exists."));
+            TStringBuilder message;
+            if (objectExists) {
+                message << GetExistingObjectKind(*linkInfo.Meta) << ' ' << linkInfo.Name.Quote() << " already exists.";
+            } else {
+                message << "Cannot create symlink " << linkInfo.Name.Quote() << " after another modification of the same path in this epoch.";
+            }
+            ctx.AddError(TIssue(ctx.GetPosition(create.Table().Pos()), message));
             return TStatus::Error;
         }
 
@@ -2007,8 +2107,13 @@ private:
                     }
                 }
 
-                ctx.AddError(TIssue(ctx.GetPosition(create.Table().Pos()), TStringBuilder() <<
-                    (tableInfo.Meta->SqlView.empty() ? "Table" : "View") << ' ' << tableInfo.Name << " already exists."));
+                TStringBuilder message;
+                if (tableInfo.Meta->DoesExist) {
+                    message << GetExistingObjectKind(*tableInfo.Meta) << ' ' << tableInfo.Name << " already exists.";
+                } else {
+                    message << "Cannot create table " << tableInfo.Name << " after another modification of the same path in this epoch.";
+                }
+                ctx.AddError(TIssue(ctx.GetPosition(create.Table().Pos()), message));
                 return TStatus::Error;
             }
 
@@ -2086,6 +2191,152 @@ private:
         }
 
         input->SetTypeAnn(create.World().Ref().GetTypeAnn());
+        return TStatus::Ok;
+    }
+
+    TStatus HandleAlterTable(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        if (!EnsureArgsCount(*input, 5U, ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!ValidateOpBase(input, ctx)) {
+            return TStatus::Error;
+        }
+
+        const auto table = input->ChildPtr(TYtAlterTable::idx_Table);
+        if (!EnsureCallable(*table, ctx)) {
+            return TStatus::Error;
+        }
+        if (!table->IsCallable(TYtTable::CallableName())) {
+            ctx.AddError(TIssue(ctx.GetPosition(table->Pos()), TStringBuilder() << "Expected " << TYtTable::CallableName()
+            << " callable, but got " << table->Content()));
+            return TStatus::Error;
+        }
+
+        if (!EnsureDataSinkClusterMatchesTable(TYtDSink(input->ChildPtr(TYtAlterTable::idx_DataSink)), TYtTable(table), ctx)) {
+            return TStatus::Error;
+        }
+
+        const auto actions = input->ChildPtr(TYtAlterTable::idx_Actions);
+        if (!EnsureTuple(*actions, ctx)) {
+            return TStatus::Error;
+        }
+
+        const auto settings = input->Child(TYtAlterTable::idx_Settings);
+        if (!EnsureTuple(*settings, ctx)) {
+            return TStatus::Error;
+        }
+
+        if (!ValidateSettings(*settings, EYtSettingType::Initial, ctx))
+        {
+            return TStatus::Error;
+        }
+
+        const TYtAlterTable alter(input);
+        if (!TYtTableInfo::HasSubstAnonymousLabel(alter.Table())) {
+            const bool useNativeYtDefaultColumnOrder = State_->Configuration->UseNativeYtDefaultColumnOrder.Get().GetOrElse(DEFAULT_USE_NATIVE_YT_DEFAULT_COLUMN_ORDER);
+
+            TExprNode::TPtr newTable;
+            if (const auto status = UpdateTableMeta(table, newTable, State_->TablesData, false, State_->Types->UseTableMetaFromGraph, useNativeYtDefaultColumnOrder, ctx); TStatus::Ok != status.Level) {
+                if (TStatus::Error != status.Level && newTable != table) {
+                    output = ctx.ChangeChild(*input, TYtAlterTable::idx_Table, std::move(newTable));
+                }
+                return status.Combine(TStatus::Repeat);
+            }
+
+            const TYtTableInfo tableInfo(alter.Table());
+            YQL_ENSURE(tableInfo.Meta);
+            if (!tableInfo.Meta->DoesExist) {
+                ctx.AddError(TIssue(ctx.GetPosition(alter.Table().Pos()), TStringBuilder() <<
+                "Table " << tableInfo.Name.Quote() << " does not exists."));
+                return TStatus::Error;
+            }
+
+            if (tableInfo.Meta->IsDynamic) {
+                ctx.AddError(TIssue(ctx.GetPosition(alter.Table().Pos()), TStringBuilder() <<
+                "Table " << tableInfo.Name.Quote() << " table is dynamic and this case is not supported yet."));
+                return TStatus::Error;
+            }
+
+            if (!tableInfo.Meta->SqlView.empty()) {
+                ctx.AddError(TIssue(ctx.GetPosition(alter.Table().Pos()), TStringBuilder() <<
+                "View "  << tableInfo.Name.Quote() << " is not suitable for altering."));
+                return TStatus::Error;
+            }
+
+            if (tableInfo.RequiresRemap()) {
+                ctx.AddError(TIssue(ctx.GetPosition(alter.Table().Pos()), TStringBuilder() << TYtAlterTable::CallableName()
+                    << " cannot be applied to tables with QB2 premapper, inferred, yamred_dsv, or non-strict schemas"));
+                return TStatus::Error;
+            }
+
+            if (const auto commitEpoch = tableInfo.CommitEpoch) {
+                auto& next = State_->TablesData->GetOrAddTable(alter.DataSink().Cluster().StringValue(), tableInfo.Name, commitEpoch);
+                if (!next.Meta) {
+                    next.Meta = MakeIntrusive<TYtTableMetaInfo>();
+                    next.Meta->DoesExist = true;
+                }
+
+                auto items = tableInfo.RowSpec->GetType()->GetItems();
+                std::unordered_set<std::string_view> old(items.size()), changes;
+                std::for_each(items.cbegin(), items.cend(), [&old](const TItemExprType* item) { old.emplace(item->GetName()); });
+
+                for (auto i = 0U; i < alter.Actions().Size(); ++i) {
+                    if (const auto& name = alter.Actions().Item(i).Name().Value(); name == "addColumns") {
+                        const auto& list = alter.Actions().Item(i).Value().Cast<TExprList>();
+                        for (auto j = 0U; j < list.Size(); ++j) {
+                            const auto& item = list.Item(j).Cast<TExprList>();
+                            if (item.Size() != 4U) {
+                                ctx.AddError(TIssue(ctx.GetPosition(item.Pos()), "Invalid column description."));
+                                return TStatus::Error;
+                            }
+                            const auto& column = item.Item(0U).Cast<TCoAtom>().Value();
+                            if (old.contains(column)) {
+                                ctx.AddError(TIssue(ctx.GetPosition(item.Item(0U).Pos()),
+                                    TStringBuilder() << "Column '" << column << "' already exists."));
+                                return TStatus::Error;
+                            }
+                            if (const auto& constraints = item.Item(2U).Maybe<TCoNameValueTuple>();
+                                !constraints || constraints.Cast().Name().Value() != "columnConstrains" || !constraints.Cast().Value().Maybe<TCoNameValueTupleList>()) {
+                                ctx.AddError(TIssue(ctx.GetPosition(item.Item(2U).Pos()), "Invalid column constraints description."));
+                                return TStatus::Error;
+                            } else if (!constraints.Cast().Value().Cast<TCoNameValueTupleList>().Empty()) {
+                                ctx.AddError(TIssue(ctx.GetPosition(constraints.Cast().Value().Cast().Pos()), "Additional contrains for columns isn't supported."));
+                                return TStatus::Error;
+                            }
+                            const auto type = item.Item(1U).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
+                            if (!(EnsurePersistableType(item.Item(1U).Pos(), *type, ctx) && EnsureOptionalType(item.Item(1U).Pos(), *type, ctx))) {
+                                return TStatus::Error;
+                            }
+                            if (!changes.emplace(column).second) {
+                                ctx.AddError(TIssue(ctx.GetPosition(item.Item(0U).Pos()),
+                                    TStringBuilder() << "Duplicate action for column: " << column));
+                                return TStatus::Error;
+                            }
+                            items.emplace_back(ctx.MakeType<TItemExprType>(column, type));
+                        }
+                    } else {
+                        ctx.AddError(TIssue(ctx.GetPosition(alter.Actions().Item(i).Name().Pos()),
+                            TStringBuilder() << "Unsupported ALTER TABLE action: " << name));
+                        return TStatus::Error;
+                    }
+                }
+
+                const auto rowType = ctx.MakeType<TStructExprType>(std::move(items));
+                next.RowType = rowType;
+                next.IsReplaced = true;
+
+                const TYtOutTableInfo outTable(rowType, tableInfo.RowSpec->GetNativeYtTypeFlags());
+                next.RowSpec = outTable.RowSpec;
+                next.RowSpec->CopySortness(ctx, *tableInfo.RowSpec, useNativeYtDefaultColumnOrder, TYqlRowSpecInfo::ECopySort::Exact);
+                if (const auto nativeType = tableInfo.RowSpec->GetNativeYtType()) {
+                    next.RowSpec->CopyTypeOrders(*nativeType, useNativeYtDefaultColumnOrder);
+                }
+                next.RowSpecSortReady = true;
+            }
+        }
+
+        input->SetTypeAnn(alter.World().Ref().GetTypeAnn());
         return TStatus::Ok;
     }
 
@@ -2328,7 +2579,7 @@ private:
                 }
 
                 ctx.AddError(TIssue(ctx.GetPosition(create.Table().Pos()), TStringBuilder() <<
-                    (tableInfo.Meta->SqlView.empty() ? "Table" : "View") << ' ' << tableInfo.Name << " already exists."));
+                    GetExistingObjectKind(*tableInfo.Meta) << ' ' << tableInfo.Name << " already exists."));
                 return TStatus::Error;
             }
 
@@ -2497,7 +2748,7 @@ private:
         }
 
         auto status = ValidateAndUpdateTransientOpBase(input, output, ctx, true,
-            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::JoinLabel | EYtSettingType::StatColumns | EYtSettingType::SysColumns);
+            EYtSettingType::KeyFilter | EYtSettingType::KeyFilter2 | EYtSettingType::Take | EYtSettingType::Skip | EYtSettingType::JoinLabel | EYtSettingType::StatColumns | EYtSettingType::SysColumns | EYtSettingType::NonUnique);
         if (status.Level != TStatus::Ok) {
             return status;
         }
@@ -2904,23 +3155,21 @@ private:
         return TStatus::Ok;
     }
 
-    const TTypeAnnotationNode* MakeTypeForDynamicTableWrite(const TYtTableDescription& description, TExprContext& ctx) const {
-        auto* targetRowType = description.RowType;
-        if (description.Meta->IsDynamic) {
-            TVector<const TItemExprType*> items;
-            for (const auto* item : description.RowType->Cast<TStructExprType>()->GetItems()) {
-                const auto& name = item->GetName();
-                if (description.RowSpec->ExpressionColumns.contains(TString(name))) {
-                    continue;
-                }
-                if (Find(ORDERED_TABLE_READ_ONLY_FIELDS, name) != ORDERED_TABLE_READ_ONLY_FIELDS.end()) {
-                    continue;
-                }
-                items.push_back(item);
+    const TTypeAnnotationNode* MakeTypeForYtflowTableWrite(const TTypeAnnotationNode* rowType,
+        const TMaybe<TMap<TString, TString>>& expressionColumns, TExprContext& ctx) const
+    {
+        TVector<const TItemExprType*> items;
+        for (const auto* item : rowType->Cast<TStructExprType>()->GetItems()) {
+            const auto& name = item->GetName();
+            if (expressionColumns && expressionColumns->contains(TString(name))) {
+                continue;
             }
-            targetRowType = ctx.MakeType<TStructExprType>(items);
+            if (Find(ORDERED_TABLE_READ_ONLY_FIELDS, name) != ORDERED_TABLE_READ_ONLY_FIELDS.end()) {
+                continue;
+            }
+            items.push_back(item);
         }
-        return targetRowType;
+        return ctx.MakeType<TStructExprType>(items);
     }
 
 private:

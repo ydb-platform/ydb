@@ -157,7 +157,7 @@ bool Validate(const TParsedTokenList& query, const TParsedTokenList& formattedQu
             if (inToken.Name != outToken.Name) {
                 return false;
             }
-            if (IsProbablyKeyword(inToken)) {
+            if (inToken.Name == "TSKIP" || IsProbablyKeyword(inToken)) {
                 if (!AsciiEqualsIgnoreCase(inToken.Content, outToken.Content)) {
                     return false;
                 }
@@ -1198,6 +1198,11 @@ private:
         VisitAllFields(TRule_analyze_stmt::GetDescriptor(), msg);
     }
 
+    void VisitChecksumTable(const TRule_checksum_table_stmt& msg) {
+        NewLine();
+        VisitAllFields(TRule_checksum_table_stmt::GetDescriptor(), msg);
+    }
+
     void VisitBackup(const TRule_backup_stmt& msg) {
         NewLine();
         VisitAllFields(TRule_backup_stmt::GetDescriptor(), msg);
@@ -1602,6 +1607,11 @@ private:
     void VisitDropObject(const TRule_drop_object_stmt& msg) {
         NewLine();
         VisitAllFields(TRule_drop_object_stmt::GetDescriptor(), msg);
+    }
+
+    void VisitKillSession(const TRule_kill_session_stmt& msg) {
+        NewLine();
+        VisitAllFields(TRule_kill_session_stmt::GetDescriptor(), msg);
     }
 
     void VisitCreateTopic(const TRule_create_topic_stmt& msg) {
@@ -3410,6 +3420,7 @@ TStaticData::TStaticData()
           {TRule_create_object_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitCreateObject)},
           {TRule_alter_object_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterObject)},
           {TRule_drop_object_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropObject)},
+          {TRule_kill_session_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitKillSession)},
           {TRule_create_external_data_source_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitCreateExternalDataSource)},
           {TRule_alter_external_data_source_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterExternalDataSource)},
           {TRule_drop_external_data_source_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropExternalDataSource)},
@@ -3434,6 +3445,7 @@ TStaticData::TStaticData()
           {TRule_alter_backup_collection_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterBackupCollection)},
           {TRule_drop_backup_collection_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropBackupCollection)},
           {TRule_analyze_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAnalyze)},
+          {TRule_checksum_table_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitChecksumTable)},
           {TRule_create_resource_pool_classifier_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitCreateResourcePoolClassifier)},
           {TRule_alter_resource_pool_classifier_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterResourcePoolClassifier)},
           {TRule_drop_resource_pool_classifier_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropResourcePoolClassifier)},
@@ -3694,9 +3706,8 @@ THashSet<TString> GetKeywords() {
         auto after = s.substr(pos1 + 1, pos2 - pos1 - 1);
         SubstGlobal(after, " ", "");
         SubstGlobal(after, "'", "");
-        if (after == before) {
-            // Cerr << before << "\n";
-            res.insert(before);
+        if (after == before || (before.StartsWith("T") && after == TStringBuf(before).substr(1))) {
+            res.insert(after);
         }
     }
 

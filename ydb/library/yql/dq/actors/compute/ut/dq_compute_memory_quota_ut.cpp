@@ -28,6 +28,12 @@ struct TStubQuotaManager : public IMemoryQuotaManager {
         bool Optional;
     };
 
+    struct TMemInfo {
+        void* Operator;
+        ui64 ExtraMemory;
+        ui32 Efficiency;
+    };
+
     bool AllocateQuota(ui64 memorySize, bool isOptional) override {
         Requests.push_back({memorySize, isOptional});
         if (RefuseNext > 0) {
@@ -44,6 +50,10 @@ struct TStubQuotaManager : public IMemoryQuotaManager {
     void FreeQuota(ui64 memorySize) override {
         Freed += memorySize;
         Quota -= memorySize;
+    }
+
+    void UpdateMemInfo(void* op, ui64 extraMemory, ui32 efficiency) override {
+        MemInfoUpdates.push_back({op, extraMemory, efficiency});
     }
 
     ui64 GetCurrentQuota() const override {
@@ -70,6 +80,7 @@ struct TStubQuotaManager : public IMemoryQuotaManager {
     ui64 MaxMemorySize = 1_GB;
     i64 Availability = 1_GB;
     std::vector<TRequest> Requests;
+    std::vector<TMemInfo> MemInfoUpdates;
 };
 
 TComputeMemoryLimits MakeLimits(IMemoryQuotaManager::TPtr manager, ui64 hardLimit = 0, bool enableOperatorQuota = true) {
@@ -265,6 +276,29 @@ Y_UNIT_TEST_SUITE(TDqMemoryQuotaTest) {
         }
     }
 
+    Y_UNIT_TEST(OperatorMemoryReporting) {
+        TQuotaEnv env;
+        env.Bind();
+        auto* quota = env.Quota.GetOperatorQuota();
+        int op = 0;
+
+        quota->UpdateMemInfo(&op, 2_MB, 75);
+        {
+            TScopedAlloc other(__LOCATION__);
+            quota->UpdateMemInfo(&op, 1_MB, 50);
+        }
+        quota->UpdateMemInfo(&op, 0, 0);
+
+        const auto& updates = env.Manager->MemInfoUpdates;
+        UNIT_ASSERT_VALUES_EQUAL(updates.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(updates[0].Operator, &op);
+        UNIT_ASSERT_VALUES_EQUAL(updates[0].ExtraMemory, 2_MB);
+        UNIT_ASSERT_VALUES_EQUAL(updates[0].Efficiency, 75);
+        UNIT_ASSERT_VALUES_EQUAL(updates[1].Operator, &op);
+        UNIT_ASSERT_VALUES_EQUAL(updates[1].ExtraMemory, 0);
+        UNIT_ASSERT_VALUES_EQUAL(updates[1].Efficiency, 0);
+    }
+
     Y_UNIT_TEST(OperatorQuotaDisabled) {
         TQuotaEnv env(/* hardLimit = */ 0, /* enableOperatorQuota = */ false);
         env.Bind();
@@ -421,8 +455,13 @@ Y_UNIT_TEST_SUITE(TDqMemoryQuotaTest) {
             {
             }
 
-            bool AllocateExtraQuota(ui64 size) override {
+            // plays the KQP resource manager: an optional delta is refused when the parent availability cannot cover it
+            bool AllocateExtraQuota(ui64 size, bool isOptional) override {
                 ExtraRequests++;
+                LastOptional = isOptional;
+                if (isOptional && Extra < static_cast<i64>(size)) {
+                    return false;
+                }
                 return ExtraGranted && (Extra -= size, true);
             }
 
@@ -433,6 +472,7 @@ Y_UNIT_TEST_SUITE(TDqMemoryQuotaTest) {
             i64 Extra = -1;
             bool ExtraGranted = true;
             size_t ExtraRequests = 0;
+            bool LastOptional = false;
         };
 
         TParentedManager manager;
@@ -442,14 +482,17 @@ Y_UNIT_TEST_SUITE(TDqMemoryQuotaTest) {
         manager.Extra = 5_MB;
         UNIT_ASSERT_VALUES_EQUAL(manager.GetMemoryAvailability(), i64(29_MB + 5_MB));
 
-        // an optional request beyond the limit is refused in advance when the parent cannot cover the delta
+        // an optional request beyond the limit goes to the parent with the flag, the parent refuses it
         manager.Extra = 0;
         UNIT_ASSERT(!manager.AllocateQuota(40_MB, /* isOptional = */ true));
-        UNIT_ASSERT_VALUES_EQUAL(manager.ExtraRequests, 0);
-        // a mandatory one still asks the parent
+        UNIT_ASSERT_VALUES_EQUAL(manager.ExtraRequests, 1);
+        UNIT_ASSERT(manager.LastOptional);
+        UNIT_ASSERT_VALUES_EQUAL(manager.GetCurrentQuota(), 1_MB); // nothing taken on a refusal
+        // a mandatory one goes without it
         manager.Extra = 100_MB;
         UNIT_ASSERT(manager.AllocateQuota(40_MB, /* isOptional = */ false));
-        UNIT_ASSERT_VALUES_EQUAL(manager.ExtraRequests, 1);
+        UNIT_ASSERT_VALUES_EQUAL(manager.ExtraRequests, 2);
+        UNIT_ASSERT(!manager.LastOptional);
         // unlimited parents saturate instead of overflowing
         manager.Extra = std::numeric_limits<i64>::max();
         UNIT_ASSERT_VALUES_EQUAL(manager.GetMemoryAvailability(), std::numeric_limits<i64>::max());

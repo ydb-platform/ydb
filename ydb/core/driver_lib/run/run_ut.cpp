@@ -1,9 +1,55 @@
 #include "run.h"
 #include "config_helpers.h"
 
+#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
+#include <ydb/core/protos/alloc.pb.h>
 #include <ydb/library/actors/util/affinity.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
 
+#include <library/cpp/testing/common/scope.h>
 #include <library/cpp/testing/unittest/registar.h>
+
+Y_UNIT_TEST_SUITE(TStartupArrowAllocator) {
+    class TRunner : public NKikimr::TKikimrRunner {
+    public:
+        using TKikimrRunner::InitializeAllocator;
+    };
+
+    SIMPLE_UNIT_FORKED_TEST(QuotedPoolOverridesDefault) {
+        NKikimrConfig::TAppConfig config;
+        auto* allocator = config.MutableAllocatorConfig();
+        allocator->SetEnableDefaultAllocator(true);
+        allocator->SetEnableArrowQuotedAllocator(true);
+        TRunner().InitializeAllocator(NKikimr::TKikimrRunConfig(config));
+        UNIT_ASSERT(NKikimr::GetArrowAllocator() == NKikimr::NMiniKQL::GetQuotedArrowMemoryPool());
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(QuotedPoolWithoutDefault) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableAllocatorConfig()->SetEnableArrowQuotedAllocator(true);
+        TRunner().InitializeAllocator(NKikimr::TKikimrRunConfig(config));
+        UNIT_ASSERT(NKikimr::GetArrowAllocator() == NKikimr::NMiniKQL::GetQuotedArrowMemoryPool());
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(QuotedPoolWhenAllocatorConfigIsAbsent) {
+        NKikimrConfig::TAppConfig config;
+        TRunner().InitializeAllocator(NKikimr::TKikimrRunConfig(config));
+        UNIT_ASSERT(NKikimr::GetArrowAllocator() == NKikimr::NMiniKQL::GetQuotedArrowMemoryPool());
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(ExplicitFalsePreservesDefaultAllocatorSelection) {
+        NKikimrConfig::TAppConfig config;
+        auto* allocator = config.MutableAllocatorConfig();
+        allocator->SetEnableArrowQuotedAllocator(false);
+        allocator->SetEnableDefaultAllocator(true);
+        TRunner().InitializeAllocator(NKikimr::TKikimrRunConfig(config));
+#if defined(ALLOW_DEFAULT_ALLOCATOR)
+        UNIT_ASSERT(NKikimr::GetArrowAllocator() == arrow::default_memory_pool());
+#else
+        UNIT_ASSERT(!NKikimr::GetArrowAllocator());
+#endif
+    }
+}
 
 Y_UNIT_TEST_SUITE(XdsBootstrapConfigInitializer) {
 
@@ -26,14 +72,21 @@ public:
 const TString XDS_BOOTSTRAP_ENV = "GRPC_XDS_BOOTSTRAP";
 const TString XDS_BOOTSTRAP_CONFIG_ENV = "GRPC_XDS_BOOTSTRAP_CONFIG";
 
-Y_UNIT_TEST(CanNotSetEnvIfXdsBootstrapConfigIsAbsent) {
+struct TXdsBootstrapConfigFixture : public NUnitTest::TBaseFixture {
+    NTesting::TScopedEnvironment XdsEnv{{
+        {XDS_BOOTSTRAP_ENV, ""},
+        {XDS_BOOTSTRAP_CONFIG_ENV, ""},
+    }};
+};
+
+Y_UNIT_TEST_F(CanNotSetEnvIfXdsBootstrapConfigIsAbsent, TXdsBootstrapConfigFixture) {
     NKikimrConfig::TAppConfig appConfig;
     TTestKikimrRunner::InitXdsBootstrapConfig(appConfig);
     TString jsonXdsBootstrapConfig = GetEnv(XDS_BOOTSTRAP_CONFIG_ENV);
     UNIT_ASSERT_STRINGS_EQUAL_C(jsonXdsBootstrapConfig, "", "The checked value: " + jsonXdsBootstrapConfig);
 }
 
-Y_UNIT_TEST(CanSetGrpcXdsBootstrapConfigEnv) {
+Y_UNIT_TEST_F(CanSetGrpcXdsBootstrapConfigEnv, TXdsBootstrapConfigFixture) {
     NKikimrConfig::TAppConfig appConfig;
     auto* xdsBootstrapConfig = appConfig.MutableGRpcConfig()->MutableXdsBootstrap();
     auto* xdsServers = xdsBootstrapConfig->AddXdsServers();
@@ -54,7 +107,7 @@ Y_UNIT_TEST(CanSetGrpcXdsBootstrapConfigEnv) {
     UNIT_ASSERT_STRINGS_EQUAL_C(jsonXdsBootstrapConfig, expectedJson, "The checked value: " + jsonXdsBootstrapConfig);
 }
 
-Y_UNIT_TEST(CanSetGrpcXdsBootstrapConfigEnvWithSomeNumberOfXdsServers) {
+Y_UNIT_TEST_F(CanSetGrpcXdsBootstrapConfigEnvWithSomeNumberOfXdsServers, TXdsBootstrapConfigFixture) {
     NKikimrConfig::TAppConfig appConfig;
     auto* xdsBootstrapConfig = appConfig.MutableGRpcConfig()->MutableXdsBootstrap();
     {
@@ -85,7 +138,7 @@ Y_UNIT_TEST(CanSetGrpcXdsBootstrapConfigEnvWithSomeNumberOfXdsServers) {
     UNIT_ASSERT_STRINGS_EQUAL_C(jsonXdsBootstrapConfig, expectedJson, "The checked value: " + jsonXdsBootstrapConfig);
 }
 
-Y_UNIT_TEST(CanNotSetGrpcXdsBootstrapConfigEnvIfVariableAlreadySet) {
+Y_UNIT_TEST_F(CanNotSetGrpcXdsBootstrapConfigEnvIfVariableAlreadySet, TXdsBootstrapConfigFixture) {
     NKikimrConfig::TAppConfig appConfig;
     auto* xdsBootstrapConfig = appConfig.MutableGRpcConfig()->MutableXdsBootstrap();
     auto* xdsServers = xdsBootstrapConfig->AddXdsServers();
@@ -338,5 +391,106 @@ Y_UNIT_TEST_SUITE(GrpcConfigurationInitializer) {
         TTestKikimrRunner runner;
         runner.InitializeGRpc(NKikimr::TKikimrRunConfig(appConfig));
         UNIT_ASSERT(!runner.IsGrpcEnabled());
+    }
+}
+
+Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
+    using namespace NKikimr;
+
+    class TRunner : public TKikimrRunner {
+    public:
+        explicit TRunner(std::shared_ptr<TModuleFactories> factories)
+            : TKikimrRunner(std::move(factories))
+        {
+            AppData.Reset(new TAppData(0, 0, 0, 0, {}, nullptr, nullptr, nullptr, nullptr));
+            AppData->Counters = Counters;
+        }
+
+        using TKikimrRunner::CreateServiceInitializersList;
+        using TKikimrRunner::InitializeAppData;
+
+        const TAppData& GetAppData() const {
+            return *AppData;
+        }
+    };
+
+    Y_UNIT_TEST(LegacyDefaultsPrepareWorkloadManagerGateway) {
+        for (bool withFactories : {false, true}) {
+            TRunner runner(withFactories ? std::make_shared<TModuleFactories>() : nullptr);
+            NKikimrConfig::TAppConfig config;
+            TKikimrRunConfig runConfig(config);
+            runConfig.ServicesMask.DisableAll();
+            auto initializers = runner.CreateServiceInitializersList(runConfig, runConfig.ServicesMask);
+            UNIT_ASSERT(runner.GetAppData().WorkloadManagerGateway);
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitFactoriesReplaceDefaultsAndKeepOrder) {
+        auto factories = std::make_shared<TModuleFactories>();
+        TVector<ui32> calls;
+        auto makeFactory = [&](ui32 id) {
+            return [&, id](const TServiceInitializerContext& context) -> TIntrusivePtr<IServiceInitializer> {
+                UNIT_ASSERT_VALUES_EQUAL(context.NodeId, 42);
+                UNIT_ASSERT(context.ActorSystemInfo);
+                UNIT_ASSERT(context.GrpcServersManagerId);
+                calls.push_back(id);
+                return nullptr;
+            };
+        };
+        factories->ServiceInitializerFactories = {makeFactory(1), makeFactory(2)};
+        TRunner runner(factories);
+        NKikimrConfig::TAppConfig config;
+        TKikimrRunConfig runConfig(config, 42);
+        runConfig.ServicesMask.DisableAll();
+        auto initializers = runner.CreateServiceInitializersList(runConfig, runConfig.ServicesMask);
+        UNIT_ASSERT_VALUES_EQUAL(calls, (TVector<ui32>{1, 2}));
+        UNIT_ASSERT(!runner.GetAppData().WorkloadManagerGateway);
+    }
+
+    Y_UNIT_TEST(LegacyAppDataDefaultsPrepareKqpScheduler) {
+        for (bool withFactories : {false, true}) {
+            TRunner runner(withFactories ? std::make_shared<TModuleFactories>() : nullptr);
+            NKikimrConfig::TAppConfig config;
+            TKikimrRunConfig runConfig(config);
+            runConfig.ServicesMask.DisableAll();
+            runner.InitializeAppData(runConfig);
+            UNIT_ASSERT(runner.GetAppData().KqpComputeScheduler);
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitAppDataFactoriesReplaceDefaultsAndKeepOrder) {
+        class TInitializer : public IAppDataInitializer {
+            TVector<ui32>& Calls;
+            const ui32 Id;
+
+        public:
+            TInitializer(TVector<ui32>& calls, ui32 id)
+                : Calls(calls)
+                , Id(id)
+            {}
+
+            void Initialize(TAppData* appData) override {
+                UNIT_ASSERT(appData->Counters);
+                Calls.push_back(10 + Id);
+            }
+        };
+        auto factories = std::make_shared<TModuleFactories>();
+        NKikimrConfig::TAppConfig config;
+        TVector<ui32> calls;
+        auto makeFactory = [&](ui32 id) {
+            return [&, id](const TAppDataInitializerContext& context) -> TIntrusivePtr<IAppDataInitializer> {
+                UNIT_ASSERT(&context.AppConfig == &config);
+                calls.push_back(id);
+                if (id == 2) {
+                    return nullptr;
+                }
+                return MakeIntrusive<TInitializer>(calls, id);
+            };
+        };
+        factories->AppDataInitializerFactories = {makeFactory(1), makeFactory(2), makeFactory(3)};
+        TRunner runner(factories);
+        runner.InitializeAppData(TKikimrRunConfig(config));
+        UNIT_ASSERT_VALUES_EQUAL(calls, (TVector<ui32>{1, 11, 2, 3, 13}));
+        UNIT_ASSERT(!runner.GetAppData().KqpComputeScheduler);
     }
 }

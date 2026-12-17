@@ -54,12 +54,24 @@ namespace NKikimr::NSharedCache {
             return evicted;
         }
 
+        TIntrusiveList<TPage> EnsureTierLimit(ui32 tier) Y_WARN_UNUSED_RESULT {
+            return CacheTiers[tier].EnsureLimits();
+        }
+
         ui64 GetLimit() const {
             return RegularTier->GetLimit() + TryKeepInMemoryTier->GetLimit();
         }
 
         ui64 GetSize() const {
             return RegularTier->GetSize() + TryKeepInMemoryTier->GetSize();
+        }
+
+        ui64 GetTierLimit(ui32 tier) const {
+            return CacheTiers[tier].GetLimit();
+        }
+
+        ui64 GetTierSize(ui32 tier) const {
+            return CacheTiers[tier].GetSize();
         }
 
         ui64 GetEvictOpsCounter() const {

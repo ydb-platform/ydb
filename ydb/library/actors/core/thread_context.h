@@ -1,11 +1,11 @@
 #pragma once
 
 #include "defs.h"
+#include <ydb/library/actors/core/allocation_cache_families.h>
 #include "mailbox.h"
 
 #include <atomic>
 #include <ydb/library/actors/util/datetime.h>
-#include <ydb/library/actors/queues/mpmc_ring_queue.h>
 #include <util/system/tls.h>
 
 #include <library/cpp/lwtrace/shuttle.h>
@@ -83,12 +83,12 @@ namespace NActors {
         TExecutionContext ExecutionContext;
         TMailboxContext MailboxContext;
         TExecutionStats *ExecutionStats = nullptr;
-
+        // Borrowed family caches, populated by the allocation-cache subsystem.
+        TAllocationCachePointers AllocationCachePointers;
 
         bool IsEnoughCpu = true;
         TWaitingStats<ui64> *WaitingStats = nullptr;
         bool IsCurrentRecipientAService = false;
-        TMPMCRingQueue<20>::EPopMode ActivationPopMode = TMPMCRingQueue<20>::EPopMode::ReallySlow;
         ui64 ProcessedActivationsByCurrentPool = 0;
 
 
@@ -146,6 +146,11 @@ namespace NActors {
         void ResetMailboxContext();
     };
 
-    extern Y_POD_THREAD(TThreadContext*) TlsThreadContext; // in actor.cpp
+    // Native TLS is constant-initialized; avoid an initialization check on access.
+    extern
+#ifdef Y_HAVE_FAST_POD_TLS
+        constinit
+#endif
+        Y_POD_THREAD(TThreadContext*) TlsThreadContext; // in actor.cpp
 
 }

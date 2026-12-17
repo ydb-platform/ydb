@@ -20,6 +20,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/ddisk_helpers.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/backoff_delay_provider.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/coroutine/public.h>
@@ -103,6 +104,7 @@ public:
         THostIndex hostIndex,
         TBlockRange16 range,
         const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
         const NWilson::TTraceId& traceId) override;
 
     NThreading::TFuture<TDBGWriteBlocksResponse> WriteBlocksToPBuffer(
@@ -111,6 +113,7 @@ public:
         TPBufferKey pBufferKey,
         TBlockRange16 range,
         const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
         const NWilson::TTraceId& traceId) override;
 
     void WriteBlocksToManyPBuffers(
@@ -121,6 +124,7 @@ public:
         TBlockRange16 range,
         TDuration replyTimeout,
         const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
         const NWilson::TTraceId& traceId,
         TWriteBlocksToManyPBuffersCallback callback) override;
 
@@ -204,12 +208,17 @@ private:
     void OnConnectResponse(
         EConnectionType connectionType,
         THostIndex hostIndex,
+        ui64 connectAttempt,
         ui64 seqNo,
         const NKikimrBlobStorage::NDDisk::TEvConnectResult& result);
     void ReEstablishConnection(
         EConnectionType connectionType,
         THostIndex hostIndex);
-    void OnNodeDisconnected(THostIndex hostIndex, ui32 nodeId);
+    void OnNodeDisconnected(
+        EConnectionType connectionType,
+        THostIndex hostIndex,
+        ui64 connectAttempt,
+        ui32 nodeId);
 
     void MarkSlotDead(THostIndex slot, ui32 dbgConnectionsConfigGeneration);
 
@@ -223,9 +232,15 @@ private:
         return InitialReadyPromise.HasValue();
     }
 
-    void DoListPBuffers();
+    void DoListPBuffers(THostMask hosts);
     void OnPBuffersListed(const TAggregatedListPBufferResponse& response);
 
+    // Records one disk of an indirect write in the host health stats.
+    void UpdateIndirectWriteHostHealth(
+        THostIndex hostIndex,
+        bool isCoordinator,
+        TDuration executionTime,
+        const NProto::TError& error);
     void OnWriteBlocksToManyPBuffersResponse(
         const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult&
             response,
@@ -310,6 +325,8 @@ private:
     IPartitionDirectService* Service = nullptr;
 
     TDBGConnections Connections;
+    // Source of TDDiskConnection::ConnectAttempt, unique within the group.
+    ui64 LastConnectAttempt = 0;
     TVector<TVChunkWeakPtr> VChunks;
     THashMap<ui32, THostIndex> PendingDDiskAllocations;
 
@@ -327,6 +344,7 @@ private:
     THashMap<ui32, TDBGRestoreResponse> RestoredPBuffers;
     NThreading::TPromise<void> RestoredPBuffersPromise =
         NThreading::NewPromise();
+    TBackoffDelayProvider ListRetryDelay;
 };
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

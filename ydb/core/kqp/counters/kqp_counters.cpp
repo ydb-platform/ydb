@@ -783,6 +783,11 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
         "Compilation/QueueWaitTimeMs", NMonitoring::ExponentialHistogram(20, 2, 1));
 
     CompileQueueSize = KqpGroup->GetCounter("Compilation/QueueSize", false);
+    ColumnExpressionValidationQueueSize = KqpGroup->GetCounter("ColumnExpressionValidation/QueueSize", false);
+    ColumnExpressionValidationQueueWaitTime = KqpGroup->GetHistogram(
+        "ColumnExpressionValidation/QueueWaitTimeMs", NMonitoring::ExponentialHistogram(20, 2, 1));
+    ColumnExpressionValidationRejected = KqpGroup->GetCounter("ColumnExpressionValidation/Requests/Rejected", true);
+    ColumnExpressionValidationTimeout = KqpGroup->GetCounter("ColumnExpressionValidation/Requests/Timeout", true);
 
     /* Compile computation pattern service */
     CompiledComputationPatterns = KqpGroup->GetCounter("ComputationPatternCompilation/CompiledComputationPatterns");
@@ -806,6 +811,7 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
     RmMemory = KqpGroup->GetCounter("RM/Memory", false);
     RmExternalMemory = KqpGroup->GetCounter("RM/ExternalMemory", false);
     RmNotEnoughMemory = KqpGroup->GetCounter("RM/NotEnoughMemory", true);
+    RmOptionalMemoryRefused = KqpGroup->GetCounter("RM/OptionalMemoryRefused", true);
     RmNotEnoughComputeActors = KqpGroup->GetCounter("RM/NotEnoughComputeActors", true);
     RmOnStartAllocs = KqpGroup->GetCounter("Rm/OnStartAllocs", true);
     RmExtraMemAllocs = KqpGroup->GetCounter("RM/ExtraMemAllocs", true);
@@ -1146,6 +1152,18 @@ void TKqpCounters::ReportTransaction(TKqpDbCountersPtr dbCounters, const TKqpTra
 
 void TKqpCounters::ReportCompileQueueWaitTime(const TDuration& duration) {
     CompileQueueWaitTime->Collect(duration.MilliSeconds());
+}
+
+void TKqpCounters::ReportColumnExpressionValidationQueueWaitTime(const TDuration& duration) {
+    ColumnExpressionValidationQueueWaitTime->Collect(duration.MilliSeconds());
+}
+
+void TKqpCounters::ReportColumnExpressionValidationStatus(Ydb::StatusIds::StatusCode status) {
+    if (status == Ydb::StatusIds::OVERLOADED) {
+        ColumnExpressionValidationRejected->Inc();
+    } else if (status == Ydb::StatusIds::TIMEOUT) {
+        ColumnExpressionValidationTimeout->Inc();
+    }
 }
 
 void TKqpCounters::ReportLeaseUpdateLatency(const TDuration& duration) {

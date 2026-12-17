@@ -68,7 +68,11 @@ namespace NProtoBuf {
         printer.SetUseUtf8StringEscaping(true);
         TProtoStringType result;
         printer.PrintToString(message, &result);
-        return TString{result};
+        if constexpr (std::is_same_v<TProtoStringType, TString>) {
+            return result;
+        } else {
+            return TString{result};
+        }
     }
 
     bool MergePartialFromString(NProtoBuf::Message& m, const TStringBuf serializedProtoMessage) {
@@ -166,6 +170,18 @@ void SerializeToTextFormatPretty(const NProtoBuf::Message& m, IOutputStream& out
     if (!printer.Print(m, &adaptor) || !adaptor.Flush()) {
          ythrow yexception() << "SerializeToTextFormatPretty failed on Print";
     }
+}
+
+TString SerializeToTextFormatString(const NProtoBuf::Message& m, const ESerializeToTextFormatOptions options) {
+    google::protobuf::TextFormat::Printer printer;
+    printer.SetHideUnknownFields(!options.HasFlag(ESerializeToTextFormatOption::PrintUnknownFields));
+    printer.SetExpandAny(options.HasFlag(ESerializeToTextFormatOption::ExpandAny));
+
+    TString result;
+    if (!printer.PrintToString(m, &result)) {
+        ythrow yexception() << "SerializeToTextFormatString failed on Print";
+    }
+    return result;
 }
 
 static void ConfigureParser(const EParseFromTextFormatOptions options,

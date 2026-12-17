@@ -168,6 +168,15 @@ namespace NTable {
             return update->RowVersion.TxId;
         }
 
+        ui32 GetDeltaSavepointSeqNum() const
+        {
+            auto* update = GetCurrentVersion();
+            Y_ENSURE(update);
+            Y_ENSURE(update->RowVersion.Step == Max<ui64>());
+
+            return update->SavepointSeqNum;
+        }
+
         std::tuple<ELockMode, ui64> GetLockInfo() const {
             auto* update = GetCurrentVersion();
             Y_ENSURE(update);
@@ -446,7 +455,8 @@ namespace NTable {
             } else {
                 const auto ref = up.Value.AsValue<ui64>();
 
-                if (auto blob = Env->Locate(MemTable, ref, up.Tag)) {
+                const auto blob = row.LoadBlobPayloads() ? Env->Locate(MemTable, ref, up.Tag) : IPages::TResult{false, nullptr};
+                if (blob) {
                     const auto got = NPage::TLabelWrapper().Read(**blob);
 
                     Y_ENSURE(got == NPage::ECodec::Plain && got.Version == 0);

@@ -71,8 +71,7 @@ public:
     void WriteFinished(
         TPBufferKey pBufferKey,
         TBlockRange16 range,
-        THostMask requested,
-        THostMask confirmed);
+        TWriteHostsState hosts);
     void FlushFinished(
         THostRoute route,
         const TVector<TPBufferKey>& flushOk,
@@ -82,9 +81,9 @@ public:
         const TVector<TPBufferKey>& eraseOk,
         const TVector<TPBufferKey>& eraseFailed);
 
-    void UpdateBelatedEraseQueue(
-        THostMask completedWrites,
-        TPBufferKey pBufferKey);
+    // Takes a write response that came after the client reply. If the record
+    // is already forgotten, its confirmed copy is queued for an erase by lsn.
+    void OnBelatedWrite(TPBufferKey pBufferKey, TWriteHostsState hosts);
 
     // Sets the readable prefix of one DDisk for tests.
     void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);
@@ -148,14 +147,19 @@ public:
 
     // Persist
     [[nodiscard]] bool NeedPersist() const;
-    // Returns an empty proto when no DDisk needs repair.
+    // Returns no DDisk states when no DDisk needs repair.
     [[nodiscard]] TDirtyMapStateProto GetStateForPersist() const;
+    // Returns the restore barrier waiting to be persisted.
+    [[nodiscard]] TPBufferKey GetTargetRestoreBarrier() const;
     // Predicts the future state after applying vChunkConfig without changing
     // the current in-memory state.
     [[nodiscard]] TDirtyMapStateProto MakeFutureState(
         const TVChunkConfig& vChunkConfig,
         bool isTouched) const;
-    void StatePersisted(ui32 persistGeneration);
+    // The state of persistGeneration with its restore barrier is committed.
+    void StatePersisted(
+        ui32 persistGeneration,
+        TPBufferKey persistedRestoreBarrier);
     [[nodiscard]] ui32 GetCurrentGeneration() const;
 
     // Memory management
@@ -241,6 +245,10 @@ private:
         TInflightInfo& inflightInfo);
 
     void RemovePBuffer(TPBufferKey pBufferKey);
+    // Raises the restore barrier target, keeping it below unflushed records.
+    void MaybeAdvanceRestoreBarrier();
+    // Removes the waiting records covered by the persisted restore barrier.
+    void ForgetBelowRestoreBarrier();
 
     const TArenaAllocatorPoolPtr ArenaAllocatorPool;
     const IArenaAllocatorPtr ArenaAllocator;
@@ -279,10 +287,14 @@ private:
 
     // DDisks freshness state.
     TVector<TDDiskState> DDiskStates;
-    // Changes when the behind map changes.
+    // Changes when the behind map or the target restore barrier changes.
     ui32 StateGeneration = 0;
     // Last persisted DDisks states generation.
     ui32 PersistedStateGeneration = 0;
+    // Persisted restore barrier.
+    TPBufferKey RestoreBarrier;
+    // Restore barrier waiting to be persisted.
+    TPBufferKey TargetRestoreBarrier;
 
     // PBuffers space usage counters.
     TVector<TPBufferCounters> PBufferCounters;

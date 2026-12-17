@@ -55,7 +55,8 @@ public:
         for (auto&& i : point.GetStartSources()) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
                 {"addSource", i->GetSourceIdx()});
-            AFL_VERIFY(CurrentSources.emplace(i->GetSourceIdx(), i).second)("idx", i->GetSourceIdx());
+            YDB_LOG_VERIFY(CurrentSources.emplace(i->GetSourceIdx(), i).second,
+                {"idx", i->GetSourceIdx()});
         }
     }
 
@@ -63,7 +64,8 @@ public:
         for (auto&& i : point.GetFinishSources()) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
                 {"removeSource", i->GetSourceIdx()});
-            AFL_VERIFY(CurrentSources.erase(i->GetSourceIdx()))("idx", i->GetSourceIdx());
+            YDB_LOG_VERIFY(CurrentSources.erase(i->GetSourceIdx()),
+                {"idx", i->GetSourceIdx()});
         }
     }
 
@@ -87,7 +89,7 @@ private:
     ui32 SegmentIdxCounter = 0;
     std::vector<TIntervalStat> IntervalStats;
     ui64 InFlightLimit = 1;
-    ui64 MaxInFlight = 256;
+    ui64 MaxInFlight = 2;
     ui64 ZeroCount = 0;
     void DrainSources();
     [[nodiscard]] TConclusionStatus DetectSourcesFeatureInContextIntervalScan(
@@ -95,7 +97,8 @@ private:
 
     IDataSource& MutableNotStartedSource(const ui32 sourceIdx) {
         auto it = NotStartedSources.find(sourceIdx);
-        AFL_VERIFY(it != NotStartedSources.end())("source_idx", sourceIdx);
+        YDB_LOG_VERIFY(it != NotStartedSources.end(),
+            {"sourceIdx", sourceIdx});
         return *it->second->GetSource().MutableAs<IDataSource>();
     }
 

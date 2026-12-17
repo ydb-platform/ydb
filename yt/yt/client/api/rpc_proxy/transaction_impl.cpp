@@ -197,7 +197,7 @@ void TTransaction::Detach()
     YT_UNUSED_FUTURE(req->Invoke());
 }
 
-void TTransaction::Abandon(TGuard<NThreading::TSpinLock>* /*guard*/)
+void TTransaction::Abandon(TGuard<TSpinLock>* /*guard*/)
 {
     YT_ASSERT_SPINLOCK_AFFINITY(SpinLock_);
 
@@ -418,6 +418,10 @@ void TTransaction::ModifyRows(
     const TModifyRowsOptions& options)
 {
     ValidateTabletTransactionId(GetId());
+
+    if (options.ReplicationStreamId) {
+        THROW_ERROR_EXCEPTION("Replication fences are not supported in RPC client");
+    }
 
     for (const auto& modification : modifications) {
         // TODO(sandello): handle versioned rows
@@ -988,16 +992,6 @@ TFuture<void> TTransaction::ExternalizeNode(
         PatchTransactionId(options));
 }
 
-TFuture<void> TTransaction::InternalizeNode(
-    const TYPath& path,
-    const TInternalizeNodeOptions& options)
-{
-    ValidateActive();
-    return Client_->InternalizeNode(
-        path,
-        PatchTransactionId(options));
-}
-
 TFuture<bool> TTransaction::NodeExists(
     const TYPath& path,
     const TNodeExistsOptions& options)
@@ -1117,7 +1111,7 @@ TFuture<void> TTransaction::FinishDistributedWriteFileSession(
 }
 
 TFuture<void> TTransaction::DoAbort(
-    TGuard<NThreading::TSpinLock>* guard,
+    TGuard<TSpinLock>* guard,
     const TTransactionAbortOptions& /*options*/)
 {
     YT_ASSERT_SPINLOCK_AFFINITY(SpinLock_);

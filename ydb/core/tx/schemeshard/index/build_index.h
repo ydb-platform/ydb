@@ -25,6 +25,7 @@ struct TEvIndexBuilder {
         EvListResponse,
         EvUploadSampleKResponse,
         EvGetIndexStatsResponse,
+        EvCheckHnswBuildGate,
 
         EvEnd
     };
@@ -67,6 +68,17 @@ struct TEvIndexBuilder {
     };
 
     struct TEvGetResponse: public TEventPB<TEvGetResponse, NKikimrIndexBuilder::TEvGetResponse, EvGetResponse> {
+    };
+
+    struct TEvCheckHnswBuildGate
+        : public TEventPB<TEvCheckHnswBuildGate, NKikimrIndexBuilder::TEvCheckHnswBuildGate, EvCheckHnswBuildGate>
+    {
+        TEvCheckHnswBuildGate() = default;
+
+        TEvCheckHnswBuildGate(ui64 buildId, ui64 tableLocalId) {
+            Record.SetIndexBuildId(buildId);
+            Record.SetTableLocalId(tableLocalId);
+        }
     };
 
     struct TEvCancelRequest: public TEventPB<TEvCancelRequest, NKikimrIndexBuilder::TEvCancelRequest, EvCancelRequest> {

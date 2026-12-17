@@ -23,8 +23,12 @@ void TKqlTransformContext::Reset() {
     ReplyTarget = {};
     QueryStats = {};
     PhysicalQuery = nullptr;
+    PlanJson.reset();
     ExplainTransformerInput = nullptr;
+    PlanJson.reset();
+    PreCboSnapshot.reset();
     DataQueryBlocks = Nothing();
+    CacheOutput.Clear();
 }
 
 IGraphTransformer::TStatus TLogExprTransformer::operator()(const TExprNode::TPtr& input, TExprNode::TPtr& output,

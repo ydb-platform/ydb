@@ -2,6 +2,7 @@
 #include "flat_iterator_ops.h"
 #include "flat_mem_iter.h"
 #include "flat_part_iter.h"
+#include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include "flat_row_remap.h"
 #include "flat_row_state.h"
 #include "flat_range_cache.h"
@@ -350,11 +351,22 @@ public:
 
     bool IsUncommitted() const;
     ui64 GetUncommittedTxId() const;
+    ui32 GetUncommittedSavepointSeqNum() const;
     ui64 GetDeltaTxId() const;
     EReady SkipUncommitted();
     std::tuple<ELockMode, ui64> GetLockInfo() const;
+
+    // Next(All/Data) starts at the newest version visible at SnapshotVersion.
+    // Next(Uncommitted) exposes the newest state without applying that bound.
+    // Pass a strictly lower version to SkipToRowVersion to visit older rows.
     TRowVersion GetRowVersion() const;
     EReady SkipToRowVersion(TRowVersion rowVersion);
+
+    using TSource = TRowSource;
+
+    // Valid after a successful read. For a reconstructed row this is the
+    // newest contributing source, independent of the sources filling its base.
+    TSource GetSource() const;
 
 public:
     const TRowScheme* Scheme;
@@ -456,6 +468,7 @@ private:
     TForwardIter Active;
     TForwardIter Inactive;
     ui64 DeltaTxId = 0;
+    ui32 DeltaSavepointSeqNum = 0;
     TRowVersion DeltaVersion;
     bool Delta = false;
     bool Uncommitted = false;
@@ -729,6 +742,21 @@ inline ui64 TTableIterBase<TIteratorOps>::GetUncommittedTxId() const
 }
 
 template<class TIteratorOps>
+inline ui32 TTableIterBase<TIteratorOps>::GetUncommittedSavepointSeqNum() const
+{
+    // Must only be called after a fully successful Apply()
+    Y_DEBUG_ABORT_UNLESS(Stage == EStage::Done && Ready == EReady::Data);
+
+    // There must be at least one active iterator
+    Y_DEBUG_ABORT_UNLESS(Active != Inactive);
+
+    // Must only be called for uncommitted positions
+    Y_DEBUG_ABORT_UNLESS(Delta && Uncommitted);
+
+    return DeltaSavepointSeqNum;
+}
+
+template<class TIteratorOps>
 inline ui64 TTableIterBase<TIteratorOps>::GetDeltaTxId() const
 {
     // Must only be called after a fully successful Apply()
@@ -789,6 +817,23 @@ inline std::tuple<ELockMode, ui64> TTableIterBase<TIteratorOps>::GetLockInfo() c
             auto& it = *RunIters[ai.Index];
             return it.GetLockInfo();
         }
+        default:
+            Y_TABLET_ERROR("Unexpected iterator type");
+    }
+}
+
+template<class TIteratorOps>
+inline typename TTableIterBase<TIteratorOps>::TSource TTableIterBase<TIteratorOps>::GetSource() const
+{
+    Y_DEBUG_ABORT_UNLESS(Stage == EStage::Done && Ready == EReady::Data);
+    Y_DEBUG_ABORT_UNLESS(Active != Inactive);
+
+    const TIteratorId ai = TReverseIter(Inactive)->IteratorId;
+    switch (ai.Type) {
+        case EType::Mem:
+            return MemIters[ai.Index]->MemTable;
+        case EType::Run:
+            return RunIters[ai.Index]->Part();
         default:
             Y_TABLET_ERROR("Unexpected iterator type");
     }
@@ -972,6 +1017,7 @@ inline EReady TTableIterBase<TIteratorOps>::Apply()
                         DeltaTxId = it.GetDeltaTxId();
                         const TRowVersion* rowVersion = CommittedTransactions.Find(DeltaTxId);
                         if (!rowVersion) {
+                            DeltaSavepointSeqNum = it.GetDeltaSavepointSeqNum();
                             it.ApplyDelta(State);
                             Uncommitted = true;
                             found = true;
@@ -989,6 +1035,8 @@ inline EReady TTableIterBase<TIteratorOps>::Apply()
                         DeltaVersion = *rowVersion;
                     }
                     Uncommitted = false;
+                    // Savepoint seq num is only meaningful for uncommitted positions
+                    DeltaSavepointSeqNum = 0;
                     committed = true;
                     found = true;
                 }
@@ -1004,6 +1052,7 @@ inline EReady TTableIterBase<TIteratorOps>::Apply()
                         DeltaTxId = it.GetDeltaTxId();
                         const TRowVersion* rowVersion = CommittedTransactions.Find(DeltaTxId);
                         if (!rowVersion) {
+                            DeltaSavepointSeqNum = it.GetDeltaSavepointSeqNum();
                             it.ApplyDelta(State);
                             Uncommitted = true;
                             found = true;
@@ -1025,6 +1074,8 @@ inline EReady TTableIterBase<TIteratorOps>::Apply()
                         DeltaVersion = *rowVersion;
                     }
                     Uncommitted = false;
+                    // Savepoint seq num is only meaningful for uncommitted positions
+                    DeltaSavepointSeqNum = 0;
                     committed = true;
                     found = true;
                 }

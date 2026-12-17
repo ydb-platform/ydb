@@ -92,6 +92,7 @@ enum class EYtSettingType: ui64 {
     IgnoreTypeV3             /* "ignore_type_v3" "ignoretypev3" */,
     ExtraColumns             /* "extraColumns" */,
     Pruned                   /* "pruned" */,
+    Consumer                 /* "consumer" */,
     // Table content
     MemUsage                 /* "memUsage" */,
     ItemsCount               /* "itemsCount" */,
@@ -148,6 +149,8 @@ enum class EYtSettingType: ui64 {
     MutationId               /* "mutationid", "mutation_id" */,
     ColumnGroups             /* "column_groups", "columngroups" */,
     SecurityTags             /* "security_tags", "securitytags" */,
+    PrimaryKey               /* "primary_key" "primarykey" */,
+    Producer                 /* "producer" */,
     // Create, Alter
     Columns                  /* "columns"*/,
     Actions                  /* "actions"*/,
@@ -208,6 +211,7 @@ const auto DqOpSupportedSettings = EYtSettingType::Ordered | EYtSettingType::Lim
 ///////////////////////////////////////////////////////////////////////////////////////////////
 
 bool ValidateSettings(const TExprNode& settingsNode, EYtSettingTypes accepted, TExprContext& ctx);
+bool ParseWritePrimaryKey(TExprNode& setting, TVector<TString>& keyColumns, TExprContext& ctx);
 
 template <class TContainer>
 TExprNode::TPtr ToAtomList(const TContainer& columns, TPositionHandle pos, TExprContext& ctx) {

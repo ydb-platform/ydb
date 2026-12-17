@@ -244,7 +244,7 @@ void TKafkaSaslAuthActor::SendResponse() {
     auto responseToClient = std::make_shared<TSaslAuthenticateResponseData>();
     responseToClient->ErrorCode = EKafkaErrors::NONE_ERROR;
     responseToClient->AuthBytesStr = AuthResponse;
-    responseToClient->AuthBytes = ToRawBytes(responseToClient->AuthBytesStr);
+    responseToClient->AuthBytes = TKafkaRawBytes(responseToClient->AuthBytesStr.data(), responseToClient->AuthBytesStr.size());
     responseToClient->ErrorMessage = "";
 
     YDB_LOG_DEBUG("Authentication first step finished. FirstServerMessage='",
@@ -263,7 +263,7 @@ void TKafkaSaslAuthActor::SendResponseAndDie(EKafkaErrors errorCode, Ydb::Status
     auto responseToClient = std::make_shared<TSaslAuthenticateResponseData>();
     responseToClient->ErrorCode = errorCode;
     responseToClient->AuthBytesStr = AuthResponse;
-    responseToClient->AuthBytes = ToRawBytes(responseToClient->AuthBytesStr);
+    responseToClient->AuthBytes = TKafkaRawBytes(responseToClient->AuthBytesStr.data(), responseToClient->AuthBytesStr.size());
 
     if (isFailed) {
         TStringBuilder authenticationFailureReason;
@@ -420,7 +420,9 @@ void TKafkaSaslAuthActor::HandleNavigate(TEvTxProxySchemeCache::TEvNavigateKeySe
     }
 
     if (CurrentStateFunc() == &TThis::StateResolveDatabase) {
-        AFL_ENSURE(navigate->ResultSet.size() == 1)("result_set_size", navigate->ResultSet.size())("database", DatabasePath);
+        YDB_LOG_ENSURE(navigate->ResultSet.size() == 1,
+            {"resultSetSize", navigate->ResultSet.size()},
+            {"database", DatabasePath});
         IsServerless = navigate->ResultSet.front().DomainInfo->IsServerless();
 
         for (const auto& attr : navigate->ResultSet.front().Attributes) {

@@ -1,5 +1,6 @@
 PY3TEST()
 
+STYLE_PYTHON()
 
 TEST_SRCS(
     test_sql_negative.py
@@ -30,6 +31,7 @@ DATA(
 
 PEERDIR(
     ydb/tests/fq/tools
+    ydb/tests/library
     yql/essentials/tests/common/test_framework
 )
 

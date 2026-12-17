@@ -1,4 +1,5 @@
 #include "ydb_common_ut.h"
+#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/library/testlib/helpers.h>
 
@@ -23,6 +24,7 @@
 
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
+#include <util/system/env.h>
 #include <util/thread/factory.h>
 
 using namespace NYdb;
@@ -227,12 +229,13 @@ Y_UNIT_TEST_SUITE(YdbYqlClient) {
         UNIT_ASSERT_EQUAL(result.GetStatus(), EStatus::GENERIC_ERROR);
         auto ref = R"___(<main>: Error: Type annotation, code: 1030
     <main>:2:25: Error: At function: KiWriteTable!
-        <main>:2:43: Error: Failed to convert type: Struct<'Key':String,'Value':String> to Struct<'Key':Uint32?,'Value':String?>
-            <main>:2:43: Error: Failed to convert 'Key': String to Optional<Uint32>
-        <main>:2:43: Error: Failed to convert input columns types to scheme types, code: 2031
+        <main>:3:17: Error: Failed to convert type: Struct<'Key':String,'Value':String> to Struct<'Key':Uint32?,'Value':String?>
+            <main>:3:17: Error: Failed to convert 'Key': String to Optional<Uint32>
+        <main>:3:17: Error: Failed to convert input columns types to scheme types, code: 2031
 )___";
-        UNIT_ASSERT_EQUAL(result.GetIssues().Size(), 1);
-        UNIT_ASSERT_NO_DIFF(result.GetIssues().ToString(), ref);
+        const auto issues = NKikimr::NKqp::IssuesWithoutRboFallback(result.GetIssues());
+        UNIT_ASSERT_EQUAL(issues.Size(), 1);
+        UNIT_ASSERT_NO_DIFF(issues.ToString(), ref);
     }
 
     Y_UNIT_TEST(TestYqlSessionClosed) {
@@ -1811,10 +1814,12 @@ R"___(<main>: Error: Transaction not found: , code: 2015
         TKikimrWithGrpcAndRootSchema server;
         ui16 grpc = server.GetPort();
 
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::GRPC_SERVER, NLog::PRI_TRACE);
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::READ_TABLE_API, NLog::PRI_TRACE);
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_TRACE);
+        if (GetEnv("YDB_TEST_READ_TABLE_VERBOSE") == "1") {
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::GRPC_SERVER, NLog::PRI_TRACE);
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::READ_TABLE_API, NLog::PRI_TRACE);
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_TRACE);
+        }
 
         TString location = TStringBuilder() << "localhost:" << grpc;
 
@@ -1962,9 +1967,11 @@ R"___(<main>: Error: Transaction not found: , code: 2015
         TKikimrWithGrpcAndRootSchema server;
         ui16 grpc = server.GetPort();
 
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::GRPC_SERVER, NLog::PRI_TRACE);
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::READ_TABLE_API, NLog::PRI_TRACE);
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
+        if (GetEnv("YDB_TEST_READ_TABLE_VERBOSE") == "1") {
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::GRPC_SERVER, NLog::PRI_TRACE);
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::READ_TABLE_API, NLog::PRI_TRACE);
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
+        }
 
         TString location = TStringBuilder() << "localhost:" << grpc;
 
@@ -2120,9 +2127,11 @@ R"___(<main>: Error: Transaction not found: , code: 2015
         TKikimrWithGrpcAndRootSchema server;
         ui16 grpc = server.GetPort();
 
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::GRPC_SERVER, NLog::PRI_TRACE);
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::READ_TABLE_API, NLog::PRI_TRACE);
-        server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
+        if (GetEnv("YDB_TEST_READ_TABLE_VERBOSE") == "1") {
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::GRPC_SERVER, NLog::PRI_TRACE);
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::READ_TABLE_API, NLog::PRI_TRACE);
+            server.Server_->GetRuntime()->SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
+        }
 
         TString location = TStringBuilder() << "localhost:" << grpc;
 
@@ -5005,6 +5014,78 @@ R"___(<main>: Error: Transaction not found: , code: 2015
         checkOperation(alterTable(reset),
             EnableDataShardDetailedMetrics ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::BAD_REQUEST, "RESET metrics");
         checkDescription("/Root/MetricsAlter", std::nullopt);
+    }
+
+    // The metrics settings of a table reach the impl table of its index; the table must stay
+    // usable by queries after they are set and dropped.
+    Y_UNIT_TEST(AlterMetricsSettingsOfIndexedTable) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableDataShardDetailedMetrics(true);
+        TKikimrWithGrpcAndRootSchema server(appConfig);
+
+        NYdb::TDriver driver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort()));
+        NYdb::NTable::TTableClient client(driver);
+        auto session = client.CreateSession().ExtractValueSync().GetSession();
+
+        {
+            auto desc = TTableBuilder()
+                .AddNullableColumn("key", EPrimitiveType::Uint64)
+                .AddNullableColumn("value", EPrimitiveType::Utf8)
+                .SetPrimaryKeyColumn("key")
+                .AddSecondaryIndex("value_index", "value")
+                .Build();
+            auto result = session.CreateTable("/Root/Indexed", std::move(desc)).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+
+        auto checkLevel = [&](const TString& path, std::optional<TMetricsSettings::EMetricsLevel> expected) {
+            auto describe = session.DescribeTable(path).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
+            const auto metrics = describe.GetTableDescription().GetMetricsSettings();
+            UNIT_ASSERT_VALUES_EQUAL_C(metrics.has_value(), expected.has_value(), path);
+            if (expected) {
+                UNIT_ASSERT_EQUAL_C(metrics->GetMetricsLevel(), *expected, path);
+            }
+        };
+
+        auto checkQueries = [&](ui64 key) {
+            auto upsert = session.ExecuteDataQuery(TStringBuilder()
+                    << "UPSERT INTO `/Root/Indexed` (key, value) VALUES (" << key << "u, \"value" << key << "\");",
+                TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
+
+            auto select = session.ExecuteDataQuery(TStringBuilder()
+                    << "SELECT key FROM `/Root/Indexed` VIEW value_index WHERE value = \"value" << key << "\";",
+                TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(select.GetStatus(), EStatus::SUCCESS, select.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(select.GetResultSet(0)), TStringBuilder() << "[[[" << key << "u]]]");
+        };
+
+        checkQueries(1);
+
+        {
+            auto result = session.AlterTable("/Root/Indexed", TAlterTableSettings()
+                .BeginAlterMetricsSettings()
+                    .Set(TMetricsSettings::EMetricsLevel::Table)
+                .EndAlterMetricsSettings()
+            ).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+        checkLevel("/Root/Indexed", TMetricsSettings::EMetricsLevel::Table);
+        checkLevel("/Root/Indexed/value_index/indexImplTable", TMetricsSettings::EMetricsLevel::Table);
+        checkQueries(2);
+
+        {
+            auto result = session.AlterTable("/Root/Indexed", TAlterTableSettings()
+                .BeginAlterMetricsSettings()
+                    .Drop()
+                .EndAlterMetricsSettings()
+            ).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        }
+        checkLevel("/Root/Indexed", std::nullopt);
+        checkLevel("/Root/Indexed/value_index/indexImplTable", std::nullopt);
+        checkQueries(3);
     }
 
     Y_UNIT_TEST(TableKeyRangesSinglePartition) {

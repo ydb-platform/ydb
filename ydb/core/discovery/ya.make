@@ -1,10 +1,11 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     discovery.cpp
 )
 
 PEERDIR(
+    library/cpp/digest/md5
     ydb/core/base
     ydb/core/blobstorage/base
     ydb/core/tx/scheme_cache
@@ -12,3 +13,5 @@ PEERDIR(
 )
 
 END()
+
+RECURSE_FOR_TESTS(ut)

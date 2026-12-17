@@ -1,7 +1,7 @@
 #include <ydb/core/tx/replication/ydb_proxy/topic_message.h>
 #include <ydb/core/transfer/purecalc.h>
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

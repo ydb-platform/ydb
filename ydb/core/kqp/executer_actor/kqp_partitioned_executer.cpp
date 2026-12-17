@@ -13,11 +13,11 @@
 #include <ydb/core/tx/datashard/range_ops.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/util/stlog.h>
 
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/core/actorid.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/log.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
@@ -42,6 +42,7 @@ void FillRequestFrom(IKqpGateway::TExecPhysicalRequest& request, const IKqpGatew
     request.PerShardKeysSizeLimitBytes = from.PerShardKeysSizeLimitBytes;
     request.StatsMode = from.StatsMode;
     request.ProgressStatsPeriod = from.ProgressStatsPeriod;
+    request.CollectAffectedRows = from.CollectAffectedRows;
     request.Snapshot = from.Snapshot;
     request.ResourceManager_ = from.ResourceManager_;
     request.CaFactory_ = from.CaFactory_;
@@ -89,7 +90,7 @@ public:
 
     explicit TKqpPartitionedExecuter(TKqpPartitionedExecuterSettings settings, std::shared_ptr<NYql::NDq::IDqChannelService> channelService)
         : Request(std::move(settings.Request))
-        , Stats(Request.StatsMode)
+        , Stats(Request.StatsMode, Request.CollectAffectedRows)
         , SessionActorId(std::move(settings.SessionActorId))
         , FuncRegistry(std::move(settings.FuncRegistry))
         , TimeProvider(std::move(settings.TimeProvider))
@@ -101,7 +102,6 @@ public:
         , TliConfig(std::move(settings.ExecuterConfig.TliConfig))
         , MutableExecuterConfig(std::move(settings.ExecuterConfig.MutableConfig))
         , UserRequestContext(std::move(settings.UserRequestContext))
-        , StatementResultIndex(std::move(settings.StatementResultIndex))
         , AsyncIoFactory(std::move(std::move(settings.AsyncIoFactory)))
         , PreparedQuery(std::move(settings.PreparedQuery))
         , FederatedQuerySetup(std::move(settings.FederatedQuerySetup))
@@ -216,6 +216,7 @@ public:
         try {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvKqpExecuter::TEvTxResponse, HandleExecute);
+                hFunc(TEvKqpExecuter::TEvCurrentExecutionStats, HandleCurrentStats);
                 hFunc(TEvKqpExecuter::TEvTxDelayedExecution, HandleExecute)
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbort);
                 hFunc(TEvKqpBuffer::TEvError, HandleExecute);
@@ -228,6 +229,45 @@ public:
         } catch (...) {
             AbortWithError(Ydb::StatusIds::INTERNAL_ERROR, NYql::TIssues({NYql::TIssue(TStringBuilder()
                 << "Got an unknown error in ExecuteState")}));
+        }
+    }
+
+    void PublishCurrentStats() {
+        if (UserRequestContext->CurrentQueryStatsInterval == TDuration::Zero()) {
+            return;
+        }
+        const auto now = TActivationContext::Monotonic();
+        if (LastCurrentStatsPublish && *LastCurrentStatsPublish + UserRequestContext->CurrentQueryStatsInterval > now) {
+            return;
+        }
+        if (const auto current = CurrentQueryStats.Get()) {
+            LastCurrentStatsPublish = now;
+            Send(SessionActorId, new TEvKqpExecuter::TEvCurrentExecutionStats({*current, ++CurrentStatsSequenceNo}));
+        }
+    }
+
+    void UpdateCurrentStats(TActorId executer, const TCurrentExecStatsReport& report) {
+        auto& source = ChildCurrentStats[executer];
+        if (!CurrentQueryStats.Update(source, report)) {
+            return;
+        }
+        PublishCurrentStats();
+    }
+
+    void HandleCurrentStats(TEvKqpExecuter::TEvCurrentExecutionStats::TPtr& ev) {
+        if (UserRequestContext->CurrentQueryStatsInterval != TDuration::Zero()
+            && ExecuterToPartition.contains(ev->Sender)) {
+            UpdateCurrentStats(ev->Sender, ev->Get()->Report);
+        }
+    }
+
+    void FillCurrentStats() {
+        if (UserRequestContext->CurrentQueryStatsInterval == TDuration::Zero()) {
+            return;
+        }
+        if (auto current = CurrentQueryStats.Get()) {
+            current->ComputeMemoryBytes = 0;
+            ResponseEv->CurrentExecutionStats = TCurrentExecStatsReport{*current, ++CurrentStatsSequenceNo};
         }
     }
 
@@ -249,6 +289,9 @@ public:
             return TryFinishExecution();
         }
 
+        if (UserRequestContext->CurrentQueryStatsInterval != TDuration::Zero() && ev->Get()->CurrentExecutionStats) {
+            UpdateCurrentStats(ev->Sender, *ev->Get()->CurrentExecutionStats);
+        }
         auto [_, partInfo] = *it;
 
         YDB_LOG_TRACE("Got tx response",
@@ -377,6 +420,7 @@ public:
         try {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvKqpExecuter::TEvTxResponse, HandleAbort);
+                hFunc(TEvKqpExecuter::TEvCurrentExecutionStats, HandleCurrentStats);
                 hFunc(TEvKqpExecuter::TEvTxDelayedExecution, HandleExecute)
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbort);
                 hFunc(TEvKqpBuffer::TEvError, HandleAbort);
@@ -413,6 +457,9 @@ public:
             return TryFinishExecution();
         }
 
+        if (UserRequestContext->CurrentQueryStatsInterval != TDuration::Zero() && ev->Get()->CurrentExecutionStats) {
+            UpdateCurrentStats(ev->Sender, *ev->Get()->CurrentExecutionStats);
+        }
         auto [_, partInfo] = *it;
 
         YDB_LOG_TRACE("Got tx response",
@@ -489,28 +536,26 @@ private:
         }
     }
 
-    TMaybe<NKikimrKqp::TKqpTableSinkSettings> FillSinkSettings() {
-        NKikimrKqp::TKqpTableSinkSettings settings;
-
+    const NKikimrKqp::TKqpTableSinkSettings* FindSinkSettings() const {
         for (const auto& tx : PreparedQuery->GetTransactions()) {
             for (const auto& stage : tx->GetStages()) {
-                AFL_ENSURE(stage.OutputTransformsSize() == 0);
+                YDB_LOG_ENSURE(stage.OutputTransformsSize() == 0);
                 for (const auto& sink : stage.GetSinks()) {
-                    if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                        YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                    if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
+                        const auto& settings = sink.GetInternalSink().GetTableSinkSettings();
                         if (!settings.GetIsIndexImplTable()) {
-                            return settings;
+                            return &settings;
                         }
                     }
                 }
             }
         }
 
-        return Nothing();
+        return nullptr;
     }
 
     void FillTableMetaInfo() {
-        auto settings = FillSinkSettings();
+        const auto* settings = FindSinkSettings();
         if (!settings) {
             return AbortWithError(Ydb::StatusIds::INTERNAL_ERROR, NYql::TIssues({NYql::TIssue(TStringBuilder()
                 << "Cannot execute a request without sinks")}));
@@ -572,7 +617,7 @@ private:
 
         TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(new TEvTxProxySchemeCache::TEvResolveKeySet(request));
 
-        Send(MakeSchemeCacheID(), resolveReq.Release());
+        Send(MakeSchemeCacheID(), resolveReq.Release(), 0, 0, NWilson::TTraceId(Request.TraceId));
     }
 
     void CreateExecutersWithBuffers() {
@@ -642,7 +687,7 @@ private:
         }
 
         auto txManager = CreateKqpTransactionManager();
-        auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), true, false);
+        auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
         alloc->SetLimit(WriteBufferInitialMemoryLimit);
         alloc->Ref().SetIncreaseMemoryLimitCallback([this, alloc=alloc.get()](ui64 currentLimit, ui64 required) {
             if (required < WriteBufferMemoryLimit) {
@@ -681,7 +726,7 @@ private:
         auto batchSettings = NBatchOperations::TSettings(partInfo->LimitSize, Settings.MinBatchSize);
         const auto executerConfig = TExecuterConfig(MutableExecuterConfig, TableServiceConfig, TliConfig, UserCtx);
         auto* executerActor = CreateKqpExecuter(std::move(newRequest), Database, UserToken, NFormats::TFormatsSettings{}, RequestCounters,
-            executerConfig, AsyncIoFactory, SelfId(), UserRequestContext, StatementResultIndex,
+            executerConfig, AsyncIoFactory, SelfId(), UserRequestContext,
             FederatedQuerySetup, GUCSettings, prunerConfig, /* tableIdsForSnapshot */ {}, ShardIdToTableInfo, txManager, bufferActorId, std::move(batchSettings),
             llvmSettings, /* queryServiceConfig */ {}, ChannelService, PreparedQuery->GetUseKqpTasksGraphV2());
         auto exId = RegisterWithSameMailbox(executerActor);
@@ -731,6 +776,13 @@ private:
     }
 
     void ForgetExecuterAndBuffer(const TBatchPartitionInfo::TPtr& partInfo) {
+        if (UserRequestContext->CurrentQueryStatsInterval != TDuration::Zero()) {
+            if (auto it = ChildCurrentStats.find(partInfo->ExecuterId); it != ChildCurrentStats.end()) {
+                CurrentQueryStats.Finish(it->second);
+                ChildCurrentStats.erase(it);
+                PublishCurrentStats();
+            }
+        }
         YQL_ENSURE(ExecuterToPartition.erase(partInfo->ExecuterId) == 1);
         YQL_ENSURE(BufferToPartition.erase(partInfo->BufferId) == 1);
     }
@@ -983,6 +1035,7 @@ private:
         response.SetStatus(status);
         response.MutableIssues()->Swap(issues);
 
+        FillCurrentStats();
         Send(SessionActorId, ResponseEv.release());
         PassAway();
     }
@@ -991,6 +1044,7 @@ private:
         auto& response = *ResponseEv->Record.MutableResponse();
         response.SetStatus(ReturnStatus);
 
+        FillCurrentStats();
         Send(SessionActorId, ResponseEv.release());
         PassAway();
     }
@@ -1002,6 +1056,10 @@ private:
 
     TBatchOperationExecutionStats Stats;
     std::optional<TBatchExecutionTrace> TraceStats;
+    TCurrentQueryStats CurrentQueryStats;
+    THashMap<TActorId, TCurrentQueryStats::TSourceState> ChildCurrentStats;
+    ui64 CurrentStatsSequenceNo = 0;
+    std::optional<TMonotonic> LastCurrentStatsPublish;
     Ydb::StatusIds::StatusCode ReturnStatus = Ydb::StatusIds::SUCCESS;
     NYql::TIssues ReturnIssues;
 
@@ -1033,7 +1091,6 @@ private:
     TIntrusivePtr<TExecuterMutableConfig> MutableExecuterConfig;
 
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
-    ui32 StatementResultIndex;
     NYql::NDq::IDqAsyncIoFactory::TPtr AsyncIoFactory;
     TPreparedQueryHolder::TConstPtr PreparedQuery;
     const std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;

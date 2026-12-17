@@ -311,7 +311,7 @@ public:
     virtual const char* Name() const override final { return "TUpdateMainTableOnIndexMove"; }
     using TSubOperation::TSubOperation;
 
-    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         auto opDescr = Transaction.GetAlterTable();
@@ -391,7 +391,7 @@ public:
         return result;
     }
 
-    void AbortPropose(TOperationContext& context) override {
+    void AbortPropose(TProposeContext& context) override {
         YDB_LOG_NOTICE_CTX(context.Ctx, "");
     }
 
@@ -483,6 +483,10 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
         }
     }
 
+    if (NCdcStreamAtTable::HasCdcStreamOnImplTables(srcIndexPath)) {
+        return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot move index with cdc streams")};
+    }
+
     TString errStr;
     if (!context.SS->CheckApplyIf(tx, errStr)) {
         return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, errStr)};
@@ -519,6 +523,9 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
                     << "Index " << dstIndex
                     << "exists, but overwrite flag has not been set";
                 return {CreateReject(nextId, NKikimrScheme::StatusSchemeError, errStr)};
+            }
+            if (NCdcStreamAtTable::HasCdcStreamOnImplTables(dstIndexPath)) {
+                return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams")};
             }
             AddDropIndex(result, nextId, dstIndexPath);
         }

@@ -23,4 +23,15 @@ PEERDIR(
 
 YQL_LAST_ABI_VERSION()
 
+IF (LINUX)
+    SRCS(
+        yt_codec_io_rpc_ut.cpp
+    )
+
+    PEERDIR(
+        yt/yql/providers/yt/lib/yt_rpc_helpers
+        yt/yt/client
+    )
+ENDIF()
+
 END()

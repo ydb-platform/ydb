@@ -1,5 +1,5 @@
 #pragma once
-#include <ydb/library/yql/dq/actors/compute/dq_schedulable.h>
+#include <ydb/library/yql/dq/actors/common/dq_schedulable.h>
 #include <ydb/library/yql/dq/actors/compute/events/events.h>
 #include <ydb/library/yql/dq/actors/dq_events_ids.h>
 #include <ydb/library/yql/dq/common/dq_common.h>
@@ -43,10 +43,12 @@ struct IMemoryQuotaManager {
     using TWeakPtr = std::weak_ptr<IMemoryQuotaManager>;
     virtual ~IMemoryQuotaManager() = default;
     // isOptional == true: the caller can continue without the memory (e.g. hash table growth that can be
-    // replaced by spilling), the manager MAY refuse in advance even if it has free quota.
+    // replaced by spilling), the manager MAY refuse in advance even if it has free quota. TGuaranteeQuotaManager
+    // passes the flag on to its parent, the KQP resource manager refuses it at the spilling threshold.
     // isOptional == false: the caller fails without the memory.
     virtual bool AllocateQuota(ui64 memorySize, bool isOptional) = 0;
     virtual void FreeQuota(ui64 memorySize) = 0;
+    virtual void UpdateMemInfo(void* /* op */, ui64 /* extraMemory */, ui32 /* efficiency */) {}
     virtual ui64 GetCurrentQuota() const = 0;
     virtual ui64 GetMaxMemorySize() const = 0;
     // > 0: bytes that may still be requested, mandatory or optional;
@@ -114,6 +116,10 @@ struct IDqComputeActorAsyncInput {
     virtual ui64 GetInputIndex() const = 0;
 
     virtual const TDqAsyncStats& GetIngressStats() const = 0;
+
+    // Plain text for monitoring, called from the compute actor's mailbox.
+    // Do not access state owned by actors in other mailboxes.
+    virtual TString GetDebugInfo() const { return {}; }
 
     // Gets data and returns space used by filled data batch.
     // Watermark will be returned if source watermark was moved forward. Watermark should be handled AFTER data.

@@ -1,8 +1,11 @@
 #pragma once
+
 #include "columns_set.h"
 #include "script_counters.h"
 
 #include <ydb/core/formats/arrow/program/abstract.h>
+#include <ydb/core/tx/columnshard/counters/scan.h>
+#include <ydb/core/tx/columnshard/counters/step_details.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/context.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/abstract_scheme.h>
 
@@ -21,7 +24,20 @@ public:
     virtual void Start(std::unique_ptr<TDataSourceLease> sourceLease) = 0;
 };
 
+std::vector<NColumnShard::TStepColumn> ResolveStatisticsColumns(const std::set<ui32>& ids, const TSpecialReadContext* context);
+NColumnShard::TStepDetails BuildShardingFilterStatistics(const TSpecialReadContext* context);
+
 class IFetchingStep: public TNonCopyable {
+public:
+    virtual NColumnShard::TStepDetails BuildStatisticsDetails(const TSpecialReadContext*) const {
+        return {};
+    }
+
+private:
+    friend class TFetchingScript;
+
+    YDB_READONLY_DEF(std::optional<NColumnShard::TConcreteScanCounters::TStepHandle>, StepStatsHandle);
+
 private:
     YDB_READONLY_DEF(TString, Name);
     TAtomicCounter SumDuration;
@@ -77,11 +93,8 @@ private:
     TAtomic FinishInstant = 0;
 
 public:
-    TFetchingScript(const TString& branchName, std::vector<std::shared_ptr<IFetchingStep>>&& steps)
-        : BranchName(branchName)
-        , Steps(std::move(steps))
-    {
-    }
+    TFetchingScript(const TString& branchName, std::vector<std::shared_ptr<IFetchingStep>>&& steps,
+        const NColumnShard::TConcreteScanCounters* counters = nullptr, const TSpecialReadContext* context = nullptr);
 
     void AddStepDuration(const ui32 index, const TDuration dLocal, const TDuration dGlobal) {
         AtomicSet(FinishInstant, TMonotonic::Now().MicroSeconds());
@@ -96,12 +109,12 @@ public:
     TString ProfileDebugString() const;
 
     const std::shared_ptr<IFetchingStep>& GetStep(const ui32 index) const {
-        AFL_VERIFY(index < Steps.size());
+        YDB_LOG_VERIFY(index < Steps.size());
         return Steps[index];
     }
 
     bool IsFinished(const ui32 currentStepIdx) const {
-        AFL_VERIFY(currentStepIdx <= Steps.size());
+        YDB_LOG_VERIFY(currentStepIdx <= Steps.size());
         return currentStepIdx == Steps.size();
     }
 
@@ -119,7 +132,7 @@ private:
 
     void FinishInitialization(std::shared_ptr<TFetchingScript>&& script) {
         Script = std::move(script);
-        AFL_VERIFY(AtomicCas(&InitializationDetector, StateInitialized, StateInProgress));
+        YDB_LOG_VERIFY(AtomicCas(&InitializationDetector, StateInitialized, StateInProgress));
     }
 
     // Script is published by the release AtomicCas above and may happen on another thread
@@ -130,8 +143,8 @@ private:
 
 public:
     const std::shared_ptr<TFetchingScript>& GetScriptVerified() const {
-        AFL_VERIFY(IsInitialized());
-        AFL_VERIFY(Script);
+        YDB_LOG_VERIFY(IsInitialized());
+        YDB_LOG_VERIFY(Script);
         return Script;
     }
 
@@ -167,7 +180,7 @@ public:
         }
 
         ~TInitializationGuard() {
-            AFL_VERIFY(!Owner.NeedInitialization());
+            YDB_LOG_VERIFY(!Owner.NeedInitialization());
         }
     };
 
@@ -181,9 +194,12 @@ public:
 };
 
 class TFetchingScriptBuilder {
+    const NColumnShard::TConcreteScanCounters* Counters = nullptr;
+
 private:
     std::shared_ptr<TColumnsSetIds> GuaranteeNotOptional;
     ISnapshotSchema::TPtr FullSchema;
+    const TSpecialReadContext* StatisticsContext = nullptr;
 
     YDB_ACCESSOR(TString, BranchName, "UNDEFINED");
     std::vector<std::shared_ptr<IFetchingStep>> Steps;
@@ -201,7 +217,9 @@ private:
 
     template <class T, typename... Args>
     std::shared_ptr<T> InsertStep(const ui32 index, Args... args) {
-        AFL_VERIFY(index <= Steps.size())("index", index)("size", Steps.size());
+        YDB_LOG_VERIFY(index <= Steps.size(),
+            {"index", index},
+            {"size", Steps.size()});
         auto result = std::make_shared<T>(args...);
         Steps.insert(Steps.begin() + index, result);
         return result;
@@ -210,12 +228,12 @@ private:
 public:
     TFetchingScriptBuilder(const TSpecialReadContext& context);
 
-    std::shared_ptr<TFetchingScript> Build()&& {
-        return std::make_shared<TFetchingScript>(BranchName, std::move(Steps));
+    std::shared_ptr<TFetchingScript> Build(const NColumnShard::TConcreteScanCounters* counters = nullptr)&& {
+        return std::make_shared<TFetchingScript>(BranchName, std::move(Steps), counters ? counters : Counters, StatisticsContext);
     }
 
     void AddStep(const std::shared_ptr<IFetchingStep>& step) {
-        AFL_VERIFY(step);
+        YDB_LOG_VERIFY(step);
         Steps.emplace_back(step);
     }
 

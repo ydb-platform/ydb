@@ -1,5 +1,7 @@
 #include "impl.h"
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
 namespace NKikimr::NBsController {
@@ -7,13 +9,15 @@ namespace NKikimr::NBsController {
 class TBlobStorageController::TTxUpdateDiskMetrics : public TTransactionBase<TBlobStorageController> {
     std::vector<TPDiskId> PDiskIds;
     std::vector<TVSlotId> VSlotIds;
+    std::map<TBoxStoragePoolId, bool> DatabaseSpaceLatches; // changed by these metrics
 
 public:
     TTxUpdateDiskMetrics(TBlobStorageController *controller, std::vector<TPDiskId> pdiskIds,
-            std::vector<TVSlotId> vslotIds)
+            std::vector<TVSlotId> vslotIds, std::map<TBoxStoragePoolId, bool> databaseSpaceLatches)
         : TBase(controller)
         , PDiskIds(std::move(pdiskIds))
         , VSlotIds(std::move(vslotIds))
+        , DatabaseSpaceLatches(std::move(databaseSpaceLatches))
     {}
 
     TTxType GetTxType() const override { return NBlobStorageController::TXTYPE_UPDATE_DISK_METRICS; }
@@ -49,6 +53,10 @@ public:
             }
         }
 
+        // hysteresis latches are persisted along with the metrics they follow from; the transactions queued before
+        // this one might have changed them further or deleted the pools meanwhile
+        Self->PersistChangedDatabaseSpaceLatches(db, DatabaseSpaceLatches);
+
         return true;
     }
 
@@ -66,6 +74,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
     TRequestCounter counter(TabletCounters, NBlobStorageController::COUNTER_UPDATE_DISK_METRICS_USEC);
 
     const TInstant now = TActivationContext::Now();
+    const TNodeId nodeId = ev->Sender.NodeId();
     auto& record = ev->Get()->Record;
     THashSet<TGroupId> groupsToCheck;
     std::vector<TPDiskId> pdiskIds;
@@ -80,6 +89,22 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
     for (const auto& m : record.GetVDisksMetrics()) {
         const TVDiskID vdiskId = VDiskIDFromVDiskID(m.GetVDiskId());
         if (const auto *slot = FindVSlot(vdiskId)) {
+            if (slot->VSlotId.NodeId != nodeId) {
+                continue;
+            }
+            // incoming events are processed by priority, so a newer report may have overtaken this one
+            if (const ui64 sequence = record.GetMetricsSequence()) {
+                if (sequence < slot->LastMetricsSequence) {
+                    YDB_LOG_DEBUG("Ignoring outdated VDisk metrics",
+                        {"marker", "BSCTXUDM04"},
+                        {"VDiskId", vdiskId},
+                        {"sequence", sequence},
+                        {"lastSequence", slot->LastMetricsSequence});
+                    continue;
+                }
+                slot->LastMetricsSequence = sequence;
+            }
+
             // process persistent metrics
             NKikimrBlobStorage::TVDiskMetrics newMetrics(slot->PersistedMetrics);
             newMetrics.MergeFrom(m);
@@ -110,6 +135,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
             SysViewChangedVSlots.insert(slot->VSlotId);
             SysViewChangedGroups.insert(slot->GroupId);
         } else if (const auto it = StaticVDiskMap.find(vdiskId); it != StaticVDiskMap.end()) {
+            if (it->second.NodeId != nodeId) {
+                continue;
+            }
             TStaticVSlotInfo& info = StaticVSlots.at(it->second);
 
             NKikimrBlobStorage::TVDiskMetrics metrics;
@@ -139,15 +167,20 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                 {"VDiskId", vdiskId});
         }
     }
-    for (const TGroupInfo *group : dirtyGroups) {
-        const TStorageStatusFlags flags = group->GetStorageStatusFlags();
-        StoragePoolStat->Update(TStoragePoolStat::ConvertId(group->StoragePoolId), group->StatusFlags, flags);
-        group->StatusFlags = flags;
+    {
+        TDatabaseSpaceTracker::TBatch batch(DatabaseSpace);
+        for (const TGroupInfo *group : dirtyGroups) {
+            const TStorageStatusFlags flags = group->GetStorageStatusFlags();
+            StoragePoolStat->Update(TStoragePoolStat::ConvertId(group->StoragePoolId), group->StatusFlags, flags);
+            group->StatusFlags = flags;
+            UpdateDatabaseSpaceGroup(*group);
+        }
     }
+    auto databaseSpaceLatches = PublishDatabaseSpaceChanges();
 
     // apply PDisk metrics update
     for (const auto& m : record.GetPDisksMetrics()) {
-        const TPDiskId pdiskId(ev->Sender.NodeId(), m.GetPDiskId());
+        const TPDiskId pdiskId(nodeId, m.GetPDiskId());
         if (auto *pdisk = FindPDisk(pdiskId)) {
             if (CompareMetrics(pdisk->PersistedMetrics, m, pdisk->MetricsCommitted)) {
                 pdisk->PersistedMetrics.CopyFrom(m);
@@ -155,12 +188,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                 pdiskIds.push_back(pdiskId);
             }
 
-            // NumActiveDynamicSlots is maintained incrementally with owner weights that depend on
-            // whether the effective expected slot size is set; when a metrics update flips it
-            // (e.g. the PDisk started reporting ExpectedSlotSize inferred from global settings),
-            // the counter must be recomputed with the new weights
-            const bool hadFixedSlotSize = pdisk->GetEffectiveExpectedSlotSize() != 0;
-
+            const ui32 oldSlotSizeInUnits = pdisk->GetEffectiveSlotSizeInUnits();
             if (pdisk->UpdatePDiskMetrics(m, now)) {
                 // this PDisk just did obtain full metrics set, we can unblock any pending SelectGroups operations
                 for (auto& [id, slot] : pdisk->VSlotsOnPDisk) {
@@ -169,7 +197,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                     }
                 }
             }
-            if ((pdisk->GetEffectiveExpectedSlotSize() != 0) != hadFixedSlotSize) {
+            if (pdisk->GetEffectiveSlotSizeInUnits() != oldSlotSizeInUnits) {
                 RecomputePDiskNumActiveDynamicSlots(pdisk);
             }
             pdisk->UpdateOperational(true);
@@ -188,9 +216,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
     UpdateWaitingGroups(groupsToCheck);
 
     // process VDisk status
-    ProcessVDiskStatus(record.GetVDiskStatus());
+    ProcessVDiskStatus(nodeId, record.GetVDiskStatus());
 
-    Execute(new TTxUpdateDiskMetrics(this, std::move(pdiskIds), std::move(vslotIds)));
+    Execute(new TTxUpdateDiskMetrics(this, std::move(pdiskIds), std::move(vslotIds), std::move(databaseSpaceLatches)));
 }
 
 bool TBlobStorageController::CompareMetrics(const NKikimrBlobStorage::TPDiskMetrics& prev,

@@ -188,6 +188,7 @@ public:
 
         YT_VERIFY(InsideRow_);
         Writer_.OnEndMap();
+        Writer_.Flush();
         InsideRow_ = false;
     }
 
@@ -239,7 +240,7 @@ private:
     TUnversionedValueYsonWriter* Converter_ = nullptr;
 
     TBlobOutput OutputStream_;
-    TYsonWriter Writer_;
+    TBufferedYsonWriter Writer_;
 
     bool InsideRow_ = false;
 

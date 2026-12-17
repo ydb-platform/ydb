@@ -237,6 +237,11 @@ namespace NKikimr {
 
             // ---- Search driver -----------------------------------------------------
 
+            bool IsHnsw() const {
+                // The compiler supplies efSearch for both prefixed and unprefixed HNSW.
+                return Settings.HasHnswEfSearch() || Settings.GetFullRangeHnsw();
+            }
+
             void StartSearch() {
                 if (!Settings.HasIndexSettings()) {
                     RuntimeError("Index settings are required", NYql::NDqProto::StatusIds::INTERNAL_ERROR);
@@ -261,9 +266,25 @@ namespace NKikimr {
                 }
 
                 TString error;
-                RankClusters = NKikimr::NKMeans::CreateClustersAutoDetect(Settings.GetIndexSettings(), TargetVector, 0, error);
+                // Ranking needs vector geometry, while the posting read still
+                // needs the original HNSW construction settings.
+                auto distanceSettings = NKMeans::MakeDistanceSettings(Settings.GetIndexSettings());
+                RankClusters = IsHnsw()
+                    ? NKMeans::CreateClusters(distanceSettings, 0, error)
+                    : NKMeans::CreateClustersAutoDetect(distanceSettings, TargetVector, 0, error);
                 if (!RankClusters) {
                     RuntimeError(error, NYql::NDqProto::StatusIds::INTERNAL_ERROR);
+                    return;
+                }
+                if (IsHnsw() && !RankClusters->IsExpectedFormat(TargetVector)) {
+                    RuntimeError(TStringBuilder() << "Target vector has invalid format: "
+                        << RankClusters->FormatError(TargetVector), NYql::NDqProto::StatusIds::BAD_REQUEST);
+                    return;
+                }
+
+                if (Settings.GetFullRangeHnsw()) {
+                    YQL_ENSURE(!HasPrefix, "Full-range HNSW cannot discard a prefix filter");
+                    StartPosting();
                     return;
                 }
 
@@ -404,6 +425,7 @@ namespace NKikimr {
                     if (UseLevelCache) {
                         auto cached = LevelsCache->Get(LevelTablePathId, SerializeParentKey(parent));
                         if (cached && !cached->BatchRows.empty()) {
+                            auto& acc = ReadStatsByTable[Settings.GetLevelTable().GetTablePath()];
                             for (TConstArrayRef<TCell> row : cached->BatchRows) {
                                 // Cached row layout: [id (Uint64), centroid (String)].
                                 auto centroid = row[1].AsBuf();
@@ -411,8 +433,11 @@ namespace NKikimr {
                                     RuntimeError("Invalid centroids in level table", NYql::NDqProto::StatusIds::INTERNAL_ERROR);
                                     return;
                                 }
-                                PushLevelCandidate(row[0].AsValue<ui64>(),
-                                                   RankClusters->CalcDistance(centroid, TargetVector));
+                                acc.Rows++;
+                                for (auto & cell: row) {
+                                    acc.Bytes += cell.Size();
+                                }
+                                PushLevelCandidate(row[0].AsValue<ui64>(), RankClusters->CalcDistance(centroid, TargetVector));
                             }
                             continue;
                         }
@@ -467,7 +492,7 @@ namespace NKikimr {
                 toRead.insert(toRead.end(), DirectPostingParents.begin(), DirectPostingParents.end());
                 PendingMainKeys.clear();
                 Phase = EPhase::Posting;
-                if (toRead.empty()) {
+                if (toRead.empty() && !Settings.GetFullRangeHnsw()) {
                     // No leaf clusters to scan: empty result (covered and non-covered alike).
                     FinalizeResults();
                 } else {
@@ -482,7 +507,7 @@ namespace NKikimr {
                     if (batch.empty()) {
                         continue;
                     }
-                    auto data = MakeIntrusive<TCachedLevelTableData>();
+                    auto data = MakeIntrusive<TEvKqp::TCachedLevelTableData>();
                     data->BatchRows = std::move(batch);
                     LevelsCache->Put(LevelTablePathId, SerializeParentKey(parent), data);
                 }
@@ -650,6 +675,15 @@ namespace NKikimr {
                 *topK->MutableSettings() = Settings.GetIndexSettings();
                 topK->SetTargetVector(TargetVector);
                 topK->SetLimit(limit);
+                // Only the posting read addresses this index's local graph.
+                if (Settings.HasHnswIndexId()
+                        && src->GetTable().GetTableId().SerializeAsString() == Settings.GetPostingTable().GetTableId().SerializeAsString()) {
+                    *topK->MutableHnswIndexId() = Settings.GetHnswIndexId();
+                }
+                if (Settings.HasHnswEfSearch()
+                        && src->GetTable().GetTableId().SerializeAsString() == Settings.GetPostingTable().GetTableId().SerializeAsString()) {
+                    topK->SetHnswEfSearch(Settings.GetHnswEfSearch());
+                }
                 return topK;
             }
 
@@ -685,8 +719,18 @@ namespace NKikimr {
 
             void StartPostingRead(TVector<TClusterId>& parents) {
                 TIntrusivePtr<NActors::TProtoArenaHolder> arena;
-                auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), Settings.GetUseFollowers());
-                AddParentRanges(src, parents);
+                const bool useFollowers = Settings.GetUseFollowers() && !(IsHnsw() && Snapshot.IsValid());
+                auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
+                if (Settings.GetFullRangeHnsw()) {
+                    // Let the read actor resolve the whole posting table and fan out
+                    // across its current partitions, including after automatic splits.
+                    // A complete NULL lower key denotes -infinity. An empty
+                    // key is +infinity in the legacy partition-border comparator.
+                    const TVector<TCell> from(Settings.MainTableKeyColumnsSize() + 1);
+                    TSerializedTableRange(from, true, {}, false).Serialize(*src->MutableFullRange());
+                } else {
+                    AddParentRanges(src, parents);
+                }
 
                 // Posting key is (__ydb_parent, <main PK columns>).
                 AddUint64KeyColumnType(src);
@@ -709,8 +753,10 @@ namespace NKikimr {
                     // clusters; dedup by PK inside the pushed-down top-K so duplicates don't
                     // crowd out distinct nearest rows (the actor still dedups across shards).
                     auto* topK = SetVectorTopK(src, Settings.GetVectorColumnIndex(), TopK);
-                    for (ui32 pos : CoveredPkPositions) {
-                        topK->AddDistinctColumns(pos);
+                    if (!Settings.GetFullRangeHnsw() || OverlapClusters > 1) {
+                        for (ui32 pos : CoveredPkPositions) {
+                            topK->AddDistinctColumns(pos);
+                        }
                     }
                 } else {
                     // Read the PK columns (using posting table column ids) to feed the

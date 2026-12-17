@@ -73,6 +73,12 @@ struct TDBGFixture: public NTransport::NTestLib::TStorageTransportTestFixture
         NTransport::THostConnection::EConnectionType connectionType,
         size_t index,
         TDuration waitTimeout);
+    [[nodiscard]] static NThreading::TFuture<NProto::TError> GetConnectFuture(
+        const TExecutorPtr& executor,
+        const std::shared_ptr<TDirectBlockGroup>& dbg,
+        NTransport::THostConnection::EConnectionType connectionType,
+        size_t index,
+        TDuration waitTimeout);
 
     [[nodiscard]] std::shared_ptr<TDirectBlockGroup> MakeDirectBlockGroup(
         const TExecutorPtr& executor,
@@ -105,6 +111,15 @@ struct TDBGFixture: public NTransport::NTestLib::TStorageTransportTestFixture
     // Sets all response Promises for update configs requests. Returns executed
     // requests count.
     size_t ReplyUpdateRequests();
+
+    // Completes PBuffer connection promises with success and starts listing.
+    static void CompleteConnectionsAndListPBuffers(
+        const std::shared_ptr<TDirectBlockGroup>& dbg);
+
+    // Handles a BLOCKED reply of the host as the DBG does.
+    static void HandleBlockedGeneration(
+        const std::shared_ptr<TDirectBlockGroup>& dbg,
+        THostIndex hostIndex);
 
     // Waits until the vchunk has restored its dirty map.
     void WaitDirtyMapReady(

@@ -35,7 +35,7 @@ PEERDIR(
     ydb/library/yql/public/ydb_issue
     yql/essentials/minikql/computation
     yql/essentials/providers/common/comp_nodes
-    yql/essentials/public/udf/service/stub
+    yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/pg_dummy
     yql/essentials/utils/backtrace
 )
@@ -60,7 +60,7 @@ FORK_SUBTESTS()
 YQL_LAST_ABI_VERSION()
 
 SIZE(MEDIUM)
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 
 END()
 

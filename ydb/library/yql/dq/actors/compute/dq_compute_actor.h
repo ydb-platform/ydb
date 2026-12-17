@@ -233,6 +233,8 @@ struct TReportStatsSettings {
     TDuration MinInterval;
     // Max interval to sent stats in case of no activity.
     TDuration MaxInterval;
+    // Do not send stats right after the start: the first message is sent after MinInterval.
+    bool DelayFirstReport = false;
 };
 
 inline TCollectStatsLevel StatsModeToCollectStatsLevel(NDqProto::EDqStatsMode statsMode) {
@@ -296,12 +298,8 @@ struct TGuaranteeQuotaManager : public IMemoryQuotaManager {
             ui64 alignMask = Step - 1;
             delta = (delta + alignMask) & ~alignMask;
 
-            // optional growth must not push the parent over its target: refuse in advance, do not ask
-            if (isOptional && GetExtraMemoryAvailability() < static_cast<i64>(delta)) {
-                return false;
-            }
-
-            if (!AllocateExtraQuota(delta)) {
+            // the parent decides on optional growth as well, it knows its target exactly
+            if (!AllocateExtraQuota(delta, isOptional)) {
                 return false;
             }
 
@@ -343,7 +341,8 @@ struct TGuaranteeQuotaManager : public IMemoryQuotaManager {
         return TString();
     }
 
-    virtual bool AllocateExtraQuota(ui64) {
+    // isOptional: see IMemoryQuotaManager::AllocateQuota, the parent may refuse an optional delta it could grant
+    virtual bool AllocateExtraQuota(ui64 /* extraSize */, bool /* isOptional */) {
         return false;
     }
 

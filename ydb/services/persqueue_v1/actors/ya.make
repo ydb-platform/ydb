@@ -4,6 +4,10 @@ PEERDIR(
     ydb/library/actors/core
     ydb/library/wilson_ids
     library/cpp/containers/disjoint_interval_tree
+    library/cpp/json
+    library/cpp/json/writer
+    library/cpp/protobuf/util
+    library/cpp/random_provider
     library/cpp/string_utils/base64
     ydb/core/util
     ydb/core/base

@@ -6050,6 +6050,47 @@ state: STATE_ENABLED
         gen.Check();
     }
 
+    Y_UNIT_TEST_QUAD(ChangefeedPartitionsInBackupTask, exportToYt, exportChangefeeds) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(exportChangefeeds);
+        ui64 txId = 100;
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 2
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        ChangefeedGenerator gen(1, S3Mock());
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot", gen.GetChangefeeds().front());
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backups(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).HasBackup();
+        });
+        const TString request = exportToYt ? R"(
+            ExportToYtSettings {
+                host: "localhost"
+                items { source_path: "/MyRoot/Table" destination_path: "//table" }
+            }
+        )" : Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "Backup" }
+            }
+        )", S3Port());
+        TestExport(Runtime(), ++txId, "/MyRoot", request);
+        Runtime().WaitFor("backup proposal", [&] { return !backups.empty(); });
+
+        const auto& task = backups.front()->Get()->Record.GetTransaction(0).GetBackup();
+        UNIT_ASSERT_VALUES_EQUAL(task.ChangefeedUnderlyingTopicsSize(), 1);
+        const auto& topic = task.GetChangefeedUnderlyingTopics(0).GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTotalGroupCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(topic.PartitionsSize(), !exportToYt && exportChangefeeds ? 2 : 0);
+    }
+
     Y_UNIT_TEST_TWIN(RestoreStaticChangefeedPartitionCount, utf8Key) {
         Env();
         auto& flags = Runtime().GetAppData().FeatureFlags;

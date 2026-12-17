@@ -5792,6 +5792,7 @@ class TTxMonEvent_ResetTablet : public TTransactionBase<THive> {
         void Handle(TEvTablet::TEvResetTabletResult::TPtr& ev, const TActorContext& ctx) {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(Sprintf("{\"status\": \"%s\"}",
                 NKikimrProto::EReplyStatus_Name(ev->Get()->Status).data())));
+            Die(ctx);
         }
     };
 

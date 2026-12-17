@@ -174,7 +174,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
         pointsCtx.emplace(TLookupPointsContext{ctx.ExprCtx, *ctx.TypeCtx});
     }
 
-    const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind == EJoinKind::InnerJoin, ctx.KqpCtx, ctx.TypeCtx,
+    const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind, ctx.KqpCtx, ctx.TypeCtx,
                                                pointsCtx ? &*pointsCtx : nullptr);
     if (target) {
         if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {

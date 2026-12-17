@@ -775,7 +775,9 @@ public:
             rowSeqNo, MakeIntrusive<TResultBatch>(KeepRowsOrder() ? nullptr : &FlushedResultRows, HolderFactory, rowSeqNo, std::move(row), Settings.CookieFormatVersion));
         auto resultBatch = resIt->second;
         resultBatch->AcceptLeftRow(firstRow, lastRow);
-        if (!IsKeyAllowed(cellVec)) {
+        // An index miss has no key struct. A present struct with null primary key columns
+        // is a real key when looking up the corresponding main table row.
+        if (!joinKey.HasValue() || !IsKeyAllowed(cellVec)) {
             resultBatch->AddJoinKey(joinKeyId);
             resultBatch->OnJoinKeyFinished(joinKeyId);
             if (resultBatch->Completed()) {

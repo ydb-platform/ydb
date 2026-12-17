@@ -21,6 +21,7 @@
 #include <ydb/library/actors/util/datetime.h>
 #include <ydb/library/actors/interconnect/events_local.h>
 #include <util/generic/hash.h>
+#include <util/generic/scope.h>
 #include <util/system/backtrace.h>
 #include <util/system/rwlock.h>
 #include <util/random/random.h>
@@ -166,20 +167,39 @@ namespace NActors {
     public:
         const std::shared_ptr<TSafeSender> Sender = std::make_shared<TSafeSender>();
 
-        void OnBeforeStart(TActorSystem& system) override {
+        void Enable(TActorSystem& system) {
             TGuard guard(Sender->Lock);
             Sender->System = &system;
         }
 
-        void OnBeforeStop(TActorSystem&) override {
+        void Disable() {
             TGuard guard(Sender->Lock);
             Sender->System = nullptr;
+            Sender->SendsDrained.WaitI(Sender->Lock, [&] {
+                return Sender->ActiveSends == 0;
+            });
         }
     };
 
     bool TActorSystem::TSafeSender::Send(std::unique_ptr<IEventHandle> event) const {
-        TGuard guard(Lock);
-        return System && System->Send(std::move(event));
+        TActorSystem* system;
+        {
+            TGuard guard(Lock);
+            system = System;
+            if (!system) {
+                return false;
+            }
+            ++ActiveSends;
+        }
+
+        // Keep dispatch alive without holding the gate across executor code.
+        Y_DEFER {
+            TGuard guard(Lock);
+            if (--ActiveSends == 0) {
+                SendsDrained.Signal();
+            }
+        };
+        return system->Send(std::move(event));
     }
 
     std::shared_ptr<const TActorSystem::TSafeSender> TActorSystem::GetSafeSender() const {
@@ -593,6 +613,7 @@ namespace NActors {
 
         Scheduler->PrepareStart();
         ExecutorThreadsPrepared = true;
+        GetSubSystem<TSafeSenderSubSystem>()->Enable(*this);
         CpuManager->Start();
         Send(MakeSchedulerActorId(), new TEvSchedulerInitialize(scheduleReaders, &CurrentTimestamp, &CurrentMonotonic));
         Scheduler->Start();
@@ -610,6 +631,7 @@ namespace NActors {
             return;
         }
 
+        GetSubSystem<TSafeSenderSubSystem>()->Disable();
         ForEachSubSystemReverse(SubSystems, SubSystemOrder, [this](ISubSystem& subsystem) {
             subsystem.OnBeforeStop(*this);
         });

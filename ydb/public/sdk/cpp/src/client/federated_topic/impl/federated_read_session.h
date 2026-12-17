@@ -7,6 +7,8 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/string_utils/helpers/helpers.h>
 
+#include <library/cpp/threading/future/subscription/subscription.h>
+
 #include <atomic>
 #include <deque>
 #include <memory>
@@ -197,6 +199,8 @@ public:
                               std::shared_ptr<TFederatedDbObserver> observer,
                               std::shared_ptr<std::unordered_map<NTopic::ECodec, std::unique_ptr<NTopic::ICodec>>> codecs);
 
+    explicit TFederatedReadSessionImpl(std::vector<std::shared_ptr<NTopic::IReadSession>> subsessions);
+
     ~TFederatedReadSessionImpl() = default;
 
     NThreading::TFuture<void> WaitEvent();
@@ -288,6 +292,7 @@ private:
     // subsessions. Rebuilt only after it becomes ready: a timed-out wait drops the
     // caller's copy and does not subscribe again.
     NThreading::TFuture<void> BlockedWait;
+    NThreading::TSubscriptionManagerPtr WaitSubscriptions = NThreading::TSubscriptionManager::NewInstance();
     // Events produced by the federated session itself, returned by GetEvents
     // before subsession events. Only used when no handler takes them.
     std::deque<TReadSessionEvent::TEvent> PendingEvents;
@@ -300,6 +305,9 @@ private:
 class TFederatedReadSession : public IFederatedReadSession,
                               public NTopic::TContextOwner<TFederatedReadSessionImpl> {
     friend class TFederatedTopicClient::TImpl;
+    friend std::shared_ptr<IFederatedReadSession> MakeFederatedReadSessionForTest(std::vector<std::shared_ptr<NTopic::IReadSession>> subsessions);
+
+    explicit TFederatedReadSession(std::vector<std::shared_ptr<NTopic::IReadSession>> subsessions);
 
 public:
     TFederatedReadSession(const TFederatedReadSessionSettings& settings,

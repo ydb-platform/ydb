@@ -1,3 +1,5 @@
+* A federated topic read session owns the subscriptions `WaitEvent` uses. An idle database does not leave them in the process-wide subscription manager after the session is destroyed.
+
 * Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
 
 * Added Topic reader histograms `ydb.topic.reader.compression.duration` and `ydb.topic.reader.message.processing.duration` in seconds, labelled with `codec`, `outcome` and, on failure, `error.type`, recorded for messages the reader decompresses (a codec other than RAW, `Decompress(true)`) and published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry.

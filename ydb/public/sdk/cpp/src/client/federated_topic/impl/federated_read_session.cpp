@@ -2,6 +2,7 @@
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/log_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/topic_impl.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 
 
 #define INCLUDE_YDB_INTERNAL_H
@@ -101,6 +102,31 @@ TFederatedReadSessionImpl::TFederatedReadSessionImpl(const TFederatedReadSession
                                  ? SubClientSettings.DefaultHandlersExecutor_
                                  : NYdb::CreateThreadPoolExecutor(1))
 {
+}
+
+TFederatedReadSession::TFederatedReadSession(std::vector<std::shared_ptr<NTopic::IReadSession>> subsessions)
+    : TContextOwner(std::move(subsessions))
+{
+}
+
+std::shared_ptr<IFederatedReadSession> MakeFederatedReadSessionForTest(std::vector<std::shared_ptr<NTopic::IReadSession>> subsessions) {
+    return std::shared_ptr<TFederatedReadSession>(new TFederatedReadSession(std::move(subsessions)));
+}
+
+TFederatedReadSessionImpl::TFederatedReadSessionImpl(std::vector<std::shared_ptr<NTopic::IReadSession>> subsessions)
+    : Settings()
+    , SubClientSettings(FromFederated(TFederatedTopicClientSettings()))
+    , AsyncInit(NThreading::MakeFuture())
+    , FederationState(nullptr)
+    , EventFederator(std::make_shared<TEventFederator>())
+    , SessionId(CreateGuidAsString())
+    , FederationDiscoveryInterval(TDuration::Seconds(30))
+    , HandlersExecutor(NTopic::CreateSyncExecutor())
+{
+    SubSessions.reserve(subsessions.size());
+    for (auto& subsession : subsessions) {
+        SubSessions.emplace_back(std::move(subsession), std::shared_ptr<TDbInfo>(), std::make_shared<std::atomic<bool>>(false));
+    }
 }
 
 TStringBuilder TFederatedReadSessionImpl::GetLogPrefix() const {
@@ -449,8 +475,7 @@ NThreading::TFuture<void> TFederatedReadSessionImpl::WaitEvent() {
             for (const auto& sub : self->SubSessions) {
                 waiters.emplace_back(sub.Session->WaitEvent());
             }
-            self->BlockedWait = NThreading::NWait::WaitAny(
-                waiters, NThreading::TSubscriptionManager::Default(), TReadSessionWaitExecutor{});
+            self->BlockedWait = NThreading::NWait::WaitAny(waiters, self->WaitSubscriptions, TReadSessionWaitExecutor{});
             return self->BlockedWait;
         }
         return NThreading::MakeFuture();

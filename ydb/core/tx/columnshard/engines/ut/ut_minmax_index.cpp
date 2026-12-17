@@ -147,6 +147,7 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexSkipCorrectness) {
         const auto bound = std::make_shared<arrow::UInt64Scalar>(Max<ui64>());
         const auto indexValues = MakeChunkFromScalars(bound, bound);
         UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-1), { EOp::Greater, true }));
+        UNIT_ASSERT(TIndexMeta::Skip(indexValues, bound, { EOp::Greater, true }));
     }
 
     Y_UNIT_TEST(Int64UpperBoundOutsideExactDoubleRange) {

@@ -262,19 +262,23 @@ TConsumerLimitPlan TConsumerCollection::TReport::PlanLimits(
         proportionalLimit ? kindLimit : kindLimit - Min(kindLimit, limitReduction);
     unsigned __int128 total = 0;
     ui64 removed = 0;
+    ui64 maxReservation = Max<ui64>();
     if (limitReduction) {
         const auto sumShares = [&](ui64 limit) {
-            unsigned __int128 sum = 0;
+            std::pair<unsigned __int128, ui64> sums{};
             ComputeLimitShares(
-                limit, proportionalLimit, reclaim, minimumGrowth, [&](const TEntry&, ui64 share) {
-                    sum += share;
+                limit, proportionalLimit, reclaim, minimumGrowth,
+                [&](const TEntry& entry, ui64 share) {
+                    sums.first += share;
+                    sums.second += share - Min(share, entry.Report.Used);
                 });
-            return sum;
+            return sums;
         };
-        const auto originalTotal = sumShares(kindLimit);
-        total = baseLimit == kindLimit ? originalTotal : sumShares(baseLimit);
+        const auto [originalTotal, originalReservation] = sumShares(kindLimit);
+        total = baseLimit == kindLimit ? originalTotal : sumShares(baseLimit).first;
         const auto target = originalTotal - Min<unsigned __int128>(originalTotal, limitReduction);
         removed = total - Min(total, target);
+        maxReservation = originalReservation - Min(originalReservation, limitReduction);
     }
 
     ComputeLimitShares(
@@ -288,6 +292,26 @@ TConsumerLimitPlan TConsumerCollection::TReport::PlanLimits(
             plan.LimitBytes += Min(share, Max<ui64>() - plan.LimitBytes);
             plan.ReservationBytes += share - Min(share, entry.Report.Used);
         });
+    if (plan.ReservationBytes > maxReservation) {
+        // A lower limit below current usage does not release memory for another consumer's growth.
+        const ui64 reservation = plan.ReservationBytes;
+        plan.ReservationBytes = 0;
+        plan.LimitBytes = 0;
+        auto share = plan.Shares.begin();
+        for (const auto& entry : Entries) {
+            if (entry.Retiring) {
+                continue;
+            }
+            const ui64 kept = Min(share->Bytes, entry.Report.Used);
+            const ui64 growth = share->Bytes - kept;
+            const ui64 allowed = static_cast<ui64>(
+                static_cast<unsigned __int128>(growth) * maxReservation / reservation);
+            share->Bytes = kept + allowed;
+            plan.LimitBytes += Min(share->Bytes, Max<ui64>() - plan.LimitBytes);
+            plan.ReservationBytes += allowed;
+            ++share;
+        }
+    }
     return plan;
 }
 

@@ -1227,6 +1227,31 @@ Y_UNIT_TEST(SoftLimitReductionUsesExactProjectedUsage) {
         fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes, 490);
 }
 
+Y_UNIT_TEST_TWIN(SoftLimitReductionTrimsGrowthBesidePinnedCache, HasHeadroom) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(512_MB);
+    config.SetSoftLimitBytes(384_MB);
+    config.SetTargetUtilizationBytes(256_MB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(0);
+    config.SetSharedCacheMinBytes(128_MB);
+    config.SetSharedCacheMaxBytes(128_MB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(96_MB);
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    peer->SetReport({ .Demand = 96_MB });
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = HasHeadroom ? 380_MB : 384_MB;
+
+    fixture.Tick();
+    const ui64 expected = HasHeadroom ? 4_MB : 0;
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), expected);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, expected);
+}
+
 Y_UNIT_TEST(MinimumLimitGrowthUsesExactProjectedUsage) {
     constexpr ui64 Limit = 1_GB;
     constexpr ui64 Target = Limit - Limit / 8;

@@ -29,11 +29,12 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/scheduler_cookie.h>
 #include <library/cpp/cache/cache.h>
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/json_writer.h>
 
 #include <util/generic/algorithm.h>
 #include <util/string/ascii.h>
 #include <util/string/escape.h>
-#include <util/string/subst.h>
 
 #include <algorithm>
 
@@ -1331,7 +1332,7 @@ private:
                 if (ev->Get()->ReplayMessage && !QueryReplayBackend->IsNull()) {
                     if (compileResult->Uid != compileRequest.Uid) {
                         // Republished under a new UID (WithNewUid): replay the handle the client gets.
-                        SubstGlobal(*ev->Get()->ReplayMessage, compileRequest.Uid, compileResult->Uid);
+                        *ev->Get()->ReplayMessage = WithReplayQueryId(*ev->Get()->ReplayMessage, compileResult->Uid);
                     }
                     QueryReplayBackend->Collect(*ev->Get()->ReplayMessage);
                     if (published || rule.AttachReplayWithoutPublication) {
@@ -1548,11 +1549,21 @@ private:
     }
 
 private:
+    // Only the top-level query_id: the query text or the plan may contain the old UID too.
+    static TString WithReplayQueryId(const TString& message, const TString& uid) {
+        NJson::TJsonValue json;
+        if (!NJson::ReadJsonTree(message, &json) || !json.IsMap()) {
+            return message;
+        }
+        json.InsertValue("query_id", uid);
+        return NJson::WriteJson(json, /*formatOutput=*/false);
+    }
+
     static std::shared_ptr<TKqpCompileResult> WithNewUid(const TKqpCompileResult& result, TKqpQueryId query) {
         const TString uid = CreateGuidAsString();
         auto userView = result.ReplayMessageUserView;
         if (userView) {
-            SubstGlobal(*userView, result.Uid, uid);  // the diagnostics name the published handle
+            *userView = WithReplayQueryId(*userView, uid);  // the diagnostics name the published handle
         }
         auto copy = TKqpCompileResult::Make(uid, result.Status, result.Issues, result.MaxReadType,
             result.CompilationDuration, std::move(query), result.CompileMeta, result.NeedToSplit, result.CommandTagName,

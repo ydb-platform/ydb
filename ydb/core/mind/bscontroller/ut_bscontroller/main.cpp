@@ -353,9 +353,9 @@ namespace {
             && vslotId.GetPDiskId() == pdisk.GetPDiskId();
     }
 
-    TBaseConfig FetchBaseConfig(TEnvironmentSetup* env) {
+    TBaseConfig FetchBaseConfig(TEnvironmentSetup* env, bool retrieveDevices = false) {
         NKikimrBlobStorage::TConfigRequest request;
-        request.AddCommand()->MutableQueryBaseConfig();
+        request.AddCommand()->MutableQueryBaseConfig()->SetRetrieveDevices(retrieveDevices);
         const auto response = env->Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(response.StatusSize(), 1);
@@ -663,7 +663,254 @@ namespace {
         }
     };
 
+    std::shared_ptr<NKikimrBlobStorage::TStorageConfig> MakeStaticConfigWithDonor(ui32 nodeId) {
+        auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
+        auto *serviceSet = config->MutableBlobStorageConfig()->MutableServiceSet();
+        auto *pdisk = serviceSet->AddPDisks();
+        pdisk->SetNodeID(nodeId);
+        pdisk->SetPDiskID(1);
+        pdisk->SetPDiskGuid(1);
+        pdisk->SetPath("/dev/static");
+
+        const TVDiskID donorId(0, 1, 0, 0, 0);
+        const TVDiskID replacementId(0, 2, 0, 0, 0);
+        auto *oldDisk = serviceSet->AddVDisks();
+        VDiskIDFromVDiskID(donorId, oldDisk->MutableVDiskID());
+        auto *oldLocation = oldDisk->MutableVDiskLocation();
+        oldLocation->SetNodeID(nodeId);
+        oldLocation->SetPDiskID(1);
+        oldLocation->SetPDiskGuid(1);
+        oldLocation->SetVDiskSlotID(100);
+
+        auto *replacement = serviceSet->AddVDisks();
+        replacement->CopyFrom(*oldDisk);
+        VDiskIDFromVDiskID(replacementId, replacement->MutableVDiskID());
+        replacement->MutableVDiskLocation()->SetVDiskSlotID(101);
+        auto *donor = replacement->AddDonors();
+        donor->MutableVDiskId()->CopyFrom(oldDisk->GetVDiskID());
+        donor->MutableVDiskLocation()->CopyFrom(*oldLocation);
+
+        auto *group = serviceSet->AddGroups();
+        group->SetGroupID(0);
+        group->SetGroupGeneration(2);
+        group->SetErasureSpecies(TErasureType::ErasureNone);
+        group->AddRings()->AddFailDomains()->AddVDiskLocations()->CopyFrom(replacement->GetVDiskLocation());
+        return config;
+    }
+
 } // anonymous namespace
+
+Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
+    struct TEnv : TEnvironmentSetup {
+        TActorId Sender[2];
+        TActorId Pipe[2];
+        TVSlot Slot;
+        ui32 Owner;
+        ui32 Other;
+        NKikimrBlobStorage::TVDiskStatus Status;
+
+        explicit TEnv(bool staticGroup = false)
+            : TEnvironmentSetup(2, 1)
+        {
+            SetupRuntime(NodeCount, DataCenterCount);
+            SetupStorage();
+            SetupTablet();
+            if (staticGroup) {
+                Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), new TEvNodeWardenStorageConfig(
+                    MakeStaticConfigWithDonor(Runtime->GetNodeId(0)), false, nullptr), NodeId, GetPipeConfigWithRetries());
+            } else {
+                NKikimrBlobStorage::TConfigRequest request;
+                DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, GetNodes(), request);
+                DefineStoragePool(1, 1, "pool", 1, NKikimrBlobStorage::ROT, {}, request, "none");
+                const auto response = Invoke(request);
+                UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+            }
+
+            const auto base = FetchBaseConfig(this);
+            UNIT_ASSERT_VALUES_EQUAL(base.GroupSize(), 1);
+            Slot = FindVSlot(base, base.GetGroup(0).GetVSlotId(0));
+            const auto& id = Slot.GetVSlotId();
+            Owner = id.GetNodeId() - Runtime->GetNodeId(0);
+            UNIT_ASSERT(Owner < NodeCount);
+            Other = 1 - Owner;
+            Status.SetNodeId(id.GetNodeId());
+            Status.SetPDiskId(id.GetPDiskId());
+            Status.SetVSlotId(id.GetVSlotId());
+            for (const auto& disk : base.GetPDisk()) {
+                if (disk.GetNodeId() == id.GetNodeId() && disk.GetPDiskId() == id.GetPDiskId()) {
+                    Status.SetPDiskGuid(disk.GetGuid());
+                }
+            }
+            VDiskIDFromVDiskID(TVDiskID(Slot.GetGroupId(), Slot.GetGroupGeneration(), 0, 0, 0), Status.MutableVDiskId());
+            Status.SetStatus(NKikimrBlobStorage::READY);
+        }
+
+        void Send(ui32 index, IEventBase* msg) {
+            Runtime->SendToPipe(Pipe[index], Sender[index], msg, index);
+        }
+
+        NKikimrBlobStorage::TNodeWardenServiceSet Register(ui32 index, const NKikimrBlobStorage::TVDiskStatus* status = nullptr) {
+            Sender[index] = Runtime->AllocateEdgeActor(index);
+            Pipe[index] = Runtime->ConnectToPipe(TabletId, Sender[index], index, GetPipeConfigWithRetries());
+            auto ev = MakeHolder<TEvBlobStorage::TEvControllerRegisterNode>();
+            ev->Record.SetNodeID(Sender[index].NodeId());
+            if (status) {
+                ev->Record.AddVDiskStatus()->CopyFrom(*status);
+            }
+            Send(index, ev.Release());
+            auto response = Runtime->GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(Sender[index]);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), NKikimrProto::OK);
+            return response->Get()->Record.GetServiceSet();
+        }
+    };
+
+    Y_UNIT_TEST(RestartReport) {
+        TEnv env;
+        env.Register(env.Other);
+        const auto& id = env.Slot.GetVSlotId();
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        auto* disk = request.AddCommand()->MutableRestartPDisk()->MutableTargetPDiskId();
+        disk->SetNodeId(id.GetNodeId());
+        disk->SetPDiskId(id.GetPDiskId());
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+        auto report = [&](ui32 index) {
+            auto ev = MakeHolder<TEvBlobStorage::TEvControllerNodeReport>(id.GetNodeId());
+            auto* item = ev->Record.AddPDiskReports();
+            item->SetPDiskId(id.GetPDiskId());
+            item->SetPhase(NKikimrBlobStorage::TEvControllerNodeReport::PD_RESTARTED);
+            env.Send(index, ev.Release());
+            return env.Register(env.Owner).GetPDisks(0).GetEntityStatus();
+        };
+        UNIT_ASSERT(report(env.Other) == NKikimrBlobStorage::RESTART);
+        UNIT_ASSERT(report(env.Owner) == NKikimrBlobStorage::INITIAL);
+    }
+
+    Y_UNIT_TEST(WipeReport) {
+        TEnv env;
+        const auto localDisk = env.Register(env.Other).GetPDisks(0);
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        auto* restart = request.AddCommand()->MutableRestartPDisk()->MutableTargetPDiskId();
+        restart->SetNodeId(localDisk.GetNodeID());
+        restart->SetPDiskId(localDisk.GetPDiskID());
+        auto* wipe = request.AddCommand()->MutableWipeVDisk();
+        wipe->MutableVSlotId()->CopyFrom(env.Slot.GetVSlotId());
+        wipe->MutableVDiskId()->CopyFrom(env.Status.GetVDiskId());
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+        auto report = [&](ui32 index) {
+            auto ev = MakeHolder<TEvBlobStorage::TEvControllerNodeReport>(env.Runtime->GetNodeId(index));
+            auto* item = ev->Record.AddVDiskReports();
+            item->MutableVSlotId()->CopyFrom(wipe->GetVSlotId());
+            item->MutableVDiskId()->CopyFrom(wipe->GetVDiskId());
+            item->SetPhase(NKikimrBlobStorage::TEvControllerNodeReport::WIPED);
+            return ev;
+        };
+        auto mixed = report(env.Other);
+        auto* pdisk = mixed->Record.AddPDiskReports();
+        pdisk->SetPDiskId(localDisk.GetPDiskID());
+        pdisk->SetPhase(NKikimrBlobStorage::TEvControllerNodeReport::PD_RESTARTED);
+        env.Send(env.Other, mixed.Release());
+        UNIT_ASSERT(env.Register(env.Owner).GetVDisks(0).GetDoWipe());
+        UNIT_ASSERT(env.Register(env.Other).GetPDisks(0).GetEntityStatus() == NKikimrBlobStorage::INITIAL);
+        env.Send(env.Owner, report(env.Owner).Release());
+        UNIT_ASSERT(!env.Register(env.Owner).GetVDisks(0).GetDoWipe());
+    }
+
+    Y_UNIT_TEST(UpdateNodeDrives) {
+        TEnv env;
+        env.Register(env.Owner);
+        env.Register(env.Other);
+        const ui32 nodeId = env.Slot.GetVSlotId().GetNodeId();
+        auto update = [&](ui32 index, const TString& serial) {
+            auto ev = MakeHolder<TEvBlobStorage::TEvControllerUpdateNodeDrives>();
+            ev->Record.SetNodeId(nodeId);
+            if (serial) {
+                auto* drive = ev->Record.AddDrivesData();
+                drive->SetPath("/dev/disk");
+                drive->SetDeviceType(NKikimrBlobStorage::ROT);
+                drive->SetSerialNumber(serial);
+            }
+            env.Send(index, ev.Release());
+            return FetchBaseConfig(&env, true);
+        };
+        auto check = [&](const TBaseConfig& base) {
+            UNIT_ASSERT_VALUES_EQUAL(base.DeviceSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(base.GetDevice(0).GetNodeId(), nodeId);
+            UNIT_ASSERT_VALUES_EQUAL(base.GetDevice(0).GetSerialNumber(), "original");
+            for (const auto& disk : base.GetPDisk()) {
+                if (disk.GetNodeId() == nodeId) {
+                    UNIT_ASSERT_VALUES_EQUAL(disk.GetExpectedSerial(), "original");
+                    UNIT_ASSERT_VALUES_EQUAL(disk.GetLastSeenSerial(), "original");
+                }
+            }
+        };
+        check(update(env.Owner, "original"));
+        check(update(env.Other, "changed"));
+        check(update(env.Other, {}));
+        UNIT_ASSERT_VALUES_EQUAL(update(env.Owner, {}).DeviceSize(), 0);
+    }
+
+    Y_UNIT_TEST(MetricsAfterReassignment) {
+        TEnv env;
+        env.Register(env.Owner);
+        EnableDonorMode(&env);
+        auto request = MakeReassignRequest(env.Slot, env.Slot.GetGroupGeneration());
+        request.SetIgnoreGroupFailModelChecks(true);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        const auto replacement = FindActiveVSlot(FetchBaseConfig(&env), env.Slot);
+        UNIT_ASSERT_UNEQUAL(replacement.GetVSlotId().GetNodeId(), env.Slot.GetVSlotId().GetNodeId());
+
+        // A delayed PDisk sample from the previous owner can lack the group generation.
+        auto ev = MakeHolder<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+        auto* metrics = ev->Record.AddVDisksMetrics();
+        metrics->MutableVDiskId()->CopyFrom(env.Status.GetVDiskId());
+        metrics->MutableVDiskId()->ClearGroupGeneration();
+        metrics->MutableVSlotId()->CopyFrom(env.Slot.GetVSlotId());
+        metrics->SetAllocatedSize(1234);
+        env.Send(env.Owner, ev.Release());
+        const auto current = FindVSlot(FetchBaseConfig(&env), replacement.GetVSlotId());
+        UNIT_ASSERT_VALUES_EQUAL(current.GetAllocatedSize(), replacement.GetAllocatedSize());
+    }
+
+    Y_UNIT_TEST_TWIN(DiskStatus, staticGroup) {
+        TEnv env(staticGroup);
+        env.Register(env.Owner);
+        env.Register(env.Other);
+        auto update = [&](ui32 index, ui64 sequence) {
+            auto ev = MakeHolder<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+            ev->Record.SetMetricsSequence(sequence);
+            auto* metrics = ev->Record.AddVDisksMetrics();
+            metrics->MutableVDiskId()->CopyFrom(env.Status.GetVDiskId());
+            metrics->SetAllocatedSize(1234);
+            ev->Record.AddVDiskStatus()->CopyFrom(env.Status);
+            env.Send(index, ev.Release());
+            return FindVSlot(FetchBaseConfig(&env), env.Slot.GetVSlotId());
+        };
+        const auto ignored = update(env.Other, 10);
+        UNIT_ASSERT_VALUES_EQUAL(ignored.GetAllocatedSize(), env.Slot.GetAllocatedSize());
+        UNIT_ASSERT_VALUES_EQUAL(ignored.GetStatus(), env.Slot.GetStatus());
+        UNIT_ASSERT(!ignored.GetReady());
+        const auto accepted = update(env.Owner, 1);
+        UNIT_ASSERT_VALUES_EQUAL(accepted.GetAllocatedSize(), 1234);
+        UNIT_ASSERT_VALUES_EQUAL(accepted.GetStatus(), "READY");
+    }
+
+    Y_UNIT_TEST_TWIN(RegistrationStatus, staticGroup) {
+        TEnv env(staticGroup);
+        env.Register(env.Other, &env.Status);
+        const auto ignored = FindVSlot(FetchBaseConfig(&env), env.Slot.GetVSlotId());
+        UNIT_ASSERT_VALUES_EQUAL(ignored.GetStatus(), env.Slot.GetStatus());
+        UNIT_ASSERT(!ignored.GetReady());
+        env.Register(env.Owner, &env.Status);
+        UNIT_ASSERT_VALUES_EQUAL(FindVSlot(FetchBaseConfig(&env), env.Slot.GetVSlotId()).GetStatus(), "READY");
+    }
+}
 
 Y_UNIT_TEST_SUITE(BsControllerConfig) {
     Y_UNIT_TEST(InternalTablesPagination) {
@@ -785,38 +1032,9 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         env.SetupRuntime(env.NodeCount, env.DataCenterCount);
         env.SetupStorage();
 
-        auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
-        auto *serviceSet = config->MutableBlobStorageConfig()->MutableServiceSet();
         const ui32 nodeId = env.Runtime->GetNodeId(0);
-        auto *pdisk = serviceSet->AddPDisks();
-        pdisk->SetNodeID(nodeId);
-        pdisk->SetPDiskID(1);
-        pdisk->SetPDiskGuid(1);
-        pdisk->SetPath("/dev/static");
-
         const TVDiskID donorId(0, 1, 0, 0, 0);
-        const TVDiskID replacementId(0, 2, 0, 0, 0);
-        auto *oldDisk = serviceSet->AddVDisks();
-        VDiskIDFromVDiskID(donorId, oldDisk->MutableVDiskID());
-        auto *oldLocation = oldDisk->MutableVDiskLocation();
-        oldLocation->SetNodeID(nodeId);
-        oldLocation->SetPDiskID(1);
-        oldLocation->SetPDiskGuid(1);
-        oldLocation->SetVDiskSlotID(100);
-
-        auto *replacement = serviceSet->AddVDisks();
-        replacement->CopyFrom(*oldDisk);
-        VDiskIDFromVDiskID(replacementId, replacement->MutableVDiskID());
-        replacement->MutableVDiskLocation()->SetVDiskSlotID(101);
-        auto *donor = replacement->AddDonors();
-        donor->MutableVDiskId()->CopyFrom(oldDisk->GetVDiskID());
-        donor->MutableVDiskLocation()->CopyFrom(*oldLocation);
-
-        auto *group = serviceSet->AddGroups();
-        group->SetGroupID(0);
-        group->SetGroupGeneration(2);
-        group->SetErasureSpecies(TErasureType::ErasureNone);
-        group->AddRings()->AddFailDomains()->AddVDiskLocations()->CopyFrom(replacement->GetVDiskLocation());
+        auto config = MakeStaticConfigWithDonor(nodeId);
 
         TTestActorRuntimeBase::TEventFilter previousFilter;
         previousFilter = env.Runtime->SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {

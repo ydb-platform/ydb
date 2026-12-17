@@ -164,6 +164,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     auto* removed = replication.FindTarget(targetId);
     // Members are rows of this target only; nothing else erases them once it is gone.
     EraseSchemaBarrier(db, {rid, targetId});
+    TargetsWithDeferredSchemaReport.erase({rid, targetId});
     const auto* removedObject = FindSchemaObject(replication, *removed);
     if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
         && HasIndexTargets(replication, *removed))
@@ -192,7 +193,6 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
 
     const auto key = std::make_pair(rid, targetId);
     CompleteWorkerSets.erase(key);
-    TargetsWithDeferredSchemaReport.erase(key);
     if (auto it = ChecksumStates.find(key); it != ChecksumStates.end()) {
         it->second.Remove(key, db);
         ChecksumStates.erase(it);

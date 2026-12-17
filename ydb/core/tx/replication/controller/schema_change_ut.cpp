@@ -8764,18 +8764,20 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_C(WaitFor([&] {
             return ReadWorkerHeartbeatStep(env, env.Info.ControllerId, env.Base) == 400u;
         }), "Base table barrier did not defer the column report without index metadata");
+
+        // when
         env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+
+        // then
         UNIT_ASSERT_C(WaitFor([&] {
             return ReadIndexBuild(env, env.Info.ControllerId, env.Worker).GetPhase()
                 == NKikimrReplication::TIndexBuildState::CANCELLED;
         }, 150), "Index build was not cancelled");
-
-        // when
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(3)),
+            "DONE stopped the worker before its deferred column report");
         env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
-
-        // then
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
-        UNIT_ASSERT_C(release, "DONE stopped the worker before its deferred column report: "
+        UNIT_ASSERT_C(release, "Deferred column report was not applied: "
             << DescribeReplication(env, env.Info)->Get()->Record.GetState().DebugString());
         WaitForColumnCount(env, "/Root/replica1", 3);
         CompleteSchemaChange(env, env.Info.ControllerId, env.Base, schema);

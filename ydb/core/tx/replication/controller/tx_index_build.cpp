@@ -532,6 +532,13 @@ class TController::TTxIndexReady: public TTxBase {
         }
 
         const TString name(ExtractBase(index.GetSrcIndexPath()));
+        const auto* barrier = Self->SchemaBarriers.FindPtr(std::make_pair(Replication->GetId(), base->GetId()));
+        if (barrier && barrier->Schema.HasIndexes() && !AnyOf(barrier->Schema.GetIndexes().GetItems(), [&](const auto& item) {
+            return item.GetName() == name;
+        })) {
+            return;
+        }
+
         auto indexes = base->GetNotReplicatedIndexes();
         if (IsIn(indexes, name)) {
             return;

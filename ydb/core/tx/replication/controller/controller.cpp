@@ -241,8 +241,13 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
 bool TController::HasPendingAlter(ui64 replicationId) const {
     if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
         return item.first.first == replicationId && HasChecksumReads(item.first);
-    }) || AnyOf(TargetsWithDeferredSchemaReport, [replicationId](const auto& key) {
-        return key.first == replicationId;
+    }) || AnyOf(TargetsWithDeferredSchemaReport, [this, replicationId](const auto& key) {
+        if (key.first != replicationId) {
+            return false;
+        }
+        const auto replication = Find(replicationId);
+        const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+        return target && target->GetDstState() != TReplication::EDstState::Error;
     })) {
         return true;
     }

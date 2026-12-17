@@ -464,7 +464,7 @@ template <TSpillerSettings Settings> class TAnyRows {
             }
             if (!pages.empty()) {
                 ++BucketIndex_;
-                return One<TPackResult>{NJoinTable::FlattenAny(Layout_, pages)};
+                return One<TPackResult>{NJoinTable::FlattenAny(Layout_, std::move(pages))};
             }
         }
         return Finish{};

@@ -11643,6 +11643,74 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     };
 
+    Y_UNIT_TEST(TestMonUpdateResourcesValidation) {
+        TMonDiagnosticsTest test;
+        const ui64 tabletId = test.Tablets.front();
+        TVector<NKikimrHive::TTabletMetrics> updates;
+        auto capture = test.Runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+            for (const auto& metrics : ev->Get()->Record.GetTabletMetrics()) {
+                if (metrics.GetTabletID() == tabletId) {
+                    updates.push_back(metrics);
+                }
+            }
+            // Acknowledge the captured UI payload without applying synthetic resource values.
+            test.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvLocal::TEvTabletMetricsAck));
+            ev.Reset();
+        });
+        auto send = [&](const TString& params) {
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=UpdateResources&tablet=" << tabletId << params, HTTP_METHOD_POST),
+                0, GetPipeConfigWithRetries());
+        };
+        auto invalid = [&](const TString& params) {
+            const size_t count = updates.size();
+            send(params);
+            const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(test.Sender);
+            const auto& http = response->Get()->Blob;
+            UNIT_ASSERT_STRING_CONTAINS(http, "HTTP/1.1 400 Bad Request\r\n");
+            UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: application/json");
+            NJson::TJsonValue result;
+            UNIT_ASSERT(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &result));
+            UNIT_ASSERT(result.Has("error"));
+            UNIT_ASSERT_VALUES_EQUAL(updates.size(), count);
+        };
+        for (TStringBuf name : {"cpu", "kv", "memory", "network"}) {
+            for (TStringBuf value : {"", "64MiB", "-1", "%2B1", "1.5", "%201", "18446744073709551616"}) {
+                invalid(TStringBuilder() << "&" << name << "=" << value);
+            }
+        }
+        invalid("&cpu=123&kv=456&memory=789&network=bad");
+        invalid("&kv=bad&memory=123");
+
+        auto valid = [&](const TString& params) {
+            const size_t count = updates.size();
+            send(params);
+            const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(test.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Json, "{}");
+            UNIT_ASSERT_VALUES_EQUAL(updates.size(), count + 1);
+            UNIT_ASSERT_VALUES_EQUAL(updates.back().GetTabletID(), tabletId);
+            return updates.back().GetResourceUsage();
+        };
+        const auto absent = valid("");
+        UNIT_ASSERT(!absent.HasCPU() && !absent.HasMemory() && !absent.HasNetwork());
+        const auto zero = valid("&cpu=0&memory=0&network=0");
+        UNIT_ASSERT(zero.HasCPU() && zero.HasMemory() && zero.HasNetwork());
+        UNIT_ASSERT_VALUES_EQUAL(zero.GetCPU(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(zero.GetMemory(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(zero.GetNetwork(), 0);
+        const auto legacy = valid("&kv=42");
+        UNIT_ASSERT(legacy.HasMemory() && !legacy.HasCPU() && !legacy.HasNetwork());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.GetMemory(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=0").GetMemory(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=42&memory=0").GetMemory(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=42&memory=17").GetMemory(), 17);
+        const auto maximum = valid("&cpu=18446744073709551615&kv=18446744073709551615&network=18446744073709551615");
+        UNIT_ASSERT_VALUES_EQUAL(maximum.GetCPU(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(maximum.GetMemory(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(maximum.GetNetwork(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(valid("&memory=18446744073709551615").GetMemory(), Max<ui64>());
+    }
+
     Y_UNIT_TEST(TestMonDiagnosticsCurrentWeightAndIdOrder) {
         TMonDiagnosticsTest test;
         test.Runtime.RunCall([&] {

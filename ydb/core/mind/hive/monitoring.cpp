@@ -7224,19 +7224,30 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
         TTabletId tabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), 0);
         TTabletInfo* tablet = FindTablet(tabletId);
         if (tablet != nullptr) {
+            ui64 cpu = 0;
+            ui64 kv = 0;
+            ui64 memory = 0;
+            ui64 network = 0;
+            if (!ParseMonUnsigned(cgi, "cpu", cpu) || !ParseMonUnsigned(cgi, "kv", kv)
+                || !ParseMonUnsigned(cgi, "memory", memory) || !ParseMonUnsigned(cgi, "network", network)) {
+                ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST,
+                    R"({"error":"cpu, kv, memory and network must be unsigned 64-bit integers"})"));
+                return;
+            }
+
             NKikimrHive::TTabletMetrics metrics;
             metrics.SetTabletID(tabletId);
-            if (cgi.Get("cpu")) {
-                metrics.MutableResourceUsage()->SetCPU(FromStringWithDefault<ui64>(cgi.Get("cpu"), 0));
+            if (cgi.contains("cpu")) {
+                metrics.MutableResourceUsage()->SetCPU(cpu);
             }
-            if (cgi.Get("kv")) {
-                metrics.MutableResourceUsage()->SetMemory(FromStringWithDefault<ui64>(cgi.Get("kv"), 0));
+            if (cgi.contains("kv")) {
+                metrics.MutableResourceUsage()->SetMemory(kv);
             }
-            if (cgi.Get("memory")) {
-                metrics.MutableResourceUsage()->SetMemory(FromStringWithDefault<ui64>(cgi.Get("memory"), 0));
+            if (cgi.contains("memory")) {
+                metrics.MutableResourceUsage()->SetMemory(memory);
             }
-            if (cgi.Get("network")) {
-                metrics.MutableResourceUsage()->SetNetwork(FromStringWithDefault<ui64>(cgi.Get("network"), 0));
+            if (cgi.contains("network")) {
+                metrics.MutableResourceUsage()->SetNetwork(network);
             }
             YDB_LOG_INFO("Hive UI: tablet resource usage update requested",
                 {"logPrefix", GetLogPrefix()},

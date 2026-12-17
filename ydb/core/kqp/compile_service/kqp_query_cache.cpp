@@ -53,6 +53,17 @@ public:
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override {
         Y_ENSURE(result->Query);
         YQL_ENSURE(result->PreparedQuery);
+        if (write.PreCboGraph) {
+            // The optimizer returned the graph it resumed from: keep the published metadata and token.
+            auto kept = CountDeliveries(result->Uid, write.Deliveries, [&](const TQueryCacheEntryV2& entry) {
+                const auto* previous = entry.Record.GetPreCboEntry();
+                return previous && previous->PreCboGraph == write.PreCboGraph && previous->Info->Query == *result->Query
+                    && (!write.ExpectedSource || entry.Record.MatchesSource(*write.ExpectedSource));
+            });
+            if (kept) {
+                return {.Record = std::move(*kept)};
+            }
+        }
         const bool canInsert = write.OnMiss != ECacheMissPolicy::Skip && (Enabled || write.OnMiss == ECacheMissPolicy::InsertPrepared);
         // A replace-only miss needs neither graph metadata nor a traversal of the physical plan.
         if (!canInsert && !LookupByUid(result->Uid, false)) {
@@ -67,13 +78,7 @@ public:
         const auto matchesSource = [&](const TQueryCacheEntryV2& entry) {
             return !write.ExpectedSource || entry.Record.MatchesSource(*write.ExpectedSource);
         };
-        const auto sameGraph = [&](const TQueryCacheEntryV2& entry) {
-            const auto* previous = entry.Record.GetPreCboEntry();
-            return write.PreCboGraph && previous && previous->PreCboGraph == write.PreCboGraph && previous->Info->Query == *result->Query;
-        };
-        auto* entry = FindEntryLocked(result->Uid, [&](const TQueryCacheEntryV2& entry) {
-            return matchesSource(entry) && (write.Deliveries.RefreshTtl || !sameGraph(entry));
-        }, now, dropped);
+        auto* entry = FindEntryLocked(result->Uid, matchesSource, now, dropped);
         if (write.ExpectedSource && (!entry || !matchesSource(*entry))) {
             return {};
         }
@@ -81,11 +86,6 @@ public:
         if (inserted && !canInsert) {
             return {};
         }
-        if (entry && sameGraph(*entry)) {
-            entry->AccessCount += write.Deliveries.Count;
-            return {.Record = entry->Record}; // Preserve the published metadata and token.
-        }
-
         bool evicted = false;
         if (entry && entry->Record.GetQuery() == *result->Query) {
             CacheBytes -= entry->Size();
@@ -126,17 +126,10 @@ public:
     }
 
     void CountSourceAccesses(const TString& uid, const TQueryCacheEntryToken& source, TPlanDeliveries deliveries) override {
-        if (!deliveries.Count) {
-            return;
-        }
-        const TInstant now = Now();
-        TDropped dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        auto* entry = FindEntryLocked(uid, [&](const TQueryCacheEntryV2& entry) {
-            return deliveries.RefreshTtl && entry.Record.MatchesSource(source);
-        }, now, dropped);
-        if (entry && entry->Record.MatchesSource(source)) {
-            entry->AccessCount += deliveries.Count;
+        if (deliveries.Count) {
+            CountDeliveries(uid, deliveries, [&](const TQueryCacheEntryV2& entry) {
+                return entry.Record.MatchesSource(source);
+            });
         }
     }
 
@@ -285,6 +278,22 @@ public:
 private:
     static TInstant Now() {
         return TAppData::TimeProvider->Now();
+    }
+
+    // Adds the deliveries to the record of the UID if it still matches; a TTL refresh also promotes it.
+    template <typename TMatches>
+    std::optional<TQueryCacheRecord> CountDeliveries(const TString& uid, TPlanDeliveries deliveries, TMatches matches) {
+        const TInstant now = Now();
+        TDropped dropped;
+        TGuard<TAdaptiveLock> guard(Lock);
+        auto* entry = FindEntryLocked(uid, [&](const TQueryCacheEntryV2& entry) {
+            return deliveries.RefreshTtl && matches(entry);
+        }, now, dropped);
+        if (!entry || !matches(*entry)) {
+            return std::nullopt;
+        }
+        entry->AccessCount += deliveries.Count;
+        return entry->Record;
     }
 
     void OnDropped(const TEvicted& evicted) {

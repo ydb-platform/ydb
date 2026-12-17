@@ -952,10 +952,11 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         const TString firstTrace = "00-17171717171717171717171717171717-1717171717171717-01";
         const TString secondTrace = "00-93939393939393939393939393939393-9393939393939393-01";
         auto read = [&](ui32 table, const TString& traceparent) {
-            // Both requests bind `__ydb_bind/0` to their own table and share the text below the first line.
+            // Both requests bind `__ydb_bind/0` to their own table and share the text after the pragma.
             const TString sql = TStringBuilder() << NKqp::BindTables({TStringBuilder() << "/Root/_temp/tmp_" << table})
                 << "SELECT id FROM " << NKqp::BoundTable(0);
-            return client.ExecuteQuery(sql, tx, NYdb::NQuery::TExecuteQuerySettings().TraceParent(traceparent));
+            return client.ExecuteQuery(sql, tx, NYdb::NQuery::TExecuteQuerySettings()
+                .TraceParent(traceparent).StatsMode(NYdb::NQuery::EStatsMode::Basic));
         };
 
         // Hold the first plan before publication until the second request has looked it up.
@@ -978,6 +979,10 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         auto check = [&](auto future, ui32 table, const TString& traceparent, bool reuse) {
             const auto result = runtime.WaitFuture(future);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(result.GetStats());
+            const auto compilation = result.GetStats()->GetCompilation();
+            UNIT_ASSERT(compilation);
+            UNIT_ASSERT_VALUES_EQUAL(compilation->IsFromCache(), reuse);
             auto rows = result.GetResultSetParser(0);
             UNIT_ASSERT(rows.TryNextRow());
             UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser(0).GetUint32(), table);

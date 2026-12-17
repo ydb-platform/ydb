@@ -97,7 +97,7 @@ private:
 
 NYql::TAstParseResult ParseQuery(const TString& queryText, bool isSql, TMaybe<ui16>& sqlVersion, bool& deprecatedSQL,
     NYql::TExprContext& ctx, TKqpTranslationSettingsBuilder& settingsBuilder, bool& keepInCache, TMaybe<TString>& commandTagName,
-    NSQLTranslation::TTranslationSettings* effectiveSettings = nullptr);
+    NSQLTranslation::TTranslationSettings* effectiveSettings = nullptr, size_t* firstPragmaLiteralBytes = nullptr);
 
 } // namespace NKqp
 } // namespace NKikimr

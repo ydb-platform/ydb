@@ -840,7 +840,7 @@ TString BindTables(const TVector<TString>& physicalPaths) {
     for (size_t i = 0; i < physicalPaths.size(); ++i) {
         line << (i ? "," : "") << "\"__ydb_bind/" << i << "\":\"" << physicalPaths[i] << "\"";
     }
-    line << "}}';\n";
+    line << "}}'; ";
     return line;
 }
 

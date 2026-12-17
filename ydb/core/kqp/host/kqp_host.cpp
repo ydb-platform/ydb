@@ -7,6 +7,7 @@
 #include "kqp_native_metadata.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <ydb/core/kqp/common/simple/table_bindings.h>
 #include "new_parser/kqp_new_parser.h"
 #include "new_parser/kqp_name_resolver.h"
 #include "new_parser/kqp_pragma.h"
@@ -1340,6 +1341,7 @@ public:
         TExprNode::TPtr QueryExpr;
         bool KeepInCache = false;
         bool NeedToSplit = false;
+        size_t FirstPragmaLiteralBytes = 0;
         TMaybe<TString> CommandTagName;
     };
 
@@ -1625,12 +1627,24 @@ private:
                 if (SessionCtx->Config().GetEnableNewRBO() && SessionCtx->Query().PrepareOnly
                     && IsIn({EKikimrQueryType::Dml, EKikimrQueryType::Query, EKikimrQueryType::Scan}, SessionCtx->Query().Type)) {
                     NativeFrontendActive = true;
+                    if (SessionCtx->Query().FdwPlan && !NewParserAst->Statements.empty()) {
+                        const auto* pragma = std::get_if<NNewYql::TPragmaStatement>(&NewParserAst->Statements.front().Value);
+                        if (pragma && pragma->ValueForm == NNewYql::EPragmaValueForm::Assignment && pragma->Values.size() == 1) {
+                            if (const auto* literal = std::get_if<NNewYql::TLiteral>(&pragma->Values.front().Value);
+                                literal && literal->Kind == NNewYql::ELiteralKind::String) {
+                                result.FirstPragmaLiteralBytes = literal->Spelling.size();
+                            }
+                        }
+                    }
                     // Own text and settings across asynchronous metadata requests.
                     LegacyCompile = [this, text = TString(query.Text), parameters = query.ParameterTypes,
                         builder = settingsBuilder, version = sqlVersion](TExprContext& context) mutable {
                         LegacyFrontendRequested = true;
                         NativeFrontendActive = false;
                         auto result = CompileYqlQuery(TKqpQueryRef(text, parameters), true, context, version, builder);
+                        if (SessionCtx->Query().FdwPlan) {
+                            SessionCtx->Query().FdwPlanProgram = result.QueryExpr;
+                        }
                         TransformCtx->FrontendKeepInCache = result.KeepInCache;
                         TransformCtx->FrontendCommandTag = result.CommandTagName;
                         return result.QueryExpr;
@@ -1669,6 +1683,7 @@ private:
             TCompileTraceScope traceScope(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Phase,
                 "Parse query");
             NSQLTranslation::TTranslationSettings effectiveSettings;
+            auto* literalBytes = SessionCtx->Query().FdwPlan ? &result.FirstPragmaLiteralBytes : nullptr;
             auto astRes = ParseQuery(
                 query.Text,
                 isSql,
@@ -1678,7 +1693,8 @@ private:
                 settingsBuilder,
                 result.KeepInCache,
                 result.CommandTagName,
-                &effectiveSettings
+                &effectiveSettings,
+                literalBytes
             );
             if (!astRes.IsOk() && isSql && SessionCtx->Config().GetEnableNewRBO()) {
                 // Forced YqlSelect translation rejects table hints before we can
@@ -1692,7 +1708,7 @@ private:
                 NSQLTranslation::TTranslationSettings samplingSettings;
                 settingsBuilder.SetYqlSelect(NSQLTranslation::EYqlSelect::Disable);
                 auto samplingAst = ParseQuery(query.Text, isSql, samplingSqlVersion, samplingDeprecatedSQL,
-                    samplingCtx, settingsBuilder, samplingKeepInCache, samplingCommandTag, &samplingSettings);
+                    samplingCtx, settingsBuilder, samplingKeepInCache, samplingCommandTag, &samplingSettings, literalBytes);
                 TExprNode::TPtr samplingExpr;
                 if (samplingAst.IsOk() &&
                     CompileExpr(*samplingAst.Root, samplingExpr, samplingCtx, ModuleResolver.get(), nullptr) &&
@@ -1976,6 +1992,9 @@ private:
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
                 .SetYqlSelect(GetYqlSelect(settings));
+            if (queryType == EKikimrQueryType::Query && settings.FdwPlan) {
+                SessionCtx->Query().FdwPlan = settings.FdwPlan;
+            }
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
             if (compileResult.NeedToSplit) {
@@ -1984,10 +2003,17 @@ private:
                 if (!compileResult.QueryExpr) {
                     return nullptr;
                 }
-                if (queryType == EKikimrQueryType::Query && settings.FdwPlan) {
-                    // The table bindings themselves arrive with the PRAGMA at the Configure stage.
-                    SessionCtx->Query().FdwPlan = settings.FdwPlan;
-                    SessionCtx->Query().FdwPlanProgram = compileResult.QueryExpr;
+                if (auto& fdwPlan = SessionCtx->Query().FdwPlan) {
+                    // The prefix includes the opening quote. Both parsers preserve the literal's
+                    // original byte spelling, including escapes and UTF-8 characters.
+                    constexpr size_t offset = TTableBindings::PragmaPrefix.size() - 1;
+                    const size_t bytes = compileResult.FirstPragmaLiteralBytes;
+                    if (bytes && offset + bytes < query.Text.size()) {
+                        fdwPlan->LogicalText = query.Text.substr(offset + bytes);
+                        SessionCtx->Query().FdwPlanProgram = compileResult.QueryExpr;
+                    } else {
+                        fdwPlan.reset();
+                    }
                 }
                 auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());

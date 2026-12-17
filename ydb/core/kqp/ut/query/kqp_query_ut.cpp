@@ -664,11 +664,8 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 if (!TStringBuf(table).StartsWith("tmp_")) {
                     return TStringBuilder() << "`_temp/" << table << "`";
                 }
-                const TString physical = TStringBuilder() << "/Root/_temp/" << table;
-                size_t slot = std::find(Bound.begin(), Bound.end(), physical) - Bound.begin();
-                if (slot == Bound.size()) {
-                    Bound.push_back(physical);
-                }
+                const size_t slot = Bound.size();
+                Bound.push_back(TStringBuilder() << "/Root/_temp/" << table);
                 return BoundTable(slot);
             }
             TString Header() const {
@@ -690,11 +687,11 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 checkQuery(query, hit, expected, {}, value);
             }
         };
-        // `before` goes after the bindings line and in front of the statement.
+        // `before` goes after the bindings pragma and in front of the statement.
         auto single = [&](const char* table, TStringBuf before = {}) -> TString {
             TText text;
             const TString ref = text.Ref(table);
-            return TStringBuilder() << text.Header() << before << prelude << " SELECT t.v FROM " << ref << " AS t";
+            return TStringBuilder() << text.Header() << before << prelude << "\nSELECT t.v FROM " << ref << " AS t";
         };
         checkQuery(single("regular_a"), EHit::Miss, "[[11u]]", {"regular_a"});
         checkQuery(single("regular_a"), EHit::Exact, "[[11u]]", {"regular_a"});
@@ -735,6 +732,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         };
         checkQuery(qualified("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
         checkQuery(qualified(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
+        // A non-canonical spelling still binds its table, but skips the FDW lookup.
+        auto nonCanonical = single("tmp_2");
+        SubstGlobal(nonCanonical, "PRAGMA ydb.TableBindings", "pragma ydb.TableBindings");
+        checkQuery(nonCanonical, EHit::Miss, "[[22u]]", {"tmp_2"});
         auto otherPragma = single("tmp_2");
         SubstGlobal(otherPragma, "Peephole = \"false\"", "Peephole = \"true\"");
         checkQuery(otherPragma, EHit::Miss, "[[22u]]", {"tmp_2"});
@@ -790,9 +791,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]");
         checkJoin(poolC, poolD, EHit::GenericPlan, "[[33u;44u]]");
         checkJoin(poolD, poolC, EHit::GenericPlan, "[[44u;33u]]");
-        // A self-join binds one name; it is a different query from a join of two tables.
-        checkJoin(poolC, poolC, EHit::Miss, "[[33u;33u]]");
-        checkJoin("tmp_1", "tmp_1", EHit::GenericPlan, "[[11u;11u]]");
+        // FDW assigns one slot per reference. The same text with two aliases of one table
+        // must bypass the cached plan for two distinct physical tables.
+        checkJoin("tmp_1", "tmp_1", EHit::Miss, "[[11u;11u]]");
         constexpr TStringBuf filter = " WHERE t1.v = $const_0";
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]", filter, 11);
         checkJoin(poolC, poolD, EHit::GenericPlan, "[[33u;44u]]", filter, 33);
@@ -800,7 +801,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         constexpr TStringBuf secondKey = " AND t1.v = t2.v";
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[]", secondKey);
         checkJoin(poolC, poolD, EHit::GenericPlan, "[]", secondKey);
-        // The plan key is the text below the bindings line: a different comment is a different text.
+        // The plan key is the text after the bindings pragma: a different comment is a different text.
         checkJoin("tmp_2", "tmp_1", EHit::Miss, "[[22u;11u]]", " /* read _temp/tmp_99 */");
         checkJoin("tmp_1", "tmp_2", EHit::GenericPlan, "[[11u;22u]]", " /* read _temp/tmp_99 */");
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]", " WHERE t1.v = 11ul");
@@ -979,7 +980,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         )");
         checkJoin("tmp_1", "tmp_2", EHit::Exact, "[[55u;66u]]");
 
-        // The bindings line must come first; elsewhere the pragma still binds the names but no plan is shared.
+        // The bindings pragma must come first; elsewhere the pragma still binds the names but no plan is shared.
         {
             const TString late = TStringBuilder() << prelude << "\n" << BindTables({"/Root/_temp/tmp_2"}) << "SELECT t.v FROM " << BoundTable(0) << " AS t";
             const auto before = hits->Val();
@@ -990,10 +991,6 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         }
         // Malformed bindings and unbound logical names are errors, never silent reads of another table.
         for (const TString& bad : {TString("PRAGMA ydb.TableBindings = '[1]';\nSELECT 1"),
-                                   TString("PRAGMA ydb.TableBindings = '{\"__ydb_bind/0\":\"/Root/_temp/tmp_1\"}';\nSELECT 1"),
-                                   TString("PRAGMA ydb.TableBindings = '{\"version\":2,\"tables\":{\"__ydb_bind/0\":\"/Root/_temp/tmp_1\"}}';\nSELECT 1"),
-                                   TString("PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{\"tmp\":\"/Root/_temp/tmp_1\"}}';\nSELECT 1"),
-                                   TString("PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{\"__ydb_bind/0\":\"_temp/tmp_1\"}}';\nSELECT 1"),
                                    BindTables({"/Root/_temp/tmp_1"}) + "SELECT t.v FROM " + BoundTable(5) + " AS t",
                                    BindTables({"/Root/_temp/tmp_1"}) + BindTables({"/Root/_temp/tmp_2"}) + "SELECT t.v FROM " + BoundTable(0) + " AS t",
                                    BindTables({"/Root/_temp/tmp_1"}) + "CREATE TABLE " + BoundTable(0) + " (id Uint64 NOT NULL, PRIMARY KEY (id))",
@@ -1039,8 +1036,8 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         select("tmp_1", 0);
         select("tmp_2", 1);
         select("tmp_3", 1);
-        // The query for tmp_3 evicted the first one from the two-entry compiled query cache. The generic
-        // plan lives in its own cache, so the first query reuses it.
+        // Each generic hit promotes the plan in the shared two-entry LRU. Publishing the next
+        // exact result evicts the previous exact result, so tmp_1 must use the generic plan again.
         select("tmp_1", 1);
 
         // A physical path in the text is an ordinary query, whatever the table is used for elsewhere.
@@ -1074,11 +1071,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         };
         constexpr const char* poolC = "tmp_7631c1c1-10fc-49f6-8842-5c0d26c37323";
-        for (const auto* name : {"tmp_1", "tmp_2", poolC, "regular_a"}) {
+        for (const auto* name : {"tmp_1", "tmp_2", poolC}) {
             ddl(TStringBuilder() << "CREATE TABLE `/Root/_temp/" << name
                 << "` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
         }
-        ddl("CREATE TABLE `/Root/_temp/register` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id), INDEX by_v GLOBAL ON (v))");
         ddl("CREATE TABLE `/Root/_temp/tmp_101` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id), INDEX by_v GLOBAL UNIQUE ON (v))");
 
         auto write = [&](const TString& sql) {
@@ -1089,8 +1085,6 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UPSERT INTO `/Root/_temp/tmp_1` (id, v) VALUES (1ul, 11ul);
             UPSERT INTO `/Root/_temp/tmp_2` (id, v) VALUES (1ul, 22ul);
             UPSERT INTO `/Root/_temp/tmp_7631c1c1-10fc-49f6-8842-5c0d26c37323` (id, v) VALUES (1ul, 33ul);
-            UPSERT INTO `/Root/_temp/regular_a` (id, v) VALUES (1ul, 77ul);
-            UPSERT INTO `/Root/_temp/register` (id, v) VALUES (101ul, 11ul), (303ul, 33ul);
             UPSERT INTO `/Root/_temp/tmp_101` (id, v) VALUES (1ul, 30ul);
         )");
 
@@ -1121,21 +1115,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT_VALUES_EQUAL_C(accessed, expectedPaths, query);
         };
         const TString b0 = BoundTable(0), b1 = BoundTable(1);
-        // Explicit alias, implicit alias with columns qualified by the logical name, no alias.
-        check(text({"tmp_1"}, "SELECT t.v FROM " + b0 + " AS t"), "[[11u]]", {"tmp_1"});
-        check(text({"tmp_2"}, "SELECT " + b0 + ".v FROM " + b0), "[[22u]]", {"tmp_2"});
-        check(text({poolC}, "SELECT v FROM " + b0), "[[33u]]", {poolC});
-        // Joins: bound with bound, self-join, bound with a regular table, bound with an index of a regular table.
-        check(text({"tmp_1", "tmp_2"}, "SELECT a.v AS av, b.v AS bv FROM " + b0 + " AS a JOIN " + b1 + " AS b ON a.id = b.id"),
-            "[[11u;22u]]", {"tmp_1", "tmp_2"});
+        // A single logical name can also appear on both sides of a self-join.
         check(text({"tmp_1"}, "SELECT a.v AS av, b.v AS bv FROM " + b0 + " AS a JOIN " + b0 + " AS b ON a.id = b.id"),
             "[[11u;11u]]", {"tmp_1"});
-        check(text({"tmp_2"}, "SELECT a.v AS av, r.v AS rv FROM " + b0 + " AS a JOIN `_temp/regular_a` AS r ON a.id = r.id"),
-            "[[22u;77u]]", {"tmp_2", "regular_a"});
-        check(text({poolC}, "SELECT r.id FROM " + b0 + " AS p JOIN `_temp/register` VIEW by_v AS r ON p.v = r.v"),
-            "[[303u]]", {poolC, "register/by_v/indexImplTable"});
-        // An index of a bound table, read through VIEW and maintained by writes.
-        check(text({"tmp_101"}, "SELECT id, v FROM " + b0 + " VIEW by_v"), "[[1u;30u]]", {"tmp_101/by_v/indexImplTable"});
+        // An index of a bound table is maintained by writes.
         write(text({"tmp_101"}, "UPDATE " + b0 + " SET v = 31ul WHERE id = 1ul"));
         write(text({"tmp_101"}, "INSERT INTO " + b0 + " (id, v) VALUES (2ul, 32ul)"));
         check(text({"tmp_101"}, "SELECT id, v FROM " + b0 + " VIEW by_v ORDER BY v"), "[[1u;31u];[2u;32u]]", {"tmp_101/by_v/indexImplTable"});

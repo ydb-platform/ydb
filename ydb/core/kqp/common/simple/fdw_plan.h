@@ -77,7 +77,7 @@ struct TFdwTableSize {
 };
 
 struct TFdwGenericPlan {
-    // Identity of the entry: the optimizer choice, the query text below the bindings line and the
+    // Identity of the entry: the optimizer choice, the query text after the bindings pragma and the
     // signatures of the bound and the fixed tables.
     TFdwGenericPlanKey Key;
     TString Graph;
@@ -106,8 +106,7 @@ struct TFdwPlanRequest {
     TString QueryContext;
     bool DisablePgCompatibility = false;
     ui64 ConfigGeneration = 0;
-    // The query text without its first line, the one with the bindings. Shared by every request
-    // that differs only in the bound tables.
+    // Exact SQL suffix after the bindings literal, including settings on the same line.
     TString LogicalText;
     // Canonical paths of the tables of the query, logical names included, in operation order.
     TVector<TString> Paths;

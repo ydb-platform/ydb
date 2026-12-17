@@ -174,7 +174,7 @@ bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& sessio
         }
         ::Save(&boundOut, *logical);
         const auto record = [&](const TKikimrTableMetadata& meta, const TString& indexName) {
-            // Two differently spelled slots can resolve to the same table in just one request.
+            // A self-join with distinct slots for the same table must skip generic reuse.
             const auto real = session.Tables().ResolveFdwSlotPath(meta.Name);
             tables.SlotByRealPath.emplace(real, meta.Name);
             return physicalIds.insert(meta.PathId.ToString()).second
@@ -420,8 +420,6 @@ bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& block
         return false;
     }
     Y_UNUSED(ctx);
-    // The text below the bindings line identifies the program: the translator is deterministic, and
-    // the bindings line stands alone, so it moves no source positions that MiniKQL may embed.
     query.FdwPlan->Paths = std::move(paths);
     return true;
 }
@@ -480,7 +478,6 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
             YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: optimizer input has an unrecognized table reference";
             return {};
         }
-        // The text below the bindings line is the same for every request over tables of this shape.
         TString key;
         TStringOutput out(key);
         ::SaveMany(&out, newRbo, request->LogicalText, boundSignature, fixedSignature);

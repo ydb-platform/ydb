@@ -1,6 +1,5 @@
 #pragma once
 
-#include <util/generic/hash.h>
 #include <util/generic/map.h>
 #include <util/generic/maybe.h>
 #include <util/generic/strbuf.h>
@@ -12,19 +11,20 @@ namespace NKikimr::NKqp {
 
 // Logical table names that a client binds to physical paths for one request. The SQL text names
 // the logical tables, so queries that differ only in the bound tables share one text and one plan.
-// The client declares the map in the first line of the query:
+// FDW sends the map as the first pragma, followed by the remaining settings and SQL.
 //
 //   PRAGMA ydb.TableBindings = '{"version":1,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_17","__ydb_bind/1":"/Root/_temp/_pool_93"}}';
 //
 // The JSON is an object with the format version (1) and the map `tables`; other top level fields are
 // an error, so that a typo does not pass silently. A logical name is `__ydb_bind/` followed by letters,
-// digits and underscores. A physical path is absolute: it replaces the whole path the translator built
-// for the logical name, TablePathPrefix included.
+// digits, underscores or hyphens (the schema uses unpadded Base64URL).
+// A physical path replaces the whole translated path, including TablePathPrefix.
 class TTableBindings {
 public:
+    // Only the canonical FDW spelling opts into generic plan reuse.
+    static constexpr TStringBuf PragmaPrefix = "PRAGMA ydb.TableBindings = '";
     static constexpr TStringBuf Prefix = "__ydb_bind/";
     static constexpr TStringBuf Stem = "__ydb_bind"; // the prefix without its slash: what a JSON text with escaped slashes contains
-    static constexpr TStringBuf PragmaName = "TableBindings";
     static constexpr size_t MaxBytes = 16 * 1024;
     static constexpr size_t MaxEntries = 256;
     static constexpr long long Version = 1;
@@ -33,13 +33,6 @@ public:
 
     // Parses the JSON object. On failure returns nothing and describes the problem in `error`.
     static TMaybe<TTableBindings> Parse(TStringBuf json, TString& error);
-
-    // True when the first line of the text is a `PRAGMA ydb.TableBindings` declaration. A presence
-    // check for the request path; the translator parses the pragma and its value for compilation.
-    static bool FirstLineDeclaresBindings(TStringBuf text);
-
-    // The text after the first line: the part shared by requests that differ only in the bindings.
-    static TStringBuf StripFirstLine(TStringBuf text);
 
     bool Empty() const {
         return ByLogical.empty();
@@ -56,11 +49,6 @@ public:
 
     const TString* FindPhysical(TStringBuf logical) const {
         return ByLogical.FindPtr(logical);
-    }
-
-    // Logical name of a canonical physical path, if bound.
-    const TString* FindLogical(TStringBuf canonicalPhysical) const {
-        return ByPhysical.FindPtr(canonicalPhysical);
     }
 
     // True when the path names a bound table or lies under one (an index implementation table).
@@ -96,7 +84,6 @@ private:
     TMaybe<TLocation> Locate(TStringBuf path) const;
 
     TMap<TString, TString> ByLogical;
-    THashMap<TString, TString> ByPhysical;
 };
 
 } // namespace NKikimr::NKqp

@@ -1,7 +1,5 @@
 #include "table_bindings.h"
 
-#include <ydb/core/base/path.h>
-
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
 
@@ -14,27 +12,13 @@ namespace NKikimr::NKqp {
 namespace {
 
 bool IsNameChar(char c) {
-    return IsAsciiAlnum(c) || c == '_';
+    return IsAsciiAlnum(c) || c == '_' || c == '-';
 }
 
 // In free text a logical name starts after a character that cannot belong to a name: `a__ydb_bind/0`
 // does not count. A longer name (`__ydb_bind/01`) fails the lookup of its whole spelling.
 bool AtComponentStart(TStringBuf text, size_t pos) {
     return pos == 0 || text[pos - 1] == '/' || !IsNameChar(text[pos - 1]);
-}
-
-bool SkipKeyword(TStringBuf& text, TStringBuf keyword) {
-    if (text.size() < keyword.size() || !AsciiEqualsIgnoreCase(text.Head(keyword.size()), keyword)) {
-        return false;
-    }
-    text.Skip(keyword.size());
-    return true;
-}
-
-void SkipSpaces(TStringBuf& text) {
-    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r')) {
-        text.Skip(1);
-    }
 }
 
 TString EscapeSlashes(TStringBuf text) {
@@ -98,7 +82,7 @@ TMaybe<TTableBindings> TTableBindings::Parse(TStringBuf json, TString& error) {
         TStringBuf name = logical;
         if (!name.SkipPrefix(Prefix) || name.empty() || !AllOf(name, IsNameChar)) {
             error = TStringBuilder() << "logical table name " << logical.Quote() << " must be "
-                << Prefix << " followed by letters, digits and underscores";
+                << Prefix << " followed by letters, digits, underscores or hyphens";
             return Nothing();
         }
         const auto& physical = value.GetString();
@@ -106,31 +90,10 @@ TMaybe<TTableBindings> TTableBindings::Parse(TStringBuf json, TString& error) {
             error = TStringBuilder() << "physical path " << physical.Quote() << " is not an absolute table path";
             return Nothing();
         }
-        if (!result.ByPhysical.emplace(CanonizePath(physical), logical).second) {
-            error = TStringBuilder() << "physical path " << physical.Quote() << " is bound twice";
-            return Nothing();
-        }
+        // FDW assigns a name per reference, including both sides of a self-join.
         result.ByLogical.emplace(logical, physical);
     }
     return result;
-}
-
-bool TTableBindings::FirstLineDeclaresBindings(TStringBuf text) {
-    TStringBuf line = text.Before('\n');
-    SkipSpaces(line);
-    if (!SkipKeyword(line, "PRAGMA")) {
-        return false;
-    }
-    SkipSpaces(line);
-    if (!SkipKeyword(line, "ydb.") && !SkipKeyword(line, "kikimr.")) {
-        return false;
-    }
-    return SkipKeyword(line, PragmaName) && (line.empty() || !IsNameChar(line.front()));
-}
-
-TStringBuf TTableBindings::StripFirstLine(TStringBuf text) {
-    const size_t eol = text.find('\n');
-    return eol == TStringBuf::npos ? TStringBuf() : text.Tail(eol + 1);
 }
 
 TMaybe<TTableBindings::TLocation> TTableBindings::Locate(TStringBuf path) const {

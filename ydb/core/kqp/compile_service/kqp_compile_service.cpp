@@ -1549,17 +1549,14 @@ private:
             request.Attempt.StartedWithSourceGraph = true;
         }
         std::shared_ptr<TFdwPlanRequest> fdwPlan;
-        // A query over bound tables declares the bindings in its first line. Ordinary queries skip the
-        // generic plan setup; the translator parses the same pragma during compilation.
         if (request.CompileSettings.KeepInCache && !request.CompileSettings.IsQueryActionPrepare
             && !request.Attempt.RecompileByUid && !request.Attempt.SourceEntry && !request.CollectDiagnostics
             && AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache()
-            && TTableBindings::FirstLineDeclaresBindings(request.Query.Text())) {
+            && request.Query.Text().StartsWith(TTableBindings::PragmaPrefix)) {
             fdwPlan = std::make_shared<TFdwPlanRequest>();
             fdwPlan->QueryContext = request.Query.CompilationContextKey();
             fdwPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
             fdwPlan->ConfigGeneration = ConfigGeneration;
-            fdwPlan->LogicalText = TString(TTableBindings::StripFirstLine(request.Query.Text()));
             request.FdwBuild = std::make_shared<TFdwPlanBuild>();
             fdwPlan->Lookup = [cache = QueryCache, build = request.FdwBuild](const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
                 return cache->FindOrStartFdwBuild(key, sizes, *build);

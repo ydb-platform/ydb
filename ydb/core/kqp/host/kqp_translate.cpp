@@ -141,7 +141,7 @@ bool QueryRequestsPgSyntax(const TString& queryText) {
 
 NYql::TAstParseResult ParseQuery(const TString& queryText, bool isSql, TMaybe<ui16>& sqlVersion, bool& deprecatedSQL,
         NYql::TExprContext& ctx, TKqpTranslationSettingsBuilder& settingsBuilder, bool& keepInCache, TMaybe<TString>& commandTagName,
-        NSQLTranslation::TTranslationSettings* effectiveSettings) {
+        NSQLTranslation::TTranslationSettings* effectiveSettings, size_t* firstPragmaLiteralBytes) {
     NYql::TAstParseResult astRes;
     if (isSql) {
         if (QueryRequestsPgSyntax(queryText)) {
@@ -153,7 +153,7 @@ NYql::TAstParseResult ParseQuery(const TString& queryText, bool isSql, TMaybe<ui
 
         NSQLTranslation::TTranslators translators(
             nullptr,
-            MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError()),
+            MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/true, firstPragmaLiteralBytes),
             nullptr
         );
 

@@ -425,7 +425,7 @@ TVector<ISubOperation::TPtr> CreateDropIndexedTable(TOperationId nextId, const T
         }
     }
 
-    if (!table.Parent()->IsTableIndex()) {
+    if (!tx.HasExpectedReplicationOwnerPathId() && !table.Parent()->IsTableIndex()) {
         for (const auto& [_, childId] : table->GetChildren()) {
             const auto& child = context.SS->PathsById.at(childId);
             if (!child->IsCdcStream() || child->Dropped() || !child->AsyncReplication.IsDefined()) {
@@ -434,7 +434,8 @@ TVector<ISubOperation::TPtr> CreateDropIndexedTable(TOperationId nextId, const T
             if (context.SS->CdcStreams.at(childId)->ResolvedTimestamps) {
                 return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                     << "Cannot drop table '" << table.PathString() << "': changefeed '" << child->Name
-                    << "' feeds a GLOBAL replication; drop the replication or this changefeed first")};
+                    << "' feeds a GLOBAL replication; drop the replication first, or drop the changefeed"
+                    << " only if its replication no longer exists")};
             }
         }
     }

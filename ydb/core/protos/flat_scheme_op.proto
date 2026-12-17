@@ -1593,7 +1593,7 @@ message TBuildIndexOutcome {
     oneof Result {
         TCancel Cancel = 2;
         TApply Apply = 3;
-        TApplyColumn ApplyColumn = 5;
+        TApplyColumn ApplyColumn = 4;
     }
 }
 

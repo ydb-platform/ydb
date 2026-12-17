@@ -13,9 +13,6 @@ message TMemoryControllerConfig {
     optional float ActivitiesLimitPercent = 6 [default = 30];
     optional uint64 ActivitiesLimitBytes = 7;
 
-    reserved 8;
-    reserved "GeneratedBackfillLimitBytes";
-
     optional float SharedCacheMinPercent = 100 [default = 20];
     optional uint64 SharedCacheMinBytes = 101;
     optional float SharedCacheMaxPercent = 102 [default = 50];

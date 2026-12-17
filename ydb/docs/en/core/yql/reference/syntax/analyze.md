@@ -47,6 +47,8 @@ To collect multi-column statistics, add a `STATISTICS` clause to [CREATE TABLE](
 
 ## Sampled statistics collection {#sampling}
 
+{% include [analyze-sampling-experimental-warning](../../../_includes/analyze-sampling-experimental-warning.md) %}
+
 To collect sampled statistics, add `SAMPLE` with a rate below `1`.
 
 * For a row table, each row is independently included in the sample with probability `rate`.

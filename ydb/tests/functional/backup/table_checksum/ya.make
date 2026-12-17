@@ -3,6 +3,10 @@ PY3TEST()
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/tools/s3_recipe/recipe.inc)
 
+PY_SRCS(
+    s3_upload_proxy.py
+)
+
 TEST_SRCS(
     conftest.py
     test_table_checksum.py

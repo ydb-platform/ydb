@@ -1,7 +1,9 @@
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
 import math
+from threading import Thread
 import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -9,8 +11,10 @@ from urllib.request import Request, urlopen
 import grpc
 import pytest
 from google.protobuf import text_format
+from library.python.port_manager import PortManager
 
-from ydb.public.api.protos import ydb_import_pb2, ydb_status_codes_pb2, ydb_table_pb2
+from ydb.public.api.protos import ydb_export_pb2, ydb_import_pb2, ydb_status_codes_pb2, ydb_table_pb2
+from ydb.tests.functional.backup.table_checksum.s3_upload_proxy import S3UploadProxy
 from ydb.tests.library.clients.kikimr_http_client import DEFAULT_HIVE_ID, SwaggerClient
 from ydb.tests.library.backup import BackupStorage, checksum_metadata
 from ydb.tests.library.common.protobuf_ss import SchemeDescribeRequest
@@ -280,6 +284,37 @@ def test_table_checksum_restore_to_one_partition(ydb_cluster, ydb_endpoint, ydb_
     assert table_checksum(pool, restored) == checksum
 
 
+@contextmanager
+def pause_uploads(backup):
+    assert backup.kind == "s3"
+    with PortManager() as ports:
+        port = ports.get_port()
+        with S3UploadProxy(port, paused=True) as proxy:
+            server = Thread(target=proxy.serve_forever, daemon=True)
+            server.start()
+            try:
+                yield proxy, f"127.0.0.1:{port}"
+            finally:
+                proxy.release.set()
+                proxy.shutdown()
+                server.join(timeout=60)
+
+
+def wait_for_transfer(backup, response):
+    operation = response.operation
+    operation_id = operation.id
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        assert not operation.ready, str(operation.issues)
+        metadata = ydb_export_pb2.ExportToS3Metadata()
+        operation.metadata.Unpack(metadata)
+        if metadata.progress == ydb_export_pb2.ExportProgress.PROGRESS_TRANSFER_DATA:
+            return
+        time.sleep(0.2)
+        operation = backup.poll_operation(operation_id, operation)
+    raise AssertionError("Export did not finish creating its table copy")
+
+
 def test_source_writes_during_export(ydb_cluster, ydb_endpoint, ydb_root, ydb_client_session, tmp_path):
     place_checksum_tablets(ydb_cluster)
     pool = ydb_client_session(ydb_root)
@@ -292,10 +327,10 @@ def test_source_writes_during_export(ydb_cluster, ydb_endpoint, ydb_root, ydb_cl
 
     with grpc.insecure_channel(ydb_endpoint) as channel:
         backup = BackupStorage("s3", tmp_path, channel, ydb_root)
-        with backup.pause_uploads() as (proxy, endpoint):
+        with pause_uploads(backup) as (proxy, endpoint):
             operation = backup.start_export([(source, "table")], endpoint=endpoint)
             assert proxy.connected.wait(120), "Export did not reach the uploader after creating the table copy"
-            backup.wait_for_transfer(operation)
+            wait_for_transfer(backup, operation)
             execute(pool, f'UPSERT INTO `{source}` (key, value) VALUES (1ul, "changed"u), (4ul, "new"u);')
             execute(pool, f"DELETE FROM `{source}` WHERE key = 2ul;")
             assert table_rows(pool, source) != expected_rows
@@ -323,10 +358,10 @@ def test_source_schema_changes_during_export(
 
     with grpc.insecure_channel(ydb_endpoint) as channel:
         backup = BackupStorage("s3", tmp_path, channel, ydb_root)
-        with backup.pause_uploads() as (proxy, endpoint):
+        with pause_uploads(backup) as (proxy, endpoint):
             operation = backup.start_export([(source, "table")], endpoint=endpoint)
             assert proxy.connected.wait(120), "Export did not reach its uploader"
-            backup.wait_for_transfer(operation)
+            wait_for_transfer(backup, operation)
             if change in ("add_column", "drop_column"):
                 alter = "ADD COLUMN extra Utf8" if change == "add_column" else "DROP COLUMN value"
                 pool.retry_operation_sync(lambda session: session.execute_scheme(f"ALTER TABLE `{source}` {alter};"))

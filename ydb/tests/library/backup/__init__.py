@@ -1,18 +1,14 @@
-from contextlib import contextmanager
 import json
 import os
-from threading import Thread
 import time
 import uuid
 from urllib.parse import urlsplit
 
 import boto3
 import grpc
-from library.python.port_manager import PortManager
 
 from ydb.public.api.grpc import ydb_export_v1_pb2_grpc, ydb_import_v1_pb2_grpc, ydb_operation_v1_pb2_grpc
 from ydb.public.api.protos import ydb_export_pb2, ydb_import_pb2, ydb_operation_pb2, ydb_status_codes_pb2
-from ydb.tests.library.common.s3_upload_proxy import S3UploadProxy
 
 SUCCESS = ydb_status_codes_pb2.StatusIds.SUCCESS
 CANCELLED = ydb_status_codes_pb2.StatusIds.CANCELLED
@@ -57,7 +53,7 @@ class BackupStorage:
             ydb_operation_pb2.GetOperationRequest(id=operation_id), metadata=self.metadata, timeout=timeout
         ).operation
 
-    def _poll_operation(self, operation_id, previous_operation):
+    def poll_operation(self, operation_id, previous_operation):
         try:
             result = self.get_operation(operation_id)
         except grpc.RpcError as error:
@@ -74,7 +70,7 @@ class BackupStorage:
         deadline = time.monotonic() + 300
         while not operation.ready and time.monotonic() < deadline:
             time.sleep(0.2)
-            operation = self._poll_operation(operation_id, operation)
+            operation = self.poll_operation(operation_id, operation)
         assert operation.ready, f"Backup operation did not finish: {operation_id}"
         assert operation.status == expected, str(operation.issues)
         if issue is not None:
@@ -94,20 +90,6 @@ class BackupStorage:
             access_key=self.access_key,
             secret_key=self.secret_key,
         )
-
-    def wait_for_transfer(self, response):
-        operation = response.operation
-        operation_id = operation.id
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            assert not operation.ready, str(operation.issues)
-            metadata = ydb_export_pb2.ExportToS3Metadata()
-            operation.metadata.Unpack(metadata)
-            if metadata.progress == ydb_export_pb2.ExportProgress.PROGRESS_TRANSFER_DATA:
-                return
-            time.sleep(0.2)
-            operation = self._poll_operation(operation_id, operation)
-        raise AssertionError("Export did not finish creating its table copy")
 
     def start_export(self, items, endpoint=None, data_format="csv", include_index_data=False):
         if self.kind == "fs":
@@ -133,21 +115,6 @@ class BackupStorage:
 
     def export(self, source, data_format="csv"):
         return self.wait(self.start_export([(source, "table")], data_format=data_format))
-
-    @contextmanager
-    def pause_uploads(self):
-        assert self.kind == "s3"
-        with PortManager() as ports:
-            port = ports.get_port()
-            with S3UploadProxy(port, paused=True) as proxy:
-                server = Thread(target=proxy.serve_forever, daemon=True)
-                server.start()
-                try:
-                    yield proxy, f"127.0.0.1:{port}"
-                finally:
-                    proxy.release.set()
-                    proxy.shutdown()
-                    server.join(timeout=60)
 
     def start_import(self, destination, skip=False, prefix="table", index_population_mode=None):
         if self.kind == "fs":

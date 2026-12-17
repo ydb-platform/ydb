@@ -2,10 +2,9 @@ from contextlib import closing
 import os
 import select
 import socket
+import socketserver
 from threading import Event
-
-from six.moves import socketserver
-from six.moves.urllib.parse import urlsplit
+from urllib.parse import urlsplit
 
 
 class S3UploadProxy(socketserver.ThreadingTCPServer):
@@ -18,7 +17,7 @@ class S3UploadProxy(socketserver.ThreadingTCPServer):
         self.paused = paused
         self.connected = Event()
         self.release = Event()
-        super(S3UploadProxy, self).__init__(("127.0.0.1", port), self.Handler)
+        super().__init__(("127.0.0.1", port), self.Handler)
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):

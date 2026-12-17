@@ -196,6 +196,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     ui64 StatPassiveBytes = 0;
     ui64 StatLoadInFlyBytes = 0;
     ui64 StatMetadataBytes = 0;
+    ui64 StatAttachedMetadataBytes = 0;
 
     ui64 MemLimitBytes = 0;
     ui64 TargetInMemoryBytes = 0;
@@ -285,6 +286,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         return limit > size ? limit - size : 0;
     }
 
+    ui64 GetInMemoryPreloadRoomBytes() const {
+        // Reserve room for preloads already in flight, or their arrivals would evict each other.
+        const ui64 room = Min(Config.GetInMemoryInFlyLimit(), InMemoryTierRoomBytes());
+        return room - Min(room, InFlyInMemoryBytes);
+    }
+
     // An evicted page may be reloaded only when its tier can take it, whatever the call site.
     bool CanReloadEvictedPage(const TPage* page) const {
         if (page->Type == EPage::Globs
@@ -363,31 +370,65 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         return static_cast<ui64>(Min<unsigned __int128>(bytes, Max<ui64>()));
     }
 
+    bool CanEvictRegularForPreload(ui64 usageLimit, ui64 configActiveReservedBytes) const {
+        // Passive pages and in-flight reads may keep detached descriptors alive
+        const ui64 protectedMetadataBytes =
+            StatPassiveBytes || StatLoadInFlyBytes ? StatMetadataBytes : StatAttachedMetadataBytes;
+        const ui64 protectedActiveBytes =
+            Max(configActiveReservedBytes, ActiveInMemoryBytes + protectedMetadataBytes);
+        if (!Cache.GetTierSize(static_cast<ui32>(ECacheMode::Regular))
+            || usageLimit < protectedActiveBytes)
+        {
+            return false;
+        }
+        const ui64 roomAboveReservation = usageLimit - protectedActiveBytes;
+        return StatPassiveBytes <= roomAboveReservation
+            && StatLoadInFlyBytes <= roomAboveReservation - StatPassiveBytes;
+    }
+
     void DoGC() {
         const ui64 cacheLimit = Cache.GetLimit();
         const ui64 inMemoryBytesBeforeEviction = ActiveInMemoryBytes;
         // Trim to the current step of the ratio cap. Total pressure uses the active reservation below.
-        if (Config.GetTryKeepInMemoryMaxRatio() < 1.0 && ActiveInMemoryBytes > GetMaxInMemoryBytes(cacheLimit)) {
+        if (Config.GetTryKeepInMemoryMaxRatio() < 1.0
+            && ActiveInMemoryBytes > GetMaxInMemoryBytes(cacheLimit))
+        {
             Evict(Cache.EnsureTierLimit(static_cast<ui32>(ECacheMode::TryKeepInMemory)));
         }
-        ui64 evictedInMemoryBytes = inMemoryBytesBeforeEviction - ActiveInMemoryBytes;
-        ui64 evictedBytes = evictedInMemoryBytes;
+        const ui64 evictedInMemoryBytes = inMemoryBytesBeforeEviction - ActiveInMemoryBytes;
 
         // maybe we already have enough useless pages
         // update StatActiveBytes + StatPassiveBytes
         ProcessGCList();
+        EvictCachePages(0, evictedInMemoryBytes);
+    }
 
+    void EvictCachePages(ui64 preloadHeadroom, ui64 evictedInMemoryBytes = 0) {
+        const ui64 cacheLimit = Cache.GetLimit();
+        ui64 evictedBytes = evictedInMemoryBytes;
         // TODO: get rid of active pages reservation
         const ui64 configActiveReservedBytes = GetActivePagesReservationBytes(cacheLimit);
 
         THashSet<TCollection*> recheck;
         // EvictNext selects regular pages first. Metadata occupies part of the active reservation.
         const ui32 regularTier = static_cast<ui32>(ECacheMode::Regular);
-        const ui64 regularBytesToKeep = std::exchange(PendingRegularBytesToKeep, Max<ui64>());
-        while (Cache.GetTierSize(regularTier) > regularBytesToKeep
-               || (GetStatAllBytes() > cacheLimit
-                   && StatActiveBytes + StatMetadataBytes > configActiveReservedBytes))
-        {
+        const ui64 regularBytesToKeep =
+            preloadHeadroom ? Max<ui64>() : std::exchange(PendingRegularBytesToKeep, Max<ui64>());
+        const ui64 preloadUsageLimit = cacheLimit - Min(cacheLimit, preloadHeadroom);
+        while (true) {
+            const ui64 usage = GetStatAllBytes();
+            const bool overLimit = !preloadHeadroom
+                && usage > cacheLimit
+                && StatActiveBytes + StatMetadataBytes > configActiveReservedBytes;
+            const bool preloadNeedsRoom = preloadHeadroom
+                && usage > preloadUsageLimit
+                && CanEvictRegularForPreload(preloadUsageLimit, configActiveReservedBytes);
+            if (Cache.GetTierSize(regularTier) <= regularBytesToKeep
+                && !overLimit
+                && !preloadNeedsRoom)
+            {
+                break;
+            }
             if (TPage* evictedPage = Cache.EvictNext()) {
                 auto pageSize = TPageTraits::GetSize(evictedPage);
                 evictedBytes += pageSize;
@@ -468,6 +509,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         if (collection.Owners.empty()) {
             Counters.DetachedPageCollections->Add(delta);
             Counters.DetachedCollectionMetadataBytes->Add(delta * bytes);
+        } else if (add) {
+            StatAttachedMetadataBytes += bytes;
+        } else {
+            StatAttachedMetadataBytes -= bytes;
         }
     }
 
@@ -1997,19 +2042,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         }
     }
 
-    void TryLoadInMemoryCollections() {
+    void TryLoadInMemoryCollections(bool allowPreloadEviction) {
         if (PendingInMemoryPages.empty()) {
             return;
         }
 
-        const ui64 usage = GetStatAllBytes();
-        ui64 remainBytes = Min(Cache.GetLimit() > usage ? Cache.GetLimit() - usage : 0, // available in cache
-            Config.GetInMemoryInFlyLimit() > InFlyInMemoryBytes ? Config.GetInMemoryInFlyLimit() - InFlyInMemoryBytes
-                                                                : 0 // available in in-fly limit
-        );
-        // Reserve room for preloads already in flight, or their arrivals would evict each other.
-        const ui64 tierRoomBytes = InMemoryTierRoomBytes();
-        remainBytes = Min(remainBytes, tierRoomBytes > InFlyInMemoryBytes ? tierRoomBytes - InFlyInMemoryBytes : 0);
+        const ui64 cacheLimit = Cache.GetLimit();
+        const ui64 preloadRoom = GetInMemoryPreloadRoomBytes();
+        ui64 room = Min(cacheLimit - Min(cacheLimit, GetStatAllBytes()), preloadRoom);
 
         while (PendingInMemoryPages) {
             auto it = PendingInMemoryPages.begin();
@@ -2036,16 +2076,26 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
 
                 auto* page = EnsurePage(*collection, location, ECacheMode::TryKeepInMemory);
                 if (page->State == PageStateNo) {
-                    if (TPageTraits::GetSize(page) > remainBytes) {
+                    const ui64 pageBytes = TPageTraits::GetSize(page);
+                    if (allowPreloadEviction) {
+                        // Only the first missing page can reserve space before any preload is batched
+                        allowPreloadEviction = false;
+                        if (pageBytes > room && pageBytes <= preloadRoom) {
+                            EvictCachePages(pageBytes);
+                            room =
+                                Min(cacheLimit - Min(cacheLimit, GetStatAllBytes()), preloadRoom);
+                        }
+                    }
+                    if (pageBytes > room) {
                         RemoveAlivePage(page);
                         collection->PageSet.ErasePage(page->Offset);
                         break;
                     }
-                    remainBytes -= TPageTraits::GetSize(page);
+                    room -= pageBytes;
                     page->State = PageStateRequestedAsync;
                     pagesToRequest.push_back(location);
                     pagesToRequestBytes += page->Size;
-                    InFlyInMemoryBytes += TPageTraits::GetSize(page);
+                    InFlyInMemoryBytes += pageBytes;
                 }
 
                 pagesToLoad.erase(locationIt);
@@ -2321,8 +2371,11 @@ public:
         if (Walks.HasActiveWalks()) {
             Walks.Advance();
         }
+        const bool incrementalRegularTrim =
+            Config.GetMaxLimitDecreaseStepBytes() && PendingRegularBytesToKeep != Max<ui64>();
+        const bool allowPreloadEviction = !LimitDecreaseScheduled && !incrementalRegularTrim;
         DoGC();
-        TryLoadInMemoryCollections();
+        TryLoadInMemoryCollections(allowPreloadEviction);
         if (Walks.HasActiveWalks()) {
             Walks.FinishReady();
         }

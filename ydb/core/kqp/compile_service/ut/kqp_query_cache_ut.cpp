@@ -589,6 +589,15 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         cache.Publish(MakeResult("c", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(cache.EraseByUid("c"));
         UNIT_ASSERT(!cache.LookupByQuery(MakeQueryId("SELECT 2"), false));
+
+        // Invalidation erases only the publication its token names: a plan's token never erases a graph,
+        // a graph's token never erases a plan.
+        const auto graphToken = cache.LookupByUid("a", false).GetPreCboEntry()->Info;
+        UNIT_ASSERT(!cache.EraseIfCurrent("a", recompiled));
+        cache.Publish(recompiled, {.OnMiss = ECacheMissPolicy::Skip});
+        UNIT_ASSERT(!cache.EraseIfCurrent("a", graphToken));
+        UNIT_ASSERT(cache.EraseIfCurrent("a", recompiled));
+        UNIT_ASSERT(!cache.LookupByUid("a", false));
     }
 
     // Lookup serves sessions (plans only) and the compile service, and counts the accesses.
@@ -678,7 +687,8 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         const auto replaced = LastTouched(*cache, "s");
         clock.Clock->Advance(TDuration::Seconds(6));
         cache->CountSourceAccesses("s", first.Info, {.Count = 1, .RefreshTtl = true});
-        TQueryCacheWrite staleWrite{.Deliveries = {.Count = 1}, .ExpectedSource = first.Info};
+        // Bound to a source that is gone, a publication writes nothing, not even where a miss would insert.
+        TQueryCacheWrite staleWrite{.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::InsertPrepared, .ExpectedSource = first.Info};
         UNIT_ASSERT(!cache->Publish(plan, staleWrite).Record);
         const auto current = *cache->LookupByUid("s", false).GetPreCboEntry();
         cache->CountSourceAccesses("s", current.Info, {.Count = 1, .RefreshTtl = false});
@@ -804,58 +814,6 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(plan->Uid, "a");
         UNIT_ASSERT_VALUES_EQUAL(Row(*cache, "a").GetAccessCount(), 3);
         UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 60_MB + PlanBytes(plan));
-    }
-
-    // A publication bound to a source record requires that record to still be current.
-    Y_UNIT_TEST(PublishBoundToSource) {
-        TClockFixture clock;
-        auto cache = CreateKqpQueryCache(true, 10, TDuration::Zero());
-        const auto plan = MakeResult("s", "SELECT s");
-        const auto graph = MakePreCboGraph(4);
-        cache->Publish(plan, {.PreCboGraph = graph, .OnMiss = ECacheMissPolicy::Insert});
-        const auto source = cache->LookupByUid("s", false).GetPreCboEntry()->Info;
-
-        // The source is gone: nothing is inserted even where a miss would insert.
-        UNIT_ASSERT(cache->EraseByUid("s"));
-        UNIT_ASSERT(!cache->Publish(plan, {.OnMiss = ECacheMissPolicy::InsertPrepared, .ExpectedSource = source}).Record);
-        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);
-
-        // Another publication took the UID: the late one neither replaces it nor counts.
-        cache->Publish(plan, {.OnMiss = ECacheMissPolicy::Insert});
-        UNIT_ASSERT(!cache->Publish(plan, {.PreCboGraph = graph, .Deliveries = {.Count = 3}, .ExpectedSource = source}).Record);
-        UNIT_ASSERT_EQUAL(cache->FindByUid("s", false), plan);
-        UNIT_ASSERT_VALUES_EQUAL(Row(*cache, "s").GetAccessCount(), 0);
-
-        // With the current source the publication replaces it and takes over the counter.
-        cache->Publish(plan, {.PreCboGraph = graph, .Deliveries = {.Count = 1}});
-        const auto current = cache->LookupByUid("s", false).GetPreCboEntry()->Info;
-        UNIT_ASSERT_EQUAL(cache->Publish(plan, {.Deliveries = {.Count = 2}, .ExpectedSource = current}).Record.GetPlan(), plan);
-        UNIT_ASSERT_VALUES_EQUAL(Row(*cache, "s").GetAccessCount(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(plan));
-    }
-
-    // Session invalidation and schema rejections carry a token of what was delivered: only that
-    // publication is erased, a plan token never erases a graph and a graph token never erases a plan.
-    Y_UNIT_TEST(EraseIfCurrentMatchesDeliveredPublication) {
-        TClockFixture clock;
-        auto cache = CreateKqpQueryCache(true, 10, TDuration::Zero());
-        const auto plan = MakeResult("s", "SELECT s");
-        cache->Publish(plan, {.PreCboGraph = MakePreCboGraph(4), .OnMiss = ECacheMissPolicy::Insert});
-        const auto source = cache->LookupByUid("s", false).GetPreCboEntry()->Info;
-        UNIT_ASSERT(!cache->EraseIfCurrent("s", plan));
-        UNIT_ASSERT(cache->LookupByUid("s", false).GetPreCboEntry());
-
-        cache->Publish(plan, {.ExpectedSource = source});
-        UNIT_ASSERT_EQUAL(cache->FindByUid("s", false), plan);
-        UNIT_ASSERT(!cache->EraseIfCurrent("s", source));
-        UNIT_ASSERT(!cache->EraseIfCurrent("s", MakeResult("s", "SELECT s")));
-        UNIT_ASSERT(cache->EraseIfCurrent("s", plan));
-        UNIT_ASSERT(!cache->EraseIfCurrent("s", plan));
-
-        cache->Publish(plan, {.PreCboGraph = MakePreCboGraph(4), .OnMiss = ECacheMissPolicy::Insert});
-        UNIT_ASSERT(cache->EraseIfCurrent("s", cache->LookupByUid("s", false).GetPreCboEntry()->Info));
-        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0);
     }
 
     // V1 stores plans only and leaves the access count to the session.

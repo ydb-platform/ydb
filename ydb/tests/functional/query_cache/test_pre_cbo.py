@@ -56,29 +56,52 @@ def read(session, query, parameters=None):
     return rows
 
 
-def test_pre_cbo_reuse_and_schema_change(pool, ydb_root):
+def test_text_query_graph_lifecycle(pool, ydb_root):
     execute = pool.execute_with_retries
-    execute("CREATE TABLE items (id Int64 NOT NULL, value Int64, PRIMARY KEY (id))")
+    schema = "(id Int64 NOT NULL, value Int64, PRIMARY KEY (id))"
+    execute(f"CREATE TABLE items {schema}")
     execute("UPSERT INTO items (id, value) VALUES (1, 10), (2, 20)")
     query = "DECLARE $id AS Int64; SELECT * FROM items WHERE id = $id"
 
-    with pool.checkout() as session:
-        def item(key):
-            row, = read(session, query, {"$id": TypedValue(key, PrimitiveType.Int64)})
-            return row
+    def item(session, key):
+        return read(session, query, {"$id": TypedValue(key, PrimitiveType.Int64)})
 
-        assert item(1) == {"id": 1, "value": 10}
+    with pool.checkout() as session:
+        # One graph serves other parameter values and survives a data change.
+        assert item(session, 1) == [{"id": 1, "value": 10}]
         cold = cached_query(pool, ydb_root, query)
-        assert item(2) == {"id": 2, "value": 20}
+        assert item(session, 2) == [{"id": 2, "value": 20}]
         execute("UPSERT INTO items (id, value) VALUES (1, 30)")
-        assert item(1) == {"id": 1, "value": 30}
+        assert item(session, 1) == [{"id": 1, "value": 30}]
         warm = cached_query(pool, ydb_root, query)
         assert publication(warm) == publication(cold)
         assert warm.AccessCount == cold.AccessCount + 2
 
+        # A temp table that shadows the name: its session reads its own table, the shared record stays.
+        with pool.checkout() as private:
+            list(private.execute(f"CREATE TEMP TABLE items {schema}"))
+            list(private.execute("UPSERT INTO items (id, value) VALUES (1, 99)"))
+            assert item(private, 1) == [{"id": 1, "value": 99}]
+            # The session goes back to the pool: drop the temp table, or a later DROP may hit it.
+            list(private.execute("DROP TABLE items"))
+        assert item(session, 1) == [{"id": 1, "value": 30}]
+        assert publication(cached_query(pool, ydb_root, query)) == publication(cold)
+
+        # A new column: the graph bound to the old schema version is not reused for it.
         execute("ALTER TABLE items ADD COLUMN extra Uint64")
         execute("UPSERT INTO items (id, extra) VALUES (1, 42)")
-        assert item(1) == {"id": 1, "value": 30, "extra": 42}
+        assert item(session, 1) == [{"id": 1, "value": 30, "extra": 42}]
+
+        # The table dropped and created again at the same path: a new publication, reused afterwards.
+        before = cached_query(pool, ydb_root, query)
+        execute("DROP TABLE items")
+        execute(f"CREATE TABLE items {schema}")
+        execute("UPSERT INTO items (id, value) VALUES (1, 50)")
+        assert item(session, 1) == [{"id": 1, "value": 50}]
+        replaced = cached_query(pool, ydb_root, query)
+        assert publication(replaced) != publication(before)
+        assert item(session, 1) == [{"id": 1, "value": 50}]
+        assert cached_query(pool, ydb_root, query).AccessCount == replaced.AccessCount + 1
 
 
 def test_prepared_uid_reuses_single_graph(pool, ydb_root, ydb_client_session):
@@ -98,43 +121,3 @@ def test_prepared_uid_reuses_single_graph(pool, ydb_root, ydb_client_session):
     warm, = cached_queries(pool, ydb_root, query)
     assert publication(warm) == publication(entries[0])
     assert warm.AccessCount == entries[0].AccessCount + 2
-
-
-def test_pre_cbo_recreated_table(pool, ydb_root):
-    execute = pool.execute_with_retries
-    create = "CREATE TABLE recreated (id Int64 NOT NULL, value Int64, PRIMARY KEY (id))"
-    query = "SELECT value FROM recreated WHERE id = 1"
-    execute(create)
-    execute("UPSERT INTO recreated (id, value) VALUES (1, 10)")
-
-    with pool.checkout() as reader:
-        assert read(reader, query) == [{"value": 10}]
-        original = cached_query(pool, ydb_root, query)
-        # Keep the reader idle until the new table exists at the same path.
-        execute("DROP TABLE recreated")
-        execute(create)
-        execute("UPSERT INTO recreated (id, value) VALUES (1, 20)")
-
-        assert read(reader, query) == [{"value": 20}]
-        replaced = cached_query(pool, ydb_root, query)
-        assert publication(replaced) != publication(original)
-        assert read(reader, query) == [{"value": 20}]
-        warm = cached_query(pool, ydb_root, query)
-        assert publication(warm) == publication(replaced)
-        assert warm.AccessCount == replaced.AccessCount + 1
-
-
-def test_pre_cbo_temp_table_isolation(pool, ydb_root):
-    schema = "(id Int64 NOT NULL, value Int64, PRIMARY KEY (id))"
-    query = "SELECT value FROM shadowed WHERE id = 1"
-    pool.execute_with_retries(f"CREATE TABLE shadowed {schema}")
-    pool.execute_with_retries("UPSERT INTO shadowed (id, value) VALUES (1, 10)")
-
-    with pool.checkout() as shared, pool.checkout() as private:
-        assert read(shared, query) == [{"value": 10}]
-        original = cached_query(pool, ydb_root, query)
-        list(private.execute(f"CREATE TEMP TABLE shadowed {schema}"))
-        list(private.execute("UPSERT INTO shadowed (id, value) VALUES (1, 99)"))
-        assert read(private, query) == [{"value": 99}]
-        assert read(shared, query) == [{"value": 10}]
-        assert publication(cached_query(pool, ydb_root, query)) == publication(original)

@@ -399,7 +399,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
             if (CancelledIndexes.contains(name)) {
-                NotReplicatedIndexes.push_back(name);
+                NotReplicatedIndexes.push_back({name, TString(IndexBuildCancelledReason)});
                 continue;
             }
 

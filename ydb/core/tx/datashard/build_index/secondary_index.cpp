@@ -778,8 +778,9 @@ private:
             return false;
         }
         const ui64 common = WorkingMemory;
-        // The reader bounds the number of contexts by encoded bytes. Include decoder
-        // vectors, temporary node arrays and the graph traversal on the ordinary heap.
+        // In compiler-generated programs each child consumes at least one encoded byte.
+        // Account for decoder vectors, temporary node arrays and graph traversal on the
+        // ordinary heap. The scoped allocator limit covers only allocator-owned memory.
         constexpr ui64 PreparationBytesPerProgramByte = 192;
         if (!add(bytecodeBytes, PreparationBytesPerProgramByte)) {
             return false;

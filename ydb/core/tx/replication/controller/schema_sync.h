@@ -3,6 +3,7 @@
 #include "replication.h"
 
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
 #include <util/generic/map.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
@@ -62,6 +63,7 @@ struct TSchemaSyncState {
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);
     TSchemaObject* FindByTargetId(ui64 targetId);
+    THashMap<ui64, TString> CollectTopicIssues() const;
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
 

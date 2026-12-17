@@ -753,6 +753,62 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
         return true;
     }
 
+<<<<<<< HEAD
+=======
+    void CreateCompressedStream(TTestWithReboots& t, const TMaybe<i32>& compressionLevel) {
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            {
+                TInactiveZone inactive(activeZone);
+                TestCreateTable(runtime, ++t.TxId, "/MyRoot", R"(
+                    Name: "Table"
+                    Columns { Name: "key" Type: "Uint64" }
+                    Columns { Name: "value" Type: "Uint64" }
+                    KeyColumnNames: ["key"]
+                )");
+                t.TestEnv->TestWaitNotification(runtime, t.TxId);
+            }
+
+            NKikimrSchemeOp::TCdcStreamDescription streamDesc;
+            streamDesc.SetName("Stream");
+            streamDesc.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
+            streamDesc.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
+            streamDesc.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionZstd);
+            if (compressionLevel) {
+                streamDesc.SetCompressionLevel(*compressionLevel);
+            }
+
+            TString strDesc;
+            UNIT_ASSERT_C(google::protobuf::TextFormat::PrintToString(streamDesc, &strDesc),
+                "protobuf serialization failed");
+
+            TestCreateCdcStream(runtime, ++t.TxId, "/MyRoot", Sprintf(R"(
+                TableName: "Table"
+                StreamDescription { %s }
+            )", strDesc.c_str()));
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            }
+
+            const auto describe = DescribePrivatePath(runtime, "/MyRoot/Table/Stream");
+            const auto& persisted = describe.GetPathDescription().GetCdcStreamDescription();
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(persisted.GetCompression()),
+                static_cast<ui32>(NKikimrSchemeOp::ECdcStreamCompressionZstd));
+            UNIT_ASSERT_VALUES_EQUAL(persisted.GetCompressionLevel(), compressionLevel.GetOrElse(3));
+        });
+    }
+
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithZstdDefaultLevel, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
+        CreateCompressedStream(t, Nothing());
+    }
+
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithZstdExplicitLevel, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
+        CreateCompressedStream(t, 7);
+    }
+
+>>>>>>> 07e453ac778 (fix replication : isolate topic partition errors and prevent duplicate CDC registration (#63097))
     void CheckRegistrations(TTestActorRuntime& runtime, ui32 tablePartitionCount,
             const TVector<TVector<ui32>>& shardsByPartition, const TVector<ui64>& retiredShards = {})
     {
@@ -786,7 +842,11 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
     }
 
     void SplitTable(TTestWithReboots& t, const TString& cdcStreamDesc, bool withNeighbor = false) {
+<<<<<<< HEAD
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+=======
+        RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
+>>>>>>> 07e453ac778 (fix replication : isolate topic partition errors and prevent duplicate CDC registration (#63097))
             NKikimrScheme::TEvDescribeSchemeResult initialTableDesc;
             {
                 TInactiveZone inactive(activeZone);
@@ -936,7 +996,11 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
 
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS_TWIN(RacySplitTableAndCreateStream, 2, 1, false, KeyRange) {
         t.GetTestEnvOptions().EnableCdcKeyRangePartitioning(KeyRange);
+<<<<<<< HEAD
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+=======
+        RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
+>>>>>>> 07e453ac778 (fix replication : isolate topic partition errors and prevent duplicate CDC registration (#63097))
             {
                 TInactiveZone inactive(activeZone);
                 TestCreateTable(runtime, ++t.TxId, "/MyRoot", R"(

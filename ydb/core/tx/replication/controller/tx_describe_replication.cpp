@@ -484,10 +484,12 @@ public:
             }
         }
 
+        THashMap<ui64, TString> topicIssues;
         if (IsSchemaSync(replication->GetConfig())) {
             auto& schemaSync = *reply->Record.MutableSchemaSync();
             schemaSync.SetEnabled(true);
             replication->GetSchemaSync().Serialize(schemaSync);
+            topicIssues = replication->GetSchemaSync().CollectTopicIssues();
         }
 
         std::optional<TInitialScanProgress> totalScanProgress(std::in_place);
@@ -564,6 +566,7 @@ public:
                 item.SetLagMilliSeconds(lag->MilliSeconds());
             }
 <<<<<<< HEAD
+<<<<<<< HEAD
             for (const auto& index : target->GetNotReplicatedIndexes()) {
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
@@ -576,12 +579,24 @@ public:
 <<<<<<< HEAD
 >>>>>>> ad85e0130db (feat: report per-item issues in an async replication description (#60892))
 =======
+=======
+            const auto addIssue = [&](const TString& message) {
+                auto& issue = *item.AddIssues();
+                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+                issue.set_message(message);
+            };
+            if (target->GetIssue()) {
+                addIssue(target->GetIssue());
+>>>>>>> 07e453ac778 (fix replication : isolate topic partition errors and prevent duplicate CDC registration (#63097))
             } else if (const auto* heldError = replication->GetHeldError(tid)) {
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
                 TString message = TStringBuilder() << "Worker stopped, waiting for a schema sync round: " << *heldError;
                 issue.set_message(TruncatedIssue(message));
 >>>>>>> 31a1b7e8741 (fix: show a held worker error in async replication describe (#63124))
+            }
+            if (const auto* issue = topicIssues.FindPtr(tid); issue && *issue != target->GetIssue()) {
+                addIssue(*issue);
             }
             for (const auto& index : target->GetNotReplicatedIndexes()) {
                 auto& issue = *item.AddIssues();

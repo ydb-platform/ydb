@@ -1121,9 +1121,13 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuthResultOk
                 SLIBigLatency.Inc();
             }
         }
+        const bool skipRestrictedTopics = AppData(ctx)->FeatureFlags.GetEnableSkipReadTopicsWithRestrictedWriteMode();
         std::optional<NPQ::TWriteModeError> firstWriteModeError;
         for (const auto& [name, t] : ev->Get()->TopicAndTablets) { // TODO: return something from Init and Auth Actor (Full Path - ?)
             if (auto error = NPQ::GetWriteModeError(t.WriteMode)) {
+                if (!skipRestrictedTopics) {
+                    return CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
+                }
                 LOG_I("Skipping topic with restricted write mode",
                     {"topic", t.TopicNameConverter->GetPrimaryPath()},
                     {"reason", error->Reason});

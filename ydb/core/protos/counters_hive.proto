@@ -220,4 +220,8 @@ enum ETxTypes {
     TXTYPE_MON_NODE_INFO = 76                             [(TxTypeOpts) = {Name: "TxMonNodeInfo"}];
     TXTYPE_REASSIGN_TABLETS = 77                          [(TxTypeOpts) = {Name: "TxReassignTablets"}];
     TXTYPE_CREATE_TABLET_BATCH = 78                       [(TxTypeOpts) = {Name: "TxCreateTabletBatch"}];
+    TXTYPE_READ_INITIAL_BOOT = 79                         [(TxTypeOpts) = {Name: "TxReadInitialBoot"}];
+    TXTYPE_DELETE_TABLET_BATCH = 80                       [(TxTypeOpts) = {Name: "TxDeleteTabletBatch"}];
+    TXTYPE_PROCESS_DELETE_QUEUE = 81 [(TxTypeOpts) = {Name: "TxProcessDeleteQueue"}];
+    TXTYPE_ADVANCE_BACKUP_CREATE_FENCE = 82 [(TxTypeOpts) = {Name: "TxAdvanceBackupCreateFence"}];
 }

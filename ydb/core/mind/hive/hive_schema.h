@@ -359,6 +359,15 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, StoragePool, Status>;
     };
 
+    struct BackupCreateFence : Table<24> {
+        struct Owner : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Generation : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct Round : Column<3, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<Owner>;
+        using TColumns = TableColumns<Owner, Generation, Round>;
+    };
+
     using TTables = SchemaTables<
                                 State,
                                 Tablet,
@@ -377,6 +386,7 @@ struct Schema : NIceDb::Schema {
                                 TabletAvailabilityRestrictions,
                                 OperationsLog,
                                 BridgePile,
+                                BackupCreateFence,
                                 Group
                                 >;
     using TSettings = SchemaSettings<

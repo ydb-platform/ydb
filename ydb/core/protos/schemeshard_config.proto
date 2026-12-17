@@ -50,4 +50,7 @@ message TSchemeShardConfig {
 
     // Maximum wait for initial HNSW graph construction. On expiry, use scan fallback.
     optional uint32 HnswIndexBuildWaitTimeoutSeconds = 12 [default = 7200];
+
+    // Shared by all paced exports from this SchemeShard to the same Hive.
+    optional uint32 MaxBackupCreateBatchesInFlightPerHive = 14 [default = 2];
 }

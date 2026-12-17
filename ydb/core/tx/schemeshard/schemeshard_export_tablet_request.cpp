@@ -2,7 +2,7 @@
 #include "schemeshard_private.h"
 
 #include <ydb/core/base/hive.h>
-#include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/log.h>
 #include <util/generic/hash_set.h>
@@ -25,7 +25,12 @@ class TWorker : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TW
     ui64 LookupTabletId = 0;
     THashSet<ui64> Expected;
     THolder<IEventBase> Request;
-    TActorId Pipe;
+    NKikimrTx::TMessageSeqNo Fence;
+    const TActorId PipeCache = MakePipePerNodeCacheID(EPipePerNodeCache::Leader);
+
+    void SendToHive(IEventBase* event) {
+        Send(PipeCache, new TEvPipeCache::TEvForward(event, Hive, /* subscribe */ true));
+    }
 
     void Finish(THolder<TResult> result) {
         Send(Owner, result.Release());
@@ -59,6 +64,19 @@ class TWorker : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TW
         Finish(std::move(result));
     }
 
+    void Handle(TEvHive::TEvAdvanceBackupCreateFenceReply::TPtr& ev) {
+        if (!Request || !Fence.HasGeneration()) {
+            return;
+        }
+        const auto& reply = ev->Get()->Record;
+        if (!reply.HasStatus() || reply.GetStatus() != NKikimrProto::OK || reply.GetOwner() != ShardOwner
+                || reply.GetOrigin() != Hive || reply.GetSeqNo().GetGeneration() != Fence.GetGeneration()
+                || reply.GetSeqNo().GetRound() != Fence.GetRound()) {
+            return Fail(TResult::EStatus::Retry, "Unconfirmed backup create fence");
+        }
+        SendToHive(Request.Release());
+    }
+
     void Handle(TEvHive::TEvCreateTabletReply::TPtr& ev) {
         auto& record = ev->Get()->Record;
         if (Step == EStep::Lookup) {
@@ -73,8 +91,7 @@ class TWorker : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TW
             }
             Step = EStep::Inspect;
             LookupTabletId = record.GetTabletID();
-            NTabletPipe::SendData(TActivationContext::AsActorContext(), Pipe,
-                new TEvHive::TEvRequestHiveInfo(LookupTabletId, false));
+            SendToHive(new TEvHive::TEvRequestHiveInfo(LookupTabletId, false));
             return;
         }
         if (Step != EStep::Create) {
@@ -122,8 +139,7 @@ class TWorker : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TW
             return CleanupTargetMissing();
         }
         Step = EStep::Delete;
-        NTabletPipe::SendData(TActivationContext::AsActorContext(), Pipe,
-            new TEvHive::TEvDeleteTablet(ShardOwner, tablet.GetTabletOwner().GetOwnerIdx(), tablet.GetTabletID(), 0));
+        SendToHive(new TEvHive::TEvDeleteTablet(ShardOwner, tablet.GetTabletOwner().GetOwnerIdx(), tablet.GetTabletID(), 0));
     }
 
     void Handle(TEvHive::TEvDeleteTabletReply::TPtr& ev) {
@@ -140,18 +156,12 @@ class TWorker : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TW
         Finish(std::move(result));
     }
 
-    void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
-        if (ev->Get()->Status != NKikimrProto::OK) {
-            Fail(TResult::EStatus::Retry, "Hive pipe connection failed");
-        }
-    }
-
     STRICT_STFUNC(StateWork,
+        hFunc(TEvHive::TEvAdvanceBackupCreateFenceReply, Handle);
         hFunc(TEvHive::TEvCreateTabletReply, Handle);
         hFunc(TEvHive::TEvResponseHiveInfo, Handle);
         hFunc(TEvHive::TEvDeleteTabletReply, Handle);
-        hFunc(TEvTabletPipe::TEvClientConnected, Handle);
-        case TEvTabletPipe::TEvClientDestroyed::EventType:
+        case TEvPipeCache::TEvDeliveryProblem::EventType:
         case TEvents::TEvWakeup::EventType:
             Fail(TResult::EStatus::Retry, "Hive pipe disconnected or timed out");
             break;
@@ -161,7 +171,7 @@ class TWorker : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TW
 
 public:
     TWorker(TActorId owner, ui64 hive, const NKikimrHive::TEvCreateTablet& range,
-            TArrayRef<const ui32> offsets, bool sparse)
+            TArrayRef<const ui32> offsets, bool sparse, const NKikimrTx::TMessageSeqNo& seqNo)
         : Owner(owner)
         , Hive(hive)
         , ShardOwner(range.GetOwner())
@@ -170,6 +180,9 @@ public:
     {
         auto request = MakeHolder<TEvHive::TEvCreateTablet>();
         request->Record = range;
+        if (seqNo.HasGeneration()) {
+            *request->Record.MutableBackupCreateSeqNo() = seqNo;
+        }
         if (sparse) {
             request->Record.ClearCount();
             request->Record.ClearOwnerIdx();
@@ -190,6 +203,7 @@ public:
         , ShardOwner(target.ShardOwner)
         , ObjectId(target.ObjectId)
         , CurrentHive(target.CurrentHive)
+        , Fence(target.Fence)
     {
         Expected.insert(target.OwnerIdx);
         if (target.TabletId) {
@@ -202,15 +216,21 @@ public:
         }
     }
 
-    void Bootstrap(const TActorContext& ctx) {
+    void Bootstrap() {
         Become(&TThis::StateWork);
-        Pipe = Register(NTabletPipe::CreateClient(SelfId(), Hive));
-        NTabletPipe::SendData(ctx, Pipe, Request.Release());
+        if (Fence.HasGeneration()) {
+            auto fence = MakeHolder<TEvHive::TEvAdvanceBackupCreateFence>();
+            fence->Record.SetOwner(ShardOwner);
+            *fence->Record.MutableSeqNo() = Fence;
+            SendToHive(fence.Release());
+        } else {
+            SendToHive(Request.Release());
+        }
         Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup());
     }
 
     void PassAway() override {
-        NTabletPipe::CloseClient(TActivationContext::AsActorContext(), Pipe);
+        Send(PipeCache, new TEvPipeCache::TEvUnlink(Hive));
         TActorBootstrapped::PassAway();
     }
 };
@@ -218,8 +238,8 @@ public:
 } // namespace
 
 IActor* CreateTabletBatchRequest(TActorId owner, ui64 hive, const NKikimrHive::TEvCreateTablet& range,
-        TArrayRef<const ui32> offsets, bool sparse) {
-    return new TWorker(owner, hive, range, offsets, sparse);
+        TArrayRef<const ui32> offsets, bool sparse, const NKikimrTx::TMessageSeqNo& seqNo) {
+    return new TWorker(owner, hive, range, offsets, sparse, seqNo);
 }
 
 IActor* CreateTabletCleanupRequest(TActorId owner, ui64 hive, const TCleanupTarget& target) {

@@ -55,6 +55,8 @@ namespace NKikimr {
             EvSetDown,
             EvShrinkStoragePool,
 
+            EvAdvanceBackupCreateFence,
+
             // replies
             EvBootTabletReply = EvBootTablet + 512,
             EvCreateTabletReply,
@@ -97,11 +99,16 @@ namespace NKikimr {
             EvShrinkStoragePoolReply,
             EvShrinkStoragePoolDone,
 
+            EvAdvanceBackupCreateFenceReply,
+
             EvEnd
         };
 
         static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_HIVE),
             "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_HIVE)");
+
+        struct TEvAdvanceBackupCreateFence : TEventPB<TEvAdvanceBackupCreateFence, NKikimrHive::TEvAdvanceBackupCreateFence, EvAdvanceBackupCreateFence> {};
+        struct TEvAdvanceBackupCreateFenceReply : TEventPB<TEvAdvanceBackupCreateFenceReply, NKikimrHive::TEvAdvanceBackupCreateFenceReply, EvAdvanceBackupCreateFenceReply> {};
 
         struct TEvBootTablet : public TEventPB<TEvBootTablet, NKikimrHive::TEvBootTablet, EvBootTablet> {
             TEvBootTablet()

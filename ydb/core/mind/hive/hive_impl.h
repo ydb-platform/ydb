@@ -204,6 +204,7 @@ protected:
     friend class TTxReassignGroups;
     friend class TTxReassignGroupsOnDecommit;
     friend class TTxStartTablet;
+    friend class TTxAdvanceBackupCreateFence;
     friend class TTxCreateTablet;
     friend class TTxCutTabletHistory;
     friend class TTxBlockStorageResult;
@@ -686,6 +687,7 @@ protected:
     void Cleanup();
     void MaybeLoadEverything();
 
+    void Handle(TEvHive::TEvAdvanceBackupCreateFence::TPtr&);
     void Handle(TEvHive::TEvCreateTablet::TPtr&);
     void Handle(TEvHive::TEvAdoptTablet::TPtr&);
     void Handle(TEvHive::TEvStopTablet::TPtr&);

@@ -3367,6 +3367,16 @@
                 "ColumnId": 23,
                 "ColumnName": "EnableTableChecksum",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 24,
+                "ColumnName": "Paced",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 25,
+                "ColumnName": "PrepareStartedMs",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -3395,7 +3405,9 @@
                     20,
                     21,
                     22,
-                    23
+                    23,
+                    24,
+                    25
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -10897,6 +10909,64 @@
                     4,
                     5,
                     6
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 143,
+        "TableName": "ExportPreparedTabletBatches",
+        "TableKey": [
+            1,
+            2,
+            3
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "ExportId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "ItemIdx",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "BatchIdx",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "Batch",
+                "ColumnType": "String"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    4
                 ],
                 "RoomID": 0,
                 "Codec": 0,

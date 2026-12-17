@@ -11,6 +11,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/grpc_services/rpc_export_base.h>
 #include <ydb/core/kesus/tablet/events.h>
@@ -484,16 +485,16 @@ namespace {
             return request;
         }
 
-        ui64 StartCompletionMarkerExport(bool autoDropping = true) {
+        ui64 StartCompletionMarkerExport(bool autoDropping = true, ui32 partitions = 2) {
             Env();
             Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(autoDropping);
-            TestCreateTable(Runtime(), 100, "/MyRoot", R"(
+            TestCreateTable(Runtime(), 100, "/MyRoot", Sprintf(R"(
                 Name: "Table"
                 Columns { Name: "key" Type: "Uint32" }
                 Columns { Name: "value" Type: "Utf8" }
                 KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )");
+                UniformPartitionsCount: %u
+            )", partitions));
             Env().TestWaitNotification(Runtime(), 100);
             TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
                 ExportToS3Settings {
@@ -2803,6 +2804,494 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             UNIT_ASSERT_VALUES_EQUAL(tablets.contains(std::pair<ui64, ui64>{range.GetOwner(), 100}), objectId != 23);
             UNIT_ASSERT(tablets.contains(std::pair<ui64, ui64>{range.GetOwner(), 101}));
         }
+    }
+
+    Y_UNIT_TEST(PacedCopyRetriesFailedIndicesAndReusesTablets) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        TVector<NKikimrHive::TEvCreateTablet> requests;
+        auto requestObserver = Runtime().AddObserver<NKikimr::TEvHive::TEvCreateTablet>([&](auto& ev) {
+            if (ev->Get()->Record.GetIsBackup()) {
+                requests.push_back(ev->Get()->Record);
+            }
+        });
+        bool injected = false;
+        auto replyObserver = Runtime().AddObserver<NKikimr::TEvHive::TEvCreateTabletReply>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!injected && record.ResultsSize() == 2) {
+                auto* result = record.MutableResults(0);
+                result->SetStatus(NKikimrProto::TRYLATER);
+                result->ClearTabletID();
+                record.MutableResults()->SwapElements(0, 1);
+                injected = true;
+            }
+        });
+        const auto id = StartCompletionMarkerExport();
+        Env().TestWaitNotification(Runtime(), id);
+        TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        CheckCompletionMarkerContents(id);
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(requests[0].GetCount(), 2);
+        UNIT_ASSERT(!requests[1].HasCount() && !requests[1].HasOwnerIdx());
+        UNIT_ASSERT_VALUES_EQUAL(requests[1].OwnerIdxsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(requests[1].GetOwnerIdxs(0), requests[0].GetOwnerIdx());
+        UNIT_ASSERT_VALUES_EQUAL(requests[0].GetObjectId(), requests[1].GetObjectId());
+    }
+
+    Y_UNIT_TEST_TWIN(PacedCopyReplaysReservedRangeAfterSchemeShardRestart, ShrinkBatch) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        TVector<NKikimrHive::TEvCreateTablet> creates;
+        auto observer = Runtime().template AddObserver<NKikimr::TEvHive::TEvCreateTablet>([&](auto& ev) {
+            if (ev->Get()->Record.GetIsBackup()) {
+                creates.push_back(ev->Get()->Record);
+            }
+        });
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvPreparedTabletsResult> committed(Runtime());
+        const auto id = StartCompletionMarkerExport();
+        Runtime().WaitFor("Hive created reserved tablets", [&] { return !committed.empty(); });
+        committed.Stop();
+        if (ShrinkBatch) {
+            Runtime().GetAppData().HiveConfig.SetMaxCreateTabletBatchSize(1);
+        }
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        committed.Unblock();
+        Env().TestWaitNotification(Runtime(), id);
+        TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        CheckCompletionMarkerContents(id);
+        UNIT_ASSERT_VALUES_EQUAL(creates.size(), ShrinkBatch ? 3 : 2);
+        UNIT_ASSERT_VALUES_EQUAL(creates[0].GetCount(), 2);
+        UNIT_ASSERT(creates[0].GetBackupCreateSeqNo().GetGeneration());
+        for (size_t i = 1; i < creates.size(); ++i) {
+            UNIT_ASSERT(creates[i].GetBackupCreateSeqNo().GetGeneration() > creates[0].GetBackupCreateSeqNo().GetGeneration());
+            UNIT_ASSERT(creates[i].GetBackupCreateSeqNo().GetRound());
+        }
+        if (ShrinkBatch) {
+            for (ui32 offset : xrange(2)) {
+                const auto& replay = creates[1 + offset];
+                UNIT_ASSERT(!replay.HasCount() && !replay.HasOwnerIdx());
+                UNIT_ASSERT_VALUES_EQUAL(replay.OwnerIdxsSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(replay.GetOwnerIdxs(0), creates[0].GetOwnerIdx() + offset);
+                UNIT_ASSERT_VALUES_EQUAL(replay.GetObjectId(), creates[0].GetObjectId());
+            }
+        } else {
+            // The reservation is stable. Only the identity of the attempt changes.
+            creates[0].ClearBackupCreateSeqNo();
+            creates[1].ClearBackupCreateSeqNo();
+            UNIT_ASSERT_VALUES_EQUAL(creates[0].SerializeAsString(), creates[1].SerializeAsString());
+        }
+    }
+
+    Y_UNIT_TEST(PacedCopySharesCreateWindowBetweenExports) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        Runtime().GetAppData().SchemeShardConfig.SetMaxBackupCreateBatchesInFlightPerHive(1);
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvPreparedTabletsResult> results(Runtime());
+        auto first = StartCompletionMarkerExport();
+        Runtime().WaitFor("first create occupies the slot", [&] { return !results.empty(); });
+        bool secondPreparing = false;
+        auto observer = Runtime().AddObserver<NKikimr::NSchemeShard::TEvPrivate::TEvDispatchPreparedTablets>([&](auto& ev) {
+            if (ev->Get()->ExportId == 102) {
+                secondPreparing = true;
+            }
+        });
+        TestExport(Runtime(), 102, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "second" }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("second export has reserved its shards", [&] { return secondPreparing; });
+        Runtime().SimulateSleep(TDuration::MilliSeconds(25));
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        results.Unblock(1);
+        Runtime().WaitFor("second export acquired the released slot", [&] { return !results.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(results.front()->Get()->Reply.ResultsSize(), 2);
+        results.Stop().Unblock();
+        for (ui64 id : {ui64(first), ui64(102)}) {
+            Env().TestWaitNotification(Runtime(), id);
+            TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        }
+    }
+
+    Y_UNIT_TEST(PacedConcurrentExportsRetryAnOutOfOrderCreate) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        Runtime().GetAppData().SchemeShardConfig.SetMaxBackupCreateBatchesInFlightPerHive(2);
+        TBlockEvents<TEvHive::TEvCreateTablet> held(Runtime(), [](const auto& ev) {
+            return ev->Get()->Record.GetIsBackup() && ev->Get()->Record.HasCount();
+        });
+        const auto firstExport = StartCompletionMarkerExport(true, 1);
+        Runtime().WaitFor("first export sent its create", [&] { return !held.empty(); });
+        held.Stop();
+        const auto first = held.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(first.GetCount(), 1);
+        ui64 secondIndex = 0;
+        ui64 secondRound = 0;
+        bool secondCreated = false;
+        bool firstRetried = false;
+        bool firstRejected = false;
+        auto requests = Runtime().AddObserver<TEvHive::TEvCreateTablet>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (!record.GetIsBackup() || record.GetOwner() != first.GetOwner()) {
+                return;
+            }
+            const auto& seq = record.GetBackupCreateSeqNo();
+            if (record.HasCount() && record.GetOwnerIdx() != first.GetOwnerIdx()) {
+                UNIT_ASSERT_VALUES_EQUAL(seq.GetGeneration(), first.GetBackupCreateSeqNo().GetGeneration());
+                UNIT_ASSERT(seq.GetRound() > first.GetBackupCreateSeqNo().GetRound());
+                secondIndex = record.GetOwnerIdx();
+                secondRound = seq.GetRound();
+            } else if (record.OwnerIdxsSize() == 1 && record.GetOwnerIdxs(0) == first.GetOwnerIdx()) {
+                UNIT_ASSERT(firstRejected);
+                UNIT_ASSERT_VALUES_EQUAL(seq.GetGeneration(), first.GetBackupCreateSeqNo().GetGeneration());
+                UNIT_ASSERT(seq.GetRound() > secondRound);
+                firstRetried = true;
+            }
+        });
+        auto replies = Runtime().AddObserver<TEvHive::TEvCreateTabletReply>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetOwner() != first.GetOwner() || record.ResultsSize() != 1) {
+                return;
+            }
+            const auto& result = record.GetResults(0);
+            if (secondRound && result.GetOwnerIdx() == secondIndex && result.GetStatus() == NKikimrProto::OK) {
+                secondCreated = true;
+            }
+            if (result.GetOwnerIdx() == first.GetOwnerIdx() && result.GetStatus() == NKikimrProto::TRYLATER) {
+                firstRejected = true;
+            }
+        });
+        TestExport(Runtime(), 102, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "second" }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("second export created its tablet first", [&] { return secondCreated; });
+        held.Unblock();
+        for (ui64 id : {firstExport, ui64(102)}) {
+            Env().TestWaitNotification(Runtime(), id);
+            TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        }
+        UNIT_ASSERT(firstRejected && firstRetried);
+    }
+
+    Y_UNIT_TEST(PacedCopyAmbiguousReplyCleansOnlyOwnedTablets) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        TBlockEvents<TEvHive::TEvCreateTablet> creates(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.HasCount();
+        });
+        const auto id = StartCompletionMarkerExport();
+        Runtime().WaitFor("reserved backup range", [&] { return !creates.empty(); });
+        const auto range = creates.front()->Get()->Record;
+        auto existing = MakeHolder<TEvHive::TEvCreateTablet>();
+        existing->Record = range;
+        existing->Record.ClearCount();
+        existing->Record.ClearBackupCreateSeqNo();
+        existing->Record.SetIsBackup(false);
+        existing->Record.SetObjectId(range.GetObjectId() + 10);
+        const auto edge = Runtime().AllocateEdgeActor();
+        ForwardToTablet(Runtime(), TTestTxConfig::Hive, edge, existing.Release());
+        const auto original = Runtime().GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(edge)->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(original.GetStatus(), NKikimrProto::OK);
+
+        bool injected = false;
+        auto observer = Runtime().AddObserver<TEvHive::TEvCreateTabletReply>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.ResultsSize() == 2) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetResults(0).GetStatus(), NKikimrProto::ERROR);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetResults(1).GetStatus(), NKikimrProto::OK);
+                record.ClearResults(); // Hide both the conflict and the successful create.
+                injected = true;
+            }
+        });
+        creates.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), id);
+        TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(injected);
+        const auto& tablets = Env().GetHiveState()->Tablets;
+        UNIT_ASSERT_VALUES_EQUAL(tablets.at({range.GetOwner(), range.GetOwnerIdx()}).TabletId, original.GetTabletID());
+        UNIT_ASSERT(!tablets.contains({range.GetOwner(), range.GetOwnerIdx() + 1}));
+    }
+
+    Y_UNIT_TEST_TWIN(PacedCancellationHandlesCreateFromPreviousSchemeShard, DeliverAfterForget) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        const auto cache = MakePipePerNodeCacheID(EPipePerNodeCache::Leader);
+        const auto hive = TTestTxConfig::Hive;
+        const auto peer = Runtime().AllocateEdgeActor();
+        using TEvMessage = TEvTabletPipe::TEvMessage;
+        TActorId oldServer;
+        {
+            // A second subscriber keeps the old pipe alive across cache rotation.
+            auto watch = Runtime().template AddObserver<TEvMessage>([&](const auto& ev) {
+                const auto* msg = ev->Get();
+                if (msg->Sender == peer && ev->Sender != peer && msg->Type == TEvHive::TEvLookupTablet::EventType) {
+                    oldServer = ev->GetRecipientRewrite();
+                }
+            });
+            Runtime().Send(new IEventHandle(cache, peer, new TEvPipeCache::TEvForward(
+                new TEvHive::TEvLookupTablet(0xf17e, 1), hive, true)));
+            Runtime().template GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(peer);
+        }
+        UNIT_ASSERT(oldServer);
+        auto batch = [](const TEvMessage::TPtr& ev) -> const NKikimrHive::TEvCreateTablet* {
+            const auto* msg = ev->Get();
+            if (ev->Sender == msg->Sender || msg->Type != TEvHive::TEvCreateTablet::EventType || !msg->HasEvent()) {
+                return nullptr;
+            }
+            const auto& request = static_cast<const TEvHive::TEvCreateTablet*>(msg->GetEvent().Get())->Record;
+            return request.GetIsBackup() && (request.HasCount() || request.OwnerIdxsSize()) ? &request : nullptr;
+        };
+        bool held = false;
+        TBlockEvents<TEvMessage> first(Runtime(), [&](const auto& ev) {
+            if (ev->GetRecipientRewrite() != oldServer) {
+                return false;
+            }
+            // Keep subsequent payloads on this pipe behind its first blocked batch.
+            held = held || batch(ev) != nullptr;
+            return held;
+        });
+        const auto id = StartCompletionMarkerExport();
+        Runtime().WaitFor("original batch waiting at old pipe server", [&] { return !first.empty(); });
+        const auto request = *batch(first.front());
+        const auto originalSender = first.front()->Get()->Sender;
+        UNIT_ASSERT_VALUES_EQUAL(request.GetCount(), 2);
+
+        Runtime().Send(new IEventHandle(cache, peer, new TEvPipeCache::TEvForcePipeReconnect(hive)));
+        Runtime().Send(new IEventHandle(cache, peer, new TEvPipeCache::TEvGetTabletNode(hive)));
+        const auto connection = Runtime().template GrabEdgeEventRethrow<TEvPipeCache::TEvGetTabletNodeResult>(peer);
+        UNIT_ASSERT(connection->Get()->NodeId);
+        THashMap<TActorId, TActorId> routes;
+        auto route = Runtime().template AddObserver<TEvMessage>([&](const auto& ev) {
+            if (const auto* req = batch(ev); req && req->GetOwner() == request.GetOwner()) {
+                routes[ev->Get()->Sender] = ev->GetRecipientRewrite();
+            }
+        });
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvPreparedTabletsResult> replay(Runtime(), [](const auto& ev) {
+            return ev->Get()->Reply.ResultsSize() > 0;
+        });
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("recovery created the reserved batch", [&] { return !replay.empty(); });
+        UNIT_ASSERT(replay.front()->Sender != originalSender);
+        const auto* replayServer = routes.FindPtr(replay.front()->Sender);
+        UNIT_ASSERT(replayServer && *replayServer != oldServer);
+        const auto created = replay.front()->Get()->Reply;
+        UNIT_ASSERT_VALUES_EQUAL(created.GetOwner(), request.GetOwner());
+        UNIT_ASSERT_VALUES_EQUAL(created.ResultsSize(), 2);
+        for (ui32 i = 0; i < request.GetCount(); ++i) {
+            const auto& result = created.GetResults(i);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetOwnerIdx(), request.GetOwnerIdx() + i);
+            UNIT_ASSERT(result.GetTabletID());
+        }
+
+        auto deliverOriginal = [&] {
+            bool arrived = false;
+            auto observer = Runtime().template AddObserver<TEvHive::TEvCreateTablet>([&](const auto& ev) {
+                if (ev->Sender == originalSender && ev->Get()->Record.SerializeAsString() == request.SerializeAsString()) {
+                    arrived = true;
+                }
+            });
+            first.Stop().Unblock();
+            Runtime().WaitFor("delayed original reached Hive", [&] { return arrived; });
+        };
+        auto lookup = [&](ui64 index) {
+            const auto edge = Runtime().AllocateEdgeActor();
+            ForwardToTablet(Runtime(), TTestTxConfig::Hive, edge, new TEvHive::TEvLookupTablet(request.GetOwner(), index));
+            const auto response = Runtime().template GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(edge)->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(response.GetOwner(), request.GetOwner());
+            UNIT_ASSERT_VALUES_EQUAL(response.GetOwnerIdx(), index);
+            return response;
+        };
+        if (!DeliverAfterForget) {
+            deliverOriginal();
+            for (const auto& result : created.GetResults()) {
+                const auto found = lookup(result.GetOwnerIdx());
+                UNIT_ASSERT_VALUES_EQUAL(found.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(found.GetTabletID(), result.GetTabletID());
+            }
+        }
+
+        TestCancelExport(Runtime(), 102, "/MyRoot", id);
+        replay.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), id);
+        TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestForgetExport(Runtime(), 103, "/MyRoot", id);
+        Env().TestWaitNotification(Runtime(), id);
+        for (const auto& result : created.GetResults()) {
+            UNIT_ASSERT_VALUES_EQUAL(lookup(result.GetOwnerIdx()).GetStatus(), NKikimrProto::NODATA);
+        }
+        if (DeliverAfterForget) {
+            deliverOriginal();
+            for (const auto& result : created.GetResults()) {
+                const auto found = lookup(result.GetOwnerIdx());
+                if (found.GetStatus() != NKikimrProto::NODATA) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(found.GetStatus(), NKikimrProto::OK, found.ShortDebugString());
+                    UNIT_ASSERT_C(found.GetTabletID(), found.ShortDebugString());
+                    UNIT_FAIL("late create restored a cancelled owner index: " << found.ShortDebugString());
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PacedCancellationFencesAnUndeliveredFirstCreate) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        TBlockEvents<TEvHive::TEvCreateTablet> creates(Runtime(), [](const auto& ev) {
+            const auto& r = ev->Get()->Record;
+            return r.GetIsBackup() && (r.HasCount() || r.OwnerIdxsSize());
+        });
+        const auto id = StartCompletionMarkerExport(true, 1);
+        Runtime().WaitFor("first create waiting at Hive", [&] { return !creates.empty(); });
+        const auto first = creates.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(first.GetCount(), 1);
+        UNIT_ASSERT(!Env().GetHiveState()->Tablets.contains({first.GetOwner(), first.GetOwnerIdx()}));
+
+        bool released = false;
+        bool inspected = false;
+        auto lookups = Runtime().AddObserver<TEvHive::TEvLookupTablet>([&](const auto& ev) {
+            const auto& lookup = ev->Get()->Record;
+            if (lookup.GetOwner() == first.GetOwner() && lookup.GetOwnerIdx() == first.GetOwnerIdx()) {
+                UNIT_ASSERT_C(released, "cleanup inspected the missing key before the fence acknowledgement");
+                inspected = true;
+            }
+        });
+        TBlockEvents<TEvHive::TEvAdvanceBackupCreateFenceReply> acks(Runtime());
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(false);
+        TestCancelExport(Runtime(), 102, "/MyRoot", id);
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("cleanup fence acknowledged by Hive", [&] { return !acks.empty(); });
+        const auto& ack = acks.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(ack.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(ack.GetOwner(), first.GetOwner());
+        UNIT_ASSERT_VALUES_EQUAL(ack.GetOrigin(), TTestTxConfig::Hive);
+        const auto& original = first.GetBackupCreateSeqNo();
+        UNIT_ASSERT(std::make_pair(ack.GetSeqNo().GetGeneration(), ack.GetSeqNo().GetRound())
+            > std::make_pair(original.GetGeneration(), original.GetRound()));
+        released = true;
+        acks.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), id);
+        TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(inspected);
+        TestForgetExport(Runtime(), 103, "/MyRoot", id);
+        Env().TestWaitNotification(Runtime(), id);
+
+        bool arrived = false;
+        auto observe = Runtime().AddObserver<TEvHive::TEvCreateTablet>([&](const auto& ev) {
+            if (ev->Get()->Record.SerializeAsString() == first.SerializeAsString()) {
+                arrived = true;
+            }
+        });
+        creates.Stop().Unblock();
+        Runtime().WaitFor("original create reached Hive after Forget", [&] { return arrived; });
+        const auto edge = Runtime().AllocateEdgeActor();
+        ForwardToTablet(Runtime(), TTestTxConfig::Hive, edge, new TEvHive::TEvLookupTablet(first.GetOwner(), first.GetOwnerIdx()));
+        const auto found = Runtime().GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(edge)->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(found.GetStatus(), NKikimrProto::NODATA, found.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(found.GetOwner(), first.GetOwner());
+        UNIT_ASSERT_VALUES_EQUAL(found.GetOwnerIdx(), first.GetOwnerIdx());
+    }
+
+    Y_UNIT_TEST(PacedCopyCancellationCleansCommittedBatch) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvPreparedTabletsResult> committed(Runtime(), [](auto& ev) {
+            return ev->Get()->Reply.ResultsSize() > 0;
+        });
+        const auto id = StartCompletionMarkerExport();
+        Runtime().WaitFor("Hive created reserved tablets", [&] { return !committed.empty(); });
+        const auto reply = committed.front()->Get()->Reply;
+        UNIT_ASSERT_VALUES_EQUAL(reply.ResultsSize(), 2);
+        TBlockEvents<TEvHive::TEvDeleteTablet> deletes(Runtime());
+        TString caller = "first@builtin";
+        auto identify = Runtime().AddObserver<TEvExport::TEvCancelExportRequest>([&](auto& ev) {
+            ev->Get()->Record.SetUserSID(caller);
+        });
+        TestCancelExport(Runtime(), 102, "/MyRoot", id);
+        committed.Stop().Unblock();
+        Runtime().WaitFor("cleanup requested before retrying cancellation", [&] { return !deletes.empty(); });
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        caller = "retry@builtin";
+        TestCancelExport(Runtime(), 103, "/MyRoot", id);
+        const auto active = TestGetExport(Runtime(), id, "/MyRoot").GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(active.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
+        UNIT_ASSERT_VALUES_EQUAL(active.GetCancelRequestedBy(), "first@builtin");
+
+        deletes.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), id);
+        const auto done = TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::CANCELLED).GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(done.GetCancelRequestedBy(), "first@builtin");
+        for (const auto& entry : reply.GetResults()) {
+            UNIT_ASSERT(!Env().GetHiveState()->Tablets.contains({reply.GetOwner(), entry.GetOwnerIdx()}));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(PacedCancellationRejectsLateCopyProposal, ForgetFirst) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposal(Runtime(), [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() == 1
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables;
+        });
+        const auto id = StartCompletionMarkerExport();
+        Runtime().WaitFor("export sent its copy proposal", [&] { return !proposal.empty(); });
+        const auto tx = proposal.front()->Get()->Record.GetTxId();
+        TestCancelExport(Runtime(), 102, "/MyRoot", id);
+        Env().TestWaitNotification(Runtime(), id);
+        TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        if (ForgetFirst) {
+            TestForgetExport(Runtime(), 103, "/MyRoot", id);
+            Env().TestWaitNotification(Runtime(), id);
+        }
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> result(Runtime(), [tx](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == tx;
+        });
+        proposal.Stop().Unblock();
+        Runtime().WaitFor("delayed proposal received an answer", [&] { return !result.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(result.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+        result.Stop().Unblock();
+        if (!ForgetFirst) {
+            TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        }
+    }
+
+    Y_UNIT_TEST(PacedCopyCancellationWaitsForAcceptedCopy) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnablePacedBackupExport(true);
+        THashSet<ui64> tablets;
+        auto created = Runtime().AddObserver<TEvHive::TEvCreateTabletReply>([&](const auto& ev) {
+            for (const auto& result : ev->Get()->Record.GetResults()) {
+                tablets.insert(result.GetTabletID());
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> snapshot(Runtime(), [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return false;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+            return tx.HasReceiveSnapshot();
+        });
+        const auto id = StartCompletionMarkerExport();
+        Runtime().WaitFor("CopyTable proposed snapshot to the destination", [&] { return !snapshot.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(tablets.size(), 2);
+        TestCancelExport(Runtime(), 102, "/MyRoot", id);
+        for (ui64 tablet : tablets) {
+            UNIT_ASSERT(Env().GetHiveState()->TabletIdToOwner.contains(tablet));
+        }
+        snapshot.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), id);
+        TestGetExport(Runtime(), id, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestForgetExport(Runtime(), 103, "/MyRoot", id);
+        Runtime().WaitFor("Cancelled copy dropped all allocated tablets", [&] {
+            return AllOf(tablets, [&](ui64 tablet) { return !Env().GetHiveState()->TabletIdToOwner.contains(tablet); });
+        });
     }
 
     Y_UNIT_TEST(ShouldSucceedOnSingleShardTable) {

@@ -10,6 +10,7 @@
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/core/protos/prepared_backup_tablets.pb.h>
 
 #include <ydb/library/login/protos/login.pb.h>
 
@@ -1316,6 +1317,8 @@ struct Schema : NIceDb::Schema {
         struct IncludeIndexData : Column<21, NScheme::NTypeIds::Bool> {};
         struct CancelRequestedBy : Column<22, NScheme::NTypeIds::Utf8> {};
         struct EnableTableChecksum : Column<23, NScheme::NTypeIds::Bool> {};
+        struct PrepareStartedMs : Column<25, NScheme::NTypeIds::Uint64> {};
+        struct Paced : Column<24, NScheme::NTypeIds::Bool> {};
 
         struct ExportMetadata : Column<19, NScheme::NTypeIds::String> { using Type = NKikimrSchemeOp::TExportMetadata; };
 
@@ -1343,7 +1346,9 @@ struct Schema : NIceDb::Schema {
             SanitizedToken,
             IncludeIndexData,
             CancelRequestedBy,
-            EnableTableChecksum
+            EnableTableChecksum,
+            PrepareStartedMs,
+            Paced
         >;
     };
 
@@ -2790,7 +2795,17 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, Level, ShardOwnerId, ShardLocalId, Part, Data, LastPart>;
     };
 
+    struct ExportPreparedTabletBatches : Table<143> {
+        struct ExportId : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct ItemIdx : Column<2, NScheme::NTypeIds::Uint32> {};
+        struct BatchIdx : Column<3, NScheme::NTypeIds::Uint32> {};
+        struct Batch : Column<4, NScheme::NTypeIds::String> { using Type = NKikimrSchemeShard::TPreparedBackupTabletBatch; };
+        using TKey = TableKey<ExportId, ItemIdx, BatchIdx>;
+        using TColumns = TableColumns<ExportId, ItemIdx, BatchIdx, Batch>;
+    };
+
     using TTables = SchemaTables<
+        ExportPreparedTabletBatches,
         DatabaseFreezes,
         Paths,
         TxInFlight,

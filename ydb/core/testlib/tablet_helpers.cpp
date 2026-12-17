@@ -522,6 +522,7 @@ namespace NKikimr {
                 HFunc(TEvTablet::TEvTabletDead, HandleTabletDead);
                 HFunc(TEvHive::TEvConfigureHive, Handle);
                 HFunc(TEvHive::TEvCreateTablet, Handle);
+                HFunc(TEvHive::TEvAdvanceBackupCreateFence, Handle);
                 HFunc(TEvHive::TEvAdoptTablet, Handle);
                 HFunc(TEvHive::TEvDeleteTablet, Handle);
                 HFunc(TEvHive::TEvDeleteOwnerTablets, Handle);
@@ -679,6 +680,23 @@ namespace NKikimr {
             return {status, it == State->Tablets.end() ? 0 : it->second.TabletId};
         }
 
+        void Handle(TEvHive::TEvAdvanceBackupCreateFence::TPtr& ev, const TActorContext& ctx) {
+            const auto& record = ev->Get()->Record;
+            const auto& seqNo = record.GetSeqNo();
+            auto reply = MakeHolder<TEvHive::TEvAdvanceBackupCreateFenceReply>();
+            reply->Record.SetOrigin(TabletID());
+            reply->Record.SetOwner(record.GetOwner());
+            if (record.GetOwner() && seqNo.GetGeneration() && seqNo.GetRound()) {
+                auto& fence = State->BackupCreateFences[record.GetOwner()];
+                fence = std::max(fence, std::pair<ui64, ui64>{seqNo.GetGeneration(), seqNo.GetRound()});
+                reply->Record.SetStatus(NKikimrProto::OK);
+                *reply->Record.MutableSeqNo() = seqNo;
+            } else {
+                reply->Record.SetStatus(NKikimrProto::ERROR);
+            }
+            ctx.Send(ev->Sender, reply.Release(), 0, ev->Cookie);
+        }
+
         void Handle(TEvHive::TEvCreateTablet::TPtr& ev, const TActorContext& ctx) {
             YDB_LOG_INFO_CTX(ctx, "TEvCreateTablet",
                 {"tabletId", TabletID()},
@@ -690,7 +708,21 @@ namespace NKikimr {
                 reply->Record.SetOrigin(TabletID());
                 reply->Record.SetOwner(record.GetOwner());
                 reply->Record.SetStatus(NKikimrProto::OK);
+                bool stale = false;
+                if (record.GetIsBackup()) {
+                    auto& fence = State->BackupCreateFences[record.GetOwner()];
+                    const auto& seqNo = record.GetBackupCreateSeqNo();
+                    const std::pair<ui64, ui64> order{seqNo.GetGeneration(), seqNo.GetRound()};
+                    stale = fence.first && order <= fence;
+                    fence = std::max(fence, order);
+                }
                 auto create = [&](ui64 idx) {
+                    if (stale && !State->Tablets.contains({record.GetOwner(), idx})) {
+                        auto* result = reply->Record.AddResults();
+                        result->SetOwnerIdx(idx);
+                        result->SetStatus(NKikimrProto::TRYLATER);
+                        return;
+                    }
                     const auto [status, id] = CreateTablet(record, idx, ctx);
                     auto* result = reply->Record.AddResults();
                     result->SetOwnerIdx(idx);

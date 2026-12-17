@@ -7195,6 +7195,67 @@ Y_UNIT_TEST_SUITE(Cdc) {
         MustNotLoseSchemaSnapshot(true);
     }
 
+    void RunInternalAlterTable(TServer::TPtr server,
+            const std::function<void(NKikimrSchemeOp::TTableDescription&)>& fillAlter)
+    {
+        auto& runtime = *server->GetRuntime();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir("/Root");
+        tx.SetInternal(true);
+        auto& desc = *tx.MutableAlterTable();
+        desc.SetName("Table");
+        fillAlter(desc);
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        const auto proposed = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(proposed->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+        WaitTxNotification(server, sender, proposed->Get()->Record.GetTxId());
+    }
+
+    Y_UNIT_TEST(ShouldDeliverChangefeedRecordWhenGlobalReplicaAddsColumnBeforeCommit) {
+        // given
+        TPortManager portManager;
+        TServerSettings settings(portManager.GetPort(2134), {}, DefaultPQConfig());
+        settings.SetUseRealThreads(false).SetDomainName("Root");
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", SimpleTable()
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}}));
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+        RunInternalAlterTable(server, [](NKikimrSchemeOp::TTableDescription& desc) {
+            auto& config = *desc.MutableReplicationConfig();
+            config.SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+            config.SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL);
+        });
+        const auto shard = GetTableShards(server, edgeActor, "/Root/Table").at(0);
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> enqueues(runtime);
+        ApplyChanges(server, shard, ResolveTableId(server, edgeActor, "/Root/Table"), "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 10},
+        });
+        RunInternalAlterTable(server, [](NKikimrSchemeOp::TTableDescription& desc) {
+            auto& column = *desc.AddColumns();
+            column.SetName("extra");
+            column.SetType("Uint32");
+        });
+        enqueues.Stop().Unblock();
+
+        // when
+        CommitWrites(server, {"/Root/Table"}, 123);
+
+        // then
+        WaitForContent(server, edgeActor, "/Root/Table/Stream", {
+            R"({"update":{"value":10},"key":[1]})",
+        });
+    }
+
     template <typename TPrepareFunc, typename TTestFunc>
     void ShouldBreakLocksOnConcurrentSchemeTx(TPrepareFunc prepare, TTestFunc test, Ydb::StatusIds::StatusCode finalCode = Ydb::StatusIds::ABORTED) {
         TPortManager portManager;

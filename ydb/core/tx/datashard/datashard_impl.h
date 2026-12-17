@@ -2518,7 +2518,8 @@ public:
     bool LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
     void ScheduleRemoveLockChanges(ui64 lockId);
     void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
-    void ScheduleRemoveAbandonedLockChanges();
+    void ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db);
+    bool ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const;
     void ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key);
     void ScheduleRemoveAbandonedSchemaSnapshots();
 

@@ -327,21 +327,31 @@ public:
         TDataShardUserDb userDb(*Self, txc.DB, 0, Self->GetMvccVersion(), counters, ctx.Now());
         TDataShardChangeGroupProvider groupProvider(*Self, txc.DB);
         THolder<IDataShardChangeCollector> collector;
+        THolder<IDataShardChangeCollector> indexCollector;
         if (userTable.HasAsyncIndexes()) {
             const auto indexKeySizePolicy = userTable.IsReplicated()
                 ? EAsyncIndexKeySizePolicy::SkipOversizedIntermediateKeys
                 : EAsyncIndexKeySizePolicy::Reject;
-            collector.Reset(CreateChangeCollector(*Self, userDb, groupProvider, txc.DB, userTable, indexKeySizePolicy));
             // Previously staged base writes are the logical pre-image for new
             // global-consistency stream records, including after a shard reboot.
+            bool hasStagedIndexChanges = false;
             for (ui64 openTxId : txc.DB.GetOpenTxs(userTable.LocalTid)) {
                 userDb.AddCommitTxId(fullTableId, openTxId);
+                hasStagedIndexChanges = hasStagedIndexChanges || Self->HasLockChangeRecords(openTxId);
+            }
+            const bool deferAsyncIndex = userTable.IsReplicated()
+                && (AppData()->FeatureFlags.GetEnableGlobalReplicationAsyncIndexCommit() || hasStagedIndexChanges);
+            if (deferAsyncIndex) {
+                indexCollector.Reset(CreateAsyncIndexChangeCollector(*Self, userDb, groupProvider, txc.DB, userTable, indexKeySizePolicy));
+                collector.Reset(CreateCdcStreamChangeCollector(*Self, userDb, groupProvider, txc.DB, userTable));
+            } else {
+                collector.Reset(CreateChangeCollector(*Self, userDb, groupProvider, txc.DB, userTable, indexKeySizePolicy));
             }
         }
 
         try {
             for (const auto& change : msg.GetChanges()) {
-                if (!ApplyChange(txc, fullTableId, userTable, source, change, userDb, collector.Get())) {
+                if (!ApplyChange(txc, fullTableId, userTable, source, change, userDb, collector.Get(), indexCollector.Get())) {
                     Y_ENSURE(Result);
                     break;
                 }
@@ -361,6 +371,10 @@ public:
 
         if (collector) {
             Changes = std::move(collector->GetCollected());
+        }
+        if (indexCollector) {
+            const auto& indexChanges = indexCollector->GetCollected();
+            Changes.insert(Changes.end(), indexChanges.begin(), indexChanges.end());
         }
 
         if (MvccVersion) {
@@ -386,7 +400,7 @@ public:
     bool ApplyChange(
             TTransactionContext& txc, const TTableId& tableId, const TUserTable& userTable,
             TReplicationSourceState& source, const NKikimrTxDataShard::TEvApplyReplicationChanges::TChange& change,
-            TDataShardUserDb& userDb, IDataShardChangeCollector* collector)
+            TDataShardUserDb& userDb, IDataShardChangeCollector* collector, IDataShardChangeCollector* indexCollector)
     {
         Y_ENSURE(userTable.IsReplicated() || Self->IsIncrementalRestore());
 
@@ -468,25 +482,31 @@ public:
         TReplicationSourceOffsetsDb rdb(txc);
         source.AdvanceMaxOffset(rdb, keyCellVec.GetCells(), sourceOffset);
 
-        if (!MvccVersion && (!writeTxId || collector)) {
+        if (!MvccVersion && (!writeTxId || collector || indexCollector)) {
             // Index collection must see earlier immediate writes in this batch.
             MvccVersion = userDb.GetMvccVersion();
         }
 
         if (writeTxId) {
+            if (indexCollector && !indexCollector->OnUpdateTx(tableId, userTable.LocalTid, rop, key, update, writeTxId, nullptr)) {
+                throw TNotReadyTabletException();
+            }
             if (collector) {
                 if (!collector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr)) {
                     throw TNotReadyTabletException();
                 }
             }
             txc.DB.UpdateTx(userTable.LocalTid, rop, key, update, writeTxId);
-            if (collector) {
+            if (collector || indexCollector) {
                 userDb.AddCommitTxId(tableId, writeTxId);
             }
             Self->UpdateHnswIndex(userTable.LocalTid, rop, keyCellVec.GetCells(), update, txc.DB, TRowVersion::Min(), writeTxId);
             Self->GetConflictsCache().GetTableCache(userTable.LocalTid).AddUncommittedWrite(keyCellVec.GetCells(), writeTxId, txc.DB);
         } else {
             Self->SysLocksTable().BreakLocks(tableId, keyCellVec.GetCells());
+            if (indexCollector && !indexCollector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr)) {
+                throw TNotReadyTabletException();
+            }
             if (collector && !collector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr)) {
                 throw TNotReadyTabletException();
             }

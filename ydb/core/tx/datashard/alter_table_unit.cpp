@@ -283,9 +283,6 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
             DataShard.PersistUserTable(db, tableId.LocalPathId, *stopped);
             TDataShardLocksDb locksDb(DataShard, txc);
             DataShard.ReplaceUserTable(tableId, stopped, locksDb);
-            for (ui64 writeTxId : txc.DB.GetOpenTxs(oldInfo->LocalTid)) {
-                DataShard.ScheduleRemoveLockChanges(writeTxId);
-            }
             DataShard.ReplicatedTables.erase(tableId);
             if (alterTableTx.ActivateCdcStreamsSize()) {
                 DataShard.AddSchemaSnapshot(tableId, version, op->GetStep(), op->GetTxId(), txc, ctx);

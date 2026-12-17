@@ -1654,16 +1654,13 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             RebootTablet(runtime, shard, sender);
             CommitWrites(server, {"/Root/table-1"}, 234);
         }
-        auto* dataShard = dynamic_cast<TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shard)));
-        UNIT_ASSERT(dataShard);
-        UNIT_ASSERT_VALUES_EQUAL(dataShard->HasLockChangeRecords(234), !CommitLastWrite && !UpdatePayload);
 
         // when
         WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+        RebootTablet(runtime, shard, sender);
         ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (2, 33);");
 
         // then
-        UNIT_ASSERT(!dataShard->HasLockChangeRecords(234));
         const ui32 expectedValue = CommitLastWrite && !UpdatePayload ? 22 : 11;
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), TStringBuilder()
             << "key = 1, value = " << expectedValue << ", payload = "
@@ -1671,6 +1668,33 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             << "key = 2, value = 33, payload = (empty maybe)\n");
         WaitForContent(server, indexPath, TStringBuilder()
             << "value = " << expectedValue << ", key = 1\nvalue = 33, key = 2");
+    }
+
+    Y_UNIT_TEST(ShouldIndexWriteCommittedAfterReplicationStops) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 234, .Key = 1, .Value = 22},
+        });
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 234);
+
+        // then
+        WaitForContent(server, "/Root/table-1/by_value/indexImplTable", "value = 22, key = 1");
     }
 
     Y_UNIT_TEST_QUAD(ShouldIndexGlobalWritesWhenShardSplitsBeforeCommit, Merge, Reboot) {

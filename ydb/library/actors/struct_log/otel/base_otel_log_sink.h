@@ -162,6 +162,7 @@ private:
     std::mutex ActiveRequestsMutex;
     ui64 NextRequestId{1};
     bool AutoFlushOnCompleteRequest{false};
+    std::atomic<ui64> RecordsInFly{0};
 
     // Messages queue
     std::vector<TLogMessage> Messages;

@@ -303,11 +303,19 @@ void TBaseOtelLogSink::DumpStatistics() {
 
 void TBaseOtelLogSink::RemoveActiveRequest(ui64 requestId) {
     bool shouldAutoFlush;
+    ui64 recordsInRequest = 0;
     {
         std::lock_guard<std::mutex> lock(ActiveRequestsMutex);
-        ActiveRequests.erase(requestId);
+        if (const auto it = ActiveRequests.find(requestId); it != ActiveRequests.end()) {
+            recordsInRequest = GetLogRecordsCount(it->second->Request);
+            ActiveRequests.erase(it);
+        }
         shouldAutoFlush = AutoFlushOnCompleteRequest;
         AutoFlushOnCompleteRequest = false;
+    }
+
+    if (recordsInRequest != 0) {
+        RecordsInFly.fetch_sub(recordsInRequest, std::memory_order_acq_rel);
     }
 
     if (shouldAutoFlush) {
@@ -449,6 +457,7 @@ void TBaseOtelLogSink::Flush(bool acquireStopLock) {
         }
 
         FillLogRequest(batch, logRequest->Request, offset, offset + count);
+        RecordsInFly.fetch_add(GetLogRecordsCount(logRequest->Request), std::memory_order_acq_rel);
         SendLogRequest(logRequest);
 
         offset += count;
@@ -507,6 +516,11 @@ void TBaseOtelLogSink::Stop() {
 
     if (SkipedRecords.load(std::memory_order_acquire) > 0) {
         DumpStatistics();
+    }
+
+    if (RecordsInFly.load() != 0) {
+        YDB_LOG_NOTICE_COMP(0, "Otel log sink stopped, but it had records in flight",
+            {"count", RecordsInFly.load()});
     }
 
     Stub.ResetAtomic();

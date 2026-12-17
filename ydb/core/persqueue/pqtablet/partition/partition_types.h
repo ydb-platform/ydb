@@ -24,6 +24,7 @@ struct TWriteMsg {
     bool Internal = false;
     bool DeduplicatedByMessageId = false;
     TActorId MirrorerActor = {};
+    TIntrusivePtr<TThrRefBase> InFlightTopicWrites = {};
 };
 
 struct TOwnershipMsg {

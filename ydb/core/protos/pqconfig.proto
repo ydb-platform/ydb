@@ -943,3 +943,8 @@ message TPartitionScaleParticipants {
     repeated uint32 ChildPartitionIds = 1;
     repeated uint32 AdjacentPartitionIds = 2;
 };
+
+message TDatabaseReadOnlyState {
+    optional uint64 Epoch = 1;
+    optional bool ReadOnly = 2;
+}

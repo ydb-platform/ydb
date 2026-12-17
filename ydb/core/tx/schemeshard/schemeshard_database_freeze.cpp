@@ -2,6 +2,7 @@
 #include "index/index_build_info.h"
 
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 
 #include <util/charset/utf8.h>
@@ -18,8 +19,8 @@ constexpr size_t MaxParticipantIssueBytes = 256;
 constexpr size_t MaxProgressParticipants = 8;
 
 // The persistent fence and participant set live in SchemeShard. The worker is
-// disposable: after a reboot a retry starts it at FENCE_WRITES and DataShards
-// acknowledge stages already completed without moving backwards.
+// disposable: after a reboot participants acknowledge steps they already
+// completed without moving backwards.
 class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
     const TActorId Owner;
     const ui64 SchemeShardId;
@@ -49,16 +50,22 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
         default:
             break;
         }
+        const bool freeze = Stage != TStage::OPEN;
+        if (TopicStage) {
+            stageName = freeze ? "FENCE_TOPICS" : "OPEN_TOPICS";
+        }
+        const auto count = TopicStage ? TopicTablets.size() : Shards.size();
+        const TStringBuf participantType = TopicStage ? "PQ tablet" : "DataShard";
         TStringBuilder issue;
-        issue << stageName << ": acknowledged " << Shards.size() - Pending.size()
-            << " of " << Shards.size() << " DataShards; pending " << Pending.size();
+        issue << stageName << ": acknowledged " << count - Pending.size()
+            << " of " << count << " " << participantType << "s; pending " << Pending.size();
         size_t shown = 0;
         // Show participants with diagnostics first, within the same size limit.
         for (const auto& [shard, reason] : PendingIssues) {
             if (shown == MaxProgressParticipants) {
                 break;
             }
-            issue << "; DataShard " << shard << ": " << reason;
+            issue << "; " << participantType << " " << shard << ": " << reason;
             ++shown;
         }
         for (const auto shard : Pending) {
@@ -66,7 +73,7 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
                 break;
             }
             if (!PendingIssues.contains(shard)) {
-                issue << "; DataShard " << shard << ": awaiting acknowledgement";
+                issue << "; " << participantType << " " << shard << ": awaiting acknowledgement";
                 ++shown;
             }
         }
@@ -90,6 +97,14 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
                 config.RetryPolicy = {.RetryLimitCount = 3};
                 pipe = Register(NTabletPipe::CreateClient(SelfId(), shard, config));
             }
+            if (TopicStage) {
+                auto request = MakeHolder<TEvPersQueue::TEvSetDatabaseReadOnly>();
+                auto* state = request->Record.MutableState();
+                state->SetEpoch(Epoch);
+                state->SetReadOnly(Stage != TStage::OPEN);
+                NTabletPipe::SendData(SelfId(), pipe, request.Release());
+                continue;
+            }
             auto request = MakeHolder<TEvDataShard::TEvDatabaseFreeze>();
             request->Record.SetEpoch(Epoch);
             request->Record.SetSchemeShardId(SchemeShardId);
@@ -112,11 +127,11 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
     }
 
     void StartStage() {
-        Pending.clear();
         PendingIssues.clear();
-        Pending.insert(Shards.begin(), Shards.end());
+        const auto& tablets = TopicStage ? TopicTablets : Shards;
+        Pending.insert(tablets.begin(), tablets.end());
         if (Pending.empty()) {
-            return Finish(Ydb::StatusIds::SUCCESS);
+            return AdvanceStage();
         }
         SendPending();
         ReportProgress();
@@ -124,30 +139,8 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
 
     void Handle(TEvDataShard::TEvDatabaseFreezeResult::TPtr& ev) {
         const auto& result = ev->Get()->Record;
-        if (result.GetEpoch() != Epoch || result.GetStage() != Stage
-            || !Pending.contains(result.GetTabletId()))
-        {
-            return;
-        }
-        if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
-            return Finish(result.GetStatus(), result.GetIssue());
-        }
-        if (!result.GetReady()) {
-            if (result.GetIssue().empty()) {
-                PendingIssues.erase(result.GetTabletId());
-            } else {
-                PendingIssues[result.GetTabletId()] = TString(Utf8TruncateRobust(result.GetIssue(), MaxParticipantIssueBytes));
-            }
-            return;
-        }
-        PendingIssues.erase(result.GetTabletId());
-        Pending.erase(result.GetTabletId());
-        if (Pending.empty()) {
-            if (Stage == TStage::OPEN || Stage == TStage::DRAIN_CDC) {
-                return Finish(Ydb::StatusIds::SUCCESS);
-            }
-            Stage = static_cast<TStage::EStage>(static_cast<int>(Stage) + 1);
-            StartStage();
+        if (!TopicStage && result.GetEpoch() == Epoch && result.GetStage() == Stage) {
+            OnResult(result.GetTabletId(), result.GetStatus(), result.GetReady(), result.GetIssue());
         }
     }
 
@@ -195,22 +188,24 @@ class TDatabaseFreezeWorker : public TActorBootstrapped<TDatabaseFreezeWorker> {
 
 public:
     TDatabaseFreezeWorker(TActorId owner, ui64 schemeShardId, TPathId pathId,
-            ui64 epoch, bool freeze, TVector<ui64> shards)
+            ui64 epoch, bool freeze, TVector<ui64> shards, TVector<ui64> topicTablets)
         : Owner(owner)
         , SchemeShardId(schemeShardId)
         , PathId(pathId)
         , Epoch(epoch)
         , Shards(std::move(shards))
         , Stage(freeze ? TStage::FENCE_WRITES : TStage::OPEN)
+        , TopicTablets(std::move(topicTablets))
+        , TopicStage(!freeze)
     {}
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        if (Shards.empty()) {
+        if (Shards.empty() && TopicTablets.empty()) {
             return Finish(Ydb::StatusIds::SUCCESS);
         }
-        StartStage();
         Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+        StartStage();
     }
 
     STATEFN(StateWork) {
@@ -220,8 +215,61 @@ public:
             hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
             cFunc(TEvents::TEvWakeup::EventType, Wakeup);
             cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
+            hFunc(TEvPersQueue::TEvSetDatabaseReadOnlyResult, Handle);
         }
     }
+
+private:
+    void AdvanceStage() {
+        if (Stage == TStage::OPEN) {
+            if (!TopicStage) {
+                return Finish(Ydb::StatusIds::SUCCESS);
+            }
+            // Reopen CDC topics before DataShards can produce new changes.
+            TopicStage = false;
+        } else if (Stage == TStage::DRAIN_CDC) {
+            if (TopicStage) {
+                return Finish(Ydb::StatusIds::SUCCESS);
+            }
+            // CDC writes, including final heartbeats, must reach their topics.
+            TopicStage = true;
+        } else {
+            Stage = static_cast<TStage::EStage>(static_cast<int>(Stage) + 1);
+        }
+        StartStage();
+    }
+
+    void OnResult(ui64 tabletId, ui32 status, bool ready, const TString& issue) {
+        if (!Pending.contains(tabletId)) {
+            return;
+        }
+        if (status != Ydb::StatusIds::SUCCESS) {
+            return Finish(status, issue);
+        }
+        if (!ready) {
+            if (issue.empty()) {
+                PendingIssues.erase(tabletId);
+            } else {
+                PendingIssues[tabletId] = TString(Utf8TruncateRobust(issue, MaxParticipantIssueBytes));
+            }
+            return;
+        }
+        PendingIssues.erase(tabletId);
+        Pending.erase(tabletId);
+        if (Pending.empty()) {
+            AdvanceStage();
+        }
+    }
+
+    void Handle(TEvPersQueue::TEvSetDatabaseReadOnlyResult::TPtr& ev) {
+        const auto& result = ev->Get()->Record;
+        if (TopicStage && result.GetEpoch() == Epoch) {
+            OnResult(result.GetTabletId(), result.GetStatus(), result.GetReady(), result.GetIssue());
+        }
+    }
+
+    const TVector<ui64> TopicTablets;
+    bool TopicStage;
 };
 
 } // anonymous namespace
@@ -577,6 +625,21 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
             state.SetParticipantsFixed(true);
             changed = true;
         }
+        // An operation already in flight during an upgrade may have fixed
+        // its DataShards before its PQ tablets were recorded.
+        if (state.GetParticipantsFixed() && !state.GetReady() && !state.GetTopicParticipantsFixed()) {
+            for (const auto& [topicPathId, topic] : Self->Topics) {
+                if (!Self->PathsById.at(topicPathId)->Dropped()
+                    && Self->ResolvePathIdForDomain(topicPathId) == PathId)
+                {
+                    for (const auto& [shardIdx, _] : topic->Shards) {
+                        state.AddTopicTablets(ui64(Self->ShardInfos.at(shardIdx).TabletID));
+                    }
+                }
+            }
+            state.SetTopicParticipantsFixed(true);
+            changed = true;
+        }
         StartWorker = state.GetParticipantsFixed() && !state.GetReady()
             && (RestartWorker || !Self->DatabaseFreezeWorkers.contains(PathId));
         if (changed) {
@@ -594,7 +657,7 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
         {
             response.SetIssue(progress->second);
         } else {
-            response.SetIssue("Waiting for DataShard acknowledgements");
+            response.SetIssue("Waiting for database freeze participant acknowledgements");
         }
     }
 
@@ -619,9 +682,10 @@ struct TSchemeShard::TTxDatabaseFreeze : public TSchemeShard::TRwTxBase {
                 // DataShard stores the domain path in its owning SchemeShard,
                 // including a tenant SchemeShard's local root path.
                 TVector<ui64> shards(state->second.GetShards().begin(), state->second.GetShards().end());
+                TVector<ui64> topics(state->second.GetTopicTablets().begin(), state->second.GetTopicTablets().end());
                 Self->DatabaseFreezeWorkers[PathId] = ctx.RegisterWithSameMailbox(new TDatabaseFreezeWorker(
                     Self->SelfId(), Self->TabletID(), PathId, state->second.GetEpoch(),
-                    state->second.GetFreeze(), std::move(shards)));
+                    state->second.GetFreeze(), std::move(shards), std::move(topics)));
             }
         }
         ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);

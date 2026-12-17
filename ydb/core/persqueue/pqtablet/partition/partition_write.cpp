@@ -909,6 +909,7 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         bool needToChangeOffset = msg.PartNo + 1 == msg.TotalParts;
         TWriteMsg write{ev->Get()->Cookie, offset, std::move(msg), ev->Get()->InitialSeqNo};
         write.MirrorerActor = mirrorer;
+        write.InFlightTopicWrites = ev->Get()->InFlightTopicWrites;
         EmplacePendingRequest(std::move(write), NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.WriteMessage"), ctx);
         PendingRequests.back().Span.Attribute("source_id", std::move(sourceId));
         if (KVWriteInProgress) { // We are currently writing previous blob

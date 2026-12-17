@@ -336,3 +336,15 @@ message TEvReplicationData {
     reserved 7;
     reserved "PipeClient";
 }
+
+message TEvSetDatabaseReadOnly {
+    optional TDatabaseReadOnlyState State = 1;
+}
+
+message TEvSetDatabaseReadOnlyResult {
+    optional uint64 TabletId = 1;
+    optional uint64 Epoch = 2;
+    optional bool Ready = 3;
+    optional uint32 Status = 4; // Ydb.StatusIds.StatusCode
+    optional string Issue = 5;
+}

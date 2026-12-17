@@ -64,6 +64,8 @@ namespace NKikimr::TEvPersQueue {
         EvCheckMessageDeduplicationRequest,
         EvCheckMessageDeduplicationResponse,
         EvReplicationData,
+        EvSetDatabaseReadOnly,
+        EvSetDatabaseReadOnlyResult,
         EvResponse = EvRequest + 256,
         EvInternalEvents = EvResponse + 256,
         EvEnd
@@ -245,6 +247,8 @@ namespace NKikimr::TEvPersQueue {
         bool GetSkipSrcIdInfo() const;
 
         NWilson::TSpan ExecuteSpan;
+        // Set when the PQ tablet forwards an immediate transaction to its partition actor.
+        bool NotifyTabletOnCompletion = false;
     };
 
     struct TEvProposeTransactionBuilder: public TEvProposeTransaction {
@@ -331,4 +335,10 @@ namespace NKikimr::TEvPersQueue {
     struct TEvCheckMessageDeduplicationResponse: TEventPB<TEvCheckMessageDeduplicationResponse, NKikimrPQ::TEvCheckMessageDeduplicationResponse, EvCheckMessageDeduplicationResponse> {
         TEvCheckMessageDeduplicationResponse() = default;
     };
+
+    struct TEvSetDatabaseReadOnly : public TEventPB<TEvSetDatabaseReadOnly,
+            NKikimrPQ::TEvSetDatabaseReadOnly, EvSetDatabaseReadOnly> {};
+
+    struct TEvSetDatabaseReadOnlyResult : public TEventPB<TEvSetDatabaseReadOnlyResult,
+            NKikimrPQ::TEvSetDatabaseReadOnlyResult, EvSetDatabaseReadOnlyResult> {};
 } // namespace NKikimr::TEvPersQueue

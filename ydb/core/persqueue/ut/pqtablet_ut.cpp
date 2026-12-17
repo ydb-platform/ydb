@@ -1,4 +1,5 @@
 #include <ydb/core/keyvalue/keyvalue_events.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition.h>
@@ -472,6 +473,10 @@ protected:
     };
 
     TMaybe<TReadQuoter> ReadQuoter;
+
+    bool RequestDatabaseReadOnly();
+    void CheckMutateDisabledAbortsNewTransactions();
+    void CheckMutateDisabledPreservesPreparedTransaction(bool databaseReadOnly);
 };
 
 void TPQTabletFixture::SetUp(NUnitTest::TTestContext&)
@@ -2557,25 +2562,6 @@ Y_UNIT_TEST_F(Cancel_Tx, TPQTabletFixture)
     WaitForPQWriteTxs();
 }
 
-Y_UNIT_TEST_F(ProposeTx_MutateDisabled_AbortsNewTransactions, TPQTabletFixture)
-{
-    PQTabletPrepare({.partitions=1}, {}, *Ctx);
-    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableSourceTopicMutateRestricted(true);
-
-    ui64 txId = 2;
-    for (bool immediate : {false, true}) {
-        SendProposeTransactionRequest({.TxId=txId,
-                                      .TxOps={{.Partition=0, .Consumer="user", .Begin=0, .End=0, .Path="/topic"}},
-                                      .Immediate=immediate});
-        auto response = Ctx->Runtime->GrabEdgeEvent<TEvPersQueue::TEvProposeTransactionResult>();
-        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetTxId(), txId);
-        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::ABORTED);
-        UNIT_ASSERT_VALUES_EQUAL(response->Record.ErrorsSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetErrors(0).GetReason(), "Topic mutations are temporarily disabled");
-        ++txId;
-    }
-}
-
 Y_UNIT_TEST_F(ProposeTx_WriteMode_AbortsNewTransactions, TPQTabletFixture)
 {
     PQTabletPrepare({.partitions=1}, {}, *Ctx);
@@ -2602,32 +2588,6 @@ Y_UNIT_TEST_F(ProposeTx_WriteMode_AbortsNewTransactions, TPQTabletFixture)
             ++txId;
         }
     }
-}
-
-Y_UNIT_TEST_F(ProposeTx_MutateDisabled_PreservesPreparedTransaction, TPQTabletFixture)
-{
-    PQTabletPrepare({.partitions=1}, {}, *Ctx);
-
-    const ui64 txId = 2;
-    const TProposeTransactionParams params{
-        .TxId=txId,
-        .TxOps={{.Partition=0, .Consumer="user", .Begin=0, .End=0, .Path="/topic"}},
-        .Immediate=false,
-    };
-    SendProposeTransactionRequest(params);
-    WaitProposeTransactionResponse({.TxId=txId,
-                                   .Status=NKikimrPQ::TEvProposeTransactionResult::PREPARED});
-
-    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableSourceTopicMutateRestricted(true);
-    SendProposeTransactionRequest(params);
-    WaitProposeTransactionResponse({.TxId=txId,
-                                   .Status=NKikimrPQ::TEvProposeTransactionResult::PREPARED});
-
-    SendPlanStep({.Step=100, .TxIds={txId}});
-    WaitProposeTransactionResponse({.TxId=txId,
-                                   .Status=NKikimrPQ::TEvProposeTransactionResult::COMPLETE});
-    WaitPlanStepAck({.Step=100, .TxIds={txId}});
-    WaitPlanStepAccepted({.Step=100});
 }
 
 Y_UNIT_TEST_F(ProposeTx_Missing_Operations, TPQTabletFixture)
@@ -5593,6 +5553,97 @@ Y_UNIT_TEST_F(ReadQuoter_ExclusiveLock, TPQTabletFixture)
 
     SendReleaseExclusiveLock();
     WaitReadQuotaAcquired();
+}
+
+bool TPQTabletFixture::RequestDatabaseReadOnly()
+{
+    auto request = MakeHolder<TEvPersQueue::TEvSetDatabaseReadOnly>();
+    auto* state = request->Record.MutableState();
+    state->SetEpoch(1);
+    state->SetReadOnly(true);
+    SendToPipe(Ctx->Edge, request.Release());
+
+    const auto response = Ctx->Runtime->GrabEdgeEventRethrow<TEvPersQueue::TEvSetDatabaseReadOnlyResult>(Ctx->Edge);
+    const auto& result = response->Get()->Record;
+    UNIT_ASSERT_VALUES_EQUAL(result.GetTabletId(), Ctx->TabletId);
+    UNIT_ASSERT_VALUES_EQUAL(result.GetEpoch(), 1);
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS, result.DebugString());
+    return result.GetReady();
+}
+
+void TPQTabletFixture::CheckMutateDisabledAbortsNewTransactions()
+{
+    ui64 txId = 2;
+    for (bool immediate : {false, true}) {
+        SendProposeTransactionRequest({.TxId=txId,
+                                      .TxOps={{.Partition=0, .Consumer="user", .Begin=0, .End=0, .Path="/topic"}},
+                                      .Immediate=immediate});
+        auto response = Ctx->Runtime->GrabEdgeEvent<TEvPersQueue::TEvProposeTransactionResult>();
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::ABORTED);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.ErrorsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetErrors(0).GetReason(), "Topic mutations are temporarily disabled");
+        ++txId;
+    }
+}
+
+Y_UNIT_TEST_F(ProposeTx_MutateDisabled_AbortsNewTransactions, TPQTabletFixture)
+{
+    PQTabletPrepare({.partitions=1}, {}, *Ctx);
+    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableSourceTopicMutateRestricted(true);
+
+    CheckMutateDisabledAbortsNewTransactions();
+}
+
+Y_UNIT_TEST_F(ProposeTx_DatabaseReadOnly_AbortsNewTransactions, TPQTabletFixture)
+{
+    PQTabletPrepare({.partitions=1}, {}, *Ctx);
+    RequestDatabaseReadOnly();
+
+    CheckMutateDisabledAbortsNewTransactions();
+}
+
+void TPQTabletFixture::CheckMutateDisabledPreservesPreparedTransaction(bool databaseReadOnly)
+{
+    PQTabletPrepare({.partitions=1}, {}, *Ctx);
+
+    const ui64 txId = 2;
+    const TProposeTransactionParams params{
+        .TxId=txId,
+        .TxOps={{.Partition=0, .Consumer="user", .Begin=0, .End=0, .Path="/topic"}},
+        .Immediate=false,
+    };
+    SendProposeTransactionRequest(params);
+    WaitProposeTransactionResponse({.TxId=txId,
+                                   .Status=NKikimrPQ::TEvProposeTransactionResult::PREPARED});
+
+    if (databaseReadOnly) {
+        UNIT_ASSERT(!RequestDatabaseReadOnly());
+    } else {
+        Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableSourceTopicMutateRestricted(true);
+    }
+    SendProposeTransactionRequest(params);
+    WaitProposeTransactionResponse({.TxId=txId,
+                                   .Status=NKikimrPQ::TEvProposeTransactionResult::PREPARED});
+
+    SendPlanStep({.Step=100, .TxIds={txId}});
+    WaitProposeTransactionResponse({.TxId=txId,
+                                   .Status=NKikimrPQ::TEvProposeTransactionResult::COMPLETE});
+    WaitPlanStepAck({.Step=100, .TxIds={txId}});
+    WaitPlanStepAccepted({.Step=100});
+    if (databaseReadOnly) {
+        UNIT_ASSERT(RequestDatabaseReadOnly());
+    }
+}
+
+Y_UNIT_TEST_F(ProposeTx_MutateDisabled_PreservesPreparedTransaction, TPQTabletFixture)
+{
+    CheckMutateDisabledPreservesPreparedTransaction(false);
+}
+
+Y_UNIT_TEST_F(ProposeTx_DatabaseReadOnly_PreservesPreparedTransaction, TPQTabletFixture)
+{
+    CheckMutateDisabledPreservesPreparedTransaction(true);
 }
 
 }

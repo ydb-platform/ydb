@@ -758,6 +758,18 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 ev->Get()->Result.Status().GetIssues().ToOneLineString());
         }
 
+        {
+            NYdb::NExport::TExportToS3Settings settings;
+            settings.Endpoint("localhost:1").Bucket("bucket").AccessKey("key").SecretKey("secret")
+                .AppendItem({.Src = "/Root/missing", .Dst = "prefix"})
+                .SymmetricEncryption(NYdb::NExport::TEncryptionAlgorithm::AES_128_GCM, "");
+            auto ev = env.Send<TEvYdbProxy::TEvExportToS3Response>(
+                new TEvYdbProxy::TEvExportToS3Request(std::move(settings)));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::BAD_REQUEST,
+                ev->Get()->Result.Status().GetIssues().ToOneLineString());
+        }
+
         const NYdb::TOperation::TOperationId missing("ydb://export/6?id=281474976715999&kind=s3");
         {
             auto ev = env.Send<TEvYdbProxy::TEvGetExportOperationResponse>(

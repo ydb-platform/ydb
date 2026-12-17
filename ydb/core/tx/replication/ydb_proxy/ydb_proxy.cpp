@@ -551,6 +551,14 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
     }
 
     void Handle(TEvYdbProxy::TEvExportToS3Request::TPtr& ev) {
+        const auto& settings = std::get<NYdb::NExport::TExportToS3Settings>(ev->Get()->GetArgs());
+        if (settings.EncryptionAlgorithm_.empty() != settings.SymmetricKey_.empty()) {
+            // The SDK throws on a half-set pair instead of returning a future.
+            auto status = TStatus(EStatus::BAD_REQUEST, NYdb::NIssue::TIssues{NYdb::NIssue::TIssue(
+                "Encryption algorithm and symmetric key must be set together")});
+            return (void)Send(ev->Sender, new TEvYdbProxy::TEvExportToS3Response(
+                NYdb::NExport::TExportToS3Response(std::move(status))), 0, ev->Cookie);
+        }
         Call<TEvYdbProxy::TEvExportToS3Response>(ev, &TExportClient::ExportToS3);
     }
 

@@ -84,6 +84,50 @@ namespace NKikimr::NGRpcProxy::V1 {
             UNIT_ASSERT_VALUES_EQUAL(topicConverter->GetOriginalPath(), streamPath);
             UNIT_ASSERT_VALUES_EQUAL(converter->GetPrimaryPath(), streamPath);
         }
+
+        Y_UNIT_TEST(InvalidCdcChildrenCloseSession) {
+            for (const int childrenCount : {-1, 0, 2}) {
+                TTestBasicRuntime runtime;
+                TAppPrepare app;
+                runtime.Initialize(app.Unwrap());
+                const auto parent = runtime.AllocateEdgeActor();
+                const auto metaCache = runtime.AllocateEdgeActor();
+
+                const TString streamPath = "/Root/table/stream";
+                NPersQueue::TTopicNamesConverterFactory factory(true, "/Root", "");
+                const auto converter = factory.MakeDiscoveryConverter(streamPath, Nothing(), "", "/Root");
+                UNIT_ASSERT_C(converter->IsValid(), converter->GetReason());
+                NPersQueue::TTopicsToConverter topics;
+                topics.Topics.emplace(streamPath, converter);
+                runtime.Register(new TStartAuthActor(parent, metaCache, std::move(topics)));
+
+                auto firstRequest = runtime.GrabEdgeEvent<TEvMetaCache::TEvDescribeTopicsRequest>(metaCache);
+                auto result = std::make_shared<NSchemeCache::TSchemeCacheNavigate>();
+                auto& entry = result->ResultSet.emplace_back();
+                entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindCdcStream;
+                entry.Path = {"Root", "table", "stream"};
+                if (childrenCount >= 0) {
+                    auto children = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TListNodeEntry>();
+                    for (int i = 0; i < childrenCount; ++i) {
+                        children->Children.emplace_back(
+                            "topic" + ToString(i), TPathId(), NSchemeCache::TSchemeCacheNavigate::KindTopic);
+                    }
+                    entry.ListNodeEntry = children;
+                }
+                runtime.Send(new IEventHandle(
+                    firstRequest->Sender, metaCache,
+                    new TEvMetaCache::TEvDescribeTopicsResponse(std::move(firstRequest->Get()->Topics), result)));
+
+                auto close = runtime.GrabEdgeEvent<TEvPQProxy::TEvCloseSession>(parent, TDuration::Seconds(5));
+                UNIT_ASSERT(close);
+                UNIT_ASSERT_VALUES_EQUAL(close->Get()->ErrorCode, PersQueue::ErrorCode::ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(close->Get()->Reason, "could not retrieve child topic description");
+
+                TAutoPtr<IEventHandle> second;
+                UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvMetaCache::TEvDescribeTopicsRequest>(
+                    second, TDuration::MilliSeconds(50)));
+            }
+        }
     } // Y_UNIT_TEST_SUITE(ReadInitAndAuthActor)
 
 } // namespace NKikimr::NGRpcProxy::V1

@@ -8383,6 +8383,63 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT(dropped["schemaVersion"].GetUInteger() > altered["schemaVersion"].GetUInteger());
     }
 
+    Y_UNIT_TEST(SchemaChangesReuseDroppedBloomIndexName) {
+        TPortManager portManager;
+        TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+        );
+        auto& runtime = *server->GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        const auto edgeActor = runtime.AllocateEdgeActor();
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+
+        // Reproduce a scheme-only Bloom index created by the old CreateTable RPC.
+        const auto schemeShard = ChangeStateStorage(Tests::SchemeRoot, server->GetSettings().Domain);
+        constexpr ui64 txId = 99999;
+        AsyncSend(runtime, schemeShard, InternalTransaction(CreateIndexedTableRequest(schemeShard, txId, "/Root", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+                Name: "by_value"
+                Type: EIndexTypeLocalBloomFilter
+                State: EIndexStateReady
+                KeyColumnNames: ["key"]
+                BloomFilterDescription { FalsePositiveProbability: 0.05 }
+            }
+        )")));
+        TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+        WaitTxNotification(server, edgeActor, txId);
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            WithSchemaChanges(Updates(NKikimrSchemeOp::ECdcStreamFormatJson))));
+
+        WaitTxNotification(server, edgeActor, AsyncAlterAddExtraColumn(server, "/Root", "Table"));
+        WaitTxNotification(server, edgeActor, AsyncAlterDropIndex(server, "/Root", "Table", "by_value"));
+        WaitTxNotification(server, edgeActor, AsyncAlterAddIndex(server, "/Root", "/Root/Table",
+            TShardedTableOptions::TIndex{"by_value", {"value"}}));
+
+        const auto records = WaitForContent(server, edgeActor, "/Root/Table/Stream", {
+            R"({"tableChanges":"***","ts":"***"})",
+            R"({"tableChanges":"***","ts":"***"})",
+        });
+        const auto& original = records[0]["tableChanges"][0]["table"]["indexes"]["by_value"];
+        UNIT_ASSERT_VALUES_EQUAL(original["type"].GetString(), "LocalBloomFilter");
+        UNIT_ASSERT_VALUES_EQUAL(original["indexColumns"][0].GetString(), "key");
+
+        const auto& indexes = records[1]["tableChanges"][0]["table"]["indexes"];
+        UNIT_ASSERT_VALUES_EQUAL(indexes.GetMap().size(), 1);
+        const auto& index = indexes["by_value"];
+        UNIT_ASSERT_VALUES_EQUAL(index["type"].GetString(), "GlobalSync");
+        UNIT_ASSERT_VALUES_EQUAL(index["indexColumns"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(index["indexColumns"][0].GetString(), "value");
+        UNIT_ASSERT_VALUES_EQUAL(index["dataColumns"].GetArray().size(), 0);
+    }
+
     Y_UNIT_TEST(SchemaChangesAsyncIndex) {
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())

@@ -29,7 +29,9 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 
 #include <algorithm>
@@ -224,12 +226,12 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             if (bootstrap) {
                 GetTableProfiles();
             } else {
-                Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
-                    .WithSetVal(true)
-                    .RequestType("replication")
-                    .WithKeyShardBoundary(true)),
-                    0,
-                    RetryGeneration);
+                NYdb::NTable::TDescribeTableSettings settings;
+                settings.WithSetVal(true).RequestType("replication").WithKeyShardBoundary(true);
+                if (RestoreBloomPrefixes) {
+                    settings.Header({{NYdb::YDB_CLIENT_CAPABILITIES, PhysicalBloomPrefixesCapability}});
+                }
+                Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, std::move(settings)), 0, RetryGeneration);
             }
             break;
         case TReplication::ETargetKind::Topic:
@@ -403,7 +405,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             TxBody.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
             TxBody.SetInternal(true);
             desc = TxBody.MutableCreateIndexedTable()->MutableTableDescription();
-            if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme, AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error)) {
+            if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme,
+                    AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error, RestoreBloomPrefixes)) {
                 return Error(NKikimrScheme::StatusSchemeError, error);
             }
         } else {
@@ -411,7 +414,17 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             desc = TxBody.MutableCreateTable();
         }
 
-        Y_ABORT_UNLESS(desc);
+        if (RestoreBloomPrefixes) {
+            // The feature flag can change after the replication's changefeed was created.
+            ReplicateSchemaChanges = AnyOf(source.changefeeds(), [this](const auto& feed) {
+                return feed.name() == StreamName && feed.schema_changes();
+            });
+            // Import replaces the placeholder with the restored table. SWITCHOVER keeps the destination's filters.
+            if (InitialScan) {
+                RestoreRowTableBloomFilterSettings(*desc, scheme);
+            }
+        }
+
         desc->SetName(pathPair.second);
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
@@ -1006,6 +1019,17 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         // check indexes
         THashMap<TStringBuf, const NKikimrSchemeOp::TIndexDescription*> indexes;
         for (const auto& index : got.GetTableIndexes()) {
+            if (RestoreBloomPrefixes && index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                // Physical filters are local to an existing destination. Legacy objects also reserve
+                // names and protect columns in SchemeShard, so they can block a replicated DDL.
+                if (ReplicateSchemaChanges) {
+                    error = TStringBuilder() << "Cannot attach destination table '" << DstPath
+                        << "' with legacy Bloom index '" << index.GetName() << "' while replicating schema changes. "
+                        << "Use a destination without named Bloom indexes";
+                    return false;
+                }
+                continue;
+            }
             indexes.emplace(index.GetName(), &index);
         }
 
@@ -1416,6 +1440,9 @@ public:
         }
 
         AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        // An index implementation table inherits the base table's settings at the time its index is created.
+        RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
+            && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
         if (AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
             && !InitialScan && !Switchover && StreamName && StreamPath
             && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable))
@@ -1532,6 +1559,8 @@ private:
     const bool StrictOwnership;
     const bool ProbeOnly;
     const std::optional<THashSet<TString>> IndexTargets;
+    bool RestoreBloomPrefixes = false;
+    bool ReplicateSchemaChanges = false;
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;

@@ -2,6 +2,7 @@
 #include "change_record.h"
 #include "type_serialization.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/change_exchange/visitor.h>
 #include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/io_formats/json/json_number_tokens.h>
@@ -593,6 +594,19 @@ protected:
 
             auto& value = indexes[index.GetName()];
             const auto type = index.GetType();
+            // DROP INDEX can leave a legacy Bloom entry in DataShard. If another ready
+            // index reused its name, keep only that index regardless of iteration order.
+            if (value.IsDefined() && HasAppData() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
+                const bool wasBloom = value["type"].GetString() == "LocalBloomFilter";
+                const bool isBloom = type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
+                if (isBloom && !wasBloom) {
+                    continue;
+                }
+                if (wasBloom && !isBloom) {
+                    value = NJson::TJsonValue();
+                }
+            }
+
             const TString typeName = NKikimrSchemeOp::EIndexType_Name(type);
             TStringBuf typeSuffix(typeName);
             Y_ENSURE(type != NKikimrSchemeOp::EIndexTypeInvalid && typeSuffix.SkipPrefix("EIndexType"),

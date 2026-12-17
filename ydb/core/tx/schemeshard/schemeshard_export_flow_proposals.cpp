@@ -114,7 +114,7 @@ static TString ComputeIndexItemSuffix(
             ? parentDescription.GetTable().CdcStreamsSize() + 1 : 1;
 
         for (const auto& index : parentDescription.GetTable().GetTableIndexes()) {
-            if (index.GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync) {
+            if (!NTableIndex::HasReplicatedImplTables(index.GetType())) {
                 continue;
             }
             const TVector<TString> indexColumns(index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());

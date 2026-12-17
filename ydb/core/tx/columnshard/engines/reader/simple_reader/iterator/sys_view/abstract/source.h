@@ -1,5 +1,4 @@
 #pragma once
-#include <ydb/core/formats/arrow/accessor/common/const.h>
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/constructor.h>
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/iterator/source.h>
@@ -47,7 +46,9 @@ private:
             if (assemblerStats) {
                 auto* column = assemblerStats->AddColumns();
                 column->SetColumnId(i);
-                column->AddEncodings(NArrow::NAccessor::TGlobalConst::PlainDataAccessorName);
+                if (const auto loader = SourceSchema->GetColumnLoaderOptional(i)) {
+                    column->AddEncodings(loader->GetAccessorConstructor()->GetClassName());
+                }
                 column->MutableInputBytes()->SetCount(1);
                 column->MutableOutputBytes()->SetCount(1);
                 column->MutableOutputBytes()->SetSum(accessor->GetRawSizeVerified());

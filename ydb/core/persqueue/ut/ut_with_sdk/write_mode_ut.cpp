@@ -429,6 +429,42 @@ Y_UNIT_TEST_SUITE(TTopicWriteMode) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()), static_cast<int>(NPersQueue::NErrorCode::BAD_REQUEST));
     }
 
+    Y_UNIT_TEST_TWIN(TopicReadSessionWithRestrictedTopic, skipRestrictedReadTopics) {
+        TWriteModeEnv env(skipRestrictedReadTopics);
+        env.Create(false);
+        env.CreateRestrictedReadTopic();
+        auto writer = env.Client.CreateSimpleBlockingWriteSession(env.WriteSettings());
+        UNIT_ASSERT(writer->Write("message", 1, std::nullopt, TDuration::Seconds(10)));
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
+
+        auto reader = env.Client.CreateReadSession(TReadSessionSettings().ConsumerName(CONSUMER)
+            .AppendTopics(TTopicReadSettings(TOPIC)).AppendTopics(TTopicReadSettings(RESTRICTED_TOPIC))
+            .RetryPolicy(IRetryPolicy::GetNoRetryPolicy()));
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        while (TInstant::Now() < deadline) {
+            UNIT_ASSERT_C(reader->WaitEvent().Wait(deadline - TInstant::Now()), "Read session did not respond");
+            auto event = reader->GetEvent(false);
+            UNIT_ASSERT(event);
+            if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                UNIT_ASSERT(skipRestrictedReadTopics);
+                UNIT_ASSERT(TStringBuf(start->GetPartitionSession()->GetTopicPath()).EndsWith(TOPIC_NAME));
+                start->Confirm();
+            } else if (auto* received = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                UNIT_ASSERT(skipRestrictedReadTopics);
+                UNIT_ASSERT_VALUES_EQUAL(received->GetMessages().size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(received->GetMessages().front().GetData(), "message");
+                UNIT_ASSERT(reader->Close(TDuration::Seconds(10)));
+                return;
+            } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                UNIT_ASSERT_C(!skipRestrictedReadTopics, closed->DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(closed->GetStatus(), NYdb::EStatus::BAD_REQUEST, closed->DebugString());
+                UNIT_ASSERT_STRING_CONTAINS(closed->GetIssues().ToString(), "Write to topic is prohibited");
+                return;
+            }
+        }
+        UNIT_FAIL("Read session neither returned data nor closed");
+    }
+
     Y_UNIT_TEST(ReadRestrictionsCloseSession) {
         for (const auto size : {16u, 600u * 1024}) {
             TWriteModeEnv env;

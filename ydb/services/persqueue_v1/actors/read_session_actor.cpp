@@ -14,11 +14,8 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
-<<<<<<< HEAD
 #include <cstdlib>
-=======
 #include <optional>
->>>>>>> ac55c804203 (allow reading topics with error write mode)
 #include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
@@ -1128,7 +1125,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPQProxy::TEvAuthResultOk
                 if (!skipRestrictedTopics) {
                     return CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
                 }
-                LOG_I("Skipping topic with restricted write mode",
+                YDB_LOG_INFO_CTX(ctx, "Skipping topic with restricted write mode",
+                    {"PQLOGPREFIX", PQ_LOG_PREFIX},
                     {"topic", t.TopicNameConverter->GetPrimaryPath()},
                     {"reason", error->Reason});
                 if (!firstWriteModeError) {

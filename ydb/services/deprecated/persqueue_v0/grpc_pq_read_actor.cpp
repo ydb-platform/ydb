@@ -27,12 +27,9 @@
 #include <util/charset/utf8.h>
 
 #include <algorithm>
-<<<<<<< HEAD
 #include <cstdlib>
-=======
 #include <optional>
 #include <utility>
->>>>>>> 446bce8577a (add to pqv0)
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
 

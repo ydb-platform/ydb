@@ -221,6 +221,18 @@ IDataShardChangeCollector* CreateChangeCollector(
     return proxy.Release();
 }
 
+IDataShardChangeCollector* CreateChangeCollector(
+        TDataShard& dataShard,
+        IDataShardUserDb& userDb,
+        IDataShardChangeGroupProvider& groupProvider,
+        NTable::TDatabase& db,
+        ui64 tableId)
+{
+    Y_ENSURE(dataShard.GetUserTables().contains(tableId));
+    const TUserTable& tableInfo = *dataShard.GetUserTables().at(tableId);
+    return CreateChangeCollector(dataShard, userDb, groupProvider, db, tableInfo);
+}
+
 IDataShardChangeCollector* CreateAsyncIndexChangeCollector(
         TDataShard& dataShard,
         IDataShardUserDb& userDb,
@@ -252,18 +264,6 @@ IDataShardChangeCollector* CreateCdcStreamChangeCollector(
     auto proxy = MakeHolder<TChangeCollectorProxy>(&dataShard, db, groupProvider);
     proxy->AddUnderlying(MakeHolder<TCdcStreamChangeCollector>(&dataShard, userDb, *proxy));
     return proxy.Release();
-}
-
-IDataShardChangeCollector* CreateChangeCollector(
-        TDataShard& dataShard,
-        IDataShardUserDb& userDb,
-        IDataShardChangeGroupProvider& groupProvider,
-        NTable::TDatabase& db,
-        ui64 tableId)
-{
-    Y_ENSURE(dataShard.GetUserTables().contains(tableId));
-    const TUserTable& tableInfo = *dataShard.GetUserTables().at(tableId);
-    return CreateChangeCollector(dataShard, userDb, groupProvider, db, tableInfo);
 }
 
 } // NDataShard

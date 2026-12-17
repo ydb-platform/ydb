@@ -7245,10 +7245,10 @@ Y_UNIT_TEST_SUITE(Cdc) {
             column.SetName("extra");
             column.SetType("Uint32");
         });
+        enqueues.Stop().Unblock();
 
         // when
         CommitWrites(server, {"/Root/Table"}, 123);
-        enqueues.Stop().Unblock();
 
         // then
         WaitForContent(server, edgeActor, "/Root/Table/Stream", {

@@ -15,14 +15,17 @@ message TFetchColumnsDetails {
 
 message TAssembleDetails {
     message TColumnAssemblerInfo {
-        uint32 ColumnId = 1;
-        optional string Codec = 2;
-        repeated string Encodings = 3;
-        TMeasurement InputBytes = 4;
-        TMeasurement OutputBytes = 5;
+        repeated string Encodings = 1;
+        TMeasurement InputBytes = 2;
+        TMeasurement OutputBytes = 3;
     }
 
-    repeated TColumnAssemblerInfo Columns = 1;
+    message TColumnInfo {
+        // An empty key means the codec is unavailable. UNCOMPRESSED is a separate key.
+        map<string, TColumnAssemblerInfo> ByCodec = 1;
+    }
+
+    map<uint32, TColumnInfo> Columns = 1;
 }
 
 message TReserveMemoryDetails {

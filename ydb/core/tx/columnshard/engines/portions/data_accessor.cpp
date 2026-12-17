@@ -36,14 +36,13 @@ TColumnAssemblerInfo* InitColumnStats(NColumnShard::TAssembleDetails* assemblerS
     if (!assemblerStats) {
         return nullptr;
     }
-    auto* column = assemblerStats->AddColumns();
-    column->SetColumnId(loader.GetColumnId());
+    auto& column = (*assemblerStats->MutableColumns())[loader.GetColumnId()];
     const auto codec = loader.GetSerializer()->GetCompressionCodec();
-    column->SetCodec(codec ? to_upper(TString(codec->name())) : "UNCOMPRESSED");
-    column->AddEncodings(loader.GetAccessorConstructor()->GetClassName());
-    column->MutableInputBytes()->SetCount(1);
-    column->MutableOutputBytes()->SetCount(1);
-    return column;
+    auto& info = (*column.MutableByCodec())[codec ? to_upper(TString(codec->name())) : "UNCOMPRESSED"];
+    info.AddEncodings(loader.GetAccessorConstructor()->GetClassName());
+    info.MutableInputBytes()->SetCount(1);
+    info.MutableOutputBytes()->SetCount(1);
+    return &info;
 }
 
 void ReportChunkMetrics(TColumnAssemblerInfo& column, ui64 inputBytes, const NArrow::NAccessor::IChunkedArray& accessor) {

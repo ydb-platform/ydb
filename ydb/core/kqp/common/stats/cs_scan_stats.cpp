@@ -28,26 +28,22 @@ namespace NKikimr::NKqp {
 
         void MergeAssemble(NColumnShard::TAssembleDetails& target, const NColumnShard::TAssembleDetails& source) {
             auto& columns = *target.MutableColumns();
-            for (const auto& column : source.GetColumns()) {
-                const auto it = std::ranges::find_if(columns, [&column](const auto& current) {
-                    return current.GetColumnId() == column.GetColumnId() && current.HasCodec() == column.HasCodec() && current.GetCodec() == column.GetCodec();
-                });
-                if (it == columns.end()) {
-                    *columns.Add() = column;
-                    continue;
-                }
-                auto& current = *it;
-                auto& encodings = *current.MutableEncodings();
-                for (const auto& encoding : column.GetEncodings()) {
-                    if (std::ranges::find(encodings, encoding) == encodings.end()) {
-                        *encodings.Add() = encoding;
+            for (const auto& [columnId, column] : source.GetColumns()) {
+                auto& byCodec = *columns[columnId].MutableByCodec();
+                for (const auto& [codec, incoming] : column.GetByCodec()) {
+                    auto& current = byCodec[codec];
+                    auto& encodings = *current.MutableEncodings();
+                    for (const auto& encoding : incoming.GetEncodings()) {
+                        if (std::ranges::find(encodings, encoding) == encodings.end()) {
+                            *encodings.Add() = encoding;
+                        }
                     }
-                }
-                if (column.HasInputBytes()) {
-                    MergeMeasurement(*current.MutableInputBytes(), column.GetInputBytes());
-                }
-                if (column.HasOutputBytes()) {
-                    MergeMeasurement(*current.MutableOutputBytes(), column.GetOutputBytes());
+                    if (incoming.HasInputBytes()) {
+                        MergeMeasurement(*current.MutableInputBytes(), incoming.GetInputBytes());
+                    }
+                    if (incoming.HasOutputBytes()) {
+                        MergeMeasurement(*current.MutableOutputBytes(), incoming.GetOutputBytes());
+                    }
                 }
             }
         }

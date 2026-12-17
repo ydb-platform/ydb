@@ -9,6 +9,7 @@
 
 #include "rdma_sync_actor.h"
 
+#include <ydb/library/actors/dnsresolver/dnsresolver_logging.h>
 #include <ydb/library/actors/interconnect/rdma/cq_actor/cq_actor.h>
 
 #include <ydb/library/actors/core/actor_coroutine.h>
@@ -1191,6 +1192,9 @@ namespace NActors {
         std::vector<NInterconnect::TAddress> ResolvePeer() {
             // issue request to a nameservice to resolve peer node address
             const auto mono = TActivationContext::Monotonic();
+            LOG_NAMESERVICE_DEBUG_S(*TlsActivationContext,
+                "Handshake requested peer resolve: peerNodeId# " << PeerNodeId << ", requester# " << SelfActorId.ToString()
+                << ", waitUntil# " << (mono + ResolveTimeout) << ", requestDeadline# " << Deadline);
             Send(Common->NameserviceId, new TEvInterconnect::TEvResolveNode(PeerNodeId, Deadline));
 
             // wait for the result

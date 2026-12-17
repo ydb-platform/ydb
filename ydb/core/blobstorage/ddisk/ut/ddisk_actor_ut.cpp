@@ -431,6 +431,11 @@ public:
         SendFromPDisk(Runtime, disk.PDiskEdge, request.Sender, response, request.Cookie);
     }
 
+    template<typename TRequestEvent>
+    void SendPDiskResponse(const TEventHandle<TRequestEvent>& request, IEventBase* response) {
+        SendFromPDisk(Runtime, request.GetRecipientRewrite(), request.Sender, response, request.Cookie);
+    }
+
     void BootstrapDDisk(const TDiskHandle& disk, ui32 chunkSize = ChunkSize,
             ui32 ddiskReserveChunks = MinChunksReserved,
             const NKikimrBlobStorage::NDDisk::NInternal::TChunkMapLogRecord* chunkMapSnapshot = nullptr,
@@ -6242,10 +6247,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             , pbs, 1000);
         write->AddPayloadThenChecksum(TRope(payload));
         SendToDDisk(ctx, disk1.PBServiceId, write.release());
-        for (auto disk : {disk1, disk2, disk3}) {
+        for (ui32 i = 0; i < 3; ++i) {
             auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
             UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
-            ctx.SendPDiskResponse(disk, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            ctx.SendPDiskResponse(*pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         }
 
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
@@ -6292,13 +6297,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             , pbs, 1000);
         write->AddPayloadThenChecksum(TRope(payload));
         SendToDDisk(ctx, disk1.PBServiceId, write.release());
-        for (auto disk : {disk1, disk2}) {
+        std::unique_ptr<TEventHandle<NPDisk::TEvChunkWriteRaw>> delayedWrite;
+        for (ui32 i = 0; i < 3; ++i) {
             auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
             UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
-            ctx.SendPDiskResponse(disk, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            if (pbWriteRaw->GetRecipientRewrite() == disk3.PDiskEdge) {
+                UNIT_ASSERT(!delayedWrite);
+                delayedWrite = std::move(pbWriteRaw);
+            } else {
+                ctx.SendPDiskResponse(*pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            }
         }
-        auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk1.PDiskEdge, disk2.PDiskEdge, disk3.PDiskEdge});
-        UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
+        UNIT_ASSERT(delayedWrite);
         // Simulate disk3 response was not received in 1000 microseconds
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
@@ -6307,7 +6317,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto& wr = writeResult->Get()->Record.GetResult(i);
             UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
         }
-        ctx.SendPDiskResponse(disk1, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(*delayedWrite, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         // Waiting disk3 results
         writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
@@ -6736,10 +6746,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         auto write = std::make_unique<NDDisk::TEvReadThenWritePersistentBuffers>(creds, lsn, 1, pbs, 1000);
         SendToDDisk(ctx, disk1.PBServiceId, write.release());
-        for (auto disk : {disk2, disk3}) {
+        for (ui32 i = 0; i < 2; ++i) {
             auto pbWriteRaw = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>({disk2.PDiskEdge, disk3.PDiskEdge});
             UNIT_ASSERT(pbWriteRaw->Get()->Data.size() > 0);
-            ctx.SendPDiskResponse(disk, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            ctx.SendPDiskResponse(*pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         }
 
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(

@@ -13766,8 +13766,13 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TMonOperationsLogTest test;
         const TString node = ToString(test.Runtime.GetNodeId(0));
         UNIT_ASSERT(test.Operations().empty());
-        for (const TString& query : {"page=KickNode&node=4294967295", "page=DrainNode&node=4294967295&wait=0",
-                "page=Rebalance&inflight=0", "page=StorageRebalance&inflight=0", "page=InitMigration&wait=0"}) {
+        for (const TString& query : {
+                "page=KickNode&node=4294967295",
+                "page=DrainNode&node=4294967295&wait=0",
+                "page=Rebalance&inflight=0",
+                "page=StorageRebalance&inflight=0",
+                "page=InitMigration&wait=0",
+        }) {
             UNIT_ASSERT_STRING_CONTAINS(test.Request(query), "400 Bad Request");
         }
         test.Request<NMon::TEvRemoteHttpInfoRes>("page=Subactors&stop=1");
@@ -15363,7 +15368,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         request.SetMethod(HTTP_METHOD_POST);
         request.SetPath("/app");
         const std::pair<TString, TString> params[] = {
-            {"page", "MoveTablet"}, {"tablet", ToString(tabletId)}, {"node", ToString(nodeId)}, {"wait", wait ? "1" : "0"},
+            {"page", "MoveTablet"},
+            {"tablet", ToString(tabletId)},
+            {"node", ToString(nodeId)},
+            {"wait", wait ? "1" : "0"},
         };
         for (const auto& [key, value] : params) {
             auto* param = request.AddQueryParams();

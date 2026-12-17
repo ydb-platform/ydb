@@ -1225,9 +1225,19 @@ Y_UNIT_TEST_SUITE(THiveMonDestroyRequestTest) {
     }
 
     Y_UNIT_TEST(RejectInvalidTargets) {
-        for (const TString target : {"", "tablet=", "tablet=0", "tablet=-1", "tablet=abc",
-                "tablet=18446744073709551616", "owner=7", "owner_idx=0",
-                "owner=7&owner_idx=-1", "tablet=42&owner=7&owner_idx=0", "tablet=42&tablet=42"}) {
+        for (const TString target : {
+                "",
+                "tablet=",
+                "tablet=0",
+                "tablet=-1",
+                "tablet=abc",
+                "tablet=18446744073709551616",
+                "owner=7",
+                "owner_idx=0",
+                "owner=7&owner_idx=-1",
+                "tablet=42&owner=7&owner_idx=0",
+                "tablet=42&tablet=42",
+        }) {
             TString error;
             UNIT_ASSERT(!Validate(MakeRequest("DeleteTablet", target, "unused", true), error));
             UNIT_ASSERT_C(!error.empty(), target);

@@ -1661,6 +1661,76 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedBrokerUsage(runtime, {shard}, 0, 0);
     }
 
+    Y_UNIT_TEST(GeneratedSuccessfulProgressDropsDiagnosticsFromRetriedBatches) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        SeedGeneratedInt32Rows(runtime, shard, 5);
+
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto buildId = ++txId;
+        const auto schemeShard = ResolveTablet(runtime, TTestTxConfig::SchemeShard);
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, IsGeneratedUpload);
+        TVector<ui32> ackedKeys;
+        bool done = false;
+        auto observeProgress = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (event->GetRecipientRewrite() != schemeShard || record.GetId() != buildId || !record.HasLastKeyAck()) {
+                return;
+            }
+            if (record.GetStatus() == NKikimrIndexBuilder::IN_PROGRESS) {
+                UNIT_ASSERT_VALUES_EQUAL(record.IssuesSize(), 0);
+                ackedKeys.push_back(TSerializedCellVec(record.GetLastKeyAck()).GetCells().front().AsValue<ui32>());
+            } else if (record.GetStatus() == NKikimrIndexBuilder::DONE) {
+                UNIT_ASSERT_VALUES_EQUAL(record.IssuesSize(), 0);
+                done = true;
+            }
+        });
+        auto request = MakeStoredGeneratedIncrementRequest(runtime, buildId);
+        request->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(1);
+        SendStoredGeneratedBuildRequest(runtime, sender, std::move(request));
+
+        for (ui32 lastKey : {2, 4, 5}) {
+            runtime.WaitFor("batch awaiting first upload", [&] { return !uploads.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1);
+            const auto previousUploader = uploads.front()->Sender;
+            const auto originalRows = uploads.front()->Get()->Record.GetRows();
+            TActorId replacement;
+            auto observeResolve = runtime.AddObserver<TEvTxProxySchemeCache::TEvResolveKeySetResult>([&](const auto& event) {
+                const auto& results = event->Get()->Request->ResultSet;
+                if (event->GetRecipientRewrite() != previousUploader && results.size() == 1
+                    && results.front().KeyDescription->TableId.PathId.LocalPathId == table.GetPathId())
+                {
+                    replacement = event->GetRecipientRewrite();
+                }
+            });
+            runtime.Send(new IEventHandle(previousUploader, sender, new TEvPipeCache::TEvDeliveryProblem(shard, false)));
+            runtime.WaitFor("retry resolved while the previous payload is held", [&] { return bool(replacement); });
+            UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1);
+            CheckGeneratedBrokerUsage(runtime, {shard}, 1, 0);
+            uploads.clear();
+            runtime.WaitFor("retry dispatched after the last payload owner releases", [&] { return !uploads.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(uploads.front()->Sender, replacement);
+            const auto& rows = uploads.front()->Get()->Record.GetRows();
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), originalRows.size());
+            for (int i = 0; i < rows.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(rows[i].GetKeyColumns(), originalRows[i].GetKeyColumns());
+                UNIT_ASSERT_VALUES_EQUAL(rows[i].GetValueColumns(), originalRows[i].GetValueColumns());
+            }
+            uploads.Unblock(1);
+            runtime.WaitFor("retried batch acknowledged", [&] { return !ackedKeys.empty() && ackedKeys.back() == lastKey; });
+        }
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT(done);
+        UNIT_ASSERT_VALUES_EQUAL(ackedKeys, (TVector<ui32>{2, 4, 5}));
+        CheckGeneratedBrokerUsage(runtime, {shard}, 0, 0);
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedRetainedUploadRequestsOwnReservation, Shutdown) {
         using TUpload = TEvDataShard::TEvUploadRowsRequest;
         struct TRetainer : TActor<TRetainer> {

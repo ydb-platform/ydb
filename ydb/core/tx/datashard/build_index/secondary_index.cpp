@@ -394,7 +394,13 @@ protected:
         }
 
         UploadStatus.StatusCode = ev->Get()->Status;
-        UploadStatus.Issues.AddIssues(ev->Get()->Issues);
+        if (GetColumnBuildTarget()) {
+            // Generated progress describes the acknowledged batch. Keep only the current
+            // attempt's diagnostics for progress and terminal failures.
+            UploadStatus.Issues = ev->Get()->Issues;
+        } else {
+            UploadStatus.Issues.AddIssues(ev->Get()->Issues);
+        }
 
         if (UploadStatus.IsSuccess()) {
             Stats.Aggr(WriteBuf.GetRows(), WriteBuf.GetRowCellBytes());

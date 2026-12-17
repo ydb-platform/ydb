@@ -44,14 +44,14 @@ private:
             }
             auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(array);
             if (assemblerStats) {
-                auto* column = assemblerStats->AddColumns();
-                column->SetColumnId(i);
+                auto& column = (*assemblerStats->MutableColumns())[i];
+                auto& info = (*column.MutableByCodec())[""];
                 if (const auto loader = SourceSchema->GetColumnLoaderOptional(i)) {
-                    column->AddEncodings(loader->GetAccessorConstructor()->GetClassName());
+                    info.AddEncodings(loader->GetAccessorConstructor()->GetClassName());
                 }
-                column->MutableInputBytes()->SetCount(1);
-                column->MutableOutputBytes()->SetCount(1);
-                column->MutableOutputBytes()->SetSum(accessor->GetRawSizeVerified());
+                info.MutableInputBytes()->SetCount(1);
+                info.MutableOutputBytes()->SetCount(1);
+                info.MutableOutputBytes()->SetSum(accessor->GetRawSizeVerified());
             }
             MutableStageData().MutableTable().AddVerified(i, std::move(accessor), true);
         }

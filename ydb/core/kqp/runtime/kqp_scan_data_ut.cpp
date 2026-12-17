@@ -293,16 +293,14 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         const auto addAssemble = [](TScanStats& stats, const char* encoding, ui64 bytes) {
             auto* step = stats.MutableMetasteps(0)->AddSteps();
             step->SetName("ASSEMBLER::LAST");
-            auto* assemble = step->MutableAssemble();
-            auto* column = assemble->AddColumns();
-            column->SetColumnId(1);
-            column->SetCodec("zstd");
-            column->AddEncodings(encoding);
-            column->MutableInputBytes()->SetCount(1);
-            column->MutableInputBytes()->SetSum(bytes);
-            column->MutableOutputBytes()->SetCount(1);
-            column->MutableOutputBytes()->SetSum(bytes * 2);
-            return assemble;
+            auto& column = (*step->MutableAssemble()->MutableColumns())[1];
+            auto& info = (*column.MutableByCodec())["zstd"];
+            info.AddEncodings(encoding);
+            info.MutableInputBytes()->SetCount(1);
+            info.MutableInputBytes()->SetSum(bytes);
+            info.MutableOutputBytes()->SetCount(1);
+            info.MutableOutputBytes()->SetSum(bytes * 2);
+            return column.MutableByCodec();
         };
 
         NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta meta;
@@ -330,13 +328,12 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         auto repeat = makeSnapshot(2, 0, 3, 5, 6);
         auto* repeatFetch = repeat.MutableMetasteps(0)->MutableSteps(0)->MutableFetchColumns();
         (*repeatFetch->MutableReadBytesPerColumn())[1] = 13;
-        auto* repeatAssemble = addAssemble(repeat, "Plain", 30);
-        repeatAssemble->MutableColumns(0)->AddEncodings("Dictionary");
-        auto* lz4 = repeatAssemble->AddColumns();
-        lz4->SetColumnId(1);
-        lz4->SetCodec("lz4");
-        lz4->MutableInputBytes()->SetCount(1);
-        lz4->MutableInputBytes()->SetSum(7);
+        auto& byCodec = *addAssemble(repeat, "Plain", 30);
+        byCodec["zstd"].AddEncodings("Dictionary");
+        byCodec["lz4"].MutableInputBytes()->SetCount(1);
+        byCodec["lz4"].MutableInputBytes()->SetSum(7);
+        byCodec[""].MutableOutputBytes()->SetSum(13);
+        byCodec["UNCOMPRESSED"].MutableOutputBytes()->SetSum(19);
         auto* repeatFilter = addSharding(repeat);
         repeatFilter->MutableOutputRows()->SetCount(1);
         repeatFilter->AddColumnIds(2);
@@ -356,10 +353,12 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         UNIT_ASSERT_VALUES_EQUAL(bytes.at(2), 0);
         UNIT_ASSERT_VALUES_EQUAL(bytes.at(3), 0);
         const auto& assembled = merged.GetMetasteps(0).GetSteps(1).GetAssemble();
-        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 2);
-        const auto& zstdStats = assembled.GetColumns(0);
-        UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetColumnId(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetCodec(), "zstd");
+        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 1);
+        const auto& codecs = assembled.GetColumns().at(1).GetByCodec();
+        UNIT_ASSERT_VALUES_EQUAL(codecs.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(codecs.at("").GetOutputBytes().GetSum(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(codecs.at("UNCOMPRESSED").GetOutputBytes().GetSum(), 19);
+        const auto& zstdStats = codecs.at("zstd");
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.EncodingsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetEncodings(0), "Dictionary");
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetEncodings(1), "Plain");
@@ -367,9 +366,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetInputBytes().GetSum(), 40);
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetOutputBytes().GetCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetOutputBytes().GetSum(), 80);
-        const auto& lz4Stats = assembled.GetColumns(1);
-        UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetColumnId(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetCodec(), "lz4");
+        const auto& lz4Stats = codecs.at("lz4");
         UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetInputBytes().GetCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetInputBytes().GetSum(), 7);
         UNIT_ASSERT(!lz4Stats.HasOutputBytes());
@@ -398,7 +395,12 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
             UNIT_ASSERT_VALUES_EQUAL(packedFetch.GetReadBytesPerColumn().at(2), 0);
             UNIT_ASSERT_VALUES_EQUAL(packedFetch.GetReadBytesPerColumn().at(3), 0);
             const auto& packedAssembled = packed.GetMetasteps(0).GetSteps(1).GetAssemble();
-            UNIT_ASSERT_VALUES_EQUAL(packedAssembled.SerializeAsString(), assembled.SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(packedAssembled.ColumnsSize(), 1);
+            const auto& packedCodecs = packedAssembled.GetColumns().at(1).GetByCodec();
+            UNIT_ASSERT_VALUES_EQUAL(packedCodecs.size(), codecs.size());
+            for (const auto& [codec, info] : codecs) {
+                UNIT_ASSERT_VALUES_EQUAL(packedCodecs.at(codec).SerializeAsString(), info.SerializeAsString());
+            }
             UNIT_ASSERT_VALUES_EQUAL(packed.GetMetasteps(1).SerializeAsString(), merged.GetMetasteps(1).SerializeAsString());
         }
     }

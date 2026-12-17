@@ -54,6 +54,7 @@ struct TEvPrivate {
         EvSchemaRoundResult,
         EvRunSchemaSyncRound,
         EvJoinTargetDescriber,
+        EvResolveSecretsResult,
 
         EvEnd,
     };
@@ -242,6 +243,19 @@ struct TEvPrivate {
     {
         using TResolveValueResult::TResolveValueResult;
         TString ToString() const override;
+    };
+
+    // Values[i] belongs to the i-th requested secret name.
+    struct TEvResolveSecretsResult: public TEventLocal<TEvResolveSecretsResult, EvResolveSecretsResult> {
+        const ui64 ReplicationId;
+        const TVector<TString> Values;
+        const bool Success;
+        const TString Error;
+
+        explicit TEvResolveSecretsResult(ui64 rid, TVector<TString>&& values);
+        explicit TEvResolveSecretsResult(ui64 rid, bool success, const TString& error);
+        TString ToString() const override;
+        bool IsSuccess() const;
     };
 
     struct TEvResolveResourceIdResult

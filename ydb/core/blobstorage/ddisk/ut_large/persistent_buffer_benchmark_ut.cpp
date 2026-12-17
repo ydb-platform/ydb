@@ -37,9 +37,18 @@ namespace NKikimr {
                     new NDDisk::TEvRegisterPersistentBuffer(creds, token->Get()->Record.GetToken())), TReplyStatus::OK);
 
             const TString payload(MinBlockSize, '\0');
+            constexpr auto writeLimit = TDuration::Seconds(70);
             const auto writeStart = TMonotonic::Now();
+            const auto writeDeadline = writeStart + writeLimit;
+            const auto remainingWriteTime = [&] {
+                const auto now = TMonotonic::Now();
+                UNIT_ASSERT_C(now < writeDeadline, "PersistentBuffer fill deadline exceeded after "
+                    << records << " confirmed writes");
+                return writeDeadline - now;
+            };
             bool fillingSerially = false;
             for (ui64 base = 0;;) {
+                remainingWriteTime();
                 const ui64 end = base + (fillingSerially ? 1 : window);
                 for (ui64 i = base; i < end; ++i) {
                     auto request = std::make_unique<NDDisk::TEvWritePersistentBuffer>(creds,
@@ -51,7 +60,10 @@ namespace NKikimr {
                 }
                 bool overfill = false;
                 for (ui64 i = base; i < end; ++i) {
-                    auto result = ctx.Grab<NDDisk::TEvWritePersistentBufferResult>();
+                    const auto timeout = std::min(remainingWriteTime(), TDuration::Seconds(30));
+                    auto result = ctx.Grab<NDDisk::TEvWritePersistentBufferResult>(timeout);
+                    UNIT_ASSERT_C(result, "Timed out waiting for a PersistentBuffer write reply after "
+                        << records << " confirmed writes");
                     UNIT_ASSERT(result->Cookie > base && result->Cookie <= end);
                     if (result->Get()->Record.GetStatus() == TReplyStatus::OVERFILL) {
                         overfill = true;
@@ -78,7 +90,8 @@ namespace NKikimr {
             UNIT_ASSERT(records > 0);
             const ui64 bytes = records * MinBlockSize;
             const auto writeTime = TMonotonic::Now() - writeStart;
-            UNIT_ASSERT_C(writeTime <= TDuration::Seconds(70), "Filling PersistentBuffer took " << writeTime << "; limit is 70 seconds");
+            UNIT_ASSERT_C(writeTime <= writeLimit, "Filling PersistentBuffer took " << writeTime
+                << " after " << records << " confirmed writes; limit is " << writeLimit);
             Cerr << "PB filled: bytes=" << bytes << " records=" << records << " write=" << writeTime << Endl;
             auto verifyInfo = [&] {
                 auto info = ctx.SendAndGrab<NDDisk::TEvPersistentBufferInfo>(

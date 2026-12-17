@@ -14,6 +14,9 @@ using TBlocksDirtyMapPtr = std::shared_ptr<TBlocksDirtyMap>;
 struct ILockableRanges;
 using ILockableRangesWeakPtr = std::weak_ptr<ILockableRanges>;
 
+struct IDirtyMapClient;
+using IDirtyMapClientWeakPtr = std::weak_ptr<IDirtyMapClient>;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

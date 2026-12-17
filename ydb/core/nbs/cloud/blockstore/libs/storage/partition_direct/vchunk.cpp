@@ -560,6 +560,11 @@ void TVChunk::OnCopyProgress(ui64 totalBytes)
     MaybeStartPersist();
 }
 
+void TVChunk::OnWorkQueued()
+{
+    ScheduleCleaningUp();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
@@ -586,6 +591,7 @@ void TVChunk::DoStart()
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     DirectBlockGroup->Register(weak_from_this());
+    BlocksDirtyMap->SetClient(weak_from_this());
 
     LOG_DEBUG(
         *ActorSystem,
@@ -845,14 +851,26 @@ void TVChunk::DoFlush(bool force)
             TraceService->CreateRootSpan("Flush"));
         Inflight.push_back(flushExecutor);
 
-        auto future = flushExecutor->GetFuture();
-        future.Subscribe(
+        flushExecutor->GetFuture().Subscribe(
             [weakSelf = weak_from_this()]   //
             (const TFuture<TFlushRequestExecutor::TResponse>& f) mutable
             {
                 // Executor thread
                 if (auto self = weakSelf.lock()) {
-                    self->OnFlushResponse(f.GetValue());
+                    self->OnFlushReply(f.GetValue());
+                }
+            });
+        // The dirty map keeps the flush in flight until the transport request
+        // retires, even if the request times out: the DDisk may still apply
+        // the Sync, and an overlapping Sync to the same destination must not
+        // run concurrently with it.
+        flushExecutor->GetTransportFuture().Subscribe(
+            [weakSelf = weak_from_this()]   //
+            (const TFuture<TFlushRequestExecutor::TResponse>& f) mutable
+            {
+                // Executor thread
+                if (auto self = weakSelf.lock()) {
+                    self->OnFlushTransportCompleted(f.GetValue());
                 }
             });
 
@@ -861,22 +879,17 @@ void TVChunk::DoFlush(bool force)
     }
 }
 
-void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
+void TVChunk::OnFlushReply(const TFlushRequestExecutor::TResponse& response)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     LOG_DEBUG(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s OnFlushResponse",
+        "%s OnFlushReply",
         LogTitle.GetWithTime().c_str());
 
     --InflightFlushesCount;
-
-    BlocksDirtyMap->FlushFinished(
-        response.Route,
-        response.FlushOk,
-        response.FlushFailed);
 
     for (size_t i = 0; i < response.FlushOk.size(); ++i) {
         Stats.RequestFinished(EVChunkOperation::Flush, true);
@@ -884,6 +897,25 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
     for (size_t i = 0; i < response.FlushFailed.size(); ++i) {
         Stats.RequestFinished(EVChunkOperation::Flush, false);
     }
+
+    ScheduleCleaningUp();
+}
+
+void TVChunk::OnFlushTransportCompleted(
+    const TFlushRequestExecutor::TResponse& response)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    LOG_DEBUG(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s OnFlushTransportCompleted",
+        LogTitle.GetWithTime().c_str());
+
+    BlocksDirtyMap->FlushFinished(
+        response.Route,
+        response.FlushOk,
+        response.FlushFailed);
 
     UpdatePendingCounters();
 
@@ -1199,7 +1231,15 @@ void TVChunk::CleaningUp()
 
     DoFlush(true);
     DoErase(true, TBlocksDirtyMap::EEraseType::Standard);
+    DoErase(true, TBlocksDirtyMap::EEraseType::Belated);
     MaybeStartPersist();
+    // Records postponed by a lock, a range sync, a pending Sync or an older
+    // record stay queued, and the release of a blocker queues nothing new.
+    if (!Stopped &&
+        (BlocksDirtyMap->NeedFlush() || BlocksDirtyMap->NeedErase()))
+    {
+        ScheduleCleaningUp();
+    }
 }
 
 void TVChunk::UpdatePendingCounters()

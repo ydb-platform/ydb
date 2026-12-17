@@ -1,5 +1,7 @@
 #pragma once
 
+#include "public.h"
+
 #include "ddisk_state.h"
 #include "hints.h"
 #include "inflight_info.h"
@@ -19,9 +21,26 @@
 #include <util/generic/set.h>
 #include <util/generic/vector.h>
 
+#include <memory>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 class TVChunkConfig;
+
+////////////////////////////////////////////////////////////////////////////////
+
+// The owner of a dirty map. It runs the flush and erase work that the dirty
+// map queues.
+struct IDirtyMapClient
+{
+    virtual ~IDirtyMapClient() = default;
+
+    // Called each time an event queues a record for flush or erase, for
+    // example a PBuffer lock release, a host enabled again, the restore or a
+    // belated write. Records that a flush or erase pass postpones and queues
+    // again cause no call: the client retries them while they stay queued.
+    virtual void OnWorkQueued() = 0;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -47,6 +66,10 @@ public:
         ui32 blockSize,
         ui16 blockCount);
     ~TBlocksDirtyMap() override;
+
+    // Sets the client that is notified about queued work. A dirty map
+    // without a client notifies nobody.
+    void SetClient(IDirtyMapClientWeakPtr client);
 
     // Existing DDisks retain their Behind state; newly added DDisks start
     // with full Behind only when the VChunk is touched.
@@ -87,6 +110,13 @@ public:
 
     // Sets the readable prefix of one DDisk for tests.
     void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);
+
+    // The number of DDisks that have a registry of pending flush Syncs.
+    [[nodiscard]] size_t GetFlushTransportRegistryCountDebugOnly() const;
+    // Checks that the flush and erase queues, the registry of pending flush
+    // Syncs, the flush bits of the records and the range syncs agree. Returns
+    // a description of the first disagreement, or an empty string.
+    [[nodiscard]] TString CheckInvariantsDebugOnly() const;
     // Returns the first "fresh" range to be synced with data from another
     // replicas. Nullopt means that the disk is completely full of data. And you
     // can read it from anywhere.
@@ -124,9 +154,6 @@ public:
     void UnRegister(
         const TInflightInfo& inflight,
         EQueueType queueType) override;
-    void InflightFlushFinished(
-        const TInflightInfo& inflight,
-        THostIndex host) override;
     void FlushCompleted(
         const TInflightInfo& inflight,
         THostMask ddisks) override;
@@ -213,6 +240,15 @@ private:
     using TInflightDDiskSyncMap =
         TBlockRangeMap<ui64, TInflightDDiskSync, TBlockRange16>;
 
+    // A flush Sync that was sent to a DDisk and has not completed yet. The
+    // registry keeps its record key and its range; it has no other state.
+    struct TInflightFlushTransport
+    {
+    };
+
+    using TInflightFlushTransportMap =
+        TBlockRangeMap<TPBufferKey, TInflightFlushTransport, TBlockRange16>;
+
     void ResizeHosts(size_t newHostCount);
 
     [[nodiscard]] THostMask FilterLocations(
@@ -230,8 +266,6 @@ private:
         const TInflightInfo& inflight,
         THostMask ddisks);
 
-    [[nodiscard]] bool HasInflightFlush(THostIndex host, TBlockRange16 range);
-
     [[nodiscard]] bool HasOlderUnflushedOverlap(
         TPBufferKey pBufferKey,
         TBlockRange16 range);
@@ -239,6 +273,17 @@ private:
     [[nodiscard]] bool HasOlderOverlap(
         TPBufferKey pBufferKey,
         TBlockRange16 range);
+
+    // Returns whether a Sync sent to the DDisk over the range is pending.
+    [[nodiscard]] bool HasInflightFlush(
+        THostIndex host,
+        TBlockRange16 range) const;
+    // Starts the range syncs of the DDisk that no pending Sync holds back any
+    // more. The records that a completed Sync held back stay queued for flush
+    // and need no notification.
+    void StartUnblockedRangeSyncs(THostIndex host);
+    // Tells the client that an event queued a record for flush or erase.
+    void NotifyWorkQueued();
 
     [[nodiscard]] bool CheckEraseAbility(
         TBlockRange16 range,
@@ -284,6 +329,17 @@ private:
     // to complete in order to start execution.
     ui64 InflightDDiskSyncIdGenerator = 0;
     TInflightDDiskSyncMap InflightDDiskSyncMap;
+
+    // Per DDisk, the flush Syncs sent to it and not completed yet. Until a
+    // Sync completes, no other Sync over its range is sent to the DDisk and
+    // no range sync of the DDisk starts over it. A record drops its request
+    // when the DDisk gets disabled or removed, but the DDisk may still apply
+    // that Sync: it stays here, and its response changes no record. A DDisk
+    // has a registry only while it has pending Syncs.
+    TVector<std::unique_ptr<TInflightFlushTransportMap>>
+        InflightFlushTransports;
+
+    IDirtyMapClientWeakPtr Client;
 
     // DDisks freshness state.
     TVector<TDDiskState> DDiskStates;

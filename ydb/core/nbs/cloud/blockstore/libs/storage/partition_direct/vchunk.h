@@ -16,7 +16,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/service/request.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/disk_description.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/log_title.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/dirty_map/public.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/dirty_map/dirty_map.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_state.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/public.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/vchunk_config.h>
@@ -47,6 +47,7 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 class TVChunk
     : public IWriteClient
     , public IRangeSyncClient
+    , public IDirtyMapClient
     , public std::enable_shared_from_this<TVChunk>
 {
 public:
@@ -133,6 +134,9 @@ public:
     void EndRangeSync(ui64 syncId, bool success) override;
     void OnCopyProgress(ui64 totalBytes) override;
 
+    // IDirtyMapClient implementation
+    void OnWorkQueued() override;
+
 private:
     friend struct TBaseFixture;
 
@@ -170,7 +174,14 @@ private:
 
     void DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle);
     void DoFlush(bool force);
-    void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
+    // Handles TFlushRequestExecutor::GetFuture(). Accounts the reply of a
+    // flush request, which may come on its timeout. It must not change the
+    // dirty map: the DDisk may still apply the Sync.
+    void OnFlushReply(const TFlushRequestExecutor::TResponse& response);
+    // Handles TFlushRequestExecutor::GetTransportFuture(). Applies the result
+    // of a completed flush transport request to the dirty map.
+    void OnFlushTransportCompleted(
+        const TFlushRequestExecutor::TResponse& response);
 
     void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);
     void OnEraseResponse(const TEraseRequestExecutor::TResponse& response);

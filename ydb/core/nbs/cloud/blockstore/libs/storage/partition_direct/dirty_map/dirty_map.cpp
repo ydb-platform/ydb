@@ -40,6 +40,8 @@ TBlocksDirtyMap::TBlocksDirtyMap(
         DDiskStates.emplace_back(ArenaAllocator, blockCount);
     }
 
+    InflightFlushTransports.resize(vChunkConfig.GetHostCount());
+
     for (THostIndex host: DesiredDDisks) {
         DDiskStates[host].Init(this, BlockCount, BlockCount);
     }
@@ -66,6 +68,11 @@ TBlocksDirtyMap::~TBlocksDirtyMap()
 
             return TInflightMap::EEnumerateContinuation::Continue;
         });
+}
+
+void TBlocksDirtyMap::SetClient(IDirtyMapClientWeakPtr client)
+{
+    Client = std::move(client);
 }
 
 void TBlocksDirtyMap::UpdateConfig(
@@ -275,10 +282,26 @@ TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
         }
 
         for (THostIndex destination: DesiredDDisks.Exclude(DisabledHosts)) {
+            if (HasInflightFlush(destination, item->Range)) {
+                // A Sync over the range may still be applied by the DDisk.
+                continue;
+            }
             const THostIndex source = val.RequestFlush(destination);
             if (source != InvalidHostIndex) {
                 result.AddHint(source, destination, item->Key, item->Range);
+                auto& transports = InflightFlushTransports[destination];
+                if (!transports) {
+                    transports = std::make_unique<TInflightFlushTransportMap>();
+                }
+                const bool added = transports->AddRange(item->Key, item->Range);
+                Y_ABORT_UNLESS(added);
             }
+        }
+
+        if (val.NeedsFlushRequest()) {
+            // A pending Sync holds back a destination. The record stays
+            // queued, like the records postponed above, and is retried.
+            ReadyToFlush.insert(pBufferKey);
         }
     }
 
@@ -391,34 +414,46 @@ void TBlocksDirtyMap::FlushFinished(
         ++Stats.InNodeFlushCount;
     }
 
-    if (DisabledHosts.Get(route.DestinationHostIndex)) {
-        // No processing is required, all inflight operations have been updated
-        // when transition to disabled state occurs.
-        return;
-    }
+    const THostIndex destination = route.DestinationHostIndex;
+    Y_ABORT_UNLESS(destination < InflightFlushTransports.size());
+    auto& transports = InflightFlushTransports[destination];
+
+    // Retires the Sync of the record and returns the record if it still has
+    // the request in flight. A record drops the request when the DDisk gets
+    // disabled or removed. It cannot request another Sync to the DDisk while
+    // this one is pending, so the response is never taken for a later request.
+    auto finish = [&](TPBufferKey pBufferKey) -> TInflightInfo*
+    {
+        if (!transports || !transports->RemoveRange(pBufferKey)) {
+            // The response does not belong to a pending Sync, for example it
+            // is reported for the second time. It is ignored, like a response
+            // for a record that has left the map.
+            return nullptr;
+        }
+        auto item = Inflight.GetValue(pBufferKey);
+        if (!item || !item->Value.GetInflightFlushes().Get(destination)) {
+            return nullptr;
+        }
+        return &item->Value;
+    };
 
     for (TPBufferKey pBufferKey: flushOk) {
-        auto item = Inflight.GetValue(pBufferKey);
-        if (!item) {
-            // The item was deleted when the host was disabled.
-            continue;
+        if (auto* inflight = finish(pBufferKey)) {
+            inflight->ConfirmFlush(destination);
         }
-        auto& inflight = item->Value;
-
-        inflight.ConfirmFlush(route.DestinationHostIndex);
     }
 
     for (TPBufferKey pBufferKey: flushFailed) {
-        auto item = Inflight.GetValue(pBufferKey);
-        if (!item) {
-            // The item was deleted when the host was disabled.
-            continue;
+        if (auto* inflight = finish(pBufferKey)) {
+            inflight->FlushFailed(destination);
         }
-        auto& inflight = item->Value;
-
-        inflight.FlushFailed(route.DestinationHostIndex);
     }
 
+    if (transports && transports->Empty()) {
+        transports.reset();
+    }
+
+    StartUnblockedRangeSyncs(destination);
     MaybeAdvanceRestoreBarrier();
 }
 
@@ -485,6 +520,7 @@ void TBlocksDirtyMap::OnBelatedWrite(
         ReadyToEraseBelated.emplace(TInfoEraseBelated{
             .PBufferKey = pBufferKey,
             .Hosts = hosts.Confirmed});
+        NotifyWorkQueued();
     }
 }
 
@@ -496,6 +532,169 @@ void TBlocksDirtyMap::SetReadablePrefixDebugOnly(
 
     DDiskStates[host].SetReadablePrefixDebugOnly(
         IntegerCast<ui16>(bytesOffset / BlockSize));
+}
+
+size_t TBlocksDirtyMap::GetFlushTransportRegistryCountDebugOnly() const
+{
+    return CountIf(
+        InflightFlushTransports,
+        [](const auto& transports) { return transports != nullptr; });
+}
+
+TString TBlocksDirtyMap::CheckInvariantsDebugOnly() const
+{
+    using EState = TInflightInfo::EState;
+    using TTransportItem = TInflightFlushTransportMap::TFindItem;
+    using TTransportContinuation =
+        TInflightFlushTransportMap::EEnumerateContinuation;
+
+    TStringBuilder error;
+
+    // Pending Syncs to one DDisk cover disjoint blocks. A Sync that its
+    // record has in flight goes to a desired, enabled DDisk over the range of
+    // the record. Any other pending Sync is orphaned: its record dropped the
+    // request.
+    for (THostIndex host = 0; host < InflightFlushTransports.size(); ++host) {
+        if (!InflightFlushTransports[host]) {
+            continue;
+        }
+        const TInflightFlushTransportMap& transports =
+            *InflightFlushTransports[host];
+        if (transports.Empty()) {
+            error << "the registry of pending Syncs to " << PrintHostIndex(host)
+                  << " is empty";
+            return error;
+        }
+
+        const bool enabled =
+            DesiredDDisks.Get(host) && !DisabledHosts.Get(host);
+        transports.Enumerate(
+            [&](const TTransportItem& transport)
+            {
+                size_t overlaps = 0;
+                transports.EnumerateOverlapping(
+                    transport.Range,
+                    [&](const TTransportItem& overlapping)
+                    {
+                        Y_UNUSED(overlapping);
+                        ++overlaps;
+                        return TTransportContinuation::Continue;
+                    });
+
+                const auto record = Inflight.GetValue(transport.Key);
+                const bool requested =
+                    record && record->Value.GetInflightFlushes().Get(host);
+
+                TStringBuf problem;
+                if (overlaps != 1) {
+                    problem = "overlaps another pending Sync to the DDisk";
+                } else if (!requested) {
+                    // An orphaned Sync.
+                } else if (!enabled) {
+                    problem =
+                        "is requested by its record, but the DDisk is "
+                        "disabled or removed";
+                } else if (record->Range != transport.Range) {
+                    problem = "differs from the range of its record";
+                }
+
+                if (!problem) {
+                    return TTransportContinuation::Continue;
+                }
+                error << "the pending Sync of " << transport.Key.Print()
+                      << transport.Range.Print() << " to "
+                      << PrintHostIndex(host) << " " << problem;
+                return TTransportContinuation::Stop;
+            });
+        if (error) {
+            return error;
+        }
+    }
+
+    Inflight.Enumerate(
+        [&](const TInflightMap::TFindItem& item)
+        {
+            const TInflightInfo& record = item.Value;
+
+            for (THostIndex host: record.GetInflightFlushes()) {
+                // The check reports a host outside the registry like any
+                // other missing Sync; it does not abort.
+                const bool pending =
+                    host < InflightFlushTransports.size() &&
+                    InflightFlushTransports[host] &&
+                    InflightFlushTransports[host]->GetValue(item.Key);
+                if (!pending) {
+                    error << "the record " << item.Key.Print()
+                          << " requests a flush to " << PrintHostIndex(host)
+                          << ", but has no pending Sync to it";
+                    return TInflightMap::EEnumerateContinuation::Stop;
+                }
+            }
+
+            if (record.NeedsFlushRequest() && !ReadyToFlush.contains(item.Key))
+            {
+                error << "the record " << item.Key.Print()
+                      << " needs a flush request, but is not queued for flush";
+                return TInflightMap::EEnumerateContinuation::Stop;
+            }
+            return TInflightMap::EEnumerateContinuation::Continue;
+        });
+    if (error) {
+        return error;
+    }
+
+    // A queue holds only existing records in the states it serves.
+    auto checkQueue = [&](const auto& queue,
+                          TStringBuf name,
+                          std::initializer_list<EState> states)
+    {
+        for (const TPBufferKey pBufferKey: queue) {
+            const auto record = Inflight.GetValue(pBufferKey);
+            if (!record) {
+                error << "the " << name << " queue holds the unknown record "
+                      << pBufferKey.Print();
+                return;
+            }
+            if (Find(states, record->Value.GetState()) == states.end()) {
+                error << "the " << name << " queue holds the record "
+                      << pBufferKey.Print() << " in a state it does not serve";
+                return;
+            }
+        }
+    };
+    checkQueue(ReadyToClone, "clone", {EState::PBufferIncompleteWrite});
+    if (error) {
+        return error;
+    }
+    checkQueue(
+        ReadyToFlush,
+        "flush",
+        {EState::PBufferWritten, EState::PBufferFlushing});
+    if (error) {
+        return error;
+    }
+    checkQueue(ReadyToErase, "erase", {EState::PBufferFlushed});
+    if (error) {
+        return error;
+    }
+
+    // A range sync that has not started waits for a pending Sync, whose
+    // completion starts it.
+    InflightDDiskSyncMap.Enumerate(
+        [&](const TInflightDDiskSyncMap::TFindItem& sync)
+        {
+            if (!sync.Value.SyncStartTrigger.IsReady() &&
+                !HasInflightFlush(sync.Value.DestinationHost, sync.Range))
+            {
+                error << "the range sync " << sync.Key << sync.Range.Print()
+                      << " of " << PrintHostIndex(sync.Value.DestinationHost)
+                      << " has not started, but no pending Sync holds it back";
+                return TInflightDDiskSyncMap::EEnumerateContinuation::Stop;
+            }
+            return TInflightDDiskSyncMap::EEnumerateContinuation::Continue;
+        });
+
+    return error;
 }
 
 std::optional<TBlockRange16> TBlocksDirtyMap::GetFreshRange(
@@ -557,14 +756,22 @@ void TBlocksDirtyMap::ClearRangeSyncs(THostIndex host)
         [&](TInflightDDiskSyncMap::TFindItem& item)
         {
             if (item.Value.DestinationHost == host) {
-                item.Value.SyncStartTrigger.TrySetValue();
                 syncIds.push_back(item.Key);
             }
 
             return TInflightDDiskSyncMap::EEnumerateContinuation::Continue;
         });
+
+    // The triggers are set after the range syncs are removed, so that a
+    // subscriber never runs inside the enumeration.
+    TVector<NThreading::TPromise<void>> triggers;
     for (ui64 syncId: syncIds) {
-        InflightDDiskSyncMap.RemoveRange(syncId);
+        auto sync = InflightDDiskSyncMap.ExtractRange(syncId);
+        Y_ABORT_UNLESS(sync);
+        triggers.push_back(sync->Value.SyncStartTrigger);
+    }
+    for (auto& trigger: triggers) {
+        trigger.TrySetValue();
     }
 }
 
@@ -689,6 +896,7 @@ void TBlocksDirtyMap::Register(
 
             ReadyToClone.erase(pBufferKey);
             ReadyToErase.erase(pBufferKey);
+            NotifyWorkQueued();
             break;
         }
         case IReadyQueue::EQueueType::Erase: {
@@ -696,6 +904,7 @@ void TBlocksDirtyMap::Register(
 
             ReadyToClone.erase(pBufferKey);
             ReadyToFlush.erase(pBufferKey);
+            NotifyWorkQueued();
             break;
         }
     }
@@ -721,32 +930,6 @@ void TBlocksDirtyMap::UnRegister(
             break;
         }
     }
-}
-
-void TBlocksDirtyMap::InflightFlushFinished(
-    const TInflightInfo& inflight,
-    THostIndex host)
-{
-    if (InflightDDiskSyncMap.Empty()) {
-        return;
-    }
-
-    const auto range = TInflightMap::GetRangeByValue(inflight);
-
-    InflightDDiskSyncMap.EnumerateOverlapping(
-        range,
-        [&](TInflightDDiskSyncMap::TFindItem& item)
-        {
-            auto& sync = item.Value;
-            if (!sync.SyncStartTrigger.IsReady() &&
-                sync.DestinationHost == host &&
-                !HasInflightFlush(host, item.Range))
-            {
-                sync.SyncStartTrigger.TrySetValue();
-            }
-
-            return TInflightDDiskSyncMap::EEnumerateContinuation::Continue;
-        });
 }
 
 void TBlocksDirtyMap::FlushCompleted(
@@ -1096,6 +1279,7 @@ void TBlocksDirtyMap::ResizeHosts(size_t newHostCount)
 {
     Y_ABORT_UNLESS(newHostCount <= MaxHostCount);
     Y_ABORT_UNLESS(DDiskStates.size() == PBufferCounters.size());
+    Y_ABORT_UNLESS(DDiskStates.size() == InflightFlushTransports.size());
 
     if (newHostCount <= PBufferCounters.size()) {
         return;
@@ -1105,6 +1289,7 @@ void TBlocksDirtyMap::ResizeHosts(size_t newHostCount)
     while (DDiskStates.size() < newHostCount) {
         DDiskStates.emplace_back(ArenaAllocator, BlockCount);
     }
+    InflightFlushTransports.resize(newHostCount);
 }
 
 THostMask TBlocksDirtyMap::FilterLocations(
@@ -1216,24 +1401,44 @@ bool TBlocksDirtyMap::HasOlderOverlap(
     return found;
 }
 
-bool TBlocksDirtyMap::HasInflightFlush(THostIndex host, TBlockRange16 range)
+bool TBlocksDirtyMap::HasInflightFlush(
+    THostIndex host,
+    TBlockRange16 range) const
 {
-    bool hasOverlaps = false;
-    Inflight.EnumerateOverlapping(
-        range,
-        [&](TInflightMap::TFindItem& item)
-        {
-            const auto state = item.Value.GetState();
+    // A host outside the registry is a bug of the caller. Treating it as a
+    // host with no pending Sync would let a Sync or a range sync through.
+    Y_ABORT_UNLESS(host < InflightFlushTransports.size());
+    const auto& transports = InflightFlushTransports[host];
+    return transports && transports->HasOverlaps(range);
+}
 
-            if (state == TInflightInfo::EState::PBufferFlushing &&
-                item.Value.GetInflightFlushes().Get(host))
+void TBlocksDirtyMap::StartUnblockedRangeSyncs(THostIndex host)
+{
+    // The triggers are set after the enumeration: a range sync may end
+    // as soon as it starts.
+    TVector<NThreading::TPromise<void>> triggers;
+    InflightDDiskSyncMap.Enumerate(
+        [&](TInflightDDiskSyncMap::TFindItem& item)
+        {
+            auto& sync = item.Value;
+            if (!sync.SyncStartTrigger.IsReady() &&
+                sync.DestinationHost == host &&
+                !HasInflightFlush(host, item.Range))
             {
-                hasOverlaps = true;
-                return TInflightMap::EEnumerateContinuation::Stop;
+                triggers.push_back(sync.SyncStartTrigger);
             }
-            return TInflightMap::EEnumerateContinuation::Continue;
+            return TInflightDDiskSyncMap::EEnumerateContinuation::Continue;
         });
-    return hasOverlaps;
+    for (auto& trigger: triggers) {
+        trigger.TrySetValue();
+    }
+}
+
+void TBlocksDirtyMap::NotifyWorkQueued()
+{
+    if (auto client = Client.lock()) {
+        client->OnWorkQueued();
+    }
 }
 
 bool TBlocksDirtyMap::CheckEraseAbility(

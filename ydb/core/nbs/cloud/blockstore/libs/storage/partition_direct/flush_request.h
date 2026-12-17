@@ -40,7 +40,14 @@ public:
     void Run() override;
     TString Print() override;
 
+    // Completes with the result of the transport request, or with every
+    // segment failed when the request timeout expires first.
     NThreading::TFuture<TResponse> GetFuture() const;
+
+    // Completes with the result of the transport request when it retires,
+    // also after a timeout reply. Until then the destination DDisk may still
+    // apply the Sync, so no overlapping Sync to that destination may start.
+    NThreading::TFuture<TResponse> GetTransportFuture() const;
 
 private:
     void DoRun();
@@ -62,6 +69,8 @@ private:
     const TDuration RequestTimeout;
 
     NThreading::TPromise<TResponse> Promise =
+        NThreading::NewPromise<TResponse>();
+    NThreading::TPromise<TResponse> TransportPromise =
         NThreading::NewPromise<TResponse>();
 };
 

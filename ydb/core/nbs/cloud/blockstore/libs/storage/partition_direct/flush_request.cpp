@@ -88,6 +88,9 @@ TString TFlushRequestExecutor::Print()
         result << ",Cooldown=" << FormatDuration(Cooldown);
     }
     result << (Promise.IsReady() ? ",Replied" : ",NotReplied");
+    if (!TransportPromise.IsReady()) {
+        result << ",TransportPending";
+    }
     return result;
 }
 
@@ -95,6 +98,12 @@ NThreading::TFuture<TFlushRequestExecutor::TResponse>
 TFlushRequestExecutor::GetFuture() const
 {
     return Promise.GetFuture();
+}
+
+NThreading::TFuture<TFlushRequestExecutor::TResponse>
+TFlushRequestExecutor::GetTransportFuture() const
+{
+    return TransportPromise.GetFuture();
 }
 
 void TFlushRequestExecutor::DoRun()
@@ -139,7 +148,22 @@ void TFlushRequestExecutor::OnFlushResponse(const TDBGFlushResponse& response)
         }
     }
 
-    Reply(std::move(flushOk), std::move(flushFailed));
+    if (Promise.IsReady()) {
+        LOG_INFO(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s Transport request retired after timeout: ok %zu, failed %zu",
+            LogTitle.GetWithTime().c_str(),
+            flushOk.size(),
+            flushFailed.size());
+    }
+
+    TResponse result{
+        .Route = Route,
+        .FlushOk = std::move(flushOk),
+        .FlushFailed = std::move(flushFailed)};
+    TransportPromise.SetValue(result);
+    Promise.TrySetValue(std::move(result));
 }
 
 void TFlushRequestExecutor::Reply(
@@ -181,6 +205,8 @@ void TFlushRequestExecutor::OnRequestTimeout()
         return;
     }
 
+    // The transport request stays in flight: GetTransportFuture() completes
+    // when it retires.
     LOG_WARN(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,

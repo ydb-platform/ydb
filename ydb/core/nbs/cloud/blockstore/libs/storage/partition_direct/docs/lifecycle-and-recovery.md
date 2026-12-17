@@ -99,20 +99,94 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
    correctness gates.
 3. At least three desired, enabled DDisks must be available. Flush targets
    **all** desired enabled DDisks, which may be more than the initial three.
-4. Overlapping DDisk reads or range synchronization postpone the flush.
+4. Overlapping DDisk reads or range synchronization postpone the flush
+   to every DDisk. A range synchronization does so from the moment it is
+   registered, also while it waits to start. A pending Sync of an
+   overlapping range postpones the flush to its DDisk only; see below. A
+   postponed record stays queued for flush.
 5. The source is preferably the confirmed PB at the destination's host
    position; otherwise another confirmed PB is used. The same position is
    a logical pairing, not a physical locality guarantee.
 6. A record becomes flushed only after every desired enabled destination
    confirms and at least three confirmations exist. A failure clears that
-   destination's requested bit and requeues the record.
+   destination's requested bit and requeues the record. A request timeout
+   is reported as a failure, but the bit stays set until the transport
+   request completes, because the DDisk may still apply that Sync.
 7. PB locks postpone erase. Erase also waits for durable behind state
    when the record overlaps a tracked outdated range.
 
+The dirty map keeps, per DDisk, every Sync it sent until the transport
+request completes; only this registry says whether a Sync is still
+pending at a DDisk. The requested and confirmed bits of a record count
+its flush progress, and a response is applied only to a record that
+still has that request. Disabling a host drops its unconfirmed requested
+bits at once, so its pending Syncs become orphaned: no record requests
+them, and their responses change no record. Removing a DDisk from the
+config does the same and also drops its confirmed bits. A pending Sync,
+orphaned or not, postpones every other Sync of an overlapping range to
+its DDisk and the DDisk's range synchronization: DDisk allows only one
+active Sync per block set. A record that still needs that DDisk is
+flushed to the other DDisks and stays queued; the cleanup pass sends the
+rest after the pending Sync completes.
+
+Only completion of the transport request ends this wait. The flush
+request timeout ends only the caller's accounting of the request. The
+transport request completes when DDisk answers, when the request fails
+before DDisk accepts it (it is not delivered, or the DDisk session is
+reset while the request waits for it), or when the node of the DDisk
+disconnects. After a disconnect DDisk may still run the Sync. The DBG
+then opens a new DDisk session before it sends another Sync to that
+DDisk, and DDisk rejects the rest of a Sync of a replaced session.
+
+The direct-session transport (`UseDirectSessionTransport`, off by
+default) completes a request in one more case, and the registry does not
+protect against it. This transport creates a new reply route for a node
+each time it sends a connect request to that node, also when the
+interconnect session is unchanged, and fails the requests that wait on
+the previous route with a "Session broken" error. A retried PB
+connection is an example of such a connect request. The DDisk session
+stays the same, so DDisk may still apply a Sync that failed this way
+after the dirty map released its range, and can overwrite the data of a
+later Sync to the same blocks.
+
+A Sync that never completes keeps its block range blocked on its DDisk.
+For example, in a cross-node flush DDisk can wait for its source read
+indefinitely if the source node dies after it received the read, while
+the node of the DDisk stays connected. The effects:
+
+- While that DDisk is enabled, a record over the range cannot finish
+  flushing, and newer overlapping records wait behind it. Their PB
+  records are kept, so every further write to the range adds to the PB
+  usage.
+- While the host of that DDisk is disabled, records complete their flush
+  on the remaining DDisks if at least three of them are enabled. The
+  range stays blocked on that DDisk after the host returns.
+- If that DDisk is fresh, its range synchronization stops at the chunk
+  that contains the range, and the DDisk stays fresh. While the
+  synchronization of that chunk waits to start, no record that overlaps
+  the chunk is flushed to any DDisk (gate 4), and their PB records are
+  kept as well.
+- While the copier of that DDisk waits, a stop of the vChunk does not
+  complete, and neither does a partition deletion, which waits for it.
+  This holds for any running copier; see the copier description below.
+- A record that cannot finish flushing stays in the dirty map. The
+  restore barrier of the vChunk cannot pass its key, and neither can PB
+  barrier cleanup, which is bounded by the smallest live PB key across
+  all vChunks.
+
+A tablet restart ends the wait: the new generation opens new DDisk
+sessions, and DDisk rejects the rest of a Sync of a replaced session.
+
 Write completion starts flush work. Flush completion starts erase and state
-persistence. The cleanup timer retries small tails when no writes or flushes
-are in flight. Its forced pass still honors read locks, host availability and
-the persist-before-erase condition.
+persistence. The cleanup timer retries small tails when no write or flush
+request awaits its reply. Its forced pass still honors read locks, host
+availability and the persist-before-erase condition. While records stay
+queued for flush or erase, the pass schedules the timer again, so a record
+postponed by a lock, a range synchronization, a pending Sync or an older
+record is retried after the blocker is released. The vChunk also schedules
+the timer each time the dirty map queues a record for flush or erase, for
+example when a PB lock is released, a host is enabled again or records are
+restored.
 
 Explicit erase batches erase by lsn. They target the PB positions, handoffs
 included, where every write got a response and none of them failed. They are
@@ -173,6 +247,12 @@ with an error. Successful `EndRangeSync` updates readable/repair state.
 `TVChunk` persists progress and configuration changes. This algorithm uses
 partition memory and ordinary read/write operations; do not describe it as
 one peer-to-peer DDisk wire sync.
+
+A vChunk stop asks its copiers to stop and waits for them. A copier reports
+the stop when it starts its next range, but the vChunk releases the copier
+at once, and a released copier takes no further step. So the stop of a
+vChunk does not complete while one of its copiers is running: copying a
+range, or waiting for conflicting flushes.
 
 ## Host growth and recovery of allocation intent
 

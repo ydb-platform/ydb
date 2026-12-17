@@ -115,6 +115,14 @@ struct TBaseFixture: public NUnitTest::TBaseFixture
     size_t ReplyUpdateRequests();
     size_t ReplyUpdateDirtyMapStateRequests();
 
+    // Completes erase requests, with the cleanups and dirty map persists they
+    // wait for, until none is left.
+    void FinishEraseRequests();
+
+    // Checks that the dirty map of the vchunk is consistent and that its
+    // queued flush or erase work will be picked up.
+    void CheckVChunkInvariants(TVChunk& vchunk);
+
     static auto& AccessBlocksDirtyMap(TVChunk& vchunk)
     {
         return *vchunk.BlocksDirtyMap;
@@ -159,6 +167,19 @@ struct TBaseFixture: public NUnitTest::TBaseFixture
         TDDiskDataCopier::EResult result)
     {
         vchunk.OnCopyComplete(hostIndex, result);
+    }
+
+    // Must be invoked on the vchunk's executor thread. Queued flush or erase
+    // work must be picked up by a scheduled cleanup or by the completion of a
+    // request in flight.
+    static bool IsMaintenanceArmed(TVChunk& vchunk)
+    {
+        const auto& dirtyMap = *vchunk.BlocksDirtyMap;
+        if (!dirtyMap.NeedFlush() && !dirtyMap.NeedErase()) {
+            return true;
+        }
+        return vchunk.CleaningUpScheduled || vchunk.InflightFlushesCount ||
+               vchunk.InflightWritesCount;
     }
 
     // Must be invoked on the vchunk's executor thread.

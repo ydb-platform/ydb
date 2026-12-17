@@ -69,15 +69,6 @@ struct TTestReadyQueue: public IReadyQueue
         }
     }
 
-    void InflightFlushFinished(
-        const TInflightInfo& inflight,
-        THostIndex host) override
-    {
-        const auto pBufferKey = GetPBufferKey(inflight);
-        ++InflightFlushFinishedCalls[pBufferKey];
-        InflightFlushFinishedHosts[pBufferKey].Set(host);
-    }
-
     void FlushCompleted(
         const TInflightInfo& inflight,
         THostMask ddisks) override
@@ -127,13 +118,6 @@ struct TTestReadyQueue: public IReadyQueue
         return it == FlushCompletedCalls.end() ? 0 : it->second;
     }
 
-    [[nodiscard]] size_t GetInflightFlushFinishedCalls(
-        TPBufferKey pBufferKey) const
-    {
-        auto it = InflightFlushFinishedCalls.find(pBufferKey);
-        return it == InflightFlushFinishedCalls.end() ? 0 : it->second;
-    }
-
     size_t GetLockedBytes(THostIndex host)
     {
         return PBufferCounters[host][EPBufferCounter::Locked];
@@ -149,8 +133,6 @@ struct TTestReadyQueue: public IReadyQueue
     THashSet<TPBufferKey> ReadyToErase;
     THashMap<TPBufferKey, THostMask> FlushCompletions;
     THashMap<TPBufferKey, size_t> FlushCompletedCalls;
-    THashMap<TPBufferKey, size_t> InflightFlushFinishedCalls;
-    THashMap<TPBufferKey, THostMask> InflightFlushFinishedHosts;
     TMap<THostIndex, TMap<EPBufferCounter, size_t>> PBufferCounters;
 
     static constexpr size_t ByteCount = 4096;
@@ -271,9 +253,6 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         UNIT_ASSERT_VALUES_EQUAL(
             false,
             inflightInfo.GetInflightFlushes().Get(THostIndex{0}));
-        UNIT_ASSERT_VALUES_EQUAL(
-            1u,
-            readyQueue.GetInflightFlushFinishedCalls(MakeKey(123)));
         inflightInfo.ConfirmFlush(THostIndex{1});
         UNIT_ASSERT_VALUES_EQUAL(
             false,
@@ -394,9 +373,6 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             false,
             readyQueue.ReadyToErase.contains(MakeKey(123)));
         inflightInfo.ConfirmFlush(THostIndex{2});
-        UNIT_ASSERT_VALUES_EQUAL(
-            4u,
-            readyQueue.GetInflightFlushFinishedCalls(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             true,
             readyQueue.ReadyToErase.contains(MakeKey(123)));
@@ -1460,7 +1436,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             inflightInfo.GetState());
     }
 
-    Y_UNIT_TEST(ShouldNotifyInflightFlushFinishedWhenHostDisabled)
+    Y_UNIT_TEST(ShouldFinishFlushingWhenHostDisabled)
     {
         TTestReadyQueue readyQueue;
         TInflightInfo inflightInfo(
@@ -1481,19 +1457,48 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         inflightInfo.UpdateHosts(THostMask::MakeEmpty(), disabled, disabled);
 
         UNIT_ASSERT_VALUES_EQUAL(
-            3u,
-            readyQueue.GetInflightFlushFinishedCalls(MakeKey(123)));
-        UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferFlushing,
             inflightInfo.GetState());
 
         inflightInfo.ConfirmFlush(THostIndex{3});
         UNIT_ASSERT_VALUES_EQUAL(
-            4u,
-            readyQueue.GetInflightFlushFinishedCalls(MakeKey(123)));
-        UNIT_ASSERT_VALUES_EQUAL(
             1u,
             readyQueue.GetFlushCompletedCalls(MakeKey(123)));
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferFlushed,
+            inflightInfo.GetState());
+    }
+
+    Y_UNIT_TEST(ShouldKeepConfirmedFlushWhenHostDisabledAndEnabled)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+        inflightInfo.OnWritten(
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+
+        for (THostIndex host: MakeDDisks()) {
+            Y_UNUSED(inflightInfo.RequestFlush(host));
+        }
+        inflightInfo.ConfirmFlush(THostIndex{1});
+
+        // Host 1 is disabled and enabled again after it confirmed the flush.
+        const auto disabled = THostMask::MakeMask({THostIndex{1}});
+        inflightInfo.UpdateHosts(
+            THostMask::MakeEmpty(),
+            THostMask::MakeEmpty(),
+            disabled);
+        inflightInfo.UpdateHosts(
+            THostMask::MakeEmpty(),
+            THostMask::MakeEmpty(),
+            THostMask::MakeEmpty());
+        UNIT_ASSERT(!inflightInfo.NeedsFlushRequest());
+
+        // Its confirmation still counts.
+        inflightInfo.ConfirmFlush(THostIndex{0});
+        inflightInfo.ConfirmFlush(THostIndex{2});
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferFlushed,
             inflightInfo.GetState());

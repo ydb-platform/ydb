@@ -198,21 +198,7 @@ Y_UNIT_TEST_TWIN(DisableMonitoringMetrics, initiallyDisabled) {
             }
             handler.UpdateConfig(config, database, topicPath, ctx);
 
-            NKikimrPQ::TStatusResponse_TPartResult status;
-            status.SetPartition(0);
-            status.SetPartitionSize(round * 100);
-            status.SetUsedReserveSize(round * 10);
-            status.SetAvgWriteSpeedPerSec(round);
-            auto* counters = status.MutableAggregatedCounters();
-            for (int i = 0; i <= METRIC_TOTAL_PART_SIZE; ++i) {
-                counters->AddValues(i == METRIC_TOTAL_PART_SIZE ? round * 100 : 0);
-            }
-            auto* consumerCounters = counters->AddConsumerAggregatedCounters();
-            consumerCounters->SetConsumer("ydb-sqs-consumer");
-            for (int i = 0; i <= METRIC_TOTAL_COMMIT_MESSAGE_LAG; ++i) {
-                consumerCounters->AddValues(i == METRIC_TOTAL_COMMIT_MESSAGE_LAG ? round * 2 : 0);
-            }
-            handler.Handle(std::move(status));
+            handler.Handle(MakeSqsPartitionStatus(round));
             handler.UpdateMetrics();
 
             NKikimrPQ::TEvTopicSqsActionMetrics action;
@@ -235,7 +221,7 @@ Y_UNIT_TEST_TWIN(DisableMonitoringMetrics, initiallyDisabled) {
                 UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("topic.storage_bytes"), round * 100);
                 UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("topic.committed_lag_messages"), round * 2);
                 UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("topic.partition.active_count"), 1);
-                UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("MessagesCount"), round * 2);
+                UNIT_ASSERT_VALUES_EQUAL(exported.Counters.at("MessagesCount"), round * 3);
                 UNIT_ASSERT(exported.Counters.at("SendMessage_Count") > 0);
                 UNIT_ASSERT(exported.Histograms > 0);
             }

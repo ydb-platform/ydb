@@ -228,7 +228,7 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  const querySettings=new Map(),lineSettings=new Map();
  const settingsFor=id=>$('separate').checked?{...chartSettings,...querySettings.get(id)}:chartSettings;
  const settingsTarget=()=>$('settings-target').value==='all'?null:Number($('settings-target').value);
- let editors=[],appliedQueries=[],nextQueryId=0;
+ let editors=[],appliedQueries=[],loadedQueries=null,nextQueryId=0;
  const pageControl=$;
  function createEditor(initial){
   const id=++nextQueryId,card=pageControl('editor-template').content.firstElementChild.cloneNode(true);
@@ -329,28 +329,32 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
   legend();for(const chart of charts)chart.destroy();charts=[];$('charts').replaceChildren();$('notes').replaceChildren();
   if(series.some(s=>s.truncated))$('notes').append(text('p','History is truncated to the latest 65,536 points per line.','imm-note'));
   if(limited)$('notes').append(text('p','Comparison is limited to 16 matching series per query and 64 series in total.','imm-note'));
-  const separate=$('separate').checked;$('charts').classList.toggle('imm-separated',separate);$('charts').style.setProperty('--columns',$('columns').value);$('columns-label').hidden=!separate;updateSettingsTargets();
-  const groups=separate&&appliedQueries.length?appliedQueries.map((q,index)=>({id:q.id,title:'Query '+String.fromCharCode(65+index)+' \u00b7 '+q.metric})): [{id:null,title:'All queries'}];
+  const separate=$('separate').checked;$('charts').classList.toggle('imm-separated',separate);$('charts').style.setProperty('--columns',$('columns').value);$('columns-label').hidden=!separate;
+  // While a refresh is pending or has failed, label the charts with the queries that produced the data.
+  const queries=loadedQueries??appliedQueries;
+  updateSettingsTargets(queries);
+  const groups=separate&&queries.length?queries.map((q,index)=>({id:q.id,title:'Query '+String.fromCharCode(65+index)+' \u00b7 '+q.metric})): [{id:null,title:'All queries'}];
   for(const group of groups){const chart=text('div','','imm-chart');$('charts').append(chart);if(separate){const heading=text('div','','imm-chart-heading'),button=text('button','Settings');button.type='button';button.setAttribute('aria-label','Settings for '+group.title);button.addEventListener('click',()=>{$('settings-target').value=String(group.id);$('settings').open=true;loadSettings();});heading.append(text('div',group.title,'imm-chart-title'),button);chart.append(heading);}drawChart(chart,group);}
  }
  function drawChart(element,group){
   const active=visible().filter(s=>!hidden.has(s.key)&&(group.id===null||s.queryId===group.id));
   const host=document.createElement('div');element.append(host);
   const chart=createMetricChart(host,{cursorGroup,settings:settingsFor(group.id),onPin:()=>{$('auto').checked=false;clearTimeout(timer);},onRangeChange:({from,to})=>{fixed=[from,to];$('auto').checked=false;clearTimeout(timer);draw();}});charts.push(chart);
-  chart.setData({series:active,begin,end,title:group.title,emptyText:!appliedQueries.length?'No applied queries. Use Apply queries.':!series.length?'No lines match the applied query.':active.length?'No retained numeric samples in this interval':'No visible series. Select rows in the legend.'});
+  chart.setData({series:active,begin,end,title:group.title,emptyText:!(loadedQueries??appliedQueries).length?'No applied queries. Use Apply queries.':!series.length?'No lines match the applied query.':active.length?'No retained numeric samples in this interval':'No visible series. Select rows in the legend.'});
  }
  async function refresh(){
   clearTimeout(timer);if(controller)controller.abort();controller=new AbortController();const current=++version,signal=controller.signal;$('status').textContent='Loading metrics...';$('status').className='imm-muted';
   try{const data=await client.request({seconds:$('period').value,signal});if(current!==version)return;lines=data.lines;showMetadata(data);
-   const response=await client.queryMany(appliedQueries,{seconds:$('period').value,signal,catalog:data});if(current!==version)return;limited=response.limited;const result=response.series;
-   series=result;for(const key of lineSettings.keys())if(!result.some(s=>s.key===key))lineSettings.delete(key);hidden=new Set([...hidden].filter(k=>result.some(s=>s.key===k)));lastToggle=null;draw();$('status').textContent='Updated '+new Date().toLocaleTimeString();
+   const queries=appliedQueries;
+   const response=await client.queryMany(queries,{seconds:$('period').value,signal,catalog:data});if(current!==version)return;limited=response.limited;const result=response.series;
+   loadedQueries=queries;series=result;for(const key of lineSettings.keys())if(!result.some(s=>s.key===key))lineSettings.delete(key);hidden=new Set([...hidden].filter(k=>result.some(s=>s.key===k)));lastToggle=null;draw();$('status').textContent='Updated '+new Date().toLocaleTimeString();
   }catch(e){if(e.name==='AbortError')return;$('status').textContent=e.message+' \u00b7 Showing last successful data (stale)';$('status').className='imm-error';}
   finally{if(current===version&&$('auto').checked&&!fixed)timer=setTimeout(refresh,2000);}
  }
- function updateSettingsTargets(){
+ function updateSettingsTargets(queries){
   const previous=$('settings-target').value;$('settings-target').replaceChildren(text('option','All charts'));
   $('settings-target').firstElementChild.value='all';
-  if($('separate').checked)for(const [index,query] of appliedQueries.entries()){const option=text('option','Query '+String.fromCharCode(65+index)+' - '+query.metric);option.value=query.id;$('settings-target').append(option);}
+  if($('separate').checked)for(const [index,query] of queries.entries()){const option=text('option','Query '+String.fromCharCode(65+index)+' - '+query.metric);option.value=query.id;$('settings-target').append(option);}
   $('settings-target').value=[...$('settings-target').options].some(o=>o.value===previous)?previous:'all';$('settings-target-label').hidden=!$('separate').checked;loadSettings();
  }
  function loadSettings(){

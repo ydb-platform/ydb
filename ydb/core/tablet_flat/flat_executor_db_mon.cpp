@@ -1,4 +1,5 @@
 #include "flat_executor.h"
+#include "flat_exec_memory.h"
 
 #include <ydb/core/base/appdata.h>
 
@@ -508,8 +509,10 @@ public:
                 if (exclusive || Scan.LastSeenKey) {
                     flags |= NTable::EHint::ExclusiveStart;
                 }
-                // One main page can span many large secondary pages. Fetch those on demand.
-                txc.DB.Precharge(tableId, range.MinKey, range.MaxKey, {}, flags,
+                // Speculative secondary reads may pin overwritten values against a hard limit.
+                const bool groups = !Scan.RenderedRows.empty() && !Self->Memory->Profile->GetTxMemoryLimit();
+                const auto tags = groups ? NTable::TTagsRef(columns) : NTable::TTagsRef{};
+                txc.DB.Precharge(tableId, range.MinKey, range.MaxKey, tags, flags,
                     remaining - 1, PrechargeBytes,
                     reverse ? NTable::EDirection::Reverse : NTable::EDirection::Forward);
             }

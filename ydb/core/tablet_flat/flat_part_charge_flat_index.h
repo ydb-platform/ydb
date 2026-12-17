@@ -310,6 +310,9 @@ namespace NTable {
                         }
                         if (Groups) {
                             for (auto& g : Groups) {
+                                if (GroupLimitExceeded(bytes, bytesLimit)) {
+                                    break;
+                                }
                                 ready &= DoPrechargeGroup(g, prechargeCurrentFirstRowId, prechargeCurrentLastRowId, bytes, bytesLimit);
                             }
                         }
@@ -418,6 +421,9 @@ namespace NTable {
                         }
                         if (Groups) {
                             for (auto& g : Groups) {
+                                if (GroupLimitExceeded(bytes, bytesLimit)) {
+                                    break;
+                                }
                                 ready &= DoPrechargeGroupReverse(g, prechargeCurrentFirstRowId, prechargeCurrentLastRowId, bytes, bytesLimit);
                             }
                         }
@@ -564,6 +570,17 @@ namespace NTable {
         };
 
     private:
+        bool PrechargeGroupPage(const TGroupState& group, ui64& bytes, ui64 bytesLimit) const {
+            auto loc = Part->GetPageLocation(group.Index->GetPageId(), group.GroupId);
+            if (GroupLimitExceeded(bytes + loc.Size, bytesLimit)) {
+                return true; // Leave oversized secondary pages to the iterator.
+            }
+            if (bytesLimit) {
+                bytes += loc.Size;
+            }
+            return Env->TryGetPage(Part, loc, group.GroupId);
+        }
+
         /**
          * Precharges pages that contain row1 to row2 inclusive
          */
@@ -587,12 +604,7 @@ namespace NTable {
                     return ready;
                 }
                 group.LastRowId = groupIndex->GetLastRowId(group.Index);
-                auto pageId = group.Index->GetPageId();
-                auto loc = Part->GetPageLocation(pageId, group.GroupId);
-                ready &= bool(Env->TryGetPage(Part, loc, group.GroupId));
-                if (bytesLimit) {
-                    bytes += loc.Size;
-                }
+                ready &= PrechargeGroupPage(group, bytes, bytesLimit);
             }
 
             while (group.LastRowId < row2) {
@@ -602,12 +614,7 @@ namespace NTable {
                     return ready;
                 }
                 group.LastRowId = groupIndex->GetLastRowId(group.Index);
-                auto pageId = group.Index->GetPageId();
-                auto loc = Part->GetPageLocation(pageId, group.GroupId);
-                ready &= bool(Env->TryGetPage(Part, loc, group.GroupId));
-                if (bytesLimit) {
-                    bytes += loc.Size;
-                }
+                ready &= PrechargeGroupPage(group, bytes, bytesLimit);
             }
 
             return ready;
@@ -636,12 +643,7 @@ namespace NTable {
                     return ready;
                 }
                 group.LastRowId = groupIndex->GetLastRowId(group.Index);
-                auto pageId = group.Index->GetPageId();
-                auto loc = Part->GetPageLocation(pageId, group.GroupId);
-                ready &= bool(Env->TryGetPage(Part, loc, group.GroupId));
-                if (bytesLimit) {
-                    bytes += loc.Size;
-                }
+                ready &= PrechargeGroupPage(group, bytes, bytesLimit);
             }
 
             while (group.Index->GetRowId() > row2) {
@@ -651,12 +653,7 @@ namespace NTable {
                 }
                 group.LastRowId = group.Index->GetRowId() - 1;
                 --group.Index;
-                auto pageId = group.Index->GetPageId();
-                auto loc = Part->GetPageLocation(pageId, group.GroupId);
-                ready &= bool(Env->TryGetPage(Part, loc, group.GroupId));
-                if (bytesLimit) {
-                    bytes += loc.Size;
-                }
+                ready &= PrechargeGroupPage(group, bytes, bytesLimit);
             }
 
             return ready;
@@ -683,6 +680,11 @@ namespace NTable {
         }
 
     private:
+        // Ordinary precharge must check all groups for the current main page before reporting Ready.
+        bool GroupLimitExceeded(ui64 bytes, ui64 limit) const {
+            return FirstSliceOnly && LimitExceeded(bytes, limit);
+        }
+
         bool LimitExceeded(ui64 value, ui64 limit) const {
             return limit && value > limit;
         }

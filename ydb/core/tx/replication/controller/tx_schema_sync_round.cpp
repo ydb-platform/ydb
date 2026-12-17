@@ -420,7 +420,7 @@ private:
             const TActorContext& ctx)
     {
         if (TryAdopt(row, seen, ctx)) {
-            if (row.TargetId && row.SrcIdentity) {
+            if (row.Kind == TReplication::ETargetKind::Topic && row.TargetId && row.SrcIdentity) {
                 FollowPartitions(db, row, seen, ctx);
             }
             return;

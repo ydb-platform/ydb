@@ -4175,7 +4175,7 @@ public:
     }
 };
 
-class TTxMonEvent_KickNode : public TTransactionBase<THive> {
+class TTxMonEvent_KickNode : public TTransactionBase<THive>, public TLoggedMonTransaction {
 public:
     const TActorId Source;
     const TNodeId NodeId;
@@ -4186,6 +4186,7 @@ public:
 
     TTxMonEvent_KickNode(const TActorId& source, TNodeId nodeId, TSelf* hive, NMon::TEvRemoteHttpInfo::TPtr& ev)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , NodeId(nodeId)
         , Event(ev->Release())
@@ -4193,7 +4194,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_KICK_NODE; }
 
-    bool Execute(TTransactionContext&, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Response = R"({"error":"Must use POST request"})";
             Status = THttpStatus::BAD_REQUEST;
@@ -4206,6 +4207,12 @@ public:
                 tablet->Kick();
                 ++kicked;
             }
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "KickNode";
+            operation["Node"] = NodeId;
+            operation["TabletsKicked"] = kicked;
+            WriteOperation(db, operation, "Hive UI: node tablets kicked");
             Kicked = kicked;
             Response = "{\"TabletsKicked\":" + ToString(kicked) + "}";
         } else {
@@ -4282,7 +4289,7 @@ public:
     }
 };
 
-class TTxMonEvent_DrainNode : public TTransactionBase<THive> {
+class TTxMonEvent_DrainNode : public TTransactionBase<THive>, public TLoggedMonTransaction {
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     TActorId Source;
@@ -4293,6 +4300,7 @@ public:
 
     TTxMonEvent_DrainNode(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Event(ev->Release())
         , Source(source)
     {
@@ -4303,10 +4311,18 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_DRAIN_NODE; }
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
-        if (Event->GetMethod() != HTTP_METHOD_POST) {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        if (Event->GetMethod() != HTTP_METHOD_POST || !Self->FindNode(NodeId)) {
             Ok = false;
             return true;
+        }
+        if (Self->FindNode(NodeId)->Drain || !Self->BalancerNodes.contains(NodeId)) {
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "DrainNode";
+            operation["Phase"] = "Requested";
+            operation["Node"] = NodeId;
+            WriteOperation(db, operation, "Hive UI: node drain requested");
         }
         TActorId waitActorId;
         TDrainNodeWaitActor* waitActor = nullptr;
@@ -4337,7 +4353,7 @@ public:
     }
 };
 
-class TTxMonEvent_Rebalance : public TTransactionBase<THive> {
+class TTxMonEvent_Rebalance : public TTransactionBase<THive>, public TLoggedMonTransaction {
 public:
     const TActorId Source;
     int MaxMovements = 1000;
@@ -4349,6 +4365,7 @@ public:
 
     TTxMonEvent_Rebalance(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , Event(ev->Release())
     {
@@ -4359,7 +4376,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_REBALANCE; }
 
-    bool Execute(TTransactionContext&, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Response = R"({"error":"Must use POST request"})";
             Status = THttpStatus::BAD_REQUEST;
@@ -4375,6 +4392,15 @@ public:
             .MaxMovements = MaxMovements,
             .MaxInFlight = MaxInFlight,
         });
+        if (started) {
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "Rebalance";
+            operation["Phase"] = "Requested";
+            operation["MaxMovements"] = MaxMovements;
+            operation["MaxInFlight"] = MaxInFlight;
+            WriteOperation(db, operation, "Hive UI: manual rebalance requested");
+        }
         Response = started ? R"({"status":"STARTED"})"
             : R"({"status":"NOT_STARTED","error":"Another balancer is already running"})";
         Status = started ? THttpStatus::OK : THttpStatus::CONFLICT;
@@ -4392,7 +4418,7 @@ public:
     }
 };
 
-class TTxMonEvent_StorageRebalance : public TTransactionBase<THive> {
+class TTxMonEvent_StorageRebalance : public TTransactionBase<THive>, public TLoggedMonTransaction {
 public:
     const TActorId Source;
     TStorageBalancerSettings Settings;
@@ -4403,6 +4429,7 @@ public:
 
     TTxMonEvent_StorageRebalance(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , Event(ev->Release())
     {
@@ -4415,7 +4442,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_REBALANCE; }
 
-    bool Execute(TTransactionContext&, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Response = R"({"error":"Must use POST request"})";
             Status = THttpStatus::BAD_REQUEST;
@@ -4427,6 +4454,16 @@ public:
             return true;
         }
         bool started = Self->StartHiveStorageBalancer(Settings);
+        if (started) {
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "StorageRebalance";
+            operation["Phase"] = "Requested";
+            operation["StoragePool"] = Settings.StoragePool;
+            operation["NumReassigns"] = Settings.NumReassigns;
+            operation["MaxInFlight"] = Settings.MaxInFlight;
+            WriteOperation(db, operation, "Hive UI: storage rebalance requested");
+        }
         Response = started ? R"({"status":"STARTED"})"
             : R"({"status":"NOT_STARTED","error":"Another balancer is already running"})";
         Status = started ? THttpStatus::OK : THttpStatus::CONFLICT;
@@ -4445,7 +4482,7 @@ public:
     }
 };
 
-class TTxMonEvent_RebalanceFromScratch : public TTransactionBase<THive> {
+class TTxMonEvent_RebalanceFromScratch : public TTransactionBase<THive>, public TLoggedMonTransaction {
 public:
     const TActorId Source;
     TString TenantName;
@@ -4455,6 +4492,7 @@ public:
 
     TTxMonEvent_RebalanceFromScratch(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , Event(ev->Release())
     {
@@ -4473,7 +4511,7 @@ public:
         return TenantName == domainInfo->Path;
     }
 
-    bool Execute(TTransactionContext&, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Response = R"({"error":"Must use POST request"})";
             Status = THttpStatus::BAD_REQUEST;
@@ -4489,6 +4527,13 @@ public:
             {"user", GetMonUserForLog(Event.Get())},
             {"tenantName", TenantName},
             {"tabletsCount", Self->Tablets.size()});
+        NIceDb::TNiceDb db(txc.DB);
+        NJson::TJsonValue operation;
+        operation["Command"] = "RebalanceFromScratch";
+        operation["Phase"] = "Requested";
+        operation["TenantName"] = TenantName;
+        operation["TabletsCount"] = Self->Tablets.size();
+        WriteOperation(db, operation, "Hive UI: rebalance from scratch requested");
         for (const auto& tablet : Self->Tablets) {
             Self->Execute(Self->CreateForceRestartTablet(tablet.second.GetFullTabletId()));
         }
@@ -4812,15 +4857,18 @@ public:
     }
 };
 
-class TTxMonEvent_InitMigration : public TTransactionBase<THive> {
+class TTxMonEvent_InitMigration : public TTransactionBase<THive>, public TLoggedMonTransaction {
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     const TActorId Source;
     bool Wait = true;
     TString Error;
+    std::unique_ptr<TEvHive::TEvInitMigration> Request;
+    TActorId WaitActorId;
 
     TTxMonEvent_InitMigration(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Event(ev->Release())
         , Source(source)
     {
@@ -4829,7 +4877,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_INIT_MIGRATION; }
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             Error = "Must use POST request";
             return true;
@@ -4852,18 +4900,33 @@ public:
                 return true;
             }
         }
-        TActorId waitActorId;
+        const bool canStart = Self->MigrationState == NKikimrHive::MIGRATION_READY
+            || Self->MigrationState == NKikimrHive::MIGRATION_COMPLETE;
+        const bool hasDomain = ev->Record.GetMigrationFilter().GetFilterDomain().GetSchemeShard()
+            || Self->GetMySubDomainKey().GetSchemeShard();
+        if (canStart && hasDomain) {
+            NIceDb::TNiceDb db(txc.DB);
+            NJson::TJsonValue operation;
+            operation["Command"] = "InitMigration";
+            operation["Phase"] = "Requested";
+            operation["Request"] = ev->Record.ShortDebugString();
+            const auto domain = ev->Record.GetMigrationFilter().HasFilterDomain()
+                ? TSubDomainKey(ev->Record.GetMigrationFilter().GetFilterDomain()) : Self->GetMySubDomainKey();
+            operation["EffectiveDomain"]["SchemeShard"] = domain.GetSchemeShard();
+            operation["EffectiveDomain"]["PathId"] = domain.GetPathId();
+            WriteOperation(db, operation, "Hive UI: migration requested");
+        }
         TInitMigrationWaitActor* waitActor = nullptr;
         if (Wait) {
             waitActor = new TInitMigrationWaitActor(Source, Self);
-            waitActorId = ctx.RegisterWithSameMailbox(waitActor);
+            WaitActorId = ctx.RegisterWithSameMailbox(waitActor);
             Self->SubActors.emplace_back(waitActor);
         }
         YDB_LOG_INFO("Hive UI: migration requested",
             {"logPrefix", GetLogPrefix()},
             {"user", GetMonUserForLog(Event.Get())},
             {"request", ev->Record.ShortDebugString()});
-        ctx.Send(new IEventHandle(Self->SelfId(), waitActorId, ev.release()));
+        Request = std::move(ev);
         return true;
     }
 
@@ -4871,6 +4934,7 @@ public:
         if (Error) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, TStringBuilder() << "{\"error\":\"" << Error << "\"}"));
         } else {
+            ctx.Send(new IEventHandle(Self->SelfId(), WaitActorId, Request.release()));
             if (!Wait) {
                 ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
             }
@@ -5004,16 +5068,18 @@ public:
     }
 };
 
-class TTxMonEvent_MoveTablet : public TTransactionBase<THive> {
+class TTxMonEvent_MoveTablet : public TTransactionBase<THive>, public TLoggedMonTransaction {
 public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     const TActorId Source;
     TTabletId TabletId = 0;
     TNodeId NodeId = 0;
     bool Wait = true;
+    bool Accepted = false;
 
     TTxMonEvent_MoveTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Event(ev->Release())
         , Source(source)
     {
@@ -5025,7 +5091,7 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_MOVE_TABLET; }
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
             return true;
@@ -5039,6 +5105,27 @@ public:
         if (node == nullptr) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Node not found"})"));
             return true;
+        }
+        NIceDb::TNiceDb db(txc.DB);
+        NJson::TJsonValue operation;
+        operation["Command"] = "MoveTablet";
+        operation["Phase"] = "Requested";
+        operation["Tablet"] = TabletId;
+        operation["FromNode"] = tablet->NodeId;
+        operation["RequestedNode"] = NodeId;
+        WriteOperation(db, operation, "Hive UI: tablet move requested");
+        Accepted = true;
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (!Accepted) {
+            return;
+        }
+        auto* tablet = Self->FindTablet(TabletId);
+        if (!tablet) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Tablet not found"})"));
+            return;
         }
         if (Wait) {
             TMoveTabletWaitActor* waitActor = new TMoveTabletWaitActor(Source, Self, NodeId);
@@ -5065,10 +5152,7 @@ public:
             response["actualNodeId"] = NJson::TJsonValue();
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false)));
         }
-        return true;
     }
-
-    void Complete(const TActorContext&) override {}
 };
 
 class TStopTabletWaitActor : public TActor<TStopTabletWaitActor>, public ISubActor {
@@ -5776,7 +5860,7 @@ public:
 
 };
 
-class TTxMonEvent_ResetTablet : public TTransactionBase<THive> {
+class TTxMonEvent_ResetTablet : public TTransactionBase<THive>, public TLoggedTransaction {
     class TResetter : public TActorBootstrapped<TResetter> {
         TIntrusivePtr<TTabletStorageInfo> Info;
         const TActorId Source;
@@ -5812,26 +5896,32 @@ class TTxMonEvent_ResetTablet : public TTransactionBase<THive> {
 public:
     const TActorId Source;
     TTabletId TabletId = 0;
-    TString User;
     TString Error;
     TIntrusivePtr<TTabletStorageInfo> Info;
     ui32 KnownGeneration = 0;
 
     TTxMonEvent_ResetTablet(const TActorId& source, TTabletId tabletId, TString user, TSelf* hive)
         : TBase(hive)
+        , TLoggedTransaction(user, hive)
         , Source(source)
         , TabletId(tabletId)
-        , User(std::move(user))
     {
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_RESET_TABLET; }
 
-    bool Execute(TTransactionContext&, const TActorContext& /*ctx*/) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& /*ctx*/) override {
         if (TabletId) {
             if (TLeaderTabletInfo* tablet = Self->FindTablet(TabletId)) {
                 Info = tablet->TabletStorageInfo;
                 KnownGeneration = tablet->KnownGeneration;
+                NIceDb::TNiceDb db(txc.DB);
+                NJson::TJsonValue operation;
+                operation["Command"] = "ResetTablet";
+                operation["Phase"] = "Requested";
+                operation["Tablet"] = TabletId;
+                operation["KnownGeneration"] = KnownGeneration;
+                WriteOperation(db, operation, "Hive UI: tablet reset requested");
             } else {
                 Error = "tablet not found";
             }
@@ -5845,7 +5935,7 @@ public:
         if (Info) {
             YDB_LOG_INFO("Hive UI: tablet reset requested",
                 {"logPrefix", GetLogPrefix()},
-                {"user", User},
+                {"user", GetUserForLog()},
                 {"tabletId", TabletId},
                 {"knownGeneration", KnownGeneration});
             ctx.Register(new TResetter(std::move(Info), Source, KnownGeneration));
@@ -6046,6 +6136,32 @@ public:
     void Bootstrap(const TActorContext& ctx) {
         ctx.Send(Hive->SelfId(), Event.Release());
         Become(&TThis::StateWork, ctx, TDuration::Seconds(30), new TEvents::TEvWakeup());
+    }
+};
+
+// These commands used to launch their actors directly from the monitoring dispatcher.
+// Commit their accepted request before handing it to the asynchronous actor.
+class TTxMonEvent_ActorRequest : public TTransactionBase<THive>, public TLoggedMonTransaction {
+    THolder<IActor> Actor;
+    NJson::TJsonValue Operation;
+
+public:
+    TTxMonEvent_ActorRequest(NMon::TEvRemoteHttpInfo::TPtr& ev, THive* hive,
+            IActor* actor, NJson::TJsonValue operation)
+        : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
+        , Actor(actor)
+        , Operation(std::move(operation))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        WriteOperation(db, Operation, "Hive UI: manual actor command requested");
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        ctx.RegisterWithSameMailbox(Actor.Release());
     }
 };
 
@@ -6296,7 +6412,7 @@ public:
     }
 };
 
-class TTxMonEvent_Subactors : public TTransactionBase<THive> {
+class TTxMonEvent_Subactors : public TTransactionBase<THive>, public TLoggedMonTransaction {
 public:
     const TActorId Source;
     THolder<NMon::TEvRemoteHttpInfo> Event;
@@ -6304,6 +6420,7 @@ public:
 
     TTxMonEvent_Subactors(const TActorId &source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf *hive)
         : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
         , Source(source)
         , Event(ev->Release())
     {
@@ -6312,19 +6429,29 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_SUBACTORS; }
 
-    bool Execute(TTransactionContext &txc, const TActorContext& ctx) override {
-        Y_UNUSED(txc);
+    bool Execute(TTransactionContext &txc, const TActorContext&) override {
         if (SubActorToStop && Event->GetMethod() == HTTP_METHOD_POST) {
-            Self->StopSubActor(*SubActorToStop);
+            for (const auto* actor : Self->SubActors) {
+                if (actor->GetId() == *SubActorToStop) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    NJson::TJsonValue operation;
+                    operation["Command"] = "StopSubactor";
+                    operation["Phase"] = "Requested";
+                    operation["Subactor"] = *SubActorToStop;
+                    operation["Description"] = actor->GetDescription();
+                    WriteOperation(db, operation, "Hive UI: subactor stop requested");
+                    Self->StopSubActor(*SubActorToStop);
+                    break;
+                }
+            }
         }
-        TStringStream str;
-        RenderHTMLPage(str);
-        ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(str.Str()));
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        Y_UNUSED(ctx);
+        TStringStream str;
+        RenderHTMLPage(str);
+        ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(str.Str()));
     }
 
     void RenderHTMLPage(IOutputStream& out) {
@@ -7216,21 +7343,40 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
             return;
         }
         if (page == "ResetTablet") {
-            return Execute(new TTxMonEvent_ResetTablet(ev->Sender, target->TabletId, GetMonUserForLog(httpInfo), this), ctx);
+            return Execute(new TTxMonEvent_ResetTablet(ev->Sender, target->TabletId, GetMonUser(httpInfo), this), ctx);
         }
+
+        NJson::TJsonValue operation;
+        operation["Command"] = "DeleteTablet";
+        operation["Phase"] = "Requested";
         if (!target->TabletId) {
+            const auto it = OwnerToTablet.find({target->Owner, target->OwnerIdx});
+            if (it == OwnerToTablet.end()) {
+                ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Tablet not found"})"));
+                return;
+            }
+            operation["Owner"] = target->Owner;
+            operation["OwnerIdx"] = target->OwnerIdx;
+            operation["Tablet"] = it->second;
             YDB_LOG_INFO("Hive UI: tablet delete requested",
                 {"logPrefix", GetLogPrefix()},
                 {"user", GetMonUserForLog(httpInfo)},
                 {"owner", target->Owner},
                 {"ownerIdx", target->OwnerIdx});
-            ctx.RegisterWithSameMailbox(new TDeleteTabletActor(ev->Sender, target->Owner, target->OwnerIdx, this));
+            Execute(new TTxMonEvent_ActorRequest(ev, this,
+                new TDeleteTabletActor(ev->Sender, target->Owner, target->OwnerIdx, this), std::move(operation)), ctx);
         } else {
+            if (!FindTablet(target->TabletId)) {
+                ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Tablet not found"})"));
+                return;
+            }
+            operation["Tablet"] = target->TabletId;
             YDB_LOG_INFO("Hive UI: tablet delete requested",
                 {"logPrefix", GetLogPrefix()},
                 {"user", GetMonUserForLog(httpInfo)},
                 {"tabletId", target->TabletId});
-            ctx.RegisterWithSameMailbox(new TDeleteTabletActor(ev->Sender, target->TabletId, this));
+            Execute(new TTxMonEvent_ActorRequest(ev, this,
+                new TDeleteTabletActor(ev->Sender, target->TabletId, this), std::move(operation)), ctx);
         }
         return;
     }
@@ -7279,7 +7425,13 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
                 {"logPrefix", GetLogPrefix()},
                 {"user", GetMonUserForLog(httpInfo)},
                 {"metrics", metrics.ShortDebugString()});
-            ctx.RegisterWithSameMailbox(new TUpdateResourcesActor(ev->Sender, SelfId(), metrics));
+            NJson::TJsonValue operation;
+            operation["Command"] = "UpdateResources";
+            operation["Phase"] = "Requested";
+            operation["Tablet"] = tabletId;
+            operation["Metrics"] = metrics.ShortDebugString();
+            Execute(new TTxMonEvent_ActorRequest(ev, this,
+                new TUpdateResourcesActor(ev->Sender, SelfId(), metrics), std::move(operation)), ctx);
             return;
         }
         ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::NOT_FOUND, R"({"error":"Tablet not found"})"));

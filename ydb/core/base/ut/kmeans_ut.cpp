@@ -20,7 +20,7 @@ Y_UNIT_TEST_SUITE(NKMeans) {
 
         auto makeEmbedding = [&](ui8 x, ui8 y) {
             auto embedding = clusters->GetEmptyRow();
-            auto coords = embedding.MutRef();
+            auto& coords = embedding.MutRef();
             coords[0] = x;
             coords[1] = y;
             return embedding;

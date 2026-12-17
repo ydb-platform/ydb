@@ -10,6 +10,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
+#include <util/generic/function_ref.h>
+#include <util/generic/hash_set.h>
 #include <util/string/builder.h>
 #include <util/system/type_name.h>
 
@@ -128,6 +130,11 @@ NYdb::NIssue::TIssues MakeIssues(const TString& error) {
     return issues;
 }
 
+TStatus RejectDatabase(const TString& path) {
+    return TStatus(EStatus::BAD_REQUEST, MakeIssues(TStringBuilder()
+        << "Database '" << path << "' cannot be removed with scheme rm."));
+}
+
 } // anonymous namespace
 
 bool Prompt(const TString& path, ESchemeEntryType type) {
@@ -149,6 +156,36 @@ bool Prompt(ERecursiveRemovePrompt mode, const TString& path, NScheme::ESchemeEn
     }
 }
 
+class TRemovalPrompt {
+public:
+    explicit TRemovalPrompt(ERecursiveRemovePrompt mode)
+        : Mode(mode)
+    {}
+
+    TStatus RemoveIfConfirmed(const TString& path, ESchemeEntryType type, TFunctionRef<TStatus()> remove) {
+        // Only per-object prompting is stateful; these removals run serially.
+        if (Mode != ERecursiveRemovePrompt::Always) {
+            return remove();
+        }
+        if (Preserved.contains(path)) {
+            return TStatus(EStatus::SUCCESS, {});
+        }
+        if (Prompt(path, type)) {
+            return remove();
+        }
+
+        // Dropping a container (e.g. a backup collection) may cascade to a declined child.
+        for (auto slash = path.rfind('/'); slash != TString::npos && slash > 0; slash = path.rfind('/', slash - 1)) {
+            Preserved.insert(path.substr(0, slash));
+        }
+        return TStatus(EStatus::SUCCESS, {});
+    }
+
+private:
+    ERecursiveRemovePrompt Mode;
+    THashSet<TString> Preserved;
+};
+
 template <typename TClient, typename TSettings>
 using TRemoveFunc = TStatus(*)(TClient&, const TString&, const TSettings&);
 
@@ -159,19 +196,17 @@ TStatus Remove(
     TClient& specializedClient,
     const ESchemeEntryType type,
     const TString& path,
-    ERecursiveRemovePrompt prompt,
+    TRemovalPrompt& prompt,
     const TRemoveDirectorySettings& settings
 ) {
-    if (Prompt(prompt, path, type, false)) {
+    return prompt.RemoveIfConfirmed(path, type, [&] {
         auto status = func(specializedClient, path, TSettings(settings));
         if (status.GetStatus() == EStatus::SCHEME_ERROR && schemeClient.DescribePath(path).ExtractValueSync().GetStatus() == EStatus::SCHEME_ERROR) {
             Cerr << "WARNING: Couldn't delete path: \'" << path << "\'. It was probably already deleted in another process" << Endl;
             return TStatus(EStatus::SUCCESS, {});
         }
         return status;
-    } else {
-        return TStatus(EStatus::SUCCESS, {});
-    }
+    });
 }
 
 TStatus Remove(
@@ -183,7 +218,7 @@ TStatus Remove(
     NKeyValue::TKeyValueClient& keyValueClient,
     const ESchemeEntryType type,
     const TString& path,
-    ERecursiveRemovePrompt prompt,
+    TRemovalPrompt& prompt,
     const TRemoveDirectorySettings& settings
 ) {
     switch (type) {
@@ -228,7 +263,7 @@ TStatus Remove(
 
     default:
         return TStatus(EStatus::UNSUPPORTED, MakeIssues(TStringBuilder()
-            << "Unsupported entry type: " << type));
+            << "Unsupported entry type for '" << path << "': " << type));
     }
 }
 
@@ -239,14 +274,23 @@ TStatus RemoveDirectoryRecursive(
 ) {
     TSchemeClient schemeClient(driver);
     const auto listingSettings = TRecursiveListSettings()
+        .ListDirectorySettings(TListDirectorySettings{TOperationRequestSettings<TListDirectorySettings>(settings)})
         .SkipMode(settings.SkipMode_)
-        .Filter([](const TSchemeEntry& entry) {
-            // explicitly skip subdomains
-            return entry.Type != ESchemeEntryType::SubDomain;
+        .DescendIntoSubdomains(false)
+        .Filter([rejectSubdomains = settings.RejectSubdomains_](const TSchemeEntry& entry) {
+            return rejectSubdomains || entry.Type != ESchemeEntryType::SubDomain;
         });
     auto recursiveListResult = RecursiveList(schemeClient, path, listingSettings, settings.RemoveSelf_);
     if (!recursiveListResult.Status.IsSuccess()) {
         return recursiveListResult.Status;
+    }
+
+    if (settings.RejectSubdomains_) {
+        for (const auto& entry : recursiveListResult.Entries) {
+            if (entry.Type == ESchemeEntryType::SubDomain) {
+                return RejectDatabase(TString(entry.Name));
+            }
+        }
     }
 
     if (settings.Prompt_ == ERecursiveRemovePrompt::Once) {
@@ -266,11 +310,17 @@ TStatus RemoveDirectoryRecursive(
     );
 }
 
-TStatus RemovePathRecursive(
+TStatus RemoveSchemeObject(
     const TDriver& driver,
     const TSchemeEntry& entry,
     const TRemoveDirectoryRecursiveSettings& settings
 ) {
+    if (settings.RejectSubdomains_ && entry.Type == ESchemeEntryType::SubDomain) {
+        return RejectDatabase(TString(entry.Name));
+    }
+    if (settings.Prompt_ == ERecursiveRemovePrompt::Once && !Prompt(TString(entry.Name), entry.Type)) {
+        return TStatus(EStatus::SUCCESS, {});
+    }
     auto remover = NInternal::CreateDefaultRemover(driver, settings);
     return remover(entry);
 }
@@ -281,7 +331,9 @@ TStatus RemovePathRecursive(
     const TRemoveDirectoryRecursiveSettings& settings
 ) {
     TSchemeClient schemeClient(driver);
-    const auto entity = schemeClient.DescribePath(path).ExtractValueSync();
+    const auto entity = schemeClient.DescribePath(path, TDescribePathSettings{
+        TOperationRequestSettings<TDescribePathSettings>(settings)
+    }).ExtractValueSync();
     if (!entity.IsSuccess()) {
         if (settings.NotExistsIsOk_ && entity.GetStatus() == EStatus::SCHEME_ERROR && entity.GetIssues().ToString().find("Path not found") != TString::npos) {
             return TStatus(EStatus::SUCCESS, {});
@@ -297,7 +349,7 @@ TStatus RemovePathRecursive(
         case NYdb::NScheme::ESchemeEntryType::Directory:
             return RemoveDirectoryRecursive(driver, path, settings);
         default:
-            return RemovePathRecursive(driver, entry, settings);
+            return RemoveSchemeObject(driver, entry, settings);
     }
 }
 
@@ -407,9 +459,10 @@ namespace NInternal {
                 .SessionPoolSettings(NQuery::TSessionPoolSettings().MaxActiveSessions(settings.Threads_))),
             coordinationClient = NCoordination::TClient(driver),
             keyValueClient = NKeyValue::TKeyValueClient(driver),
+            prompt = TRemovalPrompt(settings.Prompt_),
             settings
         ](const TSchemeEntry& entry) mutable {
-            return Remove(schemeClient, tableClient, topicClient, queryClient, coordinationClient, keyValueClient, entry.Type, TString(entry.Name), settings.Prompt_, settings);
+            return Remove(schemeClient, tableClient, topicClient, queryClient, coordinationClient, keyValueClient, entry.Type, TString(entry.Name), prompt, settings);
         };
     }
 

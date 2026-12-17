@@ -1,6 +1,7 @@
 #include "metadata.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/public/api/protos/ydb_export.pb.h>
 
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/json_reader.h>
@@ -533,6 +534,33 @@ TString NormalizeExportPrefix(TString prefix) {
     while (prefix && prefix.back() == '/') {
         prefix.pop_back();
     }
+    return prefix;
+}
+
+TString GetExportCompletionPrefix(const Ydb::Export::ExportToS3Settings& settings) {
+    const auto normalize = [](const TString& prefix) {
+        return NBackup::NormalizeItemPrefix(NBackup::NormalizeItemPath(prefix));
+    };
+    const auto contains = [](const TString& prefix, const TString& destination) {
+        return destination == prefix || destination.StartsWith(prefix + '/');
+    };
+
+    if (settings.destination_prefix()) {
+        return normalize(settings.destination_prefix());
+    }
+    if (settings.items().empty()) {
+        return {};
+    }
+
+    TString prefix = normalize(settings.items(0).destination_prefix());
+    for (const auto& item : settings.items()) {
+        const TString destination = normalize(item.destination_prefix());
+        while (prefix && !contains(prefix, destination)) {
+            const size_t slash = prefix.rfind('/');
+            prefix = slash == TString::npos ? TString() : prefix.substr(0, slash);
+        }
+    }
+
     return prefix;
 }
 

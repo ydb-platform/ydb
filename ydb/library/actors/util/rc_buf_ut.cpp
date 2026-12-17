@@ -339,6 +339,35 @@ Y_UNIT_TEST_SUITE(TRcBuf) {
         UNIT_ASSERT(same.GetData() == payloadPtr);
     }
 
+    Y_UNIT_TEST(InternalBackendDetachEmpty) {
+        NDetail::TRcBufInternalBackend empty;
+        UNIT_ASSERT(empty.Detach() == nullptr);
+    }
+
+    Y_UNIT_TEST(InternalBackendDetachPrivate) {
+        NDetail::TRcBufInternalBackend backend = NDetail::TRcBufInternalBackend::Copy("abc", 3);
+        char* payload = backend.mutable_data();
+        UNIT_ASSERT(backend.IsPrivate());
+        char* detached = backend.Detach();
+        UNIT_ASSERT_C(detached == payload, "Detach must return the payload of a private buffer");
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "abc");
+    }
+
+    Y_UNIT_TEST(InternalBackendDetachShared) {
+        NDetail::TRcBufInternalBackend source = NDetail::TRcBufInternalBackend::Copy("abc", 3);
+        NDetail::TRcBufInternalBackend backend = source;
+        UNIT_ASSERT(backend.IsShared());
+        UNIT_ASSERT(backend.data() == source.data());
+        char* detached = backend.Detach();
+        UNIT_ASSERT_C(detached == backend.data(), "Detach must return the payload of the detached copy");
+        UNIT_ASSERT(detached != source.data());
+        UNIT_ASSERT(backend.IsPrivate());
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "abc");
+        detached[0] = 'X';
+        UNIT_ASSERT_VALUES_EQUAL(backend.ToString(), "Xbc");
+        UNIT_ASSERT_VALUES_EQUAL(source.ToString(), "abc");
+    }
+
     Y_UNIT_TEST(UninitializedAlignedZeroSize) {
         for (size_t alignment : {size_t(0), size_t(1), size_t(8), size_t(4096)}) {
             TRcBuf buf = TRcBuf::UninitializedAligned(0, alignment);

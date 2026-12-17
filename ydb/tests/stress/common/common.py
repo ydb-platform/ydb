@@ -8,9 +8,13 @@ import time
 import logging
 from typing import Optional
 
+from .instrumented_pools import worker_stop
+
 ydb.interceptor.monkey_patch_event_handler()
 
 logger = logging.getLogger(__name__)
+
+_WORKER_SHUTDOWN_TIMEOUT = 90
 
 
 class YdbClient:
@@ -116,12 +120,16 @@ class WorkloadBase:
         entity_factory = multiprocessing.Process if self.use_multiprocessing else threading.Thread
         for f in funcs:
             p = entity_factory(target=lambda f=f: self.run_with_fatal_handler(f))
+            if thread_errors is not None and not use_multiprocessing:
+                p.daemon = True
             p.start()
             self.workload_entities.append(p)
 
         return True
 
     def run_with_fatal_handler(self, f):
+        if self._thread_errors is not None:
+            worker_stop.set(self.stop)
         try:
             f()
         except Exception as e:
@@ -169,7 +177,11 @@ def run_thread_workloads(workloads, stop, duration):
             stop.wait(min(remaining, 10))
     finally:
         stop.set()
+        shutdown_deadline = time.monotonic() + _WORKER_SHUTDOWN_TIMEOUT
         for workload in workloads:
-            workload.join()
+            for thread in workload.workload_entities:
+                thread.join(max(0, shutdown_deadline - time.monotonic()))
     if not errors.empty():
         raise errors.get()
+    if any(workload.is_alive() for workload in workloads):
+        raise TimeoutError("Stress workers did not stop before the cleanup deadline")

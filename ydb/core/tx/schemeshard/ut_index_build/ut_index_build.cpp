@@ -8,7 +8,6 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_board/events.h>
-#include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -476,30 +475,38 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
               Columns { Name: "index" Type: "Uint32" }
               Columns { Name: "value" Type: "Utf8"   }
               KeyColumnNames: ["key"]
+              UniformPartitionsCount: 2
         )");
         env.TestWaitNotification(runtime, txId);
-        WriteRows(runtime, TTestTxConfig::FakeHiveTablets, 1, 100);
+
+        for (ui32 delta = 0; delta < 2; ++delta) {
+            WriteRows(runtime, TTestTxConfig::FakeHiveTablets + delta, 1 + delta, 100 + delta);
+        }
 
         const ui64 buildIndexId = ++txId;
+
+        TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> doneBlocker(runtime,
+            [buildIndexId](const auto& ev) {
+                return ev->Get()->Record.GetId() == buildIndexId
+                    && ev->Get()->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::DONE;
+            });
+
+        AsyncBuildIndex(runtime, buildIndexId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table",
+            TBuildIndexConfig{"index1", NKikimrSchemeOp::EIndexTypeGlobal, {"index"}, {}, {}});
+
+        runtime.WaitFor("both shards done", [&] {
+            return doneBlocker.size() >= 2;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(doneBlocker.size(), 2u);
 
         TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocateBlocker(runtime,
             [buildIndexId](const auto& ev) {
                 return ev->Cookie == buildIndexId;
             });
 
-        // Cannot use TestBuildIndex here: TEvCreateResponse is sent only after Locking completes.
-        AsyncBuildIndex(runtime, buildIndexId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table",
-            TBuildIndexConfig{"index1", NKikimrSchemeOp::EIndexTypeGlobal, {"index"}, {}, {}});
-
-        runtime.WaitFor("locking allocate result", [&] {
-            return allocateBlocker.size() >= 1;
-        }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(allocateBlocker.size(), 1u);
-
-        // This calls Progress in Locking while the allocate request is still in flight.
-        auto duplicateStats = MakeHolder<TEvIndexBuilder::TEvGetIndexStatsResponse>();
-        duplicateStats->BuildId = buildIndexId;
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), duplicateStats.Release());
+        // Release both DONE responses at once: they queue several Progress txs,
+        // which run in Applying after the Filling -> Applying transition.
+        doneBlocker.Stop().Unblock();
         env.SimulateSleep(runtime, TDuration::Seconds(1));
 
         UNIT_ASSERT_VALUES_EQUAL_C(allocateBlocker.size(), 1u,

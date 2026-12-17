@@ -77,6 +77,17 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         }
     }
 
+    Y_UNIT_TEST(RejectsTruncatedProgram) {
+        TFixture fixture;
+        const TRowColumn column{"a", NScheme::TTypeInfo(NScheme::NTypeIds::Uint32), true, {}};
+        const auto program = fixture.MakeIdentityProgram(column);
+        for (size_t size = 0; size < program.size(); ++size) {
+            auto result = PrepareRowProgram(TStringBuf(program).SubStr(0, size), {&column, 1}, column, *fixture.Registry);
+            UNIT_ASSERT(!result.Program);
+            UNIT_ASSERT(result.Issues.Size());
+        }
+    }
+
     Y_UNIT_TEST(ChecksMemoryLimitWhilePreparingGraph) {
         TFixture fixture;
         const TRowColumn column{"a", NScheme::TTypeInfo(NScheme::NTypeIds::Int32), true, {}};

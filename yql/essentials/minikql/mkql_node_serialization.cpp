@@ -1049,6 +1049,7 @@ public:
     TReader(const TStringBuf& buffer, const TTypeEnvironment& env)
         : Current_(buffer.data())
         , End_(buffer.data() + buffer.size())
+        , MaxNodeContexts_(buffer.size())
         , Env_(env)
     {
     }
@@ -1102,6 +1103,10 @@ public:
             const ui32 childCount = res & ~RequiresNextPass;
             last.ChildCount += childCount;
             if (childCount != 0) {
+                // Even a reference to an existing child consumes an encoded byte.
+                if (childCount > MaxNodeContexts_ - CtxStack_.size()) {
+                    ThrowCorrupted();
+                }
                 CtxStack_.insert(CtxStack_.end(), childCount, TNodeContext());
             } else {
                 Y_DEBUG_ABORT_UNLESS(res == 0);
@@ -1145,7 +1150,7 @@ private:
     }
 
     Y_FORCE_INLINE const char* ReadMany(ui32 count) {
-        if (Current_ + count > End_) {
+        if (count > static_cast<size_t>(End_ - Current_)) {
             ThrowNoData();
         }
 
@@ -1162,6 +1167,14 @@ private:
         }
         Current_ += count;
         return result;
+    }
+
+    ui32 ReadArity(ui32 multiplier = 1, ui32 fixedChildren = 0) {
+        const ui64 children = ui64(ReadVar32()) * multiplier + fixedChildren;
+        if (children >= RequiresNextPass || children > static_cast<size_t>(End_ - Current_)) {
+            ThrowCorrupted();
+        }
+        return static_cast<ui32>(children);
     }
 
     Y_FORCE_INLINE ui64 ReadVar64() {
@@ -1344,13 +1357,11 @@ private:
     }
 
     ui32 TryReadStructType() {
-        const ui32 membersCount = ReadVar32();
-        return membersCount;
+        return ReadArity();
     }
 
     ui32 TryReadTupleOrMultiType() {
-        const ui32 elementsCount = ReadVar32();
-        return elementsCount;
+        return ReadArity();
     }
 
     TNode* ReadStructType() {
@@ -1550,8 +1561,7 @@ private:
 
     ui32 TryReadCallableType(char code) {
         const bool hasPayload = (code & UserMarker3) != 0;
-        const ui32 argumentsCount = ReadVar32();
-        return 1 + argumentsCount + (hasPayload ? 1 : 0);
+        return ReadArity(1, hasPayload ? 2 : 1);
     }
 
     TNode* ReadCallableType(char code) {
@@ -1960,8 +1970,7 @@ private:
     }
 
     ui32 TryReadListLiteral() {
-        const ui32 itemsCount = ReadVar32();
-        return 1 + itemsCount;
+        return ReadArity(1, 1);
     }
 
     TNode* ReadListLiteral() {
@@ -2025,8 +2034,7 @@ private:
     }
 
     ui32 TryReadDictLiteral() {
-        const ui32 itemsCount = ReadVar32();
-        return 1 + 2 * itemsCount;
+        return ReadArity(2, 1);
     }
 
     TNode* ReadDictLiteral() {
@@ -2229,6 +2237,7 @@ private:
 
     const char* Current_;
     const char* const End_;
+    const size_t MaxNodeContexts_;
     const TTypeEnvironment& Env_;
     TVector<TNode*> Nodes_;
     TVector<TStringBuf> Names_;

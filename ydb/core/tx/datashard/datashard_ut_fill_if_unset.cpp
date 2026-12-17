@@ -1,6 +1,7 @@
 #include "datashard_ut_common_kqp.h"
 
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
@@ -165,16 +166,24 @@ public:
     }
 
     void CheckOverloadRetriesShareAttempt() {
-        const auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-        constexpr ui64 bytes = 4096;
-        const auto quota = MakeIntrusive<TSharedQuota>(counters->GetCounter("used"), counters->GetCounter("limit"), bytes);
-        auto limiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(TSharedQuotaLease::TryAcquire(quota, bytes));
+        using NResourceBroker::TEvResourceBroker;
+        constexpr ui64 taskId = 1;
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(taskId, "overload test",
+            NResourceBroker::TResourceValues{{1, 4096}}, "build_index", 0, nullptr);
+        auto reservation = submit->MakeReservation(*Runtime.GetActorSystem(0), Uploader);
+        Runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), Uploader, submit.Release()));
+        UNIT_ASSERT_VALUES_EQUAL(Runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvResourceAllocated>(Uploader)->Get()->TaskId, taskId);
+        auto limiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(std::move(reservation));
         TBlockEvents<TUpload> uploads(Runtime);
         constexpr ui32 secondKey = 1u << 31;
         const auto uploader = StartFillWithUploadActor({1, secondKey}, 100, std::move(limiter));
         Runtime.EnableScheduleForActor(uploader);
         Runtime.WaitFor("two initial requests", [&] { return uploads.size() == 2; }, TDuration::Seconds(10));
 
+        size_t overloadReady = 0;
+        auto observeReady = Runtime.AddObserver<TEvDataShard::TEvOverloadReady>([&](const auto& event) {
+            overloadReady += event->GetRecipientRewrite() == uploader;
+        });
         for (const auto& upload : uploads) {
             const auto& record = upload->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), 1);
@@ -185,10 +194,10 @@ public:
             const auto shardActor = upload->GetRecipientRewrite();
             auto overloaded = MakeHolder<TEvDataShard::TEvUploadRowsResponse>(tablet, NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
             overloaded->Record.SetOverloadSubscribed(seqNo);
-            Runtime.Send(new IEventHandle(uploader, shardActor, overloaded.Release()));
-            Runtime.Send(new IEventHandle(uploader, shardActor, new TEvDataShard::TEvOverloadReady(tablet, seqNo)));
+            Runtime.Send(new IEventHandle(uploader, shardActor, overloaded.Release()), 0, true);
+            Runtime.Send(new IEventHandle(uploader, shardActor, new TEvDataShard::TEvOverloadReady(tablet, seqNo)), 0, true);
         }
-        Runtime.SimulateSleep(TDuration::MilliSeconds(500));
+        Runtime.WaitFor("both overload notifications dispatched", [&] { return overloadReady == 2; });
         UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 2u);
 
         // Keep both replacement requests blocked. Each shard must make progress

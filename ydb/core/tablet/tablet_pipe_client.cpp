@@ -867,8 +867,12 @@ namespace NTabletPipe {
 
                 THolder<TEvTabletPipe::TEvPush> msg;
                 if (const auto* owner = dynamic_cast<const TEventPayloadOwner*>(Event.Get()); owner && owner->PayloadOwner) {
+                    auto payloadOwner = owner->PayloadOwner;
+                    // The reserved request protobuf can be discarded once its inner buffer exists.
+                    Event.Destroy();
                     msg = MakeHolder<TPushWithPayloadOwner>(tabletId, Type, Sender, Buffer, cookie,
-                        supportsDataInPayload, owner->PayloadOwner);
+                        supportsDataInPayload, std::move(payloadOwner));
+                    Buffer.Reset();
                 } else {
                     msg = MakeHolder<TEvTabletPipe::TEvPush>(tabletId, Type, Sender, Buffer, cookie,
                         Buffer->GetSerializationInfo(), supportsDataInPayload);

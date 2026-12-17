@@ -2,6 +2,7 @@
 #include "common_helper.h"
 
 #include "../datashard_impl.h"
+#include "../const.h"
 #include "../range_ops.h"
 #include "../scan_common.h"
 #include "../upload_stats.h"
@@ -140,7 +141,7 @@ protected:
 
     // Retained before the buffers so their payloads are destroyed before the reservation.
     // Upload events may retain their own copy after the scan has stopped.
-    TIntrusivePtr<TSharedQuotaLease> MemoryLease;
+    NResourceBroker::TResourceReservation MemoryReservation;
     TIntrusivePtr<NTxProxy::TUploadRowsRequestLimiter> UploadRequestLimiter;
     TBufferData ReadBuf;
     TBufferData WriteBuf;
@@ -517,7 +518,7 @@ public:
 
 class TGeneratedColumnScan final
     : public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR>
-    , public NTable::IScanResourceBrokerAdmission
+    , public NTable::IScanResourceReservation
 {
     struct TInputColumn {
         size_t Position;
@@ -527,7 +528,7 @@ class TGeneratedColumnScan final
     const NKikimrConfig::TGeneratedColumnBuildConfig Config;
     const NTxProxy::TColumnBuildTarget ColumnBuild;
     ui64 WorkingMemory = 0;
-    TIntrusivePtr<TSharedQuotaRequest> MemoryRequest;
+    ui64 MaxSerializedKeyBytes = 0;
 
     TString Bytecode;
     TVector<NGeneratedColumns::TRowColumn> InputSchema;
@@ -551,13 +552,13 @@ public:
                          const TIndexBuildScanSettings& scanSettings)
         : TBuildScanUpload(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, tableInfo, scanSettings, true)
         , Config(AppData()->DataShardConfig.GetGeneratedColumnBuild())
-        , ColumnBuild{buildIndexId, columnBuildSettings.column(0).GetColumnId()} {
+        , ColumnBuild{buildIndexId, columnBuildSettings.column(0).GetColumnId(), dataShardId} {
         Y_ENSURE(columnBuildSettings.columnSize() == 1);
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
         const auto& column = columnBuildSettings.column(0);
         const auto bytecodeBytes = column.GetGeneratedProgram().size();
-        if (!Config.GetMaxEvaluationBatchBytes() || !Config.GetMaxResultBatchBytes()
+        if (!Config.GetMaxInputRowBytes() || !Config.GetMaxResultRowBytes()
             || !Config.GetProgramMemoryLimitBytes()) {
             SetBuildError("Generated column build limits must be positive");
             return;
@@ -566,12 +567,12 @@ public:
             SetBuildError("Generated column program exceeds the configured byte limit");
             return;
         }
-        if (!CalculateWorkingMemory(bytecodeBytes)) {
-            SetBuildError("Generated column memory reservation overflows");
+        const auto& dependencies = column.default_from_expression().GetDependencyColumnNames();
+        if (static_cast<size_t>(dependencies.size()) > tableInfo.Columns.size()) {
+            SetBuildError("Generated column program lists too many dependencies");
             return;
         }
-
-        for (const auto& name : column.default_from_expression().GetDependencyColumnNames()) {
+        for (const auto& name : dependencies) {
             const auto* id = tags.FindPtr(name);
             if (!id) {
                 SetBuildError(TStringBuilder() << "Unknown generated dependency: " << name);
@@ -582,33 +583,31 @@ public:
             InputColumnIds.push_back(*id);
         }
         OutputSchema = MakeColumnSchema(tableInfo.Columns.at(ColumnBuild.ColumnId));
+        MaxSerializedKeyBytes = NLimits::MaxWriteKeySize + sizeof(ui16) + KeyColumnIds.size() * sizeof(ui32);
+        if (!CalculateWorkingMemory(bytecodeBytes, tableInfo.Columns.size())) {
+            SetBuildError("Generated column memory reservation overflows");
+            return;
+        }
         Bytecode = column.GetGeneratedProgram();
     }
 
-    bool TryAdmitToResourceBroker() override {
-        if (MemoryLease || !UploadStatus.IsNone()) {
-            return true;
-        }
+    ui64 GetScanMemory() const override {
+        return UploadStatus.IsNone() ? WorkingMemory : 0;
+    }
 
-        if (!MemoryRequest) {
-            MemoryRequest = AppData()->BeginGeneratedBackfillMemoryRequest();
-        }
-        const auto limit = AppData()->GetGeneratedBackfillMemoryLimitBytes();
-        if (!limit) {
-            return false;
-        }
-        if (WorkingMemory > *limit) {
-            MemoryRequest.Reset();
-            SetBuildError(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << WorkingMemory
-                << " bytes exceeds the node limit of " << *limit << " bytes");
-            return true;
-        }
+    void SetScanReservation(NResourceBroker::TResourceReservation reservation) override {
+        MemoryReservation = std::move(reservation);
+    }
 
-        MemoryLease = AppData()->TryAcquireGeneratedBackfillMemory(WorkingMemory);
-        if (MemoryLease) {
-            MemoryRequest.Reset();
+    void RejectScanReservation(const TString& message) override {
+        SetBuildError(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << message);
+    }
+
+    TAutoPtr<IDestructable> Finish(EStatus status) override {
+        if (status == EStatus::Done && UploadStatus.IsSuccess()) {
+            MemoryReservation.MarkSuccessful();
         }
-        return bool(MemoryLease);
+        return TBuildScanUpload::Finish(status);
     }
 
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {
@@ -618,7 +617,7 @@ public:
             return initial;
         }
 
-        Y_ENSURE(MemoryLease);
+        Y_ENSURE(MemoryReservation);
         for (ui32 id : std::exchange(InputColumnIds, {})) {
             const size_t keyPosition = FindIndex(KeyColumnIds, id);
             if (keyPosition < KeyColumnIds.size()) {
@@ -642,7 +641,7 @@ public:
         Program = std::move(result.Program);
         InputCells.reserve(InputColumns.size());
 
-        UploadRequestLimiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(MemoryLease);
+        UploadRequestLimiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(MemoryReservation);
         const auto countersGroup = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
         const auto bufferBytes = countersGroup->GetCounter("UploadBufferBytes");
         ReadBuf.TrackBufferBytes(bufferBytes);
@@ -652,8 +651,12 @@ public:
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
         const auto cells = *row;
-        const auto inputLimit = Config.GetMaxEvaluationBatchBytes();
+        const auto inputLimit = Config.GetMaxInputRowBytes();
         const auto keyBytes = TSerializedCellVec::SerializedSize(key);
+        if (keyBytes > MaxSerializedKeyBytes) {
+            SetBuildError("Generated column input exceeds the maximum supported row key size");
+            return EScan::Final;
+        }
         const auto inputBytes = keyBytes
             + (cells.empty() ? 0 : TSerializedCellVec::SerializedSize(cells));
         if (inputBytes > inputLimit) {
@@ -681,7 +684,7 @@ private:
     }
 
     NGeneratedColumns::TRowProgramValue Evaluate(TConstArrayRef<TCell> key, TConstArrayRef<TCell> cells, ui64 keyBytes) {
-        const auto limit = Config.GetMaxResultBatchBytes();
+        const auto limit = Config.GetMaxResultRowBytes();
         Y_ENSURE(keyBytes < limit, "Generated column result exceeds the backfill result limit of " << limit << " bytes");
 
         Y_DEFER { InputCells.clear(); };
@@ -691,20 +694,60 @@ private:
         return Program->Evaluate(InputCells, limit - keyBytes);
     }
 
-    bool CalculateWorkingMemory(ui64 bytecodeBytes) {
-        WorkingMemory = bytecodeBytes;
+    bool CalculateWorkingMemory(ui64 bytecodeBytes, ui64 tableColumns) {
         const ui64 uploadBytes = ScanSettings.GetMaxBatchBytes();
-        const ui64 rowBytes = Config.GetMaxResultBatchBytes();
+        const ui64 rowBytes = Config.GetMaxResultRowBytes();
+        const ui64 keyCells = KeyColumnIds.size();
+        // Each retained row has a cell-vector header and at least one key and one value cell.
+        const ui64 minRowBytes = 2 * (sizeof(ui16) + sizeof(ui32));
+        const ui64 rows = Min<ui64>(ScanSettings.GetMaxBatchRows(), uploadBytes / minRowBytes) + 1;
+
         const auto add = [this](ui64 bytes, ui64 count = 1) {
-            if (bytes > (Max<ui64>() - WorkingMemory) / count) {
+            if (count && bytes > (Max<ui64>() - WorkingMemory) / count) {
                 return false;
             }
             WorkingMemory += bytes * count;
             return true;
         };
-        // Bound both upload buffers and the retained request, including their overshoot.
-        // Also allow a temporary output row and three separately owned last keys.
-        return add(Config.GetProgramMemoryLimitBytes()) && add(uploadBytes, 3) && add(rowBytes, 7);
+
+        // ReadBuf and WriteBuf each retain the row that crosses the batch limit.
+        // TxProxy may duplicate the write buffer in retry state. One request can own a
+        // protobuf and serialized rope, or an inner rope, flattened bytes and the legacy
+        // pipe envelope. Retries await destruction of the previous request.
+        constexpr ui64 BatchCopies = 2 + 1 + 3;
+        // The two buffer vectors and the uploader's retry vector may each have spare capacity
+        // and a retiring allocation while growing. Parsed key cells are owned by each row.
+        // Include protobuf row objects, strings, repeated pointers, arena and wire framing.
+        const ui64 bytesPerRow = 9 * sizeof(NTxProxy::TUploadRows::value_type)
+            + 3 * keyCells * sizeof(TCell) + 384;
+        constexpr ui64 FixedMetadataBytes = 1024 * 1024;
+        constexpr ui64 ColumnMetadataBytes = 1024;
+
+        if (!add(Config.GetProgramMemoryLimitBytes()) || !add(FixedMetadataBytes)
+            || !add(ColumnMetadataBytes, tableColumns))
+        {
+            return false;
+        }
+        const ui64 common = WorkingMemory;
+        // The reader bounds the number of contexts by encoded bytes. Include decoder
+        // vectors, temporary node arrays and the graph traversal on the ordinary heap.
+        constexpr ui64 PreparationBytesPerProgramByte = 192;
+        if (!add(bytecodeBytes, PreparationBytesPerProgramByte)) {
+            return false;
+        }
+        const ui64 prepareMemory = std::exchange(WorkingMemory, common);
+        // The type environment retains its traversal vector and interned-name index.
+        constexpr ui64 RetainedBytesPerProgramByte = 4 * sizeof(void*);
+        if (!add(bytecodeBytes, RetainedBytesPerProgramByte)
+            || !add(uploadBytes, BatchCopies) || !add(rowBytes, BatchCopies + 1)
+            || !add(bytesPerRow, rows)
+            // Scan ranges, buffer and progress checkpoints, uploader range keys and formatting.
+            || !add(MaxSerializedKeyBytes + keyCells * sizeof(TCell), 16))
+        {
+            return false;
+        }
+        WorkingMemory = Max(WorkingMemory, prepareMemory);
+        return true;
     }
 
     const NTxProxy::TColumnBuildTarget* GetColumnBuildTarget() const override {

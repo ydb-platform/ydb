@@ -3,12 +3,10 @@
 #include "consumer_collection.h"
 #include "memtable_collection.h"
 
-#include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/base/memory_controller_iface.h_serialized.h>
-#include <ydb/core/base/shared_quota.h>
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/mon_alloc/stats.h>
@@ -332,13 +330,6 @@ const TConsumerTraits& GetConsumerTraits(EMemoryConsumerKind kind) {
 }
 
 class TMemoryController : public TActorBootstrapped<TMemoryController> {
-    struct TBrokerUpdate {
-        TResourceBrokerConfig Config;
-        TGeneratedBackfillMemory GeneratedBackfillMemory;
-
-        bool operator==(const TBrokerUpdate&) const = default;
-    };
-
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::MEMORY_CONTROLLER;
@@ -412,11 +403,6 @@ private:
     }
 
     void HandleWakeup(const TActorContext& ctx) noexcept {
-        UpdateLimits(ctx);
-        ctx.Schedule(Interval, new TEvents::TEvWakeup());
-    }
-
-    void UpdateLimits(const TActorContext& ctx) {
         for (auto it = Collections.begin(); it != Collections.end();) {
             it->second.CollectRetired();
             if (it->second.IsEmpty()) {
@@ -433,31 +419,9 @@ private:
         ui64 hardLimitBytes = GetHardLimitBytes(Config, processMemoryInfo, hasMemTotalHardLimit);
         ui64 softLimitBytes = GetSoftLimitBytes(Config, hardLimitBytes);
         ui64 targetUtilizationBytes = GetTargetUtilizationBytes(Config, hardLimitBytes);
-        ActivitiesLimitBytes = ResourceBrokerSelfConfig.LimitBytes
+        ui64 activitiesLimitBytes = ResourceBrokerSelfConfig.LimitBytes
             ? ResourceBrokerSelfConfig.LimitBytes // for backward compatibility
             : GetResourceBrokerLimitBytes(Config, hardLimitBytes, Collections.contains(EMemoryConsumerKind::QueryExecution));
-
-        if (!GeneratedBackfillQuota) {
-            GeneratedBackfillQuota = AppData(ctx)->FindGeneratedBackfillMemoryQuota();
-        }
-        ui64 resourceBrokerLimitBytes = ActivitiesLimitBytes;
-        TGeneratedBackfillMemory generatedBackfillMemory;
-        if (GeneratedBackfillQuota) {
-            const bool hasRequests = GeneratedBackfillQuota->HasRequests();
-            GeneratedBackfillTargetBytes = hasRequests
-                ? Min(Config.GetGeneratedBackfillLimitBytes(), Min(hardLimitBytes, ActivitiesLimitBytes) / 2)
-                : 0;
-            AppData(ctx)->SetGeneratedBackfillMemoryLimitBytes(
-                hasRequests ? std::optional(GeneratedBackfillTargetBytes) : std::nullopt);
-            UpdateGeneratedBackfillQuota();
-            // Keep space for pending requests and for leases that outlive a shrink,
-            // including leases held by an uploader after the originating scan ends.
-            const ui64 reservedBytes = Max(GeneratedBackfillTargetBytes, GeneratedBackfillQuota->GetUsedQuota());
-            resourceBrokerLimitBytes = SafeDiff(ActivitiesLimitBytes, reservedBytes);
-            if (reservedBytes) {
-                generatedBackfillMemory = {GeneratedBackfillQuota, ActivitiesLimitBytes};
-            }
-        }
 
         TVector<TConsumerState> consumers(::Reserve(Consumers.size() + Collections.size()));
         ui64 consumersConsumption = 0;
@@ -504,9 +468,7 @@ private:
             {"hardLimit", HumanReadableBytes(hardLimitBytes)},
             {"softLimit", HumanReadableBytes(softLimitBytes)},
             {"targetUtilization", HumanReadableBytes(targetUtilizationBytes)},
-            {"activitiesLimitBytes", HumanReadableBytes(ActivitiesLimitBytes)},
-            {"resourceBrokerLimitBytes", HumanReadableBytes(resourceBrokerLimitBytes)},
-            {"generatedBackfillTargetBytes", HumanReadableBytes(GeneratedBackfillTargetBytes)},
+            {"activitiesLimitBytes", HumanReadableBytes(activitiesLimitBytes)},
             {"consumersConsumption", HumanReadableBytes(consumersConsumption)},
             {"otherConsumption", HumanReadableBytes(otherConsumption)},
             {"externalConsumption", HumanReadableBytes(externalConsumption)},
@@ -524,8 +486,7 @@ private:
         Counters->GetCounter("Stats/HardLimit")->Set(hardLimitBytes);
         Counters->GetCounter("Stats/SoftLimit")->Set(softLimitBytes);
         Counters->GetCounter("Stats/TargetUtilization")->Set(targetUtilizationBytes);
-        Counters->GetCounter("Stats/ActivitiesLimitBytes")->Set(ActivitiesLimitBytes);
-        Counters->GetCounter("Stats/GeneratedBackfillTargetBytes")->Set(GeneratedBackfillTargetBytes);
+        Counters->GetCounter("Stats/ActivitiesLimitBytes")->Set(activitiesLimitBytes);
         Counters->GetCounter("Stats/ConsumersConsumption")->Set(consumersConsumption);
         Counters->GetCounter("Stats/OtherConsumption")->Set(otherConsumption);
         Counters->GetCounter("Stats/ExternalConsumption")->Set(externalConsumption);
@@ -579,9 +540,11 @@ private:
 
         Counters->GetCounter("Stats/ConsumersLimit")->Set(consumersLimitBytes);
 
-        ProcessResourceBrokerConfig(ctx, memoryStats, hardLimitBytes, resourceBrokerLimitBytes, std::move(generatedBackfillMemory));
+        ProcessResourceBrokerConfig(ctx, memoryStats, hardLimitBytes, activitiesLimitBytes);
 
         Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()), memoryStatsUpdate);
+
+        ctx.Schedule(Interval, new TEvents::TEvWakeup());
     }
 
     void Handle(TEvConsumerRegister::TPtr &ev, const TActorContext& ctx) {
@@ -626,11 +589,7 @@ private:
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr &ev, const TActorContext& ctx) {
-        if (ev->Get()->SourceType == TEvResourceBroker::EvConfigure && ev->Cookie == ResourceBrokerConfigCookie) {
-            PendingResourceBrokerConfig.reset();
-            return;
-        }
-        // An undelivered consumer limit marks a dead registrant.
+        // Only limit sends are tracked, so an undelivered one marks a dead registrant
         if (ev->Get()->SourceType != EvConsumerLimit) {
             return;
         }
@@ -678,40 +637,9 @@ private:
     }
 
     void Handle(TEvResourceBroker::TEvConfigureResult::TPtr &ev, const TActorContext& ctx) {
-        if (!PendingResourceBrokerConfig || ev->Cookie != ResourceBrokerConfigCookie) {
-            return;
-        }
         const auto *msg = ev->Get();
         YDB_LOG_CTX(ctx, msg->Record.GetSuccess() ? NActors::NLog::PRI_INFO : NActors::NLog::PRI_ERROR, "ResourceBroker configure result",
             {"ev", msg->Record});
-        if (msg->Record.GetSuccess()) {
-            ResourceBroker = msg->LocalResourceBroker;
-            CurrentResourceBrokerConfig = std::move(PendingResourceBrokerConfig);
-            Counters->GetCounter("Stats/ResourceBrokerLimitBytes")->Set(CurrentResourceBrokerConfig->Config.LimitBytes);
-            if (CurrentResourceBrokerConfig->GeneratedBackfillMemory.Quota && ResourceBroker) {
-                AppData(ctx)->SetGeneratedBackfillMemoryAdmission([broker = ResourceBroker](ui64 bytes) {
-                    return broker->TryAcquireGeneratedBackfillMemory(bytes);
-                });
-            } else {
-                AppData(ctx)->SetGeneratedBackfillMemoryAdmission({});
-            }
-        }
-        PendingResourceBrokerConfig.reset();
-        UpdateGeneratedBackfillQuota();
-    }
-
-    void UpdateGeneratedBackfillQuota() {
-        if (!GeneratedBackfillQuota || !CurrentResourceBrokerConfig || !ResourceBroker) {
-            return;
-        }
-        const ui64 brokerLimitBytes = PendingResourceBrokerConfig
-            ? Max(CurrentResourceBrokerConfig->Config.LimitBytes, PendingResourceBrokerConfig->Config.LimitBytes)
-            : CurrentResourceBrokerConfig->Config.LimitBytes;
-        // The broker keeps running tasks after a limit reduction. Use its
-        // live usage as well as the acknowledged limit before granting bytes.
-        const ui64 brokerBytes = Max(brokerLimitBytes, ResourceBroker->GetMemoryConsumption());
-        const ui64 limitBytes = Min(GeneratedBackfillTargetBytes, SafeDiff(ActivitiesLimitBytes, brokerBytes));
-        ResourceBroker->UpdateGeneratedBackfillQuota(GeneratedBackfillQuota, limitBytes);
     }
 
     double BinarySearchCoefficient(const TVector<TConsumerState>& consumers, ui64 availableMemory) {
@@ -783,10 +711,9 @@ private:
         }
     }
 
-    void ProcessResourceBrokerConfig(const TActorContext& ctx, NKikimrMemory::TMemoryStats& memoryStats,
-            ui64 hardLimitBytes, ui64 resourceBrokerLimitBytes, TGeneratedBackfillMemory generatedBackfillMemory) {
+    void ProcessResourceBrokerConfig(const TActorContext& ctx, NKikimrMemory::TMemoryStats& memoryStats, ui64 hardLimitBytes, ui64 activitiesLimitBytes) {
         TResourceBrokerConfig config{
-            .LimitBytes = resourceBrokerLimitBytes,
+            .LimitBytes = activitiesLimitBytes,
             .QueueLimits = {
                 {NLocalDb::KqpResourceManagerQueue, GetQueryExecutionLimitBytes(Config, hardLimitBytes)},
                 {NLocalDb::ColumnShardCompactionIndexationQueue, GetColumnTablesCompactionIndexationQueueLimitBytes(Config, hardLimitBytes)},
@@ -817,32 +744,32 @@ private:
         }
 
         // Note: for now ResourceBroker and its queues aren't MemoryController consumers and don't share limits with other caches
-        ApplyResourceBrokerConfig({std::move(config), std::move(generatedBackfillMemory)});
+        ApplyResourceBrokerConfig(config);
     }
 
-    void ApplyResourceBrokerConfig(TBrokerUpdate update) {
-        if (PendingResourceBrokerConfig || update == CurrentResourceBrokerConfig) {
+    void ApplyResourceBrokerConfig(TResourceBrokerConfig config) {
+        if (config == CurrentResourceBrokerConfig) {
             return;
         }
 
         YDB_LOG_INFO("Apply ResourceBroker",
-            {"config", update.Config});
+            {"config", config});
 
         TAutoPtr<TEvResourceBroker::TEvConfigure> configure = new TEvResourceBroker::TEvConfigure();
         configure->Merge = true;
-        configure->LocalGeneratedBackfillMemory = update.GeneratedBackfillMemory;
 
         auto& record = configure->Record;
-        record.MutableResourceLimit()->SetMemory(update.Config.LimitBytes);
+        record.MutableResourceLimit()->SetMemory(config.LimitBytes);
 
-        for (auto &[name, limitBytes] : update.Config.QueueLimits) {
+        for (auto &[name, limitBytes] : config.QueueLimits) {
             auto queue = record.AddQueues();
             queue->SetName(name);
             queue->MutableLimit()->SetMemory(limitBytes);
         }
 
-        PendingResourceBrokerConfig.emplace(std::move(update));
-        Send(MakeResourceBrokerID(), configure.Release(), IEventHandle::FlagTrackDelivery, ++ResourceBrokerConfigCookie);
+        Send(MakeResourceBrokerID(), configure.Release());
+
+        CurrentResourceBrokerConfig.emplace(std::move(config));
     }
 
     TConsumerCounters& GetConsumerCounters(EMemoryConsumerKind consumer) {
@@ -902,13 +829,7 @@ private:
     TResourceBrokerConfig ResourceBrokerSelfConfig;
     const TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
     TMap<EMemoryConsumerKind, TConsumerCounters> ConsumerCounters;
-    std::optional<TBrokerUpdate> CurrentResourceBrokerConfig;
-    std::optional<TBrokerUpdate> PendingResourceBrokerConfig;
-    ui64 ResourceBrokerConfigCookie = 0;
-    TIntrusivePtr<IResourceBroker> ResourceBroker;
-    TIntrusivePtr<TSharedQuotaWithPendingRequests> GeneratedBackfillQuota;
-    ui64 ActivitiesLimitBytes = 0;
-    ui64 GeneratedBackfillTargetBytes = 0;
+    std::optional<TResourceBrokerConfig> CurrentResourceBrokerConfig;
 };
 
 }

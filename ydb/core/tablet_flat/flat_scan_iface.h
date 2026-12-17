@@ -6,6 +6,10 @@
 #include "util_basics.h"
 #include "util_fmt_abort.h"
 
+namespace NKikimr::NResourceBroker {
+    class TResourceReservation;
+}
+
 namespace NKikimr {
 namespace NTable {
     class TRowState;
@@ -86,11 +90,11 @@ namespace NTable {
     };
 
 
-    // Optional admission for scans that need to reserve another resource before CPU.
-    // Called in the executor mailbox while the scan is queued and can be cancelled.
-    struct IScanResourceBrokerAdmission {
-        virtual ~IScanResourceBrokerAdmission() = default;
-        virtual bool TryAdmitToResourceBroker() = 0;
+    struct IScanResourceReservation {
+        virtual ~IScanResourceReservation() = default;
+        virtual ui64 GetScanMemory() const = 0;
+        virtual void SetScanReservation(NResourceBroker::TResourceReservation reservation) = 0;
+        virtual void RejectScanReservation(const TString& message) = 0;
     };
 
     class IScan : public IDestructable {

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "defs.h"
+#include "resource_broker_reservation.h"
 
-#include <ydb/core/base/shared_quota.h>
 #include <ydb/core/protos/resource_broker.pb.h>
 
 #include <ydb/library/actors/core/defs.h>
@@ -37,13 +37,6 @@ inline TString MakeQueueResourceName(const TString &queue) {
 
 class IResourceBroker;
 
-struct TGeneratedBackfillMemory {
-    TSharedQuotaPtr Quota;
-    ui64 BudgetBytes = 0;
-
-    bool operator==(const TGeneratedBackfillMemory&) const = default;
-};
-
 struct TEvResourceBroker {
     enum EEv {
         EvSubmitTask = EventSpaceBegin(TKikimrEvents::ES_RESOURCE_BROKER),
@@ -57,6 +50,7 @@ struct TEvResourceBroker {
         EvTaskRemoved,
         EvResourceBrokerRequest,
         EvQueueUsageRequest,
+        EvReleaseReservation,
 
         EvTaskOperationError = EvSubmitTask + 512,
         EvResourceAllocated,
@@ -66,7 +60,7 @@ struct TEvResourceBroker {
         EvQueueUsageResponse,
     };
 
-    static_assert(EvQueueUsageRequest < EvTaskOperationError);
+    static_assert(EvReleaseReservation < EvTaskOperationError);
 
     struct TTask {
         /**
@@ -89,6 +83,8 @@ struct TEvResourceBroker {
         // A shared allocation lease will finish this task after the submitting
         // actor dies. Used for buffers still owned by asynchronous children.
         bool KeepOnClientDeath = false;
+        // Managed reservations always respect the queue and node memory limits.
+        bool ManagedReservation = false;
         std::optional<std::weak_ptr<void>> OwnerLease = std::nullopt;
     };
 
@@ -126,6 +122,11 @@ struct TEvResourceBroker {
             Task.FollowerId = followerId;
             return *this;
         }
+
+        // Submit this event from client to the same broker recipient.
+        // A managed task must not carry a broker-owned cookie.
+        TResourceReservation MakeReservation(TActorSystem& actorSystem, const TActorId& client);
+        TResourceReservation MakeReservation(TActorSystem& actorSystem, const TActorId& client, const TActorId& broker);
     };
 
     struct TStatus {
@@ -138,7 +139,8 @@ struct TEvResourceBroker {
             TASK_IN_FLY,
             // Cannot finish task which is still in queue.
             TASK_IN_QUEUE,
-            MEMORY_LIMIT_EXCEEDED
+            MEMORY_LIMIT_EXCEEDED,
+            INVALID_COOKIE
         };
 
         ECode Code;
@@ -212,6 +214,19 @@ struct TEvResourceBroker {
         }
     };
 
+    struct TEvReleaseReservation : public TEventLocal<TEvReleaseReservation, EvReleaseReservation> {
+        const ui64 TaskId;
+        const bool Cancel;
+        // The control block identifies the submission even after it expires.
+        const std::weak_ptr<void> OwnerLease;
+
+        TEvReleaseReservation(ui64 taskId, bool cancel, std::weak_ptr<void> ownerLease)
+            : TaskId(taskId)
+            , Cancel(cancel)
+            , OwnerLease(std::move(ownerLease))
+        {}
+    };
+
     struct TEvNotifyActorDied : public TEventLocal<TEvNotifyActorDied, EvNotifyActorDied> {
     };
 
@@ -219,9 +234,12 @@ struct TEvResourceBroker {
         ui64 TaskId;
         TIntrusivePtr<TThrRefBase> Cookie;
 
-        TEvResourceAllocated(ui64 taskId, TIntrusivePtr<TThrRefBase> cookie)
+        bool ManagedReservation;
+
+        TEvResourceAllocated(ui64 taskId, TIntrusivePtr<TThrRefBase> cookie, bool managedReservation = false)
             : TaskId(taskId)
             , Cookie(cookie)
+            , ManagedReservation(managedReservation)
         {
         }
     };
@@ -230,14 +248,11 @@ struct TEvResourceBroker {
                                           NKikimrResourceBroker::TResourceBrokerConfig,
                                           EvConfigure> {
         bool Merge = false;
-        std::optional<TGeneratedBackfillMemory> LocalGeneratedBackfillMemory;
     };
 
     struct TEvConfigureResult : public TEventPB<TEvConfigureResult,
                                                 NKikimrResourceBroker::TResourceBrokerConfigResult,
                                                 EvConfigureResult> {
-        // Available after the local broker applies the configuration.
-        TIntrusivePtr<IResourceBroker> LocalResourceBroker;
     };
 
     struct TEvConfigRequest : public TEventLocal<TEvConfigRequest, EvConfigRequest> {
@@ -297,9 +312,6 @@ public:
      */
     virtual bool MergeTasksInstant(ui64 recipientTaskId, ui64 donorTaskId, const TActorId &sender) = 0;
     virtual bool ReduceTaskResourcesInstant(ui64 taskId, const TResourceValues& reduceBy, const TActorId& sender) = 0;
-    virtual ui64 GetMemoryConsumption() const = 0;
-    virtual void UpdateGeneratedBackfillQuota(const TSharedQuotaPtr& quota, ui64 limitBytes) = 0;
-    virtual TIntrusivePtr<TSharedQuotaLease> TryAcquireGeneratedBackfillMemory(ui64 bytes) = 0;
 };
 
 NKikimrResourceBroker::TResourceBrokerConfig MakeDefaultConfig();

@@ -5,9 +5,7 @@
 #include <library/cpp/threading/atomic_shared_ptr/atomic_shared_ptr.h>
 #include <util/generic/hash_set.h>
 
-#include <functional>
 #include <memory>
-#include <optional>
 #include <utility>
 
 class TProgramShouldContinue;
@@ -23,9 +21,6 @@ namespace NActors {
 }
 
 namespace NKikimr {
-    class TSharedQuotaLease;
-    class TSharedQuotaRequest;
-    class TSharedQuotaWithPendingRequests;
     class TScanAdmissionControl;
     namespace NPathAliasing {
         class TPathNormalizer;
@@ -402,16 +397,6 @@ struct TAppData {
             TProgramShouldContinue *kikimrShouldContinue);
 
     ~TAppData();
-
-    TIntrusivePtr<TSharedQuotaWithPendingRequests> GetGeneratedBackfillMemoryQuota() const;
-    TIntrusivePtr<TSharedQuotaWithPendingRequests> FindGeneratedBackfillMemoryQuota() const;
-    TIntrusivePtr<TSharedQuotaRequest> BeginGeneratedBackfillMemoryRequest() const;
-    TIntrusivePtr<TSharedQuotaLease> TryAcquireGeneratedBackfillMemory(ui64 bytes) const;
-    // The target may exceed the currently available quota while reservations drain.
-    std::optional<ui64> GetGeneratedBackfillMemoryLimitBytes() const;
-    void SetGeneratedBackfillMemoryLimitBytes(std::optional<ui64> limit) const;
-    using TGeneratedBackfillMemoryAdmission = std::function<TIntrusivePtr<TSharedQuotaLease>(ui64)>;
-    void SetGeneratedBackfillMemoryAdmission(TGeneratedBackfillMemoryAdmission admit) const;
 
     void InitFeatureFlags(const NKikimrConfig::TFeatureFlags& flags);
     void UpdateRuntimeFlags(const NKikimrConfig::TFeatureFlags& flags);

@@ -21,6 +21,7 @@
 #include <ydb/library/actors/util/datetime.h>
 #include <ydb/library/actors/interconnect/events_local.h>
 #include <util/generic/hash.h>
+#include <util/generic/scope.h>
 #include <util/system/backtrace.h>
 #include <util/system/rwlock.h>
 #include <util/random/random.h>
@@ -162,6 +163,49 @@ namespace NActors {
         return buf;
     }
 
+    class TActorSystem::TSafeSenderSubSystem final : public ISubSystem {
+    public:
+        const std::shared_ptr<TSafeSender> Sender = std::make_shared<TSafeSender>();
+
+        void Enable(TActorSystem& system) {
+            TGuard guard(Sender->Lock);
+            Sender->System = &system;
+        }
+
+        void Disable() {
+            TGuard guard(Sender->Lock);
+            Sender->System = nullptr;
+            Sender->SendsDrained.WaitI(Sender->Lock, [&] {
+                return Sender->ActiveSends == 0;
+            });
+        }
+    };
+
+    bool TActorSystem::TSafeSender::Send(std::unique_ptr<IEventHandle> event) const {
+        TActorSystem* system;
+        {
+            TGuard guard(Lock);
+            system = System;
+            if (!system) {
+                return false;
+            }
+            ++ActiveSends;
+        }
+
+        // Keep dispatch alive without holding the gate across executor code.
+        Y_DEFER {
+            TGuard guard(Lock);
+            if (--ActiveSends == 0) {
+                SendsDrained.Signal();
+            }
+        };
+        return system->Send(std::move(event));
+    }
+
+    std::shared_ptr<const TActorSystem::TSafeSender> TActorSystem::GetSafeSender() const {
+        return GetSubSystem<TSafeSenderSubSystem>()->Sender;
+    }
+
     TActorSystem::TActorSystem(THolder<TActorSystemSetup>& setup, void* appData,
                                TIntrusivePtr<NLog::TSettings> loggerSettings)
         : NodeId(setup->NodeId)
@@ -180,6 +224,7 @@ namespace NActors {
     {
         ServiceMap.Reset(new TServiceMap());
         SubSystems = std::move(SystemSetup->SubSystems);
+        RegisterSubSystem(std::make_unique<TSafeSenderSubSystem>());
         if (!GetSubSystem<TAllocationCacheSubSystem>()) {
             RegisterSubSystem(std::unique_ptr<TAllocationCacheSubSystem>(new TAllocationCacheSubSystem));
         }
@@ -568,6 +613,7 @@ namespace NActors {
 
         Scheduler->PrepareStart();
         ExecutorThreadsPrepared = true;
+        GetSubSystem<TSafeSenderSubSystem>()->Enable(*this);
         CpuManager->Start();
         Send(MakeSchedulerActorId(), new TEvSchedulerInitialize(scheduleReaders, &CurrentTimestamp, &CurrentMonotonic));
         Scheduler->Start();
@@ -585,6 +631,7 @@ namespace NActors {
             return;
         }
 
+        GetSubSystem<TSafeSenderSubSystem>()->Disable();
         ForEachSubSystemReverse(SubSystems, SubSystemOrder, [this](ISubSystem& subsystem) {
             subsystem.OnBeforeStop(*this);
         });

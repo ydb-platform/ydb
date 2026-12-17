@@ -1,7 +1,5 @@
 #include "appdata.h"
-#include "counters.h"
 #include "scan_admission.h"
-#include "shared_quota.h"
 #include "tablet_types.h"
 
 #include "defs.h"
@@ -46,8 +44,6 @@
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
-#include <util/system/guard.h>
-#include <util/system/spinlock.h>
 #include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 
 namespace NKikimr {
@@ -97,11 +93,6 @@ struct TAppData::TImpl {
     NKikimrConfig::TClusterDiagnosticsConfig ClusterDiagnosticsConfig;
     NKikimrConfig::TLongTxServiceConfig LongTxServiceConfig;
     NKikimrConfig::TUdfStoreConfig UdfStoreConfig;
-
-    TSpinLock GeneratedBackfillMemoryLock;
-    TIntrusivePtr<TSharedQuotaWithPendingRequests> GeneratedBackfillMemoryQuota;
-    std::optional<ui64> GeneratedBackfillMemoryLimitBytes;
-    std::shared_ptr<const TGeneratedBackfillMemoryAdmission> GeneratedBackfillMemoryAdmission;
 };
 
 TAppData::TAppData(
@@ -182,54 +173,6 @@ TAppData::TAppData(
 
 TAppData::~TAppData()
 {}
-
-TIntrusivePtr<TSharedQuotaWithPendingRequests> TAppData::GetGeneratedBackfillMemoryQuota() const {
-    with_lock(Impl->GeneratedBackfillMemoryLock) {
-        if (!Impl->GeneratedBackfillMemoryQuota) {
-            auto counters = GetServiceCounters(Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
-            Impl->GeneratedBackfillMemoryQuota = MakeIntrusive<TSharedQuotaWithPendingRequests>(
-                counters->GetCounter("ReservedBytes"), counters->GetCounter("MemoryLimitBytes"));
-        }
-        return Impl->GeneratedBackfillMemoryQuota;
-    }
-}
-
-TIntrusivePtr<TSharedQuotaWithPendingRequests> TAppData::FindGeneratedBackfillMemoryQuota() const {
-    with_lock(Impl->GeneratedBackfillMemoryLock) {
-        return Impl->GeneratedBackfillMemoryQuota;
-    }
-}
-
-TIntrusivePtr<TSharedQuotaRequest> TAppData::BeginGeneratedBackfillMemoryRequest() const {
-    return MakeIntrusive<TSharedQuotaRequest>(GetGeneratedBackfillMemoryQuota());
-}
-
-TIntrusivePtr<TSharedQuotaLease> TAppData::TryAcquireGeneratedBackfillMemory(ui64 bytes) const {
-    std::shared_ptr<const TGeneratedBackfillMemoryAdmission> admit;
-    with_lock(Impl->GeneratedBackfillMemoryLock) {
-        admit = Impl->GeneratedBackfillMemoryAdmission;
-    }
-    return admit ? (*admit)(bytes) : nullptr;
-}
-
-std::optional<ui64> TAppData::GetGeneratedBackfillMemoryLimitBytes() const {
-    with_lock(Impl->GeneratedBackfillMemoryLock) {
-        return Impl->GeneratedBackfillMemoryLimitBytes;
-    }
-}
-
-void TAppData::SetGeneratedBackfillMemoryLimitBytes(std::optional<ui64> limit) const {
-    with_lock(Impl->GeneratedBackfillMemoryLock) {
-        Impl->GeneratedBackfillMemoryLimitBytes = limit;
-    }
-}
-
-void TAppData::SetGeneratedBackfillMemoryAdmission(TGeneratedBackfillMemoryAdmission admit) const {
-    auto callback = admit ? std::make_shared<const TGeneratedBackfillMemoryAdmission>(std::move(admit)) : nullptr;
-    with_lock(Impl->GeneratedBackfillMemoryLock) {
-        Impl->GeneratedBackfillMemoryAdmission.swap(callback);
-    }
-}
 
 void TAppData::InitFeatureFlags(const NKikimrConfig::TFeatureFlags& flags) {
     Impl->FeatureFlags = flags;

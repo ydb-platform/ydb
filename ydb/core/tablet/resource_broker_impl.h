@@ -326,28 +326,16 @@ public:
      */
     const TTask* FindTask(ui64 taskId, const TActorId &client) const;
 
-    bool FitsMemoryLimit(const TString& type, const TResourceValues& resources) const {
+    bool FitsMemoryLimit(const TString& type, const TResourceValues& resources, bool managedReservation) const {
         const auto& queue = TaskConfig(type).Queue;
         const auto bytes = resources[NKikimrResourceBroker::MEMORY];
-        return !queue->StrictMemoryLimit ||
-            bytes <= GetMemoryLimit(type);
+        return (!managedReservation && !queue->StrictMemoryLimit) || bytes <= GetMemoryLimit(type);
     }
 
     ui64 GetMemoryLimit(const TString& type) const {
         return Min(TaskConfig(type).Queue->QueueLimit.Limit[NKikimrResourceBroker::MEMORY],
             ResourceLimit->Limit[NKikimrResourceBroker::MEMORY]);
     }
-
-    ui64 GetMemoryConsumption() const {
-        return ResourceLimit->Used[NKikimrResourceBroker::MEMORY];
-    }
-
-    void SetGeneratedBackfillMemory(TGeneratedBackfillMemory memory) {
-        GeneratedBackfillMemory = std::move(memory);
-    }
-
-    TIntrusivePtr<TSharedQuotaLease> TryAcquireGeneratedBackfillMemory(ui64 bytes) const;
-    bool CanScheduleWaitingMemoryOvercommit() const;
 
     /**
      * Create and queue a task. Return false if the client already has a task with the same ID.
@@ -379,7 +367,8 @@ public:
     /**
      * Finish/cancel task and release its resources. Return <true, task> on success, and <false, task> otherwise.
      */
-    TTerminateTaskResult FinishTask(ui64 taskId, const TActorId &client, bool cancel, const TActorSystem &as);
+    TTerminateTaskResult FinishTask(ui64 taskId, const TActorId &client, bool cancel, const TActorSystem &as,
+                                    const std::optional<std::weak_ptr<void>>& ownerLease = std::nullopt);
 
     /**
      * Remove queued tasks and finish in-fly tasks submitted by specified client.
@@ -411,8 +400,6 @@ public:
     void OutputState(IOutputStream &os) const;
 
 private:
-    bool HasPendingMemoryOvercommit() const;
-
     // Erase task from all structure.
     void EraseTask(TTaskPtr task, bool finished, const TActorSystem &as);
     void EraseTaskFromIndexes(const TTask &task);
@@ -437,7 +424,6 @@ private:
     THashMap<TString, TTaskQueuePtr> Queues;
     THashMap<TString, TTaskConfig> TaskConfigs;
     TResourceLimitPtr ResourceLimit;
-    TGeneratedBackfillMemory GeneratedBackfillMemory;
     THashMap<std::pair<TActorId, ui64>, TTaskPtr> Tasks;
     // Contains exactly the task IDs in Tasks for each client; empty clients are removed.
     THashMap<TActorId, THashSet<ui64>> TasksByClient;
@@ -456,9 +442,6 @@ public:
                     const ::NMonitoring::TDynamicCounterPtr &counters,
                     TActorSystem *actorSystem);
 
-    ui64 GetMemoryConsumption() const override;
-    void UpdateGeneratedBackfillQuota(const TSharedQuotaPtr& quota, ui64 limitBytes) override;
-    TIntrusivePtr<TSharedQuotaLease> TryAcquireGeneratedBackfillMemory(ui64 bytes) override;
     bool SubmitTaskInstant(const TEvResourceBroker::TEvSubmitTask &ev, const TActorId &sender) override;
     bool FinishTaskInstant(const TEvResourceBroker::TEvFinishTask &ev, const TActorId &sender) override;
     bool MergeTasksInstant(ui64 recipientTaskId, ui64 donorTaskId, const TActorId &sender) override;
@@ -466,8 +449,7 @@ public:
 
     NKikimrResourceBroker::TResourceBrokerConfig GetConfig() const;
     TVector<TEvResourceBroker::TQueueUsage> GetQueueUsage() const;
-    void Configure(const NKikimrResourceBroker::TResourceBrokerConfig &config,
-                   std::optional<TGeneratedBackfillMemory> generatedBackfillMemory);
+    void Configure(const NKikimrResourceBroker::TResourceBrokerConfig &config);
 
     using TOpError = THolder<TEvResourceBroker::TEvTaskOperationError>;
 
@@ -475,15 +457,14 @@ public:
     TOpError UpdateTask(const TEvResourceBroker::TEvUpdateTask &ev, const TActorId &sender);
     TOpError UpdateTaskCookie(const TEvResourceBroker::TEvUpdateTaskCookie &ev, const TActorId &sender);
     TOpError RemoveTask(const TEvResourceBroker::TEvRemoveTask &ev, const TActorId &sender);
-    TOpError FinishTask(const TEvResourceBroker::TEvFinishTask &ev, const TActorId &sender);
+    TOpError FinishTask(ui64 taskId, bool cancel, const TActorId &sender,
+                        const std::optional<std::weak_ptr<void>>& ownerLease = std::nullopt);
 
     void NotifyActorDied(const TEvResourceBroker::TEvNotifyActorDied &ev, const TActorId &sender);
 
     void OutputState(TStringStream &str);
 
 private:
-    void ScheduleWaitingMemoryOvercommit();
-
     NKikimrResourceBroker::TResourceBrokerConfig Config;
     TScheduler Scheduler;
     mutable TMutex Lock;
@@ -509,6 +490,7 @@ public:
             HFunc(TEvResourceBroker::TEvUpdateTaskCookie, Handle);
             HFunc(TEvResourceBroker::TEvRemoveTask, Handle);
             HFunc(TEvResourceBroker::TEvFinishTask, Handle);
+            HFunc(TEvResourceBroker::TEvReleaseReservation, Handle);
             HFunc(TEvResourceBroker::TEvNotifyActorDied, Handle);
             HFunc(TEvResourceBroker::TEvConfigure, Handle);
             HFunc(TEvResourceBroker::TEvConfigRequest, Handle);
@@ -528,6 +510,7 @@ private:
     void Handle(TEvResourceBroker::TEvUpdateTaskCookie::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvRemoveTask::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvFinishTask::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvResourceBroker::TEvReleaseReservation::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvNotifyActorDied::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvConfigure::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvConfigRequest::TPtr &ev, const TActorContext &ctx);

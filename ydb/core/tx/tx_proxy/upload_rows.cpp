@@ -14,25 +14,42 @@ public:
     {}
 
     ~TAttempt() override {
-        Limiter->Busy.store(false, std::memory_order_release);
+        std::shared_ptr<const TActorSystem::TSafeSender> sender;
+        TActorId waiter;
+        ui64 tag;
+        {
+            std::lock_guard lock(Limiter->Lock);
+            Limiter->Busy = false;
+            sender = std::move(Limiter->Sender);
+            waiter = std::exchange(Limiter->Waiter, {});
+            tag = Limiter->WakeupTag;
+        }
+        if (waiter) {
+            sender->Send(std::make_unique<IEventHandle>(waiter, TActorId(), new TEvents::TEvWakeup(tag)));
+        }
     }
 
 private:
     const TIntrusivePtr<TUploadRowsRequestLimiter> Limiter;
 };
 
-TUploadRowsRequestLimiter::TUploadRowsRequestLimiter(TIntrusivePtr<TSharedQuotaLease> memoryReservation)
+TUploadRowsRequestLimiter::TUploadRowsRequestLimiter(NResourceBroker::TResourceReservation memoryReservation)
     : MemoryReservation(std::move(memoryReservation))
 {
     Y_ABORT_UNLESS(MemoryReservation);
 }
 
-TIntrusivePtr<TThrRefBase> TUploadRowsRequestLimiter::TryAcquire() {
-    bool expected = false;
-    if (!Busy.compare_exchange_strong(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+TIntrusivePtr<TThrRefBase> TUploadRowsRequestLimiter::TryAcquire(const TActorContext& ctx, ui64 wakeupTag) {
+    std::lock_guard lock(Lock);
+    if (Busy) {
+        Sender = ctx.ActorSystem()->GetSafeSender();
+        Waiter = ctx.SelfID;
+        WakeupTag = wakeupTag;
         return {};
     }
-    return MakeIntrusive<TAttempt>(this);
+    auto attempt = MakeIntrusive<TAttempt>(this);
+    Busy = true;
+    return attempt;
 }
 
 class TUploadRowsInternal : public TUploadRowsBase<NKikimrServices::TActivity::UPLOAD_ROWS_INTERNAL> {

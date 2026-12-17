@@ -140,7 +140,6 @@ private:
     using TTabletId = ui64;
 
     static constexpr TDuration DEFAULT_TIMEOUT = TDuration::Seconds(5*60);
-    static constexpr TDuration RequestSlotRetryDelay = TDuration::MilliSeconds(100);
 
     struct TShardUploadRetryState {
         // Contains basic request settings like table ids and columns
@@ -171,7 +170,6 @@ private:
     THashSet<TTabletId> ShardRepliesLeft;
     THashMap<TTabletId, TShardUploadRetryState> ShardUploadRetryStates;
     THashSet<TTabletId> PendingOverloadRetries;
-    bool RequestSlotRetryScheduled = false;
     TUploadStatus Status;
     std::shared_ptr<NYql::TIssues> Issues = std::make_shared<NYql::TIssues>();
     NLongTxService::TLongTxId LongTxId;
@@ -1274,9 +1272,7 @@ private:
     }
 
     void HandleResolveShardsWakeup(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
-        if (ev->Get()->Tag == static_cast<ui64>(EWakeupTags::RequestSlot)) {
-            RequestSlotRetryScheduled = false;
-        } else {
+        if (ev->Get()->Tag != static_cast<ui64>(EWakeupTags::RequestSlot)) {
             HandleTimeout(ctx);
         }
     }
@@ -1301,6 +1297,13 @@ private:
                 Ydb::StatusIds::BAD_REQUEST,
                 "Writing to index implementation tables is not allowed.",
                 ctx);
+        }
+
+        const auto& partitions = GetKeyRange()->GetPartitions();
+        if (ColumnBuild && ColumnBuild->SourceTabletId &&
+            (partitions.size() != 1 || partitions.front().ShardId != ColumnBuild->SourceTabletId))
+        {
+            return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, "Generated-column build source partition changed", ctx);
         }
 
         auto getShardsString = [] (const TVector<TKeyDesc::TPartitionInfo>& partitions) {
@@ -1353,13 +1356,6 @@ private:
         ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
     }
 
-    void ScheduleRequestSlotRetry(const TActorContext& ctx) {
-        if (!RequestSlotRetryScheduled) {
-            RequestSlotRetryScheduled = true;
-            ctx.Schedule(RequestSlotRetryDelay, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::RequestSlot)));
-        }
-    }
-
     STFUNC(StateWaitRequestSlot) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvents::TEvWakeup, HandleInitialRequestSlot);
@@ -1374,15 +1370,13 @@ private:
         if (ev->Get()->Tag != static_cast<ui64>(EWakeupTags::RequestSlot)) {
             return HandleTimeout(ctx);
         }
-        RequestSlotRetryScheduled = false;
         MakeShardRequests(ctx);
     }
 
     void MakeShardRequests(const NActors::TActorContext& ctx) {
-        auto attempt = RequestLimiter ? RequestLimiter->TryAcquire() : TIntrusivePtr<TThrRefBase>{};
+        auto attempt = RequestLimiter ? RequestLimiter->TryAcquire(ctx, static_cast<ui64>(EWakeupTags::RequestSlot)) : TIntrusivePtr<TThrRefBase>{};
         if (RequestLimiter && !attempt) {
             TBase::Become(&TThis::StateWaitRequestSlot);
-            ScheduleRequestSlotRetry(ctx);
             return;
         }
 
@@ -1612,19 +1606,16 @@ private:
                     return;
                 }
                 PendingOverloadRetries.insert(shardId);
-                if (!RequestSlotRetryScheduled) {
-                    HandleOverloadRequestSlot(ctx);
-                }
+                HandleOverloadRequestSlot(ctx);
             }
         }
     }
 
     void HandleOverloadRequestSlot(const TActorContext& ctx) {
-        RequestSlotRetryScheduled = false;
         if (PendingOverloadRetries.empty()) {
             return;
         }
-        if (auto attempt = RequestLimiter->TryAcquire()) {
+        if (auto attempt = RequestLimiter->TryAcquire(ctx, static_cast<ui64>(EWakeupTags::RequestSlot))) {
             // These requests cover disjoint subsets of the original batch.
             for (const auto shardId : PendingOverloadRetries) {
                 RetryShardRequest(shardId, ShardUploadRetryStates.FindPtr(shardId), ctx, attempt);
@@ -1632,7 +1623,6 @@ private:
             PendingOverloadRetries.clear();
             return;
         }
-        ScheduleRequestSlotRetry(ctx);
     }
 
     void DoRetry(const NActors::TActorContext& ctx) {
@@ -1652,7 +1642,6 @@ private:
 
     void HandleOnRetry(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
         if (ev->Get()->Tag == static_cast<ui64>(EWakeupTags::RequestSlot)) {
-            RequestSlotRetryScheduled = false;
             return;
         }
         if (ev->Get()->Tag != static_cast<ui64>(EWakeupTags::Retry)) {
@@ -1727,6 +1716,14 @@ private:
 
     void ReplyWithResult(const TUploadStatus& status, const TActorContext& ctx) {
         UploadCountersGuard.OnReply(status, WrittenBytes);
+        if (RequestLimiter) {
+            for (auto& [_, state] : ShardUploadRetryStates) {
+                TUploadRows{}.swap(state.Rows);
+            }
+            Rows.reset();
+            MinKey = {};
+            MaxKey = {};
+        }
         SendResult(ctx, status.GetCode());
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Completed",

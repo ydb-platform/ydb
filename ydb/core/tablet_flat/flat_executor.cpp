@@ -195,7 +195,7 @@ void TExecutor::Registered(TActorSystem *sys, const TActorId&)
 {
     Logger = new NUtil::TLogger(sys, NKikimrServices::TABLET_EXECUTOR);
     Broker = new TBroker(this, Emitter, Owner->TabletID(), FollowerId);
-    Scans = new TScans(Logger.Get(), this, Emitter, Owner, OwnerActorId, FollowerId);
+    Scans = new TScans(Logger.Get(), this, Emitter, Owner, OwnerActorId, SelfId(), FollowerId);
     Memory = new TMemory(Logger.Get(), this, Emitter, Sprintf(" at tablet %" PRIu64, Owner->TabletID()));
     MemTableMemoryConsumersCollection = new TMemTableMemoryConsumersCollection(NActors::TActivationContext::ActorSystem(), SelfId());
     auto& icb = *AppData()->Icb;
@@ -3484,8 +3484,6 @@ void TExecutor::Handle(TEvPrivate::TEvBrokenTransaction::TPtr &ev, const TActorC
 void TExecutor::Wakeup(TEvents::TEvWakeup::TPtr &ev, const TActorContext&) {
     if (ev->Get()->Tag == ui64(EWakeTag::Memory)) {
         Memory->RunMemoryGC();
-    } else if (ev->Get()->Tag == ui64(EWakeTag::ScanAdmission)) {
-        Scans->RetryAdmission();
     } else {
         Y_TABLET_ERROR("Unknown TExecutor module wakeup tag " << ev->Get()->Tag);
     }
@@ -3812,6 +3810,10 @@ void TExecutor::Handle(TEvPrivate::TEvRetryGcRequest::TPtr &ev, const TActorCont
 
 void TExecutor::Handle(TEvResourceBroker::TEvResourceAllocated::TPtr &ev) {
     auto *msg = ev->Get();
+    if (msg->ManagedReservation) {
+        Scans->ResolveReservation(msg->TaskId, nullptr);
+        return;
+    }
     if (!msg->Cookie.Get()) {
         // Generic broker is not using cookies
         Broker->OnResourceAllocated(msg->TaskId);
@@ -3828,6 +3830,11 @@ void TExecutor::Handle(TEvResourceBroker::TEvResourceAllocated::TPtr &ev) {
     default:
         Y_TABLET_ERROR("unexpected resource source");
     }
+}
+
+void TExecutor::Handle(TEvResourceBroker::TEvTaskOperationError::TPtr &ev) {
+    const auto* msg = ev->Get();
+    Scans->ResolveReservation(msg->TaskId, &msg->Status);
 }
 
 void TExecutor::StartSeat(ui64 task, TResource *cookie_)
@@ -4855,6 +4862,7 @@ STFUNC(TExecutor::StateBoot) {
         HFunc(TEvPrivate::TEvBrokenTransaction, Handle);
         HFunc(TEvents::TEvWakeup, Wakeup);
         hFunc(TEvResourceBroker::TEvResourceAllocated, Handle);
+        hFunc(TEvResourceBroker::TEvTaskOperationError, Handle);
     default:
         return TranscriptBootOpResult(BootLogic->Receive(*ev), this->ActorContext());
     }
@@ -4884,6 +4892,7 @@ STFUNC(TExecutor::StateWork) {
         hFunc(TEvBlobStorage::TEvCollectGarbageResult, Handle);
         HFunc(TEvBlobStorage::TEvGetResult, Handle);
         hFunc(TEvResourceBroker::TEvResourceAllocated, Handle);
+        hFunc(TEvResourceBroker::TEvTaskOperationError, Handle);
         HFunc(NOps::TEvScanStat, Handle);
         hFunc(NOps::TEvResult, Handle);
         HFunc(NBlockIO::TEvStat, Handle);
@@ -4913,6 +4922,7 @@ STFUNC(TExecutor::StateFollower) {
         HFunc(TEvents::TEvWakeup, Wakeup);
         HFunc(TEvBlobStorage::TEvGetResult, Handle);
         hFunc(TEvResourceBroker::TEvResourceAllocated, Handle);
+        hFunc(TEvResourceBroker::TEvTaskOperationError, Handle);
         HFunc(NOps::TEvScanStat, Handle);
         hFunc(NOps::TEvResult, Handle);
         HFunc(NBlockIO::TEvStat, Handle);
@@ -4933,6 +4943,7 @@ STFUNC(TExecutor::StateFollowerBoot) {
         HFunc(TEvPrivate::TEvBrokenTransaction, Handle);
         HFunc(TEvents::TEvWakeup, Wakeup);
         hFunc(TEvResourceBroker::TEvResourceAllocated, Handle);
+        hFunc(TEvResourceBroker::TEvTaskOperationError, Handle);
     default:
         return TranscriptFollowerBootOpResult(BootLogic->Receive(*ev), this->ActorContext());
     }

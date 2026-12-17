@@ -1,5 +1,4 @@
 #include <ydb/core/testlib/tablet_helpers.h>
-#include <ydb/core/base/shared_quota.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/protos/services_common.pb.h>
@@ -400,16 +399,17 @@ namespace NKikimr {
 Y_UNIT_TEST_SUITE(TTabletPipeTest) {
     void CheckPreserializedPushRetainsPayloadCharge(bool serializeToRope) {
         for (const bool dataInPayload : {false, true}) {
-            const auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            constexpr ui64 bytes = 16 * 1024;
-            const auto quota = MakeIntrusive<TSharedQuota>(counters->GetCounter("used"), counters->GetCounter("limit"), bytes);
-            auto lease = TSharedQuotaLease::TryAcquire(quota, bytes);
-            UNIT_ASSERT(lease);
+            struct TOwner : TThrRefBase {
+                explicit TOwner(bool& destroyed) : Destroyed(destroyed) {}
+                ~TOwner() override { Destroyed = true; }
+                bool& Destroyed;
+            };
+            bool destroyed = false;
             const auto buffer = MakeIntrusive<TEventSerializedData>(TString(16 * 1024, 'p'), TEventSerializationInfo{});
             TRope wire;
             {
                 auto push = MakeHolder<NTabletPipe::TPushWithPayloadOwner>(ui64{1}, ui32{2}, TActorId(), buffer, ui64{0},
-                    dataInPayload, std::move(lease));
+                    dataInPayload, MakeIntrusive<TOwner>(destroyed));
                 if (serializeToRope) {
                     auto serialized = push->SerializeToRope(GetDefaultRcBufAllocator());
                     UNIT_ASSERT(serialized);
@@ -421,12 +421,12 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
                     wire = handle.ReleaseChainBuffer()->GetRope();
                 }
             }
-            UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 0);
+            UNIT_ASSERT(!destroyed);
             auto copy = wire;
             wire = {};
-            UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 0);
+            UNIT_ASSERT(!destroyed);
             copy = {};
-            UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), bytes);
+            UNIT_ASSERT(destroyed);
         }
     }
 

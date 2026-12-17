@@ -398,7 +398,6 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     opts.AddLongOption("auto-use-yql-libs", "Implicitly mark yql_libs/* files as libraries").NoArgument().SetFlag(&AutoUseYqlLibs);
     opts.AddLongOption("assume-ydb-on-slash", "Assume YDB provider if cluster name starts with '/'").NoArgument().SetFlag(&AssumeYdbOnClusterWithSlash);
 
-    opts.AddLongOption("with-final-issues", "Include some final messages (like statistic) in issues").NoArgument().SetFlag(&WithFinalIssues);
     if (FailureInjectionSupport) {
         opts.AddLongOption("failure-inject", "Activate failure injection")
             .Optional()
@@ -1076,10 +1075,6 @@ int TFacadeRunner::ExecuteProgram(const TProgramPtr& program) {
 
     if (status == TProgram::TStatus::Ok && RunOptions_.TestPartialTypecheck) {
         status = program->TestPartialTypecheck();
-    }
-
-    if (RunOptions_.WithFinalIssues) {
-        program->FinalizeIssues();
     }
 
     program->PrintErrorsTo(*RunOptions_.ErrStream);

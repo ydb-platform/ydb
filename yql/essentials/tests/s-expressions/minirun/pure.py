@@ -8,7 +8,7 @@ import yatest.common
 from yql_utils import execute, get_tables, get_files, get_http_files, \
     KSV_ATTR, yql_binary_path, is_xfail, is_canonize_peephole, is_peephole_use_blocks, is_canonize_lineage, \
     is_skip_forceblocks, get_param, normalize_source_code_path, replace_vals, \
-    do_custom_query_check, stable_result_file, stable_table_file, is_with_final_result_issues, \
+    do_custom_query_check, stable_result_file, stable_table_file, \
     normalize_result, get_langver, get_gateway_cfg_patch
 from yqlrun import YQLRun
 
@@ -35,13 +35,10 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
     with codecs.open(program_sql, encoding='utf-8') as program_file_descr:
         sql_query = program_file_descr.read()
 
-    extra_final_args = []
     patch_name = get_gateway_cfg_patch(config)
     patch_cfg_file = os.path.join(DATA_PATH, suite, patch_name) if patch_name else None
-    if is_with_final_result_issues(config):
-        extra_final_args += ['--with-final-issues']
     (res, tables_res) = run_file('pure', suite, case, cfg, config, yql_http_file_server, MINIRUN_PATH,
-                                 extra_args=extra_final_args, allow_llvm=False, data_path=DATA_PATH,
+                                 allow_llvm=False, data_path=DATA_PATH,
                                  run_sql=False, langver=langver, fuzz_universal=True, patch_cfg_file=patch_cfg_file)
 
     to_canonize = []

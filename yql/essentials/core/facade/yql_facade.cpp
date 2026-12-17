@@ -48,7 +48,6 @@
 #include <util/stream/file.h>
 #include <util/stream/null.h>
 #include <util/string/cast.h>
-#include <util/string/join.h>
 #include <util/string/split.h>
 #include <util/generic/guid.h>
 #include <util/system/rusage.h>
@@ -2152,7 +2151,6 @@ TIssues TProgram::Issues() const {
     if (ExprCtx_) {
         result.AddIssues(ExprCtx_->IssueManager.GetIssues());
     }
-    result.AddIssues(FinalIssues_);
     CheckFatalIssues(result, IssueReportTarget_);
     return result;
 }
@@ -2162,33 +2160,8 @@ TIssues TProgram::CompletedIssues() const {
     if (ExprCtx_) {
         result.AddIssues(ExprCtx_->IssueManager.GetCompletedIssues());
     }
-    result.AddIssues(FinalIssues_);
     CheckFatalIssues(result, IssueReportTarget_);
     return result;
-}
-
-TIssue MakeNoBlocksInfoIssue(const TVector<TString>& names, bool isTypes) {
-    TIssue result;
-    TString msg = TStringBuilder() << "Most frequent " << (isTypes ? "types " : "callables ")
-                                   << "which do not support block mode: " << JoinRange(", ", names.begin(), names.end());
-    result.SetMessage(msg);
-    result.SetCode(isTypes ? TIssuesIds::CORE_TOP_UNSUPPORTED_BLOCK_TYPES : TIssuesIds::CORE_TOP_UNSUPPORTED_BLOCK_CALLABLES, TSeverityIds::S_INFO);
-    return result;
-}
-
-void TProgram::FinalizeIssues() {
-    FinalIssues_.Clear();
-    if (TypeCtx_) {
-        constexpr size_t TopCount = 10;
-        auto noBlockTypes = TypeCtx_->GetTopNoBlocksTypes(TopCount);
-        if (!noBlockTypes.empty()) {
-            FinalIssues_.AddIssue(MakeNoBlocksInfoIssue(noBlockTypes, /*isTypes=*/true));
-        }
-        auto noBlockCallables = TypeCtx_->GetTopNoBlocksCallables(TopCount);
-        if (!noBlockCallables.empty()) {
-            FinalIssues_.AddIssue(MakeNoBlocksInfoIssue(noBlockCallables, /*isTypes=*/false));
-        }
-    }
 }
 
 NThreading::TFuture<void> TProgram::CleanupLastSession() {

@@ -222,7 +222,6 @@ public:
 
     TIssues Issues() const;
     TIssues CompletedIssues() const;
-    void FinalizeIssues();
 
     void Print(IOutputStream* exprOut, IOutputStream* planOut, bool cleanPlan = false);
 
@@ -536,7 +535,6 @@ private:
     TMaybe<TString> LineageStr_;
 
     TQContext QContext_;
-    TIssues FinalIssues_;
     TMaybe<TIssue> ParametersIssue_;
     bool EnableLineage_ = false;
     bool FuzzUntypedLambda_ = false;

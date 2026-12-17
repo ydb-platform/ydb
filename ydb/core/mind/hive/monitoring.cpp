@@ -2829,7 +2829,8 @@ function continueReassign() {
     while (!operation.cancelled
         && operation.unknown_tablets.length === 0
         && tablets_processed < operation.tablets.length
-        && current_inflight < operation.max_inflight) {
+        && current_inflight < operation.max_inflight)
+    {
         let tablet = operation.tablets[tablets_processed];
         tablets_processed++;
         current_inflight++;
@@ -2872,7 +2873,8 @@ function continueReassign() {
         });
     }
     if (current_inflight === 0
-        && (operation.cancelled || operation.unknown_tablets.length || tablets_processed >= operation.tablets.length)) {
+        && (operation.cancelled || operation.unknown_tablets.length || tablets_processed >= operation.tablets.length))
+    {
         $('#status_text').text(reassignStatus(operation));
         finishReassign(operation);
     }
@@ -3014,7 +3016,8 @@ function reassignGroups() {
 
 function getReassignLaunchError(jqXHR) {
     if (jqXHR.status === 400 && jqXHR.responseJSON
-        && typeof jqXHR.responseJSON.error === 'string' && jqXHR.responseJSON.error) {
+        && typeof jqXHR.responseJSON.error === 'string' && jqXHR.responseJSON.error)
+    {
         return jqXHR.responseJSON.error;
     }
     return 'Reassign actor launch outcome is unknown. Check Subactors before retrying.';

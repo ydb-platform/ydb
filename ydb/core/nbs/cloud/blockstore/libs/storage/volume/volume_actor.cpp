@@ -438,9 +438,13 @@ void TVolumeActor::HandleStatVolume(
 {
     LOG_DEBUG(ctx, NKikimrServices::NBS_VOLUME, "Handle StatVolume request");
 
-    auto response = std::make_unique<
-        NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeResponse>();
-    ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
+    auto response = std::make_unique<TNbs1Service::TEvStatVolumeResponse>(
+        CheckVolume(ev->Get()->Record.GetDiskId()));
+    if (!HasError(response->GetError())) {
+        *response->Record.MutableVolume() =
+            NBlockStore::MakeClassicVolume(VolumeConfig);
+    }
+    NYdb::NBS::Reply(ctx, *ev, std::move(response));
 }
 
 void TVolumeActor::HandleWaitReady(

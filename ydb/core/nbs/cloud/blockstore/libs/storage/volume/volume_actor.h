@@ -152,7 +152,8 @@ private:
         const NKikimr::TEvBlockStore::TEvUpdateVolumeConfigResponse::TPtr& ev,
         const NActors::TActorContext& ctx);
 
-    // TODO: NBS-7763 answer with the volume state; nbsd gets an empty OK.
+    // MVP exposes configured disk metadata; partition statistics and active
+    // sessions are not reported.
     void HandleStatVolume(
         const NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest::
             TPtr& ev,

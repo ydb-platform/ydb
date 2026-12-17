@@ -284,6 +284,66 @@ auto SendVolumeRequest(
 
 Y_UNIT_TEST_SUITE(TVolumeTest)
 {
+    Y_UNIT_TEST(ShouldAnswerStatVolume)
+    {
+        TVolumeTestEnv env;
+        env.GrabResponse(env.SendUpdate(1));
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const auto pipe = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+
+        auto request = std::make_unique<TNbs1Service::TEvStatVolumeRequest>();
+        request->Record.SetDiskId("test-volume");
+        request->Record.SetNoPartition(true);
+        const auto response =
+            SendVolumeRequest<TNbs1Service::TEvStatVolumeResponse>(
+                env,
+                edge,
+                pipe,
+                std::move(request));
+
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, response.GetError().GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            "test-volume",
+            response.GetVolume().GetDiskId());
+        UNIT_ASSERT_VALUES_EQUAL(4096u, response.GetVolume().GetBlockSize());
+        UNIT_ASSERT_VALUES_EQUAL(1024u, response.GetVolume().GetBlocksCount());
+        UNIT_ASSERT_VALUES_EQUAL(1u, response.GetVolume().GetPartitionsCount());
+    }
+
+    Y_UNIT_TEST(ShouldRejectStatVolumeWithInvalidDiskId)
+    {
+        TVolumeTestEnv env;
+        env.GrabResponse(env.SendUpdate(1));
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const auto pipe = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+
+        for (const TString diskId: {"", "other-volume"}) {
+            auto request =
+                std::make_unique<TNbs1Service::TEvStatVolumeRequest>();
+            request->Record.SetDiskId(diskId);
+            request->Record.SetNoPartition(true);
+            const auto response =
+                SendVolumeRequest<TNbs1Service::TEvStatVolumeResponse>(
+                    env,
+                    edge,
+                    pipe,
+                    std::move(request));
+
+            UNIT_ASSERT_VALUES_EQUAL(
+                diskId.empty() ? E_ARGUMENT : E_NOT_FOUND,
+                response.GetError().GetCode());
+            UNIT_ASSERT(!response.HasVolume());
+        }
+    }
+
     Y_UNIT_TEST(ShouldKeepNewClientPipeWhenOldServiceUnmounts)
     {
         TVolumeTestEnv env;

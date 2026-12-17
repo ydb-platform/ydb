@@ -68,7 +68,7 @@ const TVolumeActor& FindVolume(
 
 Y_UNIT_TEST_SUITE(TVolumeDirectTest)
 {
-    Y_UNIT_TEST(ShouldAnswerStatVolume)
+    Y_UNIT_TEST(ShouldRejectStatVolumeBeforeVolumeIsConfigured)
     {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);
@@ -93,10 +93,8 @@ Y_UNIT_TEST_SUITE(TVolumeDirectTest)
             runtime.GrabEdgeEvent<TNbs1Service::TEvStatVolumeResponse>(handle);
         UNIT_ASSERT(response);
         UNIT_ASSERT_VALUES_EQUAL(42u, handle->Cookie);
-        UNIT_ASSERT_C(
-            !HasError(response->GetError()),
-            FormatError(response->GetError()));
-        UNIT_ASSERT_VALUES_EQUAL(0u, response->Record.ClientsSize());
+        UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, response->GetError().GetCode());
+        UNIT_ASSERT(!response->Record.HasVolume());
     }
 
     Y_UNIT_TEST(ShouldRejectWaitReadyBeforeVolumeIsConfigured)

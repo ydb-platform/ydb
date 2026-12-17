@@ -97,6 +97,7 @@ public:
                 hFunc(TEvScanExchange::TEvSendData, Handle);
                 hFunc(TEvScanExchange::TEvRegisterFetcher, Handle);
                 hFunc(TEvScanExchange::TEvFetcherFinished, Handle);
+                hFunc(TEvScanExchange::TEvSendScanStats, Handle);
                 hFunc(TEvScanExchange::TEvTerminateFromFetcher, Handle)
                 hFunc(NActors::NMon::TEvHttpInfo, OnMonitoringPage)
                 default:
@@ -131,6 +132,7 @@ public:
     void Handle(TEvScanExchange::TEvRegisterFetcher::TPtr& ev);
 
     void Handle(TEvScanExchange::TEvFetcherFinished::TPtr& ev);
+    void Handle(TEvScanExchange::TEvSendScanStats::TPtr& ev);
 
     ui64 CalculateFreeSpace() const {
         return GetMemoryLimits().ChannelBufferSize > ScanData->GetStoredBytes()

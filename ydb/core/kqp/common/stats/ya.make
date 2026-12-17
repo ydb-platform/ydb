@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 SRCS(
+    cs_scan_stats.cpp
     progress.cpp
     query_stats.cpp
     ru_calc.cpp

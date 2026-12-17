@@ -25,6 +25,7 @@
 #include <yql/essentials/utils/yql_panic.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_vector.h>
 
+#include <optional>
 #include <unordered_map>
 
 namespace NKikimrTxDataShard {
@@ -172,7 +173,7 @@ public:
             return BatchReader->GetColumns();
         }
 
-        void AddCsScanStats(NColumnShard::TScanStats&& stats, ui64 tabletId);
+        void AddCsScanStats(NColumnShard::TScanStats&& stats);
         void FillCsScanStats(NYql::NDqProto::TDqComputeActorStats& dst) const;
         void UpdateStats(size_t rows, size_t bytes, TMaybe<ui64> shardId, ui64 cpuTime, ui64 waitTime, ui64 waitOutputTime, bool finished);
         ui64 AddData(const TVector<TOwnedCellVec>& batch, TMaybe<ui64> shardId, const THolderFactory& holderFactory, ui64 cpuTime, ui64 waitTime, ui64 waitOutputTime, bool finished);
@@ -245,7 +246,7 @@ public:
             // Produce statistics
             TDuration ScanCpuTime;
             TDuration ScanWaitTime;   // IScan waiting data time
-            std::unordered_map<ui64, NColumnShard::TScanStats> CsScanStats;
+            std::optional<NColumnShard::TScanStats> CsScanStats;
         };
 
         enum class EReadType {

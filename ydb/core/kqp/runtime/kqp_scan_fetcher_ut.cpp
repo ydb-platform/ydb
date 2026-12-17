@@ -113,6 +113,8 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         runtime.Send(fetcher, firstCompute, new TEvScanExchange::TEvAckData(1024));
         runtime.Send(fetcher, secondCompute, new TEvScanExchange::TEvAckData(1024));
 
+        const TSet<NActors::TActorId> computes{firstCompute, secondCompute};
+        TSet<ui64> tablets;
         for (size_t i = 0; i < 2; ++i) {
             const auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(request->Get()->Ev.get());
@@ -132,22 +134,22 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             step->SetName("FETCHING_COLUMNS");
             (*step->MutableFetchColumns()->MutableReadBytesPerColumn())[columnId] = tabletId;
             runtime.Send(fetcher, scanActor, data.release());
+
+            const auto report = runtime.GrabEdgeEvent<TEvScanExchange::TEvSendScanStats>(computes, TDuration::Seconds(5));
+            UNIT_ASSERT(report);
+            UNIT_ASSERT(report->Recipient == firstCompute);
+            const auto& stats = report->Get()->Stats;
+            UNIT_ASSERT_VALUES_EQUAL(stats.MetastepsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMetasteps(0).StepsSize(), 1);
+            const auto& reportedStep = stats.GetMetasteps(0).GetSteps(0);
+            UNIT_ASSERT_VALUES_EQUAL(reportedStep.GetName(), "FETCHING_COLUMNS");
+            UNIT_ASSERT_VALUES_EQUAL(reportedStep.GetFetchColumns().GetReadBytesPerColumn().at(columnId), tabletId);
+            tablets.insert(tabletId);
         }
 
-        const auto firstFinished = runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(firstCompute);
-        const auto secondFinished = runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(secondCompute);
-        const auto& stats = firstFinished->Get()->CsScanStats;
-        UNIT_ASSERT_VALUES_EQUAL(stats.size(), 2);
-        UNIT_ASSERT(secondFinished->Get()->CsScanStats.empty());
-        TSet<ui64> tablets;
-        for (const auto& entry : stats) {
-            UNIT_ASSERT_VALUES_EQUAL(entry.Stats.MetastepsSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(entry.Stats.GetMetasteps(0).StepsSize(), 1);
-            const auto& step = entry.Stats.GetMetasteps(0).GetSteps(0);
-            UNIT_ASSERT_VALUES_EQUAL(step.GetName(), "FETCHING_COLUMNS");
-            UNIT_ASSERT_VALUES_EQUAL(step.GetFetchColumns().GetReadBytesPerColumn().at(columnId), entry.TabletId);
-            tablets.insert(entry.TabletId);
-        }
+        runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(firstCompute);
+        runtime.GrabEdgeEvent<TEvScanExchange::TEvFetcherFinished>(secondCompute);
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvScanExchange::TEvSendScanStats>(computes, TDuration::Seconds(1)));
         UNIT_ASSERT_VALUES_EQUAL(tablets, (TSet<ui64>{firstTablet, secondTablet}));
     }
 

@@ -36,3 +36,4 @@ Command / subcommand | Brief description
 [admin cluster bridge takedown](./takedown.md) | Take pile out of cluster
 [admin cluster bridge destroy-pile](./destroy-pile.md) | Delete a disconnected pile's storage and data
 [admin cluster bridge set-database-mode](./set-database-mode.md) | Switch a database between bridged and ordinary storage
+[admin cluster bridge set-s3-keys](./set-s3-keys.md) | Set or rotate S3 credentials for a backup pile

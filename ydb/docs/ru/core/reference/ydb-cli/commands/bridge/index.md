@@ -36,3 +36,4 @@
 [admin cluster bridge takedown](./takedown.md) | Вывод pile из кластера
 [admin cluster bridge destroy-pile](./destroy-pile.md) | Удаление хранилища и данных отключённого pile
 [admin cluster bridge set-database-mode](./set-database-mode.md) | Переключение базы данных между режимом bridge и обычным хранилищем
+[admin cluster bridge set-s3-keys](./set-s3-keys.md) | Установка или замена ключей доступа к S3 для резервного pile

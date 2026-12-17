@@ -138,7 +138,7 @@ OK
 ### View the configuration for a specific set of labels
 
 ```bash
-{{ ydb-cli }} admin cluster config resolve --remote --label tenant=/Root/db1 --label canary=true
+{{ ydb-cli }} admin cluster config resolve --from-cluster --label tenant=/Root/db1 --label canary=true
 ```
 
 Command output:
@@ -159,7 +159,7 @@ config:
 ### View the configuration for a specific node
 
 ```bash
-{{ ydb-cli }} admin cluster config resolve --remote --node-id <node_id>
+{{ ydb-cli }} admin cluster config resolve --from-cluster --node-id <node_id>
 ```
 
 Command output:
@@ -231,7 +231,7 @@ selectors:
 ### View the final configuration for a specific node from the locally saved original configuration
 
 ```bash
-{{ ydb-cli }} admin cluster config resolve -k <configs_dir> --node-id <node_id>
+{{ ydb-cli }} admin cluster config resolve --directory <configs_dir> --node-id <node_id>
 ```
 
 Command output:

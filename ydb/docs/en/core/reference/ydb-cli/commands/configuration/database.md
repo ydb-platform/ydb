@@ -1,0 +1,68 @@
+# Database configuration
+
+Use `admin database config` to fetch and replace a database's YAML configuration. The `generate` and `version` subcommands return cluster information, not settings for an individual database.
+
+Specify the [connection parameters](../../connect.md) before `admin`: the endpoint and database path (`-e` and `-d`) or a [profile](../../profile/index.md) containing them (`-p`). These commands do not use the active profile by default.
+
+## Fetch the configuration {#fetch}
+
+The `fetch` command (aliases: `get`, `dump`) prints the `DatabaseConfig` YAML document without changing `metadata.version`. The command fails if the database has no separate configuration. If you specify the domain root instead of a database, the server returns the cluster configuration.
+
+```bash
+{{ ydb-cli }} [global options...] admin database config fetch
+```
+
+The command accepts the [cluster configuration fetch options](cluster/fetch.md). The `--dedicated-storage-section`, `--dedicated-cluster-section`, `--v2-internal-state`, and `--v2-explicit-sections` options do not change the contents of `DatabaseConfig`. The `--output-directory` and `--strip-metadata` options only take effect when the CLI falls back to the legacy API. To save the database YAML to a file, redirect standard output.
+
+## Replace the configuration {#replace}
+
+The `replace` command replaces the entire database configuration. In the YAML document, set `metadata.kind` to `DatabaseConfig` and specify the database path in `metadata.database`. The path must match the database you connect to. When editing the output of [fetch](#fetch), leave `metadata.version` unchanged. The server checks this version to prevent overwriting concurrent changes.
+
+The command asks for confirmation before replacing the database configuration. To skip the prompt, specify `-y` (`--assume-yes`) before `admin`.
+
+```bash
+{{ ydb-cli }} [global options...] admin database config replace -f FILE [options...]
+```
+
+Option | Description
+--- | ---
+`-f`, `--filename` | Required path to the YAML file. Use `-` to read from standard input.
+`--ignore-local-validation` | Skip CLI validation. The server still validates the configuration.
+`--force` | Skip the version check. This can overwrite other users' changes.
+`--dry-run` | Ask the server to validate the configuration without applying it.
+`--allow-unknown-fields` | Ask the server to accept unknown configuration fields.
+
+## Resolve the configuration {#resolve}
+
+The `resolve` command applies configuration rules based on labels and prints the resulting YAML. It does not modify the configuration.
+
+```bash
+{{ ydb-cli }} [global options...] admin database config resolve [options...]
+```
+
+Select exactly one source: `-f FILE` (`--filename FILE`) for a YAML file, `--directory DIR` for a directory containing `dynconfig.yaml` and volatile configurations named `volatile_*.yaml`, or `--from-cluster` to fetch the configuration from the server.
+
+Option | Description
+--- | ---
+`--label NAME=VALUE` | Specify a label. You can repeat this option.
+`--node-id ID` | Use the node's labels instead of any labels provided manually.
+`--all` | Resolve all label combinations. Cannot be combined with `--label` or `--node-id`.
+`--remote-resolve` | Resolve the configuration on the server instead of in the CLI.
+`--skip-volatile` | Exclude volatile configurations when resolving locally.
+`--output-directory DIR` | Write the results to files in the specified directory instead of standard output.
+
+## Generate a configuration {#generate}
+
+The `generate` command fetches the startup configuration and converts a static configuration into a `MainConfig` YAML document. This is a cluster configuration, not input for [replacing the database configuration](#replace). If the startup configuration is already dynamic, the command prints a message instead of YAML.
+
+```bash
+{{ ydb-cli }} [global options...] admin database config generate
+```
+
+## Configuration versions on nodes {#version}
+
+The `version` command reports configuration versions for all nodes in the cluster. The database path does not filter the node list. For details about `--list-nodes`, `--format`, and the output, see [admin cluster config version](cluster/version.md).
+
+```bash
+{{ ydb-cli }} [global options...] admin database config version [--list-nodes] [--format FORMAT]
+```

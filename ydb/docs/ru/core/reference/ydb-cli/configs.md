@@ -44,7 +44,7 @@
     {{ ydb-cli }} admin cluster config resolve -f dynconfig.yaml --label tenant=/Root/test --label canary=true
     ```
 
-- Генерация конечной конфигурации для `dynconfig.yaml` для лейблов с узла 1003:
+- Генерация конечной конфигурации для `dynconfig.yaml` для лейблов с узла 100:
 
     ```bash
     {{ ydb-cli }} admin cluster config resolve -f dynconfig.yaml --node-id 100
@@ -53,7 +53,7 @@
 - Генерация файла динамической конфигурации на основе статической конфигурации на кластере:
 
     ```bash
-    {{ ydb-cli }} admin cluster config genereate
+    {{ ydb-cli }} admin cluster config generate
     ```
 
 - Инициализация директории с конфигурацией, используя путь до конфигурационного файла:
@@ -138,7 +138,7 @@ OK
 ### Посмотреть конфигурацию для определённого набора лейблов
 
 ```bash
-{{ ydb-cli }} admin cluster config resolve --remote --label tenant=/Root/db1 --label canary=true
+{{ ydb-cli }} admin cluster config resolve --from-cluster --label tenant=/Root/db1 --label canary=true
 ```
 
 вывод команды:
@@ -159,7 +159,7 @@ config:
 ### Посмотреть конфигурацию для определённого узла
 
 ```bash
-{{ ydb-cli }} admin cluster config resolve --remote --node-id <node_id>
+{{ ydb-cli }} admin cluster config resolve --from-cluster --node-id <node_id>
 ```
 
 вывод команды:
@@ -231,7 +231,7 @@ selectors:
 ### Посмотреть конечную конфигурацию для определённого узла из сохраненной локально исходной конфигурации
 
 ```bash
-{{ ydb-cli }} admin cluster config resolve -k <configs_dir> --node-id <node_id>
+{{ ydb-cli }} admin cluster config resolve --directory <configs_dir> --node-id <node_id>
 ```
 
 вывод команды:

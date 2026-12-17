@@ -6,6 +6,8 @@ items:
     include:
       mode: link
       path: cluster/toc_p.yaml
+  - name: Database commands
+    href: database.md
   - name: Node commands
     href: node/index.md
     include:

@@ -179,7 +179,7 @@ After running this command, the source file `/tmp/config.yaml` is no longer used
 
 * Manually
 
-  Start the {{ ydb-short-name }} storage service on each static cluster node:
+  Start the {{ ydb-short-name }} storage service on each static cluster node with [`ydbd server`](../../../../reference/ydbd.md#server):
 
   ```bash
   sudo su - ydb
@@ -248,7 +248,7 @@ You will need the Certificate Authority (CA) certificate file `ca.crt` for clust
 
 On one of the storage servers in the cluster, run the commands:
 
-Initialize the cluster using the obtained token
+Initialize the cluster with [`ydb admin cluster bootstrap`](../../../../reference/ydb-cli/commands/cluster-bootstrap.md):
 
 ```bash
 export LD_LIBRARY_PATH=/opt/ydb/lib
@@ -275,7 +275,7 @@ To work with row or column tables, you need to create at least one database and 
 
 You will need the Certificate Authority (CA) certificate file `ca.crt` to run the administrative command for creating a database, similar to the cluster initialization procedure described above.
 
-When creating a database, you set the initial number of storage groups, which determines the available I/O throughput and maximum storage capacity. The number of storage groups can be increased after database creation if needed.
+When creating a database with [`ydbd admin database`](../../../../reference/ydbd.md#admin), you set the initial number of storage groups, which determines the available I/O throughput and maximum storage capacity. The number of storage groups can be increased after database creation if needed.
 
 On one of the storage servers in the cluster, run the commands:
 

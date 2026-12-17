@@ -10,7 +10,7 @@ Get a list of VDisk IDs using [{{ ydb-short-name }} DSTool](../../reference/ydb-
 ydb-dstool -e <bs_endpoint> vdisk list --format tsv --columns VDiskId --no-header
 ```
 
-To move a VDisk from a block store volume, run the following commands on the cluster node:
+To move a VDisk from a block store volume, run the following commands on the cluster node (see [`ydbd admin bs config invoke`](../../reference/ydbd.md#admin)):
 
 ```bash
 ydb-dstool -e <bs_endpoint> vdisk evict --vdisk-ids VDISK_ID1 ... VDISK_IDN

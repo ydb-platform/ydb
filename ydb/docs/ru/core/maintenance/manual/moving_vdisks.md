@@ -10,7 +10,7 @@
 ydb-dstool -e <bs_endpoint> vdisk list --format tsv --columns VDiskId --no-header
 ```
 
-Чтобы перевезти VDisk'и с блочного устройства, выполните на узле следующие команды:
+Чтобы перевезти VDisk'и с блочного устройства, выполните на узле следующие команды (см. справку по [`ydbd admin bs config invoke`](../../reference/ydbd.md#admin)):
 
 ```bash
 ydb-dstool -e <bs_endpoint> vdisk evict --vdisk-ids VDISK_ID1 ... VDISK_IDN

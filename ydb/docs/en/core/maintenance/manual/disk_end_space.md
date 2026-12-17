@@ -44,7 +44,7 @@ If the block store volume is running out of space, you can apply defragmentation
    sudo systemctl stop ydbd
    ```
 
-1. Format the block store volume
+1. Format the block store volume with [`ydbd admin blobstorage disk obliterate`](../../reference/ydbd.md#admin):
 
    ```bash
    sudo ydbd admin blobstorage disk obliterate <path to the store volume part label>

@@ -30,10 +30,17 @@ NBoot::TLoadBlobs::TLoadBlobs(IStep *owner, NPageCollection::TLargeGlobId largeG
     Logic->LoadEntry(this);
 }
 
-TExecutorBootLogic::TExecutorBootLogic(IOps *ops, const TActorId &self, ui64 bootAttempt, TTabletStorageInfo *info, ui64 maxBytesInFly)
+TExecutorBootLogic::TExecutorBootLogic(
+    IOps* ops,
+    const TActorId& self,
+    ui64& lastPartLoadCookie,
+    THashSet<TLogoBlobID>& pendingMetadataCollections,
+    TTabletStorageInfo* info,
+    ui64 maxBytesInFly)
     : Ops(ops)
     , SelfId(self)
-    , BootAttempt(bootAttempt)
+    , LastPartLoadCookie(lastPartLoadCookie)
+    , PendingMetadataCollections(pendingMetadataCollections)
     , Info(info)
     , GroupResolveCachedChannel(Max<ui32>())
     , GroupResolveCachedGeneration(Max<ui32>())
@@ -191,20 +198,26 @@ void TExecutorBootLogic::LoadEntry(TIntrusivePtr<NBoot::TLoadBlobs> entry) {
 }
 
 NBoot::TSpawned TExecutorBootLogic::LoadPages(NBoot::IStep *step, NTable::TLoader::TFetch&& fetch) {
-    auto success = Loads.insert(std::make_pair(fetch.PageCollection.Get(), step)).second;
+    const ui64 cookie = ++LastPartLoadCookie;
+    Y_ENSURE(Loads.emplace(cookie, step).second);
 
-    Y_ENSURE(success, "IPageCollection queued twice for loading");
-
-    SeenBlob(fetch.PageCollection->Label());
-
+    THolder<NSharedCache::TEvRequest> request;
+    if (fetch.MetadataCollections.empty()) {
+        SeenBlob(fetch.PageCollection->Label());
+        request = MakeHolder<NSharedCache::TEvRequest>(
+            NBlockIO::EPriority::Fast, std::move(fetch.PageCollection), std::move(fetch.Pages),
+            cookie);
+    } else {
+        for (const auto& collection : fetch.MetadataCollections) {
+            SeenBlob(collection->Label());
+            PendingMetadataCollections.insert(collection->Label());
+        }
+        request = MakeHolder<NSharedCache::TEvRequest>(
+            NBlockIO::EPriority::Fast, std::move(fetch.MetadataCollections), cookie);
+    }
     Ops->Send(
-        NSharedCache::MakeSharedPageCacheId(),
-        new NSharedCache::TEvRequest(
-            NBlockIO::EPriority::Fast,
-            std::move(fetch.PageCollection),
-            std::move(fetch.Pages),
-            BootAttempt),
-        0, (ui64)ERequestTypeCookie::BootLogic);
+        NSharedCache::MakeSharedPageCacheId(), request.Release(), 0,
+        (ui64)ERequestTypeCookie::BootLogic);
 
     return NBoot::TSpawned(true);
 }
@@ -295,10 +308,7 @@ TExecutorBootLogic::EOpResult TExecutorBootLogic::Receive(::NActors::IEventHandl
         if (ERequestTypeCookie(ev.Cookie) != ERequestTypeCookie::BootLogic)
             return OpResultUnhandled;
 
-        if (msg->Cookie != BootAttempt)
-            return OpResultUnhandled;
-
-        auto it = Loads.find(msg->PageCollection.Get());
+        auto it = Loads.find(msg->Cookie);
         if (it == Loads.end()) // could receive outdated results
             return OpResultUnhandled;
 

@@ -98,7 +98,7 @@ struct TPendingPartSwitch {
             : PartComponents(std::move(pc))
         {
             for (size_t idx = 0; idx < PartComponents.PageCollectionComponents.size(); ++idx) {
-                if (!PartComponents.PageCollectionComponents[idx].RawMeta) {
+                if (!PartComponents.PageCollectionComponents[idx].GetRawMeta()) {
                     Loaders.emplace_back(idx, PartComponents.PageCollectionComponents[idx].LargeGlobId);
                 }
             }
@@ -121,11 +121,10 @@ struct TPendingPartSwitch {
 
     struct TLoaderStage {
         NTable::TLoader Loader;
-        const NPageCollection::IPageCollection* Fetching = nullptr;
+        ui64 FetchCookie = 0;
 
         explicit TLoaderStage(NTable::TPartComponents&& pc)
-            : Loader(std::move(pc))  // constructs PageCollections in StageParseMeta from components
-        { }
+            : Loader(std::move(pc), {}, true) {}
     };
 
     struct TResultStage {
@@ -452,7 +451,9 @@ class TExecutor
 
     TWaitingSnaps WaitingSnapshots;
 
-    ui64 BootAttempt = 0;
+    // Part loads can overlap across boot attempts and share a page collection
+    ui64 LastPartLoadCookie = 0;
+    THashSet<TLogoBlobID> PendingMetadataCollections;
     THolder<TExecutorBootLogic> BootLogic;
     THolder<TPrivatePageCache> PrivatePageCache;
 
@@ -549,6 +550,7 @@ class TExecutor
     bool ApplyReadyPartSwitches();
 
     TExecutorCaches CleanupState();
+    void ReleasePendingMetadata(const TExecutorCaches* caches);
     bool CanExecuteTransaction() const;
 
     void TranscriptBootOpResult(ui32 res, const TActorContext &ctx);

@@ -2,14 +2,32 @@
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from library.python.port_manager import PortManager, PortManagerException
 from ydb.apps.bridge_skipper.acceptance.lib.harness import Environment
 
 
 class PortReservationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_log_write_failure_still_stops_cluster_and_releases_ports(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "requestlog.json").mkdir()
+            environment = SimpleNamespace(
+                root=root,
+                controller=SimpleNamespace(stop=AsyncMock()),
+                cluster=SimpleNamespace(stop=AsyncMock()),
+                ports=Mock(spec=PortManager),
+                events=lambda: [],
+            )
+            with self.assertRaises(IsADirectoryError):
+                await Environment.close(environment)
+            environment.controller.stop.assert_awaited_once_with()
+            environment.cluster.stop.assert_awaited_once_with()
+            environment.ports.release.assert_called_once_with()
+
     async def test_controller_http_skips_bad_ports_without_releasing_listener_reservations(self):
         allocated = list(range(11001, 11009)) + [6669, 10080, 18080]
         candidates = iter(allocated)

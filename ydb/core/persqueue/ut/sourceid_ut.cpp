@@ -628,6 +628,51 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         }
     }
 
+    Y_UNIT_TEST(SchemaChangeEmitterWithNewSourceInBatch) {
+        TSourceIdStorage storage;
+        ui64 offset = 0;
+
+        storage.RegisterSourceId(TestSourceId(1), MakeExplicitSourceIdInfoWithSchemaChange(++offset, MakeSchemaChange(1, "v1")));
+        storage.RegisterSourceId(TestSourceId(2), MakeExplicitSourceIdInfoWithSchemaChange(++offset, MakeSchemaChange(1, "v1")));
+        storage.RegisterSourceId(TestSourceId(3), MakeExplicitSourceIdInfo(++offset));
+        {
+            TSchemaChangeEmitter emitter(storage);
+            emitter.Process(TestSourceId(3), MakeSchemaChange(1, "v1"));
+            const auto schemaChange = emitter.CanEmit();
+            UNIT_ASSERT(schemaChange.Defined());
+            UNIT_ASSERT_VALUES_EQUAL(schemaChange->Version, MakeSchemaChange(1).Version);
+        }
+        {
+            TSchemaChangeEmitter emitter(storage);
+            emitter.Process(TestSourceId(1), MakeSchemaChange(2, "v2"));
+            emitter.Process(TestSourceId(3), MakeSchemaChange(2, "v2"));
+            const auto schemaChange = emitter.CanEmit();
+            UNIT_ASSERT(schemaChange.Defined());
+            UNIT_ASSERT_VALUES_EQUAL(schemaChange->Version, MakeSchemaChange(1).Version);
+        }
+        {
+            TSchemaChangeEmitter emitter(storage);
+            emitter.Process(TestSourceId(1), MakeSchemaChange(2, "v2"));
+            emitter.Process(TestSourceId(2), MakeSchemaChange(2, "v2"));
+            emitter.Process(TestSourceId(3), MakeSchemaChange(2, "v2"));
+            const auto schemaChange = emitter.CanEmit();
+            UNIT_ASSERT(schemaChange.Defined());
+            UNIT_ASSERT_VALUES_EQUAL(schemaChange->Version, MakeSchemaChange(2).Version);
+            UNIT_ASSERT_VALUES_EQUAL(schemaChange->Data, "v2");
+        }
+
+        storage.RegisterSourceId(TestSourceId(2), MakeExplicitSourceIdInfoWithSchemaChange(++offset, MakeSchemaChange(2, "v2")));
+        {
+            TSchemaChangeEmitter emitter(storage);
+            emitter.Process(TestSourceId(1), MakeSchemaChange(3, "v3"));
+            emitter.Process(TestSourceId(3), MakeSchemaChange(3, "v3"));
+            const auto schemaChange = emitter.CanEmit();
+            UNIT_ASSERT(schemaChange.Defined());
+            UNIT_ASSERT_VALUES_EQUAL(schemaChange->Version, MakeSchemaChange(2).Version);
+            UNIT_ASSERT_VALUES_EQUAL(schemaChange->Data, "v2");
+        }
+    }
+
     Y_UNIT_TEST(SchemaChangeProtoRoundtrip) {
         const auto sourceId = TestSourceId();
         auto sourceIdInfo = MakeExplicitSourceIdInfoWithSchemaChange(10, MakeSchemaChange(7, "payload"));

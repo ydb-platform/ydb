@@ -14,6 +14,8 @@
 #include <util/generic/is_in.h>
 #include <util/generic/xrange.h>
 
+#include <utility>
+
 namespace NKikimr::NFulltext {
 
     namespace {
@@ -1280,8 +1282,17 @@ namespace NKikimr::NFulltext {
                 for (const char escape : {'x', '0'}) {
                     UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(nul, mode, escape, analyzers), (TVector<TString>{}));
                 }
-                for (const auto* pattern : {"abc!\\!def", "abc!\\%def", "abc!\\_def", "abc!\\"}) {
-                    UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(pattern, mode, '!', analyzers), (TVector<TString>{}));
+                for (const auto& [pattern, expected] : {
+                         std::pair{R"(abc!!\def)", R"(abc!\def)"},
+                         std::pair{R"(abc!\def)", R"(abc\def)"},
+                         std::pair{R"(abc!!!\def)", R"(abc!\def)"},
+                         std::pair{R"(abc!\!def)", R"(abc\!def)"},
+                         std::pair{R"(abc!\%def)", R"(abc\%def)"},
+                         std::pair{R"(abc!\_def)", R"(abc\_def)"},
+                         std::pair{R"(abc!\\_def)", R"(abc\\_def)"},
+                         std::pair{R"(abc!\)", R"(abc\)"}}) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(BuildStringMatchTerms(pattern, mode, '!', analyzers),
+                                               (TVector<TString>{expected}), mode << " " << pattern);
                 }
                 UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(backslash, mode, '!', analyzers), (TVector<TString>{backslash}));
                 UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(backslash, mode, std::nullopt, analyzers), (TVector<TString>{backslash}));
@@ -1297,6 +1308,10 @@ namespace NKikimr::NFulltext {
             analyzers.set_filter_ngram_min_length(3);
             analyzers.set_filter_ngram_max_length(3);
             for (const auto* mode : {"LIKE", "ILIKE"}) {
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases!!\yt%)", mode, '!', analyzers),
+                                         Analyze(R"(releases!\yt)", analyzers));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases??\yt%)", mode, '?', analyzers),
+                                         Analyze(R"(releases?\yt)", analyzers));
                 for (const char escape : {'%', '_'}) {
                     const TString pattern = TString("abc") + escape + "def";
                     const auto terms = BuildStringMatchTerms(pattern, mode, escape, analyzers);

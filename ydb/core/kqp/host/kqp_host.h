@@ -22,6 +22,10 @@ struct TKqpQueryRef;
 
 using TSqlVersion = ui16;
 
+void InitKqpCompilationContexts(NYql::TExprContext& expr, NYql::TTypeAnnotationContext& types,
+    const NYql::TKikimrConfiguration& config, const NYql::IModuleResolver::TPtr& modules,
+    const NMiniKQL::IFunctionRegistry* registry);
+
 class IKqpHost : public TThrRefBase {
 public:
     using TQueryResult = IKqpGateway::TQueryResult;

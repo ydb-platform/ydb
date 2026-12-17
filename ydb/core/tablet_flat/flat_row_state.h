@@ -42,6 +42,7 @@ namespace NTable {
         ui32 Need() const noexcept { return Need_; }
         ui32 Left() const noexcept { return Left_; }
         TPos Size() const noexcept { return Cells.size(); }
+        void SkipBlobPayloads() noexcept { BlobPayloads = EBlobPayloads::Skip; }
         bool LoadBlobPayloads() const noexcept { return BlobPayloads == EBlobPayloads::Load; }
 
         bool operator==(ERowOp rop) const noexcept

@@ -5,10 +5,6 @@ namespace NKqp {
 
 namespace {
 
-bool IsValidLimit(const TExpression& expression) {
-    return expression.Node && !!TMaybeNode<TCoUint64>(expression.Node->ChildPtr(1));
-}
-
 // Check that sort is a last operator in the stage.
 bool IsLastOpInStage(const TIntrusivePtr<TOpSort>& sort) {
     const auto& parents = sort->Parents;
@@ -385,8 +381,8 @@ TIntrusivePtr<IOperator> TPropagateTopSortThroughStageRule::SimpleMatchAndApply(
         const auto& read = sortedRead->Read;
         // Each task takes the first rows itself, unless a filter drops some of them later.
         TExprNode::TPtr limit;
-        if (!sortedRead->Filtered && sort->LimitCond && IsValidLimit(*sort->LimitCond)) {
-            limit = sort->LimitCond->Node->ChildPtr(1);
+        if (!sortedRead->Filtered && sort->LimitCond && CanEvaluateRowReadLimit(*sort->LimitCond)) {
+            limit = sort->LimitCond->GetExpressionBody();
         }
         TIntrusivePtr<IOperator> result = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable,
             read->OlapFilterLambda, limit, read->RangeInfo, read->OriginalPredicate, sortedRead->SortDir, read->Props, read->Pos);

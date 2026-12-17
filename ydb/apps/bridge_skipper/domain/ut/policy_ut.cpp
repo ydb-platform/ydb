@@ -827,8 +827,7 @@ Y_UNIT_TEST_SUITE(BridgeSkipperPolicy) {
         input.Confirmations.Update(input.View, input.Health.Piles, At(120));
         auto decision = input.DecideAt();
         UNIT_ASSERT(decision.Kind == EDecisionKind::Confirming);
-        UNIT_ASSERT(decision.Reason.Contains("b"));
-        UNIT_ASSERT(decision.Reason.Contains("c"));
+        UNIT_ASSERT_VALUES_EQUAL(decision.Reason, "CONFIRMING: 'c'");
         UNIT_ASSERT(!decision.Plan);
         input.Health.Piles["c"].NewestEvidenceSentAt = At(121);
         input.Confirmations.Update(input.View, input.Health.Piles, At(140));
@@ -1310,8 +1309,11 @@ Y_UNIT_TEST_SUITE(TLifecyclePlanning) {
             c.Confirmations, stable, {}, c.Endpoints).Plan);
         selection.View->Pending.reset();
         selection.View->Piles["d"] = EPileState::NotSynchronized;
-        UNIT_ASSERT(!PlanLifecycle(EOperationKind::Rejoin, "d", selection, c.Health,
-            c.Confirmations, stable, {}, c.Endpoints).Plan);
+        c.Health.Piles["d"] = Verdict(EPileVerdict::Replicating);
+        const auto repeated = PlanLifecycle(EOperationKind::Rejoin, "d", selection, c.Health,
+            c.Confirmations, stable, {}, c.Endpoints);
+        UNIT_ASSERT(!repeated.Plan);
+        UNIT_ASSERT_VALUES_EQUAL(repeated.Reason, "Rejoin requires DISCONNECTED; repeating it resets synchronization");
     }
 }
 

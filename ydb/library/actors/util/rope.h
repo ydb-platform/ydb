@@ -254,7 +254,10 @@ private:
         template<bool Mut = !IsConst, std::enable_if_t<Mut, bool> = true>
         char *UnsafeContiguousDataMut() {
             CheckValid();
-            return GetChunk().UnsafeGetDataMut();
+            size_t offset = ChunkOffset();
+            char* data = GetChunk().UnsafeGetDataMut() + offset;
+            Ptr = data;
+            return data;
         }
 
         // Get the amount of contiguous block.

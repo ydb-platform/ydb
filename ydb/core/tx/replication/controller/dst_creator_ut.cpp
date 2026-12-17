@@ -5,6 +5,7 @@
 #include "topic_mirror.h"
 
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/constants.h>
@@ -216,9 +217,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(!missingRoot->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(missingRoot->Get()->Error, "missing root partition 1");
 
-        // Discovery must let a switchover graph reach the creator's compatibility check.
+        // Both bootstrap modes accept a split source. The creator checks the destination on switchover.
         for (const bool switchover : {false, true}) {
             NKikimrReplication::TReplicationConfig config;
+            config.MutableSrcConnectionParams()->SetEndpoint(env.GetEndpoint());
+            config.MutableSrcConnectionParams()->SetDatabase(env.GetDatabase());
             config.MutableConsistencySettings()->MutableRow();
             if (switchover) {
                 config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
@@ -228,7 +231,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             target->SetDstPath("/Root/Replica");
             runtime.Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
             const auto discovered = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
-            UNIT_ASSERT_VALUES_EQUAL(discovered->Get()->IsSuccess(), switchover);
+            UNIT_ASSERT_C(discovered->Get()->IsSuccess(),
+                "switchover=" << switchover << " " << discovered->Get()->ToString());
+            UNIT_ASSERT_VALUES_EQUAL(discovered->Get()->ToAdd.size(), 1);
+            UNIT_ASSERT(discovered->Get()->ToAdd.front().Kind == TReplication::ETargetKind::Topic);
         }
 
         const auto described = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetYdbProxy(),
@@ -275,7 +281,13 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             {"different split boundary", [&](auto& source) {
                 partition(source, 2)->mutable_key_range()->set_to_bound("different");
                 partition(source, 3)->mutable_key_range()->set_from_bound("different");
-            }, {}},
+            }, "key range mismatch"},
+            {"missing lower bound", [&](auto& source) {
+                partition(source, 3)->mutable_key_range()->clear_from_bound();
+            }, "key range mismatch at partition 3"},
+            {"missing upper bound", [&](auto& source) {
+                partition(source, 2)->mutable_key_range()->clear_to_bound();
+            }, "key range mismatch at partition 2"},
             {"duplicate", [&](auto& source) { partition(source, 1)->set_partition_id(0); }, "duplicate source partition ID"},
         };
         for (const auto& test : cases) {
@@ -2223,7 +2235,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     }
 
     TEvPrivate::TEvCreateDstResult::TPtr CreateStrict(TEnv<>& env, TReplication::ETargetKind kind,
-            const TString& src, const TString& dst)
+            const TString& src, const TString& dst, std::optional<THashSet<TString>> indexTargets = std::nullopt)
     {
         env.GetRuntime().Register(CreateDstCreator({
             .Parent = env.GetSender(),
@@ -2244,6 +2256,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .StreamName = {},
             .StreamPath = {},
             .StrictOwnership = true,
+            .IndexTargets = std::move(indexTargets),
         }));
         return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
     }
@@ -2297,6 +2310,59 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable");
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DstPathId, env.GetPathId("/Root/Dst/by_value/indexImplTable"));
+    }
+
+    // An index that appeared after the round's describe has no target: a READY copy would stay empty.
+    Y_UNIT_TEST(StrictOwnershipRefusesIndexWithoutTarget) {
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        TEnv env(flags);
+        CreateIndexedPair(env, false);
+
+        auto ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
+            THashSet<TString>{});
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusNotAvailable, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "by_value");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
+            THashSet<TString>{"by_value"});
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetPathDescription().GetTable().TableIndexesSize(), 1);
+    }
+
+    // A K-means index recreated under its name with a prefix needs a prefix table the round has no target for.
+    Y_UNIT_TEST(StrictOwnershipRefusesImplTableWithoutTarget) {
+        using namespace NYdb::NTable;
+        using namespace NTableIndex::NKMeans;
+        TEnv env;
+        auto builder = TTableBuilder()
+            .AddNullableColumn("key", NYdb::EPrimitiveType::Uint64)
+            .AddNullableColumn("user", NYdb::EPrimitiveType::Uint64)
+            .AddNullableColumn("embedding", NYdb::EPrimitiveType::String)
+            .SetPrimaryKeyColumn("key")
+            .AddVectorKMeansTreeIndex("idx", {"user", "embedding"}, {TVectorIndexSettings{
+                TVectorIndexSettings::EMetric::CosineDistance,
+                TVectorIndexSettings::EVectorType::Float,
+                2,
+            }, 2, 1});
+        auto created = env.Send<TEvYdbProxy::TEvCreateTableResponse>(env.GetYdbProxy(),
+            new TEvYdbProxy::TEvCreateTableRequest("/Root/Source", builder.Build(), TCreateTableSettings()));
+        UNIT_ASSERT_C(created->Get()->Result.IsSuccess(), created->Get()->Result.GetIssues().ToString());
+
+        const TString level = TStringBuilder() << "idx/" << LevelTable;
+        const TString posting = TStringBuilder() << "idx/" << PostingTable;
+        const TString prefix = TStringBuilder() << "idx/" << PrefixTable;
+        auto ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
+            THashSet<TString>{level, posting});
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusNotAvailable, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, prefix);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated",
+            THashSet<TString>{level, posting, prefix});
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replicated").GetPathDescription().GetTable().TableIndexesSize(), 1);
     }
 
     Y_UNIT_TEST(StrictOwnershipErrorReportsOwnDestination) {

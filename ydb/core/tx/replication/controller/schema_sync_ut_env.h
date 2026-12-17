@@ -216,6 +216,12 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
+    // Whether a walk has completed after the given time.
+    bool WalkedAfter(TInstant since) {
+        const auto walk = Describe().GetSchemaSync().GetLastWalkTime();
+        return TInstant::Seconds(walk.seconds()) + TDuration::MicroSeconds(walk.nanos() / 1000) > since;
+    }
+
     // Waits for a round that finishes after since.
     NKikimrReplication::TEvDescribeReplicationResult WaitRound(TInstant since = TInstant::Now()) {
         NKikimrReplication::TEvDescribeReplicationResult result;

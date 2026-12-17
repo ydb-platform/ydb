@@ -9,6 +9,7 @@
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
+#include <util/string/split.h>
 
 #include <tuple>
 
@@ -138,6 +139,45 @@ TVector<TString> SrcPaths(const TVector<TNotReplicatedObject>& entries) {
     return paths;
 }
 
+TString TControllerSchema::SchemaObjects::NotReplicatedIndexes::Encode(const Type& entries) {
+    return JoinSeq("/", SrcPaths(entries));
+}
+
+TControllerSchema::SchemaObjects::NotReplicatedIndexes::Type
+TControllerSchema::SchemaObjects::NotReplicatedIndexes::Decode(TStringBuf data) {
+    Type entries;
+    for (const auto& it : StringSplitter(data).Split('/').SkipEmpty()) {
+        entries.push_back({.SrcPath = TString(it.Token())});
+    }
+    return entries;
+}
+
+TString TControllerSchema::SchemaObjects::NotReplicatedReasons::Encode(const Type& entries) {
+    TVector<TString> reasons(Reserve(entries.size()));
+    for (const auto& entry : entries) {
+        reasons.push_back(entry.Reason);
+    }
+    return JoinSeq("\n", reasons);
+}
+
+TControllerSchema::SchemaObjects::NotReplicatedReasons::Type
+TControllerSchema::SchemaObjects::NotReplicatedReasons::Decode(TStringBuf data) {
+    Type entries;
+    for (const auto& it : StringSplitter(data).Split('\n')) {
+        entries.push_back({.Reason = TString(it.Token())});
+    }
+    return entries;
+}
+
+TVector<TNotReplicatedObject> MergeNotReplicatedReasons(
+        TVector<TNotReplicatedObject> names, const TVector<TNotReplicatedObject>& reasons) {
+    for (size_t i = 0; i < names.size(); ++i) {
+        names[i].Reason = i < reasons.size() && reasons[i].Reason
+            ? reasons[i].Reason : TString("Reason not recorded by an earlier version");
+    }
+    return names;
+}
+
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicatedObject>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;
@@ -206,12 +246,6 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
 
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object) {
     using Schema = TControllerSchema;
-    TVector<TString> names;
-    TVector<TString> reasons; // aligned with names
-    for (const auto& index : object.NotReplicatedIndexes) {
-        names.push_back(index.SrcPath);
-        reasons.push_back(index.Reason);
-    }
     db.Table<Schema::SchemaObjects>().Key(rid, object.Id).Update(
         NIceDb::TUpdate<Schema::SchemaObjects::SrcPath>(object.SrcPath),
         NIceDb::TUpdate<Schema::SchemaObjects::DstPath>(object.DstPath),
@@ -220,8 +254,8 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(object.TargetId),
         NIceDb::TUpdate<Schema::SchemaObjects::MissingCount>(object.MissingCount),
         NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue),
-        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", names)),
-        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedReasons>(JoinSeq("\n", reasons)),
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(object.NotReplicatedIndexes),
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedReasons>(object.NotReplicatedIndexes),
         NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
         NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount),
         NIceDb::TUpdate<Schema::SchemaObjects::RetryAfter>(object.RetryAfter.MicroSeconds()),

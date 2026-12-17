@@ -168,6 +168,27 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(state.NotReplicatedObjects.empty());
     }
 
+    Y_UNIT_TEST(NotReplicatedIndexColumnsRoundTrip) {
+        using TNames = TControllerSchema::SchemaObjects::NotReplicatedIndexes;
+        using TReasons = TControllerSchema::SchemaObjects::NotReplicatedReasons;
+        auto raw = [](const TRawTypeValue& value) {
+            return TString(static_cast<const char*>(value.Data()), value.Size());
+        };
+        const TVector<TNotReplicatedObject> entries = {{"x", "rx"}, {"y", ""}};
+        const auto names = NIceDb::TConvert<TNames, TRawTypeValue>::Convert(entries);
+        const auto reasons = NIceDb::TConvert<TReasons, TRawTypeValue>::Convert(entries);
+        UNIT_ASSERT_VALUES_EQUAL(raw(names), "x/y");
+        UNIT_ASSERT_VALUES_EQUAL(raw(reasons), "rx\n");
+        const TVector<TNotReplicatedObject> decoded = MergeNotReplicatedReasons(
+            NIceDb::TConvert<TNames, TNames::Type>::Convert(static_cast<const TRawTypeValue&>(names)),
+            NIceDb::TConvert<TReasons, TReasons::Type>::Convert(static_cast<const TRawTypeValue&>(reasons)));
+        UNIT_ASSERT_VALUES_EQUAL(decoded, (TVector<TNotReplicatedObject>{{"x", "rx"}, {"y", "Reason not recorded by an earlier version"}}));
+        // a row written before the reasons column
+        UNIT_ASSERT_VALUES_EQUAL(MergeNotReplicatedReasons(TNames::Decode("x/y"), {}),
+            (TVector<TNotReplicatedObject>{{"x", "Reason not recorded by an earlier version"},
+                {"y", "Reason not recorded by an earlier version"}}));
+    }
+
     Y_UNIT_TEST(PersistNotReplicatedObjects) {
         using Schema = TControllerSchema;
         NTable::TDatabase database;
@@ -260,8 +281,9 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::TargetId>(), 5);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::MissingCount>(), 2);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::Issue>(), "gone");
-            UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::NotReplicatedIndexes>(), "x/y");
-            UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::NotReplicatedReasons>(), "rx\n");
+            UNIT_ASSERT_VALUES_EQUAL(MergeNotReplicatedReasons(object.GetValue<Schema::SchemaObjects::NotReplicatedIndexes>(),
+                object.GetValue<Schema::SchemaObjects::NotReplicatedReasons>()),
+                (TVector<TNotReplicatedObject>{{"x", "rx"}, {"y", "Reason not recorded by an earlier version"}}));
             UNIT_ASSERT(object.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Topic);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 4);
 

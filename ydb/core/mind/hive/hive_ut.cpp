@@ -13046,14 +13046,22 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return value;
         };
         const TString groupFilter = TStringBuilder() << "&group=" << sourceGroup;
-        for (const TString& filters : {groupFilter, TString("&storagePool=def1"), groupFilter + "&storagePool=def1"}) {
+        for (const TString& filters : {
+                groupFilter,
+                TString("&storagePool=def1"),
+                groupFilter + "&storagePool=def1",
+        }) {
             UNIT_ASSERT_VALUES_EQUAL(send("FindTablet", filters + "&channelFrom=0&channelTo=0").GetArraySafe().size(), 1);
         }
         channels[0].History.push_back(channels[0].History.back());
         channels[0].History.back().GroupID = sourceGroup + 1;
         channels[0].StoragePool = "def2";
         TBlockEvents<TEvHive::TEvReassignTablet> blocked(runtime);
-        for (const TString& filters : {groupFilter, TString("&storagePool=def1"), groupFilter + "&storagePool=def1"}) {
+        for (const TString& filters : {
+                groupFilter,
+                TString("&storagePool=def1"),
+                groupFilter + "&storagePool=def1",
+        }) {
             UNIT_ASSERT(send("FindTablet", filters + "&channelFrom=0&channelTo=0").GetArraySafe().empty());
             // Browser requests use the channels returned by the old query, with its source filters.
             UNIT_ASSERT_VALUES_EQUAL(send("ReassignTablet", filters + "&channel=0&wait=1")["total"].GetIntegerSafe(), 0);

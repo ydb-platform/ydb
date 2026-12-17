@@ -645,6 +645,27 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
     def test_replace_config_unknown_fields(self, location):
         check_replace_config_unknown_fields(self.cluster, self.cluster.config_client, location)
 
+    def test_voting_replace_with_half_the_hosts_offline(self):
+        client = self.cluster.config_client
+        current = yaml.safe_load(fetch_config(client))
+        config = current["config"]
+
+        def replace():
+            bump_config_version(current)
+            operation = client.replace_config(yaml.dump(current)).operation
+            assert operation.status == StatusIds.SUCCESS, operation
+            assert yaml.safe_load(fetch_config(client)) == current
+
+        config["self_management_config"]["enable_distconf_commit_barrier"] = True
+        replace()
+
+        for node_id, host in enumerate(list(config["hosts"]), start=max(self.cluster.nodes) + 1):
+            port = self.configurator.port_allocator.get_node_port_allocator(node_id).ic_port
+            config["hosts"].append({"host": "localhost", "port": port, "host_config_id": host["host_config_id"]})
+        replace()
+        config["self_management_config"]["automatic_state_storage_management"] = False
+        replace()
+
     def test_replace_enables_voting_and_rejects_disabling_it(self):
         client = self.cluster.config_client
         current = yaml.safe_load(fetch_config(client))

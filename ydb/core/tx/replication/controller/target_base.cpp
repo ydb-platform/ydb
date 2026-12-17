@@ -179,6 +179,18 @@ EStreamState TTargetBase::GetStreamState() const {
 
 void TTargetBase::SetStreamState(EStreamState value) {
     StreamState = value;
+    if (value != EStreamState::Ready) {
+        FinalScanProgress.reset();
+    }
+}
+
+const TReplication::TFinalScanProgress* TTargetBase::GetFinalScanProgress(ui64 revision) const {
+    return FinalScanProgress && FinalScanProgress->first == revision ? &FinalScanProgress->second : nullptr;
+}
+
+void TTargetBase::SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) {
+    Y_ABORT_UNLESS(StreamState == EStreamState::Ready);
+    FinalScanProgress.emplace(revision, value);
 }
 
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {
@@ -196,6 +208,14 @@ const TString& TTargetBase::GetIssue() const {
 void TTargetBase::SetIssue(const TString& value) {
     Issue = value;
     TruncatedIssue(Issue);
+}
+
+const TVector<TString>& TTargetBase::GetNotReplicatedIndexes() const {
+    return NotReplicatedIndexes;
+}
+
+void TTargetBase::SetNotReplicatedIndexes(const TVector<TString>& value) {
+    NotReplicatedIndexes = value;
 }
 
 void TTargetBase::AddWorker(ui64 id) {

@@ -1001,6 +1001,10 @@ private:
             op.Properties["ItemsLimit"] = GetExprStr(TExprBase(settings.ItemsLimit), true);
         }
 
+        if (settings.IsSorted()) {
+            op.Properties["Sorted"] = true;
+        }
+
         if (settings.SkipLimit) {
             op.Properties["SkipLimit"] = GetExprStr(TExprBase(settings.SkipLimit), true);
         }
@@ -2696,6 +2700,8 @@ void PhyQuerySetTxPlans(NKqpProto::TKqpPhyQuery& queryProto, const TKqpPhysicalQ
             serializer.Serialize();
             NJsonWriter::TBuf writer;
             writer.SetIndentSpaces(2);
+            // SSA constants may contain NaN or infinities, which are not JSON numbers.
+            writer.SetWriteNanAsString(true);
             serializer.WriteToJson(writer);
             queryProto.MutableTransactions(txId)->SetPlan(writer.Str());
         });

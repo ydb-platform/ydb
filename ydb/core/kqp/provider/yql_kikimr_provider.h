@@ -18,6 +18,9 @@
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
 
+#include <memory>
+#include <optional>
+
 class ITimeProvider;
 class IRandomProvider;
 
@@ -34,6 +37,10 @@ class TKqpTableInfo;
 } // namespace NKqpProto
 
 namespace NKikimr {
+
+namespace NScheme {
+class TTypeInfo;
+}
 
 namespace NGRpcService {
 
@@ -73,12 +80,18 @@ class TTypeAnnotationNode;
 class IDataProvider;
 struct TTypeAnnotationContext;
 class TExprNode;
+class IModuleResolver;
+struct TColumnExpressionSql;
 
 namespace NProto {
 
 class TTranslationSettings;
 
 } // namespace NProto
+
+// Ordinary types use the supplied metadata name (including an empty name) or resolve by type ID when the name is omitted.
+const TTypeAnnotationNode* MakeKikimrColumnType(const NKikimr::NScheme::TTypeInfo& typeInfo,
+    bool notNull, TExprContext& ctx, std::optional<TStringBuf> ordinaryTypeName = std::nullopt);
 
 const TStringBuf KikimrMkqlProtoFormat = "mkql_proto";
 
@@ -133,6 +146,9 @@ enum class EKikimrQueryType {
     Query, // ExecuteQuery
     Script, // ExecuteScript
 };
+
+TColumnExpressionSql MakeColumnExpressionSql(EKikimrQueryType queryType, const TString& cluster,
+    const TKikimrConfiguration& config, TExprContext& ctx, const std::shared_ptr<IModuleResolver>& modules);
 
 struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,

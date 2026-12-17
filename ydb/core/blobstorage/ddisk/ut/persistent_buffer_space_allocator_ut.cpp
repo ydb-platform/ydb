@@ -127,6 +127,29 @@ Y_UNIT_TEST_SUITE(TPersistentBufferSpaceAllocatorLockDeallocateTest) {
         }
     }
 
+    Y_UNIT_TEST(OccupyUsesExactFitBeforeLargerRanges) {
+        auto alloc = MakeAllocator();
+        alloc.AddNewChunk(0);
+        auto occupied = alloc.Occupy(16);
+        UNIT_ASSERT_VALUES_EQUAL(occupied.size(), 16u);
+
+        auto sectors = std::span(occupied);
+        alloc.Free(sectors.subspan(0, 2));
+        alloc.Free(sectors.subspan(3, 3));
+        alloc.Free(sectors.subspan(7, 4));
+
+        auto first = alloc.Occupy(2);
+        UNIT_ASSERT_VALUES_EQUAL(first.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(first[0].SectorIdx), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(first[1].SectorIdx), 1u);
+
+        auto second = alloc.Occupy(4);
+        UNIT_ASSERT_VALUES_EQUAL(second.size(), 4u);
+        for (ui32 i = 0; i < second.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(second[i].SectorIdx), 7u + i);
+        }
+    }
+
     Y_UNIT_TEST(OccupySkipsLockedChunkWhenOtherSpaceAvailable) {
         auto alloc = MakeAllocator(4);
         alloc.AddNewChunk(0);

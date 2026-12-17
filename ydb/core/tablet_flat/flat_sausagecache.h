@@ -198,7 +198,7 @@ public:
     void MergeForRestart(
         THolder<IPageCacheRestartState>& restartState, const IPageCacheLoadedCollections* loaded) const override;
     THolder<NTable::IPartLoaderEnv> MakeLoaderEnvironment(
-        TConstArrayRef<NPageCollection::TLargeGlobId> collections = {},
+        TConstArrayRef<NPageCollection::TPageCollectionId> collections = {},
         const IPageCacheRestartState* restartState = nullptr) const override;
     void PrepareCollectionModes(
         const NTable::TPartStore& partStore, TVector<ECacheMode>& modes, const TVector<bool>& stickyGroups) override;

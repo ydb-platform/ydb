@@ -7,6 +7,8 @@
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/util/pb.h>
 
+#include <library/cpp/monlib/metrics/histogram_snapshot.h>
+
 #define XXH_INLINE_ALL
 #include <contrib/libs/xxhash/xxhash.h>
 
@@ -91,6 +93,7 @@ namespace NKikimr::NDDisk {
         }
 
         if (auto deallocateChunkIdx = PersistentBufferSpaceAllocator.LockedChunkIdx; PersistentBufferSpaceAllocator.DeallocateChunk()) {
+            *Counters.PersistentBuffer.AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
             auto ddiskActorId = MakeBlobStorageDDiskId(SelfId().NodeId(), BaseInfo.PDiskId, BaseInfo.VDiskSlotId);
             Send(ddiskActorId, new TEvPrivate::TEvDeallocatePersistentBufferChunk(deallocateChunkIdx));
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::ProcessDeallocatePersistentBufferChunk deallocate chunk",
@@ -1005,10 +1008,14 @@ namespace NKikimr::NDDisk {
             ClearPersistentBufferRecords(inflight, partCookie);
         }
         if (inflight.OperationCookies.empty()) {
-            Counters.Interface.ErasePersistentBuffer.Reply(!inflight.ErrorMessage, inflightRecord.Size,
-                HPMilliSecondsFloat(HPNow() - inflight.StartTs));
+            using EOperation = TPersistentBufferDiskOperationInFlight::EBarrierOperation;
+            const auto operation = inflight.BarrierOperation;
+            if (operation == EOperation::None || operation == EOperation::Erase) {
+                Counters.Interface.ErasePersistentBuffer.Reply(!inflight.ErrorMessage, inflightRecord.Size,
+                    HPMilliSecondsFloat(HPNow() - inflight.StartTs));
+            }
 
-            if (inflight.BarrierOperation != TPersistentBufferDiskOperationInFlight::EBarrierOperation::None) {
+            if (operation != EOperation::None) {
                 CompletePersistentBufferBarrierWrite(inflight);
             } else if (!inflight.ErrorMessage) {
                 PersistentBufferSpaceAllocator.Free(inflightRecord.Sectors);
@@ -1016,8 +1023,6 @@ namespace NKikimr::NDDisk {
                 PersistentBufferSpaceAllocator.Free(inflight.OccupiedSectors);
             }
 
-            using EOperation = TPersistentBufferDiskOperationInFlight::EBarrierOperation;
-            const auto operation = inflight.BarrierOperation;
             const TPersistentBufferTabletKey key{inflightRecord.TabletId, inflightRecord.DirectBlockGroupIndex};
             const bool success = inflight.Status == NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
             std::unique_ptr<IEventBase> replyEv;
@@ -1033,6 +1038,13 @@ namespace NKikimr::NDDisk {
                     Schedule(delay, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
                 } else {
                     if (removal.Request) {
+                        if (success) {
+                            // the registration is retired, and so is the tablet's connection to it, unless a newer one;
+                            // CheckQuery resolved the request's credentials to the tablet's when it was accepted
+                            const TQueryCredentials creds(removal.Request->Get<TEvUnregisterPersistentBuffer>()->Record.GetCredentials());
+                            DropTabletConnections(key.TabletId, creds.Generation,
+                                EConnectionTokenInvalidationReason::PersistentBufferUnregistered, key.DirectBlockGroupIndex);
+                        }
                         SendReply(*removal.Request, std::make_unique<TEvUnregisterPersistentBufferResult>(inflight.Status, inflight.ErrorMessage));
                     }
                     PersistentBufferRemovals.erase(key);
@@ -2018,6 +2030,9 @@ namespace NKikimr::NDDisk {
             return;
         }
         if (!PersistentBufferBarriersManager.HasBarrier(key.TabletId, key.DirectBlockGroupIndex)) {
+            // nothing to retire, yet the tablet's connection to it is released all the same, unless a newer one
+            DropTabletConnections(key.TabletId, creds.Generation,
+                EConnectionTokenInvalidationReason::PersistentBufferUnregistered, key.DirectBlockGroupIndex);
             SendReply(*ev, std::make_unique<TEvUnregisterPersistentBufferResult>(TStatus::INCORRECT_REQUEST, "registration is not found"));
             return;
         }
@@ -2087,7 +2102,9 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::BarrierErasePersistentBuffer(IEventHandle& queryEv, const TQueryCredentials& creds, const std::vector<TEraseLsnId>& erases, ui64 lsn,
             TPersistentBufferDiskOperationInFlight::EBarrierOperation operation) {
-        Counters.Interface.ErasePersistentBuffer.Request(0);
+        if (operation == TPersistentBufferDiskOperationInFlight::EBarrierOperation::Erase) {
+            Counters.Interface.ErasePersistentBuffer.Request(0);
+        }
         YDB_LOG_TRACE_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::BarrierErasePersistentBuffer",
             {"marker", "BSPB"},
             {"PBufferId", SelfId()},
@@ -2502,7 +2519,7 @@ namespace NKikimr::NDDisk {
             {"cookie", ev->Cookie});
         auto reply = std::make_unique<TEvPersistentBufferInfo>();
         reply->StartedAt = StartedAt;
-        reply->AllocatedChunks = PersistentBufferAllocatedChunks.size();
+        reply->AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
         reply->ChunkSize = DiskFormat->ChunkSize;
         reply->MaxChunks = PersistentBufferFormat.MaxChunks;
         reply->SectorSize = SectorSize;
@@ -2567,31 +2584,42 @@ namespace NKikimr::NDDisk {
                 total += deltaBuckets[i];
             }
             if (total > 0) {
-                // Linear interpolation inside the matching bucket gives much
-                // better precision than reporting the bucket upper bound.
-                // Histogram bucket bounds are already in milliseconds.
-                auto percentile = [&](double frac) -> double {
+                auto lowerBound = [&](ui32 bucket) {
+                    return bucket == 0 ? 0.0 : histSnap->UpperBound(bucket - 1);
+                };
+                auto bucketLatency = [&](ui32 bucket) -> TEvPersistentBufferInfo::TLatency {
+                    const double upper = histSnap->UpperBound(bucket);
+                    if (upper == NMonitoring::HISTOGRAM_INF_BOUND) {
+                        return {lowerBound(bucket), true};
+                    }
+                    return {upper, false};
+                };
+                // Interpolate only within finite buckets. For the open bucket
+                // the histogram only tells us that its lower bound was exceeded.
+                auto percentile = [&](double frac) -> TEvPersistentBufferInfo::TLatency {
                     const double target = frac * static_cast<double>(total);
                     double acc = 0.0;
                     for (ui32 i = 0; i < nBuckets; ++i) {
                         const double bucketCount = static_cast<double>(deltaBuckets[i]);
                         const double next = acc + bucketCount;
                         if (next >= target && bucketCount > 0) {
-                            const double lowerMs = i == 0 ? 0.0 : histSnap->UpperBound(i - 1);
-                            const double upperMs = histSnap->UpperBound(i);
-                            const double withinBucket = (target - acc) / bucketCount;
-                            return lowerMs + withinBucket * (upperMs - lowerMs);
+                            auto latency = bucketLatency(i);
+                            if (!latency.IsLowerBound) {
+                                const double lowerMs = lowerBound(i);
+                                const double withinBucket = (target - acc) / bucketCount;
+                                latency.Milliseconds = lowerMs + withinBucket * (latency.Milliseconds - lowerMs);
+                            }
+                            return latency;
                         }
                         acc = next;
                     }
-                    return histSnap->UpperBound(nBuckets - 1);
+                    return bucketLatency(nBuckets - 1);
                 };
-                stats.LatencyP50Ms = percentile(0.5);
-                stats.LatencyP99Ms = percentile(0.99);
-                // Max: upper bound of the last non-empty bucket.
+                stats.LatencyP50 = percentile(0.5);
+                stats.LatencyP99 = percentile(0.99);
                 for (ui32 i = 0; i < nBuckets; ++i) {
                     if (deltaBuckets[i] > 0) {
-                        stats.LatencyMaxMs = histSnap->UpperBound(i);
+                        stats.LatencyMax = bucketLatency(i);
                     }
                 }
             }

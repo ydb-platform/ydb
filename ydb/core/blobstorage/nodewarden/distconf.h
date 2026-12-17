@@ -78,6 +78,9 @@ namespace NKikimr::NStorage {
             && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    // The staged record may only be written after the root confirms this exact checkpoint as fresh.
+    bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path);
     bool CanPersistVotingConfig(const NKikimrBlobStorage::TPDiskMetadataRecord& current,
         const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool checkpoint);
 
@@ -396,6 +399,9 @@ namespace NKikimr::NStorage {
 
         // locally committed storage config
         TStorageConfigPtr LocalCommittedStorageConfig;
+        NKikimrBlobStorage::TConfigVoters VotingLayout;
+        void ObserveVotingLayout(const NKikimrBlobStorage::TConfigVoters& layout);
+        void ObservePendingCommit(const NKikimrBlobStorage::TPDiskMetadataRecord& record);
 
         // last reported storage config to NW
         std::tuple<TStorageConfigPtr, bool, TBridgeInfo::TPtr, TStorageConfigPtr> LastReportedStorageConfig;
@@ -423,6 +429,7 @@ namespace NKikimr::NStorage {
         THashMap<TString, std::deque<TPersistQueueItem>> PersistQ;
         THashMap<TString, ui64> PendingAcceptParents;
         THashMap<TString, NKikimrBlobStorage::TPDiskMetadataRecord> MetadataByPath;
+        THashSet<TString> ForeignConfigPaths;
         THashSet<TString> PathsToRetry;
         bool PersistRetryScheduled = false;
         std::vector<TString> PrevDrivesToRead;
@@ -657,6 +664,7 @@ namespace NKikimr::NStorage {
         void StartBinding(ui32 nodeId);
         void BindToSession(TActorId sessionId);
         bool HasStaticGroupConfig() const;
+        bool NeedsRootProbe() const;
         void StartRootProbe(ui32 nodeId);
         void SendRootProbe(TActorId sessionId);
         void AbortRootProbe();
@@ -744,6 +752,7 @@ namespace NKikimr::NStorage {
             TStorageConfigPtr Accepted;
             bool NeedsCheckpointSync = false;
             bool CheckpointPublished = false;
+            bool RetryPrepare = false;
             TString Error;
         };
         TPrepareConfigResult GetPreparedConfig(
@@ -1308,10 +1317,12 @@ namespace NKikimr::NStorage {
     // pile registry in this configuration, along with the states of the piles (new ones are INACTIVE, and only INACTIVE
     // ones may be dropped); localBridgeConfig is the one this node runs with, currentBridgeConfig is the one of the
     // config being replaced (if known). pileListChanged is set when piles are added, dropped or moved to other
-    // positions in BridgeConfig, which is allowed only when every node supports it.
+    // positions in BridgeConfig, which is allowed only when every node supports it. levelBeforeLocalLeases includes
+    // the requirements of all other features enabled by the same update.
     std::optional<TString> UpdatePileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig,
         NKikimrBlobStorage::TStorageConfig *config, const NKikimrConfig::TBridgeConfig *localBridgeConfig,
-        const NKikimrConfig::TBridgeConfig *currentBridgeConfig, bool *pileListChanged);
+        const NKikimrConfig::TBridgeConfig *currentBridgeConfig, bool *pileListChanged,
+        ui32 *levelBeforeLocalLeases = nullptr);
 
     // Turn the config of ordinary (not bridged) cluster into the config of the single-pile bridged one: add ClusterState
     // and make every static group an inline pile of itself. BSC converts existing pools and their groups afterwards

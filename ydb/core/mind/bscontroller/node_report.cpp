@@ -29,17 +29,22 @@ public:
             return true;
         }
 
+        const auto& record = Event->Get()->Record;
+        const TNodeId nodeId = Event->Sender.NodeId();
+        if (!record.HasNodeId() || record.GetNodeId() != nodeId) {
+            YDB_LOG_ERROR("NodeId field mismatch",
+                {"marker", "BSCTXNR03"},
+                {"request", record},
+                {"sender", Event->Sender});
+            return true;
+        }
+
         State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
         State->CheckConsistency();
 
-        NIceDb::TNiceDb db(txc.DB);
-        const auto& record = Event->Get()->Record;
-
-        if (!record.HasNodeId()) {
-            return true;
-        }
         for (const auto& report : record.GetVDiskReports()) {
-            if (!report.HasVSlotId() || !report.HasVDiskId() || !report.HasPhase()) {
+            if (!report.HasVSlotId() || report.GetVSlotId().GetNodeId() != nodeId ||
+                    !report.HasVDiskId() || !report.HasPhase()) {
                 continue; // ignore incorrect report
             }
 
@@ -86,7 +91,7 @@ public:
                 continue; // ignore incorrect report
             }
 
-            const TPDiskId pdiskId(record.GetNodeId(), report.GetPDiskId());
+            const TPDiskId pdiskId(nodeId, report.GetPDiskId());
 
             TPDiskInfo *pdisk = State->PDisks.FindForUpdate(pdiskId);
             if (!pdisk) {

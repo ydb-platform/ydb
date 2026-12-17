@@ -75,12 +75,17 @@ public:
 
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
+    const TReplication::TFinalScanProgress* GetFinalScanProgress(ui64 revision) const override;
+    void SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) override;
 
     std::optional<bool> GetStreamSchemaChanges() const override;
     void SetStreamSchemaChanges(bool value) override;
 
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
+
+    const TVector<TString>& GetNotReplicatedIndexes() const override;
+    void SetNotReplicatedIndexes(const TVector<TString>& value) override;
 
     void AddWorker(ui64 id) override;
     void RemoveWorker(ui64 id) override;
@@ -112,8 +117,10 @@ private:
     TString StreamName;
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
+    std::optional<std::pair<ui64, TReplication::TFinalScanProgress>> FinalScanProgress;
     std::optional<bool> StreamSchemaChanges;
     TString Issue;
+    TVector<TString> NotReplicatedIndexes;
     bool IndexBuild = false;
 
     TActorId DstCreator;

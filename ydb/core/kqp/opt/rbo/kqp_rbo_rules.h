@@ -45,6 +45,15 @@ class TExtractJoinExpressionsRule : public IRule {
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+class TEliminateZeroLimitRule final: public IRule {
+public:
+    TEliminateZeroLimitRule()
+        : IRule("Eliminate zero limit", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireLiveness) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Rewrites scalar subplans into cross join plans
  */
@@ -441,6 +450,16 @@ class TPushSimpleJoinFilterRule : public IRule {
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
+};
+
+// FIXME: Remove synthetic keys once physical joins support keyless outer/semi/only joins directly.
+class TAddKeylessJoinKeysRule final : public IRule {
+public:
+    TAddKeylessJoinKeysRule()
+        : IRule("Add keys to keyless join", ERuleProperties::RequireOutputIUs) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
 /**

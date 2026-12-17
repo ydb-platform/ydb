@@ -19,9 +19,9 @@ namespace {
 
 class TClient final : public IClient {
 public:
-    void PrepareDirectory(const TString&, bool create) override { ++Directories; CreateDirectory = create; }
+    void PrepareDirectory(const TString&, bool create, const TCheckCancelled&) override { ++Directories; CreateDirectory = create; }
 
-    NThreading::TFuture<void> Create(const TObject& object) override {
+    NThreading::TFuture<void> Create(const TObject& object, const TCheckCancelled&) override {
         Enter(object, true);
         Y_DEFER { Leave(object, true); };
         if (BeforeCreate) {
@@ -40,7 +40,7 @@ public:
         return NThreading::MakeFuture();
     }
 
-    NThreading::TFuture<EObjectState> Inspect(const TObject& object) override {
+    NThreading::TFuture<EObjectState> Inspect(const TObject& object, const TCheckCancelled&) override {
         if (BeforeInspect) {
             BeforeInspect(object);
         }
@@ -53,7 +53,7 @@ public:
         return NThreading::MakeFuture(Present.at(object.Path) ? EObjectState::WithBatch : EObjectState::WithoutBatch);
     }
 
-    NThreading::TFuture<void> Alter(const TObject& object, bool add) override {
+    NThreading::TFuture<void> Alter(const TObject& object, bool add, const TCheckCancelled&) override {
         Enter(object, false);
         Y_DEFER { Leave(object, false); };
         if (BeforeAlter) {
@@ -74,7 +74,7 @@ public:
         return NThreading::MakeFuture();
     }
 
-    NThreading::TFuture<void> Describe(const TObject& object) override {
+    NThreading::TFuture<void> Describe(const TObject& object, const TCheckCancelled&) override {
         Enter(object, false);
         Y_DEFER { Leave(object, false); };
         std::lock_guard guard(Mutex);
@@ -84,7 +84,7 @@ public:
         return NThreading::MakeFuture();
     }
 
-    NThreading::TFuture<void> List(const TString&) override {
+    NThreading::TFuture<void> List(const TString&, const TCheckCancelled&) override {
         std::lock_guard guard(Mutex);
         Y_ENSURE(!FailList, "LIST failed");
         ++Lists;
@@ -166,35 +166,48 @@ topics: {count: 2, partitions: 2, alter_batch_size: 3}
 
 class TDeferredClient final : public IClient {
 public:
-    void PrepareDirectory(const TString&, bool) override {}
+    void PrepareDirectory(const TString&, bool, const TCheckCancelled&) override {}
 
-    NThreading::TFuture<void> Create(const TObject&) override {
+    NThreading::TFuture<void> Create(const TObject&, const TCheckCancelled& checkCancelled) override {
         ++Creates;
-        return Start();
+        auto started = Start();
+        if (CheckBeforeDdl) {
+            return started.Apply([checkCancelled](const auto& result) {
+                result.GetValue();
+                checkCancelled();
+            });
+        }
+        return started;
     }
 
-    NThreading::TFuture<EObjectState> Inspect(const TObject& object) override {
+    NThreading::TFuture<EObjectState> Inspect(const TObject& object, const TCheckCancelled&) override {
         return NThreading::MakeFuture(object.Path == "load/table_0" || object.Path == "load/topic_0"
             ? EObjectState::WithoutBatch : EObjectState::Missing);
     }
 
-    NThreading::TFuture<void> Alter(const TObject&, bool) override {
+    NThreading::TFuture<void> Alter(const TObject&, bool, const TCheckCancelled&) override {
         ++Alters;
+        if (DelayFirstAlter && Alters == 1) {
+            return FirstAlter.GetFuture();
+        }
         return Start();
     }
 
-    NThreading::TFuture<void> Describe(const TObject&) override {
+    NThreading::TFuture<void> Describe(const TObject&, const TCheckCancelled&) override {
         ++Describes;
         return Start();
     }
 
-    NThreading::TFuture<void> List(const TString&) override {
+    NThreading::TFuture<void> List(const TString&, const TCheckCancelled&) override {
         ++Lists;
         return Start();
     }
 
     ui32 Describes = 0;
     ui32 Lists = 0;
+    bool DelayFirstAlter = false;
+    bool CheckBeforeDdl = false;
+    NThreading::TPromise<void> FirstAlter = NThreading::NewPromise<void>();
     ui32 Expected = 5;
     ui32 Creates = 0;
     ui32 Alters = 0;
@@ -253,6 +266,34 @@ Y_UNIT_TEST_SUITE(SchemeWorkloadRunner) {
         UNIT_ASSERT_VALUES_EQUAL(client.Describes, 1);
         UNIT_ASSERT_VALUES_EQUAL(client.Lists, 2);
         UNIT_ASSERT_VALUES_EQUAL(runner.Statistics()[static_cast<size_t>(EOperation::ListDirectory)], 2);
+    }
+
+    Y_UNIT_TEST(ListDoesNotTakeTheNextDescribeTurn) {
+        const auto config = ParseConfig(R"(
+path: load
+operations: {alter: 1, describe: 1, list: 1}
+tables: {count: 1, partitions: 1}
+)");
+        TDeferredClient client;
+        client.DelayFirstAlter = true;
+        client.Expected = 3;
+        std::atomic<bool> cancelled = false;
+        client.BeforeStart = [&] {
+            if (client.Lists == 1 && client.Alters + client.Describes == 1) {
+                client.FirstAlter.TrySetValue();
+            }
+        };
+        std::jthread complete([&] {
+            client.AllStarted.Wait(5000);
+            cancelled = true;
+            client.FirstAlter.TrySetValue();
+            client.Completion.SetValue();
+        });
+        TRunner runner(config, client, [&] { return cancelled.load(); }, 1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(runner.Run(TDuration::Seconds(5)), yexception, "interrupted");
+        UNIT_ASSERT_VALUES_EQUAL(client.Alters, 1);
+        UNIT_ASSERT_VALUES_EQUAL(client.Lists, 1);
+        UNIT_ASSERT_VALUES_EQUAL(client.Describes, 1);
     }
 
     Y_UNIT_TEST(ReadOnlyDoesNotMutateAndCountsTrafficSeparatelyFromInspection) {
@@ -583,6 +624,23 @@ topics: {count: 3, partitions: 1}
         UNIT_ASSERT_VALUES_EQUAL(client.Creates, 1);
         UNIT_ASSERT_VALUES_EQUAL(client.Alters, 0);
         UNIT_ASSERT(client.Busy.empty());
+    }
+
+    Y_UNIT_TEST(CancelledContinuationDoesNotCountAsCreate) {
+        const auto config = ParseConfig("path: load\ntables: {count: 1, partitions: 1}");
+        TDeferredClient client;
+        client.CheckBeforeDdl = true;
+        client.Expected = 1;
+        std::atomic<bool> cancelled = false;
+        std::jthread complete([&] {
+            client.AllStarted.Wait(5000);
+            cancelled = true;
+            client.Completion.SetValue();
+        });
+        TRunner runner(config, client, [&] { return cancelled.load(); }, 1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(runner.Init(), yexception, "interrupted");
+        UNIT_ASSERT_VALUES_EQUAL(client.Creates, 1);
+        UNIT_ASSERT_VALUES_EQUAL(runner.Statistics()[static_cast<size_t>(EOperation::CreateTable)], 0);
     }
 
     Y_UNIT_TEST(QueuedCreatesAreSkippedAfterFailure) {

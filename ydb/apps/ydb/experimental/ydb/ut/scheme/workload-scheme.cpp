@@ -1,3 +1,4 @@
+#include <ydb/apps/ydb/experimental/ydb/commands/scheme_workload/client.h>
 #include <ydb/apps/ydb/ut/run_ydb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -449,6 +450,43 @@ Y_UNIT_TEST_SUITE_F(YdbWorkloadScheme, TSchemeWorkloadFixture) {
         const auto listing = scheme.ListDirectory(std::string(Database() + "/" + Path)).GetValueSync();
         UNIT_ASSERT(listing.IsSuccess());
         UNIT_ASSERT(listing.GetChildren().empty());
+    }
+
+    Y_UNIT_TEST(CancellationBetweenSdkRequestsSkipsDdl) {
+        auto driver = Driver();
+        auto client = NYdb::NConsoleClient::CreateSchemeWorkloadClient(driver, Database(), 1);
+        NYdb::NScheme::TSchemeClient scheme(driver);
+        const auto directory = std::string(Database() + "/" + Path);
+        // Allow DescribePath, then cancel before MakeDirectory.
+        ui32 checks = 0;
+        const auto cancelAfterDescribe = [&] { Y_ENSURE(++checks < 2, "cancelled"); };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(client->PrepareDirectory(Path, true, cancelAfterDescribe), yexception, "cancelled");
+        UNIT_ASSERT(scheme.DescribePath(directory).GetValueSync().GetStatus() == NYdb::EStatus::SCHEME_ERROR);
+
+        client->PrepareDirectory(Path, true, [] {});
+        using namespace NYdbWorkload::NScheme;
+        checks = 0;
+        const TObject topic{EObjectType::Topic, Path + "/topic_0", 1, 1};
+        UNIT_ASSERT_EXCEPTION_CONTAINS(client->Create(topic, cancelAfterDescribe).GetValueSync(), yexception, "cancelled");
+
+        // For tables, also allow GetSession before cancelling CreateTable.
+        checks = 0;
+        const TObject table{EObjectType::Table, Path + "/table_0", 1, 1};
+        const auto cancelAfterSession = [&] { Y_ENSURE(++checks < 3, "cancelled"); };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(client->Create(table, cancelAfterSession).GetValueSync(), yexception, "cancelled");
+        const auto listing = scheme.ListDirectory(directory).GetValueSync();
+        UNIT_ASSERT_C(listing.IsSuccess(), listing.GetIssues().ToString());
+        UNIT_ASSERT(listing.GetChildren().empty());
+    }
+
+    Y_UNIT_TEST(MalformedYamlReportsUsageError) {
+        WriteConfig("tables: [");
+        for (const TString& action : {"init", "run"}) {
+            TString error;
+            RunYdb({"workload", "scheme", action}, {"--config", ConfigPath}, true, true, {}, 1, &error);
+            UNIT_ASSERT_STRING_CONTAINS(error, "Invalid scheme workload configuration");
+            UNIT_ASSERT_STRING_CONTAINS(error, "line ");
+        }
     }
 
     Y_UNIT_TEST(InvalidConfigurationFails) {

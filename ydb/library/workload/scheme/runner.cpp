@@ -18,12 +18,17 @@ namespace NYdbWorkload::NScheme {
 
 namespace {
 
+class TRequestSkipped final : public yexception {};
+
 class TPendingOperations {
 public:
     TPendingOperations(IThreadPool& pool, const TRunner::TCancelled& cancelled, TMonotonic deadline)
         : Pool_(pool)
-        , Cancelled_(cancelled)
-        , Deadline_(deadline)
+        , CheckCancelled_([stopped = Stopped_, &cancelled, deadline] {
+            if (stopped->load() || cancelled() || TMonotonic::Now() >= deadline) {
+                throw TRequestSkipped{};
+            }
+        })
     {
         Pending_.reserve(MAX_IN_FLIGHT_OPERATIONS);
     }
@@ -41,11 +46,8 @@ public:
         auto future = NThreading::Async([this, start = std::forward<TStart>(start)]() mutable {
             try {
                 // Pool admission is not an SDK request: recheck when a worker starts it.
-                if (Stopped_->load() || Cancelled_() || TMonotonic::Now() >= Deadline_) {
-                    Stop();
-                    return NThreading::MakeFuture(false);
-                }
-                return start().Apply([stopped = Stopped_](const auto& result) {
+                CheckCancelled_();
+                return start(CheckCancelled_).Apply([stopped = Stopped_](const auto& result) {
                     try {
                         result.GetValue();
                     } catch (...) {
@@ -53,7 +55,6 @@ public:
                         stopped->store(true);
                         throw;
                     }
-                    return true;
                 });
             } catch (...) {
                 Stop();
@@ -76,9 +77,12 @@ public:
                 return false;
             }
             try {
-                if (operation.Future.GetValue()) {
-                    operation.Complete();
-                }
+                operation.Future.GetValue();
+                operation.Complete();
+            } catch (const TRequestSkipped&) {
+                // A deadline is a normal stop. Execute reports interruptions and
+                // the original SDK error, if any, after draining the other calls.
+                Stop();
             } catch (...) {
                 Fail(std::current_exception());
             }
@@ -113,14 +117,13 @@ public:
 
 private:
     struct TOperation {
-        NThreading::TFuture<bool> Future;
+        NThreading::TFuture<void> Future;
         std::function<void()> Complete;
     };
 
     IThreadPool& Pool_;
-    const TRunner::TCancelled& Cancelled_;
-    const TMonotonic Deadline_;
     const std::shared_ptr<std::atomic<bool>> Stopped_ = std::make_shared<std::atomic<bool>>(false);
+    const TCheckCancelled CheckCancelled_;
     TAutoEvent Changed_;
     std::vector<TOperation> Pending_;
     std::exception_ptr Error_;
@@ -186,18 +189,26 @@ std::array<ui64, OperationCount> TRunner::Statistics() const {
     return Counters_;
 }
 
+void TRunner::PrepareDirectory(bool create) {
+    Client_.PrepareDirectory(Config_.Path, create, [this] {
+        Y_ENSURE(!Cancelled_(), "Scheme workload interrupted");
+    });
+}
+
 void TRunner::Init() {
     Y_ENSURE(!Cancelled_(), "Scheme workload interrupted");
     TThreadPool pool;
     pool.Start(std::min<ui64>(Threads_, Config_.InitialObjectCount()));
-    Client_.PrepareDirectory(Config_.Path, true);
+    PrepareDirectory(true);
     ui64 next = 0;
     Execute(pool, Cancelled_, [&](TPendingOperations& pending) {
         if (next == Config_.InitialObjectCount() || pending.Size() >= std::max(1u, Config_.CreateConcurrency)) {
             return false;
         }
         const auto object = Config_.InitialObject(next++);
-        pending.Start([this, object] { return Client_.Create(object); }, [this, type = object.Type] {
+        pending.Start([this, object](const auto& checkCancelled) {
+            return Client_.Create(object, checkCancelled);
+        }, [this, type = object.Type] {
             Count(type == EObjectType::Table ? EOperation::CreateTable : EOperation::CreateTopic);
         });
         return true;
@@ -209,7 +220,7 @@ void TRunner::Run(TDuration duration) {
     Y_ENSURE(!Cancelled_(), "Scheme workload interrupted");
     TThreadPool pool;
     pool.Start(std::min<ui64>(Threads_, std::max<ui64>(1, Config_.ObjectCount() + Config_.ListConcurrency)));
-    Client_.PrepareDirectory(Config_.Path, Config_.CreateConcurrency != 0);
+    PrepareDirectory(Config_.CreateConcurrency != 0);
     const ui64 objectCount = Config_.CreateConcurrency || Config_.AlterConcurrency || Config_.DescribeConcurrency
         ? Config_.ObjectCount() : 0;
     std::vector<EObjectState> states(objectCount);
@@ -219,8 +230,8 @@ void TRunner::Run(TDuration duration) {
             return false;
         }
         const ui64 index = next++;
-        pending.Start([&, index] {
-            return Client_.Inspect(Config_.Object(index)).Apply([&, index](const auto& result) {
+        pending.Start([&, index](const auto& checkCancelled) {
+            return Client_.Inspect(Config_.Object(index), checkCancelled).Apply([&, index](const auto& result) {
                 states[index] = result.GetValue();
             });
         }, [] {});
@@ -241,6 +252,7 @@ void TRunner::Run(TDuration duration) {
         Config_.DescribeConcurrency, Config_.ListConcurrency};
     std::array<ui32, KindCount> active{};
     size_t nextKind = Create;
+    EKind nextReady = Alter;
     const auto deadline = TMonotonic::Now() + duration;
     // One coordinator owns the queues; ALTER and DESCRIBE share the ready set,
     // so no object has overlapping operations. Directory listings are independent.
@@ -253,7 +265,9 @@ void TRunner::Run(TDuration duration) {
             }
             if (kind == List) {
                 ++active[kind];
-                pending.Start([this] { return Client_.List(Config_.Path); }, [&] {
+                pending.Start([this](const auto& checkCancelled) {
+                    return Client_.List(Config_.Path, checkCancelled);
+                }, [&] {
                     --active[List];
                     Count(EOperation::ListDirectory);
                 });
@@ -263,19 +277,27 @@ void TRunner::Run(TDuration duration) {
             if (queue.empty()) {
                 continue;
             }
+            if (kind != Create) {
+                // LIST can run while every object is busy. Keep the next turn for
+                // the other operation on ready objects unless its limit is full.
+                if (kind != nextReady && active[nextReady] < limits[nextReady]) {
+                    continue;
+                }
+                nextReady = kind == Alter ? Describe : Alter;
+            }
             const ui64 index = queue.front();
             queue.pop_front();
             ++active[kind];
             const bool add = states[index] == EObjectState::WithoutBatch;
             const auto object = Config_.Object(index);
-            pending.Start([this, object, kind, add] {
+            pending.Start([this, object, kind, add](const auto& checkCancelled) {
                 if (kind == Create) {
-                    return Client_.Create(object);
+                    return Client_.Create(object, checkCancelled);
                 }
                 if (kind == Describe) {
-                    return Client_.Describe(object);
+                    return Client_.Describe(object, checkCancelled);
                 }
-                return Client_.Alter(object, add);
+                return Client_.Alter(object, add, checkCancelled);
             }, [&, index, kind, add, type = object.Type] {
                 if (kind == Create) {
                     Count(type == EObjectType::Table ? EOperation::CreateTable : EOperation::CreateTopic);

@@ -10,6 +10,7 @@
 #include <util/stream/file.h>
 
 #include <algorithm>
+#include <exception>
 
 namespace NYdb::NConsoleClient {
 namespace {
@@ -29,7 +30,10 @@ public:
         config.Opts->AddLongOption("tables", "Target table count; overrides YAML.").RequiredArgument("N").StoreResult(&Tables_);
         config.Opts->AddLongOption("topics", "Target topic count; overrides YAML.").RequiredArgument("N").StoreResult(&Topics_);
         config.Opts->AddLongOption("partitions", "Initial partitions for all configured object groups; overrides YAML.").RequiredArgument("N").StoreResult(&Partitions_);
-        config.Opts->AddLongOption("operations", "Replace run operations and in-flight limits: create=N,alter=N,describe=N,list=N. Omitted operations are disabled.")
+        config.Opts->AddLongOption("operations", Init_
+            ? "Override YAML limits (create=N,alter=N,describe=N,list=N). Init always creates initial objects using only the create limit (default: 1)."
+            : "Replace YAML operations with a subset of create=N,alter=N,describe=N,list=N. "
+              "Only listed operations run. The default without configuration is create=1,alter=1, including column and consumer drops.")
             .RequiredArgument("NAME=N,...").StoreResult(&Operations_);
         config.Opts->AddLongOption('t', "threads", "Number of workload threads for preparing and starting operations.")
             .DefaultValue(NYdbWorkload::NScheme::DEFAULT_WORKLOAD_THREADS).StoreResult(&Threads_);
@@ -58,7 +62,11 @@ public:
             overrides.Operations = Operations_;
         }
         const TString yaml = config.ParseResult->Has("config") ? TFileInput(ConfigPath_).ReadAll() : TString("{}");
-        WorkloadConfig_ = NYdbWorkload::NScheme::ParseConfig(yaml, overrides);
+        try {
+            WorkloadConfig_ = NYdbWorkload::NScheme::ParseConfig(yaml, overrides);
+        } catch (const std::exception& e) {
+            throw TMisuseException() << "Invalid scheme workload configuration: " << e.what();
+        }
         Y_ENSURE(Threads_ > 0 && Threads_ <= NYdbWorkload::NScheme::MAX_WORKLOAD_THREADS,
             "--threads must be in [1, " << NYdbWorkload::NScheme::MAX_WORKLOAD_THREADS << "]");
         if (!Init_) {

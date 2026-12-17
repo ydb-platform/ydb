@@ -875,7 +875,6 @@ message GeneratedExpression {
     string expression = 1;
 
     // Determines whether generated values are stored or calculated on read.
-    // Defaults to MODE_VIRTUAL when omitted.
     Mode mode = 2;
 }
 

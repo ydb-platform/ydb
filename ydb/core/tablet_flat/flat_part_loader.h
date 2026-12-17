@@ -273,11 +273,9 @@ namespace NTable {
 
             explicit TLoaderEnv(
                 TVector<TIntrusivePtr<TPageCollection>> pageCollections,
-                bool shareMetadata = false,
-                TIntrusiveConstPtr<NPage::TExtBlobs> blobs = {})
+                bool shareMetadata = false)
                 : PageCollections(std::move(pageCollections))
                 , ShareMetadataEnabled(shareMetadata)
-                , Blobs(std::move(blobs))
             {}
 
             ui32 GetCollectionCount() const noexcept override {

@@ -32,22 +32,12 @@ namespace NTabletFlatExecutor {
             void* context, TArrayRef<NWriter::TWrittenPageCollection> collections, TPageCacheEventSender send) {
             auto* cachePages = static_cast<NSharedCache::TSharedCachePages*>(context);
             TVector<TIntrusivePtr<TPrivatePageCache::TPageCollection>> prebuilt;
-            TIntrusiveConstPtr<NTable::NPage::TExtBlobs> blobs;
             for (auto& collection : collections) {
                 auto cached = MakeIntrusive<TPrivatePageCache::TPageCollection>(collection.PageCollection);
                 auto event = MakeHolder<NSharedCache::TEvSaveCompactedPages>(collection.PageCollection);
                 auto gcList = cachePages->GCList;
                 const auto addPage = [&](NPageCollection::TLoadedPage& loaded, bool sticky) {
                     const auto& location = loaded.Location;
-                    if (location.Type == NTable::NPage::EPage::Globs) {
-                        Y_ENSURE(!blobs);
-                        const auto& source = collection.PageCollection->Label();
-                        blobs = MakeIntrusiveConst<NTable::NPage::TExtBlobs>(
-                            std::move(loaded.Data),
-                            NTable::NPage::TExtBlobs::CollectionLabel(source),
-                            NTable::NPage::TExtBlobs::TOrigin{ source, location });
-                        return;
-                    }
                     auto page = MakeIntrusive<NSharedCache::TPage>(
                         location.Offset, location.Size, location.Type, location.Crc32, nullptr);
                     page->ProvideBody(std::move(loaded.Data));
@@ -68,8 +58,7 @@ namespace NTabletFlatExecutor {
                 send(std::move(event));
                 prebuilt.push_back(std::move(cached));
             }
-            return MakeHolder<NTable::TLoader::TLoaderEnv>(
-                std::move(prebuilt), false, std::move(blobs));
+            return MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(prebuilt));
         }
 
         const NTable::TPrivatePartStore& PrivatePart(const NTable::TPartStore& partStore) {

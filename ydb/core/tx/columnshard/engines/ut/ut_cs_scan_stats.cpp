@@ -19,6 +19,7 @@
 
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/services/services.pb.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <reader/common_reader/iterator/constructor.h>
@@ -867,48 +868,39 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
 }
 
 Y_UNIT_TEST_SUITE(TAssemblerChunkStatsTest) {
-    Y_UNIT_TEST(ObservesSerializedChunksWithoutChangingAssembly) {
+    Y_UNIT_TEST_TWIN(ObservesSerializedChunksWithoutChangingAssembly, CompressedSchema) {
         using namespace NArrow::NAccessor;
         using namespace NArrow::NSerialization;
 
         constexpr ui32 columnId = 7;
         const auto field = arrow::field("value", arrow::uint64());
         const auto constructor = TConstructorContainer::GetDefaultConstructor();
-        const auto makeLoader = [&](arrow::Compression::type codec) {
-            return std::make_shared<TColumnLoader>(
-                TSerializerContainer(std::make_shared<TNativeSerializer>(codec)), constructor, field, nullptr, columnId);
-        };
-
-        struct {
-            const char* Codec;
-            std::shared_ptr<TColumnLoader> Loader;
-            ui64 InputBytes = 0;
-            ui64 OutputBytes = 0;
-        } codecs[] = {
-            { "UNCOMPRESSED", makeLoader(arrow::Compression::UNCOMPRESSED) },
-            { "LZ4", makeLoader(arrow::Compression::LZ4_FRAME) },
-        };
+        const auto serializer = CompressedSchema ? TNativeSerializer::GetFast() : TNativeSerializer::GetUncompressed();
+        const auto loader = std::make_shared<TColumnLoader>(serializer, constructor, field, nullptr, columnId);
+        // The report describes the schema even when the writer used a different codec.
+        const TColumnLoader writer(TNativeSerializer::GetUncompressed(), constructor, field, nullptr, columnId);
+        ui64 inputBytes = 0;
+        ui64 outputBytes = 0;
 
         std::vector<NAssembling::TAssembleBlobInfo> blobs;
         std::vector<std::shared_ptr<IChunkedArray>> original;
         ui32 totalRows = 0;
-        for (const auto& [rows, codecIndex] : { std::pair{ 32u, 0u }, std::pair{ 48u, 1u }, std::pair{ 64u, 0u } }) {
+        for (const ui32 rows : { 32u, 48u, 64u }) {
             TTrivialArray::TPlainBuilder<arrow::UInt64Type> builder;
             for (ui32 i = 0; i < rows; ++i) {
                 builder.AddValue(i, static_cast<ui64>(rows + i % 2));
             }
             original.emplace_back(builder.Finish(rows));
-            auto& expected = codecs[codecIndex];
-            auto chunk = constructor.SerializeToBlobAndMeta(original.back(), expected.Loader->BuildAccessorContext(rows));
-            expected.InputBytes += chunk.Blob.size();
-            expected.OutputBytes += original.back()->GetRawSizeVerified();
+            auto chunk = constructor.SerializeToBlobAndMeta(original.back(), writer.BuildAccessorContext(rows));
+            inputBytes += chunk.Blob.size();
+            outputBytes += original.back()->GetRawSizeVerified();
             blobs.emplace_back(chunk.Blob);
             blobs.back().SetExpectedRecordsCount(rows);
             blobs.back().SetAdditionalAccessorData(std::move(chunk.Meta));
             totalRows += rows;
         }
         std::vector<NAssembling::TPreparedColumn> columns;
-        columns.emplace_back(std::move(blobs), codecs[1].Loader);
+        columns.emplace_back(std::move(blobs), loader);
         const NAssembling::TPreparedBatchData prepared(std::move(columns), totalRows);
 
         for (const bool deferred : { false, true }) {
@@ -918,23 +910,18 @@ Y_UNIT_TEST_SUITE(TAssemblerChunkStatsTest) {
             NColumnShard::TAssembleDetails assemblerStats;
             const auto observed = prepared.AssembleToGeneralContainer(sequential, &assemblerStats);
             UNIT_ASSERT_C(observed.IsSuccess(), observed.GetErrorMessage());
-            const auto& reportedColumns = assemblerStats.GetColumns();
-            UNIT_ASSERT_VALUES_EQUAL(reportedColumns.size(), std::size(codecs));
-            for (const auto& expected : codecs) {
-                const auto column = std::ranges::find_if(reportedColumns, [&](const auto& value) {
-                    return value.HasCodec() && value.GetCodec() == expected.Codec;
-                });
-                UNIT_ASSERT(column != reportedColumns.end());
-                UNIT_ASSERT_VALUES_EQUAL(column->GetColumnId(), columnId);
-                UNIT_ASSERT_VALUES_EQUAL(column->EncodingsSize(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(column->GetEncodings(0), "PLAIN");
-                UNIT_ASSERT_VALUES_EQUAL(column->GetInputBytes().GetCount(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(column->GetInputBytes().GetSum(), expected.InputBytes);
-                UNIT_ASSERT_VALUES_EQUAL(column->HasOutputBytes(), !deferred);
-                if (!deferred) {
-                    UNIT_ASSERT_VALUES_EQUAL(column->GetOutputBytes().GetCount(), 1);
-                    UNIT_ASSERT_VALUES_EQUAL(column->GetOutputBytes().GetSum(), expected.OutputBytes);
-                }
+            UNIT_ASSERT_VALUES_EQUAL(assemblerStats.ColumnsSize(), 1);
+            const auto& column = assemblerStats.GetColumns(0);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetColumnId(), columnId);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetCodec(), CompressedSchema ? "LZ4" : "UNCOMPRESSED");
+            UNIT_ASSERT_VALUES_EQUAL(column.EncodingsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(0), "PLAIN");
+            UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetSum(), inputBytes);
+            UNIT_ASSERT_VALUES_EQUAL(column.HasOutputBytes(), !deferred);
+            if (!deferred) {
+                UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetCount(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetSum(), outputBytes);
             }
             const auto reported = assemblerStats.SerializeAsString();
             const auto& actual = observed.GetResult()->GetColumnVerified(0);

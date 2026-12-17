@@ -44,6 +44,20 @@ class TViewer : public TActorBootstrapped<TViewer> {
     void Handle(NMon::TEvHttpInfo::TPtr ev) {
         const auto& params = ev->Get()->Request.GetParams();
         if (params.Get("format") != "json") {
+            TStringBuf uri = ev->Get()->Request.GetUri();
+            if (uri.Before('?') == "/actors/metrics/" && uri.find_first_of("\r\n") == TStringBuf::npos) {
+                // The handler lookup strips the slash, but the browser still uses it
+                // to resolve relative URLs. A relative redirect keeps /node/<id>.
+                TStringBuilder response;
+                response << "HTTP/1.1 302 Found\r\nLocation: ../metrics";
+                if (size_t query = uri.find('?'); query != TStringBuf::npos) {
+                    response << uri.SubStr(query);
+                }
+                response << "\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n";
+                Send(ev->Sender, new NMon::TEvHttpInfoRes(response, ev->Get()->SubRequestId,
+                    NMon::IEvHttpInfoRes::Custom), 0, ev->Cookie);
+                return;
+            }
             Send(ev->Sender, new NMon::TEvHttpInfoRes(
                 (params.Get("page") == "overview" || params.Get("page") == "dashboard")
                     ? RenderOverviewPage() : RenderPage(),

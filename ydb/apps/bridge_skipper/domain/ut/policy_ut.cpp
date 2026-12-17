@@ -642,10 +642,18 @@ Y_UNIT_TEST_SUITE(BridgeSkipperPolicy) {
         TConfirmations confirmations;
         std::map<TString, TPileVerdict> verdicts = {{"a", Verdict(EPileVerdict::Failed)}};
         confirmations.Update(ViewAt(7), verdicts, At(100));
-        verdicts["a"] = Verdict(EPileVerdict::Lost, 120);
+        verdicts["a"] = Verdict(EPileVerdict::Lost, 110);
         confirmations.Update(ViewAt(7), verdicts, At(110));
+        UNIT_ASSERT(!confirmations.IsConfirmed("a", TDuration::Seconds(20)));
+
+        verdicts["a"].NewestEvidenceSentAt = At(119);
+        confirmations.Update(ViewAt(7), verdicts, At(120));
+        UNIT_ASSERT(!confirmations.IsConfirmed("a", TDuration::Seconds(20)));
+
+        verdicts["a"].NewestEvidenceSentAt = At(120);
+        confirmations.Update(ViewAt(7), verdicts, At(121));
         UNIT_ASSERT(confirmations.IsConfirmed("a", TDuration::Seconds(20)));
-        ui64 now = 120;
+        ui64 now = 130;
         for (const auto nonDown : {EPileVerdict::Unknown, EPileVerdict::Healthy, EPileVerdict::Replicating}) {
             verdicts["a"].Verdict = nonDown;
             confirmations.Update(ViewAt(7), verdicts, At(now));

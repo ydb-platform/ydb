@@ -461,8 +461,8 @@ message TKqpVectorSearchSettings {
 
     reserved 30;
     optional uint32 HnswEfSearch = 31 [default = 15];
-    optional double HnswAdaptiveProbeRatio = 34 [default = 0];
-    optional uint32 HnswAdaptiveOneProbeEfSearch = 35 [default = 0];
+    optional double HnswAdaptiveProbeRatio = 32 [default = 0];
+    optional uint32 HnswAdaptiveOneProbeEfSearch = 33 [default = 0];
 }
 
 message TKqpTaskInfo {

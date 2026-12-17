@@ -94,7 +94,7 @@ class YdbMixedWorkload(WorkloadBase):
     def clean(self):
         self.cmd_run(self.get_command_prefix(subcmds=['clean']))
 
-    def __loop(self):
+    def run(self):
         upload_commands = [self.get_bulk_upsert_cmd()]
         upload_select_commands = [self.get_bulk_upsert_cmd(), self.get_select_cmd()]
         upload_select_update_commands = [self.get_bulk_upsert_cmd(), self.get_select_cmd(), self.get_update_cmd()]
@@ -106,5 +106,4 @@ class YdbMixedWorkload(WorkloadBase):
                     future.result()
 
     def get_workload_thread_funcs(self):
-        r = [self.__loop]
-        return r
+        return [self.run]

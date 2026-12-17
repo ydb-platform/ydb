@@ -6,7 +6,9 @@
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -112,6 +114,61 @@ bool DstExists(TSchemaSyncEnv& env, const TString& path) {
 
 bool HasOwnerMark(TSchemaSyncEnv& env, const TString& path) {
     return env.Destination.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().HasOwnerPathId();
+}
+
+// Lists each topic consumer by its public name with no _ydb_replication_consumer marker, as a federated source may.
+class TUnmarkTopicConsumers: public TDecorator {
+public:
+    using TDecorator::TDecorator;
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvSchemaRoundResult::EventType) {
+            for (auto& seen : ev->Get<TEvPrivate::TEvSchemaRoundResult>()->Objects) {
+                if (seen.Kind == TReplication::ETargetKind::Topic) {
+                    for (auto& consumer : seen.Streams) {
+                        consumer = NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(consumer));
+                    }
+                    seen.ReplicationConsumer.clear();
+                }
+            }
+        }
+        return true;
+    }
+};
+
+class TDecoratorInstaller: public TActorRunnableItem::TImpl<TDecoratorInstaller> {
+public:
+    explicit TDecoratorInstaller(THolder<IActor> installer)
+        : Installer(std::move(installer))
+    {}
+
+    void DoRun(IActor* controller) noexcept {
+        const std::unique_ptr<TDecoratorInstaller> self(this);
+        if (controller) {
+            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
+        }
+    }
+
+private:
+    THolder<IActor> Installer;
+};
+
+// Swaps the decorator in on the controller's mailbox: observers miss its self-sent events on real threads.
+template <typename TDecoratorType>
+void DecorateController(TSchemaSyncEnv& env) {
+    auto& runtime = env.Destination.GetRuntime();
+    const auto controller = ResolveTablet(runtime, env.ControllerId);
+    const auto installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([controller] {
+        auto& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> decorator(new TDecoratorType(THolder<IActor>(mailbox.DetachActor(controller.LocalId()))));
+        DoActorInit(TActivationContext::ActorSystem(), decorator.Get(), controller, {});
+        mailbox.AttachActor(controller.LocalId(), decorator.Release());
+    }, installed));
+    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TDecoratorInstaller(std::move(installer));
+    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
 }
 
 // Holds the table navigates of one path (the poller's destination describe) while closed;
@@ -885,6 +942,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
     }
 
     // The legacy controller does not follow partitions: adoption must not take the source count as applied.
+    // A federated source may list our consumer as shared/<name> with the marker cleared: not proof of a new source.
+    Y_UNIT_TEST(LegacyTopicWithUnmarkedPrefixedConsumerKeepsDestination) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+
+        // No topic joins until the decorator is in: the controller boots straight into a round.
+        auto& flags = env.Destination.GetRuntime().GetAppData().FeatureFlags;
+        flags.SetEnableTopicReplication(false);
+        StartCatalog(env, true);
+        {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 0, desc.ShortDebugString());
+        }
+        DecorateController<TUnmarkTopicConsumers>(env);
+        flags.SetEnableTopicReplication(true);
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "unrelated"), NMsgBusProxy::MSTATUS_OK); // a new version walks
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        for (int i = 0; i < 600; ++i) {
+            desc = env.Describe();
+            if (desc.GetSchemaSync().ObjectsSize() == 1
+                && desc.GetSchemaSync().GetObjects(0).GetIssue().Contains("Cannot tell whether the source topic"))
+            {
+                break;
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_C(desc.GetSchemaSync().ObjectsSize() == 1
+            && desc.GetSchemaSync().GetObjects(0).GetIssue().Contains("Cannot tell whether the source topic"), desc.ShortDebugString());
+        env.WaitRound();
+        env.WaitRound();
+        desc = env.Describe();
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_C(desc.GetSchemaSync().GetObjects(0).GetState() != NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING,
+            desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
+        env.WriteTopic(env.Source, SrcTopic, {"b"});
+        env.WaitFor([&] { return DstEndOffset(env) == 2u; }, "mirror still running");
+    }
+
     Y_UNIT_TEST(LegacyTopicPartitionGrowthFollowedOnAdoption) {
         TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
         env.WriteTopic(env.Source, SrcTopic, {"a"});

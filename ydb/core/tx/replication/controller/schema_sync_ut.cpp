@@ -121,6 +121,12 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         // first-class source: an application consumer shared/c1 is not c1
         UNIT_ASSERT(!IsTopicConsumerListed({"shared/c1"}, "", "c1"));
         UNIT_ASSERT(!IsTopicConsumerListed({"shared/c1", "r"}, "r", "c1"));
+        // prefixed only and unmarked: neither listed nor missing
+        UNIT_ASSERT(IsTopicConsumerUnmarked({"shared/c1"}, "", "c1"));
+        UNIT_ASSERT(IsTopicConsumerUnmarked({"shared/c1", "r"}, "r", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"shared/c1"}, "shared/c1", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"c1", "shared/c1"}, "", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"other"}, "", "c1"));
     }
 
     Y_UNIT_TEST(NotReplicatedIndexes) {

@@ -385,6 +385,14 @@ private:
             ? IsTopicConsumerListed(seen.Streams, seen.ReplicationConsumer, target->GetStreamConsumerName())
             : IsIn(seen.Streams, target->GetStreamName());
         const bool streamReady = target->GetStreamState() == TReplication::EStreamState::Ready;
+        if (streamReady && !streamSeen && target->GetKind() == TReplication::ETargetKind::Topic
+            && IsTopicConsumerUnmarked(seen.Streams, seen.ReplicationConsumer, target->GetStreamConsumerName()))
+        {
+            // Neither the same source nor a new one: replacing could drop a healthy mirror, so the target stays as is.
+            row.Issue = TStringBuilder() << "Cannot tell whether the source topic is still replicated: consumer "
+                << target->GetStreamConsumerName() << " is not marked by _ydb_replication_consumer";
+            return true;
+        }
         if (streamReady && !streamSeen && !Ev->Get()->LegacyReadyStreams.contains(target->GetId())) {
             AdoptionDeferred.insert(target->GetId());
             return true; // Ready after the describe: a pending row makes the next walk confirm it

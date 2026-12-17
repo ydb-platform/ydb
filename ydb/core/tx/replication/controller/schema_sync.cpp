@@ -114,9 +114,18 @@ ui64 CountFailedTargets(const TReplication& replication) {
     return count;
 }
 
+static TString TopicConsumerPublicName(const TString& consumer) {
+    return TString(NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(consumer)));
+}
+
 bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked, const TString& consumer) {
-    const TString publicName(NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(consumer)));
+    const auto publicName = TopicConsumerPublicName(consumer);
     return IsIn(listed, consumer) || (publicName == marked && IsIn(listed, publicName));
+}
+
+bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer) {
+    const auto publicName = TopicConsumerPublicName(consumer);
+    return !IsIn(listed, consumer) && publicName != marked && IsIn(listed, publicName);
 }
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {

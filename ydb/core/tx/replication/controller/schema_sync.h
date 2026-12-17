@@ -86,6 +86,8 @@ ui64 CountFailedTargets(const TReplication& replication); // destination or sour
 
 // A federated source lists a topic consumer by its public name, e.g. shared/<name>; that form counts only when marked as replication's.
 bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked, const TString& consumer);
+// Listed only by its public name, not marked: a federated source after the marker was cleared, or an unrelated consumer.
+bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

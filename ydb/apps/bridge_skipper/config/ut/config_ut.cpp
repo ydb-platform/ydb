@@ -132,6 +132,19 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
         Reject("cluster_id: c\nendpoints: {a: [grpc://a:1, grpc://a:01]}\n", "duplicate endpoint");
     }
 
+    Y_UNIT_TEST(DetectsEquivalentIpv6EndpointsWithoutRewritingThem) {
+        Reject(
+            "cluster_id: c\nendpoints: {a: ['grpc://[2001:DB8:0:0:0:0:0:1]:2135'], b: ['grpc://[2001:db8::1]:2135']}\n",
+            "duplicate endpoint");
+        const auto config = ParseConfig(
+            "cluster_id: c\nendpoints: {"
+            "a: ['grpc://[2001:DB8:0:0:0:0:0:1]:2135'], "
+            "b: ['grpc://[2001:db8::1]:2136', 'grpc://[2001:db8::2]:2135']}\n");
+        const auto& endpoint = config.Endpoints.at("a").front();
+        UNIT_ASSERT_VALUES_EQUAL(endpoint.Uri, "grpc://[2001:DB8:0:0:0:0:0:1]:2135");
+        UNIT_ASSERT_VALUES_EQUAL(endpoint.Host, "[2001:DB8:0:0:0:0:0:1]");
+    }
+
     Y_UNIT_TEST(EveryTimingConstraintHasBoundaryCoverage) {
         Reject(Minimal("timing: {read_timeout_seconds: 7}\n"), "state_poll_interval_seconds + read_timeout_seconds < evidence_ttl_seconds");
         Reject(Minimal("timing: {state_poll_interval_seconds: 7}\n"), "state_poll_interval_seconds + read_timeout_seconds < evidence_ttl_seconds");

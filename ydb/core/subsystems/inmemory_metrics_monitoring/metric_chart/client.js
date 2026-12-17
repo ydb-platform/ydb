@@ -25,7 +25,8 @@ export function parseQuery(source) {
 export function formatQuery(query){return query.metric+'{'+query.filters.map(f=>JSON.stringify(f.label)+f.op+JSON.stringify(f.value)).join(', ')+'}';}
  function globMatch(value,pattern){
   return pattern.split('|').some(part=>{let i=0,j=0,star=-1,retry=0;
-   while(i<value.length){if(j<part.length&&(part[j]==='?'||part[j]===value[i])){i++;j++;}else if(part[j]==='*'){star=j++;retry=i;}else if(star>=0){j=star+1;i=++retry;}else return false;}
+   // A pattern star is a wildcard even when the current value character is '*'.
+   while(i<value.length){if(part[j]==='*'){star=j++;retry=i;}else if(j<part.length&&(part[j]==='?'||part[j]===value[i])){i++;j++;}else if(star>=0){j=star+1;i=++retry;}else return false;}
    while(part[j]==='*')j++;return j===part.length;
   });
  }

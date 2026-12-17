@@ -1,5 +1,6 @@
 #include "kqp_rbo_utils.h"
 #include "kqp_operator.h"
+#include "copy_logical_subtree.h"
 
 namespace NKikimr {
 namespace NKqp {
@@ -121,6 +122,11 @@ TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, cons
 
 bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx) {
     return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
+}
+
+bool CanEvaluateRowReadLimit(const TExpression& limit) {
+    // The source evaluates the count independently of the final limit, before any rows are available.
+    return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());
 }
 
 bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {

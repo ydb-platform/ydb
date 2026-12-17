@@ -946,31 +946,22 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     }
     Props.Metadata->SourceStatsColumns.IntersectWith(outputs);
 
-    NKqp::EJoinAlgoType algo = Props.JoinAlgo.has_value() ? *Props.JoinAlgo : NKqp::EJoinAlgoType::Undefined;
-    if (algo == NKqp::EJoinAlgoType::MapJoin) {
-        // Build side is always right (broadcast), so left-family output keeps the left distribution.
-        // For right-family joins be conservative: output rows are right-side rows, so left-side
-        // shuffling is not a valid distribution claim for the result.
-        const bool rightSided = (JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly");
+    // Unmatched rows from different tasks can all have NULLs in the opposite
+    // side's keys. Neither side alone partitions a full or exclusion join.
+    if (JoinKind == "Full" || JoinKind == "Exclusion") {
+        return;
+    }
+
+    const bool rightSided = JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly";
+    if (joinAlgo == NKqp::EJoinAlgoType::MapJoin) {
+        // The broadcast right side cannot provide an output partitioning.
         if (!rightSided) {
             Props.Metadata->ShuffledByColumns = GetLeftInput()->Props.Metadata->ShuffledByColumns;
         }
-    } else if (algo == NKqp::EJoinAlgoType::GraceJoin) {
-        // Both sides will be partitioned by their respective join keys,
-        // but the columns by which they are shuffled may not survive after the join.
+    } else if (joinAlgo == NKqp::EJoinAlgoType::GraceJoin) {
+        // Use keys from a side whose rows are never NULL-padded.
+        // TODO: Store an ordering ID to retain equivalent keys after a projection.
 
-        // For example, if you do a right semi join, the columns from the right
-        // table won't be available.
-
-        // For consistency, we'll take join keys from the right table for the "right"
-        // family of joins (including ones like a simple right join in which
-        // we can probably take either) and columns from the left keys otherwise.
-
-        // TODO: Later down the line, we should store ordering id instead of a column
-        // list. This will allow us to not discard compatible joins, when one of
-        // the equal columns is dropped by a projection later.
-
-        bool rightSided = (JoinKind == "Right" || JoinKind == "RightSemi" || JoinKind == "RightOnly");
         // Describe the shuffle stage assignment performs: CBO's key order when it
         // chose one (join key pairs have no order), the input's own distribution
         // when that side's shuffle was eliminated.

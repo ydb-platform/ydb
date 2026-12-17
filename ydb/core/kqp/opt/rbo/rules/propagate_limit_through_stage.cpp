@@ -8,8 +8,7 @@ namespace {
 // As in the old optimizer, an unsorted datashard read takes the limit right over it. The read actor of each task stops
 // at the limit, and the read runs one shard at a time, so it stops reading shards once it has the rows.
 bool CanPushLimitToRowRead(const TOpLimit& limit, const TOpRead& read, TRBOContext& ctx) {
-    const auto count = limit.GetLimitCond().GetExpressionBody();
-    if (read.SortDir != ESortDir::None || read.Parents.size() != 1 || (!TCoUint64::Match(count.Get()) && !TCoParameter::Match(count.Get()))) {
+    if (read.SortDir != ESortDir::None || read.Parents.size() != 1 || !CanEvaluateRowReadLimit(limit.GetLimitCond())) {
         return false;
     }
     const auto& kqpCtx = ctx.KqpCtx;
@@ -109,7 +108,7 @@ TIntrusivePtr<IOperator> TPropagateLimitThroughStageRule::SimpleMatchAndApply(co
         return MakeIntrusive<TOpLimit>(limitInput, limit->Pos, limitProps, limit->GetLimitCond(), limit->GetLimitPhase());
     } else if (CanPushLimitToRead(limit, limitInput, ctx)) {
         const auto read = CastOperator<TOpRead>(limitInput);
-        const auto limitCond = limit->GetLimitCond().Node->ChildPtr(1);
+        const auto limitCond = limit->GetLimitCond().GetExpressionBody();
         return MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable, read->OlapFilterLambda, limitCond,
                                       read->RangeInfo, read->OriginalPredicate, read->SortDir, read->Props, read->Pos, read->RequireSortedRead);
     }

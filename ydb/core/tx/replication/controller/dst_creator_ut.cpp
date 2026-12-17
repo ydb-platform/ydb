@@ -220,6 +220,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         // Discovery must let a switchover graph reach the creator's compatibility check.
         for (const bool switchover : {false, true}) {
             NKikimrReplication::TReplicationConfig config;
+            config.MutableSrcConnectionParams()->SetEndpoint(env.GetEndpoint());
+            config.MutableSrcConnectionParams()->SetDatabase(env.GetDatabase());
             config.MutableConsistencySettings()->MutableRow();
             if (switchover) {
                 config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
@@ -276,7 +278,13 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             {"different split boundary", [&](auto& source) {
                 partition(source, 2)->mutable_key_range()->set_to_bound("different");
                 partition(source, 3)->mutable_key_range()->set_from_bound("different");
-            }, {}},
+            }, "key range mismatch"},
+            {"missing lower bound", [&](auto& source) {
+                partition(source, 3)->mutable_key_range()->clear_from_bound();
+            }, "key range mismatch at partition 3"},
+            {"missing upper bound", [&](auto& source) {
+                partition(source, 2)->mutable_key_range()->clear_to_bound();
+            }, "key range mismatch at partition 2"},
             {"duplicate", [&](auto& source) { partition(source, 1)->set_partition_id(0); }, "duplicate source partition ID"},
         };
         for (const auto& test : cases) {

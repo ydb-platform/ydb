@@ -802,25 +802,19 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         }
     }
 
-    Y_UNIT_TEST(Stage2ParticipationNeedsAReportAndABindingReportCounts) {
+    Y_UNIT_TEST(BindingReportEstablishesStage2Participation) {
         TScenario s;
         s.Cluster.Piles["b"] = EPileState::NotSynchronized;
-        s.Replies.SelfChecks.front().Classification = Classify("stage2");
-        for (const bool binding : {false, true}) {
-            if (binding) {
-                s.AddConnectivity("a", true, false);
-                s.Replies.Connectivity.front().Report.BindingInProgress = true;
-            }
-            const auto evaluation = s.Evaluate();
-            UNIT_ASSERT(evaluation.Participating.contains("b"));
-            if (binding) {
-                AssertVerdict(evaluation, "b", EPileVerdict::Failed);
-                UNIT_ASSERT_VALUES_EQUAL(evaluation.Connectivity.size(), 1);
-            } else {
-                AssertVerdict(evaluation, "b", EPileVerdict::Failed);
-            }
-            UNIT_ASSERT(!s.State.CleanSince.contains("b"));
-        }
+        // The default clean BSC reply has no part for b.
+        auto evaluation = s.Evaluate();
+        UNIT_ASSERT(evaluation.Participation.contains("b"));
+        UNIT_ASSERT(!evaluation.Participation.at("b").Value.has_value());
+
+        s.AddConnectivity("a", true, false);
+        s.Replies.Connectivity.front().Report.BindingInProgress = true;
+        evaluation = s.Evaluate();
+        UNIT_ASSERT(evaluation.Participation.contains("b"));
+        UNIT_ASSERT(evaluation.Participation.at("b").Value == std::optional<bool>(true));
     }
 
     Y_UNIT_TEST(BindingNegativeDoesNotProveStageOne) {

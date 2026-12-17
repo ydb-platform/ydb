@@ -585,6 +585,7 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         };
         const auto result = decode();
         UNIT_ASSERT_VALUES_EQUAL(result.Error, "");
+        UNIT_ASSERT_VALUES_EQUAL(result.Endpoints.size(), 3);
         std::set<TString> addresses;
         for (const auto& item : result.Endpoints) {
             addresses.insert(item.Endpoint.Uri);

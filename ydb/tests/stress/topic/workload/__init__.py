@@ -26,7 +26,7 @@ class StartFromOffsetsEventHandler(ydb.TopicReaderEvents.EventHandler):
 
 class YdbTopicWorkload(WorkloadBase):
     def __init__(self, endpoint, database, duration, consumers, producers, tables_prefix, *, limit_memory_usage=False, config=None,
-                 chunk_index=None, chunk_size=None, cli_path=None):
+                 chunk_index=None, chunk_size=None):
         super().__init__(None, tables_prefix, 'topic', None)
         self.topic_directory = tables_prefix
         self.endpoint = endpoint
@@ -40,10 +40,7 @@ class YdbTopicWorkload(WorkloadBase):
         self.tempdir = None
         self.driver = None
         self._executor = CommandExecutor()
-        if cli_path is None:
-            self._unpack_resource('ydb_cli')
-        else:
-            self.cli_path = cli_path
+        self._unpack_resource('ydb_cli')
         self.chunk_index = chunk_index
         self.chunk_size = chunk_size
 
@@ -93,7 +90,7 @@ class YdbTopicWorkload(WorkloadBase):
         self.cmd_run([*self._get_cli_common_args(), 'scheme', 'mkdir', self.topic_directory])
 
     def remove_directory(self):
-        self.cmd_run([*self._get_cli_common_args(), 'scheme', 'rmdir', '--recursive', '--force', self.topic_directory])
+        self.cmd_run([*self._get_cli_common_args(), 'scheme', 'rmdir', self.topic_directory])
 
     def _create_test_topic(self, topic_name, consumers=None, partitions=None,
                            partitions_per_tablet=None,
@@ -967,21 +964,6 @@ class YdbTopicWorkload(WorkloadBase):
 
         # Удаляем тестовый топик
         self._cleanup_test_topic(topic_name)
-
-    def run_with_shared_duration(self):
-        scenarios = self.get_workload_thread_funcs()
-        original_duration = self.duration
-        deadline = time.monotonic() + int(original_duration)
-        try:
-            for i, scenario in enumerate(scenarios):
-                # Include time spent in setup, draining and validation when
-                # budgeting the remaining scenarios on this host.
-                remaining = deadline - time.monotonic()
-                self.duration = str(max(1, int(remaining / (len(scenarios) - i))))
-                logger.info("Starting %s with %s seconds of load", scenario.__name__, self.duration)
-                scenario()
-        finally:
-            self.duration = original_duration
 
     def get_workload_thread_funcs(self):
         tests = [

@@ -65,6 +65,23 @@ static bool ParseMonUnsigned(const TCgiParameters& params, const TString& name, 
         && TryFromString(text, value);
 }
 
+// Absence keeps the caller's default; a supplied flag must have an explicit meaning.
+static bool ParseMonBool(const TCgiParameters& params, const TString& name, bool& value, bool required = false) {
+    if (!params.contains(name)) {
+        return !required;
+    }
+    const auto& text = params.Get(name);
+    if (text == "1" || text == "true") {
+        value = true;
+        return true;
+    }
+    if (text == "0" || text == "false") {
+        value = false;
+        return true;
+    }
+    return false;
+}
+
 // These handlers answer through NMon::TEvRemoteJsonInfoRes instead of this helper:
 //   * TTxMonEvent_TabletAvailability
 //   * TTxMonEvent_ResetTablet
@@ -4656,8 +4673,9 @@ public:
             }
         }
         StoragePool = params.Get("storagePool");
-        DryRun = FromStringWithDefault(params.Get("dryRun"), DryRun);
-        Wait = FromStringWithDefault(params.Get("wait"), Wait);
+        if (!ParseMonBool(params, "dryRun", DryRun) || !ParseMonBool(params, "wait", Wait)) {
+            Error = "dryRun and wait must be 0, 1, false or true when supplied";
+        }
         if (!ParseMonUnsigned(params, "inflight", MaxInFlight) || MaxInFlight < 1 || MaxInFlight > 10) {
             Error = "inflight must be an integer between 1 and 10";
         }
@@ -5147,6 +5165,8 @@ public:
     const TActorId Source;
     TSubDomainKey DomainId;
     bool Stop = true;
+    bool ValidStop = false;
+    bool Applied = false;
 
     TTxMonEvent_StopDomain(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -5158,7 +5178,7 @@ public:
         ui64 ssId = FromStringWithDefault<ui64>(cgi.Get("ss"), 0);
         ui64 pathId = FromStringWithDefault<ui64>(cgi.Get("path"), 0);
         DomainId = {ssId, pathId};
-        Stop = FromStringWithDefault(cgi.Get("stop"), Stop);
+        ValidStop = ParseMonBool(cgi, "stop", Stop);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_STOP_TABLET; }
@@ -5168,11 +5188,16 @@ public:
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
             return true;
         }
+        if (!ValidStop) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"stop must be 0, 1, false or true when supplied"})"));
+            return true;
+        }
         TDomainInfo* domain = Self->FindDomain(DomainId);
         if (domain != nullptr) {
             NIceDb::TNiceDb db(txc.DB);
             db.Table<Schema::SubDomain>().Key(DomainId).Update<Schema::SubDomain::Stopped>(Stop);
             domain->Stopped = Stop;
+            Applied = true;
             for (const auto& [tabletId, tablet] : Self->Tablets) {
                 if (tablet.NodeFilter.ObjectDomain == DomainId) {
                     if (Stop) {
@@ -5194,6 +5219,9 @@ public:
     }
 
     void Complete(const TActorContext&) override {
+        if (!Applied) {
+            return;
+        }
         if (Stop) {
             Self->ProcessPendingStopTablet();
         } else {
@@ -6891,7 +6919,7 @@ public:
         TStringStream out;
         out << "<div>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
-        out << "<form id='dynamicForm' method='POST'>";
+        out << "<form id='dynamicForm' method='POST' onsubmit='event.preventDefault(); prepareAndSubmit();'>";
         out << R"(
             <div class="form-group">
                 <label for='page' style='display:block'>Operation type</label>
@@ -6920,6 +6948,9 @@ public:
                 </select>
                 <input type="text" id="custom_page" name="custom_page"
                        style='display:none'>
+                <p>Flags for these commands accept 0, 1, false or true. SetDown requires a custom down parameter;
+                    SetFreeze requires freeze. MoveData defaults to dryRun=0 and wait=0 when omitted.
+                    StopDomain defaults to stop=1 when omitted.</p>
                 <p id="migrationHelp" style="display:none">InitMigration sends JSON. To filter the migration,
                     add a custom parameter named MigrationFilter with a JSON object as its value.</p>
             </div>
@@ -6946,7 +6977,7 @@ public:
             </div>
         )";
 
-        out << "<button type='button' class='btn btn-info' onclick='prepareAndSubmit()'>Send request</button>";
+        out << "<button id='sendRequest' type='submit' class='btn btn-info'>Send request</button>";
 
         out << "</form></div>";
 
@@ -6954,6 +6985,13 @@ public:
         out << "var hiveId = '" << Self->TabletID() << "';";
 
         out << R"(
+                var manualRequestInFlight = false;
+
+                function setManualRequestInFlight(inFlight) {
+                    manualRequestInFlight = inFlight;
+                    document.getElementById('sendRequest').disabled = inFlight;
+                }
+
                 function toggleCustomInput() {
                     const pageSelect = document.getElementById('page');
                     const customInput = document.getElementById('custom_page');
@@ -7002,7 +7040,7 @@ public:
                             } else {
                                 data[key] = value;
                             }
-                        } else {
+                        } else if (key !== 'wait' || value !== '') {
                             data[key] = value;
                         }
                     }
@@ -7010,7 +7048,7 @@ public:
                     const values = formData.getAll('value[]');
 
                     for (let i = 0; i < keys.length; i++) {
-                        if (keys[i].trim() && values[i].trim()) {
+                        if (keys[i].trim()) {
                             data[keys[i]] = values[i];
                         }
                     }
@@ -7018,17 +7056,24 @@ public:
                 }
 
                 function sendPostRequest(data) {
+                    if (manualRequestInFlight) {
+                        return;
+                    }
+
                     const options = {
                         url: ('?TabletID=' + hiveId),
                         method: 'POST',
                         data: data,
                         dataType: 'json',
-                        success: function(d) {
-                            alert(JSON.stringify(d));
+                        success: function(d, textStatus, xhr) {
+                            alert(xhr.responseText);
                         },
                         error: function(xhr) {
                             const response = xhr.responseJSON;
                             alert(response && response.error ? response.error : 'Request failed (HTTP ' + xhr.status + ')');
+                        },
+                        complete: function() {
+                            setManualRequestInFlight(false);
                         }
                     };
                     if (data.page === 'InitMigration') {
@@ -7049,7 +7094,13 @@ public:
                             options.data = '{"MigrationFilter":' + data.MigrationFilter + '}';
                         }
                     }
-                    $.ajax(options);
+                    setManualRequestInFlight(true);
+                    try {
+                        $.ajax(options);
+                    } catch (error) {
+                        setManualRequestInFlight(false);
+                        throw error;
+                    }
                 }
             </script>
         )";
@@ -7103,11 +7154,21 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
         return Execute(new TTxMonEvent_DbState(ev->Sender, ev, this), ctx);
     if (page == "SetDown") {
         TNodeId nodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), 0);
-        return Execute(new TTxMonEvent_SetDown(ev->Sender, nodeId, FromStringWithDefault<i32>(cgi.Get("down"), 0) != 0, this, ev), ctx);
+        bool down = false;
+        if (!ParseMonBool(cgi, "down", down, true)) {
+            ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"down is required and must be 0, 1, false or true"})"));
+            return;
+        }
+        return Execute(new TTxMonEvent_SetDown(ev->Sender, nodeId, down, this, ev), ctx);
     }
     if (page == "SetFreeze") {
         TNodeId nodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), 0);
-        return Execute(new TTxMonEvent_SetFreeze(ev->Sender, nodeId, FromStringWithDefault<i32>(cgi.Get("freeze"), 0) != 0, this, ev), ctx);
+        bool freeze = false;
+        if (!ParseMonBool(cgi, "freeze", freeze, true)) {
+            ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"freeze is required and must be 0, 1, false or true"})"));
+            return;
+        }
+        return Execute(new TTxMonEvent_SetFreeze(ev->Sender, nodeId, freeze, this, ev), ctx);
     }
     if (page == "KickNode") {
         TNodeId nodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), 0);

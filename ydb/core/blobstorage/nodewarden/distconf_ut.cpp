@@ -4125,13 +4125,18 @@ selector_config: []
     }
 
     NStorage::TDistributedConfigKeeper::TProcessCollectConfigsResult ProcessCollectedConfigs(
-            TCommitConfirmationFixture& fixture, TCollectedConfigs& collected, bool dryRun = false) {
+            TTestActorSystem& runtime, TActorId keeper, TCollectedConfigs& collected, bool dryRun) {
         NStorage::TDistributedConfigKeeper::TProcessCollectConfigsResult result;
-        UNIT_ASSERT(fixture.Runtime.WrapInActorContext(fixture.Root(), [&](IActor *actor) {
+        UNIT_ASSERT(runtime.WrapInActorContext(keeper, [&](IActor *actor) {
             result = static_cast<NStorage::TDistributedConfigKeeper*>(actor)->ProcessCollectConfigs(
                 &collected, std::nullopt, dryRun);
         }));
         return result;
+    }
+
+    NStorage::TDistributedConfigKeeper::TProcessCollectConfigsResult ProcessCollectedConfigs(
+            TCommitConfirmationFixture& fixture, TCollectedConfigs& collected, bool dryRun = false) {
+        return ProcessCollectedConfigs(fixture.Runtime, fixture.Root(), collected, dryRun);
     }
 
     void CheckDurableConfigConverges(TCommitConfirmationFixture& fixture,
@@ -11076,7 +11081,8 @@ selector_config: []
 
     Y_UNIT_TEST(RecoveredLayoutChangeNeedsPileLeaseQuorum) {
         TCommitConfirmationFixture fixture(true, 8);
-        auto& bridge = fixture.Runtime.GetAppDataBridgeConfig();
+        auto& runtime = fixture.Runtime;
+        auto& bridge = runtime.GetAppDataBridgeConfig();
         bridge.AddPiles()->SetName("pile0");
         bridge.AddPiles()->SetName("pile1");
         bridge.SetEnableLocalLeaseConfirmation(true);
@@ -11087,10 +11093,15 @@ selector_config: []
         UNIT_ASSERT(!NStorage::UpdatePileRegistry(bridge, &current, &bridge, &bridge, &changed));
         UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&current, initial));
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
-        for (const auto& node : current.GetAllNodes()) {
-            fixture.Metadata(node.GetNodeId()).MutableCommittedStorageConfig()->CopyFrom(current);
-        }
-        fixture.Start(false, &bridge);
+        // The collected records provide the quorum evidence for both dry runs.
+        fixture.Metadata(1).MutableCommittedStorageConfig()->CopyFrom(current);
+        runtime.Start();
+        const auto keeper = RegisterKeeper(runtime, current, 1, fixture.State, {}, &bridge);
+        UNIT_ASSERT_C(SimUntil(runtime, [&] {
+            const auto it = fixture.State.NodeWardenConfigs.find(1);
+            return it != fixture.State.NodeWardenConfigs.end() && it->second
+                && it->second->GetFingerprint() == current.GetFingerprint();
+        }), "keeper did not load the current bridge layout");
 
         // Remove the unused drives of nodes 4 and 8. The third datacenter in each pile now has one drive
         // instead of two. A proposal persisted in the first and third datacenters keeps both grants.
@@ -11104,16 +11115,18 @@ selector_config: []
         auto collected = MakeCollectedConfigs(current, {1, 2, 3, 4, 5, 6, 7, 8});
         AddCollectedConfig(collected, current, {1, 2, 3, 4, 5, 6, 7, 8});
         AddCollectedConfig(collected, next, {1, 3, 5, 7}, false);
-        auto result = ProcessCollectedConfigs(fixture, collected, true);
+        auto result = ProcessCollectedConfigs(runtime, keeper, collected, true);
         UNIT_ASSERT_C(!result.ErrorReason, result.ErrorReason.value_or(""));
         UNIT_ASSERT(result.RequiresRecoveryProposition);
+        UNIT_ASSERT(result.ConfigToPropose);
         UNIT_ASSERT_VALUES_EQUAL(result.ConfigToPropose->GetFingerprint(), next.GetFingerprint());
 
         // A majority of the old layout in just one pile is enough, and no grant needs to expire.
         AddCollectedConfig(collected, next, {2}, false);
-        result = ProcessCollectedConfigs(fixture, collected, true);
+        result = ProcessCollectedConfigs(runtime, keeper, collected, true);
         UNIT_ASSERT_C(!result.ErrorReason, result.ErrorReason.value_or(""));
         UNIT_ASSERT(!result.RequiresRecoveryProposition);
+        UNIT_ASSERT(result.RecoveredConfig);
         UNIT_ASSERT_VALUES_EQUAL(result.RecoveredConfig->GetFingerprint(), next.GetFingerprint());
     }
 

@@ -23,6 +23,7 @@ SRCS(
     kqp_constraints_ut.cpp
     kqp_default_expr_ut.cpp
     kqp_generated_columns_ut.cpp
+    kqp_scheme_s3_tiers_ut.cpp
     kqp_scheme_ut.cpp
     kqp_scheme_tiers_ut.cpp
     kqp_secrets_ut.cpp
@@ -42,6 +43,8 @@ PEERDIR(
     ydb/core/kqp
     ydb/core/kqp/provider
     ydb/core/kqp/ut/common
+    ydb/core/wrappers/ut_helpers
+    ydb/library/aws_init
     ydb/library/yql/dq/transform
     ydb/core/tx/replication/service
     ydb/public/lib/ydb_cli/dump/util

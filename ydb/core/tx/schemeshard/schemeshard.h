@@ -16,6 +16,8 @@
 #include <library/cpp/deprecated/enum_codegen/enum_codegen.h>
 #include <library/cpp/object_factory/object_factory.h>
 
+#include <util/generic/hash_set.h>
+
 namespace NKikimr {
 
 // Only used below as a pointer in a factory-function declaration; a
@@ -167,6 +169,11 @@ namespace TEvSchemeShard {
     struct TEvModifySchemeTransaction : public TEventPB<TEvModifySchemeTransaction,
                                                         NKikimrScheme::TEvModifySchemeTransaction,
                                                         EvModifySchemeTransaction> {
+        // Local continuation only. Never accept a provisioning acknowledgement over the wire.
+        THashSet<TString> ReadyRowTierPools;
+        TPathId RowTierTarget;
+        TString RowTierProvisioningError;
+
         TEvModifySchemeTransaction()
         {}
 

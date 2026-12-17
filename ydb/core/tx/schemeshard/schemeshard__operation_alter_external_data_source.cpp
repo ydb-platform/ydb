@@ -202,10 +202,17 @@ public:
         {
             bool isTieredStorage = false;
             for (const auto& referrer : externalDataSourceInfo->ExternalTableReferences.GetReferences()) {
-                if (TPath::Init(TPathId::FromProto(referrer.GetPathId()), context.SS)->PathType ==
-                    NKikimrSchemeOp::EPathType::EPathTypeColumnTable) {
+                const auto* path = context.SS->PathsById.FindPtr(TPathId::FromProto(referrer.GetPathId()));
+                if (!path) {
+                    continue;
+                }
+                if ((*path)->IsTable()) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot alter an external data source used by a row table tier: " + referrer.GetPath());
+                    return result;
+                }
+                if ((*path)->IsColumnTable()) {
                     isTieredStorage = true;
-                    break;
                 }
             }
             if (isTieredStorage) {

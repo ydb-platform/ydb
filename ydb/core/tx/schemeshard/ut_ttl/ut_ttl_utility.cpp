@@ -157,7 +157,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLUtility) {
         UNIT_ASSERT(table.IsTTLEnabled());
 
         enabled->MutableTiers(0)->MutableEvictToExternalStorage()->SetStorage("/Root/archive");
-        UNIT_ASSERT(!ValidateTtlSettings(ttl, columns, {}, columnIds, subDomain, false, true, error));
+        UNIT_ASSERT(!ValidateTtlSettings(ttl, columns, {}, columnIds, subDomain, false, false, error));
         UNIT_ASSERT_STRING_CONTAINS(error, "Only DELETE via TTL is allowed for row-oriented tables");
+        UNIT_ASSERT_C(ValidateTtlSettings(ttl, columns, {}, columnIds, subDomain, false, true, error), error);
     }
 }

@@ -1162,9 +1162,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
 
         if (source && source->PartitionConfig().HasTieringPolicy()) {
             const bool hadMoveActions = AnyOf(source->TTLSettings().GetEnabled().GetTiers(),
-                [](const auto& tier) { return tier.HasMoveToTier(); });
+                [](const auto& tier) { return tier.HasMoveToTier() || tier.HasEvictToExternalStorage(); });
             const bool hasMoveActions = AnyOf(ttl.GetEnabled().GetTiers(),
-                [](const auto& tier) { return tier.HasMoveToTier(); });
+                [](const auto& tier) { return tier.HasMoveToTier() || tier.HasEvictToExternalStorage(); });
             if (hadMoveActions && !hasMoveActions && !tieringPolicySpecified && !changesTieringPolicy) {
                 errStr = "Cannot reset an active tiering policy";
                 return nullptr;
@@ -1180,7 +1180,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     }
 
     if (source && !op.HasTTLSettings() && (tieringPolicySpecified || changesTieringPolicy)
-        && AnyOf(source->TTLSettings().GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); })) {
+        && AnyOf(source->TTLSettings().GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier() || tier.HasEvictToExternalStorage(); })) {
         // A direct policy replacement supersedes inherited cooling actions.
         // Preserve DELETE settings independently from the new tiering column.
         auto* ttl = alterData->TableDescriptionFull->MutableTTLSettings();
@@ -1188,7 +1188,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         auto* settings = ttl->MutableEnabled();
         settings->ClearTiers();
         for (const auto& tier : source->TTLSettings().GetEnabled().GetTiers()) {
-            if (!tier.HasMoveToTier()) {
+            if (tier.HasDelete()) {
                 settings->AddTiers()->CopyFrom(tier);
             }
         }
@@ -1566,7 +1566,9 @@ inline THashMap<ui32, size_t> DeduplicateRepeatedById(
     return posById;
 }
 
-void AddMissingTierGenerations(NKikimrSchemeOp::TPartitionConfig& config, size_t firstTier) {
+}
+
+void TPartitionConfigMerger::AddMissingTierGenerations(NKikimrSchemeOp::TPartitionConfig& config, size_t firstTier) {
     if (firstTier == config.TiersSize()) {
         return;
     }
@@ -1595,8 +1597,6 @@ void AddMissingTierGenerations(NKikimrSchemeOp::TPartitionConfig& config, size_t
         generation->SetGenerationId(generationId);
         generation->SetTierId(tierId);
     }
-}
-
 }
 
 NKikimrSchemeOp::TPartitionConfig TPartitionConfigMerger::DefaultConfig(const TAppData* appData, const std::optional<TString>& defaultPoolKind) {
@@ -2524,6 +2524,17 @@ bool TPartitionConfigMerger::VerifyCommandOnFrozenTable(const NKikimrSchemeOp::T
         return false;
     }
     return true;
+}
+
+THashSet<TPathId> GetTierDataSourceIds(const NKikimrSchemeOp::TPartitionConfig& config) {
+    // Existing parts can still use a tier after its TTL action is replaced.
+    THashSet<TPathId> sources;
+    for (const auto& tier : config.GetTiers()) {
+        if (tier.HasExternalDataSourceId()) {
+            sources.insert(TPathId::FromProto(tier.GetExternalDataSourceId()));
+        }
+    }
+    return sources;
 }
 
 void TTableInfo::FinishAlter() {

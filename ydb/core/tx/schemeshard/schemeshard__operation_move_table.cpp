@@ -273,6 +273,9 @@ public:
             // copy table info
             context.SS->Tables.Set(dstPath.Base()->PathId, tableInfo);
             context.SS->PersistTable(db, dstPath.Base()->PathId);
+            for (const auto& sourceId : GetTierDataSourceIds(tableInfo->PartitionConfig())) {
+                context.SS->PersistExternalDataSourceReference(db, sourceId, dstPath);
+            }
             context.SS->PersistAllTablePartitionStats(db, dstPath.Base()->PathId, tableInfo);
             {
                 TVector<TTableShardInfo> newParts;
@@ -730,6 +733,10 @@ public:
         {
             TPath::TChecker checks = dstPath.Check();
             checks.IsAtLocalSchemeShard();
+            if (srcPath->IsTable() &&
+                !GetTierDataSourceIds(context.SS->Tables.at(srcPath->PathId)->PartitionConfig()).empty()) {
+                checks.IsTheSameDomain(srcPath);
+            }
             if (dstPath.IsResolved()) {
                 checks
                     .IsResolved();

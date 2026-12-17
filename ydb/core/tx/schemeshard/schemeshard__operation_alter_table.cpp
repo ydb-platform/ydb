@@ -1,3 +1,4 @@
+#include "schemeshard_row_tiers.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
@@ -206,7 +207,7 @@ bool CheckIndexNotNullConstraints(const NKikimrSchemeOp::TTableDescription& alte
 
 TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table, const NKikimrSchemeOp::TTableDescription& alter,
                                       const bool shadowDataAllowed, const THashSet<TString>& localSequences,
-                                      TString& errStr, NKikimrScheme::EStatus& status, TOperationContext& context,
+                                      TString& errStr, NKikimrScheme::EStatus& status, TProposeContext& context,
                                       bool isInternal = false) {
     const TAppData* appData = AppData(context.Ctx);
 
@@ -377,6 +378,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
     const bool tieringPolicySpecified = copyAlter.GetPartitionConfig().HasTieringPolicy();
     if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, table->PartitionConfig(), copyAlter.GetPartitionConfig(), copyAlter.GetColumns(), appData, isServerless, errStr)
+        || !PrepareRowExternalTiers(path, copyAlter, compilationPartitionConfig, context, errStr)
         || !TPartitionConfigMerger::VerifyAlterParams(table->PartitionConfig(), compilationPartitionConfig, appData, shadowDataAllowed, errStr)) {
         status = NKikimrScheme::StatusInvalidParameter;
         return nullptr;
@@ -432,7 +434,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     return alterData;
 }
 
-void PrepareChanges(TOperationId opId, TPathElement::TPtr path, TTableInfo::TPtr table, const TBindingsRoomsChanges& bindingChanges, TOperationContext& context) {
+void PrepareChanges(TOperationId opId, const TPath& path, TTableInfo::TPtr table, const TBindingsRoomsChanges& bindingChanges, TOperationContext& context) {
 
     path->LastTxId = opId.GetTxId();
     path->PathState = TPathElement::EPathState::EPathStateAlter;
@@ -472,6 +474,13 @@ void PrepareChanges(TOperationId opId, TPathElement::TPtr path, TTableInfo::TPtr
     }
 
     context.SS->PersistAddAlterTable(db, path->PathId, table->AlterData);
+    // Protect new destinations while the shards are applying the new schema.
+    const auto existingSources = GetTierDataSourceIds(table->PartitionConfig());
+    for (const auto& sourceId : GetTierDataSourceIds(table->AlterData->PartitionConfigFull())) {
+        if (!existingSources.contains(sourceId)) {
+            context.SS->PersistExternalDataSourceReference(db, sourceId, path);
+        }
+    }
     context.SS->PersistTxState(db, opId);
 
 
@@ -1055,9 +1064,14 @@ public:
             }
         }
 
+        if (DeferRowTierProvisioning(context)) {
+            result->SetError(NKikimrScheme::StatusNotAvailable, "Preparing external tier storage");
+            return result;
+        }
+
         *alterData->TableDescriptionFull->MutableActivateCdcStreams() = alter.GetActivateCdcStreams();
         table->PrepareAlter(alterData);
-        PrepareChanges(OperationId, path.Base(), table, bindingChanges, context);
+        PrepareChanges(OperationId, path, table, bindingChanges, context);
 
         SetState(NextState());
         return result;

@@ -1,3 +1,4 @@
+#include "schemeshard_row_tiers.h"
 #include "schemeshard_info_types.h"
 #include "common/validation.h"
 
@@ -78,7 +79,9 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
     THashSet<ui32> namedTierIds;
     for (const auto& tier : config.GetTiers()) {
         const auto& family = tier.GetFamily();
-        tierIds.emplace(family.GetName(), family.GetId());
+        if (!tier.HasExternalDataSourceId()) {
+            tierIds.emplace(family.GetName(), family.GetId());
+        }
         namedTierIds.insert(family.GetId());
     }
     THashSet<ui32> boundTierIds;
@@ -201,11 +204,24 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
         // TTL actions are ordered by increasing age. The predicate selects the
         // first matching rule, so its relative offsets must decrease.
         for (auto it = settings.GetTiers().rbegin(); it != settings.GetTiers().rend(); ++it) {
-            if (!it->HasMoveToTier()) {
+            if (it->HasDelete()) {
                 continue;
             }
             auto* rule = fromTtl.AddRules();
-            rule->SetTierName(it->GetMoveToTier().GetTierName());
+            if (it->HasEvictToExternalStorage()) {
+                const auto name = ExternalTierName(it->GetEvictToExternalStorage().GetStorage());
+                const auto& tiers = config.GetTiers();
+                const auto binding = FindIf(tiers, [&](const auto& tier) {
+                    return tier.HasExternalDataSourceId() && tier.GetFamily().GetName() == name;
+                });
+                if (binding == tiers.end()) {
+                    errDescr = "Missing external data source binding for TTL";
+                    return false;
+                }
+                rule->SetTierId(binding->GetFamily().GetId());
+            } else {
+                rule->SetTierName(it->GetMoveToTier().GetTierName());
+            }
             auto* range = rule->AddRanges();
             range->MutableTo()->SetRelativeOffsetUs(TDuration::Seconds(it->GetApplyAfterSeconds()).MicroSeconds());
             range->SetToInclusive(true);
@@ -283,6 +299,10 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
 
     THashSet<ui32> changedIds;
     for (const auto& tierChange : changes.GetTiers()) {
+        if (tierChange.HasExternalDataSourceId()) {
+            errDescr = "ExternalDataSourceId is assigned by SchemeShard";
+            return false;
+        }
         if (!tierChange.HasFamily()) {
             errDescr = "Missing tier family";
             return false;
@@ -350,6 +370,10 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
         const auto* index = nameIndex ? nameIndex : idIndex;
         TFamilyDescription* family;
         if (index) {
+            if (result.GetTiers(*index).HasExternalDataSourceId()) {
+                errDescr = "Cannot alter an implicit external data source tier";
+                return false;
+            }
             family = result.MutableTiers(*index)->MutableFamily();
         } else {
             if (name.empty()) {

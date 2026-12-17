@@ -313,6 +313,8 @@ SRCS(
     schemeshard_import_kesus_restorer.cpp
     schemeshard_import_scheme_query_executor.cpp
     schemeshard_info_types.cpp
+    schemeshard_row_tier_provision.cpp
+    schemeshard_row_tiers.cpp
     schemeshard_tiers.cpp
     schemeshard_info_types.h
     schemeshard_path.cpp
@@ -376,6 +378,7 @@ PEERDIR(
     library/cpp/json
     library/cpp/protobuf/json
     library/cpp/regex/pcre
+    library/cpp/uri
     ydb/core/actorlib_impl
     ydb/core/audit
     ydb/core/base

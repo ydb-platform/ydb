@@ -1,5 +1,6 @@
 #include "resource_broker_impl.h"
 
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -217,8 +218,9 @@ static TString FormatTabletUsage(const TEvResourceBroker::TQueueUsage &usage)
     return result;
 }
 
-static TIntrusivePtr<IResourceBroker> GetInstantResourceBroker(TTestActorRuntime &runtime, TActorId broker, TActorId sender) {
-    runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvResourceBrokerRequest));
+static TIntrusivePtr<IResourceBroker> GetInstantResourceBroker(TTestActorRuntime &runtime, TActorId broker, TActorId sender,
+                                                               bool viaActorSystem = false) {
+    runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvResourceBrokerRequest), 0, viaActorSystem);
     auto answer = runtime.GrabEdgeEvent<TEvResourceBroker::TEvResourceBrokerResponse>(sender);
     return answer->Get()->ResourceBroker;
 }
@@ -466,7 +468,7 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         runtime.RegisterService(MakeResourceBrokerID(), broker);
         WaitForBootstrap(runtime);
         size_t finishes = 0, queuedGrants = 0;
-        auto finish = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+        auto finish = runtime.AddObserver<TEvResourceBroker::TEvReleaseReservation>([&](const auto& event) {
             if (event->Sender == sender && event->Get()->TaskId == 2) {
                 UNIT_ASSERT(event->Get()->Cancel);
                 ++finishes;
@@ -500,6 +502,173 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 2, 0, 0);
     }
 
+    Y_UNIT_TEST(ExpiredQueuedReservationDoesNotGetGrantedBeforeFinishArrives) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto client = runtime.AllocateEdgeActor();
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        const auto broker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), counters));
+        WaitForBootstrap(runtime);
+
+        TBlockEvents<TEvResourceBroker::TEvReleaseReservation> release(runtime, [](const auto& event) {
+            return event->Get()->TaskId == 2;
+        });
+        size_t grants = 0;
+        auto observeGrants = runtime.AddObserver<TEvResourceBroker::TEvResourceAllocated>([&](const auto& event) {
+            if (event->Get()->TaskId == 2) {
+                ++grants;
+            }
+        });
+        SubmitTask(runtime, broker, client, 1, 400, 100, "scan", 0);
+        WaitForResourceAllocation(runtime, 1);
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(2, "queued", TResourceValues{{400, 100}}, "scan", 0, nullptr);
+        auto reservation = submit->MakeReservation(*runtime.GetActorSystem(0), client, broker);
+        runtime.Send(new IEventHandle(broker, client, submit.Release()));
+        SubmitTask(runtime, broker, client, 3, 400, 100, "scan", 1);
+        GetInstantResourceBroker(runtime, broker, client);
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 2, 1);
+
+        reservation = {};
+        runtime.WaitFor("reservation finish held", [&] { return !release.empty(); }, TDuration::Seconds(10));
+        FinishTask(runtime, broker, client, 1);
+        GetInstantResourceBroker(runtime, broker, client);
+        UNIT_ASSERT_VALUES_EQUAL(grants, 0u);
+        WaitForResourceAllocation(runtime, 3);
+        release.Stop().Unblock();
+        GetInstantResourceBroker(runtime, broker, client, true);
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 1, 0, 1);
+    }
+
+    Y_UNIT_TEST(DuplicateAndStaleReservationsCannotFinishAnotherSubmission) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto client = runtime.AllocateEdgeActor();
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        const auto broker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), counters));
+        WaitForBootstrap(runtime);
+        TBlockEvents<TEvResourceBroker::TEvReleaseReservation> releases(runtime);
+        const auto submit = [&] {
+            auto event = MakeHolder<TEvResourceBroker::TEvSubmitTask>(1, "managed", TResourceValues{{400, 100}}, "scan", 0, nullptr);
+            auto reservation = event->MakeReservation(*runtime.GetActorSystem(0), client, broker);
+            runtime.Send(new IEventHandle(broker, client, event.Release()));
+            return reservation;
+        };
+        auto first = submit();
+        WaitForResourceAllocation(runtime, 1);
+        auto duplicate = submit();
+        WaitForError(runtime, 1, TEvResourceBroker::TStatus::ALREADY_EXISTS);
+        duplicate = {};
+        runtime.WaitFor("duplicate finish held", [&] { return !releases.empty(); }, TDuration::Seconds(10));
+        releases.Unblock();
+        GetInstantResourceBroker(runtime, broker, client, true);
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 0, 1);
+
+        FinishTask(runtime, broker, client, 1);
+        auto replacement = submit();
+        WaitForResourceAllocation(runtime, 1);
+        first = {};
+        runtime.WaitFor("stale finish held", [&] { return !releases.empty(); }, TDuration::Seconds(10));
+        releases.Unblock();
+        GetInstantResourceBroker(runtime, broker, client, true);
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 1, 0, 1);
+
+        releases.Stop();
+        replacement = {};
+        runtime.WaitFor("replacement finished", [&] {
+            return counters->GetSubgroup("queue", "queue_scan")->GetCounter("InFlyTasks")->Val() == 0;
+        }, TDuration::Seconds(10));
+        CheckCounters(counters, "queue", "queue_scan", 0, 0, 2, 0, 0);
+    }
+
+    Y_UNIT_TEST(SuccessfulReservationFinishesAtTheOriginalBroker) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto client = runtime.AllocateEdgeActor();
+        const auto otherCounters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        const auto ordinaryBroker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), otherCounters));
+        runtime.RegisterService(MakeResourceBrokerID(), ordinaryBroker);
+        WaitForBootstrap(runtime);
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        const auto broker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), counters));
+        WaitForBootstrap(runtime);
+        TBlockEvents<TEvResourceBroker::TEvReleaseReservation> finish(runtime, [](const auto& event) {
+            return event->Get()->TaskId == 1;
+        });
+
+        SubmitTask(runtime, ordinaryBroker, client, 1, 400, 100, "scan", 0);
+        WaitForResourceAllocation(runtime, 1);
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(1, "managed", TResourceValues{{400, 100}}, "scan", 0, nullptr);
+        auto reservation = submit->MakeReservation(*runtime.GetActorSystem(0), client, broker);
+        const auto lease = *submit->Task.OwnerLease;
+        runtime.Send(new IEventHandle(broker, client, submit.Release()));
+        WaitForResourceAllocation(runtime, 1);
+        auto payload = reservation;
+        reservation.MarkSuccessful();
+        reservation = {};
+        GetInstantResourceBroker(runtime, broker, client);
+        UNIT_ASSERT(finish.empty());
+        CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 0, 1);
+
+        payload = {};
+        runtime.WaitFor("successful reservation finish", [&] { return !finish.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(finish.front()->GetRecipientRewrite(), broker);
+        UNIT_ASSERT(!finish.front()->Get()->Cancel);
+        UNIT_ASSERT(lease.expired());
+        UNIT_ASSERT(!lease.owner_before(finish.front()->Get()->OwnerLease));
+        UNIT_ASSERT(!finish.front()->Get()->OwnerLease.owner_before(lease));
+        finish.Stop().Unblock();
+        runtime.WaitFor("original broker released the reservation", [&] {
+            return counters->GetSubgroup("queue", "queue_scan")->GetCounter("InFlyTasks")->Val() == 0;
+        }, TDuration::Seconds(10));
+        CheckCounters(counters, "queue", "queue_scan", 0, 0, 1, 0, 0);
+        CheckCounters(otherCounters, "queue", "queue_scan", 400, 100, 0, 0, 1);
+    }
+
+    Y_UNIT_TEST(ReservationCanOutliveActorSystem) {
+        TResourceReservation reservation;
+        std::shared_ptr<const TActorSystem::TSafeSender> sender;
+        TActorId client;
+        {
+            TTestBasicRuntime runtime;
+            SetupTabletServices(runtime);
+            client = runtime.AllocateEdgeActor();
+            auto& system = *runtime.GetActorSystem(0);
+            sender = system.GetSafeSender();
+            auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(1, "managed", TResourceValues{{1, 100}}, "scan", 0, nullptr);
+            reservation = submit->MakeReservation(system, client);
+        }
+        UNIT_ASSERT(!sender->Send(std::make_unique<IEventHandle>(MakeResourceBrokerID(), client,
+            new TEvResourceBroker::TEvFinishTask(1, true))));
+        reservation = {};
+    }
+
+    Y_UNIT_TEST(ManagedReservationRejectsOwningCookies) {
+        struct TCookie : public TThrRefBase {
+            TResourceReservation Reservation;
+        };
+
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto client = runtime.AllocateEdgeActor();
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        const auto broker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), counters));
+        WaitForBootstrap(runtime);
+        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(1, "managed", TResourceValues{{1, 100}}, "scan", 0, nullptr);
+        auto reservation = submit->MakeReservation(*runtime.GetActorSystem(0), client, broker);
+        runtime.Send(new IEventHandle(broker, client, submit.Release()));
+        WaitForResourceAllocation(runtime, 1);
+        auto cookie = MakeIntrusive<TCookie>();
+        cookie->Reservation = reservation;
+        UpdateTaskCookie(runtime, broker, client, 1, cookie);
+        WaitForError(runtime, 1, TEvResourceBroker::TStatus::INVALID_COOKIE);
+        reservation = {};
+        cookie.Reset();
+        runtime.WaitFor("cookie could not keep the task alive", [&] {
+            return counters->GetSubgroup("queue", "queue_scan")->GetCounter("InFlyTasks")->Val() == 0;
+        }, TDuration::Seconds(10));
+        CheckCounters(counters, "queue", "queue_scan", 0, 0, 1, 0, 0);
+    }
+
     Y_UNIT_TEST(ManagedReservationSurvivesClientDeathAndQueuedCancel) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);
@@ -522,7 +691,7 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         running = {};
         GetInstantResourceBroker(runtime, broker, sender);
         queued = {};
-        WaitForError(runtime, 2, TEvResourceBroker::TStatus::UNKNOWN_TASK);
+        GetInstantResourceBroker(runtime, broker, sender);
         CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 0, 1);
 
         inFlight = {};
@@ -1363,6 +1532,63 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
 };
 
 Y_UNIT_TEST_SUITE(TResourceBrokerScheduler) {
+
+    Y_UNIT_TEST(ExpiredMemorylessReservationIsSkippedBehindBlockedTask) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto& system = *runtime.GetActorSystem(0);
+        const auto client = runtime.AllocateEdgeActor();
+        const auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        TScheduler scheduler(counters);
+        scheduler.UpdateTime(Now());
+        auto config = MakeTestConfig();
+        auto* queue = config.MutableQueues(3);
+        queue->SetStrictMemoryLimit(true);
+        queue->MutableLimit()->SetMemory(100);
+        scheduler.Configure(config, system);
+
+        UNIT_ASSERT(scheduler.SubmitTask({1, "running", {1, 60}, "scan", 0, nullptr}, client, system));
+        scheduler.ScheduleTasks(system, [](const TTask&) {});
+        UNIT_ASSERT(scheduler.SubmitTask({2, "blocked", {1, 60}, "scan", 0, nullptr}, client, system));
+        auto owner = std::make_shared<int>(0);
+        TEvResourceBroker::TTask expired{3, "expired", {1, 0}, "scan", 1, nullptr};
+        expired.OwnerLease = owner;
+        UNIT_ASSERT(scheduler.SubmitTask(expired, client, system));
+        UNIT_ASSERT(scheduler.SubmitTask({4, "live", {1, 0}, "scan", 2, nullptr}, client, system));
+        owner.reset();
+
+        TVector<ui64> granted;
+        scheduler.ScheduleTasks(system, [&](const TTask& task) { granted.push_back(task.TaskId); });
+        UNIT_ASSERT_VALUES_EQUAL(granted, (TVector<ui64>{4}));
+        UNIT_ASSERT(!scheduler.FindTask(3, client));
+        CheckCounters(counters, "queue", "queue_scan", 2, 60, 0, 1, 2);
+    }
+
+    Y_UNIT_TEST(SuccessfulReservationContributesToDurationEstimate) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto& system = *runtime.GetActorSystem(0);
+        const auto client = runtime.AllocateEdgeActor();
+        TScheduler scheduler(MakeIntrusive<::NMonitoring::TDynamicCounters>());
+        const auto start = Now();
+        scheduler.UpdateTime(start);
+        scheduler.Configure(MakeTestConfig(), system);
+        auto owner = std::make_shared<int>(0);
+        TEvResourceBroker::TTask completed{1, "completed", {1, 100}, "scan", 0, nullptr};
+        completed.OwnerLease = owner;
+        UNIT_ASSERT(scheduler.SubmitTask(completed, client, system));
+        TDuration originalEstimate;
+        scheduler.ScheduleTasks(system, [&](const TTask& task) { originalEstimate = task.FinishTime - task.StartTime; });
+        UNIT_ASSERT_GT(originalEstimate, TDuration::Seconds(2));
+        owner.reset();
+        scheduler.UpdateTime(start + TDuration::Seconds(2));
+        UNIT_ASSERT(scheduler.FinishTask(1, client, false, system, completed.OwnerLease).Success);
+
+        UNIT_ASSERT(scheduler.SubmitTask({2, "next", {1, 100}, "scan", 0, nullptr}, client, system));
+        TDuration nextEstimate = originalEstimate;
+        scheduler.ScheduleTasks(system, [&](const TTask& task) { nextEstimate = task.FinishTime - task.StartTime; });
+        UNIT_ASSERT_LT(nextEstimate, originalEstimate);
+    }
 
     Y_UNIT_TEST(TestRemoveTasksIsolation) {
         TTestBasicRuntime runtime;

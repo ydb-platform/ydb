@@ -36,5 +36,5 @@ namespace NKikimr::NSQS {
         return GetRequestPathPart(path, 1, isPrivateRequest);
     }
 
-    TString ToMessageId(const NPQ::NMLP::TMessageId& messageId);
+    TString ToMessageId(const NPQ::NMLP::TMessageId& messageId, ui64 schemeshardId, ui64 pathId);
 } // namespace NKikimr::NSQS

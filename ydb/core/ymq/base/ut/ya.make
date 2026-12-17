@@ -15,6 +15,7 @@ SRCS(
     helpers_ut.cpp
     secure_protobuf_printer_ut.cpp
     queue_attributes_ut.cpp
+    utils_ut.cpp
 )
 
 END()

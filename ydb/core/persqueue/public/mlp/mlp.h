@@ -44,6 +44,8 @@ struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, static_c
 
     NDescriber::EStatus DescribeStatus;
     ui64 BalancerTabletId = 0;
+    ui64 TopicSchemeshardId = 0; // scheme owner of the topic, from describe
+    ui64 TopicPathId = 0; // LocalPathId of the topic, from describe
 
     struct TMessage {
         size_t Index;
@@ -65,6 +67,8 @@ struct TEvReadResponse : public NActors::TEventLocal<TEvReadResponse, static_cas
     Ydb::StatusIds::StatusCode Status;
     TString ErrorDescription;
     ui64 BalancerTabletId = 0;
+    ui64 TopicSchemeshardId = 0; // scheme owner of the topic, from describe
+    ui64 TopicPathId = 0; // LocalPathId of the topic, from describe
 
     struct TMessage {
         TMessageId MessageId;

@@ -322,7 +322,7 @@ private:
                     if (message.ApproximateReceiveCount) {
                         item->SetApproximateReceiveCount(message.ApproximateReceiveCount.value());
                     }
-                    item->SetMessageId(ToMessageId(message.MessageId));
+                    item->SetMessageId(ToMessageId(message.MessageId, ev->Get()->TopicSchemeshardId, ev->Get()->TopicPathId));
                     item->SetMD5OfMessageBody(MD5::Calc(message.Data));
                     item->SetData(std::move(message.Data));
 

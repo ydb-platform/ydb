@@ -460,7 +460,7 @@ private:
                 AddResponse(
                     currentRequest,
                     currentResponse,
-                    ToMessageId(message.MessageId.value()),
+                    ToMessageId(message.MessageId.value(), response->TopicSchemeshardId, response->TopicPathId),
                     message.MessageId->Offset // TODO: как быть с несколькими партициями?
                 );
             } else {

@@ -229,8 +229,10 @@ class Environment:
             try:
                 await self.controller.stop()
             finally:
-                (self.root / "requestlog.json").write_text(json.dumps(self.events(), indent=2))
-                await self.cluster.stop()
+                try:
+                    (self.root / "requestlog.json").write_text(json.dumps(self.events(), indent=2))
+                finally:
+                    await self.cluster.stop()
         finally:
             self.ports.release()
 
